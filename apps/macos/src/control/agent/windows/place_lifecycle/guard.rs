@@ -9,9 +9,9 @@ use crate::control::agent::windows::reopen::{
 };
 use crate::control::off;
 use crate::core::Core;
-use crate::loan::{Baseline, Permit};
+use crate::loan::{Baseline, GestureMark, Permit};
 use crate::mac::{cg, windows};
-use crate::model::{Display, DisplayId, DisplayKind, WindowTarget};
+use crate::model::{Display, DisplayId, DisplayKind, Displays, WindowTarget};
 use agent_screen_model::containment::{End, Policy, Sight, Step, Watch};
 use gpui::{App, AsyncApp, Entity};
 use std::time::{Duration, Instant};
@@ -39,11 +39,16 @@ pub(in crate::control::agent) fn guard_placed_with(
     }) else {
         return;
     };
+    let gestures = GestureMark::now(target.window_id);
     let guard = Guard {
         core: core.clone(),
         target,
         id,
-        move_auth,
+        move_auth: Some(MoveAuth::Guard {
+            auth: move_auth.map(Box::new),
+            gestures: gestures.clone(),
+        }),
+        gestures,
         request_seq,
         reopen_token,
         initial,
@@ -75,6 +80,7 @@ pub(crate) fn guard_after_real_input(
             target,
             id: baseline.display,
             move_auth: Some(MoveAuth::RealInput(permit.clone())),
+            gestures: permit.gestures().clone(),
             request_seq: None,
             reopen_token: None,
             initial: baseline.lifetime,
@@ -111,9 +117,17 @@ fn same_holding<H>(
         && (serial.is_some() || log_only)
 }
 
-/// What a look finds before it looks for the window. After real input a
+/// What a look finds before it looks for the window. A later gesture takes
+/// the window over from this watch. After real input a
 /// Takeover counts even once it has ended: the user had the window.
-fn sight_unseen(permit: Option<&Permit>, displays_changing: bool) -> Option<Sight> {
+fn sight_unseen(
+    gestures: &GestureMark,
+    permit: Option<&Permit>,
+    displays_changing: bool,
+) -> Option<Sight> {
+    if gestures.superseded() {
+        return Some(Sight::Gone);
+    }
     if permit.is_some_and(Permit::taken_over) {
         return Some(Sight::Takeover);
     }
@@ -123,11 +137,26 @@ fn sight_unseen(permit: Option<&Permit>, displays_changing: bool) -> Option<Sigh
     displays_changing.then_some(Sight::DisplaysChanging)
 }
 
+/// Mark `target` as left on display `id`, if it still has the record `serial`
+/// there. Another process's window with the same number keeps its record.
+fn mark_left<H>(
+    displays: &mut Displays<H>,
+    id: DisplayId,
+    target: WindowTarget,
+    serial: Option<u64>,
+) {
+    let recorded = displays.get(id).and_then(|d| d.settled_serial(target));
+    if recorded.is_some() && recorded == serial {
+        displays.mark_left_on(id, target.window_id, true);
+    }
+}
+
 struct Guard {
     core: Entity<Core>,
     target: WindowTarget,
     id: DisplayId,
     move_auth: Option<MoveAuth>,
+    gestures: GestureMark,
     request_seq: Option<u64>,
     reopen_token: Option<u64>,
     initial: (DisplayKind, u64),
@@ -148,10 +177,10 @@ impl Guard {
         {
             return (false, false);
         }
-        let gesture = self.gesture.as_ref();
-        if gesture.is_some_and(|g| g.permit.superseded()) {
+        if self.gestures.superseded() {
             return (false, false);
         }
+        let gesture = self.gesture.as_ref();
         let taken_over = gesture.is_some_and(|g| g.permit.taken_over());
         let log_only = gesture.is_some_and(|g| !g.recorded);
         let serial = self.expected_serial;
@@ -230,11 +259,10 @@ impl Guard {
         let Some(gesture) = &self.gesture else {
             return;
         };
-        let (id, window) = (self.id, self.target.window_id);
         let ours = self.core.update(cx, |c, cx| {
             let ours = self.still_ours(c);
             if ours {
-                c.displays.mark_left_on(id, window, true);
+                mark_left(&mut c.displays, self.id, self.target, self.expected_serial);
                 cx.notify();
             }
             ours
@@ -247,7 +275,7 @@ impl Guard {
     async fn look(&self, cx: &mut AsyncApp) -> Sight {
         let permit = self.gesture.as_ref().map(|g| &g.permit);
         let displays_changing = cg::displays_changed_within(Duration::from_millis(1000));
-        if let Some(sight) = sight_unseen(permit, displays_changing) {
+        if let Some(sight) = sight_unseen(&self.gestures, permit, displays_changing) {
             return sight;
         }
         let (target, reopen_token) = (self.target, self.reopen_token);
@@ -411,7 +439,7 @@ impl Guard {
 mod tests {
     use super::*;
     use crate::mac::input::Forwarder;
-    use crate::model::{DEFAULT_SIZE, Displays, EndReason, Origin, Owner};
+    use crate::model::{DEFAULT_SIZE, EndReason, Origin, Owner};
     use agent_screen_model::takeover_end::Takeover;
 
     const WINDOW: WindowTarget = WindowTarget {
@@ -524,15 +552,15 @@ mod tests {
     #[test]
     fn a_takeover_between_two_looks_ends_the_watch() {
         let forwarder = Forwarder::for_display(701);
-        let permit = Permit::for_test(forwarder.clone(), 701_101, 1);
-        assert_eq!(sight_unseen(Some(&permit), false), None);
+        let permit = Permit::for_test(forwarder.clone(), 701_101);
+        assert_eq!(sight_unseen(permit.gestures(), Some(&permit), false), None);
         forwarder.takeover(Takeover { on: true, epoch: 1 });
         forwarder.takeover(Takeover {
             on: false,
             epoch: 2,
         });
         for displays_changing in [false, true] {
-            let sight = sight_unseen(Some(&permit), displays_changing);
+            let sight = sight_unseen(permit.gestures(), Some(&permit), displays_changing);
             assert_eq!(sight, Some(Sight::Takeover));
             let mut watch = Watch::new(Policy::RealInput);
             assert!(watch.next_look().is_some());
@@ -543,7 +571,68 @@ mod tests {
 
     #[test]
     fn a_placement_waits_out_changing_displays() {
-        assert_eq!(sight_unseen(None, false), None);
-        assert_eq!(sight_unseen(None, true), Some(Sight::DisplaysChanging));
+        let gestures = GestureMark::now(701_102);
+        assert_eq!(sight_unseen(&gestures, None, false), None);
+        let changing = sight_unseen(&gestures, None, true);
+        assert_eq!(changing, Some(Sight::DisplaysChanging));
+    }
+
+    #[test]
+    fn a_gesture_ends_the_guard_of_an_earlier_placement_and_its_writes() {
+        const PLACED: u32 = 701_103;
+        let guard = |window| {
+            let gestures = GestureMark::now(window);
+            let auth = MoveAuth::Guard {
+                auth: None,
+                gestures: gestures.clone(),
+            };
+            (gestures, auth)
+        };
+        let (earlier, write) = guard(PLACED);
+        let (other, other_write) = guard(701_104);
+        assert_eq!(sight_unseen(&earlier, None, false), None);
+        assert!(write.allowed_now(PLACED));
+
+        let gesture = Permit::for_test(Forwarder::for_display(701), PLACED);
+        assert!(!write.allowed_now(PLACED), "a pending write stops");
+        for displays_changing in [false, true] {
+            let sight = sight_unseen(&earlier, None, displays_changing);
+            assert_eq!(sight, Some(Sight::Gone));
+            let mut watch = Watch::new(Policy::Placement);
+            assert!(watch.next_look().is_some());
+            assert_eq!(watch.step(Sight::Gone, true), Step::End(End::NotOurs));
+        }
+        assert_eq!(sight_unseen(&other, None, false), None);
+        assert!(other_write.allowed_now(701_104));
+
+        drop(gesture);
+        assert!(!write.allowed_now(PLACED), "and not once its watch is over");
+        let (later, later_write) = guard(PLACED);
+        assert_eq!(sight_unseen(&later, None, false), None);
+        assert!(
+            later_write.allowed_now(PLACED),
+            "a new placement is guarded"
+        );
+    }
+
+    #[test]
+    fn leaving_a_window_with_the_user_marks_only_its_own_record() {
+        let recycled = WindowTarget { pid: 41, ..WINDOW };
+        let mut displays = Displays::default();
+        add(&mut displays);
+        claim(&mut displays);
+        let serial = displays.get(7).unwrap().settled_serial(WINDOW);
+        let left = |displays: &Displays<()>| {
+            let record = &displays.get(7).unwrap().records[&WINDOW.window_id];
+            record.left
+        };
+        mark_left(&mut displays, 7, recycled, None);
+        assert!(!left(&displays), "an unrecorded watch marks nothing");
+        mark_left(&mut displays, 7, recycled, serial);
+        assert!(!left(&displays), "nor does one of another process");
+        mark_left(&mut displays, 7, WINDOW, serial.map(|serial| serial + 1));
+        assert!(!left(&displays), "nor one of another record");
+        mark_left(&mut displays, 7, WINDOW, serial);
+        assert!(left(&displays));
     }
 }

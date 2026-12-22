@@ -610,7 +610,7 @@ impl Shell {
                         Ok(turns) => turns,
                         Err(outcome) => return (outcome, None, None),
                     };
-                    let baseline = crate::loan::Baseline::read(id, stage.as_ref(), &plan);
+                    let baseline = crate::loan::Baseline::read(stage.as_ref(), &plan);
                     let run = || {
                         let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
                         let outcome = crate::loan::execute(display, plan, auth, user_allowed);

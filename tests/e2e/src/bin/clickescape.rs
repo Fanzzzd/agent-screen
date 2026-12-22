@@ -127,8 +127,6 @@ impl<'a> Fixture<'a> {
             at("x")? + at("width")? / 2,
             at("y")? + 28 + (at("height")? - 28) / 2,
         );
-        // The guard of the launch itself also puts the window back.
-        sleep_ms(WATCH_MS);
         Ok(Self {
             control,
             display,

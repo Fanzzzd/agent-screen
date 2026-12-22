@@ -12,6 +12,7 @@ use super::reopen::{
 };
 use crate::control::off;
 use crate::core::Core;
+use crate::loan::GestureMark;
 use crate::mac::{app, ax, windows};
 use crate::model::{DisplayId, Origin, WindowTarget};
 use agent_screen_model::held;
@@ -41,6 +42,12 @@ pub(in crate::control::agent) enum MoveAuth {
     Launch(crate::mac::catch::MoveGuard),
     /// Containment after real input.
     RealInput(crate::loan::Permit),
+    /// The guard after a placement, with the placement's own authority. A
+    /// real input gesture on the window takes over from it.
+    Guard {
+        auth: Option<Box<Self>>,
+        gestures: GestureMark,
+    },
 }
 
 impl MoveAuth {
@@ -68,6 +75,17 @@ impl MoveAuth {
             }
             Self::Launch(guard) => guard(),
             Self::RealInput(permit) => permit.holds(),
+            Self::Guard { auth, gestures } => {
+                auth.as_ref().is_none_or(|auth| auth.allowed_now(window)) && !gestures.superseded()
+            }
+        }
+    }
+
+    const fn gestures(&self) -> Option<&GestureMark> {
+        match self {
+            Self::RealInput(permit) => Some(permit.gestures()),
+            Self::Guard { gestures, .. } => Some(gestures),
+            _ => None,
         }
     }
 }
@@ -162,6 +180,9 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
         .map(|((_, lt), ser)| (lt, ser));
     let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(id, mtm));
     let reopen_spec = reopen_check.resolve_initial(target).spec();
+    let gestures = move_auth.as_ref().and_then(MoveAuth::gestures).cloned();
+    let superseded = move || gestures.as_ref().is_some_and(GestureMark::superseded);
+    let write_superseded = superseded.clone();
     let placed = cx
         .background_executor()
         .spawn(async move {
@@ -173,6 +194,7 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
                 let fast_state_ok = || {
                     live_flag.load(std::sync::atomic::Ordering::Acquire)
                         && !forwarder.agent_stopped()
+                        && !write_superseded()
                         && seq_guard
                             .as_ref()
                             .is_none_or(|(a, s)| a.load(std::sync::atomic::Ordering::Acquire) == *s)
@@ -234,6 +256,7 @@ pub(in crate::control::agent) async fn place_once_for_lifetime(
         })
         .await;
     if placed.is_err()
+        && !superseded()
         && let Some((tok, from_src, _)) = reopen_spec
         && off(cx, move || reopened_user_took_for(target, Some(tok))).await
     {

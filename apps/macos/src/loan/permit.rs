@@ -6,7 +6,8 @@ use crate::mac::real_input::UserStill;
 use crate::mac::{activity, real_input};
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Weak};
 
 /// Leave to put a window back after real input: only while the user has
 /// touched nothing, no Takeover began or ended, and no newer gesture went to
@@ -16,18 +17,18 @@ pub(crate) struct Permit {
     still: UserStill,
     forwarder: Forwarder,
     takeover_epoch: u64,
-    latest: Arc<Latest>,
+    gestures: GestureMark,
 }
 
 impl Permit {
     /// `still` is captured before the first real input event. Ends the
-    /// permit of any earlier gesture on `window`.
-    pub(super) fn begin(still: UserStill, stage: &Stage, window: u32, request: u64) -> Self {
+    /// watch of any earlier gesture on `window` or placement of it.
+    pub(super) fn begin(still: UserStill, stage: &Stage, window: u32) -> Self {
         Self {
             still,
             forwarder: stage.forwarder.clone(),
             takeover_epoch: stage.takeover_epoch,
-            latest: Arc::new(Latest::begin(window, request)),
+            gestures: GestureMark::begin(window),
         }
     }
 
@@ -43,7 +44,7 @@ impl Permit {
     /// The blocking check for the user's touch comes first, so a Takeover or
     /// a newer gesture during it still ends the permit.
     fn holds_with(&self, untouched: impl FnOnce() -> bool) -> bool {
-        untouched() && !self.taken_over() && !self.superseded()
+        untouched() && !self.taken_over() && !self.gestures.superseded()
     }
 
     /// Whether a Takeover is on, or one came and went since `begin`.
@@ -51,42 +52,57 @@ impl Permit {
         self.forwarder.agent_stopped() || self.forwarder.takeover_epoch() != self.takeover_epoch
     }
 
-    pub(crate) fn superseded(&self) -> bool {
-        !self.latest.holds()
+    pub(crate) const fn gestures(&self) -> &GestureMark {
+        &self.gestures
     }
 }
 
-/// The newest gesture on each window.
-static LATEST: Mutex<BTreeMap<u32, u64>> = Mutex::new(BTreeMap::new());
+/// How many gestures each watched window has had. A count lives as long as a
+/// mark of it, so one that has moved on never returns to an old value.
+static COUNTS: Mutex<BTreeMap<u32, Weak<AtomicU64>>> = Mutex::new(BTreeMap::new());
 
-struct Latest {
-    window: u32,
-    request: u64,
+/// A watch's place in the line of real input gestures on its window. A later
+/// gesture takes over from every earlier watch, of a placement or a gesture.
+#[derive(Clone)]
+pub(crate) struct GestureMark {
+    count: Arc<AtomicU64>,
+    seen: u64,
 }
 
-impl Latest {
-    fn begin(window: u32, request: u64) -> Self {
-        LATEST.lock().insert(window, request);
-        Self { window, request }
+impl GestureMark {
+    /// The mark of a watch that no gesture began, such as a placement's.
+    pub(crate) fn now(window: u32) -> Self {
+        let count = Self::count(window);
+        let seen = count.load(Ordering::SeqCst);
+        Self { count, seen }
     }
 
-    fn holds(&self) -> bool {
-        LATEST.lock().get(&self.window) == Some(&self.request)
+    fn begin(window: u32) -> Self {
+        let count = Self::count(window);
+        let seen = count.fetch_add(1, Ordering::SeqCst) + 1;
+        Self { count, seen }
     }
-}
 
-impl Drop for Latest {
-    fn drop(&mut self) {
-        let mut latest = LATEST.lock();
-        if latest.get(&self.window) == Some(&self.request) {
-            latest.remove(&self.window);
+    fn count(window: u32) -> Arc<AtomicU64> {
+        let mut counts = COUNTS.lock();
+        counts.retain(|_, count| count.strong_count() > 0);
+        if let Some(count) = counts.get(&window).and_then(Weak::upgrade) {
+            return count;
         }
+        let count = Arc::default();
+        counts.insert(window, Arc::downgrade(&count));
+        count
+    }
+
+    /// Whether a gesture on the window began after this mark.
+    pub(crate) fn superseded(&self) -> bool {
+        self.count.load(Ordering::SeqCst) != self.seen
     }
 }
 
 #[cfg(test)]
 impl Permit {
-    pub(crate) fn for_test(forwarder: Forwarder, window: u32, request: u64) -> Self {
+    pub(crate) fn for_test(forwarder: Forwarder, window: u32) -> Self {
         let stage = Stage {
             display: 7,
             lifetime: (crate::model::DisplayKind::Virtual, 1),
@@ -94,7 +110,7 @@ impl Permit {
             takeover_epoch: forwarder.takeover_epoch(),
             forwarder,
         };
-        Self::begin(UserStill::capture(), &stage, window, request)
+        Self::begin(UserStill::capture(), &stage, window)
     }
 }
 
@@ -114,27 +130,29 @@ mod tests {
     #[test]
     fn a_newer_gesture_ends_the_older_permit_and_outlives_its_drop() {
         let forwarder = Forwarder::for_display(701);
-        let older = Permit::for_test(forwarder.clone(), 701_001, 1);
+        let older = Permit::for_test(forwarder.clone(), 701_001);
         let writing = older.clone();
-        let other = Permit::for_test(forwarder.clone(), 701_002, 1);
+        let other = Permit::for_test(forwarder.clone(), 701_002);
         assert!(writing.holds_with(|| true));
-        let newer = Permit::for_test(forwarder, 701_001, 2);
+        let newer = Permit::for_test(forwarder, 701_001);
         assert!(!writing.holds_with(|| true), "the write in flight stops");
         assert!(newer.holds_with(|| true));
         assert!(other.holds_with(|| true));
         drop((older, writing));
         assert!(newer.holds_with(|| true));
         drop(newer);
-        assert!(!LATEST.lock().contains_key(&701_001));
+        drop(GestureMark::now(701_001));
+        GestureMark::now(701_002);
+        assert!(!COUNTS.lock().contains_key(&701_001));
     }
 
     #[test]
     fn a_gesture_that_begins_during_the_touch_check_ends_the_older_permit() {
         let forwarder = Forwarder::for_display(701);
-        let older = Permit::for_test(forwarder.clone(), 701_003, 1);
+        let older = Permit::for_test(forwarder.clone(), 701_003);
         let mut newer = None;
         assert!(!older.holds_with(|| {
-            newer = Some(Permit::for_test(forwarder, 701_003, 2));
+            newer = Some(Permit::for_test(forwarder, 701_003));
             true
         }));
         assert!(newer.is_some_and(|newer| newer.holds_with(|| true)));
@@ -143,20 +161,20 @@ mod tests {
     #[test]
     fn a_takeover_that_already_ended_ends_the_permit() {
         let forwarder = Forwarder::for_display(701);
-        let permit = Permit::for_test(forwarder.clone(), 701_004, 1);
+        let permit = Permit::for_test(forwarder.clone(), 701_004);
         assert!(permit.holds_with(|| true));
         takeover_comes_and_goes(&forwarder);
         assert!(!forwarder.agent_stopped(), "the Takeover is over");
         assert!(permit.taken_over());
         assert!(!permit.holds_with(|| true));
-        let next = Permit::for_test(forwarder, 701_004, 2);
+        let next = Permit::for_test(forwarder, 701_004);
         assert!(next.holds_with(|| true), "a later gesture starts afresh");
     }
 
     #[test]
     fn a_takeover_during_the_touch_check_ends_the_permit() {
         let forwarder = Forwarder::for_display(701);
-        let permit = Permit::for_test(forwarder.clone(), 701_005, 1);
+        let permit = Permit::for_test(forwarder.clone(), 701_005);
         assert!(!permit.holds_with(|| {
             takeover_comes_and_goes(&forwarder);
             true
@@ -166,7 +184,7 @@ mod tests {
     #[test]
     fn a_window_never_goes_back_after_real_input_the_observer_did_not_watch() {
         assert_eq!(real_input::observer_token(), None);
-        let permit = Permit::for_test(Forwarder::for_display(701), 701_006, 1);
+        let permit = Permit::for_test(Forwarder::for_display(701), 701_006);
         assert!(!permit.holds());
     }
 }

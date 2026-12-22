@@ -52,7 +52,7 @@ impl Baseline {
     /// Read it before the first real input event. None for direct input,
     /// which works on the user's own windows, and for a display that ended.
     /// Blocking.
-    pub(crate) fn read(request: u64, stage: Option<&Stage>, plan: &Plan) -> Option<Self> {
+    pub(crate) fn read(stage: Option<&Stage>, plan: &Plan) -> Option<Self> {
         let stage = stage?;
         let targets = gesture_windows(plan)?;
         let still = UserStill::capture();
@@ -64,7 +64,7 @@ impl Baseline {
                 target,
                 before: Location::read(target),
                 record,
-                permit: Permit::begin(still, stage, target.window_id, request),
+                permit: Permit::begin(still, stage, target.window_id),
             })
             .collect();
         Some(Self {
