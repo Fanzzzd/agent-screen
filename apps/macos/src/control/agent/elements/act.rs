@@ -84,6 +84,25 @@ async fn resolve_click<T>(
     }
 }
 
+#[test]
+fn a_press_the_app_refused_leaves_its_element_fit_for_the_queue() {
+    use crate::numbers::{Stale, Traffic};
+    use objc2_application_services::AXError;
+
+    let after = |answer| {
+        let (mut numbers, asked) = ax::chat_field(&Traffic::default());
+        let ran = counted(answer, || numbers.sent(Sent::Navigate));
+        (ran, asked.stamp().still())
+    };
+    for unsent in [None, Some(ax::Action::NotTaken)] {
+        assert_eq!(after(unsent), (false, Ok(())));
+    }
+    let unsure = ax::Action::Unsure(AXError::CannotComplete);
+    for sent in [ax::Action::Done, unsure] {
+        assert_eq!(after(Some(sent)), (true, Err(Stale::Input)));
+    }
+}
+
 /// One action on an accessibility element. AX actions reach background apps
 /// without focusing them; clicks go through the input forwarder at the
 /// element's center.
@@ -149,6 +168,7 @@ pub(in crate::control::agent) async fn act(
                 secure: false,
                 started: Instant::now(),
                 ran: false,
+                left: false,
                 core,
                 element,
                 window,
@@ -159,7 +179,7 @@ pub(in crate::control::agent) async fn act(
                 cx,
             };
             let set = crate::control::values::set_value(&mut access, id, &value).await;
-            let ran = access.ran;
+            let ran = access.ran && !access.left;
             act.edited(ran, cx).await;
             gate.check()?;
             note = set?;
@@ -181,10 +201,6 @@ pub(in crate::control::agent) async fn act(
         }
         "scroll_into_view" => {
             let scrolled = act.perform("AXScrollToVisible", cx).await;
-            gate.check()?;
-            if !matches!(scrolled, Ok(false)) {
-                act.sent(cx);
-            }
             if !scrolled? {
                 return Err(ControlError::failed("the element cannot scroll into view"));
             }
@@ -245,6 +261,8 @@ impl Act<'_> {
         });
     }
 
+    /// Whether the app took the action, or may have. Only then it counts as
+    /// sent.
     async fn perform(&self, name: &'static str, cx: &mut AsyncApp) -> Result<bool, ControlError> {
         if self.gate.taken() {
             return Err(self.stopped_before());
@@ -256,20 +274,20 @@ impl Act<'_> {
         let pid = self.window.pid;
         let opens_menu = self.opens_menu;
         let item = ax::Sendable(self.element.clone());
-        let done = off(cx, move || {
+        let answer = off(cx, move || {
             if gate.taken() {
-                return false;
+                return None;
             }
-            ax::try_action_if(item.get(), name, || {
+            ax::action_result_if(item.get(), name, || {
                 let open = gate.open();
                 if opens_menu && open {
                     crate::mac::menu_guard::before_menu(pid);
                 }
                 open && !gate.taken()
             })
-            .unwrap_or(false)
         })
         .await;
+        let done = counted(answer, || self.sent(cx));
         self.gate.check()?;
         if self.gate.taken() {
             return Err(if done {
@@ -380,16 +398,10 @@ impl Act<'_> {
         };
         match element_press(listed, front, user_window, at) {
             ElementPress::Ax => {
-                // A press the app didn't confirm may have run too, but the
-                // click that stands in for it needs the element as it was.
-                let performed = self.perform("AXPress", cx).await;
-                self.gate.check()?;
-                let pressed = match performed {
-                    Ok(false) => self.click(Button::Left, 1, cx).await,
-                    pressed => pressed.map(|_| ()),
-                };
-                self.sent(cx);
-                pressed.map(|()| None)
+                if !self.perform("AXPress", cx).await? {
+                    self.click(Button::Left, 1, cx).await?;
+                }
+                Ok(None)
             }
             ElementPress::PostedClick => {
                 self.click(Button::Left, 1, cx).await?;
@@ -472,6 +484,17 @@ impl Act<'_> {
             ))
         })
     }
+}
+
+/// Whether an accessibility action ran, or may have, which `sent` then
+/// counts. A click that stands in for one the element didn't take counts
+/// for itself, and may never go out.
+fn counted(answer: Option<ax::Action>, sent: impl FnOnce()) -> bool {
+    let ran = matches!(answer, Some(ax::Action::Done | ax::Action::Unsure(_)));
+    if ran {
+        sent();
+    }
+    ran
 }
 
 /// The window an element is in, and its host process. Falls back to the

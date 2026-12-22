@@ -2,6 +2,28 @@
 
 #[cfg(not(test))]
 use crate::prelude::*;
+use alloc::sync::Arc;
+use once_cell::race::OnceBox;
+
+/// The plain title of one view of a window. Every stamp of the view shares
+/// it, so the first title any of them reads holds for all.
+#[derive(Clone, Debug, Default)]
+pub(super) struct Title(Arc<OnceBox<String>>);
+
+impl Title {
+    pub(super) fn of(title: &str) -> Self {
+        let known = Self::default();
+        known.names(title);
+        known
+    }
+
+    /// Whether a window titled `now` can show the view. The first title
+    /// read names it.
+    pub(super) fn names(&self, now: &str) -> bool {
+        let now = plain(now);
+        *self.0.get_or_init(|| Box::new(now.clone())) == now
+    }
+}
 
 /// `title` without unread badges, clocks, percentages, spinners and
 /// unsaved marks. Every other symbol is part of a name.
@@ -59,12 +81,13 @@ fn status(word: &str) -> bool {
         })
 }
 
-/// Direction marks, joiners and variation selectors, which apps wrap
-/// names in.
+/// Direction marks, zero-width spaces and variation selectors, which apps
+/// wrap names in. The joiners U+200C and U+200D are part of a name's
+/// spelling, as in an emoji made of several.
 pub(super) fn invisible(c: char) -> bool {
     matches!(
         c,
-        '\u{200B}'..='\u{200F}'
+        '\u{200B}' | '\u{200E}' | '\u{200F}'
             | '\u{202A}'..='\u{202E}'
             | '\u{2060}'..='\u{2069}'
             | '\u{FE0E}'
@@ -142,6 +165,7 @@ mod tests {
             ("Project (3)", "Project (4)"),
             ("Team 🎉", "Team 🚀"),
             ("Team ❤️", "Team ⭐"),
+            ("Team 👩\u{200D}💻", "Team 👩💻"),
             ("★", "☆"),
             ("Team ★", "Team ☆"),
             ("Team ★", "Team"),

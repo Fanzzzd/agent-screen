@@ -6,7 +6,7 @@ use crate::core::Core;
 use crate::mac::ax::{self, Unfit};
 use crate::mac::input::{Admit, Forwarder};
 use crate::model::{DisplayId, WindowTarget};
-use crate::numbers::{Delivery, Live, Numbers, Sent, Stale, Traffic};
+use crate::numbers::{Delivery, Numbers, Sent, Stale, Traffic};
 use gpui::{AsyncApp, Entity};
 use parking_lot::Mutex;
 use std::sync::Arc;
@@ -92,6 +92,8 @@ pub(in crate::control::agent) struct Gate {
     /// From the look that let navigating input out until the call is over.
     going: Arc<Mutex<Option<Delivery>>>,
     refused: Arc<Mutex<Option<ControlError>>>,
+    /// The element as the action's own edit left it.
+    edited: Arc<Mutex<Option<ax::Named>>>,
 }
 
 impl Gate {
@@ -114,6 +116,7 @@ impl Gate {
             traffic,
             going: Arc::default(),
             refused: Arc::default(),
+            edited: Arc::default(),
         }
     }
 
@@ -168,18 +171,33 @@ impl Gate {
         open
     }
 
-    /// Whether the edit that already went in may be confirmed: its own
-    /// change of the window's title doesn't count.
+    /// The app just took the action's edit: the window's title right after
+    /// it is the edit's own, and any later one another view's. Asks the app.
+    pub(in crate::control::agent) fn wrote(&self) {
+        self.wrote_in(&self.found());
+    }
+
+    fn wrote_in(&self, found: &ax::Belongs) {
+        if let ax::Belongs::Here(live) = found {
+            let named = self.named.clone().edited(live.title.as_deref());
+            *self.edited.lock() = Some(named);
+        }
+    }
+
+    /// Whether the edit that went in may be confirmed now: the element
+    /// still shows the view it was in right after. Asks the app.
     pub(in crate::control::agent) fn still_edits(&self) -> bool {
-        let looked = ax::belongs(self.named.element(), self.named.window(), true);
-        let ax::Belongs::Here(live) = looked else {
-            return false;
-        };
-        let live = Live {
-            title: None,
-            ..live
-        };
-        !self.taken() && self.named.judge(ax::Belongs::Here(live)).is_ok()
+        self.still_edits_in(self.found())
+    }
+
+    fn still_edits_in(&self, found: ax::Belongs) -> bool {
+        let edited = self.edited.lock().clone();
+        let named = edited.as_ref().unwrap_or(&self.named);
+        named.judge(found).is_ok() && !self.taken()
+    }
+
+    fn found(&self) -> ax::Belongs {
+        ax::belongs(self.named.element(), self.named.window(), true)
     }
 
     pub(in crate::control::agent) fn admit(&self) -> Admit {
@@ -362,6 +380,30 @@ mod tests {
         }));
         drop(press);
         assert_eq!(other.stamp().still(), Ok(()));
+    }
+
+    #[test]
+    fn an_edit_is_confirmed_only_under_the_title_it_left() {
+        let titled = |title: &str| {
+            let ax::Belongs::Here(live) = ax::chat_field_here() else {
+                unreachable!()
+            };
+            ax::Belongs::Here(crate::numbers::Live {
+                title: Some(title.into()),
+                ..live
+            })
+        };
+        let (_numbers, gate) = gate(88, "set_value");
+        assert!(gate.still_edits_in(titled("Alice")));
+        assert!(!gate.still_edits_in(titled("Bob")));
+        // The write set the title itself; a chat picked while its value
+        // settled sets another.
+        gate.wrote_in(&titled("Alice (draft)"));
+        assert!(gate.still_edits_in(titled("Alice (draft)")));
+        assert!(!gate.still_edits_in(titled("Bob")));
+        assert!(!gate.still_edits_in(ax::Belongs::Unanswered));
+        gate.wrote_in(&ax::Belongs::Unanswered);
+        assert!(!gate.still_edits_in(titled("Bob")));
     }
 
     #[test]

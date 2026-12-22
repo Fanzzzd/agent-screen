@@ -21,6 +21,8 @@ pub(in crate::control::agent) struct AxValues<'a> {
     pub(super) started: Instant,
     /// Whether any of the edit reached the app, or may have.
     pub(super) ran: bool,
+    /// Whether the element may show another view since the edit.
+    pub(super) left: bool,
     pub(super) core: &'a Entity<Core>,
     pub(super) element: &'a ax::Element,
     pub(super) window: WindowTarget,
@@ -222,7 +224,10 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
                 &objc2_core_foundation::CFString::from_str(&value),
                 || gate.open(),
             ) {
-                Some(ax::Action::Done) => Set::Sent,
+                Some(ax::Action::Done) => {
+                    gate.wrote();
+                    Set::Sent
+                }
                 Some(ax::Action::NotTaken) => Set::Refused,
                 Some(ax::Action::Unsure(_)) => Set::Uncertain,
                 None => Set::Stopped,
@@ -284,7 +289,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
         use crate::control::values::Confirm;
         let item = ax::Sendable(self.element.clone());
         let gate = self.gate.clone();
-        off(self.cx, move || {
+        let confirm = off(self.cx, move || {
             if gate.taken() {
                 return Confirm::Stopped;
             }
@@ -298,7 +303,9 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
                 None => Confirm::OtherView,
             }
         })
-        .await
+        .await;
+        self.left = confirm == Confirm::OtherView;
+        confirm
     }
 
     async fn pause(&mut self, duration: Duration) {

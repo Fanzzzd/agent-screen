@@ -467,6 +467,52 @@ fn a_title_first_read_after_the_element_names_its_view() {
     assert_eq!(stale(&mut numbers, "Bob"), all(&[MENU], Stale::View));
 }
 
+/// A chat read while its window's title couldn't be.
+fn untitled() -> Numbers<usize> {
+    let mut numbers = Numbers::default();
+    numbers.refresh((0..CHAT.len()).collect(), true);
+    numbers.saw(&shown(), None, numbers.epoch());
+    numbers
+}
+
+#[test]
+fn the_first_title_read_holds_for_an_action_that_waits() {
+    // Read by the call's own check, by the action's own look, or by a
+    // later read whose stamps replace the action's.
+    let learn: [fn(&mut Numbers<usize>, &Stamp); 3] = [
+        |numbers, _| assert_eq!(stale(numbers, "Alice"), []),
+        |_, asked| assert_eq!(asked.check(&live(INPUT, "Alice")), Ok(())),
+        |numbers, _| read(numbers, "Alice"),
+    ];
+    for learn in learn {
+        let mut numbers = untitled();
+        let asked = stamp(&numbers, INPUT);
+        learn(&mut numbers, &asked);
+        assert_eq!(asked.check(&live(INPUT, "Bob")), Err(Stale::View));
+        assert_eq!(asked.check(&live(INPUT, "(1) Alice")), Ok(()));
+        assert_eq!(stale(&mut numbers, "Bob"), all(&[MENU], Stale::View));
+    }
+}
+
+#[test]
+fn an_action_goes_on_only_under_the_title_its_own_edit_left() {
+    let mut numbers = chat();
+    let asked = stamp(&numbers, INPUT);
+    let after = asked.clone().edited(Some("Alice (draft)"));
+    assert_eq!(after.check(&live(INPUT, "Alice (draft)")), Ok(()));
+    assert_eq!(after.check(&live(INPUT, "Bob")), Err(Stale::View));
+    // Another action that waits hears of the edit's title as of any other.
+    let retitled = asked.check(&live(INPUT, "Alice (draft)"));
+    assert_eq!(retitled, Err(Stale::View));
+    // A title the app didn't give after the edit leaves the one before.
+    let unread = asked.edited(None);
+    assert_eq!(unread.check(&live(INPUT, "Alice")), Ok(()));
+    assert_eq!(unread.check(&live(INPUT, "Bob")), Err(Stale::View));
+    numbers.sent(Sent::Navigate);
+    let navigated = after.check(&live(INPUT, "Alice (draft)"));
+    assert_eq!(navigated, Err(Stale::Input));
+}
+
 #[test]
 fn an_action_sends_what_its_input_can_do() {
     let button = face("AXButton", "Send");

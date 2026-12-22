@@ -19,6 +19,7 @@ use alloc::sync::Arc;
 use core::hash::Hash;
 use core::sync::atomic::{AtomicU64, Ordering::SeqCst};
 use rustc_hash::FxHashMap;
+use title::Title;
 
 /// What tells an element apart from another view's element in the same
 /// accessibility handle.
@@ -233,8 +234,7 @@ impl Clock {
 pub struct Stamp {
     face: Face,
     frame: Option<Rect>,
-    /// The window's plain title then.
-    title: Option<String>,
+    title: Title,
     view: u64,
     at: u64,
     kept: Option<Kept>,
@@ -262,6 +262,16 @@ impl Stamp {
         Self { own: 1, ..self }
     }
 
+    /// The stamp once its action's own edit went in, which left the window
+    /// titled `title`. An unknown title is no title of the edit's.
+    #[must_use]
+    pub fn edited(self, title: Option<&str>) -> Self {
+        Self {
+            title: title.map_or(self.title, Title::of),
+            ..self
+        }
+    }
+
     /// Whether `now` still is what the agent saw, with no input since that
     /// may have changed the view.
     pub fn check(&self, now: &Live) -> Result<(), Stale> {
@@ -274,8 +284,8 @@ impl Stamp {
     }
 
     fn compare(&self, face: &Face, title: Option<&str>) -> Result<(), Stale> {
-        let retitled = self.view != self.clock.view.load(SeqCst)
-            || matches!((&self.title, title), (Some(seen), Some(now)) if *seen != title::plain(now));
+        let retitled = title.is_some_and(|now| !self.title.names(now))
+            || self.view != self.clock.view.load(SeqCst);
         if self.at < self.clock.left.load(SeqCst) || (retitled && !self.face.in_menu()) {
             return Err(Stale::View);
         }
@@ -299,8 +309,8 @@ pub struct Numbers<E> {
     elements: FxHashMap<usize, E>,
     next: usize,
     seen: FxHashMap<usize, Stamp>,
-    /// The window's plain title, as last read.
-    title: Option<String>,
+    /// As last read.
+    title: Title,
     clock: Arc<Clock>,
 }
 
@@ -318,7 +328,7 @@ impl<E> Default for Numbers<E> {
             elements: FxHashMap::default(),
             next: 0,
             seen: FxHashMap::default(),
-            title: None,
+            title: Title::default(),
             clock: Arc::default(),
         }
     }
@@ -479,29 +489,22 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
     /// The agent edited an element, which may have changed the title its
     /// window shows for the same view.
     pub fn edited(&mut self, title: Option<&str>) {
-        let Some(title) = title.map(title::plain) else {
+        let Some(title) = title.filter(|now| !self.title.names(now)) else {
             return;
         };
+        self.title = Title::of(title);
         let view = self.clock.view.load(SeqCst);
         for seen in self.seen.values_mut().filter(|seen| seen.view == view) {
-            seen.title = Some(title.clone());
+            seen.title = self.title.clone();
         }
-        self.title = Some(title);
     }
 
     /// A title that changes back still showed another view in between.
     fn retitle(&mut self, title: Option<&str>) {
-        let Some(title) = title.map(title::plain) else {
-            return;
-        };
-        if self.title.as_ref() == Some(&title) {
-            return;
-        }
-        // The first title read names the view already seen.
-        if self.title.is_some() {
+        if let Some(title) = title.filter(|now| !self.title.names(now)) {
             self.clock.view.fetch_add(1, SeqCst);
+            self.title = Title::of(title);
         }
-        self.title = Some(title);
     }
 
     fn fresh(&mut self) -> usize {

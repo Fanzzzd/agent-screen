@@ -71,6 +71,15 @@ impl Named {
         }
     }
 
+    /// For what is left of its action, once its own edit went in and left
+    /// the window titled `title`.
+    pub(crate) fn edited(self, title: Option<&str>) -> Self {
+        Self {
+            stamp: self.stamp.edited(title),
+            ..self
+        }
+    }
+
     /// How the element looks now, if it still is what the agent saw, and
     /// is still at `at` for a click there. Asks the app, so it belongs off
     /// the main thread, right before the input goes out.
