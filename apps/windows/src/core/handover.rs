@@ -6,7 +6,7 @@ use super::{
     CoreError, DisplayRegistry, ManagedDisplay, WindowsCore, ensure_isolated_virtual_display,
 };
 use crate::win::ccd::{ActiveDisplay, ScreenRect, find_by_target};
-use crate::win::windows::{Returned, WindowInfo, window_belongs_to_display};
+use crate::win::windows::{Placement, WindowInfo, window_belongs_to_display};
 use parking_lot::{Mutex, RwLockWriteGuard};
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
@@ -79,25 +79,28 @@ impl WindowsCore {
             .backend
             .list_windows()
             .map_err(|e| CoreError::failed(e.to_string()))?;
+        let handed: HashSet<u64> = {
+            let reg = self.registry.lock();
+            let given = reg.displays.values().flat_map(|d| d.handovers.keys());
+            given.copied().collect()
+        };
         windows.retain(|w| {
-            if !w.visible
-                || w.minimized
-                || w.cloaked
-                || w.pid == 0
-                || w.pid == std::process::id()
-                || w.title.trim().is_empty()
-            {
+            let named = !w.title.trim().is_empty();
+            if !w.visible || w.minimized || w.cloaked || w.pid == 0 || w.pid == std::process::id() {
                 return false;
             }
             match direction {
                 Transfer::Give => {
-                    users
-                        .iter()
-                        .any(|s| window_belongs_to_display(w.bounds, s.bounds))
+                    named
+                        && users
+                            .iter()
+                            .any(|s| window_belongs_to_display(w.bounds, s.bounds))
                         && self.check_target_policy(w.pid).is_ok_and(|p| !p.protected)
                 }
                 Transfer::TakeBack => {
-                    window_belongs_to_display(w.bounds, bounds)
+                    // An app may clear the title of a window it was given with.
+                    (named || handed.contains(&w.hwnd))
+                        && window_belongs_to_display(w.bounds, bounds)
                         && matches!(self.backend.is_process_elevated(w.pid), Ok(false))
                 }
             }
@@ -167,7 +170,8 @@ impl WindowsCore {
         };
         *revision = revision.wrapping_add(1);
         self.elements.lock().retire_windows([w.hwnd]);
-        self.backend
+        let placed = self
+            .backend
             .place_window_no_activate(w.hwnd, target)
             .map_err(|e| CoreError::failed(e.to_string()))?;
         if direction == Transfer::Give {
@@ -188,6 +192,12 @@ impl WindowsCore {
                     bounds: w.bounds,
                 },
             );
+        }
+        if placed == Placement::Queued {
+            self.leave_to_user(id, direction, &w, target);
+            return Err(CoreError::failed(
+                "the app stopped responding; its window goes to the user once it answers",
+            ));
         }
         let moved = self
             .backend
@@ -239,6 +249,28 @@ impl WindowsCore {
             self.revoke_display_input(id);
         }
         Ok(())
+    }
+
+    /// Keep agents off a window whose app hung during its move, until it is with the user.
+    fn leave_to_user(&self, id: u64, direction: Transfer, w: &WindowInfo, target: ScreenRect) {
+        let bounds = match direction {
+            Transfer::Give => {
+                // Moves run in order, so this one undoes the one that is still waiting.
+                self.backend.return_window(w.hwnd, w.bounds).ok();
+                w.bounds
+            }
+            Transfer::TakeBack => target,
+        };
+        let home = Home {
+            pid: w.pid,
+            class_name: w.class_name.clone(),
+            bounds,
+        };
+        self.registry.lock().returning.insert(w.hwnd, home);
+        withdraw_input_to(&self.queue_state, &[w.hwnd]);
+        if direction == Transfer::TakeBack {
+            self.revoke_display_input(id);
+        }
     }
 
     /// Lock window placement. `interrupt` runs until running agent input, such as a
@@ -351,12 +383,12 @@ pub(super) fn return_windows(
             }
         };
         match backend.return_window(w.hwnd, target) {
-            Ok(Returned::Queued) => {
+            Ok(Placement::Queued) => {
                 registry.lock().returning.insert(*hwnd, home.clone());
                 queued.push(*hwnd);
             }
-            Ok(Returned::Placed) if away().is_none() => settled.push(*hwnd),
-            Ok(Returned::Placed) => {
+            Ok(Placement::Done) if away().is_none() => settled.push(*hwnd),
+            Ok(Placement::Done) => {
                 result = Err(CoreError::failed("window rejected placement"));
             }
             Err(err) => result = Err(CoreError::failed(err.to_string())),

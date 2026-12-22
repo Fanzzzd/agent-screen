@@ -58,7 +58,11 @@ pub(super) fn choices(windows: Vec<(WindowInfo, String)>) -> Vec<Choice> {
         .into_iter()
         .zip(details)
         .map(|((window, _), detail)| Choice {
-            title: window.title.clone(),
+            title: if window.title.trim().is_empty() {
+                t("Untitled window", "无标题窗口").into()
+            } else {
+                window.title.clone()
+            },
             window,
             detail,
         })

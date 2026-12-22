@@ -630,6 +630,8 @@ fn windows_that_look_the_same_have_different_choices() {
         (window(4, "Untitled", full), "paint"),
         (window(5, "Report", full), "notepad"),
     ];
+    let untitled = vec![(window(6, " ", full), "notepad".to_owned())];
+    assert_eq!(super::picker::choices(untitled)[0].title, "Untitled window");
     let list = list.map(|(w, app)| (w, app.to_owned())).to_vec();
     let details: Vec<_> = super::picker::choices(list)
         .into_iter()

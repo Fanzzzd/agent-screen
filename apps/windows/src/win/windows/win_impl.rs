@@ -1,12 +1,14 @@
 //! Win32 window queries, placement and message delivery.
 
 use super::{
-    KeyChord, MouseButton, Returned, WindowError, WindowInfo, is_extended_vk, key_lparam,
+    KeyChord, MouseButton, Placement, WindowError, WindowInfo, is_extended_vk, key_lparam,
     pack_point_lparam,
 };
 use crate::win::ccd::ScreenRect;
 use std::io;
 use std::ptr::null_mut;
+use std::sync::mpsc;
+use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
@@ -20,11 +22,11 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
     SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPlacement,
     SetWindowPos, WINDOWPLACEMENT, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
     WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP,
-    WPF_ASYNCWINDOWPLACEMENT,
 };
 
 const MAPVK_VK_TO_VSC_EX: u32 = 4;
 const RESPONSE_TIMEOUT_MS: u32 = 500;
+const MOVE_TIMEOUT: Duration = Duration::from_secs(1);
 const MK_LBUTTON: usize = 0x0001;
 const MK_RBUTTON: usize = 0x0002;
 const MK_MBUTTON: usize = 0x0010;
@@ -222,8 +224,28 @@ fn responds(hwnd: HWND) -> bool {
     }
 }
 
-fn set_bounds(hwnd: HWND, target: ScreenRect, extra_flags: u32) -> Result<(), WindowError> {
-    let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | extra_flags;
+fn window_rect(hwnd: HWND) -> Option<RECT> {
+    let mut rect = RECT::default();
+    // SAFETY: `GetWindowRect` writes into `rect`.
+    (unsafe { GetWindowRect(hwnd, &raw mut rect) } != 0).then_some(rect)
+}
+
+fn same_rect(a: &RECT, b: &RECT) -> bool {
+    (a.left, a.top, a.right, a.bottom) == (b.left, b.top, b.right, b.bottom)
+}
+
+fn to_rect(bounds: ScreenRect) -> RECT {
+    RECT {
+        left: bounds.x,
+        top: bounds.y,
+        right: bounds.right(),
+        bottom: bounds.bottom(),
+    }
+}
+
+/// Ask for a move. A synchronous one would wait for the app's handlers without a limit.
+fn queue_bounds(hwnd: HWND, target: ScreenRect) -> Result<(), WindowError> {
+    let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | SWP_ASYNCWINDOWPOS;
     // SAFETY: `hwnd` was validated by `IsWindow`; `SWP_NOACTIVATE` prevents focus steal.
     let ok = unsafe {
         SetWindowPos(
@@ -242,15 +264,47 @@ fn set_bounds(hwnd: HWND, target: ScreenRect, extra_flags: u32) -> Result<(), Wi
     Ok(())
 }
 
+/// Wait for a queued move. An app that keeps answering but never `moved` turned it down.
+fn wait_for_move(hwnd: HWND, moved: impl Fn() -> bool) -> Placement {
+    let deadline = Instant::now() + MOVE_TIMEOUT;
+    while !moved() && Instant::now() < deadline {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+    if responds(hwnd) {
+        Placement::Done
+    } else {
+        Placement::Queued
+    }
+}
+
+fn set_bounds(hwnd: HWND, target: ScreenRect) -> Result<Placement, WindowError> {
+    let before = window_rect(hwnd);
+    let wanted = to_rect(target);
+    let arrived = || window_rect(hwnd).is_some_and(|now| same_rect(&now, &wanted));
+    queue_bounds(hwnd, target)?;
+    let placement = wait_for_move(hwnd, || {
+        arrived()
+            || match (before, window_rect(hwnd)) {
+                (Some(before), Some(now)) => !same_rect(&before, &now),
+                _ => true,
+            }
+    });
+    Ok(if arrived() {
+        Placement::Done
+    } else {
+        placement
+    })
+}
+
 pub(super) fn place_window_no_activate(
     raw_hwnd: u64,
     target: ScreenRect,
-) -> Result<(), WindowError> {
+) -> Result<Placement, WindowError> {
     let hwnd = decode_hwnd(raw_hwnd)?;
     if !responds(hwnd) {
         return Err(WindowError::Unresponsive(raw_hwnd));
     }
-    set_bounds(hwnd, target, 0)
+    set_bounds(hwnd, target)
 }
 
 fn apply_placement(
@@ -266,45 +320,49 @@ fn apply_placement(
     Ok(())
 }
 
-pub(super) fn return_window(raw_hwnd: u64, target: ScreenRect) -> Result<Returned, WindowError> {
+/// Apply `shows` in order. A minimized window ignores `WPF_ASYNCWINDOWPLACEMENT`, so a
+/// thread waits for the app instead.
+fn place_on_thread(
+    hwnd: HWND,
+    mut placement: WINDOWPLACEMENT,
+    shows: &'static [i32],
+) -> Result<Placement, WindowError> {
+    let (done, result) = mpsc::channel();
+    let raw = hwnd as usize;
+    std::thread::spawn(move || {
+        let placed = shows
+            .iter()
+            .try_for_each(|show| apply_placement(raw as HWND, &mut placement, *show));
+        done.send(placed).ok();
+    });
+    match result.recv_timeout(MOVE_TIMEOUT) {
+        Ok(placed) => placed.map(|()| Placement::Done),
+        Err(_) => Ok(Placement::Queued),
+    }
+}
+
+pub(super) fn return_window(raw_hwnd: u64, target: ScreenRect) -> Result<Placement, WindowError> {
     let hwnd = decode_hwnd(raw_hwnd)?;
-    let returned = if responds(hwnd) {
-        Returned::Placed
-    } else {
-        Returned::Queued
-    };
     // SAFETY: Standard read-only iconic check.
     if unsafe { IsIconic(hwnd) } == 0 {
-        let flags = if returned == Returned::Placed {
-            0
-        } else {
-            SWP_ASYNCWINDOWPOS
-        };
-        set_bounds(hwnd, target, flags)?;
-        return Ok(returned);
+        if responds(hwnd) {
+            return set_bounds(hwnd, target);
+        }
+        queue_bounds(hwnd, target)?;
+        return Ok(Placement::Queued);
     }
     let mut placement = window_placement(hwnd)?;
-    let normal = RECT {
-        left: target.x,
-        top: target.y,
-        right: target.right(),
-        bottom: target.bottom(),
-    };
+    let normal = to_rect(target);
     let (dx, dy) = workspace_offset(&normal);
     placement.rcNormalPosition = shifted(normal, (-dx, -dy));
-    if returned == Returned::Queued {
-        placement.flags |= WPF_ASYNCWINDOWPLACEMENT;
-    }
     // SAFETY: Standard read-only visibility check.
     if unsafe { IsWindowVisible(hwnd) } == 0 {
-        return apply_placement(hwnd, &mut placement, SW_HIDE).map(|()| returned);
+        return place_on_thread(hwnd, placement, &[SW_HIDE]);
     }
     // Windows ties a minimized window to the monitor it was last shown on. When that
     // monitor goes away, Windows restores the window at its old position there, unless
     // the window was shown elsewhere first.
-    apply_placement(hwnd, &mut placement, SW_SHOWNOACTIVATE)?;
-    apply_placement(hwnd, &mut placement, SW_SHOWMINNOACTIVE)?;
-    Ok(returned)
+    place_on_thread(hwnd, placement, &[SW_SHOWNOACTIVATE, SW_SHOWMINNOACTIVE])
 }
 
 pub(super) fn post_click_screen(

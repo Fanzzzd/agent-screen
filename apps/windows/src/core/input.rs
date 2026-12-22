@@ -4,7 +4,7 @@
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
 use crate::win::capture::CapturedFrame;
 use crate::win::ccd::ScreenRect;
-use crate::win::windows::{WindowInfo, window_belongs_to_display};
+use crate::win::windows::{Placement, WindowInfo, window_belongs_to_display};
 use agent_screen_mcp::protocol::{ListWindowsRequest, PlaceWindowRequest};
 use base64::Engine as _;
 use serde::Deserialize;
@@ -160,9 +160,15 @@ impl WindowsCore {
             }
         }
 
-        self.backend
+        let placed = self
+            .backend
             .place_window_no_activate(hwnd, target)
             .map_err(|e| CoreError::failed(e.to_string()))?;
+        if placed == Placement::Queued {
+            return Err(CoreError::failed(format!(
+                "window {hwnd} stopped responding; it moves once its app answers"
+            )));
+        }
 
         if let Some(d) = self.registry.lock().displays.get_mut(&managed.display_id)
             && d.owner_connection == connection

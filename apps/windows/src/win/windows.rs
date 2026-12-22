@@ -312,14 +312,14 @@ pub fn inspect_window(hwnd: u64) -> Option<WindowInfo> {
 
 /// Whether a window took its new bounds or takes them once it responds.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum Returned {
-    Placed,
+pub enum Placement {
+    Done,
     Queued,
 }
 
 /// Set the bounds `hwnd` shows or restores to, and keep it hidden or minimized.
 /// A window that doesn't respond moves once it does.
-pub fn return_window(hwnd: u64, target: ScreenRect) -> Result<Returned, WindowError> {
+pub fn return_window(hwnd: u64, target: ScreenRect) -> Result<Placement, WindowError> {
     #[cfg(windows)]
     {
         win_impl::return_window(hwnd, target)
@@ -332,7 +332,9 @@ pub fn return_window(hwnd: u64, target: ScreenRect) -> Result<Returned, WindowEr
 }
 
 /// Move and resize `hwnd` to `target` without activating or stealing keyboard focus.
-pub fn place_window_no_activate(hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
+/// A window that doesn't respond stays where it is. One that stops responding during the
+/// move is `Queued`.
+pub fn place_window_no_activate(hwnd: u64, target: ScreenRect) -> Result<Placement, WindowError> {
     #[cfg(windows)]
     {
         win_impl::place_window_no_activate(hwnd, target)

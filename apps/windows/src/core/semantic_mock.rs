@@ -7,7 +7,7 @@ use crate::win::sudovda::{
     VirtualDisplayAddParams, VirtualDisplayWatchdog, WinGuid,
 };
 use crate::win::uia::{UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns};
-use crate::win::windows::{KeyChord, MouseButton, Returned, WindowError, WindowInfo};
+use crate::win::windows::{KeyChord, MouseButton, Placement, WindowError, WindowInfo};
 use agent_screen_model::cursor_guard::GuardLayout;
 use agent_screen_model::user_activity::Hands;
 use parking_lot::Mutex;
@@ -50,6 +50,8 @@ pub(crate) struct SemanticState {
     pub(crate) reject_placement: Option<u64>,
     pub(crate) redirect_placement: Option<ScreenRect>,
     pub(crate) unresponsive: Option<u64>,
+    pub(crate) hangs_on_move: Option<u64>,
+    pub(crate) queued_moves: Vec<ScreenRect>,
     pub(crate) fail_remove: bool,
     pub(crate) list_windows_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) post_text_hook: Option<Arc<dyn Fn() + Send + Sync>>,
@@ -298,17 +300,26 @@ impl HostBackend for SemanticMockBackend {
         Ok(windows)
     }
 
-    fn place_window_no_activate(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
+    fn place_window_no_activate(
+        &self,
+        hwnd: u64,
+        target: ScreenRect,
+    ) -> Result<Placement, WindowError> {
         let mut st = self.state.lock();
         if st.unresponsive == Some(hwnd) {
             return Err(WindowError::Unresponsive(hwnd));
         }
+        if st.hangs_on_move == Some(hwnd) {
+            st.unresponsive = Some(hwnd);
+            st.queued_moves.push(target);
+            return Ok(Placement::Queued);
+        }
         if st.reject_placement == Some(hwnd) {
-            return Ok(());
+            return Ok(Placement::Done);
         }
         if let Some(win) = st.windows.iter_mut().find(|w| w.hwnd == hwnd) {
             win.bounds = target;
-            Ok(())
+            Ok(Placement::Done)
         } else {
             Err(WindowError::InvalidHandle(hwnd))
         }
@@ -319,18 +330,19 @@ impl HostBackend for SemanticMockBackend {
         st.windows.iter().find(|w| w.hwnd == hwnd).cloned()
     }
 
-    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<Returned, WindowError> {
+    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<Placement, WindowError> {
         let mut st = self.state.lock();
         if st.unresponsive == Some(hwnd) {
-            return Ok(Returned::Queued);
+            st.queued_moves.push(target);
+            return Ok(Placement::Queued);
         }
         if st.reject_placement == Some(hwnd) {
-            return Ok(Returned::Placed);
+            return Ok(Placement::Done);
         }
         let redirect = st.redirect_placement;
         let window = st.windows.iter_mut().find(|w| w.hwnd == hwnd);
         window.ok_or(WindowError::InvalidHandle(hwnd))?.bounds = redirect.unwrap_or(target);
-        Ok(Returned::Placed)
+        Ok(Placement::Done)
     }
 
     fn post_click_screen(

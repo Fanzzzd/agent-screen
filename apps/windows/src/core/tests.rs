@@ -6,7 +6,7 @@ use crate::win::sudovda::{
     AdapterLuid, EXPECTED_PROTOCOL, ProtocolVersion, SudoVdaError, VirtualDisplayAddOut,
     VirtualDisplayAddParams, VirtualDisplayWatchdog, WinGuid,
 };
-use crate::win::windows::{KeyChord, MouseButton, Returned, WindowError, WindowInfo};
+use crate::win::windows::{KeyChord, MouseButton, Placement, WindowError, WindowInfo};
 use agent_screen_mcp::protocol::{
     ClickRequest, CreateDisplayRequest, DisplayOnlyRequest, KeyRequest, ListWindowsRequest,
     PlaceWindowRequest, TypeRequest,
@@ -220,18 +220,21 @@ impl HostBackend for MockBackend {
             .find(|w| w.hwnd == hwnd)
     }
 
-    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<Returned, WindowError> {
-        self.place_window_no_activate(hwnd, target)?;
-        Ok(Returned::Placed)
+    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<Placement, WindowError> {
+        self.place_window_no_activate(hwnd, target)
     }
 
-    fn place_window_no_activate(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
+    fn place_window_no_activate(
+        &self,
+        hwnd: u64,
+        target: ScreenRect,
+    ) -> Result<Placement, WindowError> {
         let mut s = self.state.lock();
         s.placed_calls.push((hwnd, target));
         if let Some(w) = s.windows.iter_mut().find(|w| w.hwnd == hwnd) {
             w.bounds = target;
         }
-        Ok(())
+        Ok(Placement::Done)
     }
 
     fn post_click_screen(

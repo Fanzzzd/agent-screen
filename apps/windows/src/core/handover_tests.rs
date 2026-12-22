@@ -683,3 +683,54 @@ fn take_back_accepts_a_window_whose_title_changed_since_the_list_opened() {
             .is_err()
     );
 }
+
+#[test]
+fn take_back_finds_a_window_whose_app_cleared_its_title() {
+    let (backend, core, id) = given_window();
+    let choice = core
+        .transfer_candidates(id, Transfer::TakeBack)
+        .unwrap()
+        .remove(0);
+    backend.state.lock().windows[0].title.clear();
+    let again = core.transfer_candidates(id, Transfer::TakeBack).unwrap();
+    assert_eq!(again.len(), 1);
+    core.transfer_window(id, Transfer::TakeBack, &choice)
+        .unwrap();
+    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+    assert!(
+        core.transfer_candidates(id, Transfer::Give)
+            .unwrap()
+            .is_empty()
+    );
+}
+
+#[test]
+fn a_window_that_hangs_during_take_back_is_out_of_reach_until_it_moves() {
+    let (backend, core, id) = given_window();
+    let choice = core
+        .transfer_candidates(id, Transfer::TakeBack)
+        .unwrap()
+        .remove(0);
+    backend.state.lock().hangs_on_move = Some(choice.hwnd);
+    core.transfer_window(id, Transfer::TakeBack, &choice)
+        .unwrap_err();
+    assert_eq!(backend.state.lock().queued_moves, [HOME]);
+    assert!(core.agent_windows().unwrap().is_empty());
+    assert!(core.dispatch(1, "type", &typed(id, "hi")).is_err());
+    backend.state.lock().windows[0].bounds = HOME;
+    assert_eq!(core.agent_windows().unwrap().len(), 1);
+    core.end_display_from_ui(id).unwrap();
+    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+}
+
+#[test]
+fn a_window_that_hangs_while_it_is_given_goes_back() {
+    let (backend, core, id) = given_window();
+    let hwnd = backend.state.lock().windows[0].hwnd;
+    take_back(&core, id);
+    backend.state.lock().hangs_on_move = Some(hwnd);
+    give(&core, id).unwrap_err();
+    let queued = backend.state.lock().queued_moves.clone();
+    assert_eq!(queued.len(), 2);
+    assert_eq!(queued[1], HOME);
+}
