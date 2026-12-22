@@ -1,19 +1,17 @@
-//! The order the windows of an ended display return in: the apps' own windows
-//! one after the other, and beside them the Open and Save panels of each app,
-//! so no app holds up another's panel (#700).
+//! The order the windows of an ended display return in: each app's own
+//! windows one after the other, then its Open and Save panels, and the apps
+//! beside each other, so none holds up another (#700).
 
-use super::panels::pids;
 use crate::model::WindowTarget;
 use futures::FutureExt as _;
-use futures::channel::oneshot;
-use futures::future::{join, join_all};
-use rustc_hash::FxHashMap;
+use futures::future::join_all;
+use std::cell::{Cell, RefCell};
 
-/// Move each of `windows` in turn, then call `windows_done`. The `panels` of
-/// an app move once the app's last window has, whatever other apps' windows
-/// and panels still do. `move_window` says whether windows can still move,
-/// and `move_panels` gives those of an app that no longer could. Gives all
-/// that didn't move for that.
+/// Move each app's `windows` in turn, and its `panels` once the last of them
+/// has, whatever other apps' still do. `windows_done` runs after the last of
+/// all `windows`. `move_window` says whether windows can still move, and
+/// `move_panels` gives those of an app that no longer could. Gives all that
+/// didn't move for that.
 pub(super) async fn run(
     windows: &[WindowTarget],
     panels: &[WindowTarget],
@@ -21,56 +19,48 @@ pub(super) async fn run(
     windows_done: impl FnOnce(),
     move_panels: impl AsyncFn(Vec<WindowTarget>) -> Vec<WindowTarget>,
 ) -> Vec<WindowTarget> {
-    let mut own_moved = FxHashMap::default();
-    let mut apps = Vec::new();
-    for pid in pids(panels) {
-        let panels: Vec<WindowTarget> = panels.iter().copied().filter(|t| t.pid == pid).collect();
-        let after = windows.iter().any(|t| t.pid == pid).then(|| {
-            let (moved, after) = oneshot::channel();
-            own_moved.insert(pid, moved);
-            after
-        });
-        let move_panels = &move_panels;
-        let app = async move {
-            let none_moves = match after {
-                Some(after) => after.await.is_err(),
-                None => false,
-            };
-            if none_moves {
-                panels
-            } else {
-                move_panels(panels).await
-            }
-        };
-        apps.push(app.boxed_local());
+    let mut pids: Vec<i32> = Vec::new();
+    for target in windows.iter().chain(panels) {
+        if !pids.contains(&target.pid) {
+            pids.push(target.pid);
+        }
     }
-    let own = async move {
+    let of = |targets: &[WindowTarget], pid| -> Vec<WindowTarget> {
+        targets.iter().copied().filter(|t| t.pid == pid).collect()
+    };
+    let moving = Cell::new(pids.len());
+    let windows_done = RefCell::new(Some(windows_done));
+    let app = async |pid: i32| {
         let mut left = Vec::new();
-        for (i, &window) in windows.iter().enumerate() {
-            if !move_window(window).await {
-                left.extend(&windows[i..]);
-                break;
-            }
-            if !windows[i + 1..].iter().any(|t| t.pid == window.pid)
-                && let Some(moved) = own_moved.remove(&window.pid)
-            {
-                moved.send(()).ok();
+        for window in of(windows, pid) {
+            // Once none can move, the app's later ones stay too.
+            if !left.is_empty() || !move_window(window).await {
+                left.push(window);
             }
         }
-        windows_done();
+        moving.set(moving.get() - 1);
+        if moving.get() == 0
+            && let Some(done) = windows_done.take()
+        {
+            done();
+        }
+        let panels = of(panels, pid);
+        if left.is_empty() && !panels.is_empty() {
+            return move_panels(panels).await;
+        }
+        left.extend(panels);
         left
     };
-    let (mut left, panels) = join(own.boxed_local(), join_all(apps)).await;
-    left.extend(panels.into_iter().flatten());
-    left
+    let left = join_all(pids.iter().map(|&pid| app(pid).boxed_local())).await;
+    left.into_iter().flatten().collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use futures::channel::oneshot;
     use futures::executor::LocalPool;
     use futures::task::LocalSpawnExt as _;
-    use std::cell::{Cell, RefCell};
     use std::rc::Rc;
 
     const fn window(pid: i32, window_id: u32) -> WindowTarget {
@@ -83,7 +73,7 @@ mod tests {
     const NOTES_PANELS: [WindowTarget; 2] = [window(60, 201), window(60, 202)];
 
     /// One return of `WINDOWS` and the panels, whose move of `slow` ends when
-    /// `finish` is sent, and that can't go on after `last`.
+    /// `finish` is sent, and whose app of `last` can't go on after that.
     struct Return {
         pool: LocalPool,
         moved: Rc<RefCell<Vec<WindowTarget>>>,
@@ -115,7 +105,10 @@ mod tests {
                         &windows,
                         &panels,
                         async |target| {
-                            if last.is_some_and(|last| moved.borrow().contains(&last)) {
+                            let over = |last: WindowTarget| {
+                                last.pid == target.pid && moved.borrow().contains(&last)
+                            };
+                            if last.is_some_and(over) {
                                 return false;
                             }
                             step(target).await;
@@ -179,24 +172,37 @@ mod tests {
     }
 
     #[test]
-    fn an_apps_panels_wait_for_its_last_window_only() {
-        let mut end = Return::new(PREVIEW[1], None);
-        // Notes is done while Preview's second window still moves.
-        assert_eq!(
-            end.moved(),
-            [PREVIEW[0], NOTES, NOTES_PANELS[0], NOTES_PANELS[1]]
-        );
-        assert!(!end.windows_done.get());
-        assert!(end.finish().is_empty());
-        assert_eq!(end.moved()[4..], [PREVIEW[1], PREVIEWS_PANEL]);
+    fn a_slow_window_blocks_only_its_own_app() {
+        let notes = [NOTES, NOTES_PANELS[0], NOTES_PANELS[1]];
+        for (slow, before) in [(PREVIEW[0], 0), (PREVIEW[1], 1)] {
+            let mut end = Return::new(slow, None);
+            // Notes is done, its panels too, while Preview's window moves.
+            let moved = end.moved();
+            assert!(notes.iter().all(|t| moved.contains(t)));
+            assert_eq!(moved.len(), notes.len() + before);
+            assert!(!end.windows_done.get());
+            assert!(end.left.borrow().is_none());
+            assert!(end.finish().is_empty());
+            assert!(end.windows_done.get());
+            // Preview's own keep their order, the panel last.
+            let mut moved = end.moved();
+            moved.retain(|t| t.pid == PREVIEW[0].pid);
+            assert_eq!(moved, [PREVIEW[0], PREVIEW[1], PREVIEWS_PANEL]);
+        }
     }
 
     #[test]
     fn gives_what_could_not_move_any_more() {
-        // Nothing moves after Notes, whose own panels were on their way.
-        let mut end = Return::new(NOTES_PANELS[0], Some(NOTES));
-        assert!(end.windows_done.get());
+        // Nothing moves after Preview's first window, but Notes' own is on
+        // its way already.
+        let mut end = Return::new(NOTES, Some(PREVIEW[0]));
+        assert_eq!(end.moved(), [PREVIEW[0]]);
+        assert!(!end.windows_done.get());
         assert_eq!(end.finish(), [PREVIEW[1], PREVIEWS_PANEL]);
-        assert_eq!(end.moved().len(), 4);
+        assert!(end.windows_done.get());
+        assert_eq!(
+            end.moved(),
+            [PREVIEW[0], NOTES, NOTES_PANELS[0], NOTES_PANELS[1]]
+        );
     }
 }

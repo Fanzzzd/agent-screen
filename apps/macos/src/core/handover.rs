@@ -1,4 +1,5 @@
 mod by_app;
+pub(crate) mod in_flight;
 mod panels;
 mod park;
 mod plan;
@@ -14,14 +15,17 @@ use crate::numbers::Sent;
 use agent_screen_model::hosted_panel::{self, HostedPanel};
 use agent_screen_model::request::{Answer, Effect, Kind, RequestId, Unanswered};
 use gpui::{AsyncApp, Context, Entity, WeakEntity};
+use in_flight::{Run, owed};
 use panels::PanelReturn;
 use plan::{ReturnPlan, plan_returns};
 use rustc_hash::FxHashMap;
+use scopeguard::ScopeGuard;
+use std::rc::Rc;
 
 impl Core {
     /// The user's windows go home as the agent stops using display `id`
-    /// (#161), one at a time, as `window_access` return sends them, each
-    /// given back right before its move. With the Transit Display's setting
+    /// (#161), an app's one at a time, as `window_access` return sends them,
+    /// each given back right before its move. With the Transit Display's setting
     /// on, they wait there instead (ADR 0031). Only a window still on the
     /// display moves: one that already left, as one its app put back on the
     /// user's screen, stays where the user has it. A window that can't
@@ -236,23 +240,32 @@ impl Core {
         for host in &taken_back {
             self.begin_returning_handover(id, from_lifetime, host.window_id);
         }
+        let run = Run {
+            id,
+            lifetime: from_lifetime,
+            taken_back,
+            targets,
+            ctx: None,
+        };
+        let mut run = owed(run, cx.weak_entity(), &cx.to_async(), Self::interrupted);
         // After this update: sending a window home updates Core too.
         cx.spawn(async move |this, cx| {
             let Some(core) = this.upgrade() else {
                 return;
             };
-            let hosts = [targets.as_slice(), &taken_back].concat();
+            let hosts = [run.targets.as_slice(), &run.taken_back].concat();
             let panels = panels::probe(id, &hosts, found, cx).await;
             // Before any window's return is confirmed, so the end stays
             // `returning` until its panels have gone too (#700).
-            let Ok((targets, panels, wants_transit)) = this.update(cx, |core, _| {
+            let Ok((panels, wants_transit)) = this.update(cx, |core, _| {
                 let (targets, panels) =
-                    core.claim_hosted_panels(id, from_lifetime, &targets, panels);
-                for host in &taken_back {
+                    core.claim_hosted_panels(id, from_lifetime, &run.targets, panels);
+                run.targets = targets;
+                for host in std::mem::take(&mut run.taken_back) {
                     core.end_returning_handover(id, from_lifetime, host.window_id);
                 }
-                let wants = core.wants_transit(id, &targets, &panels);
-                (targets, panels, wants)
+                let wants = core.wants_transit(id, &run.targets, &panels);
+                (panels, wants)
             }) else {
                 return;
             };
@@ -261,16 +274,24 @@ impl Core {
             } else {
                 None
             };
-            let ctx = ReturnCtx {
+            // Kept until the last window that may go there has moved.
+            let arriving = transit.map(|_| {
+                owed((), this.clone(), cx, |core, (), cx| {
+                    core.displays.transit.end_arrival();
+                    core.sweep_ended(cx);
+                })
+            });
+            let ctx = Rc::new(ReturnCtx {
                 id,
                 lifetime: from_lifetime,
                 transit,
                 from_label,
                 panels,
-            };
+            });
+            run.ctx = Some(ctx.clone());
             let unavailable = "window return runner is unavailable";
             let (panels, own): (Vec<WindowTarget>, Vec<WindowTarget>) =
-                targets.iter().partition(|t| ctx.panel(**t).is_some());
+                run.targets.iter().partition(|t| ctx.panel(**t).is_some());
             let app = &*cx;
             let left = by_app::run(
                 &own,
@@ -281,7 +302,8 @@ impl Core {
                     step != TargetStep::RunnerUnavailable
                 },
                 || {
-                    if transit.is_some() {
+                    if let Some(arriving) = arriving {
+                        ScopeGuard::into_inner(arriving);
                         crate::transit::arrived(&core, &mut app.clone());
                     }
                 },
@@ -291,6 +313,7 @@ impl Core {
                 },
             )
             .await;
+            ScopeGuard::into_inner(run);
             this.update(cx, |core, cx| {
                 core.fail_rest(&ctx, &left, unavailable);
                 core.wake_if_end_transaction_settled(id, from_lifetime);
@@ -299,67 +322,6 @@ impl Core {
             .ok();
         })
         .detach();
-    }
-
-    pub(crate) fn begin_returning_handover(
-        &mut self,
-        display: DisplayId,
-        lifetime: u64,
-        window: WindowId,
-    ) {
-        *self
-            .returning_handovers
-            .entry((display, lifetime, window))
-            .or_insert(0) += 1;
-        self.note_launch_window_taken_back(display, lifetime, window);
-    }
-
-    pub(crate) fn end_returning_handover(
-        &mut self,
-        display: DisplayId,
-        lifetime: u64,
-        window: WindowId,
-    ) {
-        let mut finished = false;
-        if let Some(count) = self
-            .returning_handovers
-            .get_mut(&(display, lifetime, window))
-        {
-            if *count <= 1 {
-                self.returning_handovers
-                    .remove(&(display, lifetime, window));
-                finished = true;
-            } else {
-                *count -= 1;
-            }
-        }
-        if finished {
-            self.resolve_concurrent_end_return(display, lifetime, window);
-        }
-    }
-
-    pub(crate) fn is_returning_handover(
-        &self,
-        display: DisplayId,
-        lifetime: u64,
-        window: WindowId,
-    ) -> bool {
-        self.returning_handovers
-            .contains_key(&(display, lifetime, window))
-    }
-
-    pub(crate) fn in_flight_returning_handovers(
-        &self,
-        display: DisplayId,
-        lifetime: u64,
-    ) -> Vec<WindowId> {
-        let mut windows: Vec<WindowId> = self
-            .returning_handovers
-            .keys()
-            .filter_map(|&(d, lt, w)| (d == display && lt == lifetime).then_some(w))
-            .collect();
-        windows.sort_unstable();
-        windows
     }
 
     /// Claim the active Window Request / Auto-wait / Window Turn slot on `id`,
@@ -637,39 +599,11 @@ async fn run_one_handover_return(
     use agent_screen_model::transit::{Dest, ReturnCause, dest};
 
     let (id, from_lifetime, window) = (ctx.id, ctx.lifetime, target.window_id);
-    // Only one still a Handover: the user may have taken it back while an
-    // earlier window moved, and a second give-back would race their move.
-    let Ok(given) = this.update(cx, |core, _| {
-        let same_display = core
-            .displays
-            .get(id)
-            .is_some_and(|d| d.lifetime == from_lifetime);
-        if same_display && core.displays.turn_leaving(id).contains(&window) {
-            core.defer_end_handover(id, window);
-            return None;
-        }
-        let eligible = core
-            .displays
-            .get(id)
-            .is_some_and(|d| d.lifetime == from_lifetime && d.handovers().contains(&target));
-        let given = eligible
-            .then(|| core.displays.give_back(id, target))
-            .flatten();
-        if given.is_some() {
-            core.attempted_end_handovers
-                .insert((id, from_lifetime, window));
-            core.begin_returning_handover(id, from_lifetime, window);
-            core.begin_end_transaction_handover(id, from_lifetime, target);
-        } else {
-            core.reconcile_ineligible_end_handover(id, from_lifetime, window);
-        }
-        given
-    }) else {
+    let Ok(Some((moving, given))) = this.update(cx, |core, _| core.begin_return(ctx, target))
+    else {
         return TargetStep::Done;
     };
-    let Some(given) = given else {
-        return TargetStep::Done;
-    };
+    let mut moving = owed(moving, this.clone(), cx, Core::return_cancelled);
     let home = given.home();
     // Read again for each window: the user may turn the setting off while an
     // earlier one moves (rule 10).
@@ -679,6 +613,7 @@ async fn run_one_handover_return(
     {
         match crate::transit::send(core, to, target, home, &ctx.from_label, cx).await {
             crate::transit::Sent::Waits => {
+                ScopeGuard::into_inner(moving);
                 this.update(cx, |core, _| {
                     core.end_returning_handover(id, from_lifetime, window);
                     core.confirm_end_handover_transit(id, from_lifetime, window, to);
@@ -691,7 +626,9 @@ async fn run_one_handover_return(
             }
             crate::transit::Sent::Home(back) => {
                 let rollback = (*back).clone();
+                moving.given = Some((to, rollback.clone()));
                 let Some(task) = super::hooks::send_home(target, to, Some(*back), cx) else {
+                    ScopeGuard::into_inner(moving);
                     this.update(cx, |core, _| {
                         core.displays.give_back_failed_on(to, rollback);
                         core.end_returning_handover(id, from_lifetime, window);
@@ -700,6 +637,7 @@ async fn run_one_handover_return(
                     return TargetStep::RunnerUnavailable;
                 };
                 let moved = task.await;
+                ScopeGuard::into_inner(moving);
                 this.update(cx, |core, _| {
                     core.end_returning_handover(id, from_lifetime, window);
                     if moved {
@@ -728,6 +666,7 @@ async fn run_one_handover_return(
         None => LeftWhen::OffDisplay,
     };
     let Some(task) = super::hooks::send_home_if_there(target, id, Some(given), when, cx) else {
+        ScopeGuard::into_inner(moving);
         this.update(cx, |core, _| {
             core.displays.give_back_failed_on(id, rollback);
             core.end_returning_handover(id, from_lifetime, window);
@@ -736,6 +675,7 @@ async fn run_one_handover_return(
         return TargetStep::RunnerUnavailable;
     };
     let left = task.await;
+    ScopeGuard::into_inner(moving);
     this.update(cx, |core, _| {
         core.end_returning_handover(id, from_lifetime, window);
         if left {

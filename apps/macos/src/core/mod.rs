@@ -3,7 +3,7 @@
 
 mod autonomy;
 mod elements;
-mod handover;
+pub(crate) mod handover;
 pub(crate) mod hooks;
 mod launch;
 mod lifecycle;
@@ -106,7 +106,7 @@ pub(crate) struct Core {
     /// Ref-counted in-flight Handover returns (`return_handovers` /
     /// `send_home_from`), keyed by `(display, lifetime, window)` so stranded
     /// Review Display recovery never races an active return (#414).
-    returning_handovers: FxHashMap<(DisplayId, u64, WindowId), u32>,
+    returning_handovers: handover::in_flight::Moves,
     /// Handovers whose end-of-display return was deferred only because a
     /// Window Turn was still due or in flight (#414). Removed one-shot once
     /// attempted so failed returns stay for dismissal and are never retried.

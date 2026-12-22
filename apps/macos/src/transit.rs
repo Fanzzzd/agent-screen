@@ -7,10 +7,12 @@
 //! `{"on": true}`, so the e2e instance never changes the developer's.
 
 use crate::core::Core;
+use crate::core::handover::in_flight::owed;
 use crate::model::{DEFAULT_SIZE, DisplayId, GivenBack, Home, Origin, WindowTarget};
 use agent_screen_model::transit::{AfterSend, InTransit, Source, after_send};
 use agent_screen_store::records::Transit as Setting;
 use gpui::{AsyncApp, Entity};
+use scopeguard::ScopeGuard;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -66,7 +68,12 @@ pub(crate) async fn open(core: &Entity<Core>, cx: &mut AsyncApp) -> Option<Displ
             .await;
     }
     core.update(cx, |c, _| c.transit_opening = Some(Opening::Making));
+    // Other returns wait for this one to end.
+    let making = owed((), core.downgrade(), cx, |c, (), _| {
+        c.transit_opening = None;
+    });
     let made = crate::core::make_display(core, DEFAULT_SIZE, cx).await;
+    ScopeGuard::into_inner(making);
     core.update(cx, |c, cx| {
         c.transit_opening = None;
         let id = match made {
