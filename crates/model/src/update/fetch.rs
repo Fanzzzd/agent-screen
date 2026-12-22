@@ -58,16 +58,13 @@ impl Fetch {
     }
 
     /// launchd took the job for `version`, and with it dropped those before.
-    /// Sparkle names no launch, so this counts for the first of `version`
-    /// whose request has run, which can only keep too many.
+    /// Sparkle names no launch, but has one at a time, so this counts for the
+    /// last one, and for none while its request hasn't run or its version is
+    /// another.
     pub fn replaced(&mut self, version: &str) {
-        let first = self
-            .installers
-            .iter()
-            .find(|i| i.submitted && i.version == version)
-            .map(|i| i.launch);
-        if let Some(first) = first {
-            self.installers.retain(|i| i.launch >= first);
+        let took = |last: &mut Installer| last.submitted && last.version == version;
+        if let Some(last) = self.installers.pop_if(took) {
+            self.installers = vec![last];
         }
     }
 
@@ -175,6 +172,27 @@ mod tests {
         fetch.submitted(release);
         fetch.replaced("0.0.2");
         assert!(!fetch.may_stage_refused(Channel::Stable));
+    }
+
+    #[test]
+    fn a_release_that_starts_on_a_later_try_replaces_all_before_it() {
+        let mut fetch = Fetch::default();
+        // The release fails, then a nightly does.
+        for version in ["0.0.2", NIGHTLY] {
+            let launch = fetch.launches(version.into());
+            fetch.submitted(launch);
+            fetch.session_over();
+        }
+        let retry = fetch.launches("0.0.2".into());
+        fetch.replaced("0.0.2");
+        assert!(
+            fetch.may_stage_refused(Channel::Stable),
+            "the retry hasn't run, so this isn't about it"
+        );
+        fetch.submitted(retry);
+        fetch.replaced("0.0.2");
+        assert!(!fetch.may_stage_refused(Channel::Stable));
+        assert_eq!(fetch.submitted_refused(Channel::Stable), None);
     }
 
     #[test]

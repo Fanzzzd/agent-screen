@@ -563,11 +563,24 @@ fn a_job_that_does_not_say_what_it_runs_may_be_this_apps() {
         ours.may_have_one_of(&job(&label, Some(&numbers))),
         "no text"
     );
-    let missing = runs(Path::new("/nonexistent/Autoupdate"));
-    assert!(
-        ours.may_have_one_of(&job(&label, Some(&missing))),
-        "deleted"
-    );
+    // A file that is gone, names that depend on the folder launchd is in,
+    // though these exist from here, and folders.
+    assert!(Path::new("Cargo.toml").is_file());
+    let unclear = [
+        "/nonexistent/Autoupdate",
+        "",
+        ".",
+        "..",
+        "Cargo.toml",
+        "/",
+        "/usr/bin",
+    ];
+    for program in unclear {
+        let job = job(&label, Some(&runs(Path::new(program))));
+        assert!(ours.may_have_one_of(&job), "{program:?}");
+    }
+    let other = job(&label, Some(&runs(Path::new("/usr/bin/true"))));
+    assert!(!ours.may_have_one_of(&other), "a file outside this app");
 
     let own = runs(&autoupdate(&ours.bundle));
     assert!(ours.may_have_one_of(&job(&label, Some(&own))));

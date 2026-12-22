@@ -93,12 +93,13 @@ impl Installer {
     }
 
     /// Whether `job` runs a program outside this app. A label names one job,
-    /// so this app then has none. False for a job whose program is missing,
-    /// or that doesn't say what it runs: it may be this app's.
+    /// so this app then has none. False for a job that doesn't name an
+    /// existing file by its whole path: it may be this app's.
     fn is_of_another_copy(&self, job: &Job) -> bool {
         program(job)
+            .filter(|program| program.is_absolute())
             .and_then(|program| fs_err::canonicalize(program).ok())
-            .is_some_and(|program| !program.starts_with(&self.bundle))
+            .is_some_and(|program| program.is_file() && !program.starts_with(&self.bundle))
     }
 }
 
