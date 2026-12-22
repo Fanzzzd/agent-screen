@@ -323,7 +323,10 @@ fn dispatch_ping_and_diagnostics_return_windows_metadata() {
 
     let diag = core.dispatch(1, "getDiagnostics", &Map::new()).unwrap();
     assert_eq!(diag.get("platform"), Some(&json!("windows")));
-    assert_eq!(diag.get("version"), Some(&json!(env!("CARGO_PKG_VERSION"))));
+    assert_eq!(
+        diag.get("version"),
+        Some(&json!(env!("AGENTSCREEN_BUILD_VERSION")))
+    );
 }
 
 #[test]

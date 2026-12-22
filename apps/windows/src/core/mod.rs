@@ -212,7 +212,7 @@ impl WindowsCore {
         let pending_cleanup = self.pending_cleanup.lock().len();
         WindowsDiagnostics {
             platform: "windows",
-            version: env!("CARGO_PKG_VERSION"),
+            version: env!("AGENTSCREEN_BUILD_VERSION"),
             pipe_endpoint: current_endpoint_label(),
             state_dir: app_data_dir().display().to_string(),
             sudovda_available,

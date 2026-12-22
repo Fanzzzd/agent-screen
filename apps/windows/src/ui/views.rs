@@ -193,7 +193,7 @@ impl WindowsShellView {
             ));
         }
 
-        let version = env!("CARGO_PKG_VERSION");
+        let version = env!("AGENTSCREEN_BUILD_VERSION");
         div()
             .mt_auto()
             .flex()

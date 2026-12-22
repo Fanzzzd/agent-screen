@@ -60,7 +60,7 @@ enum StateCommand {
 
 fn build_command() -> clap::Command {
     Cli::command().version(agent_screen_mcp::diagnostics::version(env!(
-        "CARGO_PKG_VERSION"
+        "AGENTSCREEN_BUILD_VERSION"
     )))
 }
 
@@ -113,7 +113,7 @@ fn run_mcp(v1: bool, command: Option<agent_screen_mcp::install::cli::Command>) -
     let served = if v1 {
         agent_screen_mcp::run_v1()
     } else {
-        agent_screen_mcp::run(env!("CARGO_PKG_VERSION"))
+        agent_screen_mcp::run(env!("AGENTSCREEN_BUILD_VERSION"))
     };
     match served {
         Ok(()) => 0,
@@ -138,7 +138,7 @@ fn run_diagnostics(json_output: bool) -> u8 {
     } else {
         write_stdout(&format!(
             "Agent Screen Windows {}\nsudovda: {}\nwgc: {}\nactive displays: {}\n",
-            env!("CARGO_PKG_VERSION"),
+            env!("AGENTSCREEN_BUILD_VERSION"),
             if diag.sudovda_available {
                 "ready"
             } else {

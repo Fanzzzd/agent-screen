@@ -20,7 +20,7 @@ use tokio_util::sync::CancellationToken;
 #[derive(Parser)]
 #[command(
     name = "agent-screen-linux",
-    version,
+    version = agent_screen_mcp::diagnostics::release_version(env!("CARGO_PKG_VERSION")),
     about = "Agent Screen daemon, desktop viewer, and MCP server for Linux"
 )]
 struct Cli {
