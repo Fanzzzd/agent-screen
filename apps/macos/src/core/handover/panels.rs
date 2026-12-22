@@ -24,11 +24,40 @@ pub(crate) struct PanelReturn {
     pub(crate) hosts: Option<Hosts>,
 }
 
-/// What display and end knew of a panel before the end claimed it.
+/// What display and end knew of a panel before the end claimed it, for one
+/// that stays.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) struct Unclaimed {
     record: Option<Record>,
+    /// Its entry for review. One that was a Handover already, as the further
+    /// windows of a handed-over app are, gets the entry it had none of.
     review: Option<ReviewWindow>,
+}
+
+impl Unclaimed {
+    fn of<H>(
+        displays: &Displays<H>,
+        end_transactions: &EndTransactions,
+        (id, lifetime): (DisplayId, u64),
+        window: WindowId,
+    ) -> Self {
+        let record = displays
+            .get(id)
+            .and_then(|d| d.records.get(&window).cloned());
+        let tx = end_transactions.get(id, lifetime);
+        let review = tx.and_then(|tx| {
+            let mut review = tx.review_windows.iter();
+            let handover = tx.handovers.get(&window).map(|h| ReviewWindow {
+                window_id: window,
+                app: h.app.clone(),
+                origin: Origin::HandedOver.as_str().into(),
+                disposition: record.as_ref().and_then(|r| r.disposition),
+                off_screen: None,
+            });
+            handover.or_else(|| review.find(|r| r.window_id == window).cloned())
+        });
+        Self { record, review }
+    }
 }
 
 pub(crate) type PanelClaims = FxHashMap<(DisplayId, u64, WindowId), Unclaimed>;
@@ -211,18 +240,10 @@ pub(crate) fn claim_panels_in<H>(
         if !free {
             continue;
         }
-        if !tracked {
-            let before = Unclaimed {
-                record: displays
-                    .get(id)
-                    .and_then(|d| d.records.get(&window).cloned()),
-                review: tx.and_then(|tx| {
-                    let mut review = tx.review_windows.iter();
-                    review.find(|r| r.window_id == window).cloned()
-                }),
-            };
-            claims.insert((id, lifetime, window), before);
-        }
+        // The first claim's, when the return claims a panel once more.
+        claims
+            .entry((id, lifetime, window))
+            .or_insert_with(|| Unclaimed::of(displays, end_transactions, (id, lifetime), window));
         let home = panel_home(displays, id, hosts.windows(), panel.size);
         // Adopted as a Handover while the agent worked, it has no home.
         if let Some(record) = displays
@@ -255,8 +276,9 @@ pub(crate) fn claim_panels_in<H>(
     hosted_panel::return_order(targets, &claimed)
 }
 
-/// Leave a panel `claim_panels_in` claimed as the end found it. False when
-/// it claimed none such, or the display lost it since.
+/// Leave a panel as the end found it, for review: with the record it had
+/// before `claim_panels_in`, and no longer one the end waits for. False when
+/// the end doesn't return it, or the display lost it since.
 pub(crate) fn release_panel_in<H>(
     displays: &mut Displays<H>,
     end_transactions: &mut EndTransactions,
@@ -265,12 +287,19 @@ pub(crate) fn release_panel_in<H>(
     target: WindowTarget,
 ) -> bool {
     let window = target.window_id;
+    let claimed = claims.remove(&(id, lifetime, window));
     let here = displays
         .get(id)
         .is_some_and(|d| d.lifetime == lifetime && d.handovers().contains(&target));
-    let Some(before) = claims.remove(&(id, lifetime, window)).filter(|_| here) else {
+    let returning = end_transactions
+        .get(id, lifetime)
+        .and_then(|tx| tx.handovers.get(&window))
+        .is_some_and(|h| h.state.is_returning());
+    if !(here && returning) {
         return false;
-    };
+    }
+    let before = claimed
+        .unwrap_or_else(|| Unclaimed::of(displays, end_transactions, (id, lifetime), window));
     displays.restore_record_on_if(id, window, None, before.record);
     log_transition(
         id,
@@ -293,32 +322,39 @@ pub(crate) fn host_outcome_in(
     hosted_panel::host_outcome(hosts, |w| tx.handovers.get(&w).map(|h| &h.state))
 }
 
-/// Whether the end leaves `panel` as it found it while a window that may be
-/// its parent stays: macOS doesn't say which is, and only the end made it a
-/// Handover.
-pub(crate) fn leaves_untouched(
-    claims: &PanelClaims,
-    (id, lifetime): (DisplayId, u64),
-    panel: &HostedPanel,
-) -> bool {
-    panel.attached == Attached::Unknown
-        && claims.contains_key(&(id, lifetime, panel.target.window_id))
+/// Whether `panel` staying is no failure of its own, so the end leaves it as
+/// it found it: macOS doesn't say which window is its parent and one that may
+/// be stays, or its parent isn't the end's to return. A Handover from before
+/// the end is left alike: nobody hands over a Hosted Panel by itself, its app
+/// was, and the panel followed.
+pub(crate) fn leaves_untouched(panel: &PanelReturn) -> bool {
+    panel.panel.attached == Attached::Unknown || panel.hosts.is_none()
 }
 
-/// A signal for the next settled return of the end, while a host of `panel`
-/// is still on its way.
-pub(crate) fn host_waiter_in(
+/// The next of the panels that wait for their hosts.
+#[derive(Debug)]
+pub(crate) enum NextPanel {
+    /// The first whose own hosts settled, by index.
+    Ready(usize),
+    /// None yet: look again after the next return of the end settles.
+    Wait(oneshot::Receiver<()>),
+}
+
+pub(crate) fn next_panel_in(
     end_transactions: &EndTransactions,
     waiters: &mut EndWaiters,
     (id, lifetime): (DisplayId, u64),
-    panel: &PanelReturn,
-) -> Option<oneshot::Receiver<()>> {
-    if host_outcome_in(end_transactions, (id, lifetime), panel) != HostOutcome::Pending {
-        return None;
+    waiting: &[&PanelReturn],
+) -> NextPanel {
+    let settled = |panel: &&PanelReturn| {
+        host_outcome_in(end_transactions, (id, lifetime), panel) != HostOutcome::Pending
+    };
+    if let Some(ready) = waiting.iter().position(settled) {
+        return NextPanel::Ready(ready);
     }
     let (tx, rx) = oneshot::channel();
     waiters.entry((id, lifetime)).or_default().push(tx);
-    Some(rx)
+    NextPanel::Wait(rx)
 }
 
 /// A return of the end settled: every panel that waits looks again.
@@ -392,7 +428,7 @@ impl Core {
         let (untouched, failed): (Vec<WindowTarget>, Vec<WindowTarget>) =
             targets.iter().partition(|t| {
                 ctx.panel(**t).is_some_and(|p| {
-                    leaves_untouched(&self.panel_claims, end, &p.panel)
+                    leaves_untouched(p)
                         && host_outcome_in(&self.end_transactions, end, p) != HostOutcome::Left
                 })
             });
@@ -449,23 +485,42 @@ impl Core {
     }
 }
 
-/// Wait until the hosts of `panel` decide where it goes.
-pub(super) async fn hosts_settled(
+/// Return each of the panels `waiting` once its own hosts settled, whatever
+/// the other apps' still do. Those left when no window can move any more
+/// stay in `waiting`.
+pub(super) async fn return_waiting(
     this: &WeakEntity<Core>,
+    core: &Entity<Core>,
     ctx: &ReturnCtx,
-    panel: &PanelReturn,
+    waiting: &mut Vec<WindowTarget>,
     cx: &mut AsyncApp,
 ) {
     let end = (ctx.id, ctx.lifetime);
-    while let Ok(Some(settled)) = this.update(cx, |core, _| {
-        host_waiter_in(
-            &core.end_transactions,
-            &mut core.end_host_waiters,
-            end,
-            panel,
-        )
-    }) {
-        settled.await.ok();
+    waiting.retain(|t| ctx.panel(*t).is_some());
+    while !waiting.is_empty() {
+        let panels: Vec<&PanelReturn> = waiting.iter().filter_map(|t| ctx.panel(*t)).collect();
+        let Ok(next) = this.update(cx, |core, _| {
+            next_panel_in(
+                &core.end_transactions,
+                &mut core.end_host_waiters,
+                end,
+                &panels,
+            )
+        }) else {
+            return;
+        };
+        match next {
+            NextPanel::Wait(settled) => {
+                settled.await.ok();
+            }
+            NextPanel::Ready(i) => match run_one_return(this, core, ctx, panels[i], cx).await {
+                TargetStep::Done | TargetStep::Stayed => {
+                    waiting.remove(i);
+                }
+                TargetStep::HostMoves => {}
+                TargetStep::RunnerUnavailable => return,
+            },
+        }
     }
 }
 
@@ -482,13 +537,13 @@ pub(super) async fn run_one_return(
     cx: &mut AsyncApp,
 ) -> TargetStep {
     let (id, lifetime, target) = (ctx.id, ctx.lifetime, returning.panel.target);
-    let Ok((hosts, untouched)) = this.update(cx, |core, _| {
+    let untouched = leaves_untouched(returning);
+    let Ok(hosts) = this.update(cx, |core, _| {
         let hosts = host_outcome_in(&core.end_transactions, (id, lifetime), returning);
-        let untouched = leaves_untouched(&core.panel_claims, (id, lifetime), &returning.panel);
         if hosts == HostOutcome::Stayed && !untouched {
             core.panel_stayed(ctx, target.window_id, super::STAYED.into());
         }
-        (hosts, untouched)
+        hosts
     }) else {
         return TargetStep::Done;
     };
@@ -498,9 +553,15 @@ pub(super) async fn run_one_return(
         HostOutcome::Stayed if !untouched => return TargetStep::Stayed,
         HostOutcome::Stayed => {}
     }
-    let departure = cx
+    let of = returning.hosts.clone();
+    let (hosts, departure) = cx
         .background_executor()
-        .spawn(async move { windows::departure(id, target) })
+        .spawn(async move {
+            let hosts = of.map_or(hosts, |of| {
+                hosted_panel::confirmed(&of, hosts, |w| windows::any_still_shows(id, w))
+            });
+            (hosts, windows::departure(id, target))
+        })
         .await;
     if hosts == HostOutcome::Stayed && departure != Departure::Left {
         this.update(cx, |core, _| core.release_panel(ctx, target))

@@ -1,7 +1,7 @@
 use super::lanes::{return_home, times_returned, write_frame_unless_returned};
 use super::presence::{
-    LeftWhen, counts_on, filter_on_display, left_when, panels_among, placed, siblings,
-    window_belongs_on_display,
+    LeftWhen, any_shows_among, counts_on, filter_on_display, left_when, panels_among, placed,
+    siblings, window_belongs_on_display,
 };
 use super::{Lanes, Window, away_by_app, physically_occupied_displays};
 use crate::mac::cg;
@@ -443,4 +443,23 @@ fn an_ordinary_window_in_the_closet_already_left() {
         // Off the on-screen list, as a minimized one, it still moves home.
         assert!(!left(when, &[]));
     }
+}
+
+#[test]
+fn a_returned_window_still_shows_until_its_layout_moves_it() {
+    let online = [
+        (1, Rect::new(0.0, 0.0, 1512.0, 982.0), false),
+        (7, Rect::new(3000.0, 0.0, 1280.0, 800.0), true),
+    ];
+    let at = |id, x| Window {
+        bounds: Rect::new(x, 100.0, 400.0, 300.0),
+        ..window(10, id)
+    };
+    let targets = [1, 2].map(|window_id| WindowTarget { pid: 10, window_id });
+    let shows = |windows: &[Window]| any_shows_among(7, &targets, windows, &online);
+    assert!(shows(&[at(1, 100.0), at(2, 3100.0)]));
+    // On the user's display, in the closet, minimized, or another window.
+    assert!(!shows(&[at(1, 100.0), at(2, 9000.0)]));
+    assert!(!shows(&[at(1, 100.0)]));
+    assert!(!shows(&[at(3, 3100.0)]));
 }

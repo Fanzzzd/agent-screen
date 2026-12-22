@@ -209,8 +209,8 @@ impl EndDisplayTransaction {
         Ok(())
     }
 
-    /// Undo `track_deferred_handover` for a returning `window` that stays
-    /// where it is: it is `review` again, or not part of the end.
+    /// Stop waiting for a returning `window` that stays where it is: it is
+    /// for `review`, or without an entry not part of the end.
     pub fn release(
         &mut self,
         window: WindowId,

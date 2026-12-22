@@ -290,17 +290,9 @@ impl Core {
                 crate::transit::arrived(&core, cx);
             }
             // Last, so a slow Take Back holds up no other window.
-            for (idx, panel) in waiting.iter().filter_map(|t| ctx.panel(*t)).enumerate() {
-                panels::hosts_settled(&this, &ctx, panel, cx).await;
-                let step = panels::run_one_return(&this, &core, &ctx, panel, cx).await;
-                if step == TargetStep::RunnerUnavailable {
-                    let rest = &waiting[idx..];
-                    this.update(cx, |core, _| core.fail_rest(&ctx, rest, unavailable))
-                        .ok();
-                    break;
-                }
-            }
+            panels::return_waiting(&this, &core, &ctx, &mut waiting, cx).await;
             this.update(cx, |core, cx| {
+                core.fail_rest(&ctx, &waiting, unavailable);
                 core.wake_if_end_transaction_settled(id, from_lifetime);
                 core.sweep_ended(cx);
             })

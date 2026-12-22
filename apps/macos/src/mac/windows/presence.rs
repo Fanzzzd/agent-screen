@@ -329,9 +329,10 @@ pub(crate) fn hosted_panels_on(display: DisplayId, pids: &[i32]) -> Vec<HostedPa
         });
         let mut sheets = Vec::new();
         for &window_id in &panel.beside {
-            let on = sheets_on
-                .entry(window_id)
-                .or_insert_with(|| ax::sheets(WindowTarget { pid, window_id }));
+            let on = sheets_on.entry(window_id).or_insert_with(|| {
+                ax::sheets(WindowTarget { pid, window_id })
+                    .unwrap_or_else(|_| vec![Sheet::unread(window_id)])
+            });
             sheets.extend(on.iter().copied());
         }
         sheets.retain(|s| s.window.is_none_or(|w| w == id || !ids.contains(&w)));
@@ -428,6 +429,32 @@ pub(crate) fn departure(display: DisplayId, target: WindowTarget) -> Departure {
     }
 }
 
+/// Whether one of `targets`, which returned, still shows on `display`: one
+/// `AeroSpace` just filed moves with its next refresh. Blocking for up to
+/// 2 s, and only while one does.
+pub(crate) fn any_still_shows(display: DisplayId, targets: &[WindowTarget]) -> bool {
+    let start = std::time::Instant::now();
+    let long_enough = std::time::Duration::from_millis(hosted_panel::CONFIRM_MS);
+    while any_shows_among(display, targets, &all(), &online_display_areas()) {
+        if start.elapsed() >= long_enough {
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(50));
+    }
+    false
+}
+
+pub(super) fn any_shows_among(
+    display: DisplayId,
+    targets: &[WindowTarget],
+    windows: &[Window],
+    online: &[(DisplayId, Rect, bool)],
+) -> bool {
+    targets
+        .iter()
+        .any(|&t| placed(display, t, windows, online) == Some(Departure::Here))
+}
+
 /// What shows that an on-screen window already left a display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum LeftWhen {
@@ -487,7 +514,6 @@ pub(super) fn placed(
 /// Where a window no screen shows is, from `display`: minimized or on
 /// another Space, its Spaces still name its display.
 fn off_screen_departure(display: DisplayId, target: WindowTarget) -> Departure {
-    let frame = cg::routing_window_bounds(target);
     let spaces = cg::window_spaces(target.window_id);
     let own = cg::display_uuid(display);
     let is_own = |uuid: &str| {
@@ -499,7 +525,8 @@ fn off_screen_departure(display: DisplayId, target: WindowTarget) -> Departure {
     let displays = cg::display_spaces()
         .filter(|displays| displays.iter().any(|d| is_own(&d.uuid)))
         .unwrap_or_default();
-    hosted_panel::departed_off_screen(frame, spaces, |space| {
+    let exists = cg::window_exists(target.window_id);
+    hosted_panel::departed_off_screen(exists, spaces.as_deref(), |space| {
         displays
             .iter()
             .any(|d| !is_own(&d.uuid) && (d.current == space || d.user_spaces.contains(&space)))

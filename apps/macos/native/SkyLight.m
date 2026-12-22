@@ -708,22 +708,42 @@ int SSWindowSpaceIDs(CGWindowID windowID, uint64_t *out, int capacity) {
     return count;
 }
 
+// Ask the window server for one window by id: 1 when it has the window, which
+// `*iterator` then holds, retained; 0 when it has none; -1 if unknown.
+static int SSQueryWindow(CGWindowID windowID, CFTypeRef *iterator) {
+    SSResolve();
+    if (SS.mainConnectionID == NULL || SS.queryWindows == NULL || SS.copyQueriedWindows == NULL ||
+        SS.iteratorAdvance == NULL) return -1;
+    NSArray *windows = @[@(windowID)];
+    CFTypeRef query = SS.queryWindows(SS.mainConnectionID(), (__bridge CFArrayRef)windows, 1);
+    if (query == NULL) return -1;
+    CFTypeRef found = SS.copyQueriedWindows(query);
+    CFRelease(query);
+    if (found == NULL) return -1;
+    if (SS.iteratorAdvance(found)) {
+        *iterator = found;
+        return 1;
+    }
+    CFRelease(found);
+    return 0;
+}
+
+int SSWindowExists(CGWindowID windowID) {
+    CFTypeRef iterator = NULL;
+    int exists = SSQueryWindow(windowID, &iterator);
+    if (iterator != NULL) CFRelease(iterator);
+    return exists;
+}
+
 // The window `windowID` is attached to, as a sheet to its document, into
 // `parent`; 0 when it stands alone. False if SkyLight can't say.
 bool SSWindowParent(CGWindowID windowID, CGWindowID *parent) {
     SSResolve();
-    if (SS.mainConnectionID == NULL || SS.queryWindows == NULL || SS.copyQueriedWindows == NULL ||
-        SS.iteratorAdvance == NULL || SS.iteratorParent == NULL) return false;
-    NSArray *windows = @[@(windowID)];
-    CFTypeRef query = SS.queryWindows(SS.mainConnectionID(), (__bridge CFArrayRef)windows, 1);
-    if (query == NULL) return false;
-    CFTypeRef iterator = SS.copyQueriedWindows(query);
-    CFRelease(query);
-    if (iterator == NULL) return false;
-    bool found = SS.iteratorAdvance(iterator);
-    if (found) *parent = SS.iteratorParent(iterator);
+    CFTypeRef iterator = NULL;
+    if (SS.iteratorParent == NULL || SSQueryWindow(windowID, &iterator) != 1) return false;
+    *parent = SS.iteratorParent(iterator);
     CFRelease(iterator);
-    return found;
+    return true;
 }
 
 // Ask the window server to move `windowID`, another app's window, to

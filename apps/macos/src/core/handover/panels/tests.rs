@@ -6,6 +6,8 @@ use agent_screen_model::end_transaction::EndDisplayState;
 use agent_screen_model::hosted_panel::Sheet;
 use agent_screen_model::window_turn::Turn;
 
+mod stays;
+
 const PREVIEW: i32 = 50;
 const DOCUMENT: WindowTarget = WindowTarget {
     pid: PREVIEW,
@@ -233,7 +235,7 @@ fn a_sheet_of_a_window_for_review_stays_with_it() {
         assert!(waits_on_panel(DOCUMENT, &panels));
     }
 
-    // A panel recorded as a Handover fails with its window.
+    // Nor does one recorded as a Handover leave it.
     let (displays, transactions, lt) = ended(EndReason::Finished);
     let panels = with_hosts(&displays, &transactions, (7, lt), vec![panel(Some(DRAFT))]);
     assert_eq!(
@@ -254,7 +256,17 @@ fn a_panel_waits_for_its_apps_return() {
         .confirm_returned(7, lt, NOTES.window_id)
         .unwrap();
     assert_eq!(outcome(&transactions), HostOutcome::Pending);
-    let mut settled = host_waiter_in(&transactions, &mut waiters, (7, lt), &one).unwrap();
+    let next = |t: &EndTransactions, waiters: &mut EndWaiters| match next_panel_in(
+        t,
+        waiters,
+        (7, lt),
+        &[&one],
+    ) {
+        NextPanel::Ready(0) => None,
+        NextPanel::Ready(other) => panic!("no panel {other}"),
+        NextPanel::Wait(settled) => Some(settled),
+    };
+    let mut settled = next(&transactions, &mut waiters).unwrap();
     wake_hosts_in(&mut waiters, 7, lt + 1);
     assert_eq!(settled.try_recv(), Ok(None));
     wake_hosts_in(&mut waiters, 7, lt);
@@ -270,7 +282,7 @@ fn a_panel_waits_for_its_apps_return() {
         .unwrap();
     assert_eq!(outcome(&transactions), HostOutcome::Left);
     for settled in [&stayed, &transactions] {
-        assert!(host_waiter_in(settled, &mut waiters, (7, lt), &one).is_none());
+        assert!(next(settled, &mut waiters).is_none());
     }
     assert_eq!(
         host_outcome_in(&transactions, (7, lt + 1), &one),
@@ -481,10 +493,6 @@ impl End {
         host_outcome_in(&self.transactions, (7, self.lt), panel)
     }
 
-    fn untouched(&self, panel: &PanelReturn) -> bool {
-        leaves_untouched(&self.claims, (7, self.lt), &panel.panel)
-    }
-
     fn release(&mut self) -> bool {
         release_panel_in(
             &mut self.displays,
@@ -630,7 +638,8 @@ fn a_panel_moves_only_once_every_possible_parent_left() {
             assert_eq!(end.outcome(&claimed), HostOutcome::Pending);
             let mut waiters = EndWaiters::default();
             let key = (7, end.lt);
-            assert!(host_waiter_in(&end.transactions, &mut waiters, key, &claimed).is_some());
+            let next = next_panel_in(&end.transactions, &mut waiters, key, &[&claimed]);
+            assert!(matches!(next, NextPanel::Wait(_)));
             end.settle(last, leaves);
             assert!(end.transactions.is_returning(7, end.lt));
             if leaves {
@@ -640,7 +649,7 @@ fn a_panel_moves_only_once_every_possible_parent_left() {
 
             // The panel is as the end found it, and no failure of its own.
             assert_eq!(end.outcome(&claimed), HostOutcome::Stayed);
-            assert!(end.untouched(&claimed));
+            assert!(leaves_untouched(&claimed));
             assert!(end.release());
             assert_eq!(end.panel_record(), None);
             assert_eq!(end.panel_state(), None);
@@ -656,59 +665,6 @@ fn a_panel_moves_only_once_every_possible_parent_left() {
             assert_eq!(end.panel_state(), None);
         }
     }
-}
-
-#[test]
-fn one_possible_parent_that_stays_decides_at_once() {
-    let both = [DOCUMENT, DRAFT];
-    for reason in REASONS {
-        let mut end = End::new(reason, &both);
-        let of_unknown = end.claim(&both, &unknown());
-        let alone = PanelReturn {
-            panel: panel(None),
-            hosts: Some(Hosts::Any(both.to_vec())),
-        };
-        let sheet = PanelReturn {
-            panel: panel(Some(DRAFT)),
-            hosts: Some(Hosts::Any(vec![DRAFT])),
-        };
-        end.settle(DOCUMENT, false);
-        assert_eq!(end.outcome(&of_unknown), HostOutcome::Stayed);
-        assert_eq!(end.outcome(&alone), HostOutcome::Pending);
-        end.settle(DRAFT, true);
-        assert_eq!(end.outcome(&of_unknown), HostOutcome::Stayed);
-        // A panel that stops its whole app, or whose own window left, goes.
-        assert_eq!(end.outcome(&alone), HostOutcome::Left);
-        assert_eq!(end.outcome(&sheet), HostOutcome::Left);
-        assert!(!end.untouched(&alone));
-        assert!(!end.untouched(&sheet));
-    }
-}
-
-#[test]
-fn a_released_panel_keeps_the_agents_record() {
-    let mut end = End::new(EndReason::Finished, &[DOCUMENT]);
-    end.displays.claim_on(7, PANEL, Origin::Launched, None);
-    let before = end.panel_record().cloned();
-    end.claim(&[DOCUMENT], &unknown());
-    // Claimed once more, as the return does after the look.
-    end.claim(&[DOCUMENT, PANEL], &unknown());
-    assert_ne!(end.panel_record().cloned(), before);
-    end.settle(DOCUMENT, false);
-    assert!(end.release());
-    assert_eq!(end.panel_record().cloned(), before);
-
-    // The user took the panel back meanwhile: nothing to put back.
-    let mut end = End::new(EndReason::Finished, &[DOCUMENT]);
-    end.claim(&[DOCUMENT], &unknown());
-    end.displays.give_back(7, PANEL).unwrap();
-    assert!(!end.release());
-    assert_eq!(end.panel_record(), None);
-
-    // One the user handed over is the end's to answer for.
-    let mut end = End::new(EndReason::Finished, &[DOCUMENT, PANEL]);
-    let claimed = end.claim(&[DOCUMENT, PANEL], &unknown());
-    assert!(!end.untouched(&claimed));
 }
 
 #[test]

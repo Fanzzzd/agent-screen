@@ -405,7 +405,18 @@ pub(in crate::mac) fn remote_panels_in(options: CGWindowListOption) -> Vec<Windo
 }
 
 unsafe extern "C" {
+    safe fn SSWindowExists(window: u32) -> i32;
     fn SSWindowParent(window: u32, parent: *mut u32) -> bool;
+}
+
+/// Whether the window server has `window`, on screen or not: false once it
+/// closed, None when SkyLight can't say.
+pub(crate) fn window_exists(window: u32) -> Option<bool> {
+    match SSWindowExists(window) {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
 }
 
 /// The windows `window` is attached to, nearest first, as a sheet to its

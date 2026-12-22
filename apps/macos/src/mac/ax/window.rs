@@ -638,28 +638,39 @@ pub(crate) fn set_minimized_if(
     )
 }
 
-fn sheet_children(target: WindowTarget) -> impl Iterator<Item = Element> {
-    window_element(target)
-        .map(|window| elements_attribute(&window, "AXChildren"))
-        .unwrap_or_default()
-        .into_iter()
-        .filter(|child| string_attribute(child, "AXRole").as_deref() == Some("AXSheet"))
-}
-
 /// Whether the window shows a sheet, such as one asking whether to save.
 pub(crate) fn has_sheet(target: WindowTarget) -> bool {
-    sheet_children(target).next().is_some()
+    window_element(target).is_some_and(|window| {
+        elements_attribute(&window, "AXChildren")
+            .iter()
+            .any(|child| string_attribute(child, "AXRole").as_deref() == Some("AXSheet"))
+    })
 }
 
-/// The sheets the window shows, empty when the app doesn't answer.
-pub(crate) fn sheets(target: WindowTarget) -> Vec<Sheet> {
-    sheet_children(target)
-        .map(|sheet| Sheet {
-            on: target.window_id,
-            window: window_id(&sheet),
-            frame: frame(&sheet),
-        })
-        .collect()
+/// The sheets the window shows, or the error when the app didn't answer for
+/// the window or one of its children. A window the app doesn't list, as one
+/// on another Space, shows none.
+pub(crate) fn sheets(target: WindowTarget) -> Result<Vec<Sheet>, AXError> {
+    let windows = try_elements_attribute(&application(target.pid), "AXWindows")?;
+    let ids: Vec<Option<u32>> = windows.iter().map(|w| window_id(w)).collect();
+    let Some(at) = ids.iter().position(|id| *id == Some(target.window_id)) else {
+        return if ids.contains(&None) {
+            Err(AXError::Failure)
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    let mut sheets = Vec::new();
+    for child in try_elements_attribute(&windows[at], "AXChildren")? {
+        if try_string_attribute(&child, "AXRole")?.as_deref() == Some("AXSheet") {
+            sheets.push(Sheet {
+                on: target.window_id,
+                window: window_id(&child),
+                frame: frame(&child),
+            });
+        }
+    }
+    Ok(sheets)
 }
 
 /// Press the window's close button. The app may still keep it open, for

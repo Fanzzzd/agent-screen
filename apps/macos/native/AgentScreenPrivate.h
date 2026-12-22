@@ -150,6 +150,10 @@ int SSDisplaySpaces(char *out, int size);
 /// SLSCopySpacesForWindows: the ids of the Spaces that hold a window, up to
 /// `capacity`, into `out`; how many hold it, -1 if unknown.
 int SSWindowSpaceIDs(CGWindowID windowID, uint64_t *out, int capacity);
+/// SLSWindowQueryWindows: whether the window server has a window: 1 for one
+/// that is open, minimized, hidden or ordered out, 0 for one that closed, -1
+/// if unknown.
+int SSWindowExists(CGWindowID windowID);
 /// SLSWindowIteratorGetParentID: the window that `windowID` is attached to,
 /// 0 for none, into `parent`. False if unknown.
 bool SSWindowParent(CGWindowID windowID, CGWindowID *parent);

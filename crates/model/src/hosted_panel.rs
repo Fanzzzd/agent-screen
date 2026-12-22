@@ -15,13 +15,15 @@
 //! 3. It goes to the middle of where its host goes, at its size.
 //! 4. It returns after all of its app's own windows: a sheet follows its
 //!    window by itself, and no panel leaves before its app.
-//! 5. It returns only once a host has left the display, or every window that
-//!    may be its parent when macOS doesn't say which is. Until then it waits,
-//!    as for the user's own Take Back. If a possible parent stayed, it is
-//!    left as the end found it.
+//! 5. It waits until every host has settled, as for the user's own Take Back,
+//!    and returns if one left the display. When macOS doesn't say which
+//!    window is its parent, all that may be must have left, by what shows on
+//!    the display too. If one stayed, the panel is left as the end found it,
+//!    also one that was a Handover before.
 //! 6. It left only on evidence: on screen on another display, on another
-//!    display's Space, or closed. One its app only ordered out may show
-//!    again. Without evidence it stays recorded.
+//!    display's Space, or closed, when the window server has no such window.
+//!    One its app only ordered out may show again. Without evidence it stays
+//!    recorded.
 //! 7. One that can't leave opens the Viewer, unless a Viewer is open.
 
 use crate::end_transaction::HandoverReturnState;
@@ -29,7 +31,7 @@ use crate::model::{Home, Rect, WindowId, WindowTarget};
 #[cfg(not(test))]
 use crate::prelude::*;
 use crate::remote_view::{Fit, fit};
-use crate::stranding::window_gone;
+use crate::stranding::usable_frame;
 
 /// A window as the window server lists it, in global points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -62,12 +64,23 @@ pub enum Attached {
 }
 
 /// A sheet Accessibility shows on window `on`, with its own window and its
-/// global frame when it gives them.
+/// global frame when it gives them. An empty frame is none.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Sheet {
     pub on: WindowId,
     pub window: Option<WindowId>,
     pub frame: Option<Rect>,
+}
+
+impl Sheet {
+    /// For a window whose sheets couldn't be read: it may have any.
+    pub fn unread(on: WindowId) -> Self {
+        Self {
+            on,
+            window: None,
+            frame: None,
+        }
+    }
 }
 
 /// Rule 1: the windows of `shown`, by index, that are panels of the apps
@@ -113,15 +126,14 @@ pub fn attached(
         };
     }
     let is_panel = |s: &&Sheet| s.window == Some(panel);
-    let fits = |s: &&Sheet| {
-        s.frame
-            .is_some_and(|f| fit(frame, 0, f, 0, false) == Some(Fit::Exact))
-    };
+    let placed = |s: &Sheet| s.frame.and_then(usable_frame);
+    let fits =
+        |s: &&Sheet| placed(s).is_some_and(|f| fit(frame, 0, f, 0, false) == Some(Fit::Exact));
     let mut parents: Vec<WindowId> = sheets.iter().filter(is_panel).map(|s| s.on).collect();
     if parents.is_empty() && sheets.iter().any(|s| fits(&s)) {
         parents = sheets
             .iter()
-            .filter(|s| s.frame.is_none() || fits(s))
+            .filter(|s| placed(s).is_none() || fits(s))
             .map(|s| s.on)
             .collect();
     }
@@ -136,8 +148,8 @@ pub fn attached(
 /// The Handovers a panel goes home with.
 #[derive(Clone, Debug, PartialEq)]
 pub enum Hosts {
-    /// The panel goes once one of these left: its parent, or the windows of
-    /// an app it stops wherever they are.
+    /// The panel goes if one of these left, once all have settled: its
+    /// parent, or the windows of an app it stops wherever they are.
     Any(Vec<WindowTarget>),
     /// Each may be its parent: the panel goes once all of these left.
     Every(Vec<WindowTarget>),
@@ -216,7 +228,7 @@ pub fn return_order(targets: &[WindowTarget], panels: &[WindowTarget]) -> Vec<Wi
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HostOutcome {
     Left,
-    /// Hosts still move, and the panel's return hangs on them.
+    /// A host still moves, and none that stayed decides without it.
     Pending,
     Stayed,
 }
@@ -240,13 +252,30 @@ pub fn host_outcome<'a>(
         })
         .collect();
     let decisive = match hosts {
-        Hosts::Any(_) => [HostOutcome::Left, HostOutcome::Pending, HostOutcome::Stayed],
+        Hosts::Any(_) => [HostOutcome::Pending, HostOutcome::Left, HostOutcome::Stayed],
         Hosts::Every(_) => [HostOutcome::Stayed, HostOutcome::Pending, HostOutcome::Left],
     };
     decisive
         .into_iter()
         .find(|o| outcomes.contains(o))
         .unwrap_or(HostOutcome::Left)
+}
+
+/// Rule 5 for hosts whose returns settled as `outcome`: a window counts as
+/// returned once `AeroSpace` filed it, though it may still show on the ended
+/// display until the next layout. `shows_here` tells whether one of them
+/// does. Only a window on screen there can have the panel that is.
+pub fn confirmed(
+    hosts: &Hosts,
+    outcome: HostOutcome,
+    shows_here: impl FnOnce(&[WindowTarget]) -> bool,
+) -> HostOutcome {
+    match hosts {
+        Hosts::Every(windows) if outcome == HostOutcome::Left && shows_here(windows) => {
+            HostOutcome::Stayed
+        }
+        _ => outcome,
+    }
 }
 
 /// Where a panel is, by one look at the window server.
@@ -260,18 +289,17 @@ pub enum Departure {
     Unknown,
 }
 
-/// Rule 6 for a window that shows on no screen, by the frame the window
-/// server still lists for it, the Spaces that hold it (None when macOS
-/// doesn't say) and whether another display has a Space.
+/// Rule 6 for a window that shows on no screen, by whether the window server
+/// has it and the Spaces that hold it (each None when macOS doesn't say),
+/// and whether another display has a Space.
 pub fn departed_off_screen(
-    frame: Option<Rect>,
-    spaces: Option<Vec<u64>>,
+    exists: Option<bool>,
+    spaces: Option<&[u64]>,
     elsewhere: impl Fn(u64) -> bool,
 ) -> Departure {
-    let moved = spaces
-        .as_ref()
-        .is_some_and(|spaces| !spaces.is_empty() && spaces.iter().all(|&s| elsewhere(s)));
-    if moved || window_gone(frame, || spaces) {
+    let moved =
+        spaces.is_some_and(|spaces| !spaces.is_empty() && spaces.iter().all(|&s| elsewhere(s)));
+    if moved || exists == Some(false) {
         Departure::Left
     } else {
         Departure::Unknown
@@ -503,6 +531,44 @@ mod tests {
     }
 
     #[test]
+    fn a_sheet_without_a_real_frame_may_be_this_panel() {
+        let on = |sheets: &[Sheet]| attached((2, PANEL), Some(&[]), &[1, 5], sheets);
+        let Rect { x, y, .. } = PANEL;
+        for frame in [
+            None,
+            Some(Rect::new(0.0, 0.0, 0.0, 0.0)),
+            Some(Rect::new(x, y, 800.0, 0.0)),
+            Some(Rect::new(x, y, -800.0, 450.0)),
+            Some(Rect::new(x, y, f64::NAN, 450.0)),
+            Some(Rect::new(f64::INFINITY, y, 800.0, 450.0)),
+        ] {
+            let (matching, vague) = (sheet(1, None, Some(PANEL)), sheet(5, None, frame));
+            for both in [[matching, vague], [vague, matching]] {
+                assert_eq!(on(&both), Attached::Unknown, "{frame:?}");
+            }
+            assert_eq!(on(&[vague]), Attached::Unknown, "{frame:?}");
+            // The sheet's own window needs no frame.
+            let named = sheet(5, Some(2), frame);
+            assert_eq!(on(&[sheet(1, None, None), named]), Attached::To(5));
+        }
+    }
+
+    #[test]
+    fn a_window_whose_sheets_cannot_be_read_may_have_this_panel() {
+        let on = |parents: Option<&[WindowId]>, sheets: &[Sheet]| {
+            attached((2, PANEL), parents, &[1, 5], sheets)
+        };
+        let unread = Sheet::unread(5);
+        assert_eq!(on(Some(&[]), &[]), Attached::Alone);
+        assert_eq!(on(Some(&[]), &[unread]), Attached::Unknown);
+        let by_frame = sheet(1, None, Some(PANEL));
+        assert_eq!(on(Some(&[]), &[by_frame, unread]), Attached::Unknown);
+        let by_window = sheet(1, Some(2), None);
+        assert_eq!(on(Some(&[]), &[by_window, unread]), Attached::To(1));
+        assert_eq!(on(Some(&[1]), &[unread]), Attached::To(1));
+    }
+
+    #[test]
     fn a_panel_waits_for_a_host_that_still_moves() {
         let failed = HandoverReturnState::Failed {
             reason: "stayed".into(),
@@ -539,7 +605,10 @@ mod tests {
         }
         for moving in [&turn, &take_back] {
             assert_eq!(outcomes(&[Some(moving)]), (pending, pending));
-            assert_eq!(outcomes(&[Some(&returned), Some(moving)]), (left, pending));
+            assert_eq!(
+                outcomes(&[Some(&returned), Some(moving)]),
+                (pending, pending)
+            );
             assert_eq!(outcomes(&[Some(&failed), Some(moving)]), (pending, stayed));
         }
         assert_eq!(outcomes(&[Some(&failed)]), (stayed, stayed));
@@ -547,19 +616,34 @@ mod tests {
     }
 
     #[test]
-    fn a_panel_out_of_sight_left_only_by_its_spaces() {
-        let elsewhere = |space| space == 1;
-        let at = |frame, spaces: Option<&[u64]>| {
-            departed_off_screen(frame, spaces.map(<[u64]>::to_vec), elsewhere)
-        };
-        for frame in [None, Some(PANEL)] {
-            assert_eq!(at(frame, Some(&[1])), Departure::Left);
-            assert_eq!(at(frame, Some(&[1, 7])), Departure::Unknown);
-            assert_eq!(at(frame, None), Departure::Unknown);
+    fn a_possible_parent_left_only_once_it_shows_elsewhere() {
+        let every = Hosts::Every(vec![target(APP, 1), target(APP, 5)]);
+        let (left, stayed) = (HostOutcome::Left, HostOutcome::Stayed);
+        let filed_only = |shown: &[WindowTarget]| shown.contains(&target(APP, 5));
+        assert_eq!(confirmed(&every, left, filed_only), stayed);
+        assert_eq!(confirmed(&every, left, |_| false), left);
+        for settled in [HostOutcome::Pending, stayed] {
+            assert_eq!(confirmed(&every, settled, |_| unreachable!()), settled);
         }
-        // Closed, or ordered out by its app, which still has it.
-        assert_eq!(at(None, Some(&[])), Departure::Left);
-        assert_eq!(at(Some(PANEL), Some(&[])), Departure::Unknown);
+        // Its parent is known, or it stops every window.
+        let any = Hosts::Any(vec![target(APP, 5)]);
+        assert_eq!(confirmed(&any, left, |_| unreachable!()), left);
+    }
+
+    #[test]
+    fn a_panel_out_of_sight_left_only_by_its_spaces_or_closed() {
+        let at = |exists, spaces: Option<&[u64]>| {
+            departed_off_screen(exists, spaces, |space| space == 1)
+        };
+        for exists in [None, Some(true)] {
+            assert_eq!(at(exists, Some(&[1])), Departure::Left);
+            assert_eq!(at(exists, Some(&[1, 7])), Departure::Unknown);
+            // Ordered out: on no Space, and its app still has it.
+            assert_eq!(at(exists, Some(&[])), Departure::Unknown);
+            assert_eq!(at(exists, None), Departure::Unknown);
+        }
+        assert_eq!(at(Some(false), Some(&[])), Departure::Left);
+        assert_eq!(at(Some(false), None), Departure::Left);
     }
 
     #[test]
