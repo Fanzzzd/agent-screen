@@ -244,19 +244,21 @@ impl Worker {
     }
 
     /// Hand key focus back to the user's window the agent's keys took it
-    /// from. The agent's window is focused again on its next keys.
+    /// from. The agent's window is focused again on its next keys. A pass that
+    /// failed runs again until `stopped`, which every pass shares.
     pub(super) fn restore_focus(&mut self, stopped: &super::forwarder::AgentStop) {
         use agent_screen_model::shared_app::{
             HAND_BACK_RETRY_MS, HandBack, after_hand_back, hand_back,
         };
-        self.retry_at = None;
+        let retry_at = || Instant::now() + Duration::from_millis(HAND_BACK_RETRY_MS);
+        self.retry = None;
         if stopped.is_set() {
             return;
         }
         for (window, failures) in std::mem::take(&mut self.restore) {
             if stopped.is_set() {
                 self.restore.push((window, failures));
-                self.retry_at = None;
+                self.retry = None;
                 continue;
             }
             // Not in the middle of another display's input to the app:
@@ -264,14 +266,13 @@ impl Worker {
             if !crate::mac::app_turn::take_while(window.pid, What::Keys, || !stopped.is_set()) {
                 self.restore.push((window, failures));
                 if !stopped.is_set() {
-                    self.retry_at =
-                        Some(Instant::now() + Duration::from_millis(HAND_BACK_RETRY_MS));
+                    self.retry = Some((retry_at(), stopped.clone()));
                 }
                 continue;
             }
             if stopped.is_set() {
                 self.restore.push((window, failures));
-                self.retry_at = None;
+                self.retry = None;
                 continue;
             }
             let now = crate::mac::ax::focused_window_id(window.pid);
@@ -317,7 +318,7 @@ impl Worker {
                 if !written {
                     self.restore.push((window, failures));
                 }
-                self.retry_at = None;
+                self.retry = None;
                 continue;
             }
             match after_hand_back(step, written, failures) {
@@ -326,8 +327,7 @@ impl Worker {
                         tracing::debug!(
                             "input: hand-back to {window:?} failed {failures} times; again in {HAND_BACK_RETRY_MS} ms"
                         );
-                        self.retry_at =
-                            Some(Instant::now() + Duration::from_millis(HAND_BACK_RETRY_MS));
+                        self.retry = Some((retry_at(), stopped.clone()));
                     }
                     self.restore.push((window, failures));
                 }

@@ -322,14 +322,14 @@ impl Forwarder {
     /// The user left the Viewer: hand focus back to their window in a
     /// shared app, if keys typed there took it.
     pub(crate) fn hand_back(&self) {
-        let taken_over = self.taken_over();
+        let taken_over = self.taken_over().until_takeover();
         self.send(move |w| w.restore_focus(&taken_over));
     }
 
     /// Done with keys for now: hand focus back to the user's window in a
     /// shared app, if the agent's keys took it.
     pub(crate) async fn keys_done(&self) {
-        let taken_over = self.taken_over();
+        let taken_over = self.taken_over().until_takeover();
         self.run(move |w| w.restore_focus(&taken_over)).await;
     }
 

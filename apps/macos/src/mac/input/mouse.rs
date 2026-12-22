@@ -276,7 +276,12 @@ impl Worker {
     }
 
     /// Only a Takeover hands recovery of the agent's release to the Viewer.
+    /// It also drops the user's windows the agent's keys took focus from: the
+    /// user picks the focus from here on, and what their own keys in the
+    /// Viewer take is remembered after this.
     pub(super) fn release_for_takeover(&mut self) {
+        self.restore.clear();
+        self.retry = None;
         self.release_agent_button();
         if let Some(g) = self.posted.as_mut().filter(|g| g.press.split()) {
             g.press = Press::TakeoverRelease;

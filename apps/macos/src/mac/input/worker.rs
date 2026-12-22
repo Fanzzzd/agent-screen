@@ -1,3 +1,4 @@
+use super::forwarder::AgentStop;
 use super::held_chord::HeldKey;
 use super::routing::{Hit, hits, topmost_hit_in};
 use super::stamping::stamp_routing;
@@ -48,8 +49,9 @@ pub(super) struct Worker {
     /// The user's window in a shared app whose key focus the agent's keys
     /// took, with its failed hand-backs; handed back when they are done.
     pub(super) restore: Vec<(WindowTarget, u8)>,
-    /// When a failed hand-back runs again.
-    pub(super) retry_at: Option<Instant>,
+    /// When a failed hand-back runs again, and what stops it: a Takeover
+    /// since the first try, too.
+    pub(super) retry: Option<(Instant, AgentStop)>,
     /// The display's windows when keys last went out, to tell one a
     /// shortcut opened since.
     pub(super) known: Vec<u32>,
@@ -104,7 +106,7 @@ impl Worker {
             focused_at: None,
             woken: None,
             restore: Vec::new(),
-            retry_at: None,
+            retry: None,
             known: Vec::new(),
             pressed_panels: Vec::new(),
             refused: None,

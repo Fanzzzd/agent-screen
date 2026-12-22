@@ -49,6 +49,13 @@ impl AgentStop {
                 .as_ref()
                 .is_some_and(|run| run.load(Ordering::Acquire))
     }
+
+    /// The same stop, which a Takeover from now on sets for good.
+    pub(super) fn until_takeover(mut self) -> Self {
+        let now = self.epoch.load(Ordering::Acquire);
+        self.since.get_or_insert(now);
+        self
+    }
 }
 
 /// One display's input queue. Cheap to clone.
@@ -79,7 +86,6 @@ impl Forwarder {
     pub(super) fn spawn(display: Option<crate::model::DisplayId>) -> Self {
         let (jobs, rx) = mpsc::channel::<Job>();
         let stopped = AgentStop::default();
-        let worker_stopped = stopped.clone();
         let busy = Arc::<parking_lot::Mutex<Option<crate::mac::app_turn::Busy>>>::default();
         thread::Builder::new()
             .name("agent-screen-input".into())
@@ -91,12 +97,12 @@ impl Forwarder {
                 loop {
                     // A hand-back that failed runs again on its own, unless
                     // other input comes first.
-                    let job = match worker.retry_at {
-                        Some(at) => {
+                    let job = match worker.retry.clone() {
+                        Some((at, stopped)) => {
                             match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                                 Ok(job) => job,
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                                    worker.restore_focus(&worker_stopped);
+                                    worker.restore_focus(&stopped);
                                     crate::mac::app_turn::job_done();
                                     continue;
                                 }
@@ -159,8 +165,7 @@ impl Forwarder {
     /// The same input, which a Takeover from now on stops for good: the
     /// user's hand-back doesn't let it go on.
     pub(crate) fn until_takeover(mut self) -> Self {
-        let now = self.takeover_epoch();
-        self.stopped.since.get_or_insert(now);
+        self.stopped = self.stopped.until_takeover();
         self
     }
 
