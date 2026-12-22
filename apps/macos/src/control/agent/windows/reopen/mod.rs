@@ -577,5 +577,13 @@ pub(in crate::control::agent) async fn release_user_took_claim(
     });
 }
 
+/// Track `target` as reopened, without a look at the window server.
+#[cfg(test)]
+pub(super) fn reopened_for_test(target: WindowTarget) -> u64 {
+    let mut state = REOPEN.lock();
+    let watch = state.begin_watch(target.pid, Instant::now());
+    state.promote_watch(watch, target, None).unwrap()
+}
+
 #[cfg(test)]
 mod reopen_state_tests;

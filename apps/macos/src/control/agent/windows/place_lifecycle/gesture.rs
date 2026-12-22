@@ -1,11 +1,11 @@
 //! A real input gesture whose window is watched, and the log of its escape.
 
 use crate::control::off;
-use crate::loan::{Location, Permit};
+use crate::loan::{Location, Permit, Watched};
 use crate::mac::aerospace::AeroSpace;
 use crate::mac::{app, claims};
 use crate::model::WindowTarget;
-use agent_screen_model::containment::{ManagedOn, mover};
+use agent_screen_model::containment::{ManagedOn, REAL_INPUT_WATCH, mover};
 use gpui::AsyncApp;
 use objc2::MainThreadMarker;
 use std::time::Instant;
@@ -17,7 +17,21 @@ pub(super) struct Gesture {
     /// unrecorded one is never moved.
     pub(super) recorded: bool,
     pub(super) permit: Permit,
+    /// When the input was out.
     pub(super) since: Instant,
+}
+
+impl Gesture {
+    /// The watch's time runs from `ended`, however late the watch begins.
+    pub(super) fn new(request: u64, window: Watched, ended: Instant) -> Self {
+        Self {
+            request,
+            before: window.before,
+            recorded: window.record.is_some(),
+            permit: window.permit.until(ended + REAL_INPUT_WATCH),
+            since: ended,
+        }
+    }
 }
 
 /// What the running window manager says about a window.
@@ -104,5 +118,36 @@ impl Escape {
                 );
             })
             .detach();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::mac::input::Forwarder;
+
+    #[test]
+    fn a_watch_that_begins_late_has_only_the_time_left_since_the_input() {
+        let target = WindowTarget {
+            pid: 40,
+            window_id: 701_301,
+        };
+        let gesture = |ended| {
+            let window = Watched {
+                target,
+                before: Location {
+                    frame: None,
+                    display: None,
+                    claim: None,
+                },
+                record: Some(1),
+                permit: Permit::for_test(Forwarder::for_display(701), target.window_id),
+            };
+            Gesture::new(1, window, ended)
+        };
+        let now = Instant::now();
+        assert!(!gesture(now).permit.expired());
+        let earlier = now.checked_sub(REAL_INPUT_WATCH).unwrap();
+        assert!(gesture(earlier).permit.expired());
     }
 }

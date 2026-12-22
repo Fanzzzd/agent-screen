@@ -12,7 +12,7 @@ use crate::core::Core;
 use crate::loan::{Baseline, GestureMark, Permit};
 use crate::mac::{cg, windows};
 use crate::model::{Display, DisplayId, DisplayKind, Displays, WindowTarget};
-use agent_screen_model::containment::{End, Policy, REAL_INPUT_WATCH, Sight, Step, Watch};
+use agent_screen_model::containment::{End, Policy, Sight, Step, Watch};
 use gpui::{App, AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
@@ -59,7 +59,8 @@ pub(in crate::control::agent) fn guard_placed_with(
         .detach();
 }
 
-/// Watch the windows real input `request` went to for 3 s, and put back
+/// Watch the windows real input `request` went to until 3 s after the input
+/// ended, the `Instant` that comes with the baseline, and put back
 /// one that leaves the display because of it, as when a click makes an app
 /// resize its window onto the user's screen. The user's first touch of the
 /// mouse or keyboard ends the watch, and the window stays where it is.
@@ -67,33 +68,26 @@ pub(in crate::control::agent) fn guard_placed_with(
 pub(crate) fn guard_after_real_input(
     core: &Entity<Core>,
     request: u64,
-    baseline: Option<Baseline>,
+    baseline: Option<(Baseline, Instant)>,
     cx: &mut App,
 ) {
-    let Some(baseline) = baseline else {
+    let Some((baseline, ended)) = baseline else {
         return;
     };
-    let since = Instant::now();
     for window in baseline.windows {
-        let target = window.target;
-        let permit = window.permit.until(since + REAL_INPUT_WATCH);
+        let (target, record) = (window.target, window.record);
+        let gesture = Gesture::new(request, window, ended);
         let guard = Guard {
             core: core.clone(),
             target,
             id: baseline.display,
-            move_auth: Some(MoveAuth::RealInput(permit.clone())),
-            gestures: permit.gestures().clone(),
+            move_auth: Some(MoveAuth::RealInput(gesture.permit.clone())),
+            gestures: gesture.permit.gestures().clone(),
             request_seq: None,
             reopen_token: None,
             initial: baseline.lifetime,
-            expected_serial: window.record,
-            gesture: Some(Gesture {
-                request,
-                before: window.before,
-                recorded: window.record.is_some(),
-                permit,
-                since,
-            }),
+            expected_serial: record,
+            gesture: Some(gesture),
         };
         cx.spawn(async move |cx: &mut AsyncApp| guard.watch(cx).await)
             .detach();

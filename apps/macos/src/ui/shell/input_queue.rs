@@ -593,7 +593,7 @@ impl Shell {
         let user_allowed = queue.request(id).is_some_and(|r| r.each && r.approved);
         let stage = self.core.update(cx, |core, _| core.loan_stage(display));
         cx.spawn(async move |this, cx| {
-            let (outcome, popup, baseline) = cx
+            let (outcome, popup, watched) = cx
                 .background_executor()
                 .spawn(async move {
                     struct Unbind(crate::mac::armed_hold::LockId);
@@ -614,6 +614,7 @@ impl Shell {
                     let run = || {
                         let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
                         let outcome = crate::loan::execute(display, plan, auth, user_allowed);
+                        let ended = Instant::now();
                         drop(turns);
                         let popup = before
                             .filter(|_| matches!(outcome, Outcome::Done))
@@ -621,16 +622,16 @@ impl Shell {
                                 crate::mac::popups::opened_by_click(display, pid, &before, &ok)
                                     .map(|popup| (pid, popup, before))
                             });
-                        (outcome, popup)
+                        (outcome, popup, Some(ended))
                     };
-                    let (outcome, popup) = crate::loan::run_gated(
+                    let (outcome, popup, ended) = crate::loan::run_gated(
                         auth,
                         detach,
                         || real_input::detach_mouse_if(|| auth.valid()),
                         run,
                     )
-                    .unwrap_or_else(|why| (Outcome::Refused(why), None));
-                    (outcome, popup, baseline)
+                    .unwrap_or_else(|why| (Outcome::Refused(why), None, None));
+                    (outcome, popup, baseline.zip(ended))
                 })
                 .await;
             this.update(cx, |shell, cx| {
@@ -643,7 +644,7 @@ impl Shell {
                 } else {
                     tracing::info!("input queue: request {id} completed");
                 }
-                let watched = baseline.filter(|_| sent);
+                let watched = watched.filter(|_| sent);
                 crate::control::agent::guard_after_real_input(&shell.core, id, watched, cx);
                 let emergency_stopped = shell.grant_emergency_stopped();
                 let held = shell.core.update(cx, |core, cx| {

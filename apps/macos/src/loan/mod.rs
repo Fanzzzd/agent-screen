@@ -9,7 +9,7 @@ mod baseline;
 mod direct;
 mod permit;
 
-pub(crate) use baseline::{Baseline, Location, Stage};
+pub(crate) use baseline::{Baseline, Location, Stage, Watched};
 pub(crate) use permit::{GestureMark, Permit};
 
 use crate::mac::armed_hold::LoanGate;
