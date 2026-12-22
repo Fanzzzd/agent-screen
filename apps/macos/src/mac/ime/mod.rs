@@ -115,7 +115,7 @@ pub(crate) struct BorrowOutcome {
 
 impl Typed {
     /// How many of `total` keys went.
-    fn sent(self, total: usize) -> usize {
+    pub(crate) fn sent(self, total: usize) -> usize {
         match self {
             Self::All => total,
             Self::Halted(sent)

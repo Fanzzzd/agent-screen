@@ -631,7 +631,7 @@ pub(super) fn note_sent<T>(
     hit: Option<WindowId>,
     cx: &mut AsyncApp,
 ) {
-    if let Some(what) = what.filter(|_| went_out(ended)) {
+    if let Some(what) = sent_by(ended, what) {
         core.update(cx, |c, _| c.note_sent(id, what, hit));
     }
 }
@@ -646,6 +646,11 @@ pub(super) fn going_out(
 ) -> Option<Delivery> {
     what.filter(|what| *what != Sent::Scroll)
         .map(|_| core.update(cx, |c, _| c.navigating(id)))
+}
+
+/// `what`, unless the action that `ended` sent nothing.
+fn sent_by<T>(ended: &Result<T, ControlError>, what: Option<Sent>) -> Option<Sent> {
+    what.filter(|_| went_out(ended))
 }
 
 fn went_out<T>(ended: &Result<T, ControlError>) -> bool {

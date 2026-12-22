@@ -525,7 +525,7 @@ fn after_probe(decides: bool, moved: bool, kept: bool) -> Probed {
 
 /// Whether a run sent nothing because the app came back to the front first,
 /// or the user took the display over: the request waits again.
-fn unsent(result: &Reply) -> bool {
+pub(in crate::control::agent) fn unsent(result: &Reply) -> bool {
     result.as_ref().is_err_and(|e| {
         e.code == "front_blocked" || (e.code == "takeover" && e.sent == Some(false))
     })
