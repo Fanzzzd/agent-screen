@@ -21,6 +21,7 @@
 mod channels;
 mod fetch;
 mod installer;
+mod job;
 mod peek;
 mod quit;
 #[cfg(test)]
@@ -139,6 +140,9 @@ define_class!(
             _update_check: isize,
             error: *mut *mut NSError,
         ) -> Bool {
+            if quitting() {
+                return refuse(error, "Agent Screen quits.");
+            }
             if item_allowed(item) {
                 return Bool::YES;
             }
@@ -172,13 +176,13 @@ define_class!(
             let version = channel_version(item);
             tracing::info!("update: downloading {version}");
             FETCH.lock().downloads(version);
-            native::main_async(fetch::end_refused);
+            fetch::end_refused_soon();
         }
 
         /// Sparkle starts the installer right after this, which extracts.
         #[unsafe(method(updater:willExtractUpdate:))]
         fn will_extract(&self, _updater: &AnyObject, item: &AnyObject) {
-            FETCH.lock().launches(channel_version(item), fetch::now());
+            fetch::launches(channel_version(item));
         }
 
         /// Sparkle downloaded an update and would install it when the app
@@ -192,7 +196,6 @@ define_class!(
             item: &AnyObject,
             install: &DynBlock<dyn Fn()>,
         ) -> Bool {
-            FETCH.lock().launched(fetch::now());
             if !item_allowed(item) {
                 let version = display_version(item);
                 tracing::info!(
@@ -217,6 +220,7 @@ define_class!(
             _error: Option<&NSError>,
         ) {
             FETCH.lock().session_over();
+            user_driver::forget_offer();
             // The channel changed during the check, so the new one's is due.
             if CHECKED.get() != channel() {
                 refresh(Refresh::disarm);
@@ -348,15 +352,8 @@ fn channel_version(item: &AnyObject) -> String {
     }
 }
 
-fn item_is_nightly(item: &AnyObject) -> bool {
-    agent_screen_model::update::is_nightly_version(&display_version(item))
-        || agent_screen_model::update::is_nightly_version(&bundle_version(item))
-}
-
 fn item_allowed(item: &AnyObject) -> bool {
-    let active = channel();
-    agent_screen_model::update::channel_allows(active, &display_version(item))
-        && agent_screen_model::update::channel_allows(active, &bundle_version(item))
+    agent_screen_model::update::channel_allows(channel(), &channel_version(item))
 }
 
 /// A feed for tests: `AGENTSCREEN_UPDATE_FEED`, honored only where the test

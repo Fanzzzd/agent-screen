@@ -1,9 +1,9 @@
 //! Sparkle's standard windows, with the answers Agent Screen gives in the
 //! user's place while it moves on to a newer version.
 
-use super::{item_allowed, item_is_nightly, refresh};
-use agent_screen_model::update::{Channel, Found};
-use block2::DynBlock;
+use super::{FETCH, channel, channel_version, item_allowed, next_turn, refresh};
+use agent_screen_model::update::{Found, channel_allows};
+use block2::{DynBlock, RcBlock};
 use objc2::rc::Retained;
 use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, Sel};
 use objc2::{AnyThread, define_class, msg_send, sel};
@@ -13,14 +13,87 @@ use std::cell::{Cell, RefCell};
 /// `SPUUserUpdateChoice` in Sparkle's `SPUUserUpdateState.h`. In reply to an
 /// update that is staged, Skip has `Autoupdate` exit without installing.
 /// Dismiss would leave it to install on quit.
-const CHOICE_SKIP: isize = 0;
-const CHOICE_INSTALL: isize = 1;
-const CHOICE_DISMISS: isize = 2;
+pub(super) const CHOICE_SKIP: isize = 0;
+pub(super) const CHOICE_INSTALL: isize = 1;
+pub(super) const CHOICE_DISMISS: isize = 2;
+/// `SPUUserUpdateStageInstalling` in the same header.
+const STAGE_INSTALLING: isize = 2;
 
 thread_local! {
+    /// The question `OFFER` is about.
+    static ASKED: Cell<u64> = const { Cell::new(0) };
     static STANDARD: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
-    /// Whether the update Sparkle last found is a Nightly.
-    static FOUND_NIGHTLY: Cell<bool> = const { Cell::new(false) };
+    /// The version Sparkle last found.
+    static FOUND: RefCell<String> = const { RefCell::new(String::new()) };
+    /// What the user is being asked in Sparkle's window.
+    static OFFER: RefCell<Option<Offer>> = const { RefCell::new(None) };
+}
+
+/// An update in Sparkle's window that the user hasn't answered.
+struct Offer {
+    version: String,
+    /// Downloaded, with an installer that waits.
+    staged: bool,
+    reply: RcBlock<dyn Fn(isize)>,
+}
+
+impl Offer {
+    fn allowed(&self) -> bool {
+        channel_allows(channel(), &self.version)
+    }
+
+    /// Pass the user's `choice` on, as far as it still holds: the channel may
+    /// have changed since the window opened, or a quit begun.
+    fn answer(self, choice: isize) {
+        let choice = match refresh(|r| r.found(self.allowed())) {
+            Found::Cancel => CHOICE_SKIP,
+            Found::Dismiss if choice == CHOICE_INSTALL => CHOICE_DISMISS,
+            _ => choice,
+        };
+        if choice == CHOICE_INSTALL && !self.staged {
+            // Sparkle starts the download in a later turn of the main queue.
+            FETCH.lock().downloads(self.version);
+        }
+        self.reply.call((choice,));
+    }
+}
+
+/// Keep `reply` for the user's answer. The block to give Sparkle's window in
+/// its place answers once, and only the update asked about last.
+pub(super) fn ask(
+    version: String,
+    staged: bool,
+    reply: RcBlock<dyn Fn(isize)>,
+) -> RcBlock<dyn Fn(isize)> {
+    let turn = next_turn();
+    ASKED.set(turn);
+    OFFER.replace(Some(Offer {
+        version,
+        staged,
+        reply,
+    }));
+    RcBlock::new(move |choice| {
+        if ASKED.get() == turn
+            && let Some(offer) = OFFER.take()
+        {
+            offer.answer(choice);
+        }
+    })
+}
+
+/// Answer an open window for the user when the channel refuses its update.
+/// Sparkle then closes it.
+pub(super) fn drop_refused_offer() {
+    let offer = OFFER.with_borrow_mut(|offer| offer.take_if(|offer| !offer.allowed()));
+    if let Some(offer) = offer {
+        tracing::info!("update: withdrawing the offer of {}", offer.version);
+        offer.answer(CHOICE_DISMISS);
+    }
+}
+
+/// Sparkle's session is over, and with it what it asked.
+pub(super) fn forget_offer() {
+    OFFER.take();
 }
 
 /// The `SPUStandardUserDriver` that shows what Agent Screen doesn't answer.
@@ -102,19 +175,23 @@ define_class!(
             state: &AnyObject,
             reply: &DynBlock<dyn Fn(isize)>,
         ) {
-            FOUND_NIGHTLY.set(item_is_nightly(item));
+            let version = channel_version(item);
+            FOUND.replace(version.clone());
             if answered(item_allowed(item), reply) {
                 return;
             }
+            // SAFETY: `-stage` of `SPUUserUpdateState` takes no arguments and returns an NSInteger enum.
+            let stage: isize = unsafe { msg_send![state, stage] };
+            let reply = ask(version, stage == STAGE_INSTALLING, reply.copy());
             standard(|inner| {
-                // SAFETY: forwards the call Sparkle made to us with the same arguments, to the standard driver that
+                // SAFETY: forwards the call Sparkle made to us, with a reply block of the same type, to the standard driver that
                 // implements `-showUpdateFoundWithAppcastItem:state:reply:` and returns void.
                 unsafe {
                     let () = msg_send![
                         inner,
                         showUpdateFoundWithAppcastItem: item,
                         state: state,
-                        reply: reply
+                        reply: &*reply
                     ];
                 }
             });
@@ -122,16 +199,16 @@ define_class!(
 
         #[unsafe(method(showReadyToInstallAndRelaunch:))]
         fn show_ready_to_install(&self, reply: &DynBlock<dyn Fn(isize)>) {
-            super::FETCH.lock().launched(super::fetch::now());
-            let allowed = super::channel() == Channel::Nightly || !FOUND_NIGHTLY.get();
-            if answered(allowed, reply) {
+            let version = FOUND.with_borrow(String::clone);
+            if answered(channel_allows(channel(), &version), reply) {
                 return;
             }
+            let reply = ask(version, true, reply.copy());
             standard(|inner| {
-                // SAFETY: forwards the call Sparkle made to us, with the same reply block, to the standard driver,
+                // SAFETY: forwards the call Sparkle made to us, with a reply block of the same type, to the standard driver,
                 // which implements `-showReadyToInstallAndRelaunch:` and returns void.
                 unsafe {
-                    let () = msg_send![inner, showReadyToInstallAndRelaunch: reply];
+                    let () = msg_send![inner, showReadyToInstallAndRelaunch: &*reply];
                 }
             });
         }

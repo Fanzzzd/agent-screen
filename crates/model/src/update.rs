@@ -44,7 +44,7 @@ mod fetch;
 mod refresh;
 
 pub use feed::{Build, Version, newest_offer};
-pub use fetch::{Fetch, LAUNCH_WAIT};
+pub use fetch::Fetch;
 pub use refresh::{
     By, DISARM_CHECKS, Found, Next, PEEK_FRESH_SECS, Peeked, Phase, QUIT_END_WAIT, QUIT_WAIT, Quit,
     Refresh,

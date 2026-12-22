@@ -1,7 +1,9 @@
 use super::channels::CHANNEL;
 use super::installer::{Installer, Presence, Process, Seen, wait_until_gone};
+use super::quit::{Begun, begin, decide, settled};
+use super::user_driver::{CHOICE_DISMISS, CHOICE_INSTALL, CHOICE_SKIP, ask};
 use super::*;
-use agent_screen_model::update::{Agent, QUIT_END_WAIT, QUIT_WAIT};
+use agent_screen_model::update::{Agent, Fetch, QUIT_END_WAIT, QUIT_WAIT};
 use std::io;
 use std::path::{Path, PathBuf};
 use std::process::Command;
@@ -86,7 +88,7 @@ fn a_quit_called_off_leaves_updates_and_later_quits_working() {
     assert!(quit(), "it waits for the cancelled installer");
     assert!(quit(), "and so does a second one");
     assert!(answers.borrow().is_empty());
-    quit::decide(false);
+    decide(false);
     assert_eq!(*answers.borrow(), [false], "one answer for the one quit");
     assert!(!quitting());
     assert!(disarming(), "and what was cancelled stays so");
@@ -106,7 +108,7 @@ fn a_quit_called_off_leaves_updates_and_later_quits_working() {
     // And so does the next quit.
     refresh(Refresh::disarm);
     assert!(quit());
-    quit::decide(true);
+    decide(true);
     assert_eq!(*answers.borrow(), [false, true]);
     assert!(quitting() && !disarming());
 }
@@ -260,95 +262,270 @@ fn a_quit_stays_when_nobody_can_tell_whether_the_installer_runs() {
 
 const NIGHTLY: &str = "0.0.3-nightly.20261222.1";
 
-/// A nightly that downloads for a user who has just gone back to Stable.
-fn downloading_a_refused_nightly() {
-    *CHANNEL.lock() = Some(Channel::Stable);
-    FETCH.lock().downloads(NIGHTLY.into());
+type Answers = Rc<RefCell<Vec<bool>>>;
+
+/// Begin a quit that tells `answers` whether it goes.
+fn quit(answers: &Answers) -> Begun {
+    let answers = answers.clone();
+    begin(move |goes| answers.borrow_mut().push(goes))
+}
+
+/// A user of `channel`, with nothing fetched.
+fn on(channel: Channel) {
+    *CHANNEL.lock() = Some(channel);
+    *FETCH.lock() = Fetch::default();
+}
+
+fn absent() -> Presence {
+    Presence::Absent
+}
+
+fn ends_nothing(_: &[Process]) {
+    panic!("nothing to end");
+}
+
+fn withdraws_nothing() -> bool {
+    panic!("launchd was asked for nothing");
+}
+
+/// The quit that waits is called off, and the next one, with the installer
+/// gone, goes. `answers` hears both.
+fn called_off_then_goes(answers: &Answers) {
+    decide(false);
+    assert_eq!(*answers.borrow(), [false], "before any display goes");
+    assert!(!quitting() && disarming(), "and it stays cancelled");
+    FETCH.lock().session_over();
+    assert_eq!(quit(answers), Begun::Settles);
+    let goes = settled(absent, ends_nothing, || true);
+    assert!(goes);
+    decide(goes);
+    assert_eq!(*answers.borrow(), [false, true]);
+    assert!(!refresh(|r| r.may_check()), "Sparkle starts nothing more");
 }
 
 #[test]
 fn a_quit_waits_for_a_download_the_channel_refuses() {
     let _shared = SHARED.lock();
-    let answers = Rc::new(RefCell::new(Vec::new()));
-    let quit = || {
-        let answers = answers.clone();
-        begin_quit(move |goes| answers.borrow_mut().push(goes))
-    };
-    downloading_a_refused_nightly();
-    assert!(quit(), "no installer runs, but one may start");
+    let answers = Answers::default();
+    on(Channel::Stable);
+    FETCH.lock().downloads(NIGHTLY.into());
+    assert_eq!(quit(&answers), Begun::Settles, "an installer may yet start");
     assert!(disarming(), "what it stages is cancelled");
-    assert!(
-        answers.borrow().is_empty(),
-        "so no display is dismissed yet"
-    );
+    assert!(answers.borrow().is_empty(), "no display is dismissed yet");
 
-    // It doesn't end, and no installer shows.
+    // The download doesn't end, and no installer shows.
     let start = Instant::now();
-    assert!(!quit::settled(
-        || Presence::Absent,
-        |_| panic!("nothing to end")
-    ));
+    assert!(!settled(absent, ends_nothing, withdraws_nothing));
     assert!(start.elapsed() >= QUIT_WAIT + QUIT_END_WAIT);
-    quit::decide(false);
-    assert_eq!(*answers.borrow(), [false]);
-    assert!(!quitting() && disarming());
-
-    // Once Sparkle's session is over the next quit goes.
-    assert!(quit());
-    FETCH.lock().session_over();
-    assert!(quit::settled(
-        || Presence::Absent,
-        |_| panic!("nothing to end")
-    ));
-    quit::decide(true);
-    assert_eq!(*answers.borrow(), [false, true]);
-    assert!(
-        !refresh(|r| r.may_check()),
-        "and Sparkle starts nothing more"
-    );
+    called_off_then_goes(&answers);
 }
 
 #[test]
-fn an_installer_that_starts_late_and_cannot_be_ended_calls_the_quit_off() {
+fn a_quit_waits_until_launchd_has_no_job_for_a_refused_installer() {
     let _shared = SHARED.lock();
-    let late = Presence::Running(vec![Process { pid: 7, start: 5 }]);
-    // One this user can't end, and one nobody can tell from others.
-    for (shows, ends) in [(late, true), (Presence::Unknown, false)] {
-        downloading_a_refused_nightly();
-        let answers = Rc::new(RefCell::new(Vec::new()));
-        let told = answers.clone();
-        assert!(begin_quit(move |goes| told.borrow_mut().push(goes)));
+    let answers = Answers::default();
+    on(Channel::Stable);
+    // Sparkle asked for the installer and gave up on it. None has shown.
+    FETCH.lock().launches(NIGHTLY.into());
+    FETCH.lock().session_over();
+    assert_eq!(quit(&answers), Begun::Settles);
+    assert!(
+        !settled(absent, ends_nothing, withdraws_nothing),
+        "launchd may not have the job yet"
+    );
+    FETCH.lock().submitted();
+    assert!(!settled(absent, ends_nothing, || false), "it keeps the job");
+    decide(false);
+    assert_eq!(*answers.borrow(), [false]);
 
-        // The download is done, and its installer shows up a second later.
-        FETCH.lock().launches(NIGHTLY.into(), fetch::now());
-        FETCH.lock().session_over();
-        let start = Instant::now();
-        let ended = Cell::new(0);
-        let look = || {
-            if start.elapsed() < Duration::from_secs(1) {
-                Presence::Absent
+    // The installer starts just before launchd drops the job.
+    assert_eq!(quit(&answers), Begun::Settles);
+    let running = Cell::new(false);
+    let ended = Cell::new(false);
+    let goes = settled(
+        || {
+            if running.get() {
+                Presence::Running(vec![Process { pid: 7, start: 5 }])
             } else {
-                shows.clone()
+                Presence::Absent
             }
-        };
-        let goes = quit::settled(look, |_| ended.set(ended.get() + 1));
-        assert!(!goes, "{shows:?}");
-        assert_eq!(ended.get() > 0, ends, "{shows:?}");
-        quit::decide(goes);
-        assert_eq!(*answers.borrow(), [false], "before any display goes");
-        assert!(!quitting() && disarming());
-        FETCH.lock().launched(fetch::now());
+        },
+        |_| {
+            ended.set(true);
+            running.set(false);
+        },
+        || {
+            running.set(true);
+            true
+        },
+    );
+    assert!(goes && ended.get(), "it was seen and ended first");
+    decide(goes);
+    assert_eq!(*answers.borrow(), [false, true]);
+}
+
+#[test]
+fn an_installer_that_cannot_be_seen_or_ended_calls_the_quit_off() {
+    let _shared = SHARED.lock();
+    let running = || Presence::Running(vec![Process { pid: 7, start: 5 }]);
+    let looks: [(&dyn Fn() -> Presence, bool); 2] =
+        [(&running, true), (&|| Presence::Unknown, false)];
+    for (look, ends) in looks {
+        let answers = Answers::default();
+        refresh(Refresh::quit_called_off);
+        refresh(Refresh::reset);
+        on(Channel::Stable);
+        FETCH.lock().downloads(NIGHTLY.into());
+        assert_eq!(quit(&answers), Begun::Settles);
+        // Nothing is fetched any more, so only the process is in the way.
+        FETCH.lock().session_over();
+        assert!(!FETCH.lock().may_stage_refused(Channel::Stable));
+        let ended = Cell::new(0);
+        let goes = settled(look, |_| ended.set(ended.get() + 1), withdraws_nothing);
+        assert!(!goes, "{:?}", look());
+        assert_eq!(ended.get() > 0, ends, "{:?}", look());
+        called_off_then_goes(&answers);
     }
 }
 
 #[test]
 fn a_quit_leaves_a_download_the_channel_takes() {
     let _shared = SHARED.lock();
-    *CHANNEL.lock() = Some(Channel::Stable);
+    on(Channel::Stable);
     FETCH.lock().downloads("0.0.3".into());
     assert!(!begin_quit(|_| panic!("nothing to wait for")));
     assert!(!disarming());
-    FETCH.lock().session_over();
+    on(Channel::Stable);
+}
+
+type Replies = Rc<RefCell<Vec<isize>>>;
+
+/// Sparkle's window offers `version`. The block is its buttons, and the list
+/// what Sparkle hears.
+fn offer(version: &str, staged: bool) -> (RcBlock<dyn Fn(isize)>, Replies) {
+    let replies = Replies::default();
+    let heard = replies.clone();
+    let reply = RcBlock::new(move |choice| heard.borrow_mut().push(choice));
+    (ask(version.into(), staged, reply), replies)
+}
+
+#[test]
+fn leaving_nightly_withdraws_an_open_offer() {
+    let _shared = SHARED.lock();
+    for staged in [false, true] {
+        on(Channel::Nightly);
+        let (press, replies) = offer(NIGHTLY, staged);
+        *CHANNEL.lock() = Some(Channel::Stable);
+        channels::leave_nightly();
+        assert_eq!(*replies.borrow(), [CHOICE_SKIP], "without a press");
+        press.call((CHOICE_INSTALL,));
+        assert_eq!(*replies.borrow(), [CHOICE_SKIP], "too late");
+        assert!(!FETCH.lock().downloads_refused(Channel::Stable));
+    }
+    // One of this channel's stays open.
+    let (press, replies) = offer("0.0.3", false);
+    channels::leave_nightly();
+    assert!(replies.borrow().is_empty());
+    refresh(Refresh::reset);
+    press.call((CHOICE_INSTALL,));
+    assert_eq!(*replies.borrow(), [CHOICE_INSTALL]);
+    on(Channel::Stable);
+}
+
+#[test]
+fn an_offer_the_channel_refuses_by_now_starts_nothing() {
+    let _shared = SHARED.lock();
+    for choice in [CHOICE_INSTALL, CHOICE_DISMISS] {
+        on(Channel::Nightly);
+        let (press, replies) = offer(NIGHTLY, false);
+        *CHANNEL.lock() = Some(Channel::Stable);
+        press.call((choice,));
+        assert_eq!(*replies.borrow(), [CHOICE_SKIP]);
+        assert!(disarming() && !FETCH.lock().downloads_refused(Channel::Stable));
+    }
+}
+
+#[test]
+fn a_quit_that_settles_takes_no_install() {
+    let _shared = SHARED.lock();
+    // Another version is being cancelled, which `settled` saw the end of.
+    on(Channel::Stable);
+    refresh(Refresh::disarm);
+    let answers = Answers::default();
+    assert_eq!(quit(&answers), Begun::Settles);
+    refresh(|r| r.cycle_done(false));
+    refresh(|r| r.feed_loaded(false));
+    assert!(settled(absent, ends_nothing, withdraws_nothing));
+    let (press, replies) = offer("0.0.3", false);
+    press.call((CHOICE_INSTALL,));
+    assert!(!replies.borrow().contains(&CHOICE_INSTALL));
+
+    // Nor does an offer of a refused version survive the start of one.
+    decide(false);
+    refresh(Refresh::reset);
+    on(Channel::Nightly);
+    let (press, replies) = offer(NIGHTLY, false);
+    *CHANNEL.lock() = Some(Channel::Stable);
+    assert_eq!(quit(&answers), Begun::Settles);
+    assert_eq!(*replies.borrow(), [CHOICE_SKIP]);
+    press.call((CHOICE_INSTALL,));
+    assert_eq!(*replies.borrow(), [CHOICE_SKIP]);
+}
+
+#[test]
+fn a_quit_right_after_an_install_was_agreed_to_waits_for_its_download() {
+    let _shared = SHARED.lock();
+    on(Channel::Nightly);
+    let (press, replies) = offer(NIGHTLY, false);
+    press.call((CHOICE_INSTALL,));
+    assert_eq!(*replies.borrow(), [CHOICE_INSTALL]);
+    // Sparkle's block that starts the download hasn't run yet.
+    *CHANNEL.lock() = Some(Channel::Stable);
+    let answers = Answers::default();
+    assert_eq!(quit(&answers), Begun::Settles);
+    assert!(!settled(absent, ends_nothing, withdraws_nothing));
+    called_off_then_goes(&answers);
+}
+
+/// Ends launchd's test job, passed or not.
+struct Job(String);
+
+impl Drop for Job {
+    fn drop(&mut self) {
+        Command::new("/bin/launchctl")
+            .args(["remove", &self.0])
+            .status()
+            .ok();
+    }
+}
+
+#[test]
+fn launchd_drops_the_job_of_this_apps_installer_and_no_other_one() {
+    let dir = tempfile::tempdir().unwrap();
+    let dir = fs_err::canonicalize(dir.path()).unwrap();
+    let installer = |app: &str| Installer {
+        bundle: dir.join(app),
+        bundle_id: format!("{BUNDLE_ID}.job{}", std::process::id()),
+    };
+    let (ours, copy) = (installer("Agent Screen.app"), installer("Copy.app"));
+    assert!(ours.withdraw(), "launchd has no such job");
+
+    // No program is there, so no process ever shows.
+    let job = Job(format!("{}-sparkle-updater", ours.bundle_id));
+    let submitted = Command::new("/bin/launchctl")
+        .args(["submit", "-l", &job.0, "--"])
+        .arg(autoupdate(&ours.bundle))
+        .status()
+        .unwrap();
+    assert!(submitted.success());
+    assert_eq!(ours.presence(), Presence::Absent);
+    assert!(copy.withdraw(), "another copy's isn't its own");
+    assert!(!ours.withdraw(), "the job was there still");
+    let start = Instant::now();
+    while !ours.withdraw() {
+        assert!(start.elapsed() < Duration::from_secs(5), "it stays");
+        std::thread::sleep(Duration::from_millis(50));
+    }
 }
 
 const PLAYS_INSTALLER: &str = "AGENTSCREEN_TEST_PLAYS_INSTALLER";

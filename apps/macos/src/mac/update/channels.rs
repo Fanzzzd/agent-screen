@@ -3,6 +3,7 @@
 
 use super::{
     cancel_staged, check_in_background, clear_skipped_version, feed, pending, quitting, refresh,
+    user_driver,
 };
 use agent_screen_model::update::{Channel, Next, Refresh};
 use parking_lot::Mutex;
@@ -45,7 +46,8 @@ pub(crate) fn set_channel(channel: Channel) -> bool {
     true
 }
 
-fn leave_nightly() {
+pub(super) fn leave_nightly() {
+    user_driver::drop_refused_offer();
     let staged = pending();
     let nightly = staged
         .as_deref()

@@ -6,7 +6,7 @@
 
 use super::fetch::{self, FETCH};
 use super::installer::{self, Presence, Process};
-use super::{PEEK, channel, check_soon, disarming, refresh};
+use super::{PEEK, channel, check_soon, disarming, refresh, user_driver};
 use crate::mac::native;
 use agent_screen_model::update::{Next, Refresh};
 use std::cell::RefCell;
@@ -27,17 +27,45 @@ pub(super) fn quitting() -> bool {
 /// when the quit goes ahead at once. True when it waits for an installer
 /// that is being cancelled, or that may yet start for a download the channel
 /// refuses: `decided` then learns on the main thread whether it goes ahead,
-/// which it does once the download is over and the installer's process is
-/// gone. An installer that may still run or start would install what was
-/// cancelled, so that calls the quit off, and updates go on.
+/// which it does once the download is over, launchd has no job for the
+/// installer and its process is gone. An installer that may still run or
+/// start would install what was cancelled, so that calls the quit off, and
+/// updates go on.
 ///
 /// True too, without `decided`, for a second quit while the first one waits
 /// or tidies up.
 pub(crate) fn begin_quit(decided: impl FnOnce(bool) + 'static) -> bool {
-    if quitting() {
-        return true;
+    match begin(decided) {
+        Begun::Goes => return false,
+        Begun::Already => {}
+        Begun::Settles => {
+            fetch::end_refused_soon();
+            std::thread::spawn(|| {
+                let goes = settled(installer::presence, installer::end, installer::withdraw);
+                native::main_runloop(move || decide(goes));
+            });
+        }
     }
-    let refused = FETCH.lock().may_stage_refused(channel(), fetch::now());
+    true
+}
+
+/// What a quit comes to at first.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum Begun {
+    /// At once.
+    Goes,
+    /// Another one is under way.
+    Already,
+    /// Once `settled` says so, which `decide` then takes.
+    Settles,
+}
+
+pub(super) fn begin(decided: impl FnOnce(bool) + 'static) -> Begun {
+    if quitting() {
+        return Begun::Already;
+    }
+    user_driver::drop_refused_offer();
+    let refused = FETCH.lock().may_stage_refused(channel());
     if refused && !disarming() {
         refresh(Refresh::disarm);
     }
@@ -45,35 +73,35 @@ pub(crate) fn begin_quit(decided: impl FnOnce(bool) + 'static) -> bool {
     PEEK.with(|peek| peek.borrow_mut().take());
     if !disarming() {
         refresh(Refresh::quit_goes);
-        return false;
+        return Begun::Goes;
     }
-    fetch::end_refused();
     WAITING.with(|waiting| *waiting.borrow_mut() = Some(Box::new(decided)));
-    std::thread::spawn(|| {
-        let goes = settled(installer::presence, installer::end);
-        native::main_runloop(move || decide(goes));
-    });
-    true
+    Begun::Settles
 }
 
 /// Wait until nothing that was cancelled can install any more. `look` finds
-/// the installer's process, and `end` ends it.
-pub(super) fn settled(look: impl Fn() -> Presence, end: impl Fn(&[Process])) -> bool {
+/// the installer's process, `end` ends it, and `withdraw` says whether
+/// launchd has no job left that starts one.
+pub(super) fn settled(
+    look: impl Fn() -> Presence,
+    end: impl Fn(&[Process]),
+    withdraw: impl Fn() -> bool,
+) -> bool {
     installer::wait_until_gone(
         || {
             // Read before the processes are: an installer that starts in
             // between is then among them.
-            let may_start = FETCH.lock().may_stage_refused(channel(), fetch::now());
-            match look() {
-                Presence::Absent if may_start => Presence::Unknown,
-                Presence::Running(processes) => {
-                    for process in &processes {
-                        FETCH.lock().launched(fetch::at(process.start));
-                    }
-                    Presence::Running(processes)
-                }
-                presence => presence,
+            let may_start = FETCH.lock().may_stage_refused(channel());
+            let presence = look();
+            if presence != Presence::Absent || !may_start {
+                return presence;
             }
+            let submitted = FETCH.lock().submitted_refused(channel());
+            if submitted && withdraw() {
+                FETCH.lock().withdrawn();
+            }
+            // launchd may have started it since the look, so look again.
+            Presence::Unknown
         },
         end,
     )

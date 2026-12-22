@@ -4,74 +4,82 @@
 
 #[cfg(not(test))]
 use crate::prelude::*;
-use core::time::Duration;
 
 use super::{Channel, channel_allows};
 
-/// How long an installer that Sparkle asked for may take to show up as a
-/// process. Sparkle's gives up when it hears nothing for as long
-/// (`FIRST_UPDATER_MESSAGE_TIMEOUT` in `AppInstaller.m`, 2.10.1).
-pub const LAUNCH_WAIT: Duration = Duration::from_secs(18);
-
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-enum Stage {
-    /// Sparkle fetches nothing, or its installer's process says the rest.
-    #[default]
-    None,
-    Downloading,
-    /// Sparkle asked for the installer then, on a clock that only goes on.
-    Launching(Duration),
+/// The installer Sparkle last asked launchd for.
+#[derive(Clone, Debug)]
+struct Launch {
+    version: String,
+    /// Sparkle's request has run, so launchd knows the job or never will.
+    submitted: bool,
 }
 
-/// What Sparkle fetches, from the start of the download until its
-/// installer's process is there.
+/// What Sparkle fetches, and the installer it asked for. Time proves
+/// nothing here: launchd may start a job long after Sparkle gave up on it.
 #[derive(Clone, Debug, Default)]
 pub struct Fetch {
-    version: String,
-    stage: Stage,
+    download: Option<String>,
+    launch: Option<Launch>,
 }
 
 impl Fetch {
+    /// Sparkle downloads `version`, or is about to.
     pub fn downloads(&mut self, version: String) {
-        self.version = version;
-        self.stage = Stage::Downloading;
+        self.download = Some(version);
     }
 
-    /// The download is done and Sparkle asks for the installer. Nothing
-    /// takes that back, not even the end of the session.
-    pub fn launches(&mut self, version: String, now: Duration) {
-        self.version = version;
-        self.stage = Stage::Launching(now);
+    /// The download is done and Sparkle asks for the installer, which ends
+    /// the one before.
+    pub fn launches(&mut self, version: String) {
+        self.download = None;
+        self.launch = Some(Launch {
+            version,
+            submitted: false,
+        });
     }
 
-    /// An installer's process is there, which started `at`. One from before
-    /// Sparkle asked is not the one still to come.
-    pub fn launched(&mut self, at: Duration) {
-        if matches!(self.stage, Stage::Launching(asked) if at >= asked) {
-            self.stage = Stage::None;
+    /// Sparkle's request to launchd has run, whatever came of it.
+    pub fn submitted(&mut self) {
+        if let Some(launch) = &mut self.launch {
+            launch.submitted = true;
         }
     }
 
-    /// Sparkle's session is over, and its download with it.
+    /// Sparkle's session is over, and its download with it. The installer
+    /// isn't: Sparkle also gives up on one that is only slow to start.
     pub fn session_over(&mut self) {
-        if self.stage == Stage::Downloading {
-            self.stage = Stage::None;
+        self.download = None;
+    }
+
+    /// launchd has no job left that starts the installer.
+    pub fn withdrawn(&mut self) {
+        if self.launch.as_ref().is_some_and(|launch| launch.submitted) {
+            self.launch = None;
         }
     }
 
     /// Whether a download runs for a version `channel` refuses.
     pub fn downloads_refused(&self, channel: Channel) -> bool {
-        self.stage == Stage::Downloading && !channel_allows(channel, &self.version)
+        self.download
+            .as_deref()
+            .is_some_and(|version| !channel_allows(channel, version))
+    }
+
+    /// Whether launchd may hold a job for a version `channel` refuses.
+    pub fn submitted_refused(&self, channel: Channel) -> bool {
+        self.launch
+            .as_ref()
+            .is_some_and(|l| l.submitted && !channel_allows(channel, &l.version))
     }
 
     /// Whether an installer may yet start for a version `channel` refuses.
-    pub fn may_stage_refused(&self, channel: Channel, now: Duration) -> bool {
-        let may_start = match self.stage {
-            Stage::None => false,
-            Stage::Downloading => true,
-            Stage::Launching(since) => now.saturating_sub(since) < LAUNCH_WAIT,
-        };
-        may_start && !channel_allows(channel, &self.version)
+    pub fn may_stage_refused(&self, channel: Channel) -> bool {
+        self.downloads_refused(channel)
+            || self
+                .launch
+                .as_ref()
+                .is_some_and(|l| !channel_allows(channel, &l.version))
     }
 }
 
@@ -80,42 +88,43 @@ mod tests {
     use super::*;
 
     const NIGHTLY: &str = "0.0.3-nightly.20261222.1";
-    const T: Duration = Duration::from_secs(100);
 
     #[test]
     fn a_refused_download_may_stage_until_its_session_is_over() {
         let mut fetch = Fetch::default();
-        assert!(!fetch.may_stage_refused(Channel::Stable, T));
+        assert!(!fetch.may_stage_refused(Channel::Stable));
         fetch.downloads(NIGHTLY.into());
-        assert!(!fetch.may_stage_refused(Channel::Nightly, T), "wanted");
-        assert!(fetch.may_stage_refused(Channel::Stable, T * 100));
+        assert!(!fetch.may_stage_refused(Channel::Nightly), "wanted");
+        assert!(fetch.may_stage_refused(Channel::Stable));
         assert!(fetch.downloads_refused(Channel::Stable));
-        fetch.launched(T);
-        assert!(fetch.downloads_refused(Channel::Stable), "not its process");
         fetch.session_over();
-        assert!(!fetch.may_stage_refused(Channel::Stable, T));
+        assert!(!fetch.may_stage_refused(Channel::Stable));
 
         fetch.downloads("0.0.2".into());
-        assert!(!fetch.may_stage_refused(Channel::Stable, T), "a release");
+        assert!(!fetch.may_stage_refused(Channel::Stable), "a release");
     }
 
     #[test]
-    fn a_launch_may_stage_until_its_process_shows() {
+    fn a_launch_may_stage_until_launchd_has_no_job() {
         let mut fetch = Fetch::default();
         fetch.downloads(NIGHTLY.into());
-        fetch.launches(NIGHTLY.into(), T);
+        fetch.launches(NIGHTLY.into());
+        assert!(!fetch.downloads_refused(Channel::Stable), "it is done");
+        fetch.withdrawn();
         assert!(
-            !fetch.downloads_refused(Channel::Stable),
-            "too late to stop"
+            fetch.may_stage_refused(Channel::Stable),
+            "launchd didn't know the job yet"
         );
+        assert!(!fetch.submitted_refused(Channel::Stable));
+        fetch.submitted();
         fetch.session_over();
-        assert!(fetch.may_stage_refused(Channel::Stable, T), "still to come");
-        let late = T + LAUNCH_WAIT;
-        assert!(fetch.may_stage_refused(Channel::Stable, T.saturating_add(LAUNCH_WAIT / 2)));
-        assert!(!fetch.may_stage_refused(Channel::Stable, late), "it failed");
-        fetch.launched(T / 2);
-        assert!(fetch.may_stage_refused(Channel::Stable, T), "an old one");
-        fetch.launched(T);
-        assert!(!fetch.may_stage_refused(Channel::Stable, T));
+        assert!(fetch.submitted_refused(Channel::Stable), "Sparkle gave up");
+        // The next download doesn't take it back either.
+        fetch.downloads("0.0.2".into());
+        fetch.session_over();
+        assert!(fetch.may_stage_refused(Channel::Stable));
+        assert!(!fetch.may_stage_refused(Channel::Nightly), "wanted");
+        fetch.withdrawn();
+        assert!(!fetch.may_stage_refused(Channel::Stable));
     }
 }

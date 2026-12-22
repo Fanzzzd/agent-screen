@@ -198,6 +198,16 @@ pub(super) fn end(processes: &[Process]) {
     }
 }
 
+/// Whether launchd has no job left for this app's installer. It removes one
+/// it has.
+pub(super) fn withdraw() -> bool {
+    match of_this_app() {
+        Ok(None) => true,
+        Ok(Some(installer)) => installer.withdraw(),
+        Err(_) => false,
+    }
+}
+
 /// Whether a staged update's installer runs, or may.
 pub(super) fn may_run() -> bool {
     presence() != Presence::Absent

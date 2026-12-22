@@ -1,36 +1,38 @@
 //! What Sparkle fetches now, and how a quit ends a download.
 
-use super::{UPDATER, channel};
+use super::{UPDATER, channel, session_in_progress};
+use crate::mac::native;
 use agent_screen_model::update::Fetch;
 use objc2::runtime::AnyObject;
 use objc2::{msg_send, sel};
 use objc2_foundation::{NSError, NSString};
 use parking_lot::Mutex;
 use std::sync::LazyLock;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 /// Written by Sparkle's callbacks, and read by the thread a quit waits on.
 pub(super) static FETCH: LazyLock<Mutex<Fetch>> = LazyLock::new(Mutex::default);
 
-/// The clock `Fetch` counts on.
-pub(super) fn now() -> Duration {
-    Duration::from_millis(crate::num::mono_ms())
+/// Sparkle is about to ask launchd for the installer of `version`. It does
+/// that in a block it puts on the main queue next. One put there from a
+/// block that is ahead of Sparkle's runs after it, and Sparkle's request is
+/// done by then, also when its session was ended meanwhile.
+pub(super) fn launches(version: String) {
+    FETCH.lock().launches(version);
+    native::main_async(|| native::main_async(|| FETCH.lock().submitted()));
 }
 
-/// When a process did that started `start` microseconds after 1970, on that
-/// clock.
-pub(super) fn at(start: u64) -> Duration {
-    let wall = SystemTime::now().duration_since(UNIX_EPOCH);
-    let age = wall
-        .unwrap_or_default()
-        .saturating_sub(Duration::from_micros(start));
-    now().saturating_sub(age)
+/// End a download that the channel refuses, if one runs, in the main
+/// queue's next turn. A download the user agreed to a moment ago starts in a
+/// turn before that.
+pub(super) fn end_refused_soon() {
+    native::main_async(end_refused);
 }
 
-/// End a download that the channel refuses, if one runs.
-pub(super) fn end_refused() {
+fn end_refused() {
     let refused = FETCH.lock().downloads_refused(channel());
-    if refused {
+    if refused && !session_in_progress() {
+        FETCH.lock().session_over();
+    } else if refused {
         tracing::info!("update: ending a download that the channel refuses");
         abort_session();
     }
