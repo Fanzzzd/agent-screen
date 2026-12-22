@@ -297,7 +297,8 @@ pub(crate) fn physically_on_display(display: DisplayId, target: WindowTarget) ->
 /// The Open and Save panels on `display` that keep one of the apps `pids`
 /// from taking input (`agent_screen_model::hosted_panel`): drawn by another
 /// process at the frame of a window Accessibility can't move. Blocking: two
-/// window lists, and with a candidate Accessibility reads of its app.
+/// window lists, and with a candidate its app's own list and Accessibility
+/// reads of the app.
 pub(crate) fn hosted_panels_on(display: DisplayId, pids: &[i32]) -> Vec<HostedPanel> {
     if pids.is_empty() {
         return Vec::new();
@@ -311,15 +312,17 @@ pub(crate) fn hosted_panels_on(display: DisplayId, pids: &[i32]) -> Vec<HostedPa
     let unmovable = crate::mac::input::unmovable_hosts(panels.iter().map(|p| p.target));
     panels.retain(|p| unmovable.contains(&p.target.window_id));
     let ids: HashSet<u32> = panels.iter().map(|p| p.target.window_id).collect();
+    if panels.is_empty() {
+        return panels;
+    }
+    let on_screen = cg::on_screen_ids();
     let mut sheeted: HashMap<u32, bool> = HashMap::new();
     for panel in &mut panels {
         let pid = panel.target.pid;
-        panel.beside = shown
-            .iter()
-            .map(|w| w.target)
-            .filter(|t| t.pid == pid && !ids.contains(&t.window_id))
-            .map(|t| t.window_id)
-            .collect();
+        panel.beside = siblings(pid, &shown, &cg::windows_of(pid), &on_screen, |window| {
+            cg::space_count(window) == 0
+        });
+        panel.beside.retain(|w| !ids.contains(w));
         let ancestors = cg::window_ancestors(panel.target.window_id).map(|mut windows| {
             windows.retain(|w| !ids.contains(w));
             windows
@@ -333,6 +336,32 @@ pub(crate) fn hosted_panels_on(display: DisplayId, pids: &[i32]) -> Vec<HostedPa
         panel.attached = hosted_panel::attached(ancestors, with_sheets);
     }
     panels
+}
+
+/// The windows of app `pid` that a panel on a display may belong to: those
+/// `shown` there, and of all it has `listed` those a user would find again,
+/// minimized, hidden or on another Space. One its app `ordered_out` is none.
+pub(super) fn siblings(
+    pid: i32,
+    shown: &[Window],
+    listed: &[cg::WindowInfo],
+    on_screen: &HashSet<u32>,
+    ordered_out: impl Fn(u32) -> bool,
+) -> Vec<u32> {
+    let here = shown.iter().map(|w| w.target).filter(|t| t.pid == pid);
+    let out_of_sight = listed.iter().filter(|w| {
+        w.target.pid == pid
+            && (0..=8).contains(&w.layer)
+            && w.bounds.width > 40.0
+            && w.bounds.height > 40.0
+            && !on_screen.contains(&w.target.window_id)
+            && !ordered_out(w.target.window_id)
+    });
+    let ids: std::collections::BTreeSet<u32> = here
+        .chain(out_of_sight.map(|w| w.target))
+        .map(|t| t.window_id)
+        .collect();
+    ids.into_iter().collect()
 }
 
 /// The windows of `shown`, as `on_display` lists a display covering `area`,
@@ -381,7 +410,7 @@ pub(crate) fn departure(display: DisplayId, target: WindowTarget) -> Departure {
     let start = std::time::Instant::now();
     loop {
         let seen = placed(display, target, &all(), &online_display_areas())
-            .unwrap_or_else(|| off_screen_departure(display, target.window_id));
+            .unwrap_or_else(|| off_screen_departure(display, target));
         let waited = u64::try_from(start.elapsed().as_millis()).unwrap_or(u64::MAX);
         if let Some(settled) = hosted_panel::settled(seen, waited) {
             return settled;
@@ -390,10 +419,33 @@ pub(crate) fn departure(display: DisplayId, target: WindowTarget) -> Departure {
     }
 }
 
-/// Whether `target` is on screen on a display other than `display`. False
-/// when macOS lists it on none, as while displays reconfigure. Blocking.
-pub(crate) fn shows_elsewhere(display: DisplayId, target: WindowTarget) -> bool {
-    placed(display, target, &all(), &online_display_areas()) == Some(Departure::Left)
+/// What shows that an on-screen window already left a display.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum LeftWhen {
+    /// It is off the display, wherever it is: an ordinary window may sit in
+    /// `AeroSpace`'s closet, which no display list has.
+    OffDisplay,
+    /// It is on another listed display, for a Hosted Panel.
+    OnAnother,
+}
+
+/// Whether on-screen `target` left `display`. Blocking.
+pub(crate) fn already_left(display: DisplayId, target: WindowTarget, when: LeftWhen) -> bool {
+    left_when(when, display, target, &all(), &online_display_areas())
+}
+
+pub(super) fn left_when(
+    when: LeftWhen,
+    display: DisplayId,
+    target: WindowTarget,
+    windows: &[Window],
+    online: &[(DisplayId, Rect, bool)],
+) -> bool {
+    match placed(display, target, windows, online) {
+        Some(Departure::Left) => true,
+        Some(Departure::Unknown) => when == LeftWhen::OffDisplay,
+        Some(Departure::Here) | None => false,
+    }
 }
 
 /// Where on-screen `target` is, from `display`, or None when `windows`
@@ -425,8 +477,9 @@ pub(super) fn placed(
 
 /// Where a window no screen shows is, from `display`: minimized or on
 /// another Space, its Spaces still name its display.
-fn off_screen_departure(display: DisplayId, window: u32) -> Departure {
-    let spaces = cg::window_spaces(window);
+fn off_screen_departure(display: DisplayId, target: WindowTarget) -> Departure {
+    let frame = cg::routing_window_bounds(target);
+    let spaces = cg::window_spaces(target.window_id);
     let own = cg::display_uuid(display);
     let is_own = |uuid: &str| {
         own.as_ref()
@@ -437,7 +490,7 @@ fn off_screen_departure(display: DisplayId, window: u32) -> Departure {
     let displays = cg::display_spaces()
         .filter(|displays| displays.iter().any(|d| is_own(&d.uuid)))
         .unwrap_or_default();
-    hosted_panel::departed_off_screen(spaces.as_deref(), |space| {
+    hosted_panel::departed_off_screen(frame, spaces, |space| {
         displays
             .iter()
             .any(|d| !is_own(&d.uuid) && (d.current == space || d.user_spaces.contains(&space)))

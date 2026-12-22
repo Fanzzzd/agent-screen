@@ -5,9 +5,10 @@ pub(crate) mod transaction;
 pub(crate) use transaction::{CompatWindowEntry, EndSeed};
 
 use super::Core;
+use crate::mac::windows::LeftWhen;
 use crate::model::{DisplayId, WindowId, WindowTarget};
 use crate::numbers::Sent;
-use agent_screen_model::hosted_panel;
+use agent_screen_model::hosted_panel::{self, HostedPanel};
 use agent_screen_model::request::{Answer, Effect, Kind, RequestId, Unanswered};
 use gpui::{AsyncApp, Context, Entity, WeakEntity};
 use panels::PanelReturn;
@@ -61,7 +62,7 @@ impl Core {
         }
         if self.is_returning_handover(id, lt, window) {
             self.await_take_back(id, lt, window);
-            self.return_handover_targets(id, lt, Vec::new(), cx);
+            self.return_handover_targets(id, lt, Vec::new(), Vec::new(), cx);
             return;
         }
         let Some(target) = self
@@ -74,7 +75,7 @@ impl Core {
             return;
         };
         self.begin_end_transaction_handover(id, lt, target);
-        self.return_handover_targets(id, lt, vec![target], cx);
+        self.return_handover_targets(id, lt, vec![target], Vec::new(), cx);
     }
 
     /// One-shot return for Handovers whose end-of-display return was deferred
@@ -123,7 +124,7 @@ impl Core {
             }
         }
         for ((id, lt), targets) in ready {
-            self.return_handover_targets(id, lt, targets, cx);
+            self.return_handover_targets(id, lt, targets, Vec::new(), cx);
         }
     }
 
@@ -131,6 +132,17 @@ impl Core {
         &mut self,
         id: DisplayId,
         moving: &[u32],
+        cx: &mut Context<Self>,
+    ) {
+        self.return_handovers_with(id, moving, Vec::new(), cx);
+    }
+
+    /// `return_handovers`, with the panels an earlier look `found`.
+    fn return_handovers_with(
+        &mut self,
+        id: DisplayId,
+        moving: &[u32],
+        found: Vec<HostedPanel>,
         cx: &mut Context<Self>,
     ) {
         let Some(d) = self.displays.get(id) else {
@@ -205,17 +217,19 @@ impl Core {
         {
             self.check_transit(id, from_lifetime, candidate, targets, cx);
         } else {
-            self.return_handover_targets(id, from_lifetime, targets, cx);
+            self.return_handover_targets(id, from_lifetime, targets, found, cx);
         }
     }
 
     /// Return `targets`, and the Open and Save panels of their apps and of
-    /// the apps whose windows the user is taking back already (#700).
+    /// the apps whose windows the user is taking back already (#700). `found`
+    /// holds the panels an earlier look saw.
     fn return_handover_targets(
         &mut self,
         id: DisplayId,
         from_lifetime: u64,
         targets: Vec<WindowTarget>,
+        found: Vec<HostedPanel>,
         cx: &mut Context<Self>,
     ) {
         let taken_back = panels::taken_back_in(
@@ -251,7 +265,7 @@ impl Core {
                 return;
             };
             let hosts = [targets.as_slice(), &taken_back].concat();
-            let panels = panels::probe(id, &hosts, cx).await;
+            let panels = panels::probe(id, &hosts, found, cx).await;
             // Before any window's return is confirmed, so the end stays
             // `returning` until its panels have gone too (#700).
             let Ok((targets, panels, wants_transit)) = this.update(cx, |core, _| {
@@ -744,7 +758,11 @@ async fn run_one_handover_return(
         }
     }
     let rollback = given.clone();
-    let Some(task) = super::hooks::send_home_if_there(target, id, Some(given), cx) else {
+    let when = match ctx.panel(target) {
+        Some(_) => LeftWhen::OnAnother,
+        None => LeftWhen::OffDisplay,
+    };
+    let Some(task) = super::hooks::send_home_if_there(target, id, Some(given), when, cx) else {
         this.update(cx, |core, _| {
             core.displays.give_back_failed_on(id, rollback);
             core.end_returning_handover(id, from_lifetime, window);

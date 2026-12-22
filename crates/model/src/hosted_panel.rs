@@ -10,14 +10,16 @@
 //!    app's panel and a document under a panel are none.
 //! 2. It goes home with its hosts: the returning window it is a sheet of, or
 //!    all of its app's when it stands alone, since it stops the whole app. A
-//!    sheet of a window that stays for review stays with it.
+//!    sheet of a window that stays for review stays with it, and so does one
+//!    that may belong to such a window, in sight or not.
 //! 3. It goes to the middle of where its host goes, at its size.
 //! 4. It returns after all of its app's own windows: a sheet follows its
 //!    window by itself, and no panel leaves before its app.
 //! 5. It returns only once a host has left the display. While a host still
 //!    moves, as in the user's own Take Back, the panel waits.
 //! 6. It left only on evidence: on screen on another display, on another
-//!    display's Space, or closed. Without any it stays recorded.
+//!    display's Space, or closed. One its app only ordered out may show
+//!    again. Without evidence it stays recorded.
 //! 7. One that can't leave opens the Viewer, unless a Viewer is open.
 
 use crate::end_transaction::HandoverReturnState;
@@ -25,6 +27,7 @@ use crate::model::{Home, Rect, WindowId, WindowTarget};
 #[cfg(not(test))]
 use crate::prelude::*;
 use crate::remote_view::{Fit, fit};
+use crate::stranding::window_gone;
 
 /// A window as the window server lists it, in global points.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -43,7 +46,8 @@ pub struct HostedPanel {
     /// The windows it is a sheet of, nearest first: empty when it stands
     /// alone, None when macOS doesn't say.
     pub attached: Option<Vec<WindowId>>,
-    /// The app's other windows on the display, without its panels.
+    /// The app's other windows it may belong to, without its panels: on the
+    /// display, recorded there, minimized or hidden.
     pub beside: Vec<WindowId>,
 }
 
@@ -183,13 +187,21 @@ pub enum Departure {
     Unknown,
 }
 
-/// Rule 6 for a window that shows on no screen, by the Spaces that hold it
-/// (None when macOS doesn't say) and whether another display has a Space. A
-/// closed window is on none.
-pub fn departed_off_screen(spaces: Option<&[u64]>, elsewhere: impl Fn(u64) -> bool) -> Departure {
-    match spaces {
-        Some(spaces) if spaces.iter().all(|&s| elsewhere(s)) => Departure::Left,
-        _ => Departure::Unknown,
+/// Rule 6 for a window that shows on no screen, by the frame the window
+/// server still lists for it, the Spaces that hold it (None when macOS
+/// doesn't say) and whether another display has a Space.
+pub fn departed_off_screen(
+    frame: Option<Rect>,
+    spaces: Option<Vec<u64>>,
+    elsewhere: impl Fn(u64) -> bool,
+) -> Departure {
+    let moved = spaces
+        .as_ref()
+        .is_some_and(|spaces| !spaces.is_empty() && spaces.iter().all(|&s| elsewhere(s)));
+    if moved || window_gone(frame, || spaces) {
+        Departure::Left
+    } else {
+        Departure::Unknown
     }
 }
 
@@ -410,13 +422,17 @@ mod tests {
     #[test]
     fn a_panel_out_of_sight_left_only_by_its_spaces() {
         let elsewhere = |space| space == 1;
-        assert_eq!(departed_off_screen(Some(&[]), elsewhere), Departure::Left);
-        assert_eq!(departed_off_screen(Some(&[1]), elsewhere), Departure::Left);
-        assert_eq!(
-            departed_off_screen(Some(&[1, 7]), elsewhere),
-            Departure::Unknown
-        );
-        assert_eq!(departed_off_screen(None, elsewhere), Departure::Unknown);
+        let at = |frame, spaces: Option<&[u64]>| {
+            departed_off_screen(frame, spaces.map(<[u64]>::to_vec), elsewhere)
+        };
+        for frame in [None, Some(PANEL)] {
+            assert_eq!(at(frame, Some(&[1])), Departure::Left);
+            assert_eq!(at(frame, Some(&[1, 7])), Departure::Unknown);
+            assert_eq!(at(frame, None), Departure::Unknown);
+        }
+        // Closed, or ordered out by its app, which still has it.
+        assert_eq!(at(None, Some(&[])), Departure::Left);
+        assert_eq!(at(Some(PANEL), Some(&[])), Departure::Unknown);
     }
 
     #[test]

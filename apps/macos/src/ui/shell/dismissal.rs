@@ -3,7 +3,7 @@ use super::{By, Shell, main_screen_name};
 use crate::dismissal::{self, Item};
 use crate::i18n::t;
 use crate::mac::native;
-use crate::mac::windows;
+use crate::mac::windows::{self, LeftWhen};
 use crate::model::{DisplayId, EndReason, GivenBack, WindowTarget};
 use crate::ui::peek;
 use crate::ui::viewer::Sheet;
@@ -326,7 +326,7 @@ impl Shell {
         given: Option<GivenBack>,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
-        self.send_home_from(target, id, given, false, cx)
+        self.send_home_from(target, id, given, None, cx)
     }
 
     /// As `send_home`, but a window no longer on display `id` stays where it
@@ -337,9 +337,10 @@ impl Shell {
         target: WindowTarget,
         id: DisplayId,
         given: Option<GivenBack>,
+        when: LeftWhen,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
-        self.send_home_from(target, id, given, true, cx)
+        self.send_home_from(target, id, given, Some(when), cx)
     }
 
     fn send_home_from(
@@ -347,7 +348,7 @@ impl Shell {
         target: WindowTarget,
         id: DisplayId,
         given: Option<GivenBack>,
-        only_from_display: bool,
+        only_from_display: Option<LeftWhen>,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         let home = given.as_ref().and_then(GivenBack::home);
@@ -397,7 +398,9 @@ impl Shell {
                     // Only on evidence it left: on screen, off the display.
                     // A minimized window, or one of a hidden app, is off the
                     // on-screen list and still moves home.
-                    if only_from_display && windows::shows_elsewhere(id, target) {
+                    if only_from_display
+                        .is_some_and(|when| windows::already_left(id, target, when))
+                    {
                         tracing::info!(
                             "display {id}: window {} already left the display; it stays where it is",
                             target.window_id

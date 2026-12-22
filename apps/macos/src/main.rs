@@ -86,10 +86,10 @@ fn register_layer_hooks() {
                 .update(cx, |shell, cx| shell.send_home(target, id, given, cx))
                 .ok()
         },
-        send_home_if_there: |target, id, given, cx| {
+        send_home_if_there: |target, id, given, when, cx| {
             ui::shell::current()?
                 .update(cx, |shell, cx| {
-                    shell.send_home_if_there(target, id, given, cx)
+                    shell.send_home_if_there(target, id, given, when, cx)
                 })
                 .ok()
         },

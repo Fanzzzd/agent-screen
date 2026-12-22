@@ -47,7 +47,7 @@ impl Core {
         cx: &mut Context<Self>,
     ) {
         let Some(before) = claims::with_settled(id, &targets, std::convert::identity) else {
-            return self.return_handover_targets(id, lifetime, targets, cx);
+            return self.return_handover_targets(id, lifetime, targets, Vec::new(), cx);
         };
         let reservation = Some(Opening::Checking(id, lifetime));
         self.transit_opening = reservation;
@@ -88,23 +88,34 @@ impl Core {
                     );
                     return;
                 };
-                let moving = core.displays.turn_leaving(id);
-                if !moving.is_empty() {
-                    return core.return_handovers(id, &moving, cx);
-                }
-                if !targets
+                let here = targets
                     .iter()
-                    .any(|t| d.records.get(&t.window_id).is_some_and(|r| r.target == *t))
-                {
+                    .any(|t| d.records.get(&t.window_id).is_some_and(|r| r.target == *t));
+                let moving = core.displays.turn_leaving(id);
+                // The user may have taken a panel's host back meanwhile: the
+                // panel is the end's to wait for before that host settles.
+                let claimed = if here && moving.is_empty() {
+                    Vec::new()
+                } else {
+                    core.claim_found_panels(id, lifetime, &targets, &panels)
+                };
+                if !moving.is_empty() {
+                    return core.return_handovers_with(id, &moving, panels, cx);
+                }
+                if !here {
                     for target in &targets {
                         core.reconcile_ineligible_end_handover(id, lifetime, target.window_id);
                     }
-                    // The user's Take Back began meanwhile: its panels remain.
-                    return core.return_handover_targets(id, lifetime, Vec::new(), cx);
+                    return core.return_handover_targets(id, lifetime, claimed, panels, cx);
                 }
                 let now = core.elapsed_ms();
-                let panels = panels::with_hosts(&core.end_transactions, (id, lifetime), panels);
-                if !targets.iter().any(|t| panels::waits_on_panel(*t, &panels))
+                let waiting = panels::with_hosts(
+                    &core.displays,
+                    &core.end_transactions,
+                    (id, lifetime),
+                    panels.clone(),
+                );
+                if !targets.iter().any(|t| panels::waits_on_panel(*t, &waiting))
                     && !layout.reconfiguring
                     && core.can_park(id, lifetime)
                     && with_idle_windows(&targets, &mut || {
@@ -125,7 +136,7 @@ impl Core {
                         targets.len()
                     );
                 } else {
-                    core.return_handover_targets(id, lifetime, targets, cx);
+                    core.return_handover_targets(id, lifetime, targets, panels, cx);
                 }
             })
             .ok();

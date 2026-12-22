@@ -1,6 +1,7 @@
 use super::lanes::{return_home, times_returned, write_frame_unless_returned};
 use super::presence::{
-    counts_on, filter_on_display, panels_among, placed, window_belongs_on_display,
+    LeftWhen, counts_on, filter_on_display, left_when, panels_among, placed, siblings,
+    window_belongs_on_display,
 };
 use super::{Lanes, Window, away_by_app, physically_occupied_displays};
 use crate::mac::cg;
@@ -385,4 +386,61 @@ fn a_window_is_off_a_display_only_on_evidence() {
     // Not listed says nothing: its Spaces tell.
     assert_eq!(at(4, &online), None);
     assert_eq!(placed(7, target(1), &[], &online), None);
+}
+
+#[test]
+fn a_panels_app_keeps_its_windows_out_of_sight() {
+    let info = |pid, window_id, layer, size| cg::WindowInfo {
+        target: WindowTarget { pid, window_id },
+        owner_name: "Preview".into(),
+        title: String::new(),
+        bounds: Rect::new(0.0, 0.0, size, size),
+        layer,
+    };
+    let shown = [window(10, 1), window(20, 2)];
+    let listed = [
+        info(10, 1, 0, 500.0),
+        // Minimized, or of a hidden app.
+        info(10, 3, 0, 500.0),
+        // On the user's screen, ordered out, a menu bar strip, a menu.
+        info(10, 4, 0, 500.0),
+        info(10, 5, 0, 500.0),
+        info(10, 6, 0, 30.0),
+        info(10, 7, 101, 500.0),
+        info(20, 8, 0, 500.0),
+    ];
+    let on_screen = HashSet::from([1, 2, 4]);
+    assert_eq!(
+        siblings(10, &shown, &listed, &on_screen, |w| w == 5),
+        [1, 3]
+    );
+}
+
+#[test]
+fn an_ordinary_window_in_the_closet_already_left() {
+    let target = WindowTarget {
+        pid: 10,
+        window_id: 1,
+    };
+    let at = |x| {
+        [Window {
+            bounds: Rect::new(x, 100.0, 400.0, 300.0),
+            ..window(10, 1)
+        }]
+    };
+    // `online_display_areas` leaves the closet out: it covers no area here.
+    let online = [
+        (1, Rect::new(0.0, 0.0, 1512.0, 982.0), false),
+        (7, Rect::new(3000.0, 0.0, 1280.0, 800.0), true),
+    ];
+    let left = |when, windows: &[Window]| left_when(when, 7, target, windows, &online);
+    let (closet, here, user) = (at(9000.0), at(3100.0), at(100.0));
+    assert!(left(LeftWhen::OffDisplay, &closet));
+    assert!(!left(LeftWhen::OnAnother, &closet));
+    for when in [LeftWhen::OffDisplay, LeftWhen::OnAnother] {
+        assert!(left(when, &user));
+        assert!(!left(when, &here));
+        // Off the on-screen list, as a minimized one, it still moves home.
+        assert!(!left(when, &[]));
+    }
 }
