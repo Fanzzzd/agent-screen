@@ -7,7 +7,7 @@ use super::super::user_display::{
     queued_direct_input,
 };
 use super::keyboard_borrow::through_input_method;
-use super::{Arm, going_out, note_sent, stopped_input};
+use super::{Arm, RunStop, going_out, note_sent, stopped_input};
 use crate::control::server::ControlError;
 use crate::control::server::cast;
 use crate::control::shared_app::Beside;
@@ -29,6 +29,7 @@ pub(in crate::control::agent) async fn type_action(
     core: &Entity<Core>,
     connection: u64,
     p: &Args<'_>,
+    stop: Option<&RunStop>,
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let id = input_display(core, p, cx).await?;
@@ -71,20 +72,21 @@ pub(in crate::control::agent) async fn type_action(
         })?;
         let what = keys_send(&keys);
         let _going = going_out(core, id, what, cx);
-        let typed = through_input_method(core, id, keys, input_source, cx).await;
+        let typed = through_input_method(core, id, keys, input_source, stop, cx).await;
         note_sent(core, id, &typed, what, None, cx);
         return Ok(Arm::Early(typed));
     }
-    type_on_agent_display(core, id, &text, cx).await
+    type_on_agent_display(core, id, &text, stop, cx).await
 }
 
 async fn type_on_agent_display(
     core: &Entity<Core>,
     id: DisplayId,
     text: &str,
+    stop: Option<&RunStop>,
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
-    let forwarder = core.update(cx, |c, _| c.forwarder(id));
+    let forwarder = core.update(cx, |c, _| c.forwarder(id)).for_run(stop);
     let bounds = cg::display_bounds(id);
     let chars: Vec<char> = crate::mac::input::typed_text(text).chars().collect();
     let total = chars.len();
@@ -200,6 +202,7 @@ pub(in crate::control::agent) async fn key_action(
     core: &Entity<Core>,
     connection: u64,
     p: &Args<'_>,
+    stop: Option<&RunStop>,
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let id = input_display(core, p, cx).await?;
@@ -218,11 +221,11 @@ pub(in crate::control::agent) async fn key_action(
     if via_input_method {
         let what = keys_send(&chords);
         let _going = going_out(core, id, what, cx);
-        let pressed = through_input_method(core, id, chords, input_source, cx).await;
+        let pressed = through_input_method(core, id, chords, input_source, stop, cx).await;
         note_sent(core, id, &pressed, what, None, cx);
         return Ok(Arm::Early(pressed));
     }
-    let forwarder = core.update(cx, |c, _| c.forwarder(id));
+    let forwarder = core.update(cx, |c, _| c.forwarder(id)).for_run(stop);
     let bounds = cg::display_bounds(id);
     let names: Vec<&str> = keys.split_whitespace().collect();
     let run = KeyRun {
@@ -658,8 +661,9 @@ pub(in crate::control::agent) async fn app_turn(
 }
 
 /// Display `id`'s App Turns for keys at both `pids`, or at neither: a hosted
-/// panel's service and its host app. A Takeover ends the wait at once, with
-/// `sending` (the text, the keys) named as not sent.
+/// panel's service and its host app. The wait ends at once when
+/// `forwarder`'s input stops (`Forwarder::agent_stopped`), with `sending`
+/// (the text, the keys) named as not sent.
 pub(super) async fn app_turns(
     core: &Entity<Core>,
     id: DisplayId,
@@ -668,14 +672,33 @@ pub(super) async fn app_turns(
     sending: &str,
     cx: &mut AsyncApp,
 ) -> Result<Vec<crate::mac::app_turn::Held>, ControlError> {
-    let user = forwarder.clone();
-    let taken = off(cx, move || {
-        hold_all_while(&pids, id, What::Keys, || !user.agent_stopped())
-    });
-    taken.await.map_err(|stop| match stop {
-        Stop::Busy(busy) => core.read_with(cx, |c, _| busy_error(c, busy)),
-        Stop::Cancelled => stopped_input(id, sending, false),
+    let forwarder = forwarder.clone();
+    let taken = off(cx, move || hold_unless_stopped(pids, id, &forwarder));
+    taken.await.map_err(|stop| {
+        turns_refused(stop, id, sending, |busy| {
+            core.read_with(cx, |c, _| busy_error(c, busy))
+        })
     })
+}
+
+fn hold_unless_stopped(
+    pids: [i32; 2],
+    id: DisplayId,
+    forwarder: &crate::mac::input::Forwarder,
+) -> Result<Vec<crate::mac::app_turn::Held>, Stop> {
+    hold_all_while(&pids, id, What::Keys, || !forwarder.agent_stopped())
+}
+
+fn turns_refused(
+    stop: Stop,
+    id: DisplayId,
+    sending: &str,
+    busy: impl FnOnce(crate::mac::app_turn::Busy) -> ControlError,
+) -> ControlError {
+    match stop {
+        Stop::Busy(by) => busy(by),
+        Stop::Cancelled => stopped_input(id, sending, false),
+    }
 }
 
 /// Display `id`'s App Turns at the app keys go to, for a whole `type` or
@@ -725,11 +748,5 @@ pub(in crate::control::agent) fn no_keyboard_target() -> ControlError {
     )
 }
 
-#[test]
-fn text_that_stops_partway_says_that_some_went_out() {
-    let stop = || ControlError::not_found("no window there");
-    assert_eq!(typed_partly(0, 5, stop()).sent, Some(false));
-    assert_eq!(typed_partly(3, 5, stop()).sent, Some(true));
-    let some_went_out = typed_partly(0, 5, stop().with_sent(true));
-    assert_eq!(some_went_out.sent, Some(true));
-}
+#[cfg(test)]
+mod tests;

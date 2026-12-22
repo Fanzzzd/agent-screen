@@ -1,7 +1,7 @@
 use crate::epoch;
 use agent_screen_model::autonomy::Mode;
 use agent_screen_model::input_queue::{
-    MAX_REQUESTS, MAX_SESSION_REQUESTS, Owner as QueueOwner, Queue, RequestId, Status,
+    MAX_REQUESTS, MAX_SESSION_REQUESTS, Owner as QueueOwner, Queue, RequestId, Seat, Status,
 };
 use agent_screen_model::takeover_end::{Departure, RESUME_GUARD, Refused, Watch};
 use proptest::prelude::*;
@@ -373,10 +373,19 @@ proptest! {
         let mut now = 1_000u64;
         let mut ids: Vec<RequestId> = Vec::new();
         let mut takeovers = BTreeSet::<u32>::new();
+        // The calls that wait for each front request, and whether one came
+        // since the last Takeover of its display.
+        let mut calls: BTreeMap<RequestId, Vec<(Seat, bool)>> = BTreeMap::new();
 
         for op in ops {
             let had_pending = q.pending_end().is_some();
             let was_grant = q.grant().is_some();
+            // What a call waits to read stays, whatever the owner does next.
+            let unread: Vec<RequestId> = q
+                .requests()
+                .filter(|r| r.front && r.waiters.count() > 0 && r.status.terminal())
+                .map(|r| r.id)
+                .collect();
             match op {
                 QueueOp::Advance(ms) => now = now.saturating_add(ms),
                 QueueOp::Enqueue { display, kind, token } => {
@@ -391,6 +400,9 @@ proptest! {
                     };
                     if let Ok(id) = res {
                         ids.push(id);
+                        if q.request(id).unwrap().front {
+                            calls.entry(id).or_default().push((q.seat(id).unwrap(), true));
+                        }
                     }
                 }
                 QueueOp::Allow { stale_offset } => {
@@ -467,10 +479,19 @@ proptest! {
                 QueueOp::SetTakeover { display, active } => {
                     let disp = u32::from(display) + 1;
                     q.takeover(disp, active, now);
-                    if active {
-                        takeovers.insert(disp);
+                    let changed = if active {
+                        takeovers.insert(disp)
                     } else {
-                        takeovers.remove(&disp);
+                        takeovers.remove(&disp)
+                    };
+                    if changed {
+                        for (id, seats) in &mut calls {
+                            if q.request(*id).is_some_and(|r| r.owner.display == disp) {
+                                for (_, since) in seats {
+*since = false;
+}
+                            }
+                        }
                     }
                 }
                 QueueOp::SessionDone { display } => {
@@ -494,12 +515,25 @@ proptest! {
                 }
                 QueueOp::Attach { slot } => {
                     if let Some(id) = at_slot(&ids, slot) {
-                        q.attach(id, now);
+                        let seat = q.attach(id, now);
+                        if let Some(seat) = seat
+                            && q.request(id).unwrap().front
+                        {
+                            calls.entry(id).or_default().push((seat, true));
+                        }
                     }
                 }
                 QueueOp::Detach { slot } => {
                     if let Some(id) = at_slot(&ids, slot) {
-                        q.detach(id, now);
+                        // The one that waits longest leaves first.
+                        let seat = match calls.get_mut(&id) {
+                            Some(seats) if !seats.is_empty() => Some(seats.remove(0).0),
+                            Some(_) => None,
+                            None => q.seat(id),
+                        };
+                        if let Some(seat) = seat {
+                            q.detach(id, seat, now);
+                        }
                     }
                 }
                 QueueOp::RequeueFront { slot } => {
@@ -528,6 +562,18 @@ proptest! {
                             prop_assert_ne!(after, Status::Completed);
                         }
                     }
+                }
+            }
+            for id in unread {
+                prop_assert!(q.request(id).is_some(), "an unread end was forgotten");
+            }
+            for (id, seats) in &calls {
+                let Some(r) = q.request(*id) else { continue };
+                prop_assert_eq!(usize::try_from(r.waiters.count()).unwrap(), seats.len());
+                let since = seats.iter().any(|(_, since)| *since);
+                prop_assert_eq!(r.attached(), since, "a call from before a Takeover may start it");
+                for (seat, since) in seats {
+                    prop_assert_eq!(q.outdated(*id, seat), !since);
                 }
             }
             assert_queue_invariants(&q, &takeovers, had_pending, was_grant)?;

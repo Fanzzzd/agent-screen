@@ -50,7 +50,7 @@ fn detached_plans_do_not_pin_geometry_and_waiting_for_an_app_does_not() {
         let (mut input, a) = one();
         let id = submit(&mut input, &a, "op", "Input", Some(plan));
         assert!(input.holds_geometry());
-        input.detach(id);
+        leave(&mut input, id);
         assert!(!input.holds_geometry());
         assert!(input.display_geometry().begin_change().is_some());
         input.withdraw(&a, id).unwrap();
@@ -132,7 +132,7 @@ fn the_executor_runs_allowed_drags_in_order_and_reports_how_they_ended() {
 fn a_detached_drag_does_not_run_until_its_call_waits_again() {
     let (mut input, a) = one();
     let id = submit(&mut input, &a, "a", "Drag", Some(plan(1.0)));
-    input.detach(id);
+    leave(&mut input, id);
     approve(&mut input);
     assert!(input.start_loan().is_none());
     input.attach(id);
@@ -470,9 +470,9 @@ fn a_second_waiter_reads_the_same_outcome() {
     let (mut input, a) = one();
     let id = submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
     assert!(input.age(id).is_some());
-    let mut first = input.counts_submitter(id);
+    let mut first = input.submitter_seat(id);
     let mut second = input.attach(id);
-    assert!(first && second);
+    assert!(first.is_some() && second.is_some());
     assert!(input.start_front(id));
     input.finish_front(id, None, Some(true));
     let mut answer = serde_json::Map::new();
@@ -483,7 +483,7 @@ fn a_second_waiter_reads_the_same_outcome() {
         Some(Ok(answer.clone())),
         "the call that ran it"
     );
-    assert!(!first && input.queue.request(id).is_some());
+    assert!(first.is_none() && input.queue.request(id).is_some());
     // The first call's agent goes on: the same key again is a new one.
     assert_eq!(input.retry_front(&a, "key x"), None);
     submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
@@ -501,7 +501,7 @@ fn an_outcome_no_call_read_waits_for_the_next_one() {
     // The call went away as its key went out.
     input.finish_front(id, None, Some(true));
     input.keep_outcome(id, Ok(serde_json::Map::new()));
-    input.detach(id);
+    leave(&mut input, id);
     assert_eq!(input.retry_front(&a, "key x"), Some(id));
     let mut again = input.attach(id);
     assert!(input.read_front(id, &mut again).is_some());
@@ -510,7 +510,7 @@ fn an_outcome_no_call_read_waits_for_the_next_one() {
     let id = submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
     input.finish_front(id, Some("not sent".into()), Some(false));
     input.keep_outcome(id, Err(("failed", "not sent".into())));
-    input.detach(id);
+    leave(&mut input, id);
     input.replace_fronts(&a);
     assert!(input.front(id).is_none());
 }
@@ -519,7 +519,7 @@ fn an_outcome_no_call_read_waits_for_the_next_one() {
 fn a_withdrawn_front_request_stays_until_the_next_action() {
     let (mut input, a) = one();
     let id = submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
-    let mut waits = input.counts_submitter(id);
+    let mut waits = input.submitter_seat(id);
     let mut withdraws = input.attach(id);
     assert_eq!(input.withdraw(&a, id), Ok(true));
     // The call that waited reads it first, and the withdrawing one after.
@@ -538,20 +538,20 @@ fn a_withdrawn_front_request_stays_until_the_next_action() {
 fn a_front_wait_that_expires_detaches_in_the_same_step() {
     let (mut input, a) = one();
     let id = submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
-    let mut registered = input.counts_submitter(id);
-    assert!(registered);
-    assert!(input.wait_look(Some(id), true, &mut registered, false, false));
+    let mut seat = input.submitter_seat(id);
+    assert!(seat.is_some());
+    assert!(input.wait_look(Some(id), true, &mut seat, false, false));
     assert!(req_status(&input, &a, id)["waitingOn"].is_null());
     // The deadline: the same step that decides the answer detaches it, so
     // nothing sends the key between the answer and a withdraw.
-    assert!(!input.wait_look(Some(id), true, &mut registered, true, false));
-    assert!(!registered);
+    assert!(!input.wait_look(Some(id), true, &mut seat, true, false));
+    assert!(seat.is_none());
     assert!(!input.start_front(id));
     let r = req_status(&input, &a, id);
     assert_eq!(r["state"], "waiting_for_app");
     assert_eq!(r["waitingOn"], "detached");
     // `input_queue wait` makes it runnable again.
-    assert!(input.attach(id));
+    assert!(input.attach(id).is_some());
     assert!(input.start_front(id));
 }
 
@@ -559,16 +559,16 @@ fn a_front_wait_that_expires_detaches_in_the_same_step() {
 fn a_front_wait_that_expires_mid_send_stays_until_the_run_ends() {
     let (mut input, a) = one();
     let id = submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
-    let mut registered = input.counts_submitter(id);
+    let mut seat = input.submitter_seat(id);
     assert!(input.start_front(id));
-    assert!(input.wait_look(Some(id), true, &mut registered, true, false));
+    assert!(input.wait_look(Some(id), true, &mut seat, true, false));
     assert_eq!(input.withdraw(&a, id), Ok(true));
     assert_eq!(state(&input, &a, id), "stopping");
-    assert!(input.wait_look(Some(id), true, &mut registered, true, true));
-    assert!(registered);
+    assert!(input.wait_look(Some(id), true, &mut seat, true, true));
+    assert!(seat.is_some());
     input.requeue_front(id);
-    assert!(!input.wait_look(Some(id), true, &mut registered, true, false));
-    assert!(!registered);
+    assert!(!input.wait_look(Some(id), true, &mut seat, true, false));
+    assert!(seat.is_none());
     assert_eq!(state(&input, &a, id), "stopped");
 }
 
@@ -582,7 +582,7 @@ fn the_mode_and_the_waiting_line_skip_detached_fronts() {
     assert_eq!(input.waiting_line(1).as_deref(), Some("Dia"));
     // The first call's time is up: no hold starts for it, the card has
     // nothing to let continue, and a hold going on ends.
-    input.detach(left);
+    leave(&mut input, left);
     assert_eq!(input.first_front(), Some((2, 43)));
     assert_eq!(input.waits_on(1), None);
     assert_eq!(input.waiting_line(1), None);

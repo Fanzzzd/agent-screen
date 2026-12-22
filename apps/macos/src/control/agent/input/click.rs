@@ -13,7 +13,7 @@ use super::drag_route::modifier_bits;
 use super::keyboard::app_busy;
 use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, popup_closed};
 use super::{
-    Arm, check_pointer_bounds, foreign_point_error, going_out, guard_agent_point,
+    Arm, RunStop, check_pointer_bounds, foreign_point_error, going_out, guard_agent_point,
     guard_prompt_point, note_sent, outside_menu_bar, show_pointer, stopped_input,
     target_with_bounds,
 };
@@ -34,6 +34,7 @@ pub(in crate::control::agent) async fn click_action(
     connection: u64,
     p: &Args<'_>,
     named: Option<ax::Named>,
+    stop: Option<&RunStop>,
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let (id, point, bounds) = target_with_bounds(core, p, cx).await?;
@@ -65,6 +66,7 @@ pub(in crate::control::agent) async fn click_action(
     // A User Display's click goes through the Input Queue: only an Agent
     // Display's needs the forwarder and its threads.
     let (forwarder, traffic) = core.update(cx, |c, _| (c.forwarder(id), c.traffic(id)));
+    let forwarder = forwarder.for_run(stop);
     call.gate = named.map(|named| {
         let epoch = forwarder.takeover_epoch();
         Gate::new(named, id, "the click", forwarder.clone(), epoch, traffic).at(point)

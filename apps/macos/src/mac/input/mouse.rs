@@ -1,4 +1,5 @@
 use super::focus::{Stops, display_of};
+use super::forwarder::AgentStop;
 use super::routing::{Hit, hits, menu_pids_for, topmost_hit_in};
 use super::stamping::{deliver_if, post_now, post_now_if, scroll_event, stamp_routing};
 use super::worker::{PostedDown, Press, Worker};
@@ -10,15 +11,14 @@ use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{bound_click_reaches, press_still_bound};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 #[derive(Clone, Copy)]
-pub(super) struct PointerSource<'a>(pub(super) &'a AtomicBool);
+pub(super) struct PointerSource<'a>(pub(super) &'a AgentStop);
 impl PointerSource<'_> {
     pub(super) fn allowed(self) -> bool {
-        !self.0.load(Ordering::Relaxed)
+        !self.0.is_set()
     }
 }
 /// AppKit and .appex menus ignore posted clicks outside their window

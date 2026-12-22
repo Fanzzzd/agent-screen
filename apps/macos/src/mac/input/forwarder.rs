@@ -6,27 +6,48 @@ use agent_screen_model::app_turn::What;
 use agent_screen_model::viewer_keys::Secrecy;
 use futures::channel::oneshot;
 use objc2_core_graphics::CGEventFlags;
-use std::sync::mpsc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, mpsc};
 use std::thread;
 use std::time::Instant;
 
 type Job = Box<dyn FnOnce(&mut Worker) + Send>;
 
+/// Whether the agent's input must stop, read on the input thread before
+/// each event and inside the App Turn lock, so it reads only flags.
+#[derive(Clone, Default)]
+pub(crate) struct AgentStop {
+    /// Set while the user has taken the display over.
+    display: Arc<AtomicBool>,
+    /// Set for good once the queued action this input runs for may send no
+    /// more (`InputQueue::claim_front`).
+    run: Option<Arc<AtomicBool>>,
+}
+
+impl AgentStop {
+    pub(super) fn is_set(&self) -> bool {
+        self.display.load(Ordering::Relaxed)
+            || self
+                .run
+                .as_ref()
+                .is_some_and(|run| run.load(Ordering::Acquire))
+    }
+}
+
 /// One display's input queue. Cheap to clone.
 #[derive(Clone)]
 pub(crate) struct Forwarder {
     jobs: mpsc::Sender<Job>,
-    /// Set while the user has taken the display over: an agent's typing or
-    /// drag still running stops at its next step.
-    pub(super) stopped: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    /// An agent's typing or drag still running stops at its next step.
+    pub(super) stopped: AgentStop,
     /// The display's Takeover epoch, which the Viewer stamps on the
     /// user's input it forwards here.
-    takeover_epoch: std::sync::Arc<std::sync::atomic::AtomicU64>,
+    takeover_epoch: Arc<AtomicU64>,
     /// What has the keyboard in the target, for the Viewer's input
     /// method, looked up on a thread of its own.
-    pub(super) probe: std::sync::Arc<(parking_lot::Mutex<Probe>, parking_lot::Condvar)>,
+    pub(super) probe: Arc<(parking_lot::Mutex<Probe>, parking_lot::Condvar)>,
     /// Why the last job sent nothing, when an App Turn refused it.
-    busy: std::sync::Arc<parking_lot::Mutex<Option<crate::mac::app_turn::Busy>>>,
+    busy: Arc<parking_lot::Mutex<Option<crate::mac::app_turn::Busy>>>,
 }
 
 impl Default for Forwarder {
@@ -43,10 +64,9 @@ impl Forwarder {
 
     pub(super) fn spawn(display: Option<crate::model::DisplayId>) -> Self {
         let (jobs, rx) = mpsc::channel::<Job>();
-        let stopped = std::sync::Arc::<std::sync::atomic::AtomicBool>::default();
-        let worker_stopped = stopped.clone();
-        let busy =
-            std::sync::Arc::<parking_lot::Mutex<Option<crate::mac::app_turn::Busy>>>::default();
+        let stopped = AgentStop::default();
+        let worker_stopped = stopped.display.clone();
+        let busy = Arc::<parking_lot::Mutex<Option<crate::mac::app_turn::Busy>>>::default();
         thread::Builder::new()
             .name("agent-screen-input".into())
             .spawn(move || {
@@ -81,8 +101,8 @@ impl Forwarder {
                 }
             })
             .expect("input thread");
-        let probe = std::sync::Arc::<(parking_lot::Mutex<Probe>, parking_lot::Condvar)>::default();
-        let weak = std::sync::Arc::downgrade(&probe);
+        let probe = Arc::<(parking_lot::Mutex<Probe>, parking_lot::Condvar)>::default();
+        let weak = Arc::downgrade(&probe);
         thread::Builder::new()
             .name("agent-screen-focus".into())
             .spawn(move || inspect_loop(&weak))
@@ -90,7 +110,7 @@ impl Forwarder {
         Self {
             jobs,
             stopped,
-            takeover_epoch: std::sync::Arc::default(),
+            takeover_epoch: Arc::default(),
             probe,
             busy,
         }
@@ -98,22 +118,50 @@ impl Forwarder {
 }
 
 impl Forwarder {
-    /// Whether the user is in control and the agent's input stops.
+    /// Whether the agent's input stops: the user is in control, or the
+    /// queued action it runs for ended (`for_run`).
     pub(crate) fn agent_stopped(&self) -> bool {
-        self.stopped.load(std::sync::atomic::Ordering::Relaxed)
+        self.stopped.is_set()
+    }
+
+    /// The same display's input, for one run of a queued action: `stop`
+    /// stops it as a Takeover does. None leaves it as it is.
+    pub(crate) fn for_run(self, stop: Option<&Arc<AtomicBool>>) -> Self {
+        let stopped = AgentStop {
+            display: self.stopped.display.clone(),
+            run: stop.cloned().or_else(|| self.stopped.run.clone()),
+        };
+        Self { stopped, ..self }
+    }
+
+    /// The same display's input once the run's input went out: what follows
+    /// it, such as reading it back or giving the user's window its focus
+    /// again, stops only for a Takeover.
+    pub(crate) fn once_sent(&self) -> Self {
+        let stopped = AgentStop {
+            display: self.stopped.display.clone(),
+            run: None,
+        };
+        Self {
+            stopped,
+            ..self.clone()
+        }
+    }
+
+    /// Set while the user has taken the display over.
+    pub(super) fn taken_over(&self) -> Arc<AtomicBool> {
+        self.stopped.display.clone()
     }
 
     /// The display's Takeover started or ended: the agent's input stops
     /// or goes on, and the user's input after it is stamped with it.
     pub(crate) fn takeover(&self, takeover: agent_screen_model::takeover_end::Takeover) {
-        self.takeover_epoch
-            .store(takeover.epoch, std::sync::atomic::Ordering::Relaxed);
+        self.takeover_epoch.store(takeover.epoch, Ordering::Relaxed);
         self.set_stopped(takeover.on, Worker::release_for_takeover);
     }
 
     pub(crate) fn takeover_epoch(&self) -> u64 {
-        self.takeover_epoch
-            .load(std::sync::atomic::Ordering::Relaxed)
+        self.takeover_epoch.load(Ordering::Relaxed)
     }
 
     /// Stop the agent's long input at its next step, while the user is in
@@ -123,8 +171,7 @@ impl Forwarder {
     }
 
     fn set_stopped(&self, stop: bool, cleanup: fn(&mut Worker)) {
-        self.stopped
-            .store(stop, std::sync::atomic::Ordering::Relaxed);
+        self.stopped.display.store(stop, Ordering::Relaxed);
         if stop {
             self.send(cleanup);
         }

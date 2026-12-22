@@ -43,6 +43,8 @@
 //! Makes 1 display.
 
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 use agent_screen_tests::sharedbrowser_cases::{
     KEY, agent_key, agent_window, element, expander, focus_unknown, focused_window, form,
@@ -55,6 +57,9 @@ use agent_screen_tests::{
     sh_lenient, sleep_ms, snapshot, start_test_app, stop_test_app, tool, wait_for_idle,
 };
 use anyhow::{Context, Result, bail};
+
+/// How long `held`'s key waits for your app to leave the front.
+const FRONT_WAIT_MS: u64 = 8000;
 
 fn main() -> ExitCode {
     e2e_main(|| {
@@ -376,6 +381,28 @@ fn background_takes_posted_keys(
     );
 }
 
+/// Click the Viewer's Let the agent continue once it shows: one real
+/// click, and none after the key's call `answered`. The Viewer as last read.
+fn press_let_continue(answered: &AtomicBool) -> Result<Value> {
+    let control = Control::connect()?;
+    let until = Instant::now() + Duration::from_millis(FRONT_WAIT_MS);
+    loop {
+        let viewer = control.call("debugViewer", json!({}))?;
+        if answered.load(Ordering::Acquire) || Instant::now() >= until {
+            return Ok(viewer);
+        }
+        if let (Some(frame), Some(button)) = (rect(&viewer["frame"]), rect(&viewer["letContinue"]))
+        {
+            let x = frame[0] + button[0] + button[2] / 2.0;
+            let y = frame[1] + button[1] + button[3] / 2.0;
+            e2e_println!("     actual HID click Let the agent continue at ({x}, {y})");
+            hid(&["click", &x.to_string(), &y.to_string()])?;
+            return Ok(viewer);
+        }
+        sleep_ms(100);
+    }
+}
+
 /// "Let the agent continue" (ADR 0013, the front hold): with the harness
 /// in front and its user window key, a key whose call waits runs at once when
 /// the user presses the button beside the Viewer's waiting line, a real click.
@@ -384,7 +411,7 @@ fn background_takes_posted_keys(
 /// in front with its user window key.
 fn held(control: &Control, id: &Value, log: &std::path::Path, pid: &str) -> Result<()> {
     // The line shows halfway through the call's wait, with time left to press.
-    control.call("debugFrontWait", json!({ "ms": 8000 }))?;
+    control.call("debugFrontWait", json!({ "ms": FRONT_WAIT_MS }))?;
     control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
     sleep_ms(1200);
     if !harness_in_front(pid, log) {
@@ -396,21 +423,11 @@ fn held(control: &Control, id: &Value, log: &std::path::Path, pid: &str) -> Resu
     let from = lines(log, 0).len();
     // The key runs only while its call waits: the press comes meanwhile.
     let ((reply, pressed), fronts) = fronts_during(9, None, || {
+        let answered = AtomicBool::new(false);
         std::thread::scope(|scope| {
-            let presser = scope.spawn(|| -> Result<Value> {
-                sleep_ms(5000);
-                let viewer = Control::connect()?.call("debugViewer", json!({}))?;
-                if let (Some(frame), Some(button)) =
-                    (rect(&viewer["frame"]), rect(&viewer["letContinue"]))
-                {
-                    let x = frame[0] + button[0] + button[2] / 2.0;
-                    let y = frame[1] + button[1] + button[3] / 2.0;
-                    e2e_println!("     actual HID click Let the agent continue at ({x}, {y})");
-                    hid(&["click", &x.to_string(), &y.to_string()])?;
-                }
-                Ok(viewer)
-            });
+            let presser = scope.spawn(|| press_let_continue(&answered));
             let reply = key(control, id, "v");
+            answered.store(true, Ordering::Release);
             let pressed = presser
                 .join()
                 .unwrap_or_else(|_| Err(anyhow::anyhow!("the presser panicked")));

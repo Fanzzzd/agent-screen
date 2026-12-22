@@ -3,7 +3,7 @@
 //! leaves the front. Only a call that waits does so (`Waiter`).
 
 use super::Waiter;
-use crate::control::agent::{Args, replay};
+use crate::control::agent::{Args, RunStop, replay};
 use crate::control::front_queue::{MAX_AGE, ProbeGuard, look_kept, settle, stopped};
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
@@ -13,7 +13,7 @@ use agent_screen_model::input_queue::{Front, RequestId, Status, Stop};
 use agent_screen_model::real_click;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// What a front request's loop knows about the call it serves.
 #[derive(Clone, Copy)]
@@ -23,6 +23,16 @@ pub(in crate::control) struct Drive<'a> {
     pub(in crate::control) id: DisplayId,
     pub(in crate::control) request: RequestId,
     pub(in crate::control) initial: Option<(crate::model::DisplayKind, u64)>,
+    /// When the call stops waiting for the request to start.
+    pub(in crate::control) until: Instant,
+}
+
+/// What `claim` hands to the run: its hold of the display's windows,
+/// whether a front hold lets it go, and what stops its input.
+struct Claimed {
+    call_turn: crate::control::turn::CallTurn,
+    held: bool,
+    stop: RunStop,
 }
 
 /// What a pass finds. The call has left the request's waiters when it ends
@@ -42,6 +52,9 @@ pub(in crate::control) enum Pass {
 pub(in crate::control) enum Step {
     /// The call ends with this answer.
     Done(Reply),
+    /// The call's time ran out during the look, and the request waits
+    /// detached.
+    Pending,
     /// Look again after a tick.
     Wait,
 }
@@ -66,12 +79,7 @@ impl Drive<'_> {
     /// call that leaves gives up its place among the request's waiters
     /// here, so nothing can send the request after the call answered.
     /// It never leaves while the request is being sent.
-    pub(in crate::control) fn look(
-        &self,
-        c: &mut Core,
-        waiter: &mut Waiter,
-        expired: bool,
-    ) -> Pass {
+    pub(in crate::control) fn look(&self, c: &mut Core, waiter: &mut Waiter) -> Pass {
         let request = self.request;
         let status = c.input_queue.queue.request(request).map(|r| r.status);
         let (Some(status), Some(front)) = (status, c.input_queue.front(request).cloned()) else {
@@ -87,7 +95,10 @@ impl Drive<'_> {
         }
         let paused = c.displays.get(self.id).is_some_and(|d| d.takeover);
         let queued = status == Status::Queued;
-        if queued && !paused && self.lapsed(c) {
+        // The user had the display since this call came: it leaves, and
+        // only a call that comes now may send the request.
+        let outdated = waiter.look(c, |queue, seat| queue.outdated(request, seat.as_ref()));
+        if queued && !paused && !outdated && self.lapsed(c) {
             let lapsed = Err(ControlError::failed(format!(
                 "the queued {} (input request {request}) was not sent: you asked for it more than {} minutes ago. Take a screenshot before you act again.",
                 verb(&front),
@@ -97,8 +108,9 @@ impl Drive<'_> {
             return Pass::Done(lapsed);
         }
         let live = self.is_live_in(c);
-        let stays = waiter.look(c, |queue, registered| {
-            queue.wait_look(Some(request), true, registered, expired || !live, paused)
+        let stays = waiter.look(c, |queue, seat| {
+            let ends = self.expired() || !live;
+            queue.wait_look(Some(request), true, seat, ends, paused)
         });
         if stays {
             return if queued {
@@ -110,14 +122,23 @@ impl Drive<'_> {
         if !live {
             return Pass::Done(Err(self.ended_in(c)));
         }
-        if paused {
-            return Pass::Done(Err(ControlError::takeover(format!(
-                "the user took over display {}, so your queued {} (input request {request}) waits. Call wait_for_control, then take a screenshot before you act again.",
-                self.id,
-                verb(&front),
-            ))));
+        if paused || outdated {
+            return Pass::Done(Err(self.taken_over(&front)));
         }
         Pass::Pending(front)
+    }
+
+    fn expired(&self) -> bool {
+        Instant::now() >= self.until
+    }
+
+    fn taken_over(&self, front: &Front) -> ControlError {
+        ControlError::takeover(format!(
+            "the user took over display {}, so your queued {} (input request {}) waits. Call wait_for_control, then take a screenshot before you act again.",
+            self.id,
+            verb(front),
+            self.request,
+        ))
     }
 
     fn lapsed(&self, c: &Core) -> bool {
@@ -129,9 +150,12 @@ impl Drive<'_> {
     /// The request is over: this call reads what came of it and leaves.
     fn on_ended(&self, c: &mut Core, waiter: &mut Waiter, ended: Status, front: &Front) -> Reply {
         let live = self.is_live_in(c);
-        let kept = waiter.look(c, |queue, registered| {
-            queue.read_front(self.request, registered)
-        });
+        let sent = c
+            .input_queue
+            .queue
+            .request(self.request)
+            .and_then(|r| r.sent);
+        let kept = waiter.look(c, |queue, seat| queue.read_front(self.request, seat));
         if let Some(outcome) = kept {
             return outcome.map_err(|(code, message)| ControlError::with_code(code, message));
         }
@@ -142,11 +166,13 @@ impl Drive<'_> {
             Status::Stopped(why) => stopped(why),
             _ => "already ran",
         };
-        Err(ControlError::failed(format!(
+        let mut over = ControlError::failed(format!(
             "the queued {} (input request {}) {how}; nothing more was sent. Take a screenshot before you act again.",
             verb(front),
             self.request
-        )))
+        ));
+        over.sent = sent;
+        Err(over)
     }
 
     /// The answer of a call that waited long enough and left the request
@@ -205,9 +231,9 @@ impl Drive<'_> {
             Ok(valid) => valid,
             Err(step) => return step,
         };
-        match self.claim(front, epoch_before, probe_valid, cx) {
-            Some(claimed) => self.run_claimed(front, claimed, waiter, cx).await,
-            None => Step::Wait,
+        match self.claim(front, epoch_before, probe_valid, waiter, cx) {
+            Ok(claimed) => self.run_claimed(front, claimed, waiter, cx).await,
+            Err(step) => step,
         }
     }
 
@@ -268,16 +294,17 @@ impl Drive<'_> {
         front: &Front,
         epoch_before: u64,
         probe_valid: bool,
+        waiter: &mut Waiter,
         cx: &mut AsyncApp,
-    ) -> Option<(crate::control::turn::CallTurn, bool)> {
+    ) -> Result<Claimed, Step> {
         // Atomically recheck liveness, verify no Window Turn involving `id`
         // started or completed during `look_kept` (which would invalidate
         // the probed target), verify no Window Turn is moving off or onto
-        // `id`, verify expiry and queue eligibility, claim `start_front`
-        // (Queued -> Running), and start `CallTurn` in the same synchronous
-        // step (#412).
+        // `id`, verify the call's deadline, the request's age and queue
+        // eligibility, claim it (Queued -> Running), and start `CallTurn`
+        // in the same synchronous step (#412).
         if !probe_valid || crate::mac::input::front() == Some(front.pid) {
-            return None;
+            return Err(Step::Wait);
         }
         self.core.update(cx, |c, cx| {
             if !self.is_live_in(c)
@@ -285,10 +312,17 @@ impl Drive<'_> {
                 || c.displays.turns.move_epoch(self.id) != epoch_before
                 || c.displays.turns.moving_involving(self.id)
                 || !c.input_queue.may_start(self.id, front.pid)
-                || !c.input_queue.start_front(self.request)
             {
-                return None;
+                return Err(Step::Wait);
             }
+            let expired = self.expired();
+            let claimed = waiter.look(c, |queue, seat| {
+                queue.claim_front(self.request, expired, seat)
+            });
+            let Some(stop) = claimed else {
+                cx.notify();
+                return Err(if expired { Step::Pending } else { Step::Wait });
+            };
             let call_turn = crate::control::turn::CallTurn::start_in(
                 c,
                 self.id,
@@ -300,17 +334,26 @@ impl Drive<'_> {
                 .input_queue
                 .hold()
                 .is_some_and(|h| h.app == front.pid && h.display == self.id);
-            Some((call_turn, held))
+            Ok(Claimed {
+                call_turn,
+                held,
+                stop,
+            })
         })
     }
 
     async fn run_claimed(
         &self,
         front: &Front,
-        (call_turn, held): (crate::control::turn::CallTurn, bool),
+        claimed: Claimed,
         waiter: &mut Waiter,
         cx: &mut AsyncApp,
     ) -> Step {
+        let Claimed {
+            call_turn,
+            held,
+            stop,
+        } = claimed;
         let params = front.params.as_object().cloned().unwrap_or_default();
         // A posted click or key makes the agent's window the app's
         // key window. The user's window gets that back after, with
@@ -319,7 +362,8 @@ impl Drive<'_> {
         let forwarder = self.core.update(cx, |c, _| c.forwarder(self.id));
         forwarder.remember_user_window(front.pid).await;
         // The agent may have withdrawn it, or the user taken the display
-        // over, since the claim: nothing goes out then (#698).
+        // over, since the claim: nothing goes out then (#698). `stop` keeps
+        // watching for both while the action finds its window.
         let (waited, may_send) = self.core.read_with(cx, |c, _| {
             (
                 c.input_queue.age(self.request).unwrap_or_default(),
@@ -334,7 +378,16 @@ impl Drive<'_> {
                 }
                 named => {
                     let named = named.flatten();
-                    replay(self.core, self.connection, front.method, &args, named, cx).await
+                    replay(
+                        self.core,
+                        self.connection,
+                        front.method,
+                        &args,
+                        named,
+                        &stop,
+                        cx,
+                    )
+                    .await
                 }
             })
         } else {
@@ -346,20 +399,53 @@ impl Drive<'_> {
             Some(result) if !unsent(&result) => {
                 result.map(|answer| self.with_note(front, answer, held, waited))
             }
-            // The next look finds it queued again, or over.
+            // It is queued again, or over. After a Takeover, even one handed
+            // back by now, the look at it ends this call.
             _ => {
-                self.core.update(cx, |c, cx| {
-                    c.input_queue.requeue_front(self.request);
+                return self.core.update(cx, |c, cx| {
                     cx.notify();
+                    c.input_queue.requeue_front(self.request);
+                    match self.look(c, waiter) {
+                        Pass::Done(reply) => Step::Done(reply),
+                        Pass::Pending(_) => Step::Pending,
+                        Pass::Start(_) | Pass::Running => Step::Wait,
+                    }
                 });
-                return Step::Wait;
             }
         };
+        let outcome = self.reworded(front, outcome, cx);
         let outcome = self.settled(outcome, waiter, cx);
         let ended = self
             .core
             .read_with(cx, |c, _| (!self.is_live_in(c)).then(|| self.ended_in(c)));
         Step::Done(ended.map_or(outcome, Err))
+    }
+
+    /// `outcome`, naming what stopped the run when that wasn't a Takeover:
+    /// the input it goes through stops the same way for both.
+    fn reworded(&self, front: &Front, outcome: Reply, cx: &AsyncApp) -> Reply {
+        let status = self.core.read_with(cx, |c, _| {
+            Some(c.input_queue.queue.request(self.request)?.status)
+        });
+        let (Some(Status::Stopping(why) | Status::Stopped(why)), Err(e)) = (status, &outcome)
+        else {
+            return outcome;
+        };
+        if e.code != "takeover" || why == Stop::Takeover {
+            return outcome;
+        }
+        let mut stopped = ControlError::failed(format!(
+            "the queued {} (input request {}) {} while it ran: {}. Take a screenshot before you act again.",
+            verb(front),
+            self.request,
+            stopped(why),
+            match e.sent {
+                Some(true) => "part of its input went out, and the rest was not sent",
+                _ => "some of its input may have gone out, and nothing more was sent",
+            },
+        ));
+        stopped.sent = e.sent;
+        Err(stopped)
     }
 
     /// The reply of the action that ran, saying how it went in.

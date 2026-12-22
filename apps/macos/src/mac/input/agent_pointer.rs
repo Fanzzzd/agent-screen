@@ -84,7 +84,7 @@ impl Forwarder {
             for index in 1..=count {
                 // A takeover since the agent asked: no press of its lands on
                 // the display the user now operates (#287).
-                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                if stopped.is_set() {
                     stopped_now = true;
                     break;
                 }
@@ -92,7 +92,7 @@ impl Forwarder {
                 // first click; the first hit is the answer.
                 let Some(down) = w.mouse_down(at, button, index, flags(m), PointerSource(&stopped))
                 else {
-                    stopped_now = stopped.load(std::sync::atomic::Ordering::Relaxed);
+                    stopped_now = stopped.is_set();
                     break;
                 };
                 hit.get_or_insert(down);
@@ -138,7 +138,7 @@ impl Forwarder {
         self.run(move |w| {
             // A takeover since the agent asked: nothing is pressed. The
             // caller reads `agent_stopped`.
-            if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+            if stopped.is_set() {
                 return Ok(Sent::Nowhere);
             }
             w.aim = aim;
@@ -160,7 +160,7 @@ impl Forwarder {
                 // the drop the agent was heading for. Checked after a move,
                 // so the release is at least a step away from the source,
                 // though still inside a large one.
-                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                if stopped.is_set() {
                     w.mouse_up(at, Button::Left, 1, flags(m));
                     return Ok(Sent::Stopped(at));
                 }
@@ -250,7 +250,7 @@ impl Forwarder {
             .run_with_busy(move |w| {
                 // A takeover since the agent asked: its press must not land
                 // after the release the takeover sent.
-                if down && stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                if down && stopped.is_set() {
                     return Ok(None);
                 }
                 if down {

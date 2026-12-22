@@ -157,6 +157,9 @@ pub struct InputQueue {
     /// What each ended front request came to, kept until every call that
     /// waits for it has read it (`read_front`).
     outcomes: BTreeMap<RequestId, Outcome>,
+    /// Whether each running front request must send no more
+    /// (`claim_front`). The input thread reads it before every event.
+    front_stops: BTreeMap<RequestId, Arc<AtomicBool>>,
     /// The front hold going on, if any (`crate::front_hold`).
     hold: Option<front_hold::Hold>,
     /// How long a front request waits before its display's card says so:
@@ -484,6 +487,7 @@ impl InputQueue {
             waiting_shown: 0,
             previews: BTreeSet::new(),
             outcomes: BTreeMap::new(),
+            front_stops: BTreeMap::new(),
             hold: None,
             line_ms: WAITING_LINE_MS,
             waiting_on: None,

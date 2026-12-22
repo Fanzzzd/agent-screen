@@ -532,7 +532,7 @@ fn a_failed_loan_is_stopped_not_completed_and_frees_the_slot() {
     let mut q = Queue::default();
     let a = q.register("a".into(), 1, 1).unwrap();
     let id = q.enqueue(a, "drag".into(), "Drag".into(), 0).unwrap();
-    q.detach(id, 0);
+    leave(&mut q, id, 0);
     assert!(q.allow(q.approval(), 0));
     assert_eq!(q.start(1), None, "a detached request does not run");
     q.attach(id, 1);

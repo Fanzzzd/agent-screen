@@ -231,8 +231,8 @@ fn submit_preview(
             .input_queue
             .submit(owner, op, reason.into(), plan)
             .map_err(ControlError::invalid)?;
-        if detach {
-            c.input_queue.detach(request);
+        if detach && let Some(seat) = c.input_queue.submitter_seat(request) {
+            c.input_queue.detach(request, seat);
         }
         cx.notify();
         Ok(())
@@ -411,7 +411,9 @@ fn preview_drags(
                 Some(first),
             )
             .map_err(ControlError::invalid)?;
-        c.input_queue.detach(request);
+        if let Some(seat) = c.input_queue.submitter_seat(request) {
+            c.input_queue.detach(request, seat);
+        }
         crate::ui::cards::help::preview_steps(plans.map(|plan| (id, plan)).collect());
         cx.notify();
         Ok(())

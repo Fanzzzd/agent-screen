@@ -27,6 +27,12 @@ fn queue() -> Queue {
     q
 }
 
+/// A call that joined since the last Takeover stops waiting.
+fn leave(q: &mut Queue, id: RequestId, now: u64) {
+    let seat = q.seat(id).unwrap();
+    q.detach(id, seat, now);
+}
+
 fn restored(q: &mut Queue) {
     let end = q.pending_end().unwrap();
     assert!(q.acknowledge_end(end.id));

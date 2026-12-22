@@ -16,6 +16,7 @@ use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::key_window::PostGate;
 use objc2_core_graphics::CGEvent;
+use std::sync::atomic::Ordering;
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -53,8 +54,9 @@ impl Forwarder {
     /// when no window on the display can take the text.
     pub(crate) async fn type_text(&self, text: String, within: Rect, gate: PostGate) -> Sent {
         let stopped = self.stopped.clone();
+        let taken_over = self.taken_over();
         self.run(move |w| {
-            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let is_stopped = || stopped.is_set();
             match w.focus_something_waking_checked(within, true, Some(gate), &is_stopped) {
                 KeyPrep::Ready => {}
                 KeyPrep::Regate => return Sent::Fronted(0),
@@ -127,7 +129,7 @@ impl Forwarder {
                 let outcome = wait_readback_with(
                     &text,
                     &before,
-                    || stopped.load(std::sync::atomic::Ordering::Relaxed),
+                    || taken_over.load(Ordering::Relaxed),
                     || started.elapsed(),
                     |budget| {
                         crate::mac::ax::try_string_attribute_with_timeout(&field, "AXValue", budget)
@@ -192,7 +194,7 @@ impl Forwarder {
     pub(crate) fn wake(&self, target: WindowTarget, bounds: Rect) {
         let stopped = self.stopped.clone();
         self.send(move |w| {
-            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let is_stopped = || stopped.is_set();
             if is_stopped() {
                 return;
             }
@@ -216,7 +218,7 @@ impl Forwarder {
         self.run(move |w| {
             // `extra_stop` asks WindowServer, so it stays out of every wait
             // for an App Turn, the wake click's own included.
-            let flagged = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let flagged = || stopped.is_set();
             let is_stopped = || flagged() || extra_stop();
             if is_stopped() {
                 return;
@@ -246,7 +248,7 @@ impl Forwarder {
     ) {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let flagged = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let flagged = || stopped.is_set();
             let is_stopped = || flagged() || !still_valid();
             if is_stopped() {
                 return;
@@ -278,7 +280,7 @@ impl Forwarder {
         self.run(move |w| {
             // A takeover since the agent asked: no key goes down. The caller
             // reads `agent_stopped`.
-            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let is_stopped = || stopped.is_set();
             if is_stopped() {
                 w.refused = None;
                 w.lost = None;
@@ -321,15 +323,15 @@ impl Forwarder {
     /// The user left the Viewer: hand focus back to their window in a
     /// shared app, if keys typed there took it.
     pub(crate) fn hand_back(&self) {
-        let stopped = self.stopped.clone();
-        self.send(move |w| w.restore_focus(&stopped));
+        let taken_over = self.taken_over();
+        self.send(move |w| w.restore_focus(&taken_over));
     }
 
     /// Done with keys for now: hand focus back to the user's window in a
     /// shared app, if the agent's keys took it.
     pub(crate) async fn keys_done(&self) {
-        let stopped = self.stopped.clone();
-        self.run(move |w| w.restore_focus(&stopped)).await;
+        let taken_over = self.taken_over();
+        self.run(move |w| w.restore_focus(&taken_over)).await;
     }
 
     /// Mark the keyboard target lost (`Lost(Left)`) if it is `target`, as when
@@ -365,7 +367,7 @@ impl Forwarder {
     pub(crate) async fn keys_focus(&self, within: Rect) -> Option<(WindowTarget, WindowTarget)> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let is_stopped = || stopped.is_set();
             if is_stopped() {
                 return None;
             }
@@ -403,7 +405,7 @@ impl Forwarder {
     ) -> Option<i64> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let is_stopped = || stopped.load(std::sync::atomic::Ordering::Relaxed);
+            let is_stopped = || stopped.is_set();
             match w.focus_something_waking_checked(within, true, Some(gate), &is_stopped) {
                 KeyPrep::Ready => {}
                 KeyPrep::Regate => return Some(0),

@@ -38,7 +38,7 @@ pub(crate) struct InputQueueParams {
     pub(crate) after: Option<String>,
     pub(crate) purpose: Option<PurposeParam>,
     pub(crate) expect_seconds: Option<ExpectSecondsParam>,
-    /// For request or wait: seconds to wait. Default 60. Timeout keeps the request queued, but nothing runs it until a call waits for it again.
+    /// For request or wait: seconds to wait. Default 60. Timeout keeps the request queued; a waiting_for_app one runs only while some call still waits for it.
     #[schemars(range(min = 0.0, max = 60.0))]
     pub(crate) timeout_seconds: Option<f64>,
 }
@@ -107,7 +107,7 @@ pub(super) fn tools() -> Vec<Value> {
                 "and the user won't be asked again. waiting_for_app is a click, key or type that only the user's focused window",
                 "of its app blocks: it needs no approval, and runs only while a call of yours waits for it, once that window loses focus or",
                 "the user presses Let the agent continue, within 10 minutes of your ask. Repeat the action or call wait, which returns its result;",
-                "withdraw of one answers once it is over: stopped, or completed if its input had already gone out.",
+                "withdraw of one answers once it is over: completed means it finished; stopped with sent true means part of its input went out, so check sent before you retry.",
                 "After input_pending, don't continue a split drag or assume success;",
                 "use a background alternative or request_help.",
             ],

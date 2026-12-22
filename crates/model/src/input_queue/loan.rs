@@ -174,13 +174,17 @@ impl Queue {
     }
 
     /// Forget `owner`'s front requests still waiting, and those that ended:
-    /// a newer action replaced them. One that ran stays while another call
-    /// has yet to read how it ended.
+    /// a newer action replaced them. One that ended stays while a call has
+    /// yet to read how, a withdrawn one too: it may have sent something.
+    /// Those of an owner that is gone go here once read, as no action of
+    /// its own follows.
     pub(super) fn drop_fronts(&mut self, owner: &Owner) {
+        let owners = &self.owners;
         self.requests.retain(|_, r| {
-            let unread = r.attached() && r.status != Status::Stopped(Stop::Withdrawn);
-            let ended = r.status.terminal() && !unread;
-            !(r.front && r.owner == *owner && (r.status == Status::Queued || ended))
+            let ended = r.status.terminal() && !r.unread();
+            let gone = owners.get(&r.owner.display) != Some(&r.owner);
+            let replaced = r.owner == *owner && (r.status == Status::Queued || ended);
+            !(r.front && (replaced || (gone && ended)))
         });
     }
 

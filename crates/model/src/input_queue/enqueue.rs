@@ -1,6 +1,6 @@
 use super::{
     EnqueueError, Grant, GrantEnd, MAX_REQUESTS, MAX_SESSION_REQUESTS, Opened, Owner, Queue,
-    QueueEntry, Request, RequestId, Status, Stop, Times,
+    QueueEntry, Request, RequestId, Seat, Status, Stop, Times, Waiters,
 };
 use crate::model::DisplayId;
 #[cfg(not(test))]
@@ -383,7 +383,8 @@ impl Queue {
         self.tick(now);
         let mode_grant = self.mode_grant().is_some();
         if let Some(r) = self.requests.get_mut(&id) {
-            r.waiters += 1;
+            // The caller asks for its place with `seat`.
+            r.waiters.join();
             // Never weaken protection on retry: attaching a protected or
             // per-request `each` plan to an earlier unprotected/planless
             // request upgrades its flags, invalidates stale approval state,
@@ -489,7 +490,7 @@ impl Queue {
                     operation,
                     reason,
                     status: Status::Queued,
-                    waiters: 1,
+                    waiters: Waiters::submitter(),
                     times: Times {
                         asked: now,
                         ..Times::default()
@@ -527,7 +528,7 @@ impl Queue {
                 operation,
                 reason,
                 status: Status::Queued,
-                waiters: 1,
+                waiters: Waiters::submitter(),
                 times: Times {
                     asked: now,
                     allowed,
@@ -566,22 +567,35 @@ impl Queue {
     /// One more of the agent's calls waits for it. A front request counts
     /// its waiters whatever its state: another call may join while one
     /// sends it, and each reads how it ended.
-    pub fn attach(&mut self, id: RequestId, now: u64) {
-        if let Some(r) = self.requests.get_mut(&id)
-            && (r.front || r.status == Status::Queued)
-        {
-            r.waiters += 1;
-        }
+    pub fn attach(&mut self, id: RequestId, now: u64) -> Option<Seat> {
+        let seat = self
+            .requests
+            .get_mut(&id)
+            .filter(|r| r.front || r.status == Status::Queued)
+            .map(|r| r.waiters.join());
         self.refresh_idle(now);
+        seat
+    }
+
+    /// The place of the call that just submitted `id`.
+    pub fn seat(&self, id: RequestId) -> Option<Seat> {
+        self.request(id).map(|r| r.waiters.latest())
+    }
+
+    /// Whether a Takeover started or ended since the call of `seat` came to
+    /// wait for `id`, so it must not start it.
+    pub fn outdated(&self, id: RequestId, seat: &Seat) -> bool {
+        self.request(id)
+            .is_some_and(|r| r.waiters.is_outdated(seat))
     }
 
     /// One of the agent's calls stopped waiting; the request keeps its
     /// place, and is detached once the last waiting call leaves.
-    pub fn detach(&mut self, id: RequestId, now: u64) {
+    pub fn detach(&mut self, id: RequestId, seat: Seat, now: u64) {
         if let Some(r) = self.requests.get_mut(&id)
             && (r.front || r.status == Status::Queued)
         {
-            r.waiters = r.waiters.saturating_sub(1);
+            r.waiters.leave(seat);
         }
         self.refresh_idle(now);
     }

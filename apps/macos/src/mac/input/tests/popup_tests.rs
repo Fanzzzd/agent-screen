@@ -1,6 +1,7 @@
 use super::super::RealClickHit;
 use super::super::click_target::{checked_click_hit, resolve_real_click};
 use super::super::drag::{foreign_recorded_top_window_in, resolve_drag_under};
+use super::super::forwarder::AgentStop;
 use super::super::popup_keys::wait_typeahead;
 use super::super::routing::{
     Hit, PANEL_CACHE_TTL, PanelCacheEntry, click_check_in, panel_cache_valid, panel_keys,
@@ -17,14 +18,14 @@ use std::sync::{
 
 #[test]
 fn a_takeover_ends_the_typeahead_wait_at_once() {
-    let stopped = Arc::new(AtomicBool::new(false));
-    let flag = stopped.clone();
+    let flag = Arc::new(AtomicBool::new(false));
+    let forwarder = super::super::Forwarder::default().for_run(Some(&flag));
     let takeover = thread::spawn(move || {
         thread::sleep(Duration::from_millis(20));
         flag.store(true, Ordering::Relaxed);
     });
     let start = Instant::now();
-    assert!(!wait_typeahead(&stopped));
+    assert!(!wait_typeahead(&forwarder.stopped));
     takeover.join().unwrap();
     assert!(start.elapsed() < Duration::from_millis(500));
 }
@@ -32,7 +33,7 @@ fn a_takeover_ends_the_typeahead_wait_at_once() {
 #[test]
 fn the_typeahead_wait_outlasts_a_search() {
     let start = Instant::now();
-    assert!(wait_typeahead(&AtomicBool::new(false)));
+    assert!(wait_typeahead(&AgentStop::default()));
     assert!(start.elapsed() >= Duration::from_millis(1200));
 }
 

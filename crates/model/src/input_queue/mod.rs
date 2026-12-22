@@ -14,11 +14,14 @@ mod coordinator;
 mod enqueue;
 mod grant;
 mod loan;
+mod waiters;
 
 pub use coordinator::{
     Click, Direct, DirectAction, DisplayGeometry, Drag, Front, FrontMethod, Gate, GeometryChange,
     HeldPopup, InputQueue, Look, MenuItem, Plan, WAITING_LINE_MS,
 };
+
+pub use waiters::{Seat, Waiters};
 
 pub const IDLE_MS: u64 = 30_000;
 pub const MAX_REQUESTS: usize = 256;
@@ -73,7 +76,12 @@ pub enum Status {
 impl Request {
     /// Whether any of the agent's calls waits to perform it now.
     pub fn attached(&self) -> bool {
-        self.waiters > 0
+        self.waiters.current() > 0
+    }
+
+    /// A front request that ended, and a call has yet to read how.
+    fn unread(&self) -> bool {
+        self.front && self.waiters.count() > 0 && self.status.terminal()
     }
 
     /// End it while it still waits: nothing of it went out.
@@ -107,7 +115,7 @@ pub struct Request {
     /// waiting leaves its request queued, and runnable only while another
     /// still waits (#342). A front request counts them to its end and past
     /// it, until each has read how it ended.
-    pub waiters: u32,
+    pub waiters: Waiters,
     /// When, by the queue's clock, the agent asked, the user's approval
     /// came to cover it, its loan started, and its loan ended, so the agent
     /// can tell the user's time from the executor's.

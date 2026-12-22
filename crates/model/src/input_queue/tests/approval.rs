@@ -141,7 +141,7 @@ fn a_mode_opened_grant_ends_with_the_queue_empty() {
     restored(&mut q);
     let b = add(&mut q, "b", 2, "drag", 200);
     assert!(q.open_by_mode(Mode::Yolo, 200));
-    q.detach(b, 201);
+    leave(&mut q, b, 201);
     q.tick(201);
     assert!(q.grant().is_none());
 }
@@ -250,7 +250,7 @@ fn retrying_with_a_protected_or_each_request_upgrades_flags_and_clears_allowance
     let id = q
         .enqueue(a.clone(), "drag".into(), "Wait for mouse".into(), 0)
         .unwrap();
-    q.detach(id, 0);
+    leave(&mut q, id, 0);
     let card = q.approval();
     assert!(!q.request(id).unwrap().ask_only);
     assert!(!q.request(id).unwrap().each);
@@ -368,7 +368,7 @@ fn allow_hands_on_display_1_never_starts_older_display_2_or_lapsed_protected_req
     let old_bank = q
         .enqueue_each(b.clone(), "bank".into(), "Bank click".into(), 0)
         .unwrap();
-    q.detach(old_bank, 0);
+    leave(&mut q, old_bank, 0);
     assert!(q.allow(q.approval(), 1));
     assert!(q.request(old_bank).unwrap().approved);
     assert!(!q.tick(1));
@@ -410,7 +410,7 @@ fn mode_grant_allow_only_approves_ask_only_requests_shown_on_card() {
     // A detached plain request on display 3 is NOT admitted by `open_by_mode`
     // and NOT shown on the mode-grant card (which lists only `ask_only`).
     let hidden = add(&mut q, "c", 3, "hidden", 0);
-    q.detach(hidden, 0);
+    leave(&mut q, hidden, 0);
     assert!(q.open_by_mode(Mode::Auto, 0));
 
     let card = q.approval();

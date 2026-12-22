@@ -80,6 +80,10 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         "apps/macos/src/control/agent/input/keyboard_borrow.rs",
         &[InputMethod],
     ),
+    (
+        "apps/macos/src/control/agent/input/keyboard_borrow/**",
+        &[InputMethod],
+    ),
     ("apps/macos/src/control/agent/launch/**", &[Windows]),
     ("apps/macos/src/control/agent/launch/execute.rs", &[Browser]),
     ("apps/macos/src/control/agent/launch/plan.rs", &[Browser]),

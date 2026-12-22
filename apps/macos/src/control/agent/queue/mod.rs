@@ -9,7 +9,7 @@ use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::model::DisplayId;
 use agent_screen_model::autonomy;
-use agent_screen_model::input_queue::{Action, InputQueue, Owner, Plan, RequestId};
+use agent_screen_model::input_queue::{Action, InputQueue, Owner, Plan, RequestId, Seat};
 use gpui::{AsyncApp, Context, Entity, WeakEntity};
 use serde_json::Value;
 use std::time::{Duration, Instant};
@@ -67,7 +67,7 @@ pub(super) async fn wait_submitted_request(
     request: RequestId,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let registered = core.read_with(cx, |c, _| c.input_queue.counts_submitter(request));
+    let seat = core.read_with(cx, |c, _| c.input_queue.submitter_seat(request));
     wait_for_queue_request(
         core,
         connection,
@@ -75,7 +75,7 @@ pub(super) async fn wait_submitted_request(
         owner,
         Some(request),
         true,
-        registered,
+        seat,
         60.0,
         cx,
     )
@@ -132,15 +132,15 @@ pub(super) async fn input_queue_action(
     // A wait on a drag makes it runnable again: its result comes back here.
     // The call is one of the request's waiters until it leaves, however it
     // leaves (#342).
-    let registered = match action {
+    let seat = match action {
         Action::Wait(request) => core.update(cx, |c, _| c.input_queue.attach(request)),
         Action::Withdraw(_) => {
-            withdrawn.is_some_and(|r| core.update(cx, |c, _| c.input_queue.attach(r)))
+            withdrawn.and_then(|r| core.update(cx, |c, _| c.input_queue.attach(r)))
         }
         Action::Request => {
-            wait_for.is_some_and(|r| core.read_with(cx, |c, _| c.input_queue.counts_submitter(r)))
+            wait_for.and_then(|r| core.read_with(cx, |c, _| c.input_queue.submitter_seat(r)))
         }
-        _ => false,
+        _ => None,
     };
     let waits = matches!(action, Action::Request | Action::Wait(_)) || withdrawn.is_some();
     let state = wait_for_queue_request(
@@ -150,7 +150,7 @@ pub(super) async fn input_queue_action(
         &owner,
         wait_for,
         waits,
-        registered,
+        seat,
         params.timeout,
         cx,
     )
@@ -244,11 +244,11 @@ async fn wait_for_queue_request(
     owner: &Owner,
     wait_for: Option<RequestId>,
     waits: bool,
-    registered: bool,
+    seat: Option<Seat>,
     timeout: f64,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let mut waiter = Waiter::new(core, wait_for.filter(|_| registered), cx);
+    let mut waiter = Waiter::new(core, wait_for.zip(seat), cx);
     let until = Instant::now() + Duration::from_secs_f64(timeout);
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     loop {
@@ -271,8 +271,8 @@ async fn wait_for_queue_request(
             // started loan must release its inputs before this call
             // returns, even if the deadline has passed.
             let expired = Instant::now() >= until;
-            let keep = waiter.look(c, |queue, registered| {
-                queue.wait_look(wait_for, waits, registered, expired, paused)
+            let keep = waiter.look(c, |queue, seat| {
+                queue.wait_look(wait_for, waits, seat, expired, paused)
             });
             // After a detach, so a call that leaves reads what it left.
             let state = c
@@ -300,42 +300,40 @@ async fn wait_for_queue_request(
 pub(in crate::control) struct Waiter {
     core: WeakEntity<Core>,
     cx: AsyncApp,
-    request: Option<RequestId>,
+    place: Option<(RequestId, Seat)>,
 }
 
 impl Waiter {
-    /// `request`: the one whose waiters the call already counts among.
+    /// `place`: the request the call waits for, and its place there.
     pub(in crate::control) fn new(
         core: &Entity<Core>,
-        request: Option<RequestId>,
+        place: Option<(RequestId, Seat)>,
         cx: &AsyncApp,
     ) -> Self {
         Self {
             core: core.downgrade(),
             cx: cx.clone(),
-            request,
+            place,
         }
     }
 
     /// One step on the queue that may take the call off the request's
-    /// waiters: it clears the flag it is given when it does.
+    /// waiters: it takes the seat it is given when it does.
     pub(in crate::control) fn look<R>(
         &mut self,
         c: &mut Core,
-        step: impl FnOnce(&mut InputQueue, &mut bool) -> R,
+        step: impl FnOnce(&mut InputQueue, &mut Option<Seat>) -> R,
     ) -> R {
-        let mut registered = self.request.is_some();
-        let result = step(&mut c.input_queue, &mut registered);
-        if !registered {
-            self.request = None;
-        }
+        let (request, mut seat) = self.place.take().unzip();
+        let result = step(&mut c.input_queue, &mut seat);
+        self.place = request.zip(seat);
         result
     }
 }
 
 impl Drop for Waiter {
     fn drop(&mut self) {
-        let Some(request) = self.request.take() else {
+        let Some((request, seat)) = self.place.take() else {
             return;
         };
         let core = self.core.clone();
@@ -343,7 +341,7 @@ impl Drop for Waiter {
             .spawn(async move |cx| {
                 // The app is shutting down when the context is gone.
                 core.update(cx, |c, cx| {
-                    c.input_queue.detach(request);
+                    c.input_queue.detach(request, seat);
                     cx.notify();
                 })
                 .ok();

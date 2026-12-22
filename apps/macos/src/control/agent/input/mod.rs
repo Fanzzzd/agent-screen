@@ -43,17 +43,24 @@ pub(super) enum Arm {
     Early(Reply),
 }
 
-/// Run a queued click, key or type call again (`front_queue`): a click for
-/// an element action only while `named` still is what the agent saw.
+/// The stop of one run of a queued action (`InputQueue::claim_front`): once
+/// set, no more of it goes out.
+pub(in crate::control) type RunStop = std::sync::Arc<std::sync::atomic::AtomicBool>;
+
+/// Run a queued click, key or type call again (`front_queue`), up to `stop`:
+/// a click for an element action only while `named` still is what the agent
+/// saw.
 pub(in crate::control) async fn replay(
     core: &Entity<Core>,
     connection: u64,
     method: agent_screen_model::input_queue::FrontMethod,
     p: &Args<'_>,
     named: Option<crate::mac::ax::Named>,
+    stop: &RunStop,
     cx: &mut AsyncApp,
 ) -> Reply {
     use agent_screen_model::input_queue::FrontMethod;
+    let stop = Some(stop);
     let acted = super::wire::opt_display_id(p);
     let refresh = || {
         if let Some(id) = acted {
@@ -64,9 +71,9 @@ pub(in crate::control) async fn replay(
     // its error says otherwise.
     let arm = match method {
         // Boxed: a click with real_input waits in the Input Queue too.
-        FrontMethod::Click => Box::pin(click_action(core, connection, p, named, cx)).await,
-        FrontMethod::Type => Box::pin(type_action(core, connection, p, cx)).await,
-        FrontMethod::Key => Box::pin(key_action(core, connection, p, cx)).await,
+        FrontMethod::Click => Box::pin(click_action(core, connection, p, named, stop, cx)).await,
+        FrontMethod::Type => Box::pin(type_action(core, connection, p, stop, cx)).await,
+        FrontMethod::Key => Box::pin(key_action(core, connection, p, stop, cx)).await,
     };
     finish_arm(arm.map_err(ControlError::before_input), refresh)
 }

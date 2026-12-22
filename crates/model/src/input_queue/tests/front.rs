@@ -90,7 +90,7 @@ fn running_key() -> (Queue, RequestId) {
 fn a_detached_front_request_never_starts_until_a_call_waits_again() {
     let mut q = queue();
     let id = waiting_key(&mut q);
-    q.detach(id, 1);
+    leave(&mut q, id, 1);
     assert!(!q.start_front(id, 2));
     assert_eq!(q.request(id).unwrap().status, Status::Queued);
     // The same action again attaches it.
@@ -101,6 +101,9 @@ fn a_detached_front_request_never_starts_until_a_call_waits_again() {
     q.takeover(1, true, 3);
     assert!(!q.start_front(id, 4));
     q.takeover(1, false, 5);
+    // What the call saw is out of date: another one has to ask.
+    assert!(!q.start_front(id, 6));
+    q.attach(id, 6);
     assert!(q.start_front(id, 6));
     assert!(q.finish_front(id, false, Some(false), 8));
     assert_eq!(q.request(id).unwrap().status, Status::Stopped(Stop::Failed));
@@ -111,14 +114,14 @@ fn waiters_count_while_a_front_request_runs_and_stops() {
     let (mut q, id) = running_key();
     // A second call joins while the first one's sends it.
     q.attach(id, 2);
-    assert_eq!(q.request(id).unwrap().waiters, 2);
-    q.detach(id, 3);
-    assert_eq!(q.request(id).unwrap().waiters, 1);
+    assert_eq!(q.request(id).unwrap().waiters.count(), 2);
+    leave(&mut q, id, 3);
+    assert_eq!(q.request(id).unwrap().waiters.count(), 1);
     assert!(q.withdraw(id, &owner("a", 1), 4));
     q.attach(id, 5);
-    q.detach(id, 6);
-    q.detach(id, 7);
-    assert_eq!(q.request(id).unwrap().waiters, 0);
+    leave(&mut q, id, 6);
+    leave(&mut q, id, 7);
+    assert_eq!(q.request(id).unwrap().waiters.count(), 0);
 }
 
 #[test]
@@ -188,6 +191,8 @@ fn a_takeover_after_the_claim_blocks_the_send() {
     assert_eq!((r.status, r.times.started), (Status::Queued, None));
     assert!(!q.start_front(id, 4));
     q.takeover(1, false, 5);
+    assert!(!q.start_front(id, 6));
+    q.attach(id, 6);
     assert!(q.start_front(id, 6));
     assert!(q.front_may_send(id));
     // Another display's Takeover, or one that is over, blocks nothing.
@@ -230,14 +235,14 @@ fn a_read_front_request_is_not_the_next_ones_answer() {
     q.attach(id, 2);
     assert!(q.finish_front(id, true, Some(true), 3));
     q.read_front(id);
-    q.detach(id, 4);
+    leave(&mut q, id, 4);
     // The same key again is a new key, and the second call still finds
     // what came of the first one.
     let next = waiting_key(&mut q);
     assert_ne!(next, id);
     assert_eq!(q.request(id).unwrap().status, Status::Completed);
     // Once that call has left too, the next action drops it.
-    q.detach(id, 5);
+    leave(&mut q, id, 5);
     q.replace_fronts(&owner("a", 1));
     assert!(q.request(id).is_none());
 }
@@ -248,7 +253,7 @@ fn a_front_request_that_ends_before_it_starts_stops_and_leaves_the_line() {
     let id = q
         .enqueue_front(owner("a", 1), "key".into(), "Return in Dia".into(), 0)
         .unwrap();
-    q.detach(id, 1);
+    leave(&mut q, id, 1);
     // It lapsed, or its click's window changed, while still queued.
     assert!(!q.finish_front(id, true, Some(true), 2));
     assert!(q.finish_front(id, false, Some(false), 2));
@@ -295,6 +300,8 @@ fn replaced_and_withdrawn_front_requests_never_fill_the_session() {
             .unwrap();
         if n % 2 == 0 {
             assert!(q.withdraw(id, &a, n));
+            // Its call hears so and leaves.
+            leave(&mut q, id, n);
         }
     }
     assert!(q.requests().count() <= 2);

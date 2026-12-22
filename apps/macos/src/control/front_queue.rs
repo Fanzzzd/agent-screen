@@ -20,7 +20,7 @@ use crate::mac::ax;
 use crate::model::DisplayId;
 use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::input_queue::{Front, FrontMethod, Look};
-use agent_screen_model::input_queue::{RequestId, Stop};
+use agent_screen_model::input_queue::{RequestId, Seat, Stop};
 use agent_screen_model::real_click;
 use agent_screen_model::shared_app::bound_click_reaches;
 use gpui::{AsyncApp, Entity};
@@ -159,7 +159,7 @@ pub(super) async fn queue_if_blocked(
         look,
         element,
     };
-    let request = core
+    let place = core
         .update(cx, |c, cx| {
             let result = c
                 .input_queue
@@ -178,10 +178,10 @@ pub(super) async fn queue_if_blocked(
                 crate::loan::release_direct_element(token);
             }
             cx.notify();
-            result
+            result.map(|request| (request, c.input_queue.submitter_seat(request)))
         })
         .map_err(ControlError::failed)?;
-    run(core, connection, id, request, (&why, wait_limit()), cx).await
+    run(core, connection, id, place, (&why, wait_limit()), cx).await
 }
 
 /// The same call as one that waits in the Input Queue, or ran from it
@@ -202,8 +202,8 @@ pub(super) async fn rejoin(
         let req = c.input_queue.retry_front(&owner, operation)?;
         Some((owner, req))
     })?;
-    core.update(cx, |c, cx| {
-        c.input_queue.attach(request);
+    let seat = core.update(cx, |c, cx| {
+        let seat = c.input_queue.attach(request);
         if call_purpose.is_some() || call_expect.is_some() {
             let (purpose, expect_secs) =
                 super::agent::resolve_queue_intent(c, id, call_purpose.as_deref(), call_expect);
@@ -213,8 +213,19 @@ pub(super) async fn rejoin(
                 cx.notify();
             }
         }
+        seat
     });
-    Some(run(core, connection, id, request, (WAITS, wait_limit()), cx).await)
+    Some(
+        run(
+            core,
+            connection,
+            id,
+            (request, seat),
+            (WAITS, wait_limit()),
+            cx,
+        )
+        .await,
+    )
 }
 
 /// The agent acted on display `id` another way: its waiting front request
@@ -301,8 +312,8 @@ pub(super) async fn wait(
     limit: Duration,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    core.update(cx, |c, _| c.input_queue.attach(request));
-    let result = run(core, connection, id, request, (WAITS, limit), cx).await?;
+    let seat = core.update(cx, |c, _| c.input_queue.attach(request));
+    let result = run(core, connection, id, (request, seat), (WAITS, limit), cx).await?;
     let queue = core.read_with(cx, |c, _| c.input_queue.queue_summary(&c.displays));
     Ok(json!({
         "requests": [{ "requestId": request, "state": "completed" }],
@@ -320,12 +331,11 @@ async fn run(
     core: &Entity<Core>,
     connection: u64,
     id: DisplayId,
-    request: RequestId,
+    (request, seat): (RequestId, Option<Seat>),
     (why, limit): (&str, Duration),
     cx: &mut AsyncApp,
 ) -> Reply {
-    let mut waiter = Waiter::new(core, Some(request), cx);
-    let until = Instant::now() + limit;
+    let mut waiter = Waiter::new(core, seat.map(|seat| (request, seat)), cx);
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     let run = Drive {
         core,
@@ -333,11 +343,11 @@ async fn run(
         id,
         request,
         initial,
+        until: Instant::now() + limit,
     };
     loop {
-        let expired = Instant::now() >= until;
         let pass = core.update(cx, |c, cx| {
-            let pass = run.look(c, &mut waiter, expired);
+            let pass = run.look(c, &mut waiter);
             if matches!(pass, Pass::Pending(_) | Pass::Done(_)) {
                 cx.notify();
             }
@@ -350,10 +360,12 @@ async fn run(
             Pass::Pending(front) => return Err(run.pending(why, &front, cx)),
             Pass::Done(reply) => return reply,
         };
-        if let Some(front) = front
-            && let Step::Done(reply) = run.start_when_free(&front, &mut waiter, cx).await
-        {
-            return reply;
+        if let Some(front) = front {
+            match run.start_when_free(&front, &mut waiter, cx).await {
+                Step::Done(reply) => return reply,
+                Step::Pending => return Err(run.pending(why, &front, cx)),
+                Step::Wait => {}
+            }
         }
         cx.background_executor()
             .timer(Duration::from_millis(100))
@@ -373,7 +385,7 @@ pub(in crate::control) fn settle(
     let kept = outcome.clone().map_err(|e| (e.code, e.message));
     c.input_queue.finish_front(request, failure, sent);
     c.input_queue.keep_outcome(request, kept);
-    waiter.look(c, |queue, registered| queue.read_front(request, registered));
+    waiter.look(c, |queue, seat| queue.read_front(request, seat));
 }
 
 /// Why a front request's run failed, if it did, and whether any of its

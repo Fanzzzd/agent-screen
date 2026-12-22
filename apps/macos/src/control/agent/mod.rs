@@ -42,7 +42,7 @@ pub(super) use displays::changes::{ChangeCountHold, hold_change_counting};
 pub(super) use displays::lifetime::{display, ended_during_lifetime, ended_during_lifetime_in};
 pub(super) use input::popups::AIMED_POPUP;
 pub(crate) use input::release_hold;
-pub(super) use input::{replay, target};
+pub(super) use input::{RunStop, replay, target};
 pub(super) use int_gate::whole as whole_int;
 pub(super) use queue::front_drive::{Drive, Pass, Step};
 pub(super) use queue::{Waiter, resolve_queue_intent};

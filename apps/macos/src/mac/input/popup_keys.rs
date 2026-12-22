@@ -4,7 +4,7 @@ use super::focus::{
     KeyDelivery, LiveReach, Stops, WakeOutcome, deliver_guarded_key_with, gate_blocks,
     stream_keys_with,
 };
-use super::forwarder::Forwarder;
+use super::forwarder::{AgentStop, Forwarder};
 use super::stamping::{deliver_guarded, post_now, unicode_key_events};
 use super::worker::Worker;
 use super::{
@@ -18,7 +18,6 @@ use agent_screen_model::app_turn::What;
 use agent_screen_model::key_window::PostGate;
 use agent_screen_model::type_ahead::{KEY_GAP, Pacer};
 use std::cell::Cell;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -50,17 +49,17 @@ fn settle_key(element: &Sendable, before: Option<&str>, until: Instant) {
 
 /// Wait out a type-ahead search an earlier title may have started, or
 /// until the user takes over. False on a Takeover.
-pub(super) fn wait_typeahead(stopped: &AtomicBool) -> bool {
+pub(super) fn wait_typeahead(stopped: &AgentStop) -> bool {
     let until = Instant::now() + Duration::from_millis(1200);
     while Instant::now() < until {
-        if stopped.load(Ordering::Relaxed) {
+        if stopped.is_set() {
             return false;
         }
         thread::sleep(
             Duration::from_millis(10).min(until.saturating_duration_since(Instant::now())),
         );
     }
-    !stopped.load(Ordering::Relaxed)
+    !stopped.is_set()
 }
 
 /// What the app being in front, as it was before any preparation, allows
@@ -188,11 +187,11 @@ impl Button {
         &self,
         w: &mut Worker,
         gate: PostGate,
-        stopped: &AtomicBool,
+        stopped: &AgentStop,
         admit: &Admit,
     ) -> Result<Instant, PopupTyped> {
         let target = self.target;
-        let is_stopped = || stopped.load(Ordering::Relaxed);
+        let is_stopped = || stopped.is_set();
         if !self.placed() {
             return Err(PopupTyped::Gone);
         }
@@ -420,9 +419,7 @@ impl Forwarder {
             };
             match button.ready(w, gate, &stopped, &admit) {
                 Ok(_) if !admit() => PopupTyped::Stopped(0),
-                Ok(asked) => {
-                    button.type_keys(w, &keys, gate, asked, &|| stopped.load(Ordering::Relaxed))
-                }
+                Ok(asked) => button.type_keys(w, &keys, gate, asked, &|| stopped.is_set()),
                 Err(why) => why,
             }
         })
