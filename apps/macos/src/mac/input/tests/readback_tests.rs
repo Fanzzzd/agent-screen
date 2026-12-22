@@ -1,4 +1,4 @@
-use super::super::agent_keys::{
+use super::super::readback::{
     READBACK_DEADLINE, READBACK_SLICE, ReadbackOutcome, wait_readback_with,
 };
 use crate::mac::ax::{MIN_READ_TIMEOUT, StringRead};

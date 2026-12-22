@@ -33,6 +33,7 @@ typedef int32_t (*PostEventRecordToFn)(const SSProcessSerialNumber *, const uint
 typedef int32_t (*GetFrontProcessFn)(SSProcessSerialNumber *);
 typedef int32_t (*GetProcessForPIDFn)(pid_t, SSProcessSerialNumber *);
 typedef int32_t (*GetProcessPIDFn)(const SSProcessSerialNumber *, pid_t *);
+typedef int32_t (*SameProcessFn)(const SSProcessSerialNumber *, const SSProcessSerialNumber *, Boolean *);
 typedef int32_t (*SetFrontProcessFn)(SSProcessSerialNumber *, CGWindowID, uint32_t);
 typedef CFArrayRef (*CopySpacesForWindowsFn)(uint32_t, int32_t, CFArrayRef);
 typedef int32_t (*GetSpaceManagementModeFn)(uint32_t);
@@ -60,6 +61,7 @@ static struct {
     GetFrontProcessFn getFrontProcess;
     GetProcessForPIDFn getProcessForPID;
     GetProcessPIDFn getProcessPID;
+    SameProcessFn sameProcess;
     SetFrontProcessFn setFrontProcess;
     CopySpacesForWindowsFn copySpacesForWindows;
     GetSpaceManagementModeFn getSpaceManagementMode;
@@ -94,6 +96,7 @@ static void SSResolve(void) {
         SS.getFrontProcess = (GetFrontProcessFn)dlsym(RTLD_DEFAULT, "_SLPSGetFrontProcess");
         SS.getProcessForPID = (GetProcessForPIDFn)dlsym(RTLD_DEFAULT, "GetProcessForPID");
         SS.getProcessPID = (GetProcessPIDFn)dlsym(RTLD_DEFAULT, "GetProcessPID");
+        SS.sameProcess = (SameProcessFn)dlsym(RTLD_DEFAULT, "SameProcess");
         SS.setFrontProcess = (SetFrontProcessFn)dlsym(RTLD_DEFAULT, "_SLPSSetFrontProcessWithOptions");
         SS.copySpacesForWindows = (CopySpacesForWindowsFn)dlsym(RTLD_DEFAULT, "SLSCopySpacesForWindows");
         SS.getSpaceManagementMode = (GetSpaceManagementModeFn)dlsym(RTLD_DEFAULT, "SLSGetSpaceManagementMode");
@@ -173,7 +176,9 @@ bool SSEventSetIntegerField(CGEventRef event, uint32_t field, int64_t value) {
 }
 
 static bool SSProcessForWindow(CGWindowID windowID, pid_t pid, SSProcessSerialNumber *psn) {
-    if (SS.mainConnectionID != NULL && SS.getWindowOwner != NULL && SS.getConnectionPSN != NULL) {
+    if (pid <= 0) return false;
+    if (windowID != 0 && SS.mainConnectionID != NULL && SS.getWindowOwner != NULL &&
+        SS.getConnectionPSN != NULL) {
         uint32_t owner = 0;
         if (SS.getWindowOwner(SS.mainConnectionID(), windowID, &owner) == 0 && owner != 0 &&
             SS.getConnectionPSN(owner, psn) == 0) {
@@ -181,6 +186,15 @@ static bool SSProcessForWindow(CGWindowID windowID, pid_t pid, SSProcessSerialNu
         }
     }
     return SS.getProcessForPID != NULL && SS.getProcessForPID(pid, psn) == 0;
+}
+
+// Returns 1 when `a` and `b` name the same process, 0 when different, or -1 on
+// missing symbol / query failure so callers fail closed.
+static int32_t SSSameProcess(const SSProcessSerialNumber *a, const SSProcessSerialNumber *b) {
+    if (SS.sameProcess == NULL) return -1;
+    Boolean same = 0;
+    if (SS.sameProcess(a, b, &same) != 0) return -1;
+    return same ? 1 : 0;
 }
 
 // 248-byte Carbon event record: an AppKit-defined event (0x0D) whose
@@ -197,12 +211,15 @@ static void SSFocusRecord(uint8_t record[0xF8], CGWindowID windowID, uint8_t dir
 
 bool SSFocusWithoutRaiseForHost(pid_t pid, pid_t hostPid, CGWindowID windowID) {
     SSResolve();
-    if (SS.postEventRecordTo == NULL || SS.getFrontProcess == NULL) return false;
+    if (pid <= 0 || hostPid <= 0 || SS.postEventRecordTo == NULL ||
+        SS.getFrontProcess == NULL || SS.sameProcess == NULL) {
+        return false;
+    }
 
     SSProcessSerialNumber target = {0, 0};
     if (!SSProcessForWindow(windowID, pid, &target)) return false;
 
-    bool hasHost = hostPid > 0 && hostPid != pid;
+    bool hasHost = hostPid != pid;
     SSProcessSerialNumber host = {0, 0};
     if (hasHost) {
         if (SS.getProcessForPID == NULL) return false;
@@ -219,9 +236,9 @@ bool SSFocusWithoutRaiseForHost(pid_t pid, pid_t hostPid, CGWindowID windowID) {
     // stops composing, and Chinese typing breaks until the user clicks.
     // Only the target hears about focus, and a window of the user's own
     // front app (or a hosted panel whose host app is frontmost, #696) is
-    // left alone.
-    if (memcmp(&front, &target, sizeof(front)) == 0) return false;
-    if (hasHost && memcmp(&front, &host, sizeof(front)) == 0) return false;
+    // left alone. Any comparison error fails closed.
+    if (SSSameProcess(&front, &target) != 0) return false;
+    if (hasHost && SSSameProcess(&front, &host) != 0) return false;
     uint8_t record[0xF8];
     SSFocusRecord(record, windowID, 0x01);
     return SS.postEventRecordTo(&target, record) == 0;
@@ -231,27 +248,38 @@ bool SSFocusWithoutRaise(pid_t pid, CGWindowID windowID) {
     return SSFocusWithoutRaiseForHost(pid, pid, windowID);
 }
 
-bool SSIsFrontForHost(pid_t pid, pid_t hostPid, CGWindowID windowID) {
+int32_t SSIsFrontForHost(pid_t pid, pid_t hostPid, CGWindowID windowID) {
     SSResolve();
-    if (SS.getFrontProcess == NULL) return false;
+    if (pid <= 0 || hostPid <= 0 || SS.getFrontProcess == NULL || SS.sameProcess == NULL) {
+        return -1;
+    }
 
     SSProcessSerialNumber target = {0, 0};
-    bool hasTarget = SSProcessForWindow(windowID, pid, &target);
+    if (!SSProcessForWindow(windowID, pid, &target)) return -1;
 
+    bool hasHost = hostPid != pid;
     SSProcessSerialNumber host = {0, 0};
-    bool hasHost = hostPid > 0 && hostPid != pid &&
-                   SS.getProcessForPID != NULL &&
-                   SS.getProcessForPID(hostPid, &host) == 0;
-    if (!hasTarget && !hasHost) return false;
+    if (hasHost) {
+        if (SS.getProcessForPID == NULL || SS.getProcessForPID(hostPid, &host) != 0) {
+            return -1;
+        }
+    }
 
     // Read WindowServer's live front process after resolving target and host
     // PSNs so host activation during PSN lookups cannot leave the check stale.
     SSProcessSerialNumber front = {0, 0};
-    if (SS.getFrontProcess(&front) != 0) return false;
+    if (SS.getFrontProcess(&front) != 0) return -1;
 
-    if (hasTarget && memcmp(&front, &target, sizeof(front)) == 0) return true;
-    if (hasHost && memcmp(&front, &host, sizeof(front)) == 0) return true;
-    return false;
+    int32_t targetSame = SSSameProcess(&front, &target);
+    if (targetSame < 0) return -1;
+    if (targetSame > 0) return 1;
+
+    if (hasHost) {
+        int32_t hostSame = SSSameProcess(&front, &host);
+        if (hostSame < 0) return -1;
+        if (hostSame > 0) return 1;
+    }
+    return 0;
 }
 
 bool SSAXWindowID(AXUIElementRef element, CGWindowID *outWindowID) {

@@ -15,6 +15,7 @@ mod forwarder;
 mod keyboard;
 mod mouse;
 mod probe;
+mod readback;
 mod routing;
 mod stamping;
 mod worker;
@@ -46,7 +47,7 @@ unsafe extern "C" {
     fn SSEventSetWindowLocation(event: &CGEvent, point: CGPoint) -> bool;
     fn SSEventSetIntegerField(event: &CGEvent, field: u32, value: i64) -> bool;
     fn SSFocusWithoutRaiseForHost(pid: i32, host_pid: i32, window: u32) -> bool;
-    fn SSIsFrontForHost(pid: i32, host_pid: i32, window: u32) -> bool;
+    fn SSIsFrontForHost(pid: i32, host_pid: i32, window: u32) -> i32;
     fn SSFrontPid() -> i32;
     fn SSMakeSelfFront(window: u32) -> bool;
     fn SSSetFrontProcess(pid: i32, window: u32) -> bool;
@@ -363,24 +364,70 @@ pub(crate) fn is_front(pid: i32) -> bool {
     FRONT.load(Ordering::Acquire) == pid
 }
 
+/// Tri-state live frontmost result for `(target, host)` from WindowServer (#696).
+///
+/// `Unknown` means a target/host PSN lookup, front-process query, or PSN
+/// comparison failed; callers must fail closed instead of treating it as
+/// background.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum FrontState {
+    Background,
+    Front,
+    Unknown,
+}
+
+impl FrontState {
+    pub(super) const fn from_native(code: i32) -> Self {
+        match code {
+            0 => Self::Background,
+            1 => Self::Front,
+            _ => Self::Unknown,
+        }
+    }
+
+    pub(super) const fn is_background(self) -> bool {
+        matches!(self, Self::Background)
+    }
+
+    pub(super) const fn blocks_background(self) -> bool {
+        !self.is_background()
+    }
+}
+
+/// Merge the local activation cache with WindowServer's live front state.
+///
+/// `Unknown` always stays `Unknown` (fail closed), and a cached-front reading
+/// never downgrades to `Background`.
+pub(super) const fn combine_front_state(cached_front: bool, live: FrontState) -> FrontState {
+    match live {
+        FrontState::Unknown => FrontState::Unknown,
+        FrontState::Front => FrontState::Front,
+        FrontState::Background if cached_front => FrontState::Front,
+        FrontState::Background => FrontState::Background,
+    }
+}
+
 /// Fast local activation-cache check for whether `target` or `host` is
 /// frontmost (zero WindowServer IPC; safe under the global App Turn mutex).
 pub(super) fn app_or_host_front_cached(target: WindowTarget, host: WindowTarget) -> bool {
     is_front(target.pid) || (host.pid != target.pid && is_front(host.pid))
 }
 
-/// Live WindowServer PSN-first check for whether `target` or `host` is
-/// frontmost (must only run outside the global App Turn mutex, #696).
-pub(super) fn app_or_host_front_live(target: WindowTarget, host: WindowTarget) -> bool {
+/// Live WindowServer PSN-first tri-state check for whether `target` or `host`
+/// is frontmost (must only run outside the global App Turn mutex, #696).
+pub(super) fn app_or_host_front_live(target: WindowTarget, host: WindowTarget) -> FrontState {
     // SAFETY: plain integers in; the native side resolves target and host PSNs
     // first, then reads WindowServer's front process and compares PSNs.
-    unsafe { SSIsFrontForHost(target.pid, host.pid, target.window_id) }
+    FrontState::from_native(unsafe { SSIsFrontForHost(target.pid, host.pid, target.window_id) })
 }
 
-/// Whether `target`'s process or its hosting app (`host`) is frontmost
-/// according to either the activation cache or WindowServer's live front PSN.
-pub(super) fn app_or_host_front(target: WindowTarget, host: WindowTarget) -> bool {
-    app_or_host_front_cached(target, host) || app_or_host_front_live(target, host)
+/// Combined activation-cache and live WindowServer frontmost state for
+/// `(target, host)`, failing closed when live PSN or front queries fail (#696).
+pub(super) fn app_or_host_front_state(target: WindowTarget, host: WindowTarget) -> FrontState {
+    combine_front_state(
+        app_or_host_front_cached(target, host),
+        app_or_host_front_live(target, host),
+    )
 }
 
 /// The front app as the last activation named it, without asking.

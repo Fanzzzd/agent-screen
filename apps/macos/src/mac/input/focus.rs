@@ -1,7 +1,7 @@
-use super::on_agent_display_at;
+use super::{FrontState, combine_front_state, on_agent_display_at};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::key_window::{
-    AppWindow, KeyWindow, PostGate, RemoteWindow, key_window, remote_key_window,
+    AppWindow, KeyWindow, PostGate, RemoteWindow, key_window, remote_key_window, stream_key_allowed,
 };
 use std::thread;
 use std::time::Duration;
@@ -36,18 +36,38 @@ pub(super) enum KeyPrep {
 pub(super) enum WakeOutcome {
     /// Completed normally (or no wake/focus was needed).
     Done,
-    /// Target or host became frontmost before sending the focus record or wake
-    /// click; both were suppressed and a gated caller must re-gate.
+    /// Target or host became frontmost (or front state was `Unknown`) before
+    /// sending the focus record or wake click; both were suppressed and a gated
+    /// caller must re-gate.
     Regate,
     /// Aborted due to Takeover (`stopped`) or missing mouse event.
     Stopped,
 }
 
+/// Outcome of a guarded agent key-down (and paired key-up when applicable) (#696).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum KeyDelivery {
+    /// Key-down was accepted and posted (along with any paired key-up).
+    Sent,
+    /// Aborted due to Takeover or cancellation (`stopped`).
+    Stopped,
+    /// Rejected by frontmost/host state (`Front` on `Background` gate,
+    /// `Unknown` on any gate, or `LiveReach::Regate` on a front gate); caller
+    /// must re-gate without incrementing delivery counts.
+    Regate,
+    /// Live focus check refused delivery (`LiveReach::Refused`; `refused` or
+    /// `Busy::KeyWindow` already populated).
+    Refused,
+    /// App Turn was not granted (`app_turn::take_while` returned false without
+    /// cancellation or frontmost rejection).
+    Busy,
+}
+
 /// Run the background wake sequence (`find_point` -> optional `send_focus` ->
-/// `prepare_click` -> `deliver_click`), checking `stopped` and `fronted`
-/// (target or host frontmost) before and after every blocking step so a host
-/// coming to the front during AX lookup, focus settle, or routing suppresses
-/// both the focus record and wake click and returns `WakeOutcome::Regate`.
+/// `prepare_click` -> `deliver_click`), checking `stopped` and `front_state`
+/// before and after every blocking step so host activation or `Unknown` front
+/// state during AX lookup, focus settle, or routing suppresses both the focus
+/// record and wake click and returns `WakeOutcome::Regate`.
 #[expect(
     clippy::too_many_arguments,
     reason = "injectable step callbacks for deterministic wake race testing"
@@ -56,7 +76,7 @@ pub(super) fn run_background_wake_with<S, Click>(
     state: &mut S,
     record: bool,
     stopped: &dyn Fn() -> bool,
-    fronted: &dyn Fn() -> bool,
+    front_state: &dyn Fn() -> FrontState,
     find_point: impl FnOnce() -> Option<(f64, f64)>,
     on_before_send: impl FnOnce(&mut S),
     send_focus: impl FnOnce(&mut S) -> WakeOutcome,
@@ -67,14 +87,14 @@ pub(super) fn run_background_wake_with<S, Click>(
     if stopped() {
         return WakeOutcome::Stopped;
     }
-    if fronted() {
+    if front_state().blocks_background() {
         return WakeOutcome::Regate;
     }
     let at = find_point();
     if stopped() {
         return WakeOutcome::Stopped;
     }
-    if fronted() {
+    if front_state().blocks_background() {
         return WakeOutcome::Regate;
     }
     let Some(at) = at else {
@@ -96,7 +116,7 @@ pub(super) fn run_background_wake_with<S, Click>(
     if stopped() {
         return WakeOutcome::Stopped;
     }
-    if fronted() {
+    if front_state().blocks_background() {
         return WakeOutcome::Regate;
     }
     let Some(click) = prepare_click(state, at) else {
@@ -105,7 +125,7 @@ pub(super) fn run_background_wake_with<S, Click>(
     if stopped() {
         return WakeOutcome::Stopped;
     }
-    if fronted() {
+    if front_state().blocks_background() {
         return WakeOutcome::Regate;
     }
     deliver_click(state, click)
@@ -114,11 +134,11 @@ pub(super) fn run_background_wake_with<S, Click>(
 /// Deliver the wake click (`moved`, guarded `down`, then paired `up`).
 ///
 /// Separates `fronted_cached` (fast local activation-cache check safe to run
-/// under the global App Turn mutex) from `fronted_live` (live WindowServer
-/// PSN-first check run after the App Turn mutex is released and after post
-/// preparation, immediately before posting the event). If either rejects
-/// mouse-down, the window is not marked woken, mouse-up is not sent, and
-/// `WakeOutcome::Regate` is returned (#696).
+/// under the global App Turn mutex) from `front_live` (live WindowServer
+/// PSN-first tri-state check run after the App Turn mutex is released and after
+/// post preparation, immediately before posting the event). Both `Front` and
+/// `Unknown` fail closed: the window is not marked woken, mouse-up is not sent,
+/// and `WakeOutcome::Regate` is returned (#696).
 #[expect(
     clippy::too_many_arguments,
     reason = "injectable wait and pre-post guards for deterministic wake-click testing"
@@ -127,7 +147,7 @@ pub(super) fn deliver_wake_click_with<S>(
     state: &mut S,
     stopped: &dyn Fn() -> bool,
     fronted_cached: &dyn Fn() -> bool,
-    fronted_live: &dyn Fn() -> bool,
+    front_live: &dyn Fn() -> FrontState,
     deliver_moved: impl FnOnce(&mut S, &dyn Fn() -> bool, &dyn Fn() -> bool),
     deliver_down: impl FnOnce(&mut S, &dyn Fn() -> bool, &dyn Fn() -> bool) -> bool,
     mark_woken: impl FnOnce(&mut S),
@@ -137,7 +157,7 @@ pub(super) fn deliver_wake_click_with<S>(
     if stopped() {
         return WakeOutcome::Stopped;
     }
-    if fronted_cached() || fronted_live() {
+    if combine_front_state(fronted_cached(), front_live()).blocks_background() {
         return WakeOutcome::Regate;
     }
     let rejected_by_front = std::cell::Cell::new(false);
@@ -158,7 +178,7 @@ pub(super) fn deliver_wake_click_with<S>(
         if stopped() {
             return false;
         }
-        if fronted_cached() || fronted_live() {
+        if combine_front_state(fronted_cached(), front_live()).blocks_background() {
             rejected_by_front.set(true);
             return false;
         }
@@ -168,13 +188,17 @@ pub(super) fn deliver_wake_click_with<S>(
     if stopped() {
         return WakeOutcome::Stopped;
     }
-    if rejected_by_front.get() || fronted_cached() || fronted_live() {
+    if rejected_by_front.get()
+        || combine_front_state(fronted_cached(), front_live()).blocks_background()
+    {
         return WakeOutcome::Regate;
     }
     if !deliver_down(state, &wait_allowed, &post_allowed) {
         return if stopped() {
             WakeOutcome::Stopped
-        } else if rejected_by_front.get() || fronted_cached() || fronted_live() {
+        } else if rejected_by_front.get()
+            || combine_front_state(fronted_cached(), front_live()).blocks_background()
+        {
             WakeOutcome::Regate
         } else {
             WakeOutcome::Stopped
@@ -186,10 +210,106 @@ pub(super) fn deliver_wake_click_with<S>(
     WakeOutcome::Done
 }
 
+/// Deliver an agent key-down through separated wait and pre-post guards, and
+/// run `after_down` (such as posting the paired key-up) only when key-down is
+/// accepted (#696).
+///
+/// - `wait_allowed` (run under the global App Turn mutex) checks only fast
+///   local state (`stopped` and, for `PostGate::Background`, `fronted_cached`)
+///   with zero WindowServer or Accessibility IPC.
+/// - `post_allowed` (run after the App Turn mutex is released and after
+///   `prepare_post`, immediately before posting) revalidates `stopped`, live
+///   `FrontState` (failing closed on `Unknown`), `stream_key_allowed(gate, ...)`
+///   with `check_live_reach`, and a final `stopped` check.
+/// - When key-down is rejected, `after_down` never runs (no unpaired key-up).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "injectable wait, pre-post, and paired-release callbacks for deterministic key-delivery testing"
+)]
+pub(super) fn deliver_guarded_key_with<S>(
+    state: &mut S,
+    gate: PostGate,
+    stopped: &dyn Fn() -> bool,
+    fronted_cached: &dyn Fn() -> bool,
+    front_live: &dyn Fn() -> FrontState,
+    mut check_live_reach: impl FnMut(&mut S) -> LiveReach,
+    deliver_down: impl FnOnce(&dyn Fn() -> bool, &mut dyn FnMut() -> bool) -> bool,
+    after_down: impl FnOnce(&mut S),
+) -> KeyDelivery {
+    if stopped() {
+        return KeyDelivery::Stopped;
+    }
+    if gate == PostGate::Background && fronted_cached() {
+        return KeyDelivery::Regate;
+    }
+    let wait_rejected_front = std::cell::Cell::new(false);
+    let post_outcome = std::cell::Cell::new(None);
+    // Fast local-only predicate safe while holding the global App Turn mutex.
+    let wait_allowed = || {
+        if stopped() {
+            return false;
+        }
+        if gate == PostGate::Background && fronted_cached() {
+            wait_rejected_front.set(true);
+            return false;
+        }
+        true
+    };
+    let delivered = {
+        let mut post_allowed = || {
+            if stopped() {
+                post_outcome.set(Some(KeyDelivery::Stopped));
+                return false;
+            }
+            let front = combine_front_state(fronted_cached(), front_live());
+            if stopped() {
+                post_outcome.set(Some(KeyDelivery::Stopped));
+                return false;
+            }
+            if front == FrontState::Unknown {
+                post_outcome.set(Some(KeyDelivery::Regate));
+                return false;
+            }
+            let mut reach = LiveReach::Regate;
+            let allowed = stream_key_allowed(gate, front == FrontState::Front, || {
+                reach = check_live_reach(state);
+                reach == LiveReach::Safe
+            });
+            if stopped() {
+                post_outcome.set(Some(KeyDelivery::Stopped));
+                return false;
+            }
+            if !allowed {
+                post_outcome.set(Some(match reach {
+                    LiveReach::Refused => KeyDelivery::Refused,
+                    LiveReach::Regate | LiveReach::Safe => KeyDelivery::Regate,
+                }));
+                return false;
+            }
+            true
+        };
+        deliver_down(&wait_allowed, &mut post_allowed)
+    };
+    if delivered {
+        after_down(state);
+        return KeyDelivery::Sent;
+    }
+    if stopped() {
+        return KeyDelivery::Stopped;
+    }
+    if let Some(outcome) = post_outcome.get() {
+        return outcome;
+    }
+    if wait_rejected_front.get() {
+        return KeyDelivery::Regate;
+    }
+    KeyDelivery::Busy
+}
+
 /// Orchestrate the post-pick wake, focus, and reachability phase of
 /// `focus_something_waking_checked` so both panel-wake and sibling focus-wake
 /// paths honor `gate` and return `KeyPrep::Regate` if the target or host
-/// becomes frontmost before or during preparation (#696).
+/// becomes frontmost or `Unknown` before or during preparation (#696).
 #[expect(
     clippy::too_many_arguments,
     reason = "injectable step callbacks for deterministic wake/focus gate testing"
@@ -200,7 +320,7 @@ pub(super) fn prepare_wake_and_focus_with<S>(
     wake: bool,
     gate: Option<PostGate>,
     stopped: &dyn Fn() -> bool,
-    fronted: &dyn Fn() -> bool,
+    front_state: &dyn Fn() -> FrontState,
     check_front_remote: impl FnOnce(&mut S, PostGate) -> LiveReach,
     wake_panel: impl FnOnce(&mut S) -> WakeOutcome,
     focus_waking: impl FnOnce(&mut S) -> WakeOutcome,
@@ -209,18 +329,22 @@ pub(super) fn prepare_wake_and_focus_with<S>(
     if stopped() {
         return KeyPrep::Unavailable;
     }
-    let is_front_now = fronted();
-    if gate == Some(PostGate::Background) && is_front_now {
+    let blocks_prep = |front: FrontState| {
+        front == FrontState::Unknown
+            || (gate == Some(PostGate::Background) && front.blocks_background())
+    };
+    let front = front_state();
+    if blocks_prep(front) {
         return KeyPrep::Regate;
     }
     if wake {
-        if is_remote && is_front_now {
+        if is_remote && front == FrontState::Front {
             match check_front_remote(state, gate.unwrap_or(PostGate::FrontDiscrete)) {
                 LiveReach::Safe => {}
                 LiveReach::Refused => return KeyPrep::Unavailable,
                 LiveReach::Regate => return KeyPrep::Regate,
             }
-        } else if !is_front_now {
+        } else if front.is_background() {
             match wake_panel(state) {
                 WakeOutcome::Done => {}
                 WakeOutcome::Stopped => return KeyPrep::Unavailable,
@@ -231,7 +355,7 @@ pub(super) fn prepare_wake_and_focus_with<S>(
         if stopped() {
             return KeyPrep::Unavailable;
         }
-        if gate == Some(PostGate::Background) && fronted() {
+        if blocks_prep(front_state()) {
             return KeyPrep::Regate;
         }
     }
@@ -244,14 +368,14 @@ pub(super) fn prepare_wake_and_focus_with<S>(
     if stopped() {
         return KeyPrep::Unavailable;
     }
-    if gate == Some(PostGate::Background) && fronted() {
+    if blocks_prep(front_state()) {
         return KeyPrep::Regate;
     }
     if wake {
         if !keys_reach(state) {
             return KeyPrep::Unavailable;
         }
-        if gate == Some(PostGate::Background) && fronted() {
+        if blocks_prep(front_state()) {
             return KeyPrep::Regate;
         }
     }

@@ -1,6 +1,7 @@
 //! Unit tests for background input routing, pop-ups, click diagnostics, and scroll stamping.
 
 mod drag_step_tests;
+mod key_delivery_tests;
 mod keys_pick_tests;
 mod popover_routing_tests;
 mod popup_tests;

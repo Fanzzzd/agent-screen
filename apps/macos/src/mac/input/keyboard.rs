@@ -6,11 +6,11 @@ pub(super) use super::routing::keys_on_display;
 use super::routing::{Hit, hits};
 #[cfg(test)]
 pub(super) use super::routing::{choose_for_keys, focused_hit};
-use super::stamping::{deliver, deliver_guarded};
+use super::stamping::{character_events, deliver, deliver_guarded, key_event};
 use super::worker::Worker;
 use super::{
-    Button, Refused, SSFocusWithoutRaiseForHost, activations, app_or_host_front,
-    app_or_host_front_cached, app_or_host_front_live, on_agent_display, on_agent_display_at,
+    Button, FrontState, Refused, SSFocusWithoutRaiseForHost, activations, app_or_host_front_cached,
+    app_or_host_front_live, app_or_host_front_state, on_agent_display, on_agent_display_at,
 };
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
@@ -18,14 +18,9 @@ use agent_screen_model::app_turn::What;
 use agent_screen_model::key_window::{
     AppWindow, Focus, KeyTarget, KeyWindow, PostGate, remote_stream_front_safe,
 };
-use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGEventType};
+use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventType};
 use std::thread;
 use std::time::{Duration, Instant};
-
-/// An ANSI keyboard type. A key event carries the Mac's keyboard type, and
-/// apps translate the key code through the layout for that type: on a JIS
-/// type the ANSI `]` key types `[` and `[` types `@`.
-const ANSI_KEYBOARD: i64 = 40;
 
 /// Test builds in the e2e instance with `AGENTSCREEN_TEST_FOCUS_READ=fail`
 /// take every key-window read before input for one that timed out, as on a
@@ -67,7 +62,11 @@ impl Worker {
         if stopped() {
             return WakeOutcome::Stopped;
         }
-        let was_front = app_or_host_front(target, host);
+        let initial_front = app_or_host_front_state(target, host);
+        if initial_front == FrontState::Unknown {
+            return WakeOutcome::Regate;
+        }
+        let was_front = initial_front == FrontState::Front;
         self.select_target(target, host);
         let read = crate::mac::ax::read_focused_window_id(target.pid);
         let answered = read.is_ok() && !focus_read_fails_test();
@@ -75,7 +74,8 @@ impl Worker {
         if stopped() {
             return WakeOutcome::Stopped;
         }
-        if !was_front && app_or_host_front(target, host) {
+        let after_read = app_or_host_front_state(target, host);
+        if after_read == FrontState::Unknown || (!was_front && after_read.blocks_background()) {
             return WakeOutcome::Regate;
         }
         if let Some(other) = before.filter(|&id| id != target.window_id) {
@@ -106,7 +106,7 @@ impl Worker {
         // since. Never in the user's front app, where it would take keys.
         if wake
             && self.woken != Some((target.window_id, activations()))
-            && !app_or_host_front(target, host)
+            && app_or_host_front_state(target, host).is_background()
         {
             let outcome = self.wake_with_point_checked(
                 target,
@@ -138,10 +138,14 @@ impl Worker {
         if stopped() {
             return WakeOutcome::Stopped;
         }
-        if record && !app_or_host_front(target, host) {
+        let before_record = app_or_host_front_state(target, host);
+        if before_record == FrontState::Unknown {
+            return WakeOutcome::Regate;
+        }
+        if record && before_record.is_background() {
             return self.send_focus_checked(target, host, stopped);
         }
-        if !was_front && app_or_host_front(target, host) {
+        if !was_front && before_record.blocks_background() {
             return WakeOutcome::Regate;
         }
         if answered {
@@ -164,7 +168,7 @@ impl Worker {
         if stopped() {
             return WakeOutcome::Stopped;
         }
-        if app_or_host_front(target, host) {
+        if app_or_host_front_state(target, host).blocks_background() {
             return WakeOutcome::Regate;
         }
         // Let AppKit in the target update its key-window routing before
@@ -178,7 +182,7 @@ impl Worker {
                 if stopped() {
                     return WakeOutcome::Stopped;
                 }
-                if app_or_host_front(target, host) {
+                if app_or_host_front_state(target, host).blocks_background() {
                     return WakeOutcome::Regate;
                 }
                 thread::sleep(Duration::from_millis(10));
@@ -186,10 +190,10 @@ impl Worker {
             if stopped() {
                 return WakeOutcome::Stopped;
             }
-            if app_or_host_front(target, host) {
+            if app_or_host_front_state(target, host).blocks_background() {
                 return WakeOutcome::Regate;
             }
-        } else if app_or_host_front(target, host) {
+        } else if app_or_host_front_state(target, host).blocks_background() {
             return WakeOutcome::Regate;
         }
         self.focused_at = Some(activations());
@@ -372,33 +376,13 @@ impl Worker {
     /// layout, with no modifiers. Newlines and tabs are the Return and Tab
     /// keys, so they submit and move between fields.
     pub(super) fn character(&mut self, target: WindowTarget, character: char) {
-        let code = match character {
-            '\n' | '\r' => Some(36),
-            '\t' => Some(48),
-            _ => None,
+        let Some((down, up)) = character_events(self.source.as_deref(), character) else {
+            return;
         };
-        let mut units = [0u16; 2];
-        let units = character.encode_utf16(&mut units);
-        for down in [true, false] {
-            let Some(event) =
-                CGEvent::new_keyboard_event(self.source.as_deref(), code.unwrap_or(0), down)
-            else {
-                continue;
-            };
-            CGEvent::set_flags(Some(&event), CGEventFlags::empty());
-            if code.is_none() {
-                // SAFETY: `units` is a live buffer of exactly `units.len()` UTF-16 code units, which CoreGraphics copies into the event before returning.
-                unsafe {
-                    CGEvent::keyboard_set_unicode_string(
-                        Some(&event),
-                        units.len() as _,
-                        units.as_ptr(),
-                    );
-                };
-            }
-            deliver(&event, target.pid, true);
+        if deliver(&down, target.pid, true) {
+            let _ = deliver(&up, target.pid, true);
+            self.last_key = Some(Instant::now());
         }
-        self.last_key = Some(Instant::now());
     }
 
     /// A key to the focused window, already picked and focused. `ansi` for
@@ -419,17 +403,9 @@ impl Worker {
         flags: CGEventFlags,
         ansi: bool,
     ) {
-        let Some(event) = CGEvent::new_keyboard_event(self.source.as_deref(), code, down) else {
+        let Some(event) = key_event(self.source.as_deref(), code, down, flags, ansi) else {
             return;
         };
-        CGEvent::set_flags(Some(&event), flags);
-        if ansi {
-            CGEvent::set_integer_value_field(
-                Some(&event),
-                CGEventField::KeyboardEventKeyboardType,
-                ANSI_KEYBOARD,
-            );
-        }
         deliver(&event, target.pid, true);
         self.last_key = Some(Instant::now());
     }
@@ -501,12 +477,12 @@ impl Worker {
         find_point: impl FnOnce() -> Option<(f64, f64)>,
         on_before_send: impl FnOnce(&mut Self),
     ) -> WakeOutcome {
-        let fronted = || app_or_host_front(target, host);
+        let front_state = || app_or_host_front_state(target, host);
         run_background_wake_with(
             self,
             record,
             stopped,
-            &fronted,
+            &front_state,
             find_point,
             on_before_send,
             |worker| worker.send_focus_checked(target, host, stopped),
@@ -586,7 +562,10 @@ impl Worker {
         // opened since the last pick.
         let peeked = self.peek_for_keys(within);
         if let Some(p) = peeked {
-            if gate == Some(PostGate::Background) && app_or_host_front(p.target, p.host) {
+            let state = app_or_host_front_state(p.target, p.host);
+            if state == FrontState::Unknown
+                || (gate == Some(PostGate::Background) && state.blocks_background())
+            {
                 return KeyPrep::Regate;
             }
             if !crate::mac::app_turn::take_while(p.host.pid, What::Keys, || !stopped()) {
@@ -599,7 +578,10 @@ impl Worker {
         let Some(target) = self.pick_for_keys(within) else {
             return KeyPrep::Unavailable;
         };
-        if gate == Some(PostGate::Background) && app_or_host_front(target.target, target.host) {
+        let target_front = app_or_host_front_state(target.target, target.host);
+        if target_front == FrontState::Unknown
+            || (gate == Some(PostGate::Background) && target_front.blocks_background())
+        {
             return KeyPrep::Regate;
         }
         if peeked.map(|p| p.host.pid) != Some(target.host.pid)
@@ -612,14 +594,14 @@ impl Worker {
             target.target,
             target.host
         );
-        let fronted = || app_or_host_front(target.target, target.host);
+        let front_state = || app_or_host_front_state(target.target, target.host);
         prepare_wake_and_focus_with(
             self,
             target.target.pid != target.host.pid,
             wake,
             gate,
             stopped,
-            &fronted,
+            &front_state,
             |worker, live_gate| {
                 worker.keys_still_reach_now(target.target, target.host, live_gate, stopped)
             },
@@ -729,10 +711,10 @@ impl Worker {
         // front; the window is on an Agent Display. Never in the user's
         // front app, where it would take their keys, and never after Takeover.
         if !reach.safe()
-            && !app_or_host_front(target, host)
+            && app_or_host_front_state(target, host).is_background()
             && !stopped()
             && crate::mac::ax::make_main_if(target, || {
-                !stopped() && !app_or_host_front(target, host)
+                !stopped() && app_or_host_front_state(target, host).is_background()
             })
         {
             tracing::debug!("input: made {target:?} main through accessibility");

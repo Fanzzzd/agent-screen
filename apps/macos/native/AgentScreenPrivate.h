@@ -76,9 +76,12 @@ bool SSFocusWithoutRaise(pid_t pid, CGWindowID windowID);
 /// Like `SSFocusWithoutRaise`, also aborting when a hosted panel's host app
 /// (`hostPid`) is WindowServer's front process (#696).
 bool SSFocusWithoutRaiseForHost(pid_t pid, pid_t hostPid, CGWindowID windowID);
-/// True when `pid` (for `windowID`) or `hostPid` is WindowServer's live front
-/// process, resolving both PSNs before reading the front process (#696).
-bool SSIsFrontForHost(pid_t pid, pid_t hostPid, CGWindowID windowID);
+/// Live WindowServer frontmost state for `pid` (via `windowID`) and `hostPid`,
+/// resolving both PSNs before reading the front process (#696):
+/// returns 0 when confirmed background (neither target nor host is front),
+/// 1 when target or host is front, or -1 when front state cannot be determined
+/// (invalid pid, missing symbol, or failed PSN/front/comparison lookup).
+int32_t SSIsFrontForHost(pid_t pid, pid_t hostPid, CGWindowID windowID);
 bool SSMakeSelfFront(CGWindowID windowID);
 /// Make `pid` WindowServer's front process with `windowID` its key window,
 /// as the user's click on that window would: the front hold's hand-back.

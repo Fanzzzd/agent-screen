@@ -213,6 +213,72 @@ pub(super) fn scroll_event(
 
 pub(super) const WHEEL_GAP: Duration = Duration::from_millis(12);
 
+/// An ANSI keyboard type. A key event carries the Mac's keyboard type, and
+/// apps translate the key code through the layout for that type: on a JIS
+/// type the ANSI `]` key types `[` and `[` types `@`.
+const ANSI_KEYBOARD: i64 = 40;
+
+/// Build a keyboard event without posting it or reading any app state.
+pub(super) fn key_event(
+    source: Option<&CGEventSource>,
+    code: u16,
+    down: bool,
+    flags: CGEventFlags,
+    ansi: bool,
+) -> Option<CFRetained<CGEvent>> {
+    let event = CGEvent::new_keyboard_event(source, code, down)?;
+    CGEvent::set_flags(Some(&event), flags);
+    if ansi {
+        CGEvent::set_integer_value_field(
+            Some(&event),
+            CGEventField::KeyboardEventKeyboardType,
+            ANSI_KEYBOARD,
+        );
+    }
+    Some(event)
+}
+
+/// Build paired `(down, up)` Unicode keyboard events with keycode 0 and no
+/// modifiers.
+pub(super) fn unicode_key_events(
+    source: Option<&CGEventSource>,
+    character: char,
+) -> Option<(CFRetained<CGEvent>, CFRetained<CGEvent>)> {
+    let mut units = [0u16; 2];
+    let units = character.encode_utf16(&mut units);
+    let build = |down| {
+        let event = CGEvent::new_keyboard_event(source, 0, down)?;
+        CGEvent::set_flags(Some(&event), CGEventFlags::empty());
+        // SAFETY: `units` is a live buffer of exactly `units.len()` UTF-16 code
+        // units, which CoreGraphics copies into the event before returning.
+        unsafe {
+            CGEvent::keyboard_set_unicode_string(Some(&event), units.len() as _, units.as_ptr());
+        }
+        Some(event)
+    };
+    Some((build(true)?, build(false)?))
+}
+
+/// Build paired `(down, up)` keyboard events for one character: newlines and
+/// tabs use the Return (36) and Tab (48) key codes so they submit and move
+/// between fields; everything else is Unicode text with no modifiers.
+pub(super) fn character_events(
+    source: Option<&CGEventSource>,
+    character: char,
+) -> Option<(CFRetained<CGEvent>, CFRetained<CGEvent>)> {
+    match character {
+        '\n' | '\r' => Some((
+            key_event(source, 36, true, CGEventFlags::empty(), false)?,
+            key_event(source, 36, false, CGEventFlags::empty(), false)?,
+        )),
+        '\t' => Some((
+            key_event(source, 48, true, CGEventFlags::empty(), false)?,
+            key_event(source, 48, false, CGEventFlags::empty(), false)?,
+        )),
+        _ => unicode_key_events(source, character),
+    }
+}
+
 #[test]
 fn only_presses_arm_the_activation_hold() {
     use CGEventType as T;

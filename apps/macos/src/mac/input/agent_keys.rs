@@ -1,18 +1,57 @@
-use super::focus::{KeyPrep, LiveReach};
+use super::focus::{KeyDelivery, KeyPrep, deliver_guarded_key_with};
 use super::forwarder::Forwarder;
-use super::stamping::post_now;
+use super::readback::{ReadbackOutcome, wait_readback_with};
+use super::stamping::{
+    character_events, deliver, deliver_guarded, key_event, post_now, post_now_if,
+    unicode_key_events,
+};
 use super::worker::Worker;
 use super::{
-    PopupTyped, Refused, Sent, app_or_host_front, flags, is_front, on_agent_display, typed_text,
+    FrontState, PopupTyped, Refused, Sent, app_or_host_front_cached, app_or_host_front_live,
+    app_or_host_front_state, flags, on_agent_display, typed_text,
 };
 use crate::keychord::KeyChord;
 use crate::mac::{app_turn, cg};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
-use agent_screen_model::key_window::{PostGate, stream_key_allowed};
-use objc2_core_graphics::{CGEvent, CGEventFlags};
+use agent_screen_model::key_window::PostGate;
+use objc2_core_graphics::CGEvent;
 use std::thread;
 use std::time::{Duration, Instant};
+
+fn popup_front_allowed(
+    key_target: WindowTarget,
+    target: WindowTarget,
+    front_at_start: bool,
+) -> bool {
+    let front = app_or_host_front_state(key_target, target);
+    front != FrontState::Unknown && (front_at_start || front.is_background())
+}
+
+fn deliver_agent_key(
+    w: &mut Worker,
+    target: WindowTarget,
+    host: WindowTarget,
+    gate: PostGate,
+    stopped: &dyn Fn() -> bool,
+    down: &CGEvent,
+    after_down: impl FnOnce(&mut Worker),
+) -> KeyDelivery {
+    let fronted_cached = || app_or_host_front_cached(target, host);
+    let front_live = || app_or_host_front_live(target, host);
+    deliver_guarded_key_with(
+        w,
+        gate,
+        stopped,
+        &fronted_cached,
+        &front_live,
+        |worker| worker.keys_still_reach_now(target, host, gate, stopped),
+        |wait_allowed, post_allowed| {
+            deliver_guarded(down, target.pid, true, wait_allowed, post_allowed)
+        },
+        after_down,
+    )
+}
 
 /// After a key, give the app a moment to take it and to run what a new
 /// choice triggers, such as a change handler that focuses another field,
@@ -93,11 +132,15 @@ fn ready_popup_button(
             PopupTyped::Refused
         });
     }
-    if !crate::mac::ax::is_window_or_sheet_focused(target) && !is_front(target.pid) {
+    if !crate::mac::ax::is_window_or_sheet_focused(target)
+        && app_or_host_front_state(target, target).is_background()
+    {
         if is_stopped() {
             return Err(PopupTyped::Stopped(0));
         }
-        let _ = crate::mac::ax::make_main_if(target, || !is_stopped());
+        let _ = crate::mac::ax::make_main_if(target, || {
+            !is_stopped() && app_or_host_front_state(target, target).is_background()
+        });
         let _ = w.send_focus_checked(target, target, &is_stopped);
     }
     if is_stopped() {
@@ -195,20 +238,24 @@ impl Forwarder {
                 if is_stopped() {
                     return Sent::Typed(typed);
                 }
-                let mut reach = LiveReach::Regate;
-                if !stream_key_allowed(gate, app_or_host_front(target, host), || {
-                    reach = w.keys_still_reach_now(target, host, gate, &is_stopped);
-                    reach == LiveReach::Safe
+                let Some((down, up)) = character_events(w.source.as_deref(), character) else {
+                    continue;
+                };
+                match deliver_agent_key(w, target, host, gate, &is_stopped, &down, |worker| {
+                    let _ = deliver(&up, target.pid, true);
+                    worker.last_key = Some(Instant::now());
                 }) {
-                    return if is_stopped() {
-                        Sent::Typed(typed)
-                    } else if typed == 0 && reach == LiveReach::Refused {
-                        Sent::Nowhere
-                    } else {
-                        Sent::Fronted(typed)
-                    };
+                    KeyDelivery::Sent => {}
+                    KeyDelivery::Stopped => return Sent::Typed(typed),
+                    KeyDelivery::Regate => return Sent::Fronted(typed),
+                    KeyDelivery::Refused | KeyDelivery::Busy => {
+                        return if typed == 0 {
+                            Sent::Nowhere
+                        } else {
+                            Sent::Fronted(typed)
+                        };
+                    }
                 }
-                w.character(target, character);
                 thread::sleep(Duration::from_millis(4));
             }
             // A page can drop keys that come faster than its script runs
@@ -282,8 +329,16 @@ impl Forwarder {
                     Ok(ready) => ready,
                     Err(typed) => return typed,
                 };
+            let key_target = WindowTarget {
+                pid: key_pid,
+                window_id: target.window_id,
+            };
             let focused_button = || button_focused(target, &element, element_pid);
-            let front_at_start = is_front(target.pid);
+            let front_at_start = match app_or_host_front_state(key_target, target) {
+                FrontState::Background => false,
+                FrontState::Front => true,
+                FrontState::Unknown => return PopupTyped::Interrupted(0),
+            };
             // The pacing reads one clock, from the button's focus check on.
             let mut pacer = agent_screen_model::type_ahead::Pacer::new();
             let clock = |at: Instant| at.saturating_duration_since(asked);
@@ -299,30 +354,19 @@ impl Forwarder {
                     return PopupTyped::Stopped(typed);
                 }
                 shown = crate::mac::ax::string_attribute(element.get(), "AXValue");
-                let mut units = [0u16; 2];
-                let units = character.encode_utf16(&mut units);
-                let events: Vec<_> = [true, false]
-                    .into_iter()
-                    .filter_map(|down| {
-                        let event = CGEvent::new_keyboard_event(w.source.as_deref(), 0, down)?;
-                        CGEvent::set_flags(Some(&event), CGEventFlags::empty());
-                        // SAFETY: `units` is a live buffer of exactly `units.len()` UTF-16 code units, which
-                        // CoreGraphics copies into the event before returning.
-                        unsafe {
-                            CGEvent::keyboard_set_unicode_string(
-                                Some(&event),
-                                units.len() as _,
-                                units.as_ptr(),
-                            );
-                        };
-                        Some(event)
-                    })
-                    .collect();
+                let Some((down, up)) = unicode_key_events(w.source.as_deref(), character) else {
+                    continue;
+                };
                 // The key goes to another process, as a pop-up's own:
                 // take its turn too, before the gap is measured.
-                let turn = app_turn::take_while(key_pid, What::Keys, || !is_stopped());
+                let turn = app_turn::take_while(key_pid, What::Keys, || {
+                    !is_stopped() && (front_at_start || !app_or_host_front_cached(key_target, target))
+                });
                 if is_stopped() {
                     return PopupTyped::Stopped(typed);
+                }
+                if !front_at_start && app_or_host_front_cached(key_target, target) {
+                    return PopupTyped::Interrupted(typed);
                 }
                 if !turn {
                     return PopupTyped::Busy;
@@ -335,7 +379,7 @@ impl Forwarder {
                 // just before the key, so nothing comes between the check
                 // and the key; a second check would push the key past
                 // type_ahead::KEY_GAP.
-                let reaches_button = (front_at_start || !is_front(target.pid))
+                let reaches_button = popup_front_allowed(key_target, target, front_at_start)
                     && placed()
                     && (crate::mac::ax::is_window_or_sheet_focused(target)
                         || (key_pid != target.pid
@@ -357,11 +401,22 @@ impl Forwarder {
                     return PopupTyped::Slow(typed);
                 }
                 // The key's event time, which the app's search measures, is
-                // stamped as it goes out.
+                // stamped as it goes out. Re-check cancellation and live front
+                // state after `prepare_post` right before posting key-down, and
+                // pair key-up only when key-down is accepted.
                 pacer.sent(clock(Instant::now()));
-                for event in &events {
-                    post_now(event, key_pid, true);
+                if !post_now_if(&down, key_pid, true, || {
+                    !is_stopped()
+                        && popup_front_allowed(key_target, target, front_at_start)
+                        && !is_stopped()
+                }) {
+                    return if is_stopped() {
+                        PopupTyped::Stopped(typed)
+                    } else {
+                        PopupTyped::Interrupted(typed)
+                    };
                 }
+                post_now(&up, key_pid, true);
                 thread::sleep(Duration::from_millis(4));
             }
             PopupTyped::Typed
@@ -509,15 +564,28 @@ impl Forwarder {
             }
             let target = w.focused.target()?;
             let host = w.focused.host().unwrap_or(target);
-            if down
-                && !stream_key_allowed(gate, app_or_host_front(target, host), || {
-                    w.keys_still_reach_now(target, host, gate, &is_stopped) == LiveReach::Safe
-                })
-            {
-                return None;
+            if !down {
+                w.key_to(target, chord.code, false, flags(chord.modifiers), true);
+                return Some(target);
             }
-            w.key(chord.code, down, flags(chord.modifiers), true);
-            Some(target)
+            let event = key_event(
+                w.source.as_deref(),
+                chord.code,
+                true,
+                flags(chord.modifiers),
+                true,
+            )?;
+            match deliver_agent_key(w, target, host, gate, &is_stopped, &event, |worker| {
+                worker.last_key = Some(Instant::now());
+            }) {
+                KeyDelivery::Sent => Some(target),
+                KeyDelivery::Stopped | KeyDelivery::Regate => {
+                    w.refused = None;
+                    w.lost = None;
+                    None
+                }
+                KeyDelivery::Refused | KeyDelivery::Busy => None,
+            }
         })
         .await
         .flatten()
@@ -625,106 +693,36 @@ impl Forwarder {
             }
             let target = w.focused.target()?;
             let host = w.focused.host().unwrap_or(target);
+            let mods = flags(chord.modifiers);
             for pressed in 0..count.max(1) {
                 // A takeover stops the presses still to go, the first
                 // included (#287). The caller reads `agent_stopped`.
                 if is_stopped() {
                     return Some(pressed);
                 }
-                let mut reach = LiveReach::Regate;
-                if !stream_key_allowed(gate, app_or_host_front(target, host), || {
-                    reach = w.keys_still_reach_now(target, host, gate, &is_stopped);
-                    reach == LiveReach::Safe
+                let Some(down) = key_event(w.source.as_deref(), chord.code, true, mods, true)
+                else {
+                    return Some(pressed);
+                };
+                let Some(up) = key_event(w.source.as_deref(), chord.code, false, mods, true) else {
+                    return Some(pressed);
+                };
+                match deliver_agent_key(w, target, host, gate, &is_stopped, &down, |worker| {
+                    worker.last_key = Some(Instant::now());
+                    thread::sleep(Duration::from_millis(20));
+                    let _ = deliver(&up, target.pid, true);
+                    worker.last_key = Some(Instant::now());
                 }) {
-                    return if is_stopped() {
-                        Some(pressed)
-                    } else {
-                        (pressed > 0 || reach != LiveReach::Refused).then_some(pressed)
-                    };
+                    KeyDelivery::Sent => {}
+                    KeyDelivery::Stopped | KeyDelivery::Regate => return Some(pressed),
+                    KeyDelivery::Refused | KeyDelivery::Busy => {
+                        return (pressed > 0).then_some(pressed);
+                    }
                 }
-                w.key(chord.code, true, flags(chord.modifiers), true);
-                thread::sleep(Duration::from_millis(20));
-                w.key(chord.code, false, flags(chord.modifiers), true);
             }
             Some(count.max(1))
         })
         .await
         .flatten()
-    }
-}
-
-pub(super) const READBACK_DEADLINE: Duration = Duration::from_secs(5);
-pub(super) const READBACK_SLICE: Duration = Duration::from_millis(100);
-
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum ReadbackOutcome {
-    Landed,
-    Unconfirmed,
-    Dropped(String),
-    Unverified,
-    Stopped,
-}
-
-pub(super) fn wait_readback_with(
-    text: &str,
-    before: &str,
-    mut stopped: impl FnMut() -> bool,
-    mut elapsed: impl FnMut() -> Duration,
-    mut read_with_budget: impl FnMut(Duration) -> crate::mac::ax::StringRead,
-    mut sleep: impl FnMut(Duration),
-) -> ReadbackOutcome {
-    use crate::mac::ax::{MIN_READ_TIMEOUT, StringRead};
-    use agent_screen_model::typing::{READ_EVERY_MS, Readback, readback};
-
-    let deadline = elapsed() + READBACK_DEADLINE;
-    let step = Duration::from_millis(READ_EVERY_MS);
-    let mut shown = before.to_string();
-    let mut still = 0;
-    let mut last_unreadable = false;
-    for _ in 0..200 {
-        if stopped() {
-            return ReadbackOutcome::Stopped;
-        }
-        let Some(remaining) = deadline.checked_sub(elapsed()) else {
-            break;
-        };
-        if remaining < MIN_READ_TIMEOUT {
-            break;
-        }
-        let budget = remaining.min(READBACK_SLICE);
-        let read = read_with_budget(budget);
-        if stopped() {
-            return ReadbackOutcome::Stopped;
-        }
-        match read {
-            StringRead::Text(value) => {
-                last_unreadable = false;
-                still = if value == shown { still + 1 } else { 0 };
-                shown = value;
-                match readback(text, before, &shown, still) {
-                    Readback::Landed => return ReadbackOutcome::Landed,
-                    Readback::Unconfirmed => return ReadbackOutcome::Unconfirmed,
-                    Readback::Dropped => return ReadbackOutcome::Dropped(shown),
-                    Readback::Wait => {}
-                }
-            }
-            StringRead::NoValue | StringRead::Unavailable => {
-                last_unreadable = true;
-                still = 0;
-            }
-        }
-        let remaining = deadline.saturating_sub(elapsed());
-        if remaining < MIN_READ_TIMEOUT {
-            break;
-        }
-        sleep(step.min(remaining));
-    }
-    if stopped() {
-        return ReadbackOutcome::Stopped;
-    }
-    if last_unreadable {
-        ReadbackOutcome::Unverified
-    } else {
-        ReadbackOutcome::Unconfirmed
     }
 }
