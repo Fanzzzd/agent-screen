@@ -12,13 +12,35 @@ use crate::model::{DEFAULT_SIZE, DisplayId, GivenBack, Home, Origin, WindowTarge
 use agent_screen_model::transit::{AfterSend, InTransit, Source, after_send};
 use agent_screen_store::records::Transit as Setting;
 use gpui::{AsyncApp, Entity};
-use scopeguard::ScopeGuard;
 use std::time::Duration;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) enum Opening {
     Checking(DisplayId, u64),
     Making,
+}
+
+impl Opening {
+    /// Take `slot` for this opening. False while another holds it.
+    pub(crate) fn reserve(self, slot: &mut Option<Self>) -> bool {
+        if slot.is_some() {
+            return false;
+        }
+        *slot = Some(self);
+        true
+    }
+
+    /// Free `slot`. False when this opening lost it meanwhile.
+    pub(crate) fn release(self, slot: &mut Option<Self>) -> bool {
+        slot.take_if(|held| *held == self).is_some()
+    }
+}
+
+enum Next {
+    Home,
+    Reuse(DisplayId),
+    Make,
+    Wait,
 }
 
 /// The setting, off without one.
@@ -41,41 +63,38 @@ pub(crate) fn save(on: bool) {
 pub(crate) async fn open(core: &Entity<Core>, cx: &mut AsyncApp) -> Option<DisplayId> {
     // One display: a return while another makes it waits for that one.
     loop {
-        let (reuse, making) = core.update(cx, |c, _| {
+        let next = core.update(cx, |c, _| {
             if !c.displays.transit.enabled {
-                return (None, false);
+                Next::Home
+            } else if let Some(Source::Reuse(id)) = c.displays.transit.source(false, false) {
+                c.displays.transit.begin_arrival();
+                Next::Reuse(id)
+            } else if Opening::Making.reserve(&mut c.transit_opening) {
+                Next::Make
+            } else {
+                Next::Wait
             }
-            let reuse = match c.displays.transit.source(false, false) {
-                Some(Source::Reuse(id)) => {
-                    c.displays.transit.begin_arrival();
-                    Some(id)
-                }
-                _ => None,
-            };
-            (reuse, c.transit_opening.is_some())
         });
-        if reuse.is_some() {
-            return reuse;
-        }
-        if !making {
-            if !core.read_with(cx, |c, _| c.displays.transit.enabled) {
-                return None;
+        match next {
+            Next::Home => return None,
+            Next::Reuse(id) => return Some(id),
+            Next::Make => break,
+            Next::Wait => {
+                cx.background_executor()
+                    .timer(Duration::from_millis(100))
+                    .await;
             }
-            break;
         }
-        cx.background_executor()
-            .timer(Duration::from_millis(100))
-            .await;
     }
-    core.update(cx, |c, _| c.transit_opening = Some(Opening::Making));
     // Other returns wait for this one to end.
     let making = owed((), core.downgrade(), cx, |c, (), _| {
-        c.transit_opening = None;
+        Opening::Making.release(&mut c.transit_opening);
     });
-    let made = crate::core::make_display(core, DEFAULT_SIZE, cx).await;
-    ScopeGuard::into_inner(making);
+    let made = making
+        .through(crate::core::make_display(core, DEFAULT_SIZE, cx))
+        .await;
     core.update(cx, |c, cx| {
-        c.transit_opening = None;
+        Opening::Making.release(&mut c.transit_opening);
         let id = match made {
             Ok(Some((handle, name))) => c.adopt(handle, name, DEFAULT_SIZE, None, cx),
             Ok(None) => None,

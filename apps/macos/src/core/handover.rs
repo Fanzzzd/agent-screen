@@ -19,7 +19,6 @@ use in_flight::{Run, owed};
 use panels::PanelReturn;
 use plan::{ReturnPlan, plan_returns};
 use rustc_hash::FxHashMap;
-use scopeguard::ScopeGuard;
 use std::rc::Rc;
 
 impl Core {
@@ -303,7 +302,7 @@ impl Core {
                 },
                 || {
                     if let Some(arriving) = arriving {
-                        ScopeGuard::into_inner(arriving);
+                        arriving.settled();
                         crate::transit::arrived(&core, &mut app.clone());
                     }
                 },
@@ -313,7 +312,7 @@ impl Core {
                 },
             )
             .await;
-            ScopeGuard::into_inner(run);
+            run.settled();
             this.update(cx, |core, cx| {
                 core.fail_rest(&ctx, &left, unavailable);
                 core.wake_if_end_transaction_settled(id, from_lifetime);
@@ -613,7 +612,7 @@ async fn run_one_handover_return(
     {
         match crate::transit::send(core, to, target, home, &ctx.from_label, cx).await {
             crate::transit::Sent::Waits => {
-                ScopeGuard::into_inner(moving);
+                moving.settled();
                 this.update(cx, |core, _| {
                     core.end_returning_handover(id, from_lifetime, window);
                     core.confirm_end_handover_transit(id, from_lifetime, window, to);
@@ -628,7 +627,7 @@ async fn run_one_handover_return(
                 let rollback = (*back).clone();
                 moving.given = Some((to, rollback.clone()));
                 let Some(task) = super::hooks::send_home(target, to, Some(*back), cx) else {
-                    ScopeGuard::into_inner(moving);
+                    moving.settled();
                     this.update(cx, |core, _| {
                         core.displays.give_back_failed_on(to, rollback);
                         core.end_returning_handover(id, from_lifetime, window);
@@ -637,7 +636,7 @@ async fn run_one_handover_return(
                     return TargetStep::RunnerUnavailable;
                 };
                 let moved = task.await;
-                ScopeGuard::into_inner(moving);
+                moving.settled();
                 this.update(cx, |core, _| {
                     core.end_returning_handover(id, from_lifetime, window);
                     if moved {
@@ -666,7 +665,7 @@ async fn run_one_handover_return(
         None => LeftWhen::OffDisplay,
     };
     let Some(task) = super::hooks::send_home_if_there(target, id, Some(given), when, cx) else {
-        ScopeGuard::into_inner(moving);
+        moving.settled();
         this.update(cx, |core, _| {
             core.displays.give_back_failed_on(id, rollback);
             core.end_returning_handover(id, from_lifetime, window);
@@ -675,7 +674,7 @@ async fn run_one_handover_return(
         return TargetStep::RunnerUnavailable;
     };
     let left = task.await;
-    ScopeGuard::into_inner(moving);
+    moving.settled();
     this.update(cx, |core, _| {
         core.end_returning_handover(id, from_lifetime, window);
         if left {

@@ -70,7 +70,8 @@ impl End {
     /// Give `target` back and count its move, as each return begins.
     fn begin(&mut self, target: WindowTarget) -> InFlight {
         let given = self.displays.give_back(ENDED, target).unwrap();
-        *self.moves.entry(self.key(target)).or_insert(0) += 1;
+        let key = self.key(target);
+        self.ledger().begin(key);
         InFlight {
             id: ENDED,
             lifetime: self.lt,
@@ -79,22 +80,53 @@ impl End {
         }
     }
 
+    /// `Shell` starts to move the window of `given` off `id`.
+    fn shell(&mut self, id: DisplayId, given: GivenBack) -> Moving {
+        let (window, lifetime) = (given.target.window_id, self.lifetime(id));
+        self.ledger().begin((id, lifetime, window));
+        Moving {
+            id,
+            window,
+            lifetime: Some(lifetime),
+            given: Some(given),
+            ticket: None,
+        }
+    }
+
+    /// `Shell`'s move ended, as `Core::settle_move` settles it.
+    fn shell_done(&mut self, mut moving: Moving, left: bool) {
+        self.ledger().report(&mut moving, left);
+        let key = (moving.id, moving.lifetime.unwrap(), moving.window);
+        self.ledger().end(key);
+    }
+
+    fn lifetime(&self, id: DisplayId) -> u64 {
+        self.displays.get(id).unwrap().lifetime
+    }
+
     fn returned(&mut self, target: WindowTarget) {
         let key = self.key(target);
-        assert!(end_move(&mut self.moves, key));
+        assert!(self.ledger().end(key).is_some());
         self.transactions
             .confirm_returned(ENDED, self.lt, target.window_id)
             .unwrap();
     }
 
+    fn ledger(&mut self) -> Ledger<'_, ()> {
+        Ledger {
+            displays: &mut self.displays,
+            end_transactions: &mut self.transactions,
+            moves: &mut self.moves,
+            waits: &mut self.waits,
+        }
+    }
+
     fn cancel(&mut self, in_flight: InFlight) {
-        cancel_in(
-            &mut self.displays,
-            &mut self.transactions,
-            &mut self.moves,
-            &mut self.waits,
-            in_flight,
-        );
+        self.ledger().cancel(in_flight);
+    }
+
+    fn nothing_under_way(&self) -> bool {
+        self.moves.is_empty() && self.waits.is_empty()
     }
 
     fn unsettled(&self) -> Vec<WindowTarget> {
@@ -134,12 +166,12 @@ fn dropping_a_return_leaves_nothing_under_way() {
                 async |target| {
                     let begun = end.borrow_mut().begin(target);
                     let cut_off = cut_off.clone();
-                    let moving = scopeguard::guard(begun, move |m| cut_off.borrow_mut().push(m));
+                    let moving = Owed::new(begun, move |m| cut_off.borrow_mut().push(m));
                     if target == DOCUMENT {
                         let document = document.take().unwrap();
                         document.await.ok();
                     }
-                    ScopeGuard::into_inner(moving);
+                    moving.settled();
                     end.borrow_mut().returned(target);
                     true
                 },
@@ -188,39 +220,135 @@ fn dropping_a_return_leaves_nothing_under_way() {
     assert_eq!(told.try_recv(), Ok(Some(())));
 }
 
-#[test]
-fn a_return_that_ended_owes_nothing() {
-    let owes = Rc::new(RefCell::new(0));
-    let guard = || {
-        let owes = owes.clone();
-        scopeguard::guard((), move |()| *owes.borrow_mut() += 1)
-    };
-    ScopeGuard::into_inner(guard());
-    assert_eq!(*owes.borrow(), 0);
-    let panics = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-        let _moving = guard();
-        std::panic::resume_unwind(Box::new(()));
-    }));
-    assert!(panics.is_err());
-    assert_eq!(*owes.borrow(), 1);
+/// A move of the document that settles through the guard `Core` uses, in a
+/// task of its own on `pool`, as `owed` does.
+fn guarded(end: &Rc<RefCell<End>>, pool: &LocalPool) -> Owed<InFlight> {
+    let begun = end.borrow_mut().begin(DOCUMENT);
+    let (end, spawner) = (end.clone(), pool.spawner());
+    Owed::new(begun, move |in_flight| {
+        let settle = async move { end.borrow_mut().cancel(in_flight) };
+        spawner.spawn_local(settle).unwrap();
+    })
 }
 
 #[test]
-fn another_move_of_the_window_decides_instead() {
-    let mut end = End::new();
-    let first = end.begin(DOCUMENT);
-    // The move `Shell` counts for the same return, not dropped yet.
-    let key = end.key(DOCUMENT);
-    *end.moves.get_mut(&key).unwrap() += 1;
-    end.cancel(first);
-    assert_eq!(end.moves[&key], 1);
-    assert!(end.waits.contains(&key));
-    assert!(end.state(DOCUMENT).is_returning());
-    assert!(!end.unsettled().contains(&DOCUMENT));
-    // Its record is back, so that one's end reads as a window that stayed.
+fn a_return_that_panics_is_settled_while_the_app_is_borrowed() {
+    let mut pool = LocalPool::new();
+    let end = Rc::new(RefCell::new(End::new()));
+    let moving = guarded(&end, &pool);
+    let panics = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let mut end = end.borrow_mut();
+        let _moving = moving;
+        end.waits.clear();
+        std::panic::resume_unwind(Box::new(()));
+    }));
+    assert!(panics.is_err());
+    assert!(end.borrow().state(DOCUMENT).is_returning());
+    pool.run_until_stalled();
+    let end = end.borrow();
+    assert!(end.nothing_under_way());
+    assert_eq!(end.state(DOCUMENT), interrupted());
     assert_eq!(end.home_on(ENDED, DOCUMENT), Some(home()));
-    assert!(end_move(&mut end.moves, key));
-    assert!(!end_move(&mut end.moves, key));
+}
+
+#[test]
+fn a_return_that_ended_owes_nothing() {
+    let mut pool = LocalPool::new();
+    let end = Rc::new(RefCell::new(End::new()));
+    let moving = guarded(&end, &pool);
+    moving.settled();
+    end.borrow_mut().returned(DOCUMENT);
+    pool.run_until_stalled();
+    let end = end.borrow();
+    assert_eq!(end.state(DOCUMENT), HandoverReturnState::Returned);
+    assert_eq!(end.home_on(ENDED, DOCUMENT), None);
+}
+
+/// The document's return and the move `Shell` makes for it, off the ended
+/// display or, once the document reached that, off the Transit Display.
+fn with_shell(from: DisplayId) -> (End, InFlight, Moving) {
+    let mut end = End::new();
+    let mut in_flight = end.begin(DOCUMENT);
+    if from == TRANSIT {
+        end.displays.transit.display = Some(TRANSIT);
+        end.displays
+            .claim_on(TRANSIT, DOCUMENT, Origin::HandedOver, Some(home()));
+        let back = end.displays.give_back(TRANSIT, DOCUMENT).unwrap();
+        in_flight.given = Some((TRANSIT, back));
+    }
+    let (_, given) = in_flight.given.clone().unwrap();
+    let shell = end.shell(from, given);
+    (end, in_flight, shell)
+}
+
+#[test]
+fn a_return_cut_off_after_the_window_left_is_returned() {
+    for from in [ENDED, TRANSIT] {
+        // `Shell` still registers the app's catch.
+        let (mut end, in_flight, shell) = with_shell(from);
+        end.shell_done(shell, true);
+        end.cancel(in_flight);
+        assert_eq!(end.state(DOCUMENT), HandoverReturnState::Returned);
+        assert_eq!(end.home_on(ENDED, DOCUMENT), None);
+        assert_eq!(end.home_on(TRANSIT, DOCUMENT), None);
+        assert!(end.nothing_under_way());
+    }
+}
+
+#[test]
+fn another_move_of_the_window_decides_a_return_cut_off() {
+    for from in [ENDED, TRANSIT] {
+        for left in [true, false] {
+            let (mut end, in_flight, shell) = with_shell(from);
+            let key = end.key(DOCUMENT);
+            end.waits.insert(key);
+            end.cancel(in_flight);
+            // Neither put back nor failed while it moves, and the end's own
+            // cleanup leaves it alone.
+            assert_eq!(end.home_on(from, DOCUMENT), None);
+            assert!(end.state(DOCUMENT).is_returning());
+            assert!(!end.unsettled().contains(&DOCUMENT));
+
+            end.shell_done(shell, left);
+            let (state, stays) = if left {
+                (HandoverReturnState::Returned, None)
+            } else {
+                (interrupted(), Some(home()))
+            };
+            assert_eq!(end.state(DOCUMENT), state);
+            assert_eq!(end.home_on(from, DOCUMENT), stays);
+            assert!(end.nothing_under_way());
+        }
+    }
+}
+
+#[test]
+fn a_return_and_another_move_that_both_end_settle_once() {
+    let (mut end, _in_flight, shell) = with_shell(ENDED);
+    end.shell_done(shell, true);
+    let key = end.key(DOCUMENT);
+    assert_eq!(end.moves[&key].count, 1);
+    end.returned(DOCUMENT);
+    assert_eq!(end.state(DOCUMENT), HandoverReturnState::Returned);
+    assert_eq!(end.home_on(ENDED, DOCUMENT), None);
+    assert!(end.nothing_under_way());
+}
+
+#[test]
+fn the_last_move_puts_the_record_back() {
+    // `Shell`'s move is cut off after the return it was for, and a third
+    // move of the window goes on.
+    let (mut end, in_flight, shell) = with_shell(ENDED);
+    let key = end.key(DOCUMENT);
+    end.ledger().begin(key);
+    end.cancel(in_flight);
+    end.shell_done(shell, false);
+    assert!(end.state(DOCUMENT).is_returning());
+    let ends = end.ledger().end(key);
+    assert_eq!(ends, Some(vec![(ENDED, end.lt)]));
+    assert_eq!(end.state(DOCUMENT), interrupted());
+    assert_eq!(end.home_on(ENDED, DOCUMENT), Some(home()));
+    assert!(end.nothing_under_way());
 }
 
 #[test]

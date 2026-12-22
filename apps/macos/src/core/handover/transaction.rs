@@ -1,4 +1,5 @@
 use super::Core;
+use super::in_flight::Moves;
 use crate::model::{Display, DisplayId, Displays, Origin, WindowId, WindowTarget};
 use agent_screen_model::end_transaction::{EndDisplayTransaction, EndTransactions, ReviewWindow};
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -603,7 +604,7 @@ impl SweepProbe {
 pub(crate) fn collect_ended_sweep_probes<H>(
     displays: &Displays<H>,
     end_transactions: &EndTransactions,
-    returning_handovers: &FxHashMap<(DisplayId, u64, WindowId), u32>,
+    returning_handovers: &Moves,
 ) -> Vec<SweepProbe> {
     displays
         .virtual_displays()
@@ -627,7 +628,7 @@ pub(crate) fn collect_ended_sweep_probes<H>(
 pub(crate) fn can_sweep_ended_probe<H>(
     displays: &Displays<H>,
     end_transactions: &EndTransactions,
-    returning_handovers: &FxHashMap<(DisplayId, u64, WindowId), u32>,
+    returning_handovers: &Moves,
     probe: &SweepProbe,
     shown_count: Option<usize>,
     held_away: usize,
