@@ -20,7 +20,8 @@ use std::collections::HashSet;
 #[serde(rename_all = "camelCase")]
 pub struct DisplaySummary {
     pub display_id: u64,
-    pub session_key: String,
+    pub label: String,
+    pub client: String,
     pub width: u32,
     pub height: u32,
     pub refresh_hz: u32,
@@ -78,7 +79,8 @@ impl WindowsCore {
                     .count();
                 DisplaySummary {
                     display_id: disp.display_id,
-                    session_key: disp.session_key.clone(),
+                    label: disp.label.clone(),
+                    client: disp.client.clone(),
                     width: disp.width,
                     height: disp.height,
                     refresh_hz: disp.refresh_hz,
@@ -150,13 +152,9 @@ impl WindowsCore {
 
     /// End a managed display directly from the user UI (Peek / Viewer).
     pub fn end_display_from_ui(&self, display_id: u64) -> Result<(), CoreError> {
-        let managed = self
-            .registry
-            .lock()
-            .displays
-            .get(&display_id)
-            .cloned()
-            .ok_or_else(|| CoreError::not_found(format!("display {display_id} does not exist")))?;
+        let _placement = self.placement.lock();
+        let managed = self.display_for_transfer(display_id)?;
+        self.restore_handovers(&managed)?;
         self.backend
             .remove_display(managed.monitor_guid)
             .map_err(|e| CoreError::failed(e.to_string()))?;
@@ -332,7 +330,7 @@ impl WindowsCore {
     }
 
     /// Snapshot Input Queue state and pending user approval items for the desktop UI.
-    fn queue_ui_snapshot(&self) -> QueueUiSnapshot {
+    pub(crate) fn queue_ui_snapshot(&self) -> QueueUiSnapshot {
         let mut qs = self.queue_state.lock();
         let now = qs.now_ms();
         reconcile_queue(&mut qs, now);

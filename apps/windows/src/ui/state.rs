@@ -46,7 +46,7 @@ pub struct DiagnosticCheck {
 pub enum UiAction {
     SelectTab(UiTab),
     OpenViewer(u64),
-    ToggleTakeover(u64),
+    SetTakeover(u64, bool),
     EndDisplay(u64),
     ApproveInputQueue {
         approval: u64,
@@ -213,30 +213,9 @@ impl WindowsUiState {
                 self.selected_display = Some(display_id);
                 self.tab = UiTab::Viewer;
             }
-            UiAction::ToggleTakeover(display_id) => {
-                let next = !core.is_takeover_active(display_id);
-                match core.set_takeover(display_id, next) {
-                    Ok(true) => {
-                        self.last_notice = Some(
-                            t(
-                                "Takeover active: agent input on this display is paused.",
-                                "已接手操作：该显示器上的 Agent 输入已暂停。",
-                            )
-                            .to_owned(),
-                        );
-                    }
-                    Ok(false) => {
-                        self.last_notice = Some(
-                            t(
-                                "Control handed back to the agent.",
-                                "已将控制权交回 Agent。",
-                            )
-                            .to_owned(),
-                        );
-                    }
-                    Err(err) => {
-                        self.last_error = Some(err.message);
-                    }
+            UiAction::SetTakeover(display_id, active) => {
+                if let Err(err) = core.set_takeover(display_id, active) {
+                    self.last_error = Some(err.message);
                 }
             }
             UiAction::EndDisplay(display_id) => match core.end_display_from_ui(display_id) {
@@ -244,8 +223,7 @@ impl WindowsUiState {
                     if let Some(removed) = self.frames.remove(&display_id) {
                         evicted.push(removed.image);
                     }
-                    self.last_notice =
-                        Some(t("Virtual display ended.", "虚拟显示器已关闭。").to_owned());
+                    self.tab = UiTab::Peek;
                 }
                 Err(err) => {
                     self.last_error = Some(err.message);

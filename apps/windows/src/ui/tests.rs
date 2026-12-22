@@ -6,6 +6,7 @@ use super::state::{
     render_image_from_bgra, window_count_label,
 };
 use crate::core::WindowsCore;
+use crate::core::handover::Transfer;
 use crate::core::semantic_mock::SemanticMockBackend;
 use crate::i18n::{Lang, set_for_test};
 use crate::win::capture::CapturedFrame;
@@ -118,6 +119,9 @@ fn ui_state_starts_on_peek_when_driver_ready_and_setup_when_missing() {
     let state = WindowsUiState::new(&core, UiTab::Peek);
     assert_eq!(state.tab, UiTab::Peek);
     assert_eq!(state.selected_display, Some(display_id));
+    let shown = state.active_display().unwrap();
+    assert_eq!(shown.label, "UI Test");
+    assert_eq!(shown.client, "codex");
     assert_eq!(state.snapshot.displays.len(), 1);
     assert_eq!(state.snapshot.displays[0].window_count, 1);
 
@@ -129,7 +133,7 @@ fn ui_state_starts_on_peek_when_driver_ready_and_setup_when_missing() {
 }
 
 #[test]
-fn takeover_toggle_blocks_agent_input_revokes_open_grant_and_resumes_on_let_continue() {
+fn takeover_blocks_agent_input_revokes_open_grant_and_resumes_on_let_continue() {
     let (_backend, core, display_id) = setup_core_with_display();
     let mut ui = WindowsUiState::new(&core, UiTab::Peek);
 
@@ -154,8 +158,13 @@ fn takeover_toggle_blocks_agent_input_revokes_open_grant_and_resumes_on_let_cont
     assert_eq!(ui.selected_display, Some(display_id));
 
     // Enabling Takeover must immediately revoke the open grant and block input.
-    let _ = ui.apply_action(&core, UiAction::ToggleTakeover(display_id));
+    let _ = ui.apply_action(&core, UiAction::SetTakeover(display_id, true));
     assert!(core.is_takeover_active(display_id));
+    let _ = ui.apply_action(&core, UiAction::SetTakeover(display_id, true));
+    assert!(
+        core.is_takeover_active(display_id),
+        "replaying Pause must not resume input"
+    );
     assert!(ui.active_display().is_some_and(|d| d.takeover_active));
     assert!(
         !ui.queue().grant_open,
@@ -175,7 +184,7 @@ fn takeover_toggle_blocks_agent_input_revokes_open_grant_and_resumes_on_let_cont
     );
 
     // Letting the agent continue clears Takeover without reviving the revoked grant.
-    let _ = ui.apply_action(&core, UiAction::ToggleTakeover(display_id));
+    let _ = ui.apply_action(&core, UiAction::SetTakeover(display_id, false));
     assert!(!core.is_takeover_active(display_id));
     assert!(!ui.queue().grant_open);
     let retry_err = core
@@ -520,4 +529,80 @@ fn embedded_svg_assets_load_all_shell_icons() {
         assert!(!bytes.is_empty(), "icon {path} must be non-empty");
     }
     assert!(Assets.load("icons/missing.svg").unwrap().is_none());
+}
+#[test]
+fn handovers_return_to_the_same_bounds_on_take_back_end_disconnect_and_quit() {
+    for exit in ["manual", "ui", "agent", "disconnect", "quit"] {
+        let (backend, core, id) = setup_core_with_display();
+        let original = ScreenRect::new(37, 50, 1480, 880);
+        backend.state.lock().windows[0].bounds = original;
+        let give = core
+            .transfer_candidates(id, Transfer::Give)
+            .unwrap()
+            .remove(0);
+        core.transfer_window(id, Transfer::Give, &give).unwrap();
+        let back = core
+            .transfer_candidates(id, Transfer::TakeBack)
+            .unwrap()
+            .remove(0);
+        assert_ne!(back.bounds, original);
+        assert!(core.transfer_window(id, Transfer::Give, &give).is_err());
+        match exit {
+            "manual" => core.transfer_window(id, Transfer::TakeBack, &back).unwrap(),
+            "ui" => core.end_display_from_ui(id).unwrap(),
+            "agent" => {
+                core.dispatch(1, "endDisplay", &map(json!({"displayId":id})))
+                    .unwrap();
+            }
+            "disconnect" => core.release_connection(1),
+            _ => drop(core),
+        }
+        assert_eq!(backend.state.lock().windows[0].bounds, original, "{exit}");
+    }
+}
+
+#[test]
+fn give_rechecks_identity_scope_and_privilege_before_moving_anything() {
+    let (backend, core, id) = setup_core_with_display();
+    let home = ScreenRect::new(40, 50, 900, 500);
+    backend.state.lock().windows[0].bounds = home;
+    let give = core
+        .transfer_candidates(id, Transfer::Give)
+        .unwrap()
+        .remove(0);
+    backend.state.lock().elevated_pids.insert(give.pid);
+    assert!(core.transfer_window(id, Transfer::Give, &give).is_err());
+    backend.state.lock().elevated_pids.clear();
+    backend.state.lock().windows[0].title = "Another document".into();
+    assert!(core.transfer_window(id, Transfer::Give, &give).is_err());
+    backend.state.lock().windows[0] = give.clone();
+    core.transfer_window(id, Transfer::Give, &give).unwrap();
+    backend.state.lock().windows[0].pid = 43;
+    let replacement = backend.state.lock().windows[0].bounds;
+    core.release_connection(1);
+    assert_eq!(backend.state.lock().windows[0].bounds, replacement);
+}
+
+#[test]
+fn take_back_invalidates_pending_input_on_the_changed_display() {
+    let (backend, core, id) = setup_core_with_display();
+    let back = core
+        .transfer_candidates(id, Transfer::TakeBack)
+        .unwrap()
+        .remove(0);
+    let err = core
+        .dispatch(1, "click", &click_params(id, 100., 100., true))
+        .unwrap_err();
+    assert_eq!(err.code, "input_pending");
+    let before = core.ui_snapshot().queue;
+    assert_eq!(before.pending.len(), 1);
+    backend.state.lock().reject_placement = Some(back.hwnd);
+    assert!(core.transfer_window(id, Transfer::TakeBack, &back).is_err());
+    assert_eq!(core.ui_snapshot().queue.pending, before.pending);
+    backend.state.lock().reject_placement = None;
+    core.transfer_window(id, Transfer::TakeBack, &back).unwrap();
+    let after = core.ui_snapshot().queue;
+    assert!(after.pending.is_empty());
+    assert_ne!(before.approval, after.approval);
+    assert!(!core.allow_input_queue_reviewed(before.approval, &[before.pending[0].request_id]));
 }

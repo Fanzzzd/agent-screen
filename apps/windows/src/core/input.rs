@@ -100,6 +100,7 @@ impl WindowsCore {
         connection: u64,
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
+        let revision = *self.placement.lock();
         let req: PlaceWindowRequest = parse_request(params)?;
         let managed = self.live_owned_display(connection, req.display_id)?;
         let raw_window_id = req.window_id.ok_or_else(|| {
@@ -117,6 +118,18 @@ impl WindowsCore {
             CoreError::not_found(format!("window {hwnd} does not exist or is not visible"))
         })?;
 
+        let guard = self.placement.lock();
+        if *guard != revision
+            || !self
+                .registry
+                .lock()
+                .displays
+                .contains_key(&managed.display_id)
+        {
+            return Err(CoreError::forbidden(
+                "window placement changed during request",
+            ));
+        }
         let target = compute_placed_rect(managed.bounds, existing.bounds, &req)?;
 
         // Enforce strict display membership or atomically claim one-shot PID-matched

@@ -12,6 +12,8 @@ pub(crate) mod keymap;
 pub(crate) mod sway_ipc;
 
 #[cfg(target_os = "linux")]
+pub(crate) mod activation;
+#[cfg(target_os = "linux")]
 pub(crate) mod atspi;
 #[cfg(target_os = "linux")]
 pub(crate) mod capture;

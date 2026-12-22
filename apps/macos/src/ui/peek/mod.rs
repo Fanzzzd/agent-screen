@@ -35,15 +35,12 @@ use gpui::{
 use std::collections::{HashMap, HashSet};
 use std::time::Duration;
 
-pub(crate) const TILE_WIDTH: f32 = 208.;
+use agent_screen_ui::peek::{LABEL_HEIGHT, THUMB_HEIGHT, TILE_RADIUS};
+pub(crate) use agent_screen_ui::peek::{PADDING, SPACING, TILE_WIDTH};
 pub(super) const THUMB_FPS: i32 = 12;
-const THUMB_HEIGHT: f32 = 130.;
 /// The narrowest a tile gets when many displays share the card.
 const MIN_TILE: f32 = 120.;
 
-const LABEL_HEIGHT: f32 = 38.;
-pub(crate) const PADDING: f32 = 10.;
-pub(crate) const SPACING: f32 = 10.;
 /// With displays or phones around, New Display and Add Device stack in a
 /// narrow column at the end.
 const NARROW: f32 = 44.;
@@ -63,8 +60,6 @@ pub(crate) const ROW: agent_screen_model::peek::Row = agent_screen_model::peek::
     wide_add: WIDE_ADD,
     narrow_add: NARROW,
 };
-const RADIUS: f32 = 18.;
-const TILE_RADIUS: f32 = RADIUS - PADDING;
 /// A tile grows in or shrinks out over this, as Peek's frame changes with
 /// it (`Shell::show_peek`).
 pub(crate) const RESIZE: Duration = Duration::from_millis(260);
@@ -504,19 +499,11 @@ impl Render for Peek {
         // Room around the card for the shadow Peek draws itself
         // (`native::own_shadow`).
         let [top, left, bottom, right] = Panel::Floating.margin().map(to_f32);
-        let card = div()
-            .id("card")
+        let card = agent_screen_ui::peek::strip(&theme)
             .absolute()
             .top(px(top))
             .bottom(px(bottom))
             .shadow(Panel::Floating.shadows())
-            .flex()
-            .gap(px(SPACING))
-            .p(px(PADDING - 1.))
-            .bg(theme.card)
-            .border_1()
-            .border_color(theme.card_border)
-            .rounded(px(RADIUS))
             .on_hover(move |hovered, _, cx| {
                 let hovered = *hovered;
                 tell(&shell, cx, move |shell, cx| shell.card_hover(hovered, cx));

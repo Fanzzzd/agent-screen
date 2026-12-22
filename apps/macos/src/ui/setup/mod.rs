@@ -148,10 +148,6 @@ pub(crate) struct Setup {
     pub scroll: gpui::ScrollHandle,
 }
 
-/// The app icon, flat, from AppIcon.icns. Asking macOS for the Icon
-/// Composer icon's pixels crashes ImageIO on macOS 26.
-const ICON: &[u8] = include_bytes!("../../../assets/app-icon.png");
-
 /// Run `f` on the Settings window after this event.
 fn local(
     this: &WeakEntity<Setup>,
@@ -195,10 +191,7 @@ impl Setup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let icon = Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::PNG,
-            ICON.to_vec(),
-        ));
+        let icon = agent_screen_ui::app_icon();
         let thumbs = crate::mac::app::BUILT_IN_PICTURES
             .iter()
             .map(|(id, _, thumb)| {

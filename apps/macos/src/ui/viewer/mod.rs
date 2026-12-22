@@ -32,7 +32,7 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 
-pub(crate) const HEADER: f32 = 52.;
+pub(crate) use agent_screen_ui::viewer::{HEADER, INSET, RADIUS, SCREEN_RADIUS};
 const PHONE_INSET: f32 = 10.;
 const PHONE_CONTROL: f32 = super::kit::ButtonSize::Large.height();
 const PHONE_RADIUS: f32 = PHONE_CONTROL / 2. + PHONE_INSET + 1.;
@@ -52,14 +52,11 @@ const PHONE_KEY_REACH: f32 = 4.;
 // stops short of the screen.
 const _: () = assert!(PHONE_KEY_DEPTH_HOVER <= PHONE_KEY_GUTTER);
 const _: () = assert!(PHONE_KEY_REACH < PHONE_INSET + 1.);
-pub(crate) const INSET: f32 = 8.;
-pub(crate) const RADIUS: f32 = 22.;
 /// The header's buttons need this much at their longest: "Let {agent}
 /// Continue" at its 220-pt cap beside Give | Take Back and the two icons.
 /// A narrower display shows letterboxed in a Viewer this wide.
 const MIN_WIDTH: f64 = 640.;
 const PHONE_MIN_WIDTH: f64 = 310.;
-const SCREEN_RADIUS: f32 = RADIUS - INSET - 1.;
 /// The header fades in after the card lands.
 const HEADER_IN: std::time::Duration = std::time::Duration::from_millis(120);
 /// The Dismissal sheet fades in, and out once answered.

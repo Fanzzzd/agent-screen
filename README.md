@@ -161,9 +161,9 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 
 - **macOS (available now).** Available via Homebrew or notarized DMG; see [Install](#install).
 
-- **Linux (Beta).** Runs each agent in a headless Wayland compositor (`sway`) with private D-Bus/AT-SPI2 buses, Web Preview, and a GPUI Desktop Viewer on GNOME, KDE, Sway, Hyprland, and X11. See [docs/linux.md](docs/linux.md) for setup, architecture, and Beta limits.
+- **Linux (Beta).** The optional [desktop launcher](docs/linux.md#add-agent-screen-to-the-applications-menu) uses the Agent Screen name and icon. Runs each agent in a headless Wayland compositor (`sway`) with private D-Bus/AT-SPI2 buses, Web Preview, and a GPUI Desktop Viewer with live Peek thumbnails on GNOME, KDE, Sway, Hyprland, and X11. See [docs/linux.md](docs/linux.md) for setup, architecture, and Beta limits.
 
-- **Windows (exploring).** Virtual displays through IddCx and UI Automation. The current limits on background input are written up in [docs/feasibility/windows.md](docs/feasibility/windows.md).
+- **[Windows (Beta)](docs/windows-beta.md).** Open Agent Screen from the optional Start menu shortcut or the tray. Select a thumbnail in Peek to open the Viewer. Use **Give** and **Take Back** to move windows between desktops. The picture is read-only. **Pause Input** stops agent input while you inspect it.
 
 ## Docs and development
 

@@ -52,6 +52,12 @@ Package a versioned zip archive and SHA-256 checksum into `dist/`:
 powershell -NoProfile -ExecutionPolicy Bypass -File .\apps\windows\scripts\package-beta.ps1
 ```
 
+The window, tray and executable properties show **Agent Screen**. The executable keeps its existing name for scripts and MCP clients. To add a Start menu entry, extract the archive into its permanent folder and run this command there. The shortcut uses the icon embedded in the executable. Launching it again brings back the existing panel, including after you hide it in the tray.
+
+```powershell
+powershell -NoProfile -ExecutionPolicy Bypass -File .\scripts\install-shortcut.ps1
+```
+
 Launch modes:
 
 - `agent-screen-windows.exe` or `agent-screen-windows.exe ui [--tab peek|viewer|approvals|setup]`: starts the Named Pipe control daemon and opens the GPUI desktop shell and system tray icon.
@@ -73,7 +79,9 @@ Additional boundaries enforced on Windows:
 
 - **UIPI elevation boundary**: Elevated (Administrator) target windows are rejected fail-closed; agents cannot send input or inspect UIA across integrity levels and must ask the user via Takeover or `request_help`.
 - **Protected Apps**: Built-in and user-configured protected processes (and windows whose process image cannot be resolved) fail closed for background semantic/pointer actions and require explicit user approval or unrestricted mode.
-- **Takeover**: Enabling Takeover in Peek or the Viewer blocks all agent pointer, keyboard, and element mutations on that display while allowing read-only screenshots until the user hands control back.
+- **Peek and Viewer.** Open Peek from the tray and select a thumbnail. Drag the Viewer by its title. The up arrow returns to Peek. The Viewer’s close button asks before ending the display. The close button in Peek hides the panel while the tray and active sessions keep running. Approvals and Settings are beside the thumbnails.
+- **Give and Take Back.** Choose **Give** and select a visible desktop window to move it onto the Agent Display. The agent can see and operate that window. Minimized, elevated and protected windows are excluded. Choose **Take Back** to return a window. After the move, Agent Screen clears pending foreground input requests for that display. Agents must request those actions again. Agent Screen remembers the original bounds of windows you give it and tries to restore them when the display ends or the session disconnects. If the original monitor is unavailable, it uses the primary monitor.
+- **Takeover.** The Windows Viewer is read-only. Choose **Pause Input** to block agent input and element changes on this display. Live pictures and screenshots continue. Choose **Let … Continue** to resume. An interrupted input loan requires a new approval.
 - **DPAPI sealed settings**: Autonomy Mode and opt-in switches are sealed in SQLite using Windows DPAPI (`CryptProtectData` / `CryptUnprotectData`), preventing scripts from elevating permissions directly in the database file.
 
 ## Known Beta Limits

@@ -238,6 +238,37 @@ impl WindowsCore {
         reconcile_queue(&mut qs, now);
     }
 
+    pub(super) fn cancel_display_loan(&self, id: u64) {
+        let mut qs = self.queue_state.lock();
+        let display = to_model_display_id(id);
+        let now = qs.now_ms();
+        if qs
+            .queue
+            .owner(display)
+            .is_some_and(|owner| qs.queue.grant().is_some_and(|grant| grant.admits(owner)))
+        {
+            qs.queue.stop();
+            self.loan_cancel.trigger();
+        }
+        reconcile_queue(&mut qs, now);
+    }
+
+    pub(super) fn withdraw_display_requests(&self, id: u64) {
+        let mut qs = self.queue_state.lock();
+        let display = to_model_display_id(id);
+        let now = qs.now_ms();
+        let pending: Vec<_> = qs
+            .queue
+            .waiting()
+            .filter(|request| request.owner.display == display)
+            .map(|request| (request.id, request.owner.clone()))
+            .collect();
+        for (request, owner) in pending {
+            qs.queue.withdraw(request, &owner, now);
+        }
+        reconcile_queue(&mut qs, now);
+    }
+
     #[cfg(test)]
     pub(crate) fn set_autonomy_for_test(&self, setting: Setting, hands: Hands) {
         let mut qs = self.queue_state.lock();

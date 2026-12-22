@@ -3,6 +3,7 @@
 
 pub mod backend;
 mod elements;
+pub(crate) mod handover;
 mod input;
 #[cfg(test)]
 mod input_queue_tests;
@@ -63,6 +64,7 @@ pub struct WindowsCore {
     sealer: Arc<dyn Sealer>,
     backend: Arc<dyn HostBackend>,
     registry: Arc<Mutex<DisplayRegistry>>,
+    placement: Mutex<u64>,
     pending_cleanup: Arc<Mutex<Vec<WinGuid>>>,
     next_display_id: AtomicU64,
     park_side: Mutex<Side>,
@@ -166,6 +168,7 @@ impl WindowsCore {
             sealer,
             backend,
             registry: Arc::new(Mutex::new(DisplayRegistry::default())),
+            placement: Mutex::new(0),
             pending_cleanup: Arc::new(Mutex::new(Vec::new())),
             next_display_id: AtomicU64::new(1),
             park_side: Mutex::new(Side::Right),
@@ -233,6 +236,7 @@ impl WindowsCore {
     /// display after disconnect cleanup starts. Any display whose driver removal fails
     /// is queued in `pending_cleanup` for watchdog and shutdown retries.
     pub fn release_connection(&self, connection: u64) {
+        let _placement = self.placement.lock();
         let owned: Vec<ManagedDisplay> = {
             let mut reg = self.registry.lock();
             reg.closed_connections.insert(connection);
@@ -251,6 +255,7 @@ impl WindowsCore {
         }
         let mut had_retry = false;
         for disp in owned {
+            self.return_on_disconnect(&disp);
             if let Err(err) = self.backend.remove_display(disp.monitor_guid) {
                 tracing::warn!(
                     %err,
@@ -420,8 +425,11 @@ impl WindowsCore {
             refresh_hz: DEFAULT_REFRESH_HZ,
             bounds: verified_bounds,
             session_key: req.session_key,
+            label,
+            client: req.client,
             owner_connection: connection,
             authorized_windows: HashMap::new(),
+            handovers: HashMap::new(),
             focused_window: None,
             cursor_pos: None,
         };
@@ -568,18 +576,7 @@ impl WindowsCore {
         let req: DisplayOnlyRequest = parse_request(params)?;
         let managed = self.owned_display(connection, req.display_id)?;
 
-        // Retain the registry entry until driver removal succeeds so failures can be retried.
-        self.backend
-            .remove_display(managed.monitor_guid)
-            .map_err(|e| CoreError::failed(e.to_string()))?;
-
-        self.registry.lock().displays.remove(&managed.display_id);
-        self.takeover_displays.lock().remove(&managed.display_id);
-        self.elements.lock().clear_display(managed.display_id);
-        self.unregister_queue_display(managed.display_id);
-        self.refresh_cursor_guard();
-        let (_, cvar) = &*self.watchdog_state;
-        cvar.notify_all();
+        self.end_display_from_ui(managed.display_id)?;
         let mut out = Map::new();
         out.insert("ended".into(), json!(true));
         out.insert("displayId".into(), json!(managed.display_id));
@@ -663,12 +660,13 @@ impl Drop for WindowsCore {
         if let Some(handle) = self.watchdog_thread.lock().take() {
             handle.join().ok();
         }
-        let mut guids: Vec<WinGuid> = self
-            .registry
-            .lock()
-            .displays
-            .drain()
-            .map(|(_, d)| d.monitor_guid)
+        let displays = std::mem::take(&mut self.registry.lock().displays);
+        let mut guids: Vec<_> = displays
+            .values()
+            .map(|d| {
+                self.return_on_disconnect(d);
+                d.monitor_guid
+            })
             .collect();
         for guid in self.pending_cleanup.lock().drain(..) {
             if !guids.contains(&guid) {

@@ -1,0 +1,251 @@
+//! User-initiated, non-activating moves between the desktop and an Agent Display.
+use super::{CoreError, ManagedDisplay, WindowsCore, ensure_isolated_virtual_display};
+use crate::win::ccd::{ActiveDisplay, ScreenRect, find_by_target};
+use crate::win::windows::{WindowInfo, window_belongs_to_display};
+
+#[derive(Debug, Clone)]
+pub(super) struct Home {
+    pid: u32,
+    class_name: String,
+    bounds: ScreenRect,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Transfer {
+    Give,
+    TakeBack,
+}
+
+fn centered(bounds: ScreenRect, within: ScreenRect) -> ScreenRect {
+    let w = bounds.width.min(within.width);
+    let h = bounds.height.min(within.height);
+    ScreenRect::new(
+        within
+            .x
+            .saturating_add(((within.width - w) / 2).cast_signed()),
+        within
+            .y
+            .saturating_add(((within.height - h) / 2).cast_signed()),
+        w,
+        h,
+    )
+}
+
+fn same_window(home: &Home, w: &WindowInfo) -> bool {
+    w.pid == home.pid && w.class_name == home.class_name
+}
+
+impl WindowsCore {
+    pub(super) fn display_for_transfer(&self, id: u64) -> Result<ManagedDisplay, CoreError> {
+        self.registry
+            .lock()
+            .displays
+            .get(&id)
+            .cloned()
+            .ok_or_else(|| CoreError::not_found("display ended"))
+    }
+
+    fn topology(
+        &self,
+        display: &ManagedDisplay,
+    ) -> Result<(ScreenRect, Vec<ActiveDisplay>), CoreError> {
+        let active = self
+            .backend
+            .query_active_displays()
+            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let live = find_by_target(&active, display.adapter_luid, display.target_id)
+            .ok_or_else(|| CoreError::not_found("display disconnected"))?;
+        ensure_isolated_virtual_display(live, &active)?;
+        let bounds = live.bounds;
+        let registry = self.registry.lock();
+        let users = active
+            .into_iter()
+            .filter(|screen| {
+                (screen.adapter_luid != display.adapter_luid
+                    || screen.target_id != display.target_id)
+                    && !registry.displays.values().any(|d| {
+                        d.adapter_luid == screen.adapter_luid && d.target_id == screen.target_id
+                    })
+            })
+            .collect();
+        Ok((bounds, users))
+    }
+
+    pub(crate) fn transfer_candidates(
+        &self,
+        id: u64,
+        direction: Transfer,
+    ) -> Result<Vec<WindowInfo>, CoreError> {
+        let display = self.display_for_transfer(id)?;
+        let (bounds, users) = self.topology(&display)?;
+        let mut windows = self
+            .backend
+            .list_windows()
+            .map_err(|e| CoreError::failed(e.to_string()))?;
+        windows.retain(|w| {
+            if !w.visible
+                || w.minimized
+                || w.cloaked
+                || w.pid == 0
+                || w.pid == std::process::id()
+                || w.title.trim().is_empty()
+            {
+                return false;
+            }
+            match direction {
+                Transfer::Give => {
+                    users
+                        .iter()
+                        .any(|s| window_belongs_to_display(w.bounds, s.bounds))
+                        && self.check_target_policy(w.pid).is_ok_and(|p| !p.protected)
+                }
+                Transfer::TakeBack => {
+                    window_belongs_to_display(w.bounds, bounds)
+                        && matches!(self.backend.is_process_elevated(w.pid), Ok(false))
+                }
+            }
+        });
+        Ok(windows)
+    }
+
+    pub(crate) fn transfer_window(
+        &self,
+        id: u64,
+        direction: Transfer,
+        choice: &WindowInfo,
+    ) -> Result<(), CoreError> {
+        let mut revision = self.placement.lock();
+        let w = self
+            .transfer_candidates(id, direction)?
+            .into_iter()
+            .find(|w| w == choice)
+            .ok_or_else(|| CoreError::forbidden("window changed since selection"))?;
+        let display = self.display_for_transfer(id)?;
+        let (bounds, users) = self.topology(&display)?;
+        let target = match direction {
+            Transfer::Give
+                if users
+                    .iter()
+                    .any(|s| window_belongs_to_display(w.bounds, s.bounds)) =>
+            {
+                centered(w.bounds, bounds)
+            }
+            Transfer::TakeBack if window_belongs_to_display(w.bounds, bounds) => {
+                return_target(&display, &w, &users)?
+            }
+            _ => return Err(CoreError::forbidden("display layout changed")),
+        };
+        *revision = revision.wrapping_add(1);
+        if direction == Transfer::TakeBack {
+            self.cancel_display_loan(id);
+        }
+        self.backend
+            .place_window_no_activate(w.hwnd, target)
+            .map_err(|e| CoreError::failed(e.to_string()))?;
+        if direction == Transfer::Give {
+            let mut reg = self.registry.lock();
+            let Some(d) = reg.displays.get_mut(&id) else {
+                drop(reg);
+                self.backend.place_window_no_activate(w.hwnd, w.bounds).ok();
+                return Err(CoreError::not_found("display ended"));
+            };
+            d.handovers.insert(
+                w.hwnd,
+                Home {
+                    pid: w.pid,
+                    class_name: w.class_name.clone(),
+                    bounds: w.bounds,
+                },
+            );
+        }
+        let moved = self
+            .backend
+            .list_windows()
+            .map_err(|e| CoreError::failed(e.to_string()))?
+            .into_iter()
+            .find(|v| v.hwnd == w.hwnd && v.pid == w.pid && v.class_name == w.class_name)
+            .ok_or_else(|| CoreError::not_found("window closed during transfer"))?;
+        let landed = match direction {
+            Transfer::Give => window_belongs_to_display(moved.bounds, bounds),
+            Transfer::TakeBack => users
+                .iter()
+                .any(|s| window_belongs_to_display(moved.bounds, s.bounds)),
+        };
+        if !landed {
+            self.backend.place_window_no_activate(w.hwnd, w.bounds).ok();
+            return Err(CoreError::failed("window rejected placement"));
+        }
+        let mut reg = self.registry.lock();
+        let d = reg
+            .displays
+            .get_mut(&id)
+            .ok_or_else(|| CoreError::not_found("display ended"))?;
+        d.authorized_windows.remove(&w.hwnd);
+        match direction {
+            Transfer::Give => d.focused_window = Some(w.hwnd),
+            Transfer::TakeBack => {
+                d.handovers.remove(&w.hwnd);
+                if d.focused_window == Some(w.hwnd) {
+                    d.focused_window = None;
+                }
+            }
+        }
+        drop(reg);
+        if direction == Transfer::TakeBack {
+            self.withdraw_display_requests(id);
+            self.elements.lock().clear_display(id);
+        }
+        Ok(())
+    }
+
+    pub(super) fn restore_handovers(&self, d: &ManagedDisplay) -> Result<(), CoreError> {
+        if d.handovers.is_empty() {
+            return Ok(());
+        }
+        self.cancel_display_loan(d.display_id);
+        let (bounds, users) = self.topology(d)?;
+        let windows = self
+            .backend
+            .list_windows()
+            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let mut result = Ok(());
+        for w in windows {
+            if d.handovers
+                .get(&w.hwnd)
+                .is_some_and(|home| same_window(home, &w))
+                && window_belongs_to_display(w.bounds, bounds)
+            {
+                let target = return_target(d, &w, &users)?;
+                if let Err(err) = self.backend.place_window_no_activate(w.hwnd, target) {
+                    result = Err(CoreError::failed(err.to_string()));
+                }
+            }
+        }
+        result
+    }
+
+    pub(super) fn return_on_disconnect(&self, d: &ManagedDisplay) {
+        if let Err(err) = self.restore_handovers(d) {
+            tracing::warn!(display_id=d.display_id,%err,"could not restore handed-over windows before disconnect");
+        }
+    }
+}
+
+fn return_target(
+    d: &ManagedDisplay,
+    w: &WindowInfo,
+    users: &[ActiveDisplay],
+) -> Result<ScreenRect, CoreError> {
+    if let Some(home) = d.handovers.get(&w.hwnd).filter(|h| same_window(h, w))
+        && users
+            .iter()
+            .any(|s| window_belongs_to_display(home.bounds, s.bounds))
+    {
+        return Ok(home.bounds);
+    }
+    users
+        .iter()
+        .find(|s| s.primary)
+        .map(|s| centered(w.bounds, s.bounds))
+        .ok_or_else(|| CoreError::not_found("primary display unavailable"))
+}

@@ -21,6 +21,7 @@ use agent_screen_model::{tree::Completeness, watch::Conditions};
 use serde_json::{Map, Value, json};
 #[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
+use std::fmt::Write as _;
 use std::sync::Arc;
 
 /// Handle a single control request asynchronously.
@@ -591,7 +592,10 @@ async fn handle_takeover(
     let display = require_display(core, connection, args, id, false)?;
     match method {
         ControlMethod::RequestHelp => {
-            let reason = args.req_str("reason")?.to_string();
+            let mut reason = args.req_str("reason")?.to_string();
+            for (index, step) in args.string_list("steps").iter().take(5).enumerate() {
+                write!(reason, "\n{}. {step}", index + 1).expect("writing a String cannot fail");
+            }
             display.request_help(reason);
             #[cfg(target_os = "linux")]
             core.persist_display_ownership();

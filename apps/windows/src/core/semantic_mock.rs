@@ -42,6 +42,7 @@ pub(crate) struct SemanticState {
     pub(crate) send_scrolls: Vec<SendScrollCall>,
     pub(crate) send_keys: Vec<(u64, u64, KeyChord)>,
     pub(crate) send_hold_keys: Vec<(u64, u64, KeyChord, Duration)>,
+    pub(crate) reject_placement: Option<u64>,
     pub(crate) fail_send_input: bool,
     pub(crate) fail_ping: bool,
     pub(crate) fail_probe_driver: bool,
@@ -273,6 +274,9 @@ impl HostBackend for SemanticMockBackend {
 
     fn place_window_no_activate(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
         let mut st = self.state.lock();
+        if st.reject_placement == Some(hwnd) {
+            return Ok(());
+        }
         if let Some(win) = st.windows.iter_mut().find(|w| w.hwnd == hwnd) {
             win.bounds = target;
             Ok(())

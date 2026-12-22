@@ -3,6 +3,8 @@
 
 #[path = "viewer_header.rs"]
 mod header;
+#[path = "resize.rs"]
+mod resize;
 
 use self::header::{gpui_mods, map_mouse_button, pick_selected};
 
@@ -12,13 +14,11 @@ use crate::core::Core;
 use crate::core::ui_api::UiDisplaySnapshot;
 use crate::linux::input::{InputCommand, MouseButton as LinuxMouseButton};
 use agent_screen_model::model::DisplayId;
-use agent_screen_ui::{Theme, empty_state, theme_for_appearance};
+use agent_screen_ui::{desktop, theme_for_appearance};
 use gpui::{
-    AnyElement, Bounds, ClipboardItem, Context, FocusHandle, Focusable, ImageFrame, ImageSource,
-    InteractiveElement, IntoElement, KeyDownEvent, MouseButton, MouseDownEvent, MouseMoveEvent,
-    MouseUpEvent, ObjectFit, ParentElement, Pixels, Render, RenderImage, ScrollDelta, ScrollEvent,
-    Styled, StyledImage as _, Subscription, Task, Window, canvas, div, img,
-    prelude::FluentBuilder as _, px,
+    Bounds, ClipboardItem, Context, FocusHandle, Focusable, ImageFrame, IntoElement, KeyDownEvent,
+    MouseDownEvent, MouseMoveEvent, MouseUpEvent, ParentElement, Pixels, Render, RenderImage,
+    ScrollDelta, ScrollEvent, Styled, Subscription, Task, Window, div,
 };
 use std::cell::Cell;
 use std::rc::Rc;
@@ -35,8 +35,11 @@ pub(super) struct Viewer {
     rt: tokio::runtime::Handle,
     displays: Vec<UiDisplaySnapshot>,
     selected_id: Option<DisplayId>,
+    peeking: bool,
+    restore_size: Option<gpui::Size<Pixels>>,
+    closing: bool,
+    thumbs: std::collections::HashMap<DisplayId, Arc<RenderImage>>,
     frame: Option<Arc<RenderImage>>,
-    frame_size: (u32, u32),
     screen_bounds: Rc<Cell<Option<Bounds<Pixels>>>>,
     focus_handle: FocusHandle,
     last_move: Instant,
@@ -71,6 +74,17 @@ impl Viewer {
     ) -> Self {
         let displays = core.ui_snapshots();
         let selected_id = pick_selected(&displays, initial_display);
+        cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+            .detach();
+        cx.observe_window_activation(window, |view: &mut Self, window, _| {
+            if !window.is_window_active() {
+                view.release_pressed_buttons();
+            }
+            view.core.notify_ui();
+        })
+        .detach();
+        cx.on_release(|view: &mut Self, _| view.core.notify_ui())
+            .detach();
         let focus_handle = cx.focus_handle();
         let focus_sub = cx.on_focus_out(&focus_handle, window, |this, _ev, _window, _cx| {
             this.release_pressed_buttons();
@@ -91,8 +105,11 @@ impl Viewer {
             rt,
             displays,
             selected_id,
+            peeking: false,
+            restore_size: None,
+            closing: false,
+            thumbs: std::collections::HashMap::new(),
             frame: None,
-            frame_size: (0, 0),
             screen_bounds: Rc::new(Cell::new(None)),
             focus_handle,
             last_move: Instant::now()
@@ -114,6 +131,15 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.peeking = false;
+        if let Some(size) = self.restore_size.take()
+            && resize::floating(window)
+        {
+            resize::restore(window, size);
+        }
+        for (_, thumb) in self.thumbs.drain() {
+            cx.drop_image(thumb, Some(window));
+        }
         self.displays = self.core.ui_snapshots();
         let next = pick_selected(&self.displays, id.or(self.selected_id));
         if next != self.selected_id {
@@ -131,15 +157,31 @@ impl Viewer {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) {
+        self.thumbs.retain(|id, image| {
+            if displays.iter().any(|d| d.id == *id) {
+                true
+            } else {
+                cx.drop_image(image.clone(), Some(window));
+                false
+            }
+        });
         self.displays = displays;
+        if self.displays.is_empty()
+            && let Some(size) = self.restore_size.take()
+            && resize::floating(window)
+        {
+            resize::restore(window, size);
+        }
         let next = pick_selected(&self.displays, self.selected_id);
         if next != self.selected_id {
             self.release_pressed_buttons();
             self.clear_frame(window, cx);
             self.selected_id = next;
             self.password_focused = false;
-        } else if self.current_display().is_none_or(|d| !d.in_takeover) {
+        } else if self.current_display().is_none_or(|d| !d.user_takeover) {
             self.pressed_buttons.clear();
+            self.status_notice = None;
+            self.password_focused = false;
         }
         cx.notify();
     }
@@ -148,19 +190,77 @@ impl Viewer {
         self.release_pressed_buttons();
         self.stream_task = None;
         self.frame = None;
-        self.frame_size = (0, 0);
+    }
+
+    pub(super) fn show_peek(&mut self, window: &mut Window, cx: &mut Context<Self>) {
+        self.release_pressed_buttons();
+        self.clear_frame(window, cx);
+        if !self.peeking && !self.displays.is_empty() && resize::floating(window) {
+            let size = window.viewport_size();
+            let (width, height) = desktop::peek_size(self.displays.len(), size.width.into());
+            self.restore_size = Some(size);
+            window.resize(gpui::size(gpui::px(width), gpui::px(height)));
+        }
+        self.peeking = true;
+        self.password_focused = false;
+        cx.notify();
     }
 
     fn clear_frame(&mut self, window: &mut Window, cx: &mut Context<Self>) {
         if let Some(prev) = self.frame.take() {
             cx.drop_image(prev, Some(window));
         }
-        self.frame_size = (0, 0);
+        self.status_notice = None;
+        self.closing = false;
+        self.screen_bounds.set(None);
     }
 
     fn current_display(&self) -> Option<&UiDisplaySnapshot> {
         let id = self.selected_id?;
         self.displays.iter().find(|d| d.id == id)
+    }
+
+    fn thumbnail(source: &Core, id: DisplayId) -> Option<ImageFrame> {
+        let frame = source.ui_capture_frame(id).ok()?;
+        let pixels = image::ImageBuffer::<image::Rgb<u8>, _>::from_raw(
+            frame.width,
+            frame.height,
+            frame.rgb.as_slice(),
+        )?;
+        let (w, h) = if frame.width * 260 > frame.height * 416 {
+            (416, (frame.height * 416 / frame.width).max(1))
+        } else {
+            ((frame.width * 260 / frame.height).max(1), 260)
+        };
+        let mut bgra = image::DynamicImage::ImageRgb8(image::imageops::thumbnail(&pixels, w, h))
+            .into_rgba8()
+            .into_raw();
+        for pixel in bgra.as_chunks_mut::<4>().0 {
+            pixel.swap(0, 2);
+        }
+        ImageFrame::from_bgra(w, h, bgra, Duration::ZERO).ok()
+    }
+
+    fn store_thumbnail(
+        &mut self,
+        id: DisplayId,
+        frame: ImageFrame,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        if !self.peeking {
+            return false;
+        }
+        if self.displays.iter().any(|d| d.id == id) {
+            if let Some(old) = self
+                .thumbs
+                .insert(id, Arc::new(RenderImage::from_frames([frame])))
+            {
+                cx.drop_image(old, Some(window));
+            }
+            cx.notify();
+        }
+        true
     }
 
     fn start_stream(
@@ -173,10 +273,37 @@ impl Viewer {
             let mut tick: u32 = 0;
             let mut last_raw: Option<(DisplayId, Arc<crate::linux::RawFrame>)> = None;
             loop {
+                let Ok(peek) = view.update(cx, |this, _| {
+                    this.peeking
+                        .then(|| this.displays.iter().map(|d| d.id).collect::<Vec<_>>())
+                }) else {
+                    break;
+                };
+                if let Some(ids) = peek {
+                    last_raw = None;
+                    for id in ids {
+                        let source = core.clone();
+                        if let Ok(Some(frame)) = rt
+                            .spawn_blocking(move || Self::thumbnail(&source, id))
+                            .await
+                            && !view
+                                .update_in(cx, |this, window, cx| {
+                                    this.store_thumbnail(id, frame, window, cx)
+                                })
+                                .unwrap_or(false)
+                        {
+                            break;
+                        }
+                    }
+                    cx.background_executor()
+                        .timer(Duration::from_millis(400))
+                        .await;
+                    continue;
+                }
                 let target = view
                     .update(cx, |this, _| {
                         this.current_display()
-                            .map(|d| (d.id, d.in_takeover, this.frame.is_some()))
+                            .map(|d| (d.id, d.user_takeover, this.frame.is_some()))
                     })
                     .ok()
                     .flatten();
@@ -217,7 +344,7 @@ impl Viewer {
                     last_raw = Some((id, raw));
                     let render = Arc::new(RenderImage::from_frames([frame]));
                     let alive = view.update_in(cx, |this, window, cx| {
-                        if this.selected_id != Some(id) {
+                        if this.peeking || this.selected_id != Some(id) {
                             cx.drop_image(render, Some(window));
                             return;
                         }
@@ -231,7 +358,6 @@ impl Viewer {
                                 "Desktop Viewer received live frame"
                             );
                         }
-                        this.frame_size = (w, h);
                         cx.notify();
                     });
                     if alive.is_err() {
@@ -247,7 +373,12 @@ impl Viewer {
                         .await
                         .unwrap_or(false);
                     view.update(cx, |this, cx| {
-                        if this.selected_id == Some(id) && this.password_focused != is_pw {
+                        if !this.peeking
+                            && this
+                                .current_display()
+                                .is_some_and(|d| d.id == id && d.user_takeover)
+                            && this.password_focused != is_pw
+                        {
                             this.password_focused = is_pw;
                             cx.notify();
                         }
@@ -261,6 +392,7 @@ impl Viewer {
     }
 
     fn project_pointer(&self, pos: gpui::Point<Pixels>) -> Option<(DisplayId, bool, f64, f64)> {
+        self.frame.as_ref()?;
         let disp = self.current_display()?;
         let bounds = self.screen_bounds.get()?;
         let container_w = f64::from(f32::from(bounds.size.width));
@@ -498,6 +630,9 @@ impl Viewer {
         _window: &mut Window,
         _cx: &mut Context<Self>,
     ) {
+        if self.frame.is_none() || self.peeking {
+            return;
+        }
         let Some(disp) = self.current_display() else {
             return;
         };
@@ -528,7 +663,7 @@ impl Viewer {
         }
     }
 
-    fn paste_host_clipboard(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    fn paste_host_clipboard(&mut self, id: DisplayId, window: &mut Window, cx: &mut Context<Self>) {
         let Some(generation) = self.core.ui_takeover_generation(id) else {
             return;
         };
@@ -538,19 +673,31 @@ impl Viewer {
             return;
         };
         let core = self.core.clone();
-        self.rt.spawn(async move {
-            if let Err(err) = core.ui_paste_to_display(id, generation, &text).await {
-                tracing::warn!("paste host clipboard to display {id} failed: {err}");
-            }
-        });
-        self.status_notice = Some(
-            t(
-                "Synced host clipboard to display",
-                "已将本机剪贴板同步到隔离屏幕",
-            )
-            .into(),
-        );
-        cx.notify();
+        let rt = self.rt.clone();
+        cx.spawn_in(window, async move |view, cx| {
+            let result = rt
+                .spawn(async move { core.ui_paste_to_display(id, generation, &text).await })
+                .await;
+            view.update(cx, |this, cx| {
+                if this.peeking
+                    || this.selected_id != Some(id)
+                    || !this.core.ui_is_same_takeover(id, generation)
+                {
+                    return;
+                }
+                this.status_notice = Some(
+                    if matches!(result, Ok(Ok(()))) {
+                        t("Copied to display clipboard", "已复制到显示器剪贴板")
+                    } else {
+                        t("Could not write display clipboard", "写入显示器剪贴板失败")
+                    }
+                    .into(),
+                );
+                cx.notify();
+            })
+            .ok();
+        })
+        .detach();
     }
 
     fn copy_display_clipboard(
@@ -568,208 +715,71 @@ impl Viewer {
             let result = rt
                 .spawn(async move { core.ui_copy_from_display(id, generation).await })
                 .await;
-            view.update(cx, |this, cx| match result {
-                Ok(Ok(Some(text))) => {
-                    if !this.core.ui_is_same_takeover(id, generation) {
+            view.update(cx, |this, cx| {
+                if this.peeking
+                    || this.selected_id != Some(id)
+                    || !this.core.ui_is_same_takeover(id, generation)
+                {
+                    return;
+                }
+                match result {
+                    Ok(Ok(Some(text))) => {
+                        cx.write_to_clipboard(ClipboardItem::new_string(text));
                         this.status_notice = Some(
                             t(
-                                "Takeover ended before clipboard copy completed",
-                                "接管已结束，已取消剪贴板复制",
+                                "Copied display clipboard to host",
+                                "已将隔离屏幕剪贴板复制到本机",
                             )
                             .into(),
                         );
                         cx.notify();
-                        return;
                     }
-                    cx.write_to_clipboard(ClipboardItem::new_string(text));
-                    this.status_notice = Some(
-                        t(
-                            "Copied display clipboard to host",
-                            "已将隔离屏幕剪贴板复制到本机",
-                        )
-                        .into(),
-                    );
-                    cx.notify();
-                }
-                Ok(Ok(None)) => {
-                    this.status_notice =
-                        Some(t("Display clipboard is empty", "隔离屏幕剪贴板为空").into());
-                    cx.notify();
-                }
-                _ => {
-                    this.status_notice = Some(
-                        t("Could not read display clipboard", "读取隔离屏幕剪贴板失败").into(),
-                    );
-                    cx.notify();
+                    Ok(Ok(None)) => {
+                        this.status_notice =
+                            Some(t("Display clipboard is empty", "隔离屏幕剪贴板为空").into());
+                        cx.notify();
+                    }
+                    _ => {
+                        this.status_notice = Some(
+                            t("Could not read display clipboard", "读取隔离屏幕剪贴板失败").into(),
+                        );
+                        cx.notify();
+                    }
                 }
             })
             .ok();
         })
         .detach();
     }
-
-    fn render_screen(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let Some(disp) = self.current_display() else {
-            return div()
-                .flex_1()
-                .flex()
-                .items_center()
-                .justify_center()
-                .p(px(24.0))
-                .child(empty_state(
-                    "icons/display.svg",
-                    t("No active Agent Displays", "当前没有运行中的 Agent 屏幕"),
-                    t(
-                        "Agent Screen daemon is ready for MCP clients.",
-                        "Agent Screen 守护进程已就绪，等待 MCP 客户端连接。",
-                    ),
-                    Some("agent-screen-linux mcp".into()),
-                    theme,
-                ))
-                .into_any_element();
-        };
-
-        let bounds_cell = self.screen_bounds.clone();
-        let tracker = canvas(
-            move |bounds, _, _| {
-                bounds_cell.set(Some(bounds));
-            },
-            |_, (), _, _| {},
-        )
-        .absolute()
-        .size_full();
-
-        let frame_el: AnyElement = if let Some(ref frame) = self.frame {
-            img(ImageSource::Render(frame.clone()))
-                .size_full()
-                .object_fit(ObjectFit::Contain)
-                .into_any_element()
-        } else {
-            div()
-                .size_full()
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(13.0))
-                .text_color(theme.secondary)
-                .child(t("Waiting for first frame...", "正在等待首帧画面..."))
-                .into_any_element()
-        };
-
-        let hint = if disp.in_takeover {
-            t(
-                "Viewer Pointer Portal active · mouse and keyboard forward to this display",
-                "指针传送已启用 · 键鼠输入将直接发送到该隔离屏幕",
-            )
-        } else {
-            t(
-                "Click inside the screen to take over and interact directly",
-                "点击画面任意位置即可立即接管并操作",
-            )
-        };
-
-        div()
-            .flex_1()
-            .p(px(10.0))
-            .flex()
-            .flex_col()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .id("viewer-screen")
-                    .track_focus(&self.focus_handle)
-                    .relative()
-                    .flex_1()
-                    .rounded(px(12.0))
-                    .overflow_hidden()
-                    .bg(theme.screen_empty)
-                    .border_1()
-                    .border_color(if disp.in_takeover {
-                        theme.green
-                    } else {
-                        theme.card_border
-                    })
-                    .on_mouse_down(MouseButton::Left, cx.listener(Self::on_screen_mouse_down))
-                    .on_mouse_down(MouseButton::Right, cx.listener(Self::on_screen_mouse_down))
-                    .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_screen_mouse_down))
-                    .on_mouse_up(MouseButton::Left, cx.listener(Self::on_screen_mouse_up))
-                    .on_mouse_up(MouseButton::Right, cx.listener(Self::on_screen_mouse_up))
-                    .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_screen_mouse_up))
-                    .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_screen_mouse_up))
-                    .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_screen_mouse_up))
-                    .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_screen_mouse_up))
-                    .on_mouse_move(cx.listener(Self::on_screen_mouse_move))
-                    .on_scroll(cx.listener(Self::on_screen_scroll))
-                    .on_key_down(cx.listener(Self::on_screen_key_down))
-                    .child(tracker)
-                    .child(frame_el),
-            )
-            .child(
-                div()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .px(px(4.0))
-                    .text_size(px(11.0))
-                    .text_color(theme.secondary)
-                    .child(hint)
-                    .when(self.password_focused, |d| {
-                        d.child(div().text_color(theme.orange).child(t(
-                            "Password field focused (keystrokes private)",
-                            "密码输入框已聚焦（按键严格保密）",
-                        )))
-                    })
-                    .when_some(self.status_notice.as_ref(), |d, notice| {
-                        d.child(div().text_color(theme.accent).child(notice.clone()))
-                    }),
-            )
-            .into_any_element()
-    }
 }
-
 impl Render for Viewer {
     fn render(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme_for_appearance(window.appearance());
-        let help_banner = self
-            .current_display()
-            .and_then(|d| d.help_reason.clone())
-            .map(|reason| {
-                div()
-                    .flex_none()
-                    .px(px(14.0))
-                    .py(px(8.0))
-                    .bg(theme.asking_card)
-                    .border_b_1()
-                    .border_color(theme.asking_border)
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme.orange)
-                            .child(t("Help Request:", "协助请求：")),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(12.0))
-                            .text_color(theme.label)
-                            .truncate()
-                            .child(reason),
-                    )
-            });
-
+        let body = match self.current_display() {
+            None => desktop::empty(
+                &theme,
+                t,
+                "agent-screen-linux mcp",
+                desktop::peek_tools(&theme, t("Hide Viewer", "隐藏 Viewer")),
+            )
+            .into_any_element(),
+            Some(_) if self.peeking => self.peek(&theme, cx).into_any_element(),
+            Some(d) => self.viewer(d, &theme, cx),
+        };
         div()
-            .id("linux-viewer-root")
             .size_full()
             .flex()
             .flex_col()
-            .bg(theme.card)
+            .bg(theme.window_bg())
             .text_color(theme.label)
-            .child(self.render_header(&theme, cx))
-            .children(help_banner)
-            .child(self.render_screen(&theme, cx))
+            .child(body)
+            .children(resize::floating(window).then(|| {
+                div()
+                    .absolute()
+                    .inset_0()
+                    .border_1()
+                    .border_color(theme.card_border)
+            }))
+            .children(resize::handles(window))
     }
 }

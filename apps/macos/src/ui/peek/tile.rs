@@ -2,7 +2,7 @@
 
 use super::add::reminder;
 use super::pills::{access_pill, wait_pills};
-use super::{LABEL_HEIGHT, RESIZE, Remind, SPACING, THUMB_HEIGHT, TILE_WIDTH};
+use super::{RESIZE, Remind, SPACING};
 use crate::i18n::t;
 use crate::model::DisplayId;
 use crate::num::to_f32;
@@ -16,10 +16,7 @@ use gpui::{
     StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px, svg,
 };
 
-/// Thumbnail height for a tile width, at the 208×130 proportions.
-pub(crate) fn thumb_height(tile: f32) -> f32 {
-    tile * THUMB_HEIGHT / TILE_WIDTH
-}
+pub(crate) use agent_screen_ui::peek::thumb_height;
 
 /// The card sliding to a new width inside Peek's window, which spans both
 /// the card's old and new frames meanwhile: resizing the window itself
@@ -118,51 +115,8 @@ pub(super) fn tile(
     let menu_shell = shell.clone();
     let dismiss = shell.clone();
     let revoke = shell.clone();
-    // Open in the Viewer: a full ring. Reached with the arrow keys: a
-    // fainter one.
-    let ring = if active {
-        theme.accent
-    } else if focused {
-        theme.accent.opacity(0.6)
-    } else {
-        gpui::transparent_black()
-    };
-    let ringed = active || focused;
-    div()
-        .id(gpui::ElementId::Integer(u64::from(id)))
-        .group(group.clone())
-        .role(Role::Button)
-        .aria_label(if recording {
-            tf!("{label}, Recording, {}", "{label}，录制中，{}", status.long)
-        } else {
-            tf!("{label}, {}", "{label}，{}", status.long)
-        })
-        .tooltip({
-            let text = format!("{label}\n{}", status.long);
-            move |_, cx| kit::hint(text.clone(), cx)
-        })
-        .tooltip_show_delay(crate::ui::shell::TILE_HINT_DELAY)
-        .w(px(width))
-        .flex()
-        .flex_col()
-        .active(|s| s.opacity(0.7))
-        .on_mouse_down(MouseButton::Right, move |_, _, cx| {
-            cx.stop_propagation();
-            tell(&menu_shell, cx, move |shell, cx| {
-                shell.display_menu(id, None, cx);
-            });
-        })
-        .on_click(move |_, _, cx| tell(&select, cx, move |shell, cx| shell.select(id, cx)))
-        .child(
-            div()
-                .w_full()
-                .h(px(thumb))
-                .flex()
-                .items_center()
-                .justify_center()
-                .child(
-                    kit::display_thumb(id, frame, fit, theme, theme.card, super::TILE_RADIUS, |d| {
-                        d.child(pointer::layer(id, pointer, size, theme.accent))
+    let picture = kit::display_thumb(id, frame, fit, theme, theme.card, super::TILE_RADIUS, |d| {
+        d.child(pointer::layer(id, pointer, size, theme.accent))
                         .when_some(remind, |d, remind| {
                             d.child(reminder(remind, size, fit, theme, shell))
                         })
@@ -175,25 +129,47 @@ pub(super) fn tile(
                             access.filter(|_| remind.is_none() && wait == Wait::None),
                             |d, access| d.child(access_pill(id, access, theme, revoke)),
                         )
-                    })
-                        // Hover and "currently open" both show as a ring.
-                        .child(
-                            div()
-                                .absolute()
-                                .inset_0()
-                                .rounded(px(super::TILE_RADIUS))
-                                .border(px(if ringed { 2. } else { 0. }))
-                                .border_color(ring)
-                                .when(!ringed, |ring| {
-                                    ring.group_hover(group.clone(), |s| {
-                                        s.border(px(1.5)).border_color(theme.label.opacity(0.55))
-                                    })
-                                }),
-                        )
-                        .child(close_button(id, &group, dismiss)),
-                ),
-        )
-        .child(label_row(recording, label, group, status_line, theme))
+    });
+    let badge = recording.then(|| {
+        div()
+            .id("recording-dot")
+            .flex_none()
+            .size(px(6.))
+            .rounded_full()
+            .bg(theme.red)
+            .tooltip(|_, cx| kit::hint(t("Recording", "录制中"), cx))
+            .into_any_element()
+    });
+    let description = if recording {
+        tf!("{label}, Recording, {}", "{label}，录制中，{}", status.long)
+    } else {
+        tf!("{label}, {}", "{label}，{}", status.long)
+    };
+    let text = format!("{label}\n{}", status.long);
+    agent_screen_ui::peek::tile(
+        agent_screen_ui::peek::Tile {
+            id: u64::from(id),
+            label,
+            status: status_line,
+            badge,
+            active,
+            focused,
+            width,
+        },
+        theme,
+        picture,
+        Some(close_button(id, &group, dismiss).into_any_element()),
+        move |_, cx| tell(&select, cx, move |shell, cx| shell.select(id, cx)),
+    )
+    .aria_label(description)
+    .tooltip(move |_, cx| kit::hint(text.clone(), cx))
+    .tooltip_show_delay(crate::ui::shell::TILE_HINT_DELAY)
+    .on_mouse_down(MouseButton::Right, move |_, _, cx| {
+        cx.stop_propagation();
+        tell(&menu_shell, cx, move |shell, cx| {
+            shell.display_menu(id, None, cx);
+        });
+    })
 }
 
 fn close_button(
@@ -241,59 +217,6 @@ fn close_button(
                                                 .text_color(gpui::white()),
                                         ),
                                 )
-}
-
-fn label_row(
-    recording: bool,
-    label: String,
-    group: String,
-    status_line: gpui::AnyElement,
-    theme: &Theme,
-) -> gpui::Div {
-    div()
-        .h(px(LABEL_HEIGHT))
-        .flex()
-        .flex_col()
-        .justify_center()
-        .items_center()
-        .gap(px(1.))
-        .child(
-            div()
-                        .max_w_full()
-                        .flex()
-                        .items_center()
-                        .gap(px(4.))
-                        // Being recorded: a red dot, as in the Viewer, named
-                        // in its tooltip and the tile's label.
-                        .when(recording, |d| {
-                            d.child(
-                                div()
-                                    .id("recording-dot")
-                                    .flex_none()
-                                    .size(px(6.))
-                                    .rounded_full()
-                                    .bg(theme.red)
-                                    .tooltip(|_, cx| kit::hint(t("Recording", "录制中"), cx)),
-                            )
-                        })
-                        .child(
-                            div()
-                                .min_w_0()
-                                .truncate()
-                                .text_size(px(11.))
-                                .font_weight(gpui::FontWeight::MEDIUM)
-                                .text_color(theme.secondary)
-                                .group_hover(group, |s| s.text_color(theme.label))
-                                .child(label),
-                        ),
-        )
-        .child(
-            div()
-                .max_w_full()
-                .flex()
-                .justify_center()
-                .child(status_line),
-        )
 }
 
 /// What stands where display `id`'s picture goes until a frame comes, or

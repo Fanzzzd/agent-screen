@@ -1,17 +1,18 @@
 //! The display Viewer's header and its buttons.
 
 use super::display::recording_badge;
-use super::{HEADER, LET_CONTINUE, MENU_BUTTONS};
+use super::{LET_CONTINUE, MENU_BUTTONS};
 use crate::i18n::t;
 use crate::model::DisplayId;
-use crate::ui::kit::{ButtonSize, Fill};
 use crate::ui::shell::{Shell, tell};
 use crate::ui::status::{Kind, Wait};
 use crate::ui::theme::Theme;
+use agent_screen_ui::transfer::Direction;
+use agent_screen_ui::viewer::{self, Action, Mode};
+pub(super) use agent_screen_ui::viewer::{button, icon_button};
 use gpui::{
-    App, Bounds, Hsla, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, Role,
-    SharedString, StatefulInteractiveElement, Styled, WeakEntity, canvas, div,
-    prelude::FluentBuilder, px, svg,
+    Bounds, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
+    StatefulInteractiveElement, Styled, WeakEntity, canvas, prelude::FluentBuilder,
 };
 use std::cell::Cell;
 
@@ -24,33 +25,6 @@ pub(super) struct HeaderParts<'a> {
     pub(super) kind: Kind,
     pub(super) waiting: Wait,
     pub(super) agent: &'a str,
-}
-
-/// The primary button for `kind`: its title, icon and tint.
-fn primary_button(
-    kind: Kind,
-    agent: &str,
-    theme: &Theme,
-) -> Option<(String, Option<&'static str>, Option<Hsla>)> {
-    match kind {
-        Kind::Manual => None,
-        Kind::Agent => Some((t("Take Over", "接手操作").to_string(), None, None)),
-        Kind::Help => Some((
-            t("Take Over", "接手操作").to_string(),
-            Some("icons/hand.svg"),
-            Some(theme.orange),
-        )),
-        Kind::Takeover => Some((
-            tf!("Let {agent} Continue", "让 {agent} 继续"),
-            Some("icons/play.svg"),
-            Some(theme.accent),
-        )),
-        Kind::Review | Kind::Disconnected => Some((
-            t("Review Windows…", "查看窗口…").to_string(),
-            None,
-            Some(theme.accent),
-        )),
-    }
 }
 
 /// The buttons that answer what the agent waits for: the user leaving an
@@ -167,100 +141,64 @@ pub(super) fn header(
         waiting,
         agent,
     } = parts;
-    let primary = primary_button(kind, agent, theme);
-    let primary_shell = shell.clone();
-    let close_shell = shell.clone();
-    let dismiss_shell = shell.clone();
-    let header = div()
-        .id("header")
-        .h(px(HEADER))
-        .flex_none()
-        .flex()
-        .items_center()
-        .pl(px(16.))
-        .pr(px(12.))
-        .gap(px(8.))
-        // Dragging the header moves the panel.
-        .on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move())
-        .child(
-            div()
-                .flex_1()
-                .min_w(px(120.))
-                .flex()
-                .flex_col()
-                .gap(px(1.))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(8.))
-                        .child(
-                            div()
-                                .min_w_0()
-                                .text_size(px(13.))
-                                .font_weight(gpui::FontWeight::SEMIBOLD)
-                                .text_color(theme.label)
-                                .truncate()
-                                .child(label.to_string()),
-                        )
-                        .when(recording, |d| d.child(recording_badge(theme))),
-                )
-                .child(status),
-        );
-    wait_buttons(header, id, waiting, theme, shell)
-        .when_some(primary, |d, (title, icon, color)| {
-            d.child(button("primary", title, icon, color, theme, move |cx| {
-                tell(&primary_shell, cx, move |shell, cx| shell.primary(id, cx));
-            }))
-        })
-        .child(
-            div()
-                .flex_none()
-                .h(px(ButtonSize::Large.height()))
-                .flex()
-                .rounded(px(ButtonSize::Large.radius()))
-                .overflow_hidden()
-                .bg(theme.control)
-                .child(menu_button(
-                    id,
-                    WindowMenu::Give,
-                    match kind {
-                        Kind::Manual => t("Move Here", "移到这里"),
-                        _ => t("Give", "交给"),
-                    },
-                    // An ended display takes no more windows.
-                    !matches!(kind, Kind::Review | Kind::Disconnected),
-                    theme,
-                    shell,
-                ))
-                .child(div().w(px(1.)).my(px(6.)).bg(theme.secondary.opacity(0.25)))
-                .child(menu_button(
-                    id,
-                    WindowMenu::TakeBack,
-                    t("Take Back", "取回"),
-                    true,
-                    theme,
-                    shell,
-                )),
-        )
-        .child(icon_button(
-            "close-display",
-            "icons/close.svg",
-            t("Close Display…", "关闭显示器…"),
-            theme,
-            move |cx| tell(&dismiss_shell, cx, move |shell, cx| shell.dismiss(id, cx)),
-        ))
-        .child(icon_button(
-            "collapse",
-            "icons/chevron-up.svg",
-            t("Collapse to Menu Bar", "收起到菜单栏"),
-            theme,
-            move |cx| {
-                tell(&close_shell, cx, |shell, cx| {
-                    shell.close_viewer(crate::ui::shell::By::User, cx);
-                });
-            },
-        ))
+    let mode = match kind {
+        Kind::Manual => Mode::Manual,
+        Kind::Agent => Mode::Agent,
+        Kind::Help => Mode::Help,
+        Kind::Takeover => Mode::Takeover,
+        Kind::Review | Kind::Disconnected => Mode::Review,
+    };
+    let owner = shell.clone();
+    let menus = agent_screen_ui::transfer::controls(
+        theme,
+        t,
+        mode,
+        move |direction, cx| {
+            let menu = WindowMenu::from(direction);
+            let below = menu.button();
+            tell(&owner, cx, move |shell, cx| {
+                shell.window_menu(id, menu, below, cx);
+            });
+        },
+        |direction, bounds| {
+            MENU_BUTTONS.with(|b| {
+                let mut all = b.get();
+                all[WindowMenu::from(direction).index()] = Some(bounds);
+                b.set(all);
+            });
+        },
+    );
+    let target = shell.clone();
+    viewer::header(
+        viewer::Header {
+            frame: viewer::Frame::Floating,
+            label,
+            agent,
+            mode,
+            status,
+            badge: recording.then(|| recording_badge(theme).into_any_element()),
+            t,
+        },
+        theme,
+        |header| {
+            wait_buttons(
+                header.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()),
+                id,
+                waiting,
+                theme,
+                shell,
+            )
+        },
+        Some(menus.into_any_element()),
+        move |action, _, cx| {
+            tell(&target, cx, move |shell, cx| match action {
+                Action::Close | Action::Review => shell.dismiss(id, cx),
+                Action::Collapse => shell.close_viewer(crate::ui::shell::By::User, cx),
+                Action::TakeOver | Action::Resume => shell.primary(id, cx),
+                Action::Pause => {}
+            });
+        },
+    )
 }
 
 /// Where the header's "Let the agent continue" button was at the last
@@ -288,133 +226,11 @@ impl WindowMenu {
     }
 }
 
-/// A button that drops `menu`: one half of the Give | Take Back pair.
-pub(super) fn menu_button(
-    id: DisplayId,
-    menu: WindowMenu,
-    title: &'static str,
-    enabled: bool,
-    theme: &Theme,
-    shell: &WeakEntity<Shell>,
-) -> impl IntoElement {
-    let (element_id, icon) = match menu {
-        WindowMenu::Give => ("give", "icons/give.svg"),
-        WindowMenu::TakeBack => ("take-back", "icons/take-back.svg"),
-    };
-    let fg = if enabled {
-        theme.label
-    } else {
-        theme.secondary.opacity(0.6)
-    };
-    let shell = shell.clone();
-    div()
-        .id(element_id)
-        .relative()
-        .role(Role::Button)
-        .aria_label(title)
-        .flex_none()
-        .h(px(ButtonSize::Large.height()))
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .px(px(12.))
-        // GPUI clips children to rectangles, so each half rounds its own
-        // outer side for the hover to match the capsule.
-        .map(|d| match menu {
-            WindowMenu::Give => d.rounded_l(px(ButtonSize::Large.radius())),
-            WindowMenu::TakeBack => d.rounded_r(px(ButtonSize::Large.radius())),
-        })
-        .text_size(px(13.))
-        .font_weight(gpui::FontWeight::NORMAL)
-        .text_color(fg)
-        .when(enabled, |d| {
-            d.hover(|s| s.bg(theme.control_hover))
-                .active(|s| s.opacity(0.7))
-                .on_click(move |_, _, cx| {
-                    let below = menu.button();
-                    tell(&shell, cx, move |shell, cx| {
-                        shell.window_menu(id, menu, below, cx);
-                    });
-                })
-        })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .child(svg().path(icon).flex_none().size(px(14.)).text_color(fg))
-        .child(title)
-        .child(
-            canvas(
-                move |bounds, _, _| {
-                    MENU_BUTTONS.with(|b| {
-                        let mut all = b.get();
-                        all[menu.index()] = Some(bounds);
-                        b.set(all);
-                    });
-                },
-                |_, (), _, _| {},
-            )
-            .absolute()
-            .top_0()
-            .left_0()
-            .size_full(),
-        )
-}
-
-/// A capsule button. `prominent` fills it with that color.
-pub(super) fn button(
-    id: &'static str,
-    title: String,
-    icon: Option<&'static str>,
-    prominent: Option<Hsla>,
-    theme: &Theme,
-    action: impl Fn(&mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    let Fill { bg, hover, fg } = Fill::prominent(prominent, theme);
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(SharedString::from(title.clone()))
-        .flex_none()
-        // A long agent name truncates instead of squeezing the title.
-        .max_w(px(220.))
-        .map(|d| ButtonSize::Large.style(d))
-        .flex()
-        .items_center()
-        .gap(px(5.))
-        .bg(bg)
-        .hover(move |s| s.bg(hover))
-        .active(|s| s.opacity(0.7))
-        .when(icon.is_some(), |d| d.font_weight(gpui::FontWeight::MEDIUM))
-        .text_color(fg)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| action(cx))
-        .when_some(icon, |d, path| {
-            d.child(svg().path(path).flex_none().size(px(13.)).text_color(fg))
-        })
-        .child(div().min_w_0().truncate().child(title))
-}
-
-pub(super) fn icon_button(
-    id: &'static str,
-    icon: &'static str,
-    hint: &'static str,
-    theme: &Theme,
-    action: impl Fn(&mut App) + 'static,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .role(Role::Button)
-        .aria_label(hint)
-        .tooltip(move |_, cx| crate::ui::shell::hint(hint, cx))
-        .tooltip_show_delay(crate::ui::shell::HINT_DELAY)
-        .flex_none()
-        .size(px(ButtonSize::Large.height()))
-        .flex()
-        .items_center()
-        .justify_center()
-        .rounded_full()
-        .bg(theme.control)
-        .hover(|s| s.bg(theme.control_hover))
-        .active(|s| s.opacity(0.7))
-        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-        .on_click(move |_, _, cx| action(cx))
-        .child(svg().path(icon).size(px(14.)).text_color(theme.label))
+impl From<Direction> for WindowMenu {
+    fn from(value: Direction) -> Self {
+        match value {
+            Direction::Give => Self::Give,
+            Direction::TakeBack => Self::TakeBack,
+        }
+    }
 }

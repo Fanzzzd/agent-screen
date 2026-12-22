@@ -183,6 +183,10 @@ fn run_ui(tab: Option<&str>) -> u8 {
         }
         None => UiTab::Peek,
     };
+    #[cfg(windows)]
+    if tab.is_none() && crate::win::window_style::present_existing() {
+        return 0;
+    }
     tracing_subscriber::fmt()
         .with_writer(std::io::stderr)
         .try_init()

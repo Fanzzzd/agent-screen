@@ -203,9 +203,9 @@ plutil -lint "$app/Contents/Info.plist"
 # After editing the .icon, rebuild Assets.car with:
 #   xcrun actool resources/AppIcon.icon --compile <dir> --platform macosx \
 #     --minimum-deployment-target 15.0 --app-icon AppIcon --output-partial-info-plist <dir>/p.plist
-# and the Settings window's flat copy, assets/app-icon.png, from AppIcon.icns:
+# and the shared desktop icon from AppIcon.icns:
 #   iconutil -c iconset resources/AppIcon.icns -o <dir>/i.iconset
-#   cp <dir>/i.iconset/icon_128x128@2x.png assets/app-icon.png
+#   cp <dir>/i.iconset/icon_128x128@2x.png ../../crates/ui/assets/app-icon.png
 cp resources/AppIcon.icns "$app/Contents/Resources/AppIcon.icns"
 cp resources/Assets.car "$app/Contents/Resources/Assets.car"
 # The on-device scrcpy server streams Android phones as H.264 and takes

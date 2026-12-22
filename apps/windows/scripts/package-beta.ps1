@@ -57,6 +57,7 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $stageDir "scripts") -Force | Out-Null
 
     Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir "agent-screen-windows.exe")
+    Copy-Item -LiteralPath "apps/windows/scripts/install-shortcut.ps1" -Destination (Join-Path $stageDir "scripts/install-shortcut.ps1")
     Copy-Item -LiteralPath "apps/windows/scripts/install-sudovda.ps1" -Destination (Join-Path $stageDir "scripts/install-sudovda.ps1")
     Copy-Item -LiteralPath "apps/windows/scripts/uninstall-sudovda.ps1" -Destination (Join-Path $stageDir "scripts/uninstall-sudovda.ps1")
     Copy-Item -LiteralPath "docs/windows-beta.md" -Destination (Join-Path $stageDir "WINDOWS_BETA.md")

@@ -9,7 +9,7 @@
 use super::i18n::t;
 use crate::core::ui_api::UiDisplaySnapshot;
 use agent_screen_model::model::DisplayId;
-use agent_screen_ui::{Panel, theme_for_appearance};
+use agent_screen_ui::{elevation, theme_for_appearance};
 use gpui::layer_shell::{Anchor, KeyboardInteractivity, Layer, LayerShellOptions};
 use gpui::{
     App, AppContext as _, Context, FontWeight, InteractiveElement as _, IntoElement, MouseButton,
@@ -73,17 +73,17 @@ impl Render for PeekOverlay {
                 theme.asking_card,
                 theme.asking_border,
                 theme.orange,
-                "icons/alert.svg",
+                Some("icons/alert.svg"),
             )
         } else if in_takeover {
-            (theme.card, theme.green, theme.green, "icons/hand.svg")
-        } else {
             (
                 theme.card,
-                theme.card_border,
                 theme.accent,
-                "icons/display.svg",
+                theme.accent,
+                Some("icons/hand.svg"),
             )
+        } else {
+            (theme.card, theme.card_border, theme.accent, None)
         };
 
         let heading = if count == 1 {
@@ -92,15 +92,15 @@ impl Render for PeekOverlay {
             format!("{} ({count})", primary.label)
         };
         let subtitle = if let Some(ref reason) = primary.help_reason {
-            reason.clone()
+            reason.lines().next().unwrap_or_default().to_owned()
         } else if in_takeover {
             t(
                 "You are in control · Click to open",
-                "已接管 · 点击打开视图",
+                "已接管 · 点击打开 Viewer",
             )
             .to_string()
         } else {
-            t("Agent working · Click to watch", "Agent 运行中 · 点击查看").to_string()
+            t("Agent working · Open Peek", "Agent 运行中 · 打开 Peek").to_string()
         };
 
         let tx = self.on_open_viewer.clone();
@@ -119,15 +119,15 @@ impl Render for PeekOverlay {
                 .hover(move |s| s.bg(hover_bg))
                 .border_1()
                 .border_color(border)
-                .shadow(Panel::Floating.shadows())
+                .shadow(elevation::card())
                 .flex()
                 .items_center()
                 .gap(px(10.0))
                 .cursor_pointer()
                 .on_mouse_down(MouseButton::Left, move |_, _, _| {
-                    tx.send(Some(target_id)).ok();
+                    tx.send((has_help || in_takeover).then_some(target_id)).ok();
                 })
-                .child(
+                .child(if let Some(icon_path) = icon_path {
                     div()
                         .flex_none()
                         .size(px(28.0))
@@ -141,8 +141,14 @@ impl Render for PeekOverlay {
                                 .path(icon_path)
                                 .size(px(15.0))
                                 .text_color(accent_color),
-                        ),
-                )
+                        )
+                        .into_any_element()
+                } else {
+                    gpui::img(agent_screen_ui::app_icon())
+                        .size(px(28.0))
+                        .flex_none()
+                        .into_any_element()
+                })
                 .child(
                     div()
                         .flex_1()
@@ -201,7 +207,11 @@ pub(super) fn open_layer_shell_overlay(
         app_id: Some("agent-screen-peek".into()),
         ..Default::default()
     };
-    cx.open_window(options, |_window, cx| {
-        cx.new(|_| PeekOverlay::new(displays, on_open_viewer))
+    cx.open_window(options, |window, cx| {
+        cx.new(|cx| {
+            cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+                .detach();
+            PeekOverlay::new(displays, on_open_viewer)
+        })
     })
 }

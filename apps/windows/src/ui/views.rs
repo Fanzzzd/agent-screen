@@ -6,8 +6,8 @@ use super::kit::{
     BadgeTone, ButtonSize, ButtonTone, Theme, button, dot, empty_state, icon, notice_banner,
     status_badge,
 };
-use super::popup::render_approval_row;
-use super::state::{UiAction, UiTab, WindowsUiState, active_displays_summary, autonomy_mode_label};
+use super::popup::{queue_actions, render_approval_row};
+use super::state::{UiAction, UiTab, WindowsUiState, autonomy_mode_label};
 use crate::core::WindowsCore;
 use crate::i18n::t;
 use crate::tf;
@@ -24,9 +24,12 @@ const SIDEBAR_WIDTH: f32 = 204.;
 
 /// Main GPUI desktop window holding the navigation rail and active view pane.
 pub struct WindowsShellView {
-    core: Arc<WindowsCore>,
+    pub(super) core: Arc<WindowsCore>,
+    pub(super) picker: Option<super::picker::Picker>,
+    panel: Option<super::panel::Panel>,
     pub(crate) state: WindowsUiState,
     focus_handle: FocusHandle,
+    pub(super) closing: Option<u64>,
 }
 
 impl Focusable for WindowsShellView {
@@ -42,12 +45,22 @@ impl WindowsShellView {
             core,
             state,
             focus_handle: cx.focus_handle(),
+            closing: None,
+            picker: None,
+            panel: None,
         }
     }
 
     pub fn sync_from_core(&mut self, cx: &mut Context<Self>) {
         let evicted = self.state.sync(&self.core);
         drop_evicted_images(evicted, cx);
+        if self
+            .picker
+            .as_ref()
+            .is_some_and(|picker| Some(picker.id) != self.state.selected_display)
+        {
+            self.picker = None;
+        }
         cx.notify();
     }
 
@@ -66,6 +79,8 @@ impl WindowsShellView {
     }
 
     pub fn trigger(&mut self, action: UiAction, cx: &mut Context<Self>) {
+        self.closing = None;
+        self.picker = None;
         let evicted = self.state.apply_action(&self.core, action);
         drop_evicted_images(evicted, cx);
         cx.notify();
@@ -84,15 +99,9 @@ impl WindowsShellView {
             .items_center()
             .gap(px(9.))
             .child(
-                div()
+                gpui::img(agent_screen_ui::app_icon())
                     .flex_none()
-                    .size(px(28.))
-                    .rounded(px(8.))
-                    .bg(theme.accent)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .child(icon("icons/display.svg", 16., Theme::on_solid())),
+                    .size(px(36.)),
             )
             .child(
                 div()
@@ -106,7 +115,7 @@ impl WindowsShellView {
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(theme.label)
                             .truncate()
-                            .child("Agent Screen"),
+                            .child(agent_screen_ui::APP_NAME),
                     )
                     .child(
                         div()
@@ -217,7 +226,7 @@ impl WindowsShellView {
                 "tab-peek",
                 UiTab::Peek,
                 "icons/tiles.svg",
-                t("Peek", "预览"),
+                t("Peek", "Peek"),
                 (display_count > 0).then(|| {
                     div()
                         .flex_none()
@@ -241,8 +250,8 @@ impl WindowsShellView {
                 "tab-viewer",
                 UiTab::Viewer,
                 "icons/display.svg",
-                t("Viewer", "视图"),
-                any_takeover.then(|| dot(7., theme.green).into_any_element()),
+                t("Viewer", "Viewer"),
+                any_takeover.then(|| dot(7., theme.accent).into_any_element()),
                 theme,
                 cx,
             ))
@@ -373,26 +382,7 @@ impl WindowsShellView {
     fn render_topbar(&self, theme: &Theme) -> Div {
         let diag = &self.state.snapshot.diagnostics;
         let (title, subtitle) = match self.state.tab {
-            UiTab::Peek => (
-                t("Peek", "预览").to_owned(),
-                active_displays_summary(self.state.snapshot.displays.len()),
-            ),
-            UiTab::Viewer => {
-                let sub = self.state.active_display().map_or_else(
-                    || t("Select an active virtual display", "请选择一个虚拟显示器").to_owned(),
-                    |d| {
-                        tf!(
-                            "Display #{} · {}×{} @ {}Hz",
-                            "显示器 #{} · {}×{} @ {}Hz",
-                            d.display_id,
-                            d.width,
-                            d.height,
-                            d.refresh_hz
-                        )
-                    },
-                );
-                (t("Viewer", "视图").to_owned(), sub)
-            }
+            UiTab::Peek | UiTab::Viewer => return div(),
             UiTab::Approvals => {
                 let count = self.state.queue().pending.len();
                 let sub = if count == 0 {
@@ -449,6 +439,7 @@ impl WindowsShellView {
                     .flex()
                     .flex_col()
                     .gap(px(2.))
+                    .window_control_area(gpui::WindowControlArea::Drag)
                     .child(
                         div()
                             .text_size(px(16.))
@@ -466,6 +457,7 @@ impl WindowsShellView {
                     ),
             )
             .child(driver_badge)
+            .child(super::panel::hide_button(theme))
     }
 
     fn render_approvals_empty(grant_open: bool, theme: &Theme, cx: &mut Context<Self>) -> Div {
@@ -525,8 +517,7 @@ impl WindowsShellView {
 
         let approval = queue.approval;
         let reviewed_ids: Vec<u64> = queue.pending.iter().map(|i| i.request_id).collect();
-        let allow_ids = reviewed_ids.clone();
-        let decline_ids = reviewed_ids;
+        let view = cx.weak_entity();
 
         let mut card = div()
             .p(px(16.))
@@ -581,40 +572,12 @@ impl WindowsShellView {
                 .flex()
                 .items_center()
                 .gap(px(8.))
-                .child(button(
-                    "approvals-allow",
-                    t("Allow", "允许"),
-                    Some("icons/check.svg"),
-                    ButtonTone::Green,
-                    ButtonSize::Regular,
-                    theme,
-                    cx.listener(move |this, _, _, cx| {
-                        this.trigger(
-                            UiAction::ApproveInputQueue {
-                                approval,
-                                reviewed_ids: allow_ids.clone(),
-                            },
-                            cx,
-                        );
-                    }),
-                ))
-                .child(button(
-                    "approvals-decline",
-                    t("Not Now", "暂不批准"),
-                    None,
-                    ButtonTone::Plain,
-                    ButtonSize::Regular,
-                    theme,
-                    cx.listener(move |this, _, _, cx| {
-                        this.trigger(
-                            UiAction::DeclineInputQueue {
-                                approval,
-                                reviewed_ids: decline_ids.clone(),
-                            },
-                            cx,
-                        );
-                    }),
-                ))
+                .child(
+                    queue_actions(approval, reviewed_ids, theme, move |action, cx| {
+                        view.update(cx, |this, cx| this.trigger(action, cx)).ok();
+                    })
+                    .flex_1(),
+                )
                 .child(div().ml_auto().child(button(
                     "approvals-interrupt",
                     t("Interrupt Loan", "中断借用"),
@@ -704,6 +667,21 @@ impl WindowsShellView {
             );
         }
 
+        let queue = self.state.queue();
+        if matches!(self.state.tab, UiTab::Peek | UiTab::Viewer)
+            && (queue.mode != Mode::Ask || queue.grant_open)
+        {
+            has_alerts = true;
+            alerts = alerts.child(div().flex().justify_end().pr(px(12.)).child(button(
+                "stop-autonomy",
+                t("Stop Autonomy", "停止自动模式"),
+                Some("icons/stop.svg"),
+                ButtonTone::Stop,
+                ButtonSize::Regular,
+                theme,
+                cx.listener(|this, _, _, cx| this.trigger(UiAction::StopAutonomy, cx)),
+            )));
+        }
         has_alerts.then_some(alerts)
     }
 }
@@ -713,40 +691,44 @@ impl Render for WindowsShellView {
         let theme = resolve_theme(window);
         let alerts = self.render_alert_strip(&theme, cx);
 
-        let content_area: AnyElement = if self.state.tab == UiTab::Viewer {
-            let mut body = div()
-                .flex_1()
-                .min_h_0()
-                .p(px(18.))
-                .flex()
-                .flex_col()
-                .gap(px(12.));
-            if let Some(strip) = alerts {
-                body = body.child(strip);
-            }
-            body.child(self.render_viewer_tab(&theme, cx))
-                .into_any_element()
-        } else {
-            let mut body = div()
-                .id("shell-scroll-body")
-                .flex_1()
-                .min_h_0()
-                .overflow_y_scroll()
-                .p(px(18.))
-                .flex()
-                .flex_col()
-                .gap(px(14.));
-            if let Some(strip) = alerts {
-                body = body.child(strip);
-            }
-            let pane = match self.state.tab {
-                UiTab::Peek => self.render_peek_tab(&theme, cx),
-                UiTab::Approvals => self.render_approvals_tab(&theme, cx),
-                UiTab::Setup => self.render_setup_tab(&theme, cx),
-                UiTab::Viewer => unreachable!("handled above"),
+        let panel = super::panel::Panel::current(&self.state, alerts.is_some());
+        if self.panel != Some(panel) {
+            self.panel = Some(panel);
+            window.defer(cx, move |window, _| panel.apply(window));
+        }
+        let fullscreen = matches!(self.state.tab, UiTab::Viewer | UiTab::Peek);
+        let content_area: AnyElement =
+            if self.state.tab == UiTab::Viewer && self.state.active_display().is_some() {
+                self.render_viewer_tab(&theme, cx, alerts, window.viewport_size())
+                    .into_any_element()
+            } else if fullscreen {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .children(alerts)
+                    .child(self.render_peek_tab(&theme, cx))
+                    .into_any_element()
+            } else {
+                let mut body = div()
+                    .id("shell-scroll-body")
+                    .flex_1()
+                    .min_h_0()
+                    .overflow_y_scroll()
+                    .p(px(18.))
+                    .flex()
+                    .flex_col()
+                    .gap(px(14.));
+                if let Some(strip) = alerts {
+                    body = body.child(strip);
+                }
+                let pane = match self.state.tab {
+                    UiTab::Peek | UiTab::Viewer => unreachable!("handled above"),
+                    UiTab::Approvals => self.render_approvals_tab(&theme, cx),
+                    UiTab::Setup => self.render_setup_tab(&theme, cx),
+                };
+                body.child(pane).into_any_element()
             };
-            body.child(pane).into_any_element()
-        };
 
         div()
             .track_focus(&self.focus_handle)
@@ -754,6 +736,14 @@ impl Render for WindowsShellView {
             .bg(theme.window_bg())
             .text_color(theme.label)
             .flex()
+            .on_key_down(cx.listener(|this, ev: &gpui::KeyDownEvent, _, cx| {
+                if ev.keystroke.key == "escape"
+                    && (this.picker.take().is_some() || this.closing.take().is_some())
+                {
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }))
             .on_key_down(|ev, window, cx| {
                 let m = &ev.keystroke.modifiers;
                 if ev.keystroke.key == "tab" && !m.control && !m.alt && !m.platform {
@@ -765,7 +755,7 @@ impl Render for WindowsShellView {
                     cx.stop_propagation();
                 }
             })
-            .child(self.render_sidebar(&theme, cx))
+            .when(!fullscreen, |d| d.child(self.render_sidebar(&theme, cx)))
             .child(
                 div()
                     .flex_1()
@@ -773,7 +763,7 @@ impl Render for WindowsShellView {
                     .h_full()
                     .flex()
                     .flex_col()
-                    .child(self.render_topbar(&theme))
+                    .when(!fullscreen, |d| d.child(self.render_topbar(&theme)))
                     .child(content_area),
             )
     }

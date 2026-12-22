@@ -36,6 +36,16 @@ from harness import (
 )
 
 
+def wait_for_viewer_count(sock: Path, expected: int) -> None:
+    deadline = time.monotonic() + 6.0
+    while time.monotonic() < deadline:
+        tree = run_swaymsg(sock, "-t", "get_tree")
+        if len(find_windows_by_app_id(tree, "agent-screen")) == expected:
+            return
+        time.sleep(0.1)
+    fail(f"expected {expected} Viewer window(s) after desktop launch or close")
+
+
 def run_ui_smoke(binary: Path) -> None:
     lavapipe = find_lavapipe_icd()
     if not lavapipe:
@@ -232,6 +242,18 @@ def run_ui_smoke(binary: Path) -> None:
         )
         if "result" not in end_resp:
             fail(f"endDisplay failed: {end_resp}")
+        for attempt in range(2):
+            launch = subprocess.run(
+                [str(binary), "--open-viewer"], env=daemon_env,
+                capture_output=True, text=True, timeout=5,
+            )
+            if launch.returncode:
+                fail(f"desktop launch failed while daemon was running: {launch.stderr}")
+            wait_for_viewer_count(host_sway_sock, 1)
+            if attempt == 0:
+                run_swaymsg(host_sway_sock, '[app_id="agent-screen"] kill')
+                wait_for_viewer_count(host_sway_sock, 0)
+        log("   PASS: Desktop launcher reopened the Viewer without a tray or active display")
         daemon.send_signal(signal.SIGTERM)
         rc = daemon.wait(timeout=10)
         log1 = daemon_log.read_text(errors="replace")

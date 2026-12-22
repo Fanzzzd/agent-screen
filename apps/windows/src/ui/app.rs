@@ -8,8 +8,7 @@ use super::views::WindowsShellView;
 use crate::core::WindowsCore;
 use crate::i18n::t;
 use crate::win::window_style::{
-    PopupStyleError, SystemTrayHandle, TrayEvent, TrayLabels, compute_main_window_rect,
-    compute_popup_rect, primary_work_area,
+    PopupStyleError, SystemTrayHandle, TrayEvent, TrayLabels, compute_popup_rect, primary_work_area,
 };
 use agent_screen_ui::Assets;
 use gpui::{
@@ -27,6 +26,8 @@ const POPUP_HEIGHT: i32 = 296;
 /// Run the GPUI 0.3 desktop shell on the main thread until the user quits or
 /// `shutdown` is cancelled.
 pub fn run_desktop_app(core: Arc<WindowsCore>, shutdown: CancellationToken, initial_tab: UiTab) {
+    #[cfg(windows)]
+    crate::win::window_style::detach_private_console();
     let tray = match SystemTrayHandle::start(&tray_labels()) {
         Ok(handle) => Some(handle),
         Err(err) => {
@@ -40,6 +41,11 @@ pub fn run_desktop_app(core: Arc<WindowsCore>, shutdown: CancellationToken, init
 
     let platform = gpui_platform::current_platform(false);
     let app = gpui::Application::with_platform(platform).with_assets(Assets);
+    let app = if tray.is_some() {
+        app.with_quit_mode(gpui::QuitMode::Explicit)
+    } else {
+        app
+    };
     let shutdown_on_exit = shutdown.clone();
     app.run(move |cx: &mut App| {
         let core_bg = Arc::clone(&core);
@@ -55,11 +61,7 @@ pub fn run_desktop_app(core: Arc<WindowsCore>, shutdown: CancellationToken, init
 
 fn tray_labels() -> TrayLabels {
     TrayLabels {
-        tooltip: t(
-            "Agent Screen · Windows Beta",
-            "Agent Screen · Windows 测试版",
-        )
-        .to_owned(),
+        tooltip: agent_screen_ui::APP_NAME.to_owned(),
         show_panel: t("Show Agent Screen", "打开 Agent Screen").to_owned(),
         setup_diagnostics: t("Setup & Diagnostics", "设置与诊断").to_owned(),
         stop_autonomy: t("Stop Autonomy", "停止自动模式").to_owned(),
@@ -71,7 +73,7 @@ fn tray_labels() -> TrayLabels {
     clippy::cast_precision_loss,
     reason = "desktop window pixel coordinates stay well within f32 exact integer range"
 )]
-fn to_px(value: i32) -> gpui::Pixels {
+pub(super) fn to_px(value: i32) -> gpui::Pixels {
     px(value as f32)
 }
 
@@ -101,20 +103,18 @@ async fn open_main_window(
     initial_tab: UiTab,
     cx: &mut AsyncApp,
 ) -> Option<WindowHandle<WindowsShellView>> {
-    let rect = compute_main_window_rect(resolve_primary_work_area(cx));
+    let work = resolve_primary_work_area(cx);
+    let rect = super::panel::Panel::initial(initial_tab).rect(work);
     let options = WindowOptions {
+        window_background: gpui::WindowBackgroundAppearance::MicaBackdrop,
+        window_min_size: Some(size(px(264.), px(188.))),
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
             point(to_px(rect.x), to_px(rect.y)),
             size(to_px(rect.width), to_px(rect.height)),
         ))),
         titlebar: Some(TitlebarOptions {
-            title: Some(
-                t(
-                    "Agent Screen · Windows Beta",
-                    "Agent Screen · Windows 测试版",
-                )
-                .into(),
-            ),
+            appears_transparent: true,
+            title: Some(agent_screen_ui::APP_NAME.into()),
             ..Default::default()
         }),
         focus: true,
@@ -123,7 +123,13 @@ async fn open_main_window(
     };
     match cx
         .open_window(options, move |window, cx| {
-            let view = cx.new(|cx| WindowsShellView::new(core, initial_tab, cx));
+            #[cfg(windows)]
+            request_panel_corners(window);
+            let view = cx.new(|cx| {
+                cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+                    .detach();
+                WindowsShellView::new(core, initial_tab, cx)
+            });
             let focus = view.read(cx).focus_handle(cx);
             window.focus(&focus, cx);
             view
@@ -138,6 +144,16 @@ async fn open_main_window(
             );
             None
         }
+    }
+}
+
+#[cfg(windows)]
+fn request_panel_corners(window: &gpui::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(win) = handle.as_raw()
+    {
+        crate::win::window_style::request_panel_corners(win.hwnd.get());
     }
 }
 
@@ -223,11 +239,16 @@ async fn handle_tray_events(
     };
     for event in tray_handle.drain_events() {
         match event {
-            TrayEvent::TogglePanel => {
+            TrayEvent::TogglePanel | TrayEvent::Present => {
                 let activated = main_handle.as_ref().is_some_and(|handle| {
                     cx.update(|cx| {
                         handle
-                            .update(cx, |_, window, _| window.activate_window())
+                            .update(cx, |view, window, cx| {
+                                if event == TrayEvent::TogglePanel {
+                                    view.trigger(UiAction::SelectTab(UiTab::Peek), cx);
+                                }
+                                window.activate_window();
+                            })
                             .is_ok()
                     })
                 });
@@ -308,7 +329,7 @@ async fn run_ui_sync_loop(
                 frame_targets = targets;
             }
 
-            let has_pending = !core.ui_snapshot().queue.pending.is_empty();
+            let has_pending = !core.queue_ui_snapshot().pending.is_empty();
             if has_pending {
                 if let Some(popup) = approval_popup.as_ref() {
                     if popup
