@@ -112,7 +112,7 @@ impl Forwarder {
                             match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                                 Ok(job) => job,
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                                    worker.restore_focus(&stopped);
+                                    worker.retry_hand_backs(&stopped);
                                     crate::mac::app_turn::job_done();
                                     continue;
                                 }

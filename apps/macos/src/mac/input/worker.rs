@@ -50,8 +50,8 @@ pub(super) struct Worker {
     /// The user's windows whose key focus keys here took, one per app;
     /// handed back when the keys are done.
     pub(super) restore: Vec<Restore>,
-    /// When a failed hand-back runs again, and what stops the agent's: a
-    /// Takeover since the first try, too.
+    /// When the hand-backs that are `owed` run again, and what stops the
+    /// agent's: a Takeover since the first try, too.
     pub(super) retry: Option<(Instant, AgentStop)>,
     /// The display's windows when keys last went out, to tell one a
     /// shortcut opened since.
