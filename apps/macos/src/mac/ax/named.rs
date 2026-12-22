@@ -71,12 +71,20 @@ impl Named {
         }
     }
 
-    /// For what is left of its action, once its own edit went in and left
-    /// the window titled `title`.
-    pub(crate) fn edited(self, title: Option<&str>) -> Self {
+    /// The element once the app took its action's own edit, for what is left
+    /// of the action. Asks the app, right after the edit.
+    pub(crate) fn edited(&self) -> Self {
+        self.edited_in(&belongs(self.element(), self.window, true))
+    }
+
+    pub(crate) fn edited_in(&self, found: &Belongs) -> Self {
+        let named = self.clone();
+        let Belongs::Here(live) = found else {
+            return named;
+        };
         Self {
-            stamp: self.stamp.edited(title),
-            ..self
+            stamp: named.stamp.edited(live),
+            ..named
         }
     }
 

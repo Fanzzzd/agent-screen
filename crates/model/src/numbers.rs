@@ -262,12 +262,16 @@ impl Stamp {
         Self { own: 1, ..self }
     }
 
-    /// The stamp once its action's own edit went in, which left the window
-    /// titled `title`. An unknown title is no title of the edit's.
+    /// The stamp once the app took its action's own edit, with the element
+    /// as it is right after. A title read any later may be another view's.
+    /// Without a title, or on another element, the one before holds.
     #[must_use]
-    pub fn edited(self, title: Option<&str>) -> Self {
+    pub fn edited(self, now: &Live) -> Self {
+        let title = now.title.as_deref();
+        let own = title
+            .filter(|now_titled| self.face.matches(&now.face) && !self.title.names(now_titled));
         Self {
-            title: title.map_or(self.title, Title::of),
+            title: own.map_or(self.title, Title::of),
             ..self
         }
     }
@@ -486,14 +490,15 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
         seen.compare(live, title)
     }
 
-    /// The agent edited an element, which may have changed the title its
-    /// window shows for the same view.
-    pub fn edited(&mut self, title: Option<&str>) {
-        let Some(title) = title.filter(|now| !self.title.names(now)) else {
-            return;
-        };
-        self.title = Title::of(title);
+    /// An edit is over that left `after` ([`Stamp::edited`]): its view keeps
+    /// its numbers under the title it has there. The numbers of a view that
+    /// came since stay as they are.
+    pub fn edited(&mut self, after: &Stamp) {
         let view = self.clock.view.load(SeqCst);
+        if after.view != view || !Arc::ptr_eq(&after.clock, &self.clock) {
+            return;
+        }
+        self.title = after.title.clone();
         for seen in self.seen.values_mut().filter(|seen| seen.view == view) {
             seen.title = self.title.clone();
         }

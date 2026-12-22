@@ -3,19 +3,18 @@
 use crate::mac::ax;
 use crate::mac::real_input::Outcome;
 use crate::model::{WindowId, WindowTarget};
-use crate::numbers::{self, Live, Sent};
+use crate::numbers::{self, Live, Sent, Stamp};
 use agent_screen_model::input_queue::Plan;
 use std::cell::RefCell;
 
-#[derive(Clone, Debug, Default, PartialEq)]
+#[derive(Clone, Debug, Default)]
 pub(crate) struct Report {
     /// What it sends once any of it goes out.
     pub sent: Option<Sent>,
     /// The window its click landed in.
     pub hit: Option<WindowId>,
-    /// The window whose element it edited, or may have, with the title it
-    /// has after.
-    pub edited: Option<(WindowId, Option<String>)>,
+    /// The window whose element it edited, with what the edit left there.
+    pub edited: Option<(WindowId, Stamp)>,
 }
 
 impl Report {
@@ -61,11 +60,18 @@ impl Reporting {
         report.hit = Some(window);
     }
 
-    /// An element's action is over. One that never reached the app edited
-    /// nothing, so a title that changed names another view.
-    pub(super) fn finish(&self, action: &str, window: WindowTarget, outcome: &Outcome) {
-        if numbers::edits(action) && outcome.receipt().1 {
-            self.0.borrow_mut().edited = Some((window.window_id, ax::window_title(window)));
+    /// An element's action is just over, and `after` asks the app what it
+    /// left. An edit the app didn't confirm may run later or never, so a
+    /// title that changed can be another view's.
+    pub(super) fn finish(
+        &self,
+        action: &str,
+        window: WindowTarget,
+        outcome: &Outcome,
+        after: impl FnOnce() -> ax::Named,
+    ) {
+        if numbers::edits(action) && matches!(outcome, Outcome::Done) {
+            self.0.borrow_mut().edited = Some((window.window_id, after().stamp().clone()));
         }
     }
 
@@ -95,18 +101,19 @@ fn a_click_that_stands_in_for_a_press_is_reported_as_one() {
 }
 
 #[test]
-fn only_an_edit_that_may_have_run_adopts_the_windows_title() {
+fn only_an_edit_the_app_confirmed_adopts_the_windows_title() {
     let edited = |action, outcome| {
         let window = WindowTarget {
             pid: 0,
             window_id: 7,
         };
         let reporting = Reporting::default();
-        reporting.finish(action, window, &outcome);
+        let after = || ax::chat_field(&numbers::Traffic::default()).1;
+        reporting.finish(action, window, &outcome, after);
         reporting.take().edited.map(|(window, _)| window)
     };
     assert_eq!(edited("set_value", Outcome::Done), Some(7));
-    assert_eq!(edited("set_value", Outcome::Stopped("unsure")), Some(7));
+    assert_eq!(edited("set_value", Outcome::Stopped("unsure")), None);
     assert_eq!(edited("set_value", Outcome::Refused("not settable")), None);
     assert_eq!(edited("press", Outcome::Done), None);
 }

@@ -166,7 +166,10 @@ pub(super) fn attempt_insert(gate: &Gate, value: &str) -> InsertAttempt {
     ) {
         None if gate.taken() => return InsertAttempt::StoppedBeforeWrite,
         None | Some(ax::Action::NotTaken) => return InsertAttempt::Refused,
-        Some(ax::Action::Done) => true,
+        Some(ax::Action::Done) => {
+            gate.wrote();
+            true
+        }
         Some(ax::Action::Unsure(_)) => {
             if gate.taken() {
                 return InsertAttempt::Polled(crate::control::values::InsertOutcome::Stopped);

@@ -358,17 +358,49 @@ fn a_number_no_tree_showed_is_unseen() {
 #[test]
 fn an_edit_adopts_the_title_it_caused() {
     let mut numbers = chat();
-    numbers.edited(Some("Alice (draft)"));
+    edit(&mut numbers, "Alice (draft)");
     assert_eq!(stale(&mut numbers, "Alice (draft)"), []);
-    numbers.edited(None);
-    assert_eq!(stale(&mut numbers, "Alice (draft)"), []);
+    assert_eq!(stale(&mut numbers, "Alice"), all(&[MENU], Stale::View));
+}
+
+/// The app takes an edit of the text area, which leaves its window `title`.
+fn edit(numbers: &mut Numbers<usize>, title: &str) {
+    let after = stamp(numbers, INPUT).edited(&live(INPUT, title));
+    numbers.edited(&after);
+}
+
+#[test]
+fn an_edit_names_no_view_that_came_after_it() {
+    // The app shows another chat while the edit settles, unread or read.
+    for read_since in [false, true] {
+        let mut numbers = chat();
+        let after = stamp(&numbers, INPUT).edited(&live(INPUT, "Alice (draft)"));
+        if read_since {
+            read(&mut numbers, "Bob");
+        }
+        numbers.edited(&after);
+        let bob = stale(&mut numbers, "Bob");
+        let expected = if read_since {
+            vec![]
+        } else {
+            all(&[MENU], Stale::View)
+        };
+        assert_eq!(bob, expected);
+        let draft = stale(&mut numbers, "Alice (draft)");
+        assert_eq!(draft, all(&[MENU], Stale::View));
+    }
+    // Nor one of a display's numbers that were given out anew.
+    let after = stamp(&chat(), INPUT).edited(&live(INPUT, "Alice (draft)"));
+    let mut numbers = chat();
+    numbers.edited(&after);
+    assert_eq!(stale(&mut numbers, "Alice"), []);
 }
 
 #[test]
 fn an_edit_revives_no_stale_number() {
     let mut numbers = chat();
     assert_eq!(stale(&mut numbers, "Bob"), all(&[MENU], Stale::View));
-    numbers.edited(Some("Bob (draft)"));
+    edit(&mut numbers, "Bob (draft)");
     assert_eq!(
         stale(&mut numbers, "Bob (draft)"),
         all(&[MENU], Stale::View)
@@ -376,7 +408,7 @@ fn an_edit_revives_no_stale_number() {
     numbers.sent(Sent::Navigate);
     read(&mut numbers, "Bob");
     numbers.sent(Sent::Navigate);
-    numbers.edited(Some("Bob 2"));
+    edit(&mut numbers, "Bob 2");
     assert_eq!(
         stale(&mut numbers, "Bob 2"),
         all(&[SEND, LINK, MENU], Stale::Input)
@@ -498,16 +530,22 @@ fn the_first_title_read_holds_for_an_action_that_waits() {
 fn an_action_goes_on_only_under_the_title_its_own_edit_left() {
     let mut numbers = chat();
     let asked = stamp(&numbers, INPUT);
-    let after = asked.clone().edited(Some("Alice (draft)"));
+    let after = asked.clone().edited(&live(INPUT, "Alice (draft)"));
     assert_eq!(after.check(&live(INPUT, "Alice (draft)")), Ok(()));
     assert_eq!(after.check(&live(INPUT, "Bob")), Err(Stale::View));
     // Another action that waits hears of the edit's title as of any other.
     let retitled = asked.check(&live(INPUT, "Alice (draft)"));
     assert_eq!(retitled, Err(Stale::View));
-    // A title the app didn't give after the edit leaves the one before.
-    let unread = asked.edited(None);
-    assert_eq!(unread.check(&live(INPUT, "Alice")), Ok(()));
-    assert_eq!(unread.check(&live(INPUT, "Bob")), Err(Stale::View));
+    // No title after the edit, or another element's, leaves the one before.
+    let untitled = Live {
+        title: None,
+        ..live(INPUT, "")
+    };
+    for other in [untitled, live(SEND, "Bob")] {
+        let unread = asked.clone().edited(&other);
+        assert_eq!(unread.check(&live(INPUT, "Alice")), Ok(()));
+        assert_eq!(unread.check(&live(INPUT, "Bob")), Err(Stale::View));
+    }
     numbers.sent(Sent::Navigate);
     let navigated = after.check(&live(INPUT, "Alice (draft)"));
     assert_eq!(navigated, Err(Stale::Input));

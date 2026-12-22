@@ -66,7 +66,7 @@ pub(crate) use window::{
     is_minimized_or_fullscreen, is_standard_window, make_main, make_main_if, minimize,
     on_title_bar, set_minimized, set_minimized_if, set_position, set_size, show_app, show_app_if,
     title_bar_element, window_element, window_is_standard, window_of, window_or_sheet,
-    window_title, windows_minimized, windows_minimized_for, windows_quick, windows_quick_status,
+    windows_minimized, windows_minimized_for, windows_quick, windows_quick_status,
 };
 
 use objc2_application_services::AXUIElement;

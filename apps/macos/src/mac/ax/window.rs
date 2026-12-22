@@ -380,11 +380,6 @@ pub(crate) fn belongs(element: &AXUIElement, target: WindowTarget, allow_menu: b
     Belongs::Here(Live { face, title })
 }
 
-/// An edited window's title, for [`crate::numbers::Numbers::edited`].
-pub(crate) fn window_title(target: WindowTarget) -> Option<String> {
-    string_attribute(&*window_or_sheet(target)?, "AXTitle")
-}
-
 /// See [`place_in`].
 type Place = (Result<Face, AXError>, Option<Element>);
 

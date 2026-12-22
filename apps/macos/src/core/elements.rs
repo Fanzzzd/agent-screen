@@ -48,8 +48,8 @@ impl Core {
         if let Some(what) = report.sent.filter(|_| sent) {
             self.note_sent(id, what, report.hit);
         }
-        if let Some((window, title)) = report.edited {
-            self.numbers(id, window).edited(title.as_deref());
+        if let Some((window, after)) = report.edited {
+            self.numbers(id, window).edited(&after);
         }
     }
 

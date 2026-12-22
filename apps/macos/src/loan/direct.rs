@@ -543,7 +543,8 @@ impl Run<'_> {
             self.auth,
             self.report,
         );
-        self.report.finish(action, window, &outcome);
+        self.report
+            .finish(action, window, &outcome, || named.edited());
         outcome
     }
 }

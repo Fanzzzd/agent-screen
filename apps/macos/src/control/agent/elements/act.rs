@@ -167,8 +167,6 @@ pub(in crate::control::agent) async fn act(
             let mut access = AxValues {
                 secure: false,
                 started: Instant::now(),
-                ran: false,
-                left: false,
                 core,
                 element,
                 window,
@@ -179,8 +177,7 @@ pub(in crate::control::agent) async fn act(
                 cx,
             };
             let set = crate::control::values::set_value(&mut access, id, &value).await;
-            let ran = access.ran && !access.left;
-            act.edited(ran, cx).await;
+            act.edited(cx);
             gate.check()?;
             note = set?;
         }
@@ -191,8 +188,7 @@ pub(in crate::control::agent) async fn act(
             // needs no focus and no pasteboard.
             let last_look = gate.clone();
             let attempt = off(cx, move || insert_text::attempt_insert(&last_look, &value)).await;
-            let ran = matches!(attempt, insert_text::InsertAttempt::Polled(_));
-            act.edited(ran, cx).await;
+            act.edited(cx);
             gate.check()?;
             insert_text::insert_verdict(&attempt, gate, id)?;
         }
@@ -247,17 +243,10 @@ impl Act<'_> {
         }
     }
 
-    /// An edit is over, and changed the window's title only if it `ran`, or
-    /// may have: another title otherwise names another view.
-    async fn edited(&self, ran: bool, cx: &mut AsyncApp) {
-        if !ran {
-            return;
-        }
-        let window = self.window;
-        let title = off(cx, move || ax::window_title(window)).await;
+    /// An edit is over.
+    fn edited(&self, cx: &mut AsyncApp) {
         self.core.update(cx, |c, _| {
-            c.numbers(self.id, window.window_id)
-                .edited(title.as_deref());
+            self.gate.settled(c.numbers(self.id, self.window.window_id));
         });
     }
 
@@ -472,11 +461,14 @@ impl Act<'_> {
             if gate.taken() {
                 return None;
             }
-            ax::action_result_if(item.get(), name, || gate.open())
+            let answer = ax::action_result_if(item.get(), name, || gate.open());
+            if answer == Some(ax::Action::Done) {
+                gate.wrote();
+            }
+            answer
         })
         .await;
-        let ran = matches!(answer, Some(ax::Action::Done | ax::Action::Unsure(_)));
-        self.edited(ran, cx).await;
+        self.edited(cx);
         self.written(answer, |_| {
             ControlError::failed(format!(
                 "Accessibility did not confirm {}. The control may not support it, or the app may have acted before its response timed out. Inspect the current value before retrying; no fallback click was sent.",

@@ -166,6 +166,7 @@ mod tests {
             ("Team 🎉", "Team 🚀"),
             ("Team ❤️", "Team ⭐"),
             ("Team 👩\u{200D}💻", "Team 👩💻"),
+            ("می\u{200C}روم", "میروم"),
             ("★", "☆"),
             ("Team ★", "Team ☆"),
             ("Team ★", "Team"),

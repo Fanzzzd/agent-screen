@@ -171,33 +171,34 @@ impl Gate {
         open
     }
 
-    /// The app just took the action's edit: the window's title right after
-    /// it is the edit's own, and any later one another view's. Asks the app.
+    /// The app just took the action's edit, and confirmed it. Asks the app
+    /// for the title that the edit left. One read any later, or after a
+    /// write that may still run, can be another view's.
     pub(in crate::control::agent) fn wrote(&self) {
-        self.wrote_in(&self.found());
+        *self.edited.lock() = Some(self.named.edited());
     }
 
-    fn wrote_in(&self, found: &ax::Belongs) {
-        if let ax::Belongs::Here(live) = found {
-            let named = self.named.clone().edited(live.title.as_deref());
-            *self.edited.lock() = Some(named);
+    /// The edit is over: the numbers of its view keep to the title it left.
+    pub(in crate::control::agent) fn settled<E: Clone + Eq + std::hash::Hash>(
+        &self,
+        numbers: &mut Numbers<E>,
+    ) {
+        if let Some(after) = &*self.edited.lock() {
+            numbers.edited(after.stamp());
         }
     }
 
     /// Whether the edit that went in may be confirmed now: the element
     /// still shows the view it was in right after. Asks the app.
     pub(in crate::control::agent) fn still_edits(&self) -> bool {
-        self.still_edits_in(self.found())
+        let named = &self.named;
+        self.still_edits_in(ax::belongs(named.element(), named.window(), true))
     }
 
     fn still_edits_in(&self, found: ax::Belongs) -> bool {
         let edited = self.edited.lock().clone();
         let named = edited.as_ref().unwrap_or(&self.named);
         named.judge(found).is_ok() && !self.taken()
-    }
-
-    fn found(&self) -> ax::Belongs {
-        ax::belongs(self.named.element(), self.named.window(), true)
     }
 
     pub(in crate::control::agent) fn admit(&self) -> Admit {
@@ -382,28 +383,66 @@ mod tests {
         assert_eq!(other.stamp().still(), Ok(()));
     }
 
+    fn titled(title: &str) -> ax::Belongs {
+        let ax::Belongs::Here(live) = ax::chat_field_here() else {
+            unreachable!()
+        };
+        ax::Belongs::Here(crate::numbers::Live {
+            title: Some(title.into()),
+            ..live
+        })
+    }
+
+    /// The app confirmed the edit, and says `found` right after.
+    fn wrote(gate: &Gate, found: &ax::Belongs) {
+        *gate.edited.lock() = Some(gate.named.edited_in(found));
+    }
+
     #[test]
     fn an_edit_is_confirmed_only_under_the_title_it_left() {
-        let titled = |title: &str| {
-            let ax::Belongs::Here(live) = ax::chat_field_here() else {
-                unreachable!()
-            };
-            ax::Belongs::Here(crate::numbers::Live {
-                title: Some(title.into()),
-                ..live
-            })
-        };
         let (_numbers, gate) = gate(88, "set_value");
         assert!(gate.still_edits_in(titled("Alice")));
         assert!(!gate.still_edits_in(titled("Bob")));
         // The write set the title itself; a chat picked while its value
         // settled sets another.
-        gate.wrote_in(&titled("Alice (draft)"));
+        wrote(&gate, &titled("Alice (draft)"));
         assert!(gate.still_edits_in(titled("Alice (draft)")));
         assert!(!gate.still_edits_in(titled("Bob")));
         assert!(!gate.still_edits_in(ax::Belongs::Unanswered));
-        gate.wrote_in(&ax::Belongs::Unanswered);
+        wrote(&gate, &ax::Belongs::Unanswered);
         assert!(!gate.still_edits_in(titled("Bob")));
+    }
+
+    #[test]
+    fn a_chat_shown_while_an_edit_settles_gets_none_of_its_numbers() {
+        // What the app said right after the write, unless it didn't confirm
+        // the write at all, and the title the numbers then hold for.
+        for (n, (after, title)) in [
+            (Some(titled("Alice")), "Alice"),
+            (Some(titled("Alice (draft)")), "Alice (draft)"),
+            (Some(ax::Belongs::Unanswered), "Alice"),
+            (Some(ax::Belongs::Gone), "Alice"),
+            (None, "Alice"),
+        ]
+        .into_iter()
+        .enumerate()
+        {
+            for (live, still) in [(title, Ok(())), ("Bob", Err(Stale::View))] {
+                let (mut numbers, gate) = gate(89, "set_value");
+                assert!(same_look(&gate));
+                if let Some(after) = &after {
+                    wrote(&gate, after);
+                }
+                // The window shows `live` from here on.
+                gate.settled(&mut numbers);
+                let (number, face) = (gate.named.number(), gate.named.stamp().face().clone());
+                assert_eq!(
+                    numbers.check(number, &face, Some(live)),
+                    still,
+                    "{n} {live}"
+                );
+            }
+        }
     }
 
     #[test]

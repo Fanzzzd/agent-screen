@@ -19,10 +19,6 @@ pub(in crate::control::agent) struct AxValues<'a> {
     /// `role` ran.
     pub(super) secure: bool,
     pub(super) started: Instant,
-    /// Whether any of the edit reached the app, or may have.
-    pub(super) ran: bool,
-    /// Whether the element may show another view since the edit.
-    pub(super) left: bool,
     pub(super) core: &'a Entity<Core>,
     pub(super) element: &'a ax::Element,
     pub(super) window: WindowTarget,
@@ -112,7 +108,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
         let shown = shown.to_owned();
         let gate = self.gate.clone();
         let within = self.bounds;
-        let chosen = off(self.cx, move || {
+        off(self.cx, move || {
             let Some(target) = popup_window(item.get(), fallback) else {
                 return SelectChoice::Unpiped;
             };
@@ -127,9 +123,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
             }
             devtools::choose_option(target, bounds, at, &title, &shown, || !gate.at(at).open())
         })
-        .await;
-        self.ran |= matches!(chosen, SelectChoice::Chosen | SelectChoice::Unknown(_));
-        chosen
+        .await
     }
 
     async fn type_popup(&mut self, keys: &str) -> crate::control::values::Typed {
@@ -153,19 +147,6 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
                 self.gate.admit(),
             )
             .await;
-        self.ran |= match &typed {
-            PopupTyped::Typed => true,
-            PopupTyped::Stopped(done)
-            | PopupTyped::Interrupted(done)
-            | PopupTyped::Regate(done)
-            | PopupTyped::Unbuilt(done)
-            | PopupTyped::Slow(done) => *done > 0,
-            PopupTyped::Gone
-            | PopupTyped::Unfocused
-            | PopupTyped::Spaced
-            | PopupTyped::Busy
-            | PopupTyped::Refused => false,
-        };
         match typed {
             PopupTyped::Typed => Typed::All,
             PopupTyped::Stopped(done) => Typed::Stopped(done),
@@ -211,7 +192,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
         let item = ax::Sendable(self.element.clone());
         let value = value.to_owned();
         let gate = self.gate.clone();
-        let set = off(self.cx, move || {
+        off(self.cx, move || {
             if gate.taken() {
                 return Set::Stopped;
             }
@@ -233,9 +214,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
                 None => Set::Stopped,
             }
         })
-        .await;
-        self.ran |= matches!(set, Set::Sent | Set::Uncertain);
-        set
+        .await
     }
 
     async fn read(&mut self) -> Option<String> {
@@ -289,7 +268,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
         use crate::control::values::Confirm;
         let item = ax::Sendable(self.element.clone());
         let gate = self.gate.clone();
-        let confirm = off(self.cx, move || {
+        off(self.cx, move || {
             if gate.taken() {
                 return Confirm::Stopped;
             }
@@ -303,9 +282,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
                 None => Confirm::OtherView,
             }
         })
-        .await;
-        self.left = confirm == Confirm::OtherView;
-        confirm
+        .await
     }
 
     async fn pause(&mut self, duration: Duration) {
