@@ -292,9 +292,17 @@ async fn shared(target: WindowTarget, cx: &AsyncApp) -> Option<Shared> {
     }
 }
 
+/// What the agent hears about an element that left its app.
+pub(crate) const MENU_ITEM_STALE: &str =
+    "the menu item is no longer available; list the menu again";
+/// What the agent hears when the app doesn't say where an element sits.
+pub(crate) const MENU_UNANSWERED: &str =
+    "the app did not answer Accessibility while reading its menu bar";
+
 /// `act_on_element`'s press or click on an item of the app's own menu bar
 /// while the user may be working in another of its windows (#110): the
 /// command acts on the app's key window, the user's, so it is refused.
+/// So is an element that can't be told from such an item.
 /// An Electron app's item pressed with `real_input` goes through the Input
 /// Queue before this.
 pub(crate) async fn menu_bar_refusal(
@@ -308,11 +316,14 @@ pub(crate) async fn menu_bar_refusal(
     }
     let pid = target.pid;
     let e = ax::Sendable(element.get().clone());
-    let title = off(cx, move || {
+    let place = off(cx, move || {
         let e = e.get();
-        (ax::string_attribute(e, "AXRole").as_deref() == Some("AXMenuItem")
-            && ax::menu_bar_path(e).is_some_and(|(owner, _)| owner == pid))
-        .then(|| beside::label(e))
+        match ax::menu_place(e) {
+            ax::MenuPlace::InBar(owner, _) if owner == pid => Some(Ok(beside::label(e))),
+            ax::MenuPlace::InBar(..) | ax::MenuPlace::Elsewhere => None,
+            ax::MenuPlace::Stale => Some(Err(MENU_ITEM_STALE)),
+            ax::MenuPlace::Unanswered => Some(Err(MENU_UNANSWERED)),
+        }
     })
     .await?;
     let Shared {
@@ -320,6 +331,14 @@ pub(crate) async fn menu_bar_refusal(
         app,
         key_window,
     } = shared(target, cx).await?;
+    let title = match place {
+        Ok(title) => title,
+        Err(why) => {
+            return Some(ControlError::failed(format!(
+                "{lead}, so {action} was not sent: Agent Screen could not rule out that the element is a command of {app}'s menu bar, which would act on {key_window} ({why}). Nothing ran."
+            )));
+        }
+    };
     let electron = if crate::mac::app::is_electron(pid) {
         " For this Electron app, press it with real_input true: once the user allows it, Agent Screen brings your window forward and clicks the item."
     } else {

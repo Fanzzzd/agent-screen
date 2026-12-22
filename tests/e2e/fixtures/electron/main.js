@@ -27,10 +27,27 @@ if (process.env.HARNESS_SINGLE === "1" && !app.requestSingleInstanceLock()) app.
 const slowWindows = (process.env.HARNESS_SLOW_WINDOW || "0").split(",").map(Number);
 const slowWindow = () => (slowWindows.length > 1 ? slowWindows.shift() : slowWindows[0]);
 const menuLog = process.env.HARNESS_MENU_LOG;
+// HARNESS_MENU_REBUILD (ms), with HARNESS_MENU_LOG: the app swaps its
+// menus that long after a window takes focus, and back once none has it,
+// as Figma does. In front, a View menu comes before Go, and in Go another
+// item before Previous view, Late enabled turns on, Early enabled turns
+// off, and Background only goes. Late and Early enabled write "late" and
+// "early accelerator=…".
+const menuRebuild = process.env.HARNESS_MENU_REBUILD;
 if (menuLog) {
   const fs = require("fs");
   const note = (line) => fs.appendFileSync(menuLog, line + "\n");
-  app.whenReady().then(() => {
+  const chosen = (name) => (_item, _window, event) =>
+    note(`${name} accelerator=${event.triggeredByAccelerator}`);
+  const rebuilt = (front) => [
+    ...(front ? [{ label: "Forward view" }] : []),
+    { label: "Previous view", click: chosen("previous") },
+    { type: "separator" },
+    { label: "Late enabled", enabled: front, click: chosen("late") },
+    { label: "Early enabled", enabled: !front, click: chosen("early") },
+    ...(front ? [] : [{ label: "Background only", click: chosen("background") }]),
+  ];
+  const setMenus = (front) =>
     Menu.setApplicationMenu(
       Menu.buildFromTemplate([
         { role: "appMenu" },
@@ -52,7 +69,7 @@ if (menuLog) {
               submenu: [
                 {
                   label: "notes.txt",
-                  click: (_item, _window, event) => note(`recent accelerator=${event.triggeredByAccelerator}`),
+                  click: chosen("recent"),
                 },
                 { label: "todo.txt" },
               ],
@@ -60,18 +77,20 @@ if (menuLog) {
           ],
         },
         { role: "editMenu" },
+        ...(menuRebuild && front ? [{ label: "View", submenu: [{ label: "Zoom" }] }] : []),
         {
           label: "Go",
-          submenu: [
-            {
-              label: "Previous view",
-              click: (_item, _window, event) => note(`previous accelerator=${event.triggeredByAccelerator}`),
-            },
-          ],
+          submenu: menuRebuild
+            ? rebuilt(front)
+            : [{ label: "Previous view", click: chosen("previous") }],
         },
       ]),
     );
-  });
+  app.whenReady().then(() => setMenus(false));
+  if (menuRebuild) {
+    app.on("browser-window-focus", () => setTimeout(() => setMenus(true), Number(menuRebuild)));
+    app.on("browser-window-blur", () => setTimeout(() => setMenus(false), Number(menuRebuild)));
+  }
 }
 
 // HARNESS_IDLE=1 opens no window, as another tool's copy of the bundle

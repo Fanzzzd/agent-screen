@@ -124,6 +124,8 @@ pub struct Request {
     pub expect_secs: Option<u64>,
     /// Peer label this request explicitly deferred behind (`after: <peer>`, #412).
     pub deferred_after: Option<String>,
+    /// Whether its loan sent anything before it ended. None until one ends.
+    pub sent: Option<bool>,
 }
 
 /// Compact read-only queue summary item exposed to every session (`queue: [...]`, #412).

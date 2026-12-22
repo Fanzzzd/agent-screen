@@ -16,6 +16,10 @@
 //! File > Open Recent > notes.txt, one submenu down, allowed, is chosen
 //! the same way: the loan crosses into the submenu and clicks the item.
 //! With `real_input` false, the press goes through accessibility again.
+//! An app that rebuilds its menus as it takes focus, at once or 300 ms
+//! later, still gets the click on the item that was listed. An item it
+//! enables only in front is chosen, and one it removes or disables is
+//! refused with its menu closed. A menu already open stays open.
 //!
 //! Needs an Electron.app: `target/e2e/Electron.app`, or `E2E_ELECTRON`.
 //!
@@ -28,7 +32,7 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     Control, allow_on_your_screen, check, cursor, e2e_main, e2e_println, fixture, json, out, probe,
-    require_electron, run, sleep_ms, start_test_app, stop_test_app,
+    require_electron, run, sleep_ms, start_test_app, stop_test_app, tool,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -51,17 +55,21 @@ fn main() -> ExitCode {
             start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
             let mut pid = None;
             let result = test(&electron, &mut pid);
-            // Only the instance this script started: another script's may run.
-            if let Some(pid) = pid {
-                std::process::Command::new("/bin/kill")
-                    .arg(pid.to_string())
-                    .status()
-                    .ok();
-            }
+            end(&mut pid);
             stop_test_app();
             result
         })
     })
+}
+
+/// End only the instance this script started: another script's may run.
+fn end(pid: &mut Option<i64>) {
+    if let Some(pid) = pid.take() {
+        std::process::Command::new("/bin/kill")
+            .arg(pid.to_string())
+            .status()
+            .ok();
+    }
 }
 
 /// An element's number in a window state's tree.
@@ -111,7 +119,15 @@ fn test(electron: &std::path::Path, pid: &mut Option<i64>) -> Result<()> {
         json!({ "sessionKey": KEY, "title": "Menu press", "width": 1100, "height": 700 }),
     )?;
     let id = display["displayId"].clone();
-    let result = cases(&control, electron, &id, &log, pid);
+    let result = cases(&control, electron, &id, &log, pid).and_then(|()| {
+        for ms in ["0", "300"] {
+            end(pid);
+            let environment = [("HARNESS_MENU_REBUILD", ms)];
+            let harness = Harness::launch(&control, electron, &id, &log, &environment, pid)?;
+            rebuild_cases(&harness, &log, ms)?;
+        }
+        Ok(())
+    });
     control
         .call(
             "inputQueue",
@@ -124,6 +140,185 @@ fn test(electron: &std::path::Path, pid: &mut Option<i64>) -> Result<()> {
     result
 }
 
+/// The Electron fixture's window on the display.
+struct Harness<'a> {
+    control: &'a Control,
+    id: &'a Value,
+    app: String,
+    window: Value,
+}
+
+impl<'a> Harness<'a> {
+    /// `pid` is set as soon as the app runs, for the caller to end it.
+    fn launch(
+        control: &'a Control,
+        electron: &std::path::Path,
+        id: &'a Value,
+        log: &std::path::Path,
+        environment: &[(&str, &str)],
+        pid: &mut Option<i64>,
+    ) -> Result<Self> {
+        let mut env = json!({ "HARNESS_MENU_LOG": log.to_str() });
+        for (name, value) in environment {
+            env[*name] = json!(value);
+        }
+        let launched = control.call(
+            "launchApp",
+            json!({
+                "sessionKey": KEY,
+                "displayId": id,
+                "app": electron.to_str(),
+                "arguments": [fixture("electron").to_str()],
+                "environment": env,
+            }),
+        )?;
+        *pid = launched["pid"].as_i64();
+        Ok(Self {
+            control,
+            id,
+            app: pid.context("no pid")?.to_string(),
+            window: launched["window"]["windowId"].clone(),
+        })
+    }
+
+    fn at(&self, mut params: Value) -> Value {
+        params["sessionKey"] = json!(KEY);
+        params["displayId"] = self.id.clone();
+        params["windowId"] = self.window.clone();
+        params
+    }
+
+    fn state(&self) -> Result<String> {
+        Ok(
+            self.control.call("windowState", self.at(json!({})))?["tree"]
+                .as_str()
+                .unwrap_or_default()
+                .to_string(),
+        )
+    }
+
+    fn status(&self) -> Result<Value> {
+        self.control.call(
+            "inputQueue",
+            json!({ "sessionKey": KEY, "displayId": self.id, "action": "status" }),
+        )
+    }
+
+    /// A menu's items, read from its menu bar title as an agent would; a
+    /// submenu's items are in the same list, indented.
+    fn menu(&self, title: &str) -> Result<String> {
+        let bar = number(&self.state()?, &format!(r#"menubaritem "{title}""#))?;
+        let menu = self.control.call(
+            "elementAction",
+            self.at(json!({ "element": bar, "action": "press" })),
+        )?;
+        Ok(menu["menu"].as_str().unwrap_or_default().to_string())
+    }
+
+    fn item(&self, (title, name): (&str, &str)) -> Result<i64> {
+        number(&self.menu(title)?, &format!(r#"menuitem "{name}""#))
+    }
+
+    /// A press the user answers from the card while the call waits.
+    fn answered(
+        &self,
+        surface: &str,
+        which: (&str, &str),
+        real_input: Option<bool>,
+    ) -> Result<Result<Value>> {
+        let mut params = self.at(json!({ "element": self.item(which)?, "action": "press" }));
+        if let Some(real) = real_input {
+            params["realInput"] = json!(real);
+        }
+        let call = self.control.begin("elementAction", params)?;
+        sleep_ms(800);
+        let asked = self.status()?;
+        self.control.call(
+            "debugShow",
+            json!({ "sessionKey": KEY, "surface": surface, "displayId": self.id }),
+        )?;
+        let reply = call.wait();
+        e2e_println!("asked: {asked}");
+        Ok(reply)
+    }
+
+    /// Wait until the approval ended and the app has its background menus.
+    fn settle(&self) -> Result<()> {
+        for _ in 0..50 {
+            if self.status()?["grantActive"] == false
+                && self.menu("Go")?.contains(r#""Background only""#)
+            {
+                return Ok(());
+            }
+            sleep_ms(100);
+        }
+        anyhow::bail!("the app kept its front menus: {}", self.menu("Go")?)
+    }
+}
+
+/// An app that swaps its menus `ms` after its window takes focus, as Figma
+/// does: every item is listed from the background menus and chosen from the
+/// ones the loan finds.
+fn rebuild_cases(harness: &Harness<'_>, log: &std::path::Path, ms: &str) -> Result<()> {
+    let real = |name: &str| -> Result<(Result<Value>, Vec<String>)> {
+        harness.settle()?;
+        let before = lines(log).len();
+        let reply = harness.answered("input-queue-allow", ("Go", name), Some(true))?;
+        Ok((reply, new_lines(log, before, 500)))
+    };
+    let closed = || -> Result<bool> { Ok(probe(&["openmenus", &harness.app])?.trim().is_empty()) };
+
+    let (reply, got) = real("Previous view")?;
+    check(
+        &format!(
+            "menus rebuilt {ms} ms after focus: an item that moved is chosen once, as a click"
+        ),
+        reply.as_ref().is_ok_and(|r| r["route"] == "real_input")
+            && got == ["previous accelerator=false"],
+        format!("{got:?} {reply:?}"),
+    );
+    // Later than the click, the swap may find the old menu open.
+    if ms != "0" {
+        return Ok(());
+    }
+
+    let (reply, got) = real("Late enabled")?;
+    check(
+        "an item listed as disabled runs with real_input true when the open menu enables it",
+        reply.is_ok() && got == ["late accelerator=false"],
+        format!("{got:?} {reply:?}"),
+    );
+    for (name, why) in [
+        ("Early enabled", "the menu item is disabled"),
+        ("Background only", "no longer in the app's menu bar"),
+    ] {
+        let (reply, got) = real(name)?;
+        check(
+            &format!("{name}, which the app in front can't run, is refused, and its menu closes"),
+            got.is_empty()
+                && reply.as_ref().is_err_and(|e| e.to_string().contains(why))
+                && closed()?,
+            format!("{got:?} {reply:?}"),
+        );
+    }
+
+    harness.settle()?;
+    let opener = std::process::Command::new(tool("probe")?)
+        .args(["openmenu", &harness.app, "Go", "20"])
+        .stdout(std::process::Stdio::piped())
+        .spawn()?;
+    let (reply, got) = real("Previous view")?;
+    let opened = opener.wait_with_output()?;
+    check(
+        "a menu already open stays open for the click on its item",
+        opened.stdout.starts_with(b"opened")
+            && reply.is_ok()
+            && got == ["previous accelerator=false"],
+        format!("{got:?} {reply:?}"),
+    );
+    Ok(())
+}
+
 #[expect(clippy::too_many_lines, reason = "one linear scenario")]
 fn cases(
     control: &Control,
@@ -132,32 +327,12 @@ fn cases(
     log: &std::path::Path,
     pid: &mut Option<i64>,
 ) -> Result<()> {
-    let launched = control.call(
-        "launchApp",
-        json!({
-            "sessionKey": KEY,
-            "displayId": id,
-            "app": electron.to_str(),
-            "arguments": [fixture("electron").to_str()],
-            "environment": { "HARNESS_MENU_LOG": log.to_str() },
-        }),
-    )?;
-    *pid = launched["pid"].as_i64();
-    let app = pid.context("no pid")?.to_string();
-    let window = launched["window"]["windowId"].clone();
-    let at = |params: Value| {
-        let mut params = params;
-        params["sessionKey"] = json!(KEY);
-        params["displayId"] = id.clone();
-        params["windowId"] = window.clone();
-        params
-    };
-    let state = || -> Result<String> {
-        Ok(control.call("windowState", at(json!({})))?["tree"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string())
-    };
+    let harness = Harness::launch(control, electron, id, log, &[], pid)?;
+    let app = harness.app.clone();
+    let window = harness.window.clone();
+    let at = |params: Value| harness.at(params);
+    let state = || harness.state();
+    let status = || harness.status();
     let title = || -> Result<String> {
         let list = control.call("listWindows", json!({ "sessionKey": KEY, "displayId": id }))?;
         Ok(list["windows"]
@@ -167,50 +342,15 @@ fn cases(
             .unwrap_or_default()
             .to_string())
     };
-    let status = || {
-        control.call(
-            "inputQueue",
-            json!({ "sessionKey": KEY, "displayId": id, "action": "status" }),
-        )
-    };
-    // An item's number, read from its menu bar title's list as an agent
-    // would; a submenu's items are in the same list, indented.
-    let item = |(title, name): (&str, &str)| -> Result<i64> {
-        let bar = number(&state()?, &format!(r#"menubaritem "{title}""#))?;
-        let menu = control.call(
-            "elementAction",
-            at(json!({ "element": bar, "action": "press" })),
-        )?;
-        number(
-            menu["menu"].as_str().unwrap_or_default(),
-            &format!(r#"menuitem "{name}""#),
-        )
-    };
     let press = |real_input: Option<bool>| -> Result<Result<Value>> {
-        let element = item(PREVIOUS)?;
+        let element = harness.item(PREVIOUS)?;
         let mut params = at(json!({ "element": element, "action": "press" }));
         if let Some(real) = real_input {
             params["realInput"] = json!(real);
         }
         Ok(control.call("elementAction", params))
     };
-    // A press the user answers from the card while the call waits.
-    let answered = |surface: &str, which: (&str, &str)| -> Result<Result<Value>> {
-        let element = item(which)?;
-        let call = control.begin(
-            "elementAction",
-            at(json!({ "element": element, "action": "press" })),
-        )?;
-        sleep_ms(800);
-        let asked = status()?;
-        control.call(
-            "debugShow",
-            json!({ "sessionKey": KEY, "surface": surface, "displayId": id }),
-        )?;
-        let reply = call.wait();
-        e2e_println!("asked: {asked}");
-        Ok(reply)
-    };
+    let answered = |surface, which| harness.answered(surface, which, None);
 
     // (1) Nothing focused: accessibility, a shortcut, no request.
     let before = lines(log).len();

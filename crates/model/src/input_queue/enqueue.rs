@@ -495,6 +495,7 @@ impl Queue {
                     purpose: None,
                     expect_secs: None,
                     deferred_after: None,
+                    sent: None,
                 },
             );
             return Ok(id);
@@ -532,6 +533,7 @@ impl Queue {
                 purpose: None,
                 expect_secs: None,
                 deferred_after: None,
+                sent: None,
             },
         );
         self.waiting.push_back(id);

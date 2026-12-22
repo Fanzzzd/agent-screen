@@ -3,6 +3,7 @@
 
 use super::*;
 use crate::autonomy::Mode;
+use crate::menu_press::MenuStep;
 use crate::model;
 use std::sync::atomic::Ordering;
 
@@ -208,11 +209,13 @@ fn front(method: FrontMethod, params: Value, pid: i32, app: &str) -> Front {
 }
 
 fn menu_item(pid: i32, app: &str) -> Plan {
+    let steps = ["Go", "Previous view"]
+        .map(|title| MenuStep::new(vec![title.into()], 0).expect("a titled item"));
     Plan::MenuItem(MenuItem {
         target: WindowTarget { pid, window_id: 7 },
         area: Rect::new(0.0, 0.0, 800.0, 600.0),
         app: app.into(),
-        path: vec![(3, "Go".into()), (0, "Previous view".into())],
+        path: MenuPath::new(false, steps.into()).expect("a title and an item"),
     })
 }
 

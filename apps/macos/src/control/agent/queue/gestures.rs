@@ -22,6 +22,7 @@ use crate::core::Core;
 use crate::mac::input::Button;
 use crate::mac::{app, cg, windows};
 use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowTarget, shot_scale};
+use agent_screen_model::menu_press::MenuPath;
 use agent_screen_model::open_menu::{AIM_GONE, AIM_GONE_AFTER_PRESS};
 use agent_screen_model::real_click;
 use gpui::{AsyncApp, Entity};
@@ -471,16 +472,9 @@ fn held_popup_note(named: &str) -> String {
 }
 
 /// The Input Queue's token for a real click on a menu item: the same press
-/// made again finds its request.
-pub(in crate::control::agent) fn menu_operation(
-    target: WindowTarget,
-    path: &[(usize, String)],
-) -> String {
-    let path: Vec<String> = path
-        .iter()
-        .map(|(index, title)| format!("{index}={title}"))
-        .collect();
-    format!("menu:{}:{}", target.window_id, path.join("/"))
+/// made again finds its request, even after the app rebuilt its menus.
+pub(in crate::control::agent) fn menu_operation(target: WindowTarget, path: &MenuPath) -> String {
+    format!("menu:{}:{}", target.window_id, path.token())
 }
 
 /// Choose an item of an Electron app's menu bar with a real click, once the
@@ -493,7 +487,7 @@ pub(in crate::control::agent) async fn queued_menu_press(
     id: DisplayId,
     p: &Args<'_>,
     target: WindowTarget,
-    path: Vec<(usize, String)>,
+    path: MenuPath,
     cx: &mut AsyncApp,
 ) -> Reply {
     let (purpose, expect_secs) = super::super::wire::turn_intent_arg(p)?;
@@ -501,15 +495,15 @@ pub(in crate::control::agent) async fn queued_menu_press(
     let app = off(cx, move || app::name(target.pid))
         .await
         .unwrap_or_else(|| "the app".into());
+    let label = path.label();
+    let reason = format!("Choose {label} in {app} with a click on its menu");
+    let operation = menu_operation(target, &path);
     let item = agent_screen_model::input_queue::MenuItem {
         target,
         area,
-        app: app.clone(),
+        app,
         path,
     };
-    let label = agent_screen_model::menu_press::label(&item.titles());
-    let reason = format!("Choose {label} in {app} with a click on its menu");
-    let operation = menu_operation(target, &item.path);
     let owner = core
         .read_with(cx, |c, _| c.input_queue.owner(id, connection))
         .map_err(ControlError::invalid)?;
@@ -561,8 +555,13 @@ pub(in crate::control::agent) async fn queued_menu_press(
             "note": format!("Chose {label} with a real click on the display's menu bar, as the user allowed. Electron saw a click, not a shortcut."),
         }));
     }
+    let sent = if r["sent"] == true {
+        "No key was sent, and any menu it opened was told to close."
+    } else {
+        "Nothing was clicked and no key was sent."
+    };
     Err(ControlError::failed(format!(
-        "Choosing {label} with the user's pointer stopped ({}{}). No key was sent and any menu it opened was closed. Take a screenshot before retrying. Input queue status: {state}",
+        "Choosing {label} with the user's pointer stopped ({}{}). {sent} Take a screenshot before retrying. Input queue status: {state}",
         r["stopReason"].as_str().unwrap_or("stopped"),
         r["failure"]
             .as_str()

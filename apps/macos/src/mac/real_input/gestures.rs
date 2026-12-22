@@ -486,6 +486,12 @@ pub(super) struct Abort<'a> {
     pub(super) can_post_to_target: &'a dyn Fn() -> bool,
 }
 
+/// Why a menu click stopped, and whether its button had gone down.
+pub(super) struct Halt {
+    pub(super) why: &'static str,
+    pub(super) pressed: bool,
+}
+
 /// One click at `at`. The button goes up however this ends: at `at` when
 /// the point is still allowed after the hold, else as `abort` says.
 pub(super) fn click(
@@ -493,10 +499,16 @@ pub(super) fn click(
     at: (f64, f64),
     allowed: &dyn Fn((f64, f64)) -> Result<(), &'static str>,
     abort: &Abort,
-) -> Result<(), &'static str> {
-    allowed(at)?;
+) -> Result<(), Halt> {
+    let unpressed = |why| Halt {
+        why,
+        pressed: false,
+    };
+    allowed(at).map_err(unpressed)?;
     let Some(up) = poster.event(CGEventType::LeftMouseUp, at) else {
-        return Err("the release event could not be created before pressing");
+        return Err(unpressed(
+            "the release event could not be created before pressing",
+        ));
     };
     let mut release = Release {
         event: up,
@@ -505,7 +517,7 @@ pub(super) fn click(
         button: LEFT,
     };
     if let Err(err) = poster.post_gated(CGEventType::LeftMouseDown, at) {
-        return Err(err.reason("the press could not be created"));
+        return Err(unpressed(err.reason("the press could not be created")));
     }
     release.pressed = true;
     thread::sleep(Duration::from_millis(50));
@@ -534,7 +546,10 @@ pub(super) fn click(
             );
         }
         drop(release);
-        return Err(stopped);
+        return Err(Halt {
+            why: stopped,
+            pressed: true,
+        });
     }
     drop(release);
     thread::sleep(Duration::from_millis(30));

@@ -4,6 +4,7 @@ mod actions;
 mod ffi;
 mod focus;
 mod guarded;
+mod menu_path;
 mod menus;
 mod placement;
 #[cfg(test)]
@@ -21,18 +22,22 @@ pub(crate) use ffi::{
     MIN_READ_TIMEOUT, StringRead, app_flag, application, attribute, element_attribute,
     elements_attribute, ensure_web_tree, focused_app_pid, is_trusted, pid_of, same, set_attribute,
     set_attribute_if, set_attribute_result_if, set_enhanced_ui, set_global_timeout, settable,
-    string_attribute, try_element_attribute, try_elements_attribute, try_string_attribute_until,
-    try_string_attribute_with_timeout, window_id,
+    string_attribute, try_element_attribute, try_elements_attribute, try_string_attribute,
+    try_string_attribute_until, try_string_attribute_with_timeout, window_id,
 };
 pub(crate) use focus::{
     enclosing_window_id, focused_secure_field, focused_window_id, is_secure_field,
     is_window_or_sheet_focused,
 };
 pub(crate) use focus::{host_window_id, read_focused_window_id, strict_focused_window_or_sheet_id};
+pub(crate) use menu_path::{
+    MenuLookupError, MenuPlace, menu_bar, menu_child, menu_item_enabled, menu_item_shown_at,
+    menu_place, submenu,
+};
 pub(crate) use menus::{Cancel, cancel_menu_until};
 pub(crate) use menus::{
-    NewWindow, cancel_menu_at, dock_app_at, menu_bar_elements, menu_bar_path, menu_items,
-    press_menu_item_at, press_new_window_with, press_reopen_item, submenu,
+    NewWindow, cancel_menu_at, dock_app_at, menu_items, press_menu_item_at, press_new_window_with,
+    press_reopen_item,
 };
 pub(crate) use placement::{
     MoveAllOutcome, MoveError, ReparkMoveError, element_return_size, lock_shield_error_message,

@@ -3,8 +3,8 @@ use super::ffi::{
     Budget, DOCK_NAMES, DOCK_NAMES_ARRAY, ITEM_NAMES, ITEM_NAMES_ARRAY, MENU_NAMES_ARRAY,
     NEW_WINDOW_NAMES, NEW_WINDOW_NAMES_ARRAY, application, attribute, children_from_slot,
     element_attribute, elements, elements_attribute, multiple_values_result, multiple_values_with,
-    pid_of, same, string_attribute, string_from_slot, try_element_attribute,
-    try_elements_attribute, try_string_attribute,
+    string_attribute, string_from_slot, try_element_attribute, try_elements_attribute,
+    try_string_attribute,
 };
 use super::{Element, MenuEntry, Snapshot, pick_new_window};
 use agent_screen_model::menu_press::{MenuWalkStep, menu_item_walk_step};
@@ -330,75 +330,6 @@ fn list_menu(
         lines.push(line);
         elements.push(element);
     }
-}
-
-/// Where a menu item sits in its app's own menu bar: the app, and the
-/// index among its siblings and the title of each element from the menu
-/// bar title down to the item. None for an item of a context or pop-up
-/// menu, which hangs off no menu bar.
-pub(crate) fn menu_bar_path(item: &AXUIElement) -> Option<(i32, Vec<(usize, String)>)> {
-    let pid = pid_of(item)?;
-    let mut path = Vec::new();
-    // SAFETY: `item` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
-    let mut element: Element = unsafe { CFRetained::retain(NonNull::from(item)) };
-    for _ in 0..8 {
-        let role = string_attribute(&element, "AXRole")?;
-        let parent = element_attribute(&element, "AXParent")?;
-        let siblings = elements_attribute(&parent, "AXChildren");
-        let index = siblings.iter().position(|s| same(s, &element))?;
-        path.push((
-            index,
-            string_attribute(&element, "AXTitle").unwrap_or_default(),
-        ));
-        match role.as_str() {
-            "AXMenuBarItem" => {
-                let bar = element_attribute(&application(pid), "AXMenuBar")?;
-                if *bar != *parent {
-                    return None;
-                }
-                path.reverse();
-                return Some((pid, path));
-            }
-            "AXMenuItem" => {
-                // An item's parent is its menu, and the menu's the item
-                // or title that opens it.
-                if string_attribute(&parent, "AXRole").as_deref() != Some("AXMenu") {
-                    return None;
-                }
-                element = element_attribute(&parent, "AXParent")?;
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// The elements along `path` in `pid`'s menu bar, from its title down to
-/// the item, each with the title it had when the path was taken. None
-/// once the app rebuilt its menu differently.
-pub(crate) fn menu_bar_elements(pid: i32, path: &[(usize, String)]) -> Option<Vec<Element>> {
-    let mut parent = element_attribute(&application(pid), "AXMenuBar")?;
-    let mut found: Vec<Element> = Vec::new();
-    for (depth, (index, title)) in path.iter().enumerate() {
-        if depth > 0 {
-            parent = submenu(found.last()?)?;
-        }
-        let element = elements_attribute(&parent, "AXChildren")
-            .into_iter()
-            .nth(*index)?;
-        if string_attribute(&element, "AXTitle").unwrap_or_default() != *title {
-            return None;
-        }
-        found.push(element);
-    }
-    Some(found)
-}
-
-/// The menu a menu bar title or an item opens.
-pub(crate) fn submenu(element: &AXUIElement) -> Option<Element> {
-    elements_attribute(element, "AXChildren")
-        .into_iter()
-        .find(|e| string_attribute(e, "AXRole").as_deref() == Some("AXMenu"))
 }
 
 /// What came of asking a running app for a new window through its menus.

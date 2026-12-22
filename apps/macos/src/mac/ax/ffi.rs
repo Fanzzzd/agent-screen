@@ -179,7 +179,7 @@ pub(crate) fn string_attribute(element: &AXUIElement, name: &str) -> Option<Stri
     )
 }
 
-pub(super) fn try_string_attribute(
+pub(crate) fn try_string_attribute(
     element: &AXUIElement,
     name: &str,
 ) -> Result<Option<String>, AXError> {

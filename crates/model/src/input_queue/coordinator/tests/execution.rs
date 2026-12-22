@@ -181,6 +181,24 @@ fn a_takeover_or_an_ended_display_stops_the_running_loan() {
     );
 }
 
+/// A stopped request's status says whether its loan sent anything, so the
+/// reply claims a click only when there was one.
+#[test]
+fn a_stopped_menu_item_says_whether_anything_was_sent() {
+    for sent in [false, true] {
+        let (mut input, a, _) = two();
+        let item = Some(menu_item(1, "Electron"));
+        let id = submit(&mut input, &a, "menu", "Choose", item);
+        let status = |input: &InputQueue| input.status(&a, Some(id), true)["requests"][0].clone();
+        assert!(status(&input)["sent"].is_null());
+        approve(&mut input);
+        input.start_loan().unwrap();
+        input.finish_loan(id, Some("the menu item is disabled".into()), sent);
+        assert_eq!(status(&input)["state"], "stopped");
+        assert_eq!(status(&input)["sent"], sent);
+    }
+}
+
 /// A menu item chosen with a real click is a loan like a drag. Once its call
 /// has read the result, the result goes and the session is done: with
 /// nothing else waiting, the grant ends and puts the pointer and front app
@@ -190,7 +208,7 @@ fn a_menu_item_loan_ends_its_grant_when_nothing_else_waits() {
     let (mut input, a, b) = two();
     let item = menu_item(1, "Electron");
     if let Plan::MenuItem(menu) = &item {
-        assert_eq!(menu.titles(), ["Go", "Previous view"]);
+        assert_eq!(menu.path.titles(), ["Go", "Previous view"]);
     }
     let id = submit(&mut input, &a, "menu", "Choose", Some(item.clone()));
     let drag = submit(&mut input, &b, "drag", "Drag", Some(plan(1.0)));

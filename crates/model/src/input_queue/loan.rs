@@ -114,6 +114,7 @@ impl Queue {
             Status::Stopped(Stop::Failed)
         };
         r.times.ended = Some(now);
+        r.sent = Some(sent);
         true
     }
 
@@ -201,6 +202,7 @@ impl Queue {
             _ => return false,
         };
         r.times.ended = Some(now);
+        r.sent = Some(input == Input::Sent);
         self.active = None;
         // The holding session's next loan is over, with no pop-up of its
         // own to hold for (`hold_popup` would have begun a new hold): what

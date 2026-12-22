@@ -18,6 +18,7 @@
 //   probe focused PID         the window number of PID's focused window, as Accessibility names it, or 0
 //   probe close PID ID        press the close button of PID's window ID through accessibility: "closed", "refused" or "no window"
 //   probe openmenus PID       each title of PID's menu bar whose menu is open, "title x y w h" per line
+//   probe openmenu PID TITLE S opens TITLE's menu in PID's menu bar as soon as PID is in front, within S seconds: "opened" or "never in front"
 //   probe fronts SECONDS      the front app now and at each change for SECONDS, notified or polled every 10 ms, "epoch-ms pid name" per line
 //   probe frontsources S [PID] the front app as AppKit notices, NSWorkspace, LaunchServices and WindowServer name it, polled every 5 ms for S seconds: "epoch-ms note|ns|ls|ws pid name" at each change of each; with PID, also "epoch-ms key window" as PID's focused window changes
 //   probe above PID SECONDS   every 10 ms for SECONDS, whether PID's top window on the main screen is above the front app's there: "epoch-ms above|below|apart" at each change
@@ -326,6 +327,31 @@ case "openmenus":
       }
     }
   }
+case "openmenu":
+  let pid = pid_t(args[2])!
+  let until = Date().addingTimeInterval(Double(args[4])!)
+  let app = AXUIElementCreateApplication(pid)
+  func read(_ e: AXUIElement, _ name: String) -> CFTypeRef? {
+    var v: CFTypeRef?
+    AXUIElementCopyAttributeValue(e, name as CFString, &v)
+    return v
+  }
+  while Date() < until {
+    var front: CFTypeRef?
+    AXUIElementCopyAttributeValue(app, "AXFrontmost" as CFString, &front)
+    if front as? Bool == true, let bar = read(app, "AXMenuBar") {
+      let titles = (read(bar as! AXUIElement, "AXChildren") as? [AXUIElement]) ?? []
+      if let title = titles.first(where: { read($0, "AXTitle") as? String == args[3] }) {
+        // The press answers only once the menu closes.
+        AXUIElementSetMessagingTimeout(title, 0.1)
+        AXUIElementPerformAction(title, "AXPress" as CFString)
+        print("opened")
+        exit(0)
+      }
+    }
+    usleep(2000)
+  }
+  print("never in front")
 case "fronts":
   // Each activation as it is notified, and the front app polled every
   // 10 ms, so a change the notifications miss still shows.
