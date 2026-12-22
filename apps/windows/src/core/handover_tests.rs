@@ -598,33 +598,41 @@ fn an_element_action_that_hangs_leaves_the_window_to_the_user() {
 
 #[test]
 fn real_input_never_lands_on_a_window_that_is_on_its_way_back() {
-    let (backend, core, id) = given_window();
-    let (other, inside) = second_display(&core);
-    let display = core.registry.lock().displays[&other].bounds;
-    {
-        let mut st = backend.state.lock();
-        st.windows[0].bounds = inside;
-        st.unresponsive = Some(st.windows[0].hwnd);
-        // Another window of the display lies below and beside it.
-        let mut below = st.windows[0].clone();
-        below.hwnd += 1;
-        below.bounds = ScreenRect::new(inside.x, inside.y, 800, 300);
-        st.windows.push(below);
+    for whole in [true, false] {
+        let (backend, core, id) = given_window();
+        let (other, inside) = second_display(&core);
+        // Whole on the display, or with its center past the left edge.
+        let at = if whole {
+            inside
+        } else {
+            ScreenRect::new(inside.x - 300, inside.y, 400, 300)
+        };
+        let display = core.registry.lock().displays[&other].bounds;
+        {
+            let mut st = backend.state.lock();
+            st.windows[0].bounds = at;
+            st.unresponsive = Some(st.windows[0].hwnd);
+            // Another window of the display lies below and beside it.
+            let mut below = st.windows[0].clone();
+            below.hwnd += 1;
+            below.bounds = ScreenRect::new(inside.x, inside.y, 800, 300);
+            st.windows.push(below);
+        }
+        core.end_display_from_ui(id).unwrap();
+        let click = click_with_ctrl(other, inside, display);
+        let drag = map(json!({
+            "displayId": other,
+            "fromX": inside.x - display.x + 600,
+            "fromY": inside.y - display.y + 50,
+            "toX": inside.x - display.x + 50,
+            "toY": inside.y - display.y + 50,
+            "modifiers": [],
+            "realInput": true,
+        }));
+        for (method, params) in [("click", &click), ("drag", &drag)] {
+            let err = core.dispatch(1, method, params).unwrap_err();
+            assert_eq!(err.code, "forbidden", "{method}: {err}");
+        }
+        assert!(core.ui_snapshot().queue.pending.is_empty());
     }
-    core.end_display_from_ui(id).unwrap();
-    let click = click_with_ctrl(other, inside, display);
-    let drag = map(json!({
-        "displayId": other,
-        "fromX": inside.x - display.x + 600,
-        "fromY": inside.y - display.y + 50,
-        "toX": inside.x - display.x + 50,
-        "toY": inside.y - display.y + 50,
-        "modifiers": [],
-        "realInput": true,
-    }));
-    for (method, params) in [("click", &click), ("drag", &drag)] {
-        let err = core.dispatch(1, method, params).unwrap_err();
-        assert_eq!(err.code, "forbidden", "{method}: {err}");
-    }
-    assert!(core.ui_snapshot().queue.pending.is_empty());
 }

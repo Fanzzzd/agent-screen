@@ -607,3 +607,42 @@ fn take_back_invalidates_pending_input_on_the_changed_display() {
     assert_ne!(before.approval, after.approval);
     assert!(!core.allow_input_queue_reviewed(before.approval, &[before.pending[0].request_id]));
 }
+
+#[test]
+fn windows_that_look_the_same_have_different_choices() {
+    set_for_test(Lang::En);
+    let window = |hwnd, title: &str, bounds| WindowInfo {
+        hwnd,
+        pid: 42,
+        title: title.into(),
+        class_name: "Notepad".into(),
+        bounds,
+        visible: true,
+        minimized: false,
+        cloaked: false,
+    };
+    let full = ScreenRect::new(0, 0, 1920, 1080);
+    let part = ScreenRect::new(40, 50, 900, 500);
+    let list = [
+        (window(1, "Untitled", full), "notepad"),
+        (window(2, "Untitled", full), "notepad"),
+        (window(3, "Untitled", part), "notepad"),
+        (window(4, "Untitled", full), "paint"),
+        (window(5, "Report", full), "notepad"),
+    ];
+    let list = list.map(|(w, app)| (w, app.to_owned())).to_vec();
+    let details: Vec<_> = super::picker::choices(list)
+        .into_iter()
+        .map(|c| c.detail)
+        .collect();
+    assert_eq!(
+        details,
+        [
+            "notepad · 1920 × 1080 · 0, 0 · 1 from the front",
+            "notepad · 1920 × 1080 · 0, 0 · 2 from the front",
+            "notepad · 900 × 500 · 40, 50",
+            "paint",
+            "notepad",
+        ]
+    );
+}

@@ -2,6 +2,7 @@
 use super::views::WindowsShellView;
 use crate::core::handover::Transfer;
 use crate::i18n::t;
+use crate::tf;
 use crate::win::windows::WindowInfo;
 use agent_screen_ui::{
     Keyboard, Theme,
@@ -16,7 +17,52 @@ use gpui::{
 pub(super) struct Picker {
     pub(super) id: u64,
     direction: Transfer,
-    windows: Vec<WindowInfo>,
+    windows: Vec<Choice>,
+}
+
+/// A window and what tells it apart from the others.
+pub(super) struct Choice {
+    window: WindowInfo,
+    pub(super) title: String,
+    pub(super) detail: String,
+}
+
+/// `windows` come front to back, each with the name of its app.
+pub(super) fn choices(windows: Vec<(WindowInfo, String)>) -> Vec<Choice> {
+    let alike = |i: usize, same_place: bool| {
+        let (w, app) = &windows[i];
+        let same = move |(other, other_app): &&(WindowInfo, String)| {
+            other.title == w.title && other_app == app && (!same_place || other.bounds == w.bounds)
+        };
+        let before = windows[..i].iter().filter(same).count();
+        (before, windows.iter().filter(same).count())
+    };
+    let details: Vec<String> = (0..windows.len())
+        .map(|i| {
+            let (w, app) = &windows[i];
+            let mut detail = app.clone();
+            if alike(i, false).1 > 1 {
+                let b = w.bounds;
+                let place = format!("{} × {} · {}, {}", b.width, b.height, b.x, b.y);
+                detail = format!("{detail} · {place}");
+            }
+            if let (before, 2..) = alike(i, true) {
+                let nth = before + 1;
+                let depth = tf!("{nth} from the front", "从前往后第 {nth} 个");
+                detail = format!("{detail} · {depth}");
+            }
+            detail
+        })
+        .collect();
+    windows
+        .into_iter()
+        .zip(details)
+        .map(|((window, _), detail)| Choice {
+            title: window.title.clone(),
+            window,
+            detail,
+        })
+        .collect()
 }
 
 impl WindowsShellView {
@@ -48,7 +94,7 @@ impl WindowsShellView {
                                 this.picker = Some(Picker {
                                     id,
                                     direction,
-                                    windows,
+                                    windows: choices(this.core.with_app_names(windows)),
                                 });
                             }
                             Err(_) => {
@@ -153,7 +199,7 @@ impl WindowsShellView {
         let mut list = div()
             .id("transfer-list")
             .min_h_0()
-            .max_h(px(144.))
+            .max_h(px(176.))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -168,8 +214,8 @@ impl WindowsShellView {
             );
         }
         for w in &picker.windows {
-            let title = window_label(w, &picker.windows);
-            let choice = w.clone();
+            let (title, detail) = (w.title.clone(), w.detail.clone());
+            let choice = w.window.clone();
             let view = cx.weak_entity();
             let select = move |cx: &mut gpui::App| {
                 view.update(cx, |this, cx| {
@@ -196,12 +242,12 @@ impl WindowsShellView {
             };
             list = list.child(
                 div()
-                    .id(("transfer-window", w.hwnd))
+                    .id(("transfer-window", w.window.hwnd))
                     .role(Role::Button)
-                    .aria_label(title.clone())
+                    .aria_label(format!("{title}, {detail}"))
                     .flex_none()
                     .px(px(8.))
-                    .h(px(34.))
+                    .h(px(42.))
                     .flex()
                     .items_center()
                     .gap(px(8.))
@@ -210,7 +256,19 @@ impl WindowsShellView {
                     .hover(|d| d.bg(theme.control_hover))
                     .active(|d| d.opacity(0.7))
                     .child(super::kit::icon("icons/display.svg", 14., theme.secondary))
-                    .child(div().min_w_0().flex_1().truncate().child(title))
+                    .child(
+                        div()
+                            .min_w_0()
+                            .flex_1()
+                            .child(div().truncate().child(title))
+                            .child(
+                                div()
+                                    .truncate()
+                                    .text_size(px(11.))
+                                    .text_color(theme.secondary)
+                                    .child(detail),
+                            ),
+                    )
                     .child(super::kit::icon(
                         "icons/chevron-right.svg",
                         12.,
@@ -220,20 +278,6 @@ impl WindowsShellView {
             );
         }
         list
-    }
-}
-
-fn window_label(w: &WindowInfo, windows: &[WindowInfo]) -> String {
-    if windows
-        .iter()
-        .any(|other| other.hwnd != w.hwnd && other.title == w.title)
-    {
-        format!(
-            "{} × {} · {}, {}  ·  {}",
-            w.bounds.width, w.bounds.height, w.bounds.x, w.bounds.y, w.title
-        )
-    } else {
-        w.title.clone()
     }
 }
 

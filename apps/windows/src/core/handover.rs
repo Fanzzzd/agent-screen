@@ -105,6 +105,27 @@ impl WindowsCore {
         Ok(windows)
     }
 
+    /// Each window with the name of its app, such as `notepad`.
+    pub(crate) fn with_app_names(&self, windows: Vec<WindowInfo>) -> Vec<(WindowInfo, String)> {
+        let name = |w: &WindowInfo| {
+            let image = self.backend.process_image_name(w.pid).unwrap_or_default();
+            let file = image.rsplit(['\\', '/']).next().unwrap_or_default();
+            let stem = file.rsplit_once('.').map_or(file, |(stem, _)| stem);
+            if stem.is_empty() {
+                w.class_name.clone()
+            } else {
+                stem.to_owned()
+            }
+        };
+        windows
+            .into_iter()
+            .map(|w| {
+                let app = name(&w);
+                (w, app)
+            })
+            .collect()
+    }
+
     pub(crate) fn transfer_window(
         &self,
         id: u64,
