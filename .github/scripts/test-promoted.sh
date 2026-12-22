@@ -20,10 +20,19 @@ export NOW=1765800000
 hour=3600
 
 set_version() { # <version>
-  mkdir -p apps/macos crates/model
+  mkdir -p apps/{macos,windows,linux} crates/{model,mcp,ui}
   printf '[package]\nname = "agent-screen"\nversion = "%s"\n\n[dependencies]\nfoo = "1.0.0"\n' "$1" > apps/macos/Cargo.toml
   printf '[package]\nname = "agent-screen-model"\nversion = "%s"\n' "$1" > crates/model/Cargo.toml
   printf '[[package]]\nname = "agent-screen"\nversion = "%s"\n\n[[package]]\nname = "foo"\nversion = "1.0.0"\nchecksum = "aaa"\n' "$1" > Cargo.lock
+  local component path
+  for component in linux windows mcp ui; do
+    case "$component" in
+      linux|windows) path="apps/$component" ;;
+      *) path="crates/$component" ;;
+    esac
+    printf '[package]\nname = "agent-screen-%s"\nversion = "%s"\n' "$component" "$1" > "$path/Cargo.toml"
+    printf '\n[[package]]\nname = "agent-screen-%s"\nversion = "%s"\n' "$component" "$1" >> Cargo.lock
+  done
   git add -A
 }
 # A fix with its changeset, as a pull request merges it.
@@ -119,6 +128,12 @@ git checkout -q main
 git tag -d nightly-build/0.1.41-nightly.20261201.4 > /dev/null
 nightly 0.1.41-nightly.20261201.5 5
 git checkout -q release
+for platform in linux windows; do
+  echo 'unexpected = true' >> "apps/$platform/Cargo.toml"
+  git commit -qam "change $platform manifest"
+  expect "non-version change to $platform" 1 "No nightly was built from"
+  git reset -q --hard HEAD^
+done
 sed -i.bak 's/^checksum = "aaa"$/checksum = "bbb"/' Cargo.lock
 sed -i.bak 's/^version = "1.0.0"$/version = "1.0.1"/' Cargo.lock
 rm Cargo.lock.bak

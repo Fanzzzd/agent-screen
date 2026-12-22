@@ -28,7 +28,7 @@ set -euo pipefail
 git switch -q -c release
 old="$(awk -F'"' '/^version/ { print $2; exit }' apps/macos/Cargo.toml)"
 new="${old%.*}.$((${old##*.} + 1))"
-for f in apps/macos/Cargo.toml crates/model/Cargo.toml Cargo.lock; do
+for f in apps/{macos,linux,windows}/Cargo.toml crates/{model,mcp,ui}/Cargo.toml Cargo.lock; do
   sed -i.bak "s/^version = \"$old\"$/version = \"$new\"/" "$f"
   rm "$f.bak"
 done
@@ -82,10 +82,19 @@ export NOW=1765800000
 hour=3600
 
 set_version() { # <version>
-  mkdir -p apps/macos crates/model
+  mkdir -p apps/{macos,windows,linux} crates/{model,mcp,ui}
   printf '[package]\nname = "agent-screen"\nversion = "%s"\n' "$1" > apps/macos/Cargo.toml
   printf '[package]\nname = "agent-screen-model"\nversion = "%s"\n' "$1" > crates/model/Cargo.toml
   printf '[[package]]\nname = "agent-screen"\nversion = "%s"\n' "$1" > Cargo.lock
+  local component path
+  for component in linux windows mcp ui; do
+    case "$component" in
+      linux|windows) path="apps/$component" ;;
+      *) path="crates/$component" ;;
+    esac
+    printf '[package]\nname = "agent-screen-%s"\nversion = "%s"\n' "$component" "$1" > "$path/Cargo.toml"
+    printf '\n[[package]]\nname = "agent-screen-%s"\nversion = "%s"\n' "$component" "$1" >> Cargo.lock
+  done
   git add -A
 }
 # A fix with its changeset, merged to main.
