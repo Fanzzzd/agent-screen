@@ -23,8 +23,8 @@ use crate::win::uia::{
     UiaAction, UiaActionOutcome, UiaError, UiaTreeRead, perform_uia_action, read_window_uia_tree,
 };
 use crate::win::windows::{
-    KeyChord, MouseButton, WindowError, WindowInfo, list_windows, place_window_no_activate,
-    post_click_screen, post_key_chord, post_text,
+    KeyChord, MouseButton, WindowError, WindowInfo, inspect_window, list_windows,
+    place_window_no_activate, post_click_screen, post_key_chord, post_text, return_window,
 };
 use agent_screen_model::cursor_guard::GuardLayout;
 use agent_screen_model::user_activity::Hands;
@@ -138,6 +138,13 @@ pub trait HostBackend: Send + Sync {
     ) -> Result<(), CcdError>;
     fn list_windows(&self) -> Result<Vec<WindowInfo>, WindowError>;
     fn place_window_no_activate(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError>;
+    /// Read one window in any state, including hidden, cloaked and minimized
+    /// ones that `list_windows` leaves out. A minimized window reports the
+    /// bounds it restores to.
+    fn inspect_window(&self, hwnd: u64) -> Option<WindowInfo>;
+    /// Set the bounds `hwnd` shows or restores to, and keep it hidden or minimized.
+    /// A window that doesn't respond moves once it does.
+    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError>;
     fn post_click_screen(
         &self,
         hwnd: u64,
@@ -481,6 +488,14 @@ impl HostBackend for LiveWindowsBackend {
 
     fn place_window_no_activate(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
         place_window_no_activate(hwnd, target)
+    }
+
+    fn inspect_window(&self, hwnd: u64) -> Option<WindowInfo> {
+        inspect_window(hwnd)
+    }
+
+    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
+        return_window(hwnd, target)
     }
 
     fn post_click_screen(

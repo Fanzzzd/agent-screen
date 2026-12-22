@@ -152,12 +152,23 @@ impl WindowsCore {
 
     /// End a managed display directly from the user UI (Peek / Viewer).
     pub fn end_display_from_ui(&self, display_id: u64) -> Result<(), CoreError> {
-        let _placement = self.placement.lock();
+        self.display_for_transfer(display_id)?;
+        // Leave the queue before waiting for agent input that is already running:
+        // this interrupts a held key and stops a request that is still being admitted.
+        self.unregister_queue_display(display_id);
+        let mut revision = self.placement.write();
+        *revision = revision.wrapping_add(1);
         let managed = self.display_for_transfer(display_id)?;
-        self.restore_handovers(&managed)?;
-        self.backend
-            .remove_display(managed.monitor_guid)
-            .map_err(|e| CoreError::failed(e.to_string()))?;
+        let removed = self.restore_handovers(&managed).and_then(|()| {
+            self.backend
+                .remove_display(managed.monitor_guid)
+                .map_err(|e| CoreError::failed(e.to_string()))
+        });
+        if let Err(err) = removed {
+            self.register_queue_display(&managed);
+            self.apply_queue_takeover(display_id, self.is_takeover_active(display_id));
+            return Err(err);
+        }
         self.registry.lock().displays.remove(&managed.display_id);
         self.takeover_displays.lock().remove(&managed.display_id);
         self.elements.lock().clear_display(managed.display_id);

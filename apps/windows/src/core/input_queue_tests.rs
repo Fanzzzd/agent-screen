@@ -762,16 +762,20 @@ fn display_end_during_probe_user_hands_does_not_re_register_or_mint_permit() {
 
     // Wait until admission is paused inside `probe_user_hands` after capturing `ManagedDisplay`.
     entered.wait();
-    core.dispatch(
-        40,
-        "endDisplay",
-        &to_params(&DisplayOnlyRequest {
+    let core_ender = Arc::clone(&core);
+    let ending = std::thread::spawn(move || {
+        let params = to_params(&DisplayOnlyRequest {
             display_id: disp_id,
-        }),
-    )
-    .unwrap();
+        });
+        core_ender.dispatch(40, "endDisplay", &params)
+    });
+    let display = super::queue::to_model_display_id(disp_id.unsigned_abs());
+    while core.queue_state.lock().queue.owner(display).is_some() {
+        std::thread::yield_now();
+    }
     release.wait();
 
+    ending.join().expect("ending thread").unwrap();
     let err = handle
         .join()
         .expect("worker thread")

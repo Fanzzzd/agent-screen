@@ -4,6 +4,8 @@
 pub mod backend;
 mod elements;
 pub(crate) mod handover;
+#[cfg(test)]
+mod handover_tests;
 mod input;
 #[cfg(test)]
 mod input_queue_tests;
@@ -35,7 +37,7 @@ use agent_screen_mcp::protocol::{AgentReadyRequest, CreateDisplayRequest, Displa
 use agent_screen_model::arrangement::Side;
 use agent_screen_store::Store;
 use agent_screen_store::seal::Sealer;
-use parking_lot::{Condvar, Mutex};
+use parking_lot::{Condvar, Mutex, RwLock};
 use serde::de::DeserializeOwned;
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
@@ -64,7 +66,9 @@ pub struct WindowsCore {
     sealer: Arc<dyn Sealer>,
     backend: Arc<dyn HostBackend>,
     registry: Arc<Mutex<DisplayRegistry>>,
-    placement: Mutex<u64>,
+    /// Revision of user window moves. Agent input holds a read lock from target
+    /// lookup to delivery, so a move never lands between the two.
+    placement: RwLock<u64>,
     pending_cleanup: Arc<Mutex<Vec<WinGuid>>>,
     next_display_id: AtomicU64,
     park_side: Mutex<Side>,
@@ -168,7 +172,7 @@ impl WindowsCore {
             sealer,
             backend,
             registry: Arc::new(Mutex::new(DisplayRegistry::default())),
-            placement: Mutex::new(0),
+            placement: RwLock::new(0),
             pending_cleanup: Arc::new(Mutex::new(Vec::new())),
             next_display_id: AtomicU64::new(1),
             park_side: Mutex::new(Side::Right),
@@ -236,7 +240,10 @@ impl WindowsCore {
     /// display after disconnect cleanup starts. Any display whose driver removal fails
     /// is queued in `pending_cleanup` for watchdog and shutdown retries.
     pub fn release_connection(&self, connection: u64) {
-        let _placement = self.placement.lock();
+        // Interrupt this connection's loan first: a held key keeps the read lock.
+        self.disconnect_queue_connection(connection);
+        let mut revision = self.placement.write();
+        *revision = revision.wrapping_add(1);
         let owned: Vec<ManagedDisplay> = {
             let mut reg = self.registry.lock();
             reg.closed_connections.insert(connection);
@@ -321,6 +328,26 @@ impl WindowsCore {
             "listWindows" => self.handle_list_windows(connection, params),
             "placeWindow" => self.handle_place_window(connection, params),
             "windowState" => self.handle_window_state(connection, params),
+            "elementAction" | "click" | "move" | "drag" | "mouseDown" | "mouseUp" | "scroll"
+            | "type" | "key" | "holdKey" => self.handle_agent_input(connection, method, params),
+            "cursorPosition" => self.handle_cursor_position(connection, params),
+            "inputQueue" => self.handle_input_queue(connection, params),
+            "screenshot" => self.handle_screenshot(connection, params),
+            "settle" => self.handle_settle(connection, params),
+            other => Err(CoreError::invalid(format!(
+                "method {other:?} is not yet implemented on Windows"
+            ))),
+        }
+    }
+
+    fn handle_agent_input(
+        &self,
+        connection: u64,
+        method: &str,
+        params: &Map<String, Value>,
+    ) -> Result<Map<String, Value>, CoreError> {
+        let _placement = self.placement.read();
+        match method {
             "elementAction" => self.handle_element_action(connection, params),
             "click" => self.handle_click(connection, params),
             "move" => self.handle_move(connection, params),
@@ -330,14 +357,7 @@ impl WindowsCore {
             "scroll" => self.handle_scroll(connection, params),
             "type" => self.handle_type(connection, params),
             "key" => self.handle_key(connection, params),
-            "holdKey" => self.handle_hold_key(connection, params),
-            "cursorPosition" => self.handle_cursor_position(connection, params),
-            "inputQueue" => self.handle_input_queue(connection, params),
-            "screenshot" => self.handle_screenshot(connection, params),
-            "settle" => self.handle_settle(connection, params),
-            other => Err(CoreError::invalid(format!(
-                "method {other:?} is not yet implemented on Windows"
-            ))),
+            _ => self.handle_hold_key(connection, params),
         }
     }
 

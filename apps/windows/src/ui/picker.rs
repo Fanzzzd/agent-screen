@@ -181,15 +181,15 @@ impl WindowsShellView {
                         return;
                     }
                     this.picker = None;
-                    if let Err(err) = this.core.transfer_window(id, direction, &choice) {
-                        tracing::warn!(%err, "window transfer failed");
-                        let message = t(
+                    let choice = choice.clone();
+                    this.run_host(
+                        cx,
+                        move |core| core.transfer_window(id, direction, &choice),
+                        t(
                             "Could not move the window. Select it again or restore it first.",
                             "无法移动窗口。请重新选择，或先还原窗口。",
-                        );
-                        this.state.last_error = Some(message.into());
-                    }
-                    this.sync_from_core(cx);
+                        ),
+                    );
                 })
                 .ok();
             };

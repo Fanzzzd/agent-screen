@@ -30,6 +30,7 @@ pub struct WindowsShellView {
     pub(crate) state: WindowsUiState,
     focus_handle: FocusHandle,
     pub(super) closing: Option<u64>,
+    pub(super) host_operation: Option<gpui::Task<()>>,
 }
 
 impl Focusable for WindowsShellView {
@@ -46,6 +47,7 @@ impl WindowsShellView {
             state,
             focus_handle: cx.focus_handle(),
             closing: None,
+            host_operation: None,
             picker: None,
             panel: None,
         }

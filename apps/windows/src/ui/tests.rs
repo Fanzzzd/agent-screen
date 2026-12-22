@@ -439,7 +439,8 @@ fn frame_cache_evicts_replaced_unknown_and_ended_display_render_images() {
     assert_eq!(rejected.id, orphan.id);
 
     // Ending a display returns its cached RenderImage for GPU eviction.
-    let evicted = ui.apply_action(&core, UiAction::EndDisplay(display_id));
+    core.end_display_from_ui(display_id).unwrap();
+    let evicted = ui.sync(&core);
     assert_eq!(evicted.len(), 1);
     assert_eq!(evicted[0].id, second.id);
     assert!(ui.snapshot.displays.is_empty());

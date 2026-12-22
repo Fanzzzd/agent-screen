@@ -213,6 +213,17 @@ impl HostBackend for MockBackend {
         Ok(snapshot)
     }
 
+    fn inspect_window(&self, hwnd: u64) -> Option<WindowInfo> {
+        self.list_windows()
+            .ok()?
+            .into_iter()
+            .find(|w| w.hwnd == hwnd)
+    }
+
+    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
+        self.place_window_no_activate(hwnd, target)
+    }
+
     fn place_window_no_activate(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
         let mut s = self.state.lock();
         s.placed_calls.push((hwnd, target));

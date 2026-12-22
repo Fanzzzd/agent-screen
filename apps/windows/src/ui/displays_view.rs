@@ -2,7 +2,7 @@
 use super::kit::Theme;
 use super::state::{UiAction, UiTab};
 use super::views::WindowsShellView;
-use crate::core::DisplaySummary;
+use crate::core::{CoreError, DisplaySummary, WindowsCore};
 use crate::i18n::t;
 use agent_screen_ui::{
     desktop,
@@ -11,8 +11,38 @@ use agent_screen_ui::{
 use gpui::{
     Context, Div, InteractiveElement, IntoElement, MouseButton, ParentElement, Styled, div,
 };
+use std::sync::Arc;
 
 impl WindowsShellView {
+    /// Run a host operation that waits for other apps' windows off the UI thread.
+    pub(super) fn run_host(
+        &mut self,
+        cx: &mut Context<Self>,
+        operation: impl FnOnce(&WindowsCore) -> Result<(), CoreError> + Send + 'static,
+        failure: &'static str,
+    ) {
+        if self.host_operation.is_some() {
+            return;
+        }
+        let core = Arc::clone(&self.core);
+        let work = cx
+            .background_executor()
+            .spawn(async move { operation(&core) });
+        self.host_operation = Some(cx.spawn(async move |view, cx| {
+            let result = work.await;
+            view.update(cx, |this, cx| {
+                this.host_operation = None;
+                if let Err(err) = result {
+                    tracing::warn!(%err, "windows ui: host operation failed");
+                    this.state.last_error = Some(failure.into());
+                }
+                this.sync_from_core(cx);
+            })
+            .ok();
+        }));
+        cx.notify();
+    }
+
     fn display<'a>(&'a self, d: &'a DisplaySummary) -> desktop::Display<'a> {
         desktop::Display {
             id: d.display_id,
@@ -87,7 +117,14 @@ impl WindowsShellView {
                 view.update(cx, |this, cx| {
                     this.closing = None;
                     if yes && this.state.selected_display == Some(id) {
-                        this.trigger(UiAction::EndDisplay(id), cx);
+                        this.run_host(
+                            cx,
+                            move |core| core.end_display_from_ui(id),
+                            t(
+                                "Could not close the display. Try again.",
+                                "无法关闭显示器，请重试。",
+                            ),
+                        );
                     }
                     cx.notify();
                 })

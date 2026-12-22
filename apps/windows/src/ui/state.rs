@@ -47,7 +47,6 @@ pub enum UiAction {
     SelectTab(UiTab),
     OpenViewer(u64),
     SetTakeover(u64, bool),
-    EndDisplay(u64),
     ApproveInputQueue {
         approval: u64,
         reviewed_ids: Vec<u64>,
@@ -218,17 +217,6 @@ impl WindowsUiState {
                     self.last_error = Some(err.message);
                 }
             }
-            UiAction::EndDisplay(display_id) => match core.end_display_from_ui(display_id) {
-                Ok(()) => {
-                    if let Some(removed) = self.frames.remove(&display_id) {
-                        evicted.push(removed.image);
-                    }
-                    self.tab = UiTab::Peek;
-                }
-                Err(err) => {
-                    self.last_error = Some(err.message);
-                }
-            },
             UiAction::ApproveInputQueue {
                 approval,
                 reviewed_ids,

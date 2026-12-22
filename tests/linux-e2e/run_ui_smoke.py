@@ -34,6 +34,7 @@ from harness import (
     run_swaymsg,
     wait_for_socket,
 )
+from virtual_pointer import VirtualPointer
 
 
 def wait_for_viewer_count(sock: Path, expected: int) -> None:
@@ -338,6 +339,29 @@ def run_ui_smoke(binary: Path) -> None:
         if rect.get("width", 0) < 400 or rect.get("height", 0) < 300:
             fail(f"unexpected viewer rect: {rect}")
         log(f"   PASS: GPUI Desktop Viewer mapped on host Sway at {rect}")
+
+        log("6. Scrolling in the Viewer during a Help Request takes control...")
+        params = {"displayId": resp2["result"]["displayId"], "sessionKey": "ui-smoke-sess-2"}
+        help_resp = control_rpc(control_sock, "requestHelp", {**params, "reason": "Scroll test"})
+        if "result" not in help_resp:
+            fail(f"requestHelp failed: {help_resp}")
+        time.sleep(1.0)
+        x = rect["x"] + rect["width"] // 2
+        y = rect["y"] + rect["height"] // 2
+        pointer = VirtualPointer(daemon_env)
+        time.sleep(0.5)
+        pointer.move(x, y, 1280, 800)
+        time.sleep(0.2)
+        pointer.scroll_down()
+        time.sleep(0.5)
+        pointer.close()
+        withdrawn = control_rpc(control_sock, "withdrawHelp", params)
+        if "result" not in withdrawn:
+            fail(f"withdrawHelp failed: {withdrawn}")
+        refused = control_rpc(control_sock, "click", {**params, "x": 10, "y": 10})
+        if refused.get("error", {}).get("code") != "takeover":
+            fail(f"agent got control back after the user scrolled: {refused}")
+        log("   PASS: The user kept control after the Help Request was withdrawn")
 
         rc2 = viewer_proc.wait(timeout=15)
         log2 = viewer_log.read_text(errors="replace")

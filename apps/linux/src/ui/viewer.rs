@@ -509,6 +509,22 @@ impl Viewer {
         }
     }
 
+    /// The user's Takeover of `id`, started now if the agent has control or waits for
+    /// Help: the first click or scroll takes over.
+    fn user_takeover(&mut self, id: DisplayId, cx: &mut Context<Self>) -> Option<u64> {
+        if let Some(generation) = self.core.ui_takeover_generation(id) {
+            return Some(generation);
+        }
+        let generation = self
+            .core
+            .ui_take_over(id)
+            .inspect_err(|err| tracing::warn!("takeover on viewer input failed: {err}"))
+            .ok()?;
+        self.displays = self.core.ui_snapshots();
+        cx.notify();
+        Some(generation)
+    }
+
     fn on_screen_mouse_down(
         &mut self,
         ev: &MouseDownEvent,
@@ -522,17 +538,8 @@ impl Viewer {
             return;
         };
         window.focus(&self.focus_handle, cx);
-        let generation = if let Some(generation) = self.core.ui_takeover_generation(id) {
-            generation
-        } else {
-            let Ok(generation) = self.core.ui_take_over(id).inspect_err(|err| {
-                tracing::warn!("takeover on viewer click failed: {err}");
-            }) else {
-                return;
-            };
-            self.displays = self.core.ui_snapshots();
-            cx.notify();
-            generation
+        let Some(generation) = self.user_takeover(id, cx) else {
+            return;
         };
         self.last_portal_pos = Some((id, x, y));
         if !self.pressed_buttons.contains(&(id, generation, button)) {
@@ -592,16 +599,11 @@ impl Viewer {
         );
     }
 
-    fn on_screen_scroll(
-        &mut self,
-        ev: &ScrollEvent,
-        _window: &mut Window,
-        _cx: &mut Context<Self>,
-    ) {
+    fn on_screen_scroll(&mut self, ev: &ScrollEvent, _window: &mut Window, cx: &mut Context<Self>) {
         let Some((id, _, x, y)) = self.project_pointer(ev.position) else {
             return;
         };
-        let Some(generation) = self.core.ui_takeover_generation(id) else {
+        let Some(generation) = self.user_takeover(id, cx) else {
             return;
         };
         let (dx, dy) = match ev.delta {

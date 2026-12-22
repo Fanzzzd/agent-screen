@@ -20,6 +20,10 @@ pub(crate) type SendDragCall = (u64, u64, i32, i32, i32, i32, Vec<u16>);
 pub(crate) type SendScrollCall = (u64, u64, i32, i32, f64, f64, Vec<u16>);
 
 #[derive(Default)]
+#[expect(
+    clippy::struct_excessive_bools,
+    reason = "independent failure switches of the test double"
+)]
 pub(crate) struct SemanticState {
     pub(crate) ccd_displays: Vec<ActiveDisplay>,
     pub(crate) windows: Vec<WindowInfo>,
@@ -43,6 +47,10 @@ pub(crate) struct SemanticState {
     pub(crate) send_keys: Vec<(u64, u64, KeyChord)>,
     pub(crate) send_hold_keys: Vec<(u64, u64, KeyChord, Duration)>,
     pub(crate) reject_placement: Option<u64>,
+    pub(crate) unresponsive: Option<u64>,
+    pub(crate) fail_remove: bool,
+    pub(crate) list_windows_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) post_text_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) fail_send_input: bool,
     pub(crate) fail_ping: bool,
     pub(crate) fail_probe_driver: bool,
@@ -223,6 +231,9 @@ impl HostBackend for SemanticMockBackend {
 
     fn remove_display(&self, _monitor_guid: WinGuid) -> Result<(), SudoVdaError> {
         let mut st = self.state.lock();
+        if st.fail_remove {
+            return Err(SudoVdaError::DriverUnavailable);
+        }
         if let Some(pos) = st.ccd_displays.iter().rposition(|d| !d.primary) {
             st.ccd_displays.remove(pos);
         }
@@ -269,11 +280,20 @@ impl HostBackend for SemanticMockBackend {
     }
 
     fn list_windows(&self) -> Result<Vec<WindowInfo>, WindowError> {
-        Ok(self.state.lock().windows.clone())
+        let mut windows = self.state.lock().windows.clone();
+        windows.retain(|w| w.visible && !w.cloaked);
+        let hook = self.state.lock().list_windows_hook.clone();
+        if let Some(hook) = hook {
+            hook();
+        }
+        Ok(windows)
     }
 
     fn place_window_no_activate(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
         let mut st = self.state.lock();
+        if st.unresponsive == Some(hwnd) {
+            return Err(WindowError::Unresponsive(hwnd));
+        }
         if st.reject_placement == Some(hwnd) {
             return Ok(());
         }
@@ -283,6 +303,18 @@ impl HostBackend for SemanticMockBackend {
         } else {
             Err(WindowError::InvalidHandle(hwnd))
         }
+    }
+
+    fn inspect_window(&self, hwnd: u64) -> Option<WindowInfo> {
+        let st = self.state.lock();
+        st.windows.iter().find(|w| w.hwnd == hwnd).cloned()
+    }
+
+    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
+        let mut st = self.state.lock();
+        let window = st.windows.iter_mut().find(|w| w.hwnd == hwnd);
+        window.ok_or(WindowError::InvalidHandle(hwnd))?.bounds = target;
+        Ok(())
     }
 
     fn post_click_screen(
@@ -301,6 +333,10 @@ impl HostBackend for SemanticMockBackend {
     }
 
     fn post_text(&self, hwnd: u64, text: &str) -> Result<(), WindowError> {
+        let hook = self.state.lock().post_text_hook.clone();
+        if let Some(hook) = hook {
+            hook();
+        }
         self.state.lock().post_texts.push((hwnd, text.to_string()));
         Ok(())
     }

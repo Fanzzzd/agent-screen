@@ -1,0 +1,171 @@
+//! User window moves against concurrent agent requests, failed teardown and window states.
+
+use super::WindowsCore;
+use super::handover::Transfer;
+use super::semantic_mock::SemanticMockBackend;
+use crate::win::ccd::ScreenRect;
+use parking_lot::Mutex;
+use serde_json::{Map, Value, json};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::mpsc::{Receiver, channel};
+use std::time::Duration;
+
+const HOME: ScreenRect = ScreenRect {
+    x: 40,
+    y: 50,
+    width: 900,
+    height: 500,
+};
+
+fn map(value: Value) -> Map<String, Value> {
+    match value {
+        Value::Object(map) => map,
+        _ => panic!("expected object"),
+    }
+}
+
+fn typed(id: u64, text: &str) -> Map<String, Value> {
+    map(json!({"displayId": id, "text": text, "viaInputMethod": false}))
+}
+
+fn given_window() -> (Arc<SemanticMockBackend>, Arc<WindowsCore>, u64) {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = Arc::new(WindowsCore::with_backend(backend.clone()));
+    let created = core
+        .dispatch(
+            1,
+            "createDisplay",
+            &map(json!({"client": "codex", "sessionKey": "s", "title": "t", "width": 1280, "height": 720, "new": false})),
+        )
+        .unwrap();
+    let id = created["displayId"].as_u64().unwrap();
+    backend.state.lock().windows[0].bounds = HOME;
+    let choice = core
+        .transfer_candidates(id, Transfer::Give)
+        .unwrap()
+        .remove(0);
+    core.transfer_window(id, Transfer::Give, &choice).unwrap();
+    assert_ne!(backend.state.lock().windows[0].bounds, HOME);
+    (backend, core, id)
+}
+
+/// A hook that reports its first call and blocks it until the test releases it.
+fn pause_once() -> (
+    Arc<dyn Fn() + Send + Sync>,
+    Receiver<()>,
+    std::sync::mpsc::Sender<()>,
+) {
+    let (entered_tx, entered) = channel();
+    let (release, release_rx) = channel::<()>();
+    let gate = Mutex::new(release_rx);
+    let used = AtomicBool::new(false);
+    let hook = move || {
+        if !used.swap(true, Ordering::SeqCst) {
+            entered_tx.send(()).unwrap();
+            gate.lock().recv().unwrap();
+        }
+    };
+    (Arc::new(hook), entered, release)
+}
+
+#[test]
+fn take_back_waits_for_input_already_on_its_way_to_the_window() {
+    let (backend, core, id) = given_window();
+    let choice = core
+        .transfer_candidates(id, Transfer::TakeBack)
+        .unwrap()
+        .remove(0);
+    let (hook, entered, release) = pause_once();
+    backend.state.lock().post_text_hook = Some(hook);
+    let typing = std::thread::spawn({
+        let core = Arc::clone(&core);
+        move || core.dispatch(1, "type", &typed(id, "hi"))
+    });
+    entered
+        .recv_timeout(Duration::from_secs(5))
+        .unwrap_or_else(|_| {
+            panic!(
+                "typing never reached the window: {:?}",
+                backend.state.lock().post_texts
+            )
+        });
+    let (moved_tx, moved) = channel();
+    let taking = std::thread::spawn({
+        let core = Arc::clone(&core);
+        move || {
+            let result = core.transfer_window(id, Transfer::TakeBack, &choice);
+            moved_tx.send(()).unwrap();
+            result
+        }
+    });
+    assert!(moved.recv_timeout(Duration::from_millis(200)).is_err());
+    assert_ne!(backend.state.lock().windows[0].bounds, HOME);
+    release.send(()).unwrap();
+    typing.join().unwrap().unwrap();
+    taking.join().unwrap().unwrap();
+    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+    let late = core.dispatch(1, "type", &typed(id, "late")).unwrap_err();
+    assert_ne!(late.code, "invalid", "{late}");
+    assert_eq!(backend.state.lock().post_texts.len(), 1);
+}
+
+#[test]
+fn placement_request_from_before_a_failed_close_cannot_move_the_returned_window() {
+    let (backend, core, id) = given_window();
+    let hwnd = backend.state.lock().windows[0].hwnd;
+    let (hook, entered, release) = pause_once();
+    backend.state.lock().list_windows_hook = Some(hook);
+    let placing = std::thread::spawn({
+        let core = Arc::clone(&core);
+        move || {
+            let params = map(json!({"displayId": id, "windowId": hwnd, "x": 5, "y": 5}));
+            core.dispatch(1, "placeWindow", &params)
+        }
+    });
+    entered.recv().unwrap();
+    backend.state.lock().fail_remove = true;
+    assert!(core.end_display_from_ui(id).is_err());
+    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+    release.send(()).unwrap();
+    assert_eq!(placing.join().unwrap().unwrap_err().code, "forbidden");
+    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+}
+
+#[test]
+fn closing_a_display_returns_minimized_hidden_and_cloaked_windows() {
+    for state in ["minimized", "hidden", "cloaked"] {
+        let (backend, core, id) = given_window();
+        {
+            let window = &mut backend.state.lock().windows[0];
+            window.minimized = state == "minimized";
+            window.visible = state != "hidden";
+            window.cloaked = state == "cloaked";
+        }
+        core.end_display_from_ui(id).unwrap();
+        let window = backend.state.lock().windows[0].clone();
+        assert_eq!(window.bounds, HOME, "{state}");
+        assert_eq!(window.minimized, state == "minimized");
+        assert_eq!(window.visible, state != "hidden");
+        assert_eq!(window.cloaked, state == "cloaked");
+    }
+}
+
+#[test]
+fn a_window_that_does_not_respond_stays_and_can_be_taken_back_later() {
+    let (backend, core, id) = given_window();
+    let choice = core
+        .transfer_candidates(id, Transfer::TakeBack)
+        .unwrap()
+        .remove(0);
+    backend.state.lock().unresponsive = Some(choice.hwnd);
+    assert!(
+        core.transfer_window(id, Transfer::TakeBack, &choice)
+            .is_err()
+    );
+    assert_eq!(backend.state.lock().windows[0].bounds, choice.bounds);
+    backend.state.lock().unresponsive = None;
+    core.transfer_window(id, Transfer::TakeBack, &choice)
+        .unwrap();
+    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+}

@@ -100,7 +100,7 @@ impl WindowsCore {
         connection: u64,
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
-        let revision = *self.placement.lock();
+        let revision = *self.placement.read();
         let req: PlaceWindowRequest = parse_request(params)?;
         let managed = self.live_owned_display(connection, req.display_id)?;
         let raw_window_id = req.window_id.ok_or_else(|| {
@@ -118,7 +118,7 @@ impl WindowsCore {
             CoreError::not_found(format!("window {hwnd} does not exist or is not visible"))
         })?;
 
-        let guard = self.placement.lock();
+        let guard = self.placement.write();
         if *guard != revision
             || !self
                 .registry

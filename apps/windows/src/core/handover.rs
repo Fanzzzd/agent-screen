@@ -2,6 +2,8 @@
 use super::{CoreError, ManagedDisplay, WindowsCore, ensure_isolated_virtual_display};
 use crate::win::ccd::{ActiveDisplay, ScreenRect, find_by_target};
 use crate::win::windows::{WindowInfo, window_belongs_to_display};
+use parking_lot::RwLockWriteGuard;
+use std::time::Duration;
 
 #[derive(Debug, Clone)]
 pub(super) struct Home {
@@ -114,7 +116,11 @@ impl WindowsCore {
         direction: Transfer,
         choice: &WindowInfo,
     ) -> Result<(), CoreError> {
-        let mut revision = self.placement.lock();
+        let mut revision = self.interrupt_input(|| {
+            if direction == Transfer::TakeBack {
+                self.cancel_display_loan(id);
+            }
+        });
         let w = self
             .transfer_candidates(id, direction)?
             .into_iter()
@@ -136,9 +142,6 @@ impl WindowsCore {
             _ => return Err(CoreError::forbidden("display layout changed")),
         };
         *revision = revision.wrapping_add(1);
-        if direction == Transfer::TakeBack {
-            self.cancel_display_loan(id);
-        }
         self.backend
             .place_window_no_activate(w.hwnd, target)
             .map_err(|e| CoreError::failed(e.to_string()))?;
@@ -198,27 +201,35 @@ impl WindowsCore {
         Ok(())
     }
 
+    /// Lock window placement. `interrupt` runs until running agent input, such as a
+    /// held key, lets go of its read lock.
+    fn interrupt_input(&self, interrupt: impl Fn()) -> RwLockWriteGuard<'_, u64> {
+        loop {
+            interrupt();
+            if let Some(guard) = self.placement.try_write_for(Duration::from_millis(50)) {
+                return guard;
+            }
+        }
+    }
+
     pub(super) fn restore_handovers(&self, d: &ManagedDisplay) -> Result<(), CoreError> {
         if d.handovers.is_empty() {
             return Ok(());
         }
         self.cancel_display_loan(d.display_id);
         let (bounds, users) = self.topology(d)?;
-        let windows = self
-            .backend
-            .list_windows()
-            .map_err(|e| CoreError::failed(e.to_string()))?;
         let mut result = Ok(());
-        for w in windows {
-            if d.handovers
-                .get(&w.hwnd)
-                .is_some_and(|home| same_window(home, &w))
-                && window_belongs_to_display(w.bounds, bounds)
-            {
-                let target = return_target(d, &w, &users)?;
-                if let Err(err) = self.backend.place_window_no_activate(w.hwnd, target) {
-                    result = Err(CoreError::failed(err.to_string()));
-                }
+        for (hwnd, home) in &d.handovers {
+            let Some(w) = self
+                .backend
+                .inspect_window(*hwnd)
+                .filter(|w| same_window(home, w) && window_belongs_to_display(w.bounds, bounds))
+            else {
+                continue;
+            };
+            let target = return_target(d, &w, &users)?;
+            if let Err(err) = self.backend.return_window(w.hwnd, target) {
+                result = Err(CoreError::failed(err.to_string()));
             }
         }
         result
