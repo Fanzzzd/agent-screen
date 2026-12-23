@@ -1,15 +1,17 @@
-//! Questions to Sway from the input thread. They end at a deadline, or at
-//! once when their command is cancelled, however Sway stalls.
+//! Questions to Sway from the input thread and for element actions. They end at
+//! a deadline, or at once when their command is cancelled, however Sway stalls.
 
-use super::input::{CANCEL_SLICE, TaskCancel};
+use super::input::{CANCEL_SLICE, CancelGuard, InputOrigin, TaskCancel};
 use super::sway_ipc::{MSG_GET_TREE, SwayWindow, exchange, parse_windows};
 use super::wayland_io::poll_fd_until;
 use anyhow::Result;
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd as _;
-use std::path::Path;
-use std::time::Instant;
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::time::{Duration, Instant};
 
 /// The windows of the Sway at `sway_sock`, if it says so by `deadline`.
 pub(crate) fn read_windows_until(
@@ -22,9 +24,36 @@ pub(crate) fn read_windows_until(
         deadline,
         cancel,
     };
-    sway.connect(sway_sock)?;
+    sway.connect(&SockAddr::unix(sway_sock)?)?;
     let tree = exchange(&mut sway, MSG_GET_TREE, &[])?;
     Ok(parse_windows(&tree))
+}
+
+/// As [`read_windows_until`], for an agent's action that waits on an async
+/// worker, which stays free meanwhile. It ends after `patience`, or at once
+/// when dropped or `paused`.
+pub(crate) async fn read_windows_within(
+    sway_sock: PathBuf,
+    patience: Duration,
+    paused: Arc<AtomicBool>,
+) -> Result<Vec<SwayWindow>> {
+    let deadline = Instant::now() + patience;
+    let task = Arc::new(AtomicBool::new(false));
+    let _guard = CancelGuard {
+        flag: task.clone(),
+        disarmed: false,
+    };
+    tokio::task::spawn_blocking(move || {
+        let cancel = TaskCancel {
+            task: &task,
+            paused: &paused,
+            generation: &AtomicU64::new(0),
+            expected_gen: 0,
+            origin: InputOrigin::Agent,
+        };
+        read_windows_until(&sway_sock, deadline, &cancel)
+    })
+    .await?
 }
 
 struct Bounded<'a> {
@@ -34,19 +63,31 @@ struct Bounded<'a> {
 }
 
 impl Bounded<'_> {
-    fn connect(&self, sway_sock: &Path) -> io::Result<()> {
+    fn connect(&self, address: &SockAddr) -> io::Result<()> {
         self.socket.set_nonblocking(true)?;
-        let address = SockAddr::unix(sway_sock)?;
         loop {
             self.check()?;
-            match self.socket.connect(&address) {
+            match self.socket.connect(address) {
                 // Sway has not taken earlier callers yet. No poll tells when it has.
                 Err(why) if why.kind() == ErrorKind::WouldBlock => {
                     std::thread::sleep(self.slice().saturating_duration_since(Instant::now()));
                 }
+                // The connection is being made.
+                Err(why) if why.raw_os_error() == Some(libc::EINPROGRESS) => {
+                    return self.connected();
+                }
                 done => return done,
             }
         }
+    }
+
+    /// Wait for a connection being made, and tell how it went.
+    fn connected(&self) -> io::Result<()> {
+        let fd = self.socket.as_raw_fd();
+        while poll_fd_until(fd, libc::POLLOUT, self.slice(), "Sway").is_err() {
+            self.check()?;
+        }
+        self.socket.take_error()?.map_or(Ok(()), Err)
     }
 
     fn check(&self) -> io::Result<()> {

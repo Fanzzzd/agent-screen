@@ -19,18 +19,14 @@ impl Desk {
         self.core.get_display(1).unwrap().input.cancel_all();
     }
 
-    /// Sway answers nobody until what this gives is dropped.
-    async fn stall_sway(&self) -> mpsc::Sender<()> {
-        let (answer, until) = mpsc::channel();
-        let tree = self.tree.clone();
-        let (stopped, stops) = tokio::sync::oneshot::channel();
-        std::thread::spawn(move || {
-            let _tree = tree.lock();
-            stopped.send(()).unwrap();
-            until.recv().ok();
-        });
-        stops.await.unwrap();
-        answer
+    /// Start an edit that Sway leaves without an answer after `answers` of
+    /// them, and wait until it asks.
+    async fn stalled_edit(self: &Arc<Self>, answers: usize) -> (JoinHandle<Reply>, Stalled) {
+        let field = self.number(FIRST, "Message").await;
+        let mut sway = self.stall_sway(answers);
+        let edit = self.start("elementAction", act(FIRST, field, "insert_text"));
+        sway.asked.recv().await.unwrap();
+        (edit, sway)
     }
 
     /// Start a click on the second window's tile, which no longer says
@@ -95,7 +91,7 @@ async fn look_at_a_stalled_compositor(cancel: bool) {
     let press = desk.start("elementAction", act(SECOND, tile, "press"));
     // Long enough for the press to wait behind the text.
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let stalled = desk.stall_sway().await;
+    let stalled = desk.stall_sway(0);
     go.send(()).unwrap();
     before.await.unwrap().unwrap();
     // Long enough for the press to ask the compositor.
@@ -128,12 +124,67 @@ async fn a_look_at_the_windows_that_gives_up_leaves_nothing_behind() {
     look_at_a_stalled_compositor(false).await;
 }
 
+/// An edit asks Sway for its window as it begins, and again right before it
+/// goes out.
+const LOOKS: std::ops::Range<usize> = 0..2;
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn an_edit_that_waits_for_the_compositor_leaves_the_workers_free() {
+    for answers in LOOKS {
+        let desk = Desk::open().await;
+        let (edit, stalled) = desk.stalled_edit(answers).await;
+        let began = Instant::now();
+        tokio::spawn(async {}).await.unwrap();
+        assert!(began.elapsed() < SOON, "{:?}", began.elapsed());
+        assert!(!edit.is_finished());
+
+        let why = edit.await.unwrap().unwrap_err();
+        assert!(why.message.contains("did not answer in time"), "{why}");
+        assert!(began.elapsed() < Duration::from_secs(5), "{why}");
+        assert_eq!(desk.world.text("/first/field"), "");
+        drop(stalled);
+        let field = desk.number(FIRST, "Message").await;
+        desk.type_in(FIRST, field).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn an_edit_that_waits_for_the_compositor_ends_with_its_caller_or_a_takeover() {
+    for (answers, takeover) in LOOKS.flat_map(|n| [(n, false), (n, true)]) {
+        let desk = Desk::open().await;
+        let display = desk.core.get_display(1).unwrap();
+        // A look at the windows holds one of these while it lasts.
+        let holders = || {
+            let watched = Arc::strong_count(&display.in_takeover);
+            (Arc::strong_count(&display), watched)
+        };
+        let before = holders();
+        let (edit, stalled) = desk.stalled_edit(answers).await;
+        if takeover {
+            display.set_user_control(true);
+            let why = soon(edit).await.unwrap().unwrap_err();
+            assert!(why.message.contains("took over"), "{why}");
+        } else {
+            edit.abort();
+            assert!(soon(edit).await.unwrap_err().is_cancelled());
+        }
+        soon(async {
+            while holders() != before {
+                tokio::time::sleep(Duration::from_millis(10)).await;
+            }
+        })
+        .await;
+        drop(stalled);
+        assert_eq!(desk.world.text("/first/field"), "");
+    }
+}
+
 #[tokio::test(flavor = "multi_thread")]
 async fn a_stalled_compositor_never_holds_up_a_release() {
     for method in ["click", "mouseDown", "mouseUp"] {
         let desk = Desk::open().await;
         let field = desk.number(FIRST, "Message").await;
-        let stalled = desk.stall_sway().await;
+        let stalled = desk.stall_sway(0);
         let input = desk.start(method, at_fields());
         // Long enough for the input to ask the compositor.
         tokio::time::sleep(Duration::from_millis(100)).await;
@@ -156,7 +207,7 @@ async fn a_click_goes_out_though_the_compositor_does_not_answer() {
     let desk = Desk::open().await;
     let behind = desk.number(FIRST, "Message").await;
     let front = desk.number(SECOND, "Message").await;
-    let stalled = desk.stall_sway().await;
+    let stalled = desk.stall_sway(0);
     let began = Instant::now();
     desk.call("click", at_fields()).await.unwrap();
     assert!(began.elapsed() < Duration::from_secs(2));

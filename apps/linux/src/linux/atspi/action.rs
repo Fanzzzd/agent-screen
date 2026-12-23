@@ -4,11 +4,13 @@ use super::{
     map_atspi_role, node_proxy,
 };
 use crate::linux::elements::Outgoing;
+use std::pin::Pin;
 
 /// The last look before an action goes out: whether the element, with the
 /// face it has now, may still be acted on. It also counts the action as on
 /// its way, if that may show another view.
-type Go<'a> = dyn Fn(Face) -> Result<Option<Outgoing>> + Sync + 'a;
+type Go<'a> = dyn Fn(Face) -> Going<'a> + Sync + 'a;
+type Going<'a> = Pin<Box<dyn Future<Output = Result<Option<Outgoing>>> + Send + 'a>>;
 
 /// A numbered element of one window, asked anew each time.
 #[derive(Clone)]
@@ -66,7 +68,7 @@ impl LiveElement {
         let text = value.unwrap_or("");
         match action {
             "read_text" => {
-                go(self.face().await?)?;
+                go(self.face().await?).await?;
                 return read_element_text(&self.conn, &self.target).await;
             }
             "set_value" => self.set_text(text, go).await?,
@@ -94,7 +96,7 @@ impl LiveElement {
         if n <= 0 {
             return Ok(false);
         }
-        let out = go(self.face().await?)?;
+        let out = go(self.face().await?).await?;
         match proxy.call::<_, _, bool>("DoAction", &(0_i32,)).await {
             Ok(true) => Ok(true),
             Ok(false) => {
@@ -110,7 +112,7 @@ impl LiveElement {
 
     async fn grab_focus(&self, go: &Go<'_>) -> Result<()> {
         let proxy = self.proxy("org.a11y.atspi.Component").await?;
-        let _out = go(self.face().await?)?;
+        let _out = go(self.face().await?).await?;
         let focused: bool = proxy.call("GrabFocus", &()).await?;
         if !focused {
             anyhow::bail!("AT-SPI Component.GrabFocus returned false");
@@ -120,7 +122,7 @@ impl LiveElement {
 
     async fn set_text(&self, text: &str, go: &Go<'_>) -> Result<()> {
         let proxy = self.proxy("org.a11y.atspi.EditableText").await?;
-        let _out = go(self.face().await?)?;
+        let _out = go(self.face().await?).await?;
         let ok: bool = proxy.call("SetTextContents", &(text,)).await?;
         if !ok {
             anyhow::bail!("AT-SPI EditableText.SetTextContents returned false");
@@ -133,7 +135,7 @@ impl LiveElement {
         let caret: i32 = text_proxy.get_property("CaretOffset").await.unwrap_or(0);
         let edit_proxy = self.proxy("org.a11y.atspi.EditableText").await?;
         let len = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
-        let _out = go(self.face().await?)?;
+        let _out = go(self.face().await?).await?;
         let ok: bool = edit_proxy.call("InsertText", &(caret, text, len)).await?;
         if !ok {
             anyhow::bail!("AT-SPI EditableText.InsertText returned false");

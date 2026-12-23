@@ -60,9 +60,10 @@ impl TaskCancel<'_> {
     }
 }
 
-pub(super) struct CancelGuard {
-    pub(super) flag: Arc<AtomicBool>,
-    pub(super) disarmed: bool,
+/// Sets `flag` when dropped, unless disarmed: nobody waits for the work any more.
+pub(crate) struct CancelGuard {
+    pub(crate) flag: Arc<AtomicBool>,
+    pub(crate) disarmed: bool,
 }
 
 impl Drop for CancelGuard {

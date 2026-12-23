@@ -32,11 +32,10 @@ mod cmd;
 mod proto;
 
 pub(crate) use self::cmd::{
-    Aim, Aimed, CANCEL_SLICE, Device, InputCommand, InputOrigin, MouseButton, TaskCancel,
+    Aim, Aimed, CANCEL_SLICE, CancelGuard, Device, InputCommand, InputOrigin, MouseButton,
+    TaskCancel,
 };
-use self::cmd::{
-    CancelGuard, InputMessage, InputTask, clamped_hold_seconds, deliver, sleep_cancellable,
-};
+use self::cmd::{InputMessage, InputTask, clamped_hold_seconds, deliver, sleep_cancellable};
 use self::proto::InputRegistryState;
 
 /// Upper bounds preventing a stalled compositor from hanging display startup or input.

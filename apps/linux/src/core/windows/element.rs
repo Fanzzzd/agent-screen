@@ -2,10 +2,11 @@ use super::{
     Arc, LinuxDisplay, Map, Result, SwayWindow, Value, atspi, json,
     window_match::verify_click_target_unobstructed,
 };
+use crate::linux::AtspiRef;
 use crate::linux::atspi::{ElementOutcome, LiveElement};
 use crate::linux::elements::Outgoing;
 use crate::linux::input::{Aim, Aimed, InputCommand, MouseButton, TaskCancel};
-use crate::linux::sway_query::read_windows_until;
+use crate::linux::sway_query::{read_windows_until, read_windows_within};
 use agent_screen_model::numbers::{Face, Live, Numbers, Sent, Stale, Stamp, edits};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
@@ -27,10 +28,13 @@ fn check_target<E: Clone + Eq + std::hash::Hash>(
 /// other input to the display waits meanwhile.
 const AIM_PATIENCE: Duration = Duration::from_secs(2);
 
+/// How long the compositor has to show an element's window to an action that
+/// the app itself carries out. Other input goes on meanwhile.
+const WINDOW_PATIENCE: Duration = Duration::from_secs(2);
+
 /// The last look at a numbered element, taken where its action goes out:
 /// after every wait for the app or for other input.
-#[derive(Clone)]
-struct Gate {
+pub(crate) struct Gate {
     display: Arc<LinuxDisplay>,
     /// Kept here because others hold the compositor's lock while they wait
     /// for Sway.
@@ -38,13 +42,50 @@ struct Gate {
     window: i64,
     element: usize,
     /// As the agent saw it when it asked.
-    stamp: Stamp,
+    pub(crate) stamp: Stamp,
 }
 
 impl Gate {
-    fn window(&self) -> Result<SwayWindow> {
-        let mut windows = self.display.windows()?.into_iter();
-        Ok(windows.find(|w| w.id == self.window).ok_or(StaleElement)?)
+    /// For the element numbered `element` in `window`, and where the app
+    /// keeps it.
+    pub(crate) fn on(
+        display: Arc<LinuxDisplay>,
+        window: i64,
+        element: usize,
+    ) -> Result<(Self, AtspiRef)> {
+        let (target, stamp) = {
+            let guard = display.elements.lock();
+            let nums = guard.get(&window).ok_or(StaleElement)?;
+            (
+                nums.get(element).cloned().ok_or(StaleElement)?,
+                nums.stamp(element).cloned().ok_or(StaleElement)?,
+            )
+        };
+        let gate = Self {
+            sway_socket: display.display_env().sway_socket,
+            display,
+            window,
+            element,
+            stamp,
+        };
+        Ok((gate, target))
+    }
+
+    async fn window(&self) -> Result<SwayWindow> {
+        let paused = self.display.in_takeover.clone();
+        let seen = read_windows_within(self.sway_socket.clone(), WINDOW_PATIENCE, paused).await;
+        // A Takeover also ends the read, so it is the reason to give.
+        self.taken()?;
+        let windows = seen?;
+        self.display.saw_windows(&windows);
+        let window = windows.into_iter().find(|w| w.id == self.window);
+        Ok(window.ok_or(StaleElement)?)
+    }
+
+    /// The element as it is now, with the `face` the app just gave it.
+    async fn live(&self, face: Face) -> Result<Live> {
+        let title = Some(self.window().await?.title);
+        Ok(Live { face, title })
     }
 
     fn taken(&self) -> Result<()> {
@@ -58,8 +99,11 @@ impl Gate {
     }
 
     /// Let the action go out if the element still is what the agent saw. One
-    /// that does `what` is on its way before any other action can pass.
-    fn open(&self, now: &Live, what: Option<Sent>) -> Result<Option<Outgoing>> {
+    /// that does `what` is on its way before any other action can pass, and
+    /// before a Takeover can begin. Takeover changes also lock `takeover`
+    /// before `elements`.
+    pub(crate) fn open(&self, now: &Live, what: Option<Sent>) -> Result<Option<Outgoing>> {
+        let _control = self.display.takeover.lock();
         self.taken()?;
         let mut tables = self.display.elements.lock();
         let nums = tables.get_mut(&self.window).ok_or(StaleElement)?;
@@ -137,38 +181,19 @@ pub(crate) async fn element_action(
     action: &str,
     value: Option<&str>,
 ) -> Result<Map<String, Value>> {
-    let (target, stamp) = {
-        let guard = display.elements.lock();
-        let nums = guard.get(&window_id).ok_or(StaleElement)?;
-        (
-            nums.get(element).cloned().ok_or(StaleElement)?,
-            nums.stamp(element).cloned().ok_or(StaleElement)?,
-        )
-    };
-    let env = display.display_env();
-    let gate = Gate {
-        display: display.clone(),
-        sway_socket: env.sway_socket,
-        window: window_id,
-        element,
-        stamp,
-    };
-    let asked = gate.clone();
-    let window = tokio::task::spawn_blocking(move || asked.window()).await??;
-    gate.taken()?;
+    let (gate, target) = Gate::on(display.clone(), window_id, element)?;
+    let window = gate.window().await?;
 
-    let live = LiveElement::find(&env.atspi_address, &window, target).await?;
-    let now = |face: Face| {
-        let title = Some(gate.window()?.title);
-        Ok::<_, anyhow::Error>(Live { face, title })
-    };
+    let live = LiveElement::find(&display.display_env().atspi_address, &window, target).await?;
     let what = Sent::of_action(action, gate.stamp.face(), None);
     let outcome = live
-        .perform(action, value, &|face| gate.open(&now(face)?, what))
+        .perform(action, value, &|face| {
+            Box::pin(async { gate.open(&gate.live(face).await?, what) })
+        })
         .await?;
     if edits(action)
         && let Ok(face) = live.face().await
-        && let Ok(now) = now(face)
+        && let Ok(now) = gate.live(face).await
         && let Some(nums) = display.elements.lock().get_mut(&window_id)
     {
         nums.edited(&gate.stamp.clone().edited(&now));

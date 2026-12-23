@@ -3,6 +3,7 @@
 
 mod app;
 mod delivery;
+mod takeover;
 
 use self::app::{APP, ENTRY, FRAME, LINK, Node, PANEL, World};
 use crate::control::{Reply, dispatch::handle_request};
@@ -86,13 +87,36 @@ impl Device for Recorder {
     }
 }
 
+/// Holds Sway up once it has answered `answers` more requests.
+struct Stall {
+    answers: usize,
+    asked: UnboundedSender<()>,
+    until: mpsc::Receiver<()>,
+}
+
+/// A Sway that stops answering, until this is dropped.
+struct Stalled {
+    /// Hears of the first request that gets no answer.
+    asked: UnboundedReceiver<()>,
+    _answer: mpsc::Sender<()>,
+}
+
 /// Answer Sway IPC on `socket` with `tree` as it is at each request.
-fn serve_sway(socket: &Path, tree: Arc<Mutex<Value>>) {
+fn serve_sway(socket: &Path, tree: Arc<Mutex<Value>>, stall: Arc<Mutex<Option<Stall>>>) {
     let listener = UnixListener::bind(socket).unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
             while let Ok((kind, _)) = read_frame(&mut stream) {
+                let stalls = stall.lock().take_if(|stall| {
+                    let now = stall.answers == 0;
+                    stall.answers = stall.answers.saturating_sub(1);
+                    now
+                });
+                if let Some(Stall { asked, until, .. }) = stalls {
+                    asked.send(()).ok();
+                    until.recv().ok();
+                }
                 let body = tree.lock().to_string();
                 let frame = encode_frame(kind, body.as_bytes()).unwrap();
                 if stream.write_all(&frame).is_err() {
@@ -158,6 +182,7 @@ struct Desk {
     world: Arc<World>,
     /// What Sway answers.
     tree: Arc<Mutex<Value>>,
+    stall: Arc<Mutex<Option<Stall>>>,
     clicks: Arc<Mutex<Vec<(f64, f64)>>>,
     began: tokio::sync::Mutex<UnboundedReceiver<()>>,
     hold: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
@@ -186,7 +211,8 @@ impl Desk {
             runtime_dir: runtime_dir.clone(),
         };
         let tree = Arc::new(Mutex::new(two_windows()));
-        serve_sway(&env.sway_socket, tree.clone());
+        let stall = Arc::<Mutex<_>>::default();
+        serve_sway(&env.sway_socket, tree.clone(), stall.clone());
         let world = chat_app();
         let app = app::serve(&env.atspi_address, &world).await;
 
@@ -252,6 +278,7 @@ impl Desk {
             ledger: Arc::default(),
             world,
             tree,
+            stall,
             clicks,
             began: tokio::sync::Mutex::new(began),
             hold,
@@ -301,6 +328,21 @@ impl Desk {
     fn retitle(&self, title: &str) {
         self.tree.lock()["nodes"][0]["nodes"][0]["name"] = json!(title);
         self.world.change("/first", |n| n.name = title.into());
+    }
+
+    /// Let Sway answer `answers` more requests and then nobody.
+    fn stall_sway(&self, answers: usize) -> Stalled {
+        let (asked_tx, asked) = unbounded_channel();
+        let (answer, until) = mpsc::channel();
+        *self.stall.lock() = Some(Stall {
+            answers,
+            asked: asked_tx,
+            until,
+        });
+        Stalled {
+            asked,
+            _answer: answer,
+        }
     }
 
     /// Hold up the next input until the sender this gives is dropped or used.

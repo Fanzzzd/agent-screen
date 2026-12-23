@@ -430,6 +430,8 @@ async fn window_state_for_window(
 }
 
 mod element;
+#[cfg(test)]
+pub(crate) use element::Gate;
 pub(crate) use element::{StaleElement, element_action};
 
 /// Poll `window`'s AT-SPI2 tree until `conditions` fire, the window/display ends,
