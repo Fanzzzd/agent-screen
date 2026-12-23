@@ -31,6 +31,26 @@ pub struct Face {
 }
 
 impl Face {
+    /// Identity of a control described by the Linux or Windows tree vocabulary.
+    pub fn from_tree_role(role: &str, label: Option<&str>) -> Self {
+        let ax = match role {
+            "textfield" | "spinner" => "AXTextField",
+            "document" | "textarea" => "AXTextArea",
+            "combobox" => "AXComboBox",
+            "button" | "splitbutton" => "AXButton",
+            "checkbox" => "AXCheckBox",
+            "radiobutton" => "AXRadioButton",
+            "link" => "AXLink",
+            "menuitem" => "AXMenuItem",
+            "statictext" => "AXStaticText",
+            "window" => "AXWindow",
+            "row" | "listitem" | "treeitem" | "dataitem" => "AXRow",
+            "cell" => "AXCell",
+            _ => role,
+        };
+        Self::new(ax, Some(role.into()), label, None)
+    }
+
     /// The label is the title, or else the description, as in the tree.
     pub fn new(
         role: impl Into<String>,

@@ -23,6 +23,8 @@ pub(crate) mod clipboard;
 pub(crate) mod compositor;
 #[cfg(target_os = "linux")]
 pub(crate) mod dbus;
+#[cfg(target_os = "linux")]
+pub(crate) mod elements;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod launcher;
 #[cfg(target_os = "linux")]
@@ -32,6 +34,8 @@ pub(crate) mod tray;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod input;
+#[cfg(target_os = "linux")]
+pub(crate) mod sway_query;
 #[cfg(target_os = "linux")]
 pub(crate) mod wayland_io;
 

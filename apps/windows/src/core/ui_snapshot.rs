@@ -136,9 +136,15 @@ impl WindowsCore {
         {
             let mut set = self.takeover_displays.lock();
             if active {
-                set.insert(display_id);
-            } else {
-                set.remove(&display_id);
+                if set.insert(display_id) {
+                    self.elements.lock().taken_over(display_id);
+                }
+            } else if set.remove(&display_id) {
+                self.elements.lock().sent(
+                    display_id,
+                    agent_screen_model::numbers::Sent::Navigate,
+                    None,
+                );
             }
         }
         self.apply_queue_takeover(display_id, active);

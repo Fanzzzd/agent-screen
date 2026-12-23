@@ -320,7 +320,7 @@ pub trait HostBackend: Send + Sync {
         runtime_id: &[i32],
         action: &UiaAction,
         unrestricted: bool,
-        start: &dyn Fn() -> bool,
+        start: &dyn Fn(i32, &str) -> Result<(), UiaError>,
     ) -> Result<UiaActionOutcome, UiaError> {
         let _ = (hwnd, runtime_id, action, unrestricted, start);
         Err(UiaError::UnsupportedPlatform)
@@ -673,7 +673,7 @@ impl HostBackend for LiveWindowsBackend {
         runtime_id: &[i32],
         action: &UiaAction,
         unrestricted: bool,
-        start: &dyn Fn() -> bool,
+        start: &dyn Fn(i32, &str) -> Result<(), UiaError>,
     ) -> Result<UiaActionOutcome, UiaError> {
         perform_uia_action(hwnd, runtime_id, action, unrestricted, start)
     }

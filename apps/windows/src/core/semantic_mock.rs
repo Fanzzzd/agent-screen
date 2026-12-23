@@ -19,6 +19,13 @@ pub(crate) type SendClickCall = (u64, u64, i32, i32, MouseButton, u8, Vec<u16>);
 pub(crate) type SendDragCall = (u64, u64, i32, i32, i32, i32, Vec<u16>);
 pub(crate) type SendScrollCall = (u64, u64, i32, i32, f64, f64, Vec<u16>);
 
+/// When an input action fails.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Failure {
+    BeforeFirstEvent,
+    PartWay,
+}
+
 #[derive(Default)]
 #[expect(
     clippy::struct_excessive_bools,
@@ -59,6 +66,7 @@ pub(crate) struct SemanticState {
     pub(crate) uia_find_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) uia_act_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) fail_send_input: bool,
+    pub(crate) fail_delivery: Option<Failure>,
     pub(crate) fail_ping: bool,
     pub(crate) fail_probe_driver: bool,
     pub(crate) guard_layouts: Vec<GuardLayout>,
@@ -104,6 +112,17 @@ impl SemanticMockBackend {
         st.uia_trees.insert(9001, sample_uia_tree());
         Arc::new(Self {
             state: Mutex::new(st),
+        })
+    }
+
+    fn deliver(&self, hwnd: u64) -> Result<(), WindowError> {
+        let failure = self.state.lock().fail_delivery;
+        failure.map_or(Ok(()), |when| {
+            let why = WindowError::InvalidHandle(hwnd);
+            Err(match when {
+                Failure::BeforeFirstEvent => WindowError::NotSent(Box::new(why)),
+                Failure::PartWay => why,
+            })
         })
     }
 }
@@ -358,6 +377,7 @@ impl HostBackend for SemanticMockBackend {
         button: MouseButton,
         count: u8,
     ) -> Result<(), WindowError> {
+        self.deliver(hwnd)?;
         self.state
             .lock()
             .post_clicks
@@ -366,6 +386,7 @@ impl HostBackend for SemanticMockBackend {
     }
 
     fn post_text(&self, hwnd: u64, text: &str) -> Result<(), WindowError> {
+        self.deliver(hwnd)?;
         let hook = self.state.lock().post_text_hook.clone();
         if let Some(hook) = hook {
             hook();
@@ -375,6 +396,7 @@ impl HostBackend for SemanticMockBackend {
     }
 
     fn post_key_chord(&self, hwnd: u64, chord: &KeyChord) -> Result<(), WindowError> {
+        self.deliver(hwnd)?;
         self.state.lock().post_keys.push((hwnd, chord.clone()));
         Ok(())
     }
@@ -413,6 +435,7 @@ impl HostBackend for SemanticMockBackend {
         button: MouseButton,
         down: bool,
     ) -> Result<(), WindowError> {
+        self.deliver(hwnd)?;
         self.state
             .lock()
             .post_buttons
@@ -428,6 +451,7 @@ impl HostBackend for SemanticMockBackend {
         delta_x: f64,
         delta_y: f64,
     ) -> Result<(), WindowError> {
+        self.deliver(hwnd)?;
         self.state
             .lock()
             .post_scrolls
@@ -443,6 +467,7 @@ impl HostBackend for SemanticMockBackend {
         to_x: i32,
         to_y: i32,
     ) -> Result<(), WindowError> {
+        self.deliver(hwnd)?;
         self.state
             .lock()
             .post_drags
@@ -460,6 +485,7 @@ impl HostBackend for SemanticMockBackend {
         count: u8,
         modifier_vks: &[u16],
     ) -> Result<(), WindowError> {
+        self.deliver(hwnd)?;
         let mut st = self.state.lock();
         if st.fail_send_input {
             return Err(WindowError::InvalidHandle(hwnd));
@@ -486,6 +512,7 @@ impl HostBackend for SemanticMockBackend {
         to_y: i32,
         modifier_vks: &[u16],
     ) -> Result<(), WindowError> {
+        self.deliver(hwnd)?;
         self.state.lock().send_drags.push((
             permit.request_id(),
             hwnd,
@@ -508,6 +535,7 @@ impl HostBackend for SemanticMockBackend {
         delta_y: f64,
         modifier_vks: &[u16],
     ) -> Result<(), WindowError> {
+        self.deliver(hwnd)?;
         self.state.lock().send_scrolls.push((
             permit.request_id(),
             hwnd,
@@ -526,6 +554,7 @@ impl HostBackend for SemanticMockBackend {
         hwnd: u64,
         chord: &KeyChord,
     ) -> Result<(), WindowError> {
+        self.deliver(hwnd)?;
         self.state
             .lock()
             .send_keys
@@ -540,6 +569,7 @@ impl HostBackend for SemanticMockBackend {
         chord: &KeyChord,
         duration: Duration,
     ) -> Result<(), WindowError> {
+        self.deliver(hwnd)?;
         self.state
             .lock()
             .send_hold_keys
@@ -567,7 +597,7 @@ impl HostBackend for SemanticMockBackend {
         runtime_id: &[i32],
         action: &UiaAction,
         unrestricted: bool,
-        start: &dyn Fn() -> bool,
+        start: &dyn Fn(i32, &str) -> Result<(), UiaError>,
     ) -> Result<UiaActionOutcome, UiaError> {
         let (find, act) = {
             let st = self.state.lock();
@@ -576,20 +606,24 @@ impl HostBackend for SemanticMockBackend {
         if let Some(find) = find {
             find();
         }
-        if !start() {
-            return Err(UiaError::Unresponsive);
+        let node = {
+            let st = self.state.lock();
+            let root = st
+                .uia_trees
+                .get(&hwnd)
+                .ok_or(UiaError::WindowUnavailable(hwnd))?;
+            crate::win::uia::find_node_by_runtime_id(root, runtime_id)
+                .cloned()
+                .ok_or(UiaError::ElementStale(0))?
+        };
+        if matches!(action, UiaAction::Press) && !node.patterns.invoke {
+            return Err(UiaError::UnsupportedAction("no Invoke pattern".into()));
         }
+        start(node.control_type, &node.name)?;
         if let Some(act) = act {
             act();
         }
         let mut st = self.state.lock();
-        let root = st
-            .uia_trees
-            .get(&hwnd)
-            .ok_or(UiaError::WindowUnavailable(hwnd))?;
-        let node = crate::win::uia::find_node_by_runtime_id(root, runtime_id)
-            .cloned()
-            .ok_or(UiaError::ElementStale(0))?;
         if node.is_password
             && !unrestricted
             && matches!(
@@ -602,13 +636,7 @@ impl HostBackend for SemanticMockBackend {
         st.uia_actions
             .push((hwnd, runtime_id.to_vec(), action.clone()));
         match action {
-            UiaAction::Press => {
-                if node.patterns.invoke {
-                    Ok(UiaActionOutcome::Done { note: None })
-                } else {
-                    Err(UiaError::UnsupportedAction("no Invoke pattern".into()))
-                }
-            }
+            UiaAction::Press => Ok(UiaActionOutcome::Done { note: None }),
             UiaAction::ReadText => Ok(UiaActionOutcome::ReadText {
                 text: node.value,
                 selected: Some("notes".into()),

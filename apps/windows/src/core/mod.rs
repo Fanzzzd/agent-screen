@@ -18,6 +18,8 @@ pub mod routing;
 #[cfg(test)]
 pub(crate) mod semantic_mock;
 #[cfg(test)]
+mod stale_element_tests;
+#[cfg(test)]
 pub(crate) mod tests;
 mod types;
 pub mod ui_snapshot;

@@ -1,17 +1,22 @@
 //! Live handle to one Linux Agent Display (headless Sway + private D-Bus/AT-SPI2
 //! + Wayland capture + virtual input + per-window element numbering).
 
-use crate::linux::AtspiRef;
+#[cfg(target_os = "linux")]
+use crate::linux::DisplayEnv;
 #[cfg(target_os = "linux")]
 use crate::linux::capture::{self, CaptureHandle};
 #[cfg(target_os = "linux")]
-use crate::linux::compositor::HeadlessCompositor;
+use crate::linux::compositor::{HeadlessCompositor, read_windows};
 #[cfg(target_os = "linux")]
-use crate::linux::input::InputHandle;
+use crate::linux::elements::Elements;
 #[cfg(target_os = "linux")]
-use crate::linux::sway_ipc::SwayWindow;
+use crate::linux::input::{InputHandle, TaskCancel};
+#[cfg(target_os = "linux")]
+use crate::linux::sway_ipc::{SwayWindow, window_at};
+#[cfg(target_os = "linux")]
+use crate::linux::sway_query::read_windows_until;
 use agent_screen_model::model::DisplayId;
-use agent_screen_model::numbers::Numbers;
+use agent_screen_model::numbers::Sent;
 #[cfg(target_os = "linux")]
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -20,6 +25,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 /// Coordinated registry of launched app PIDs and shutdown state so concurrent
 /// `launch_app` and `end_display`/`shutdown` calls can never orphan a child.
@@ -51,7 +58,7 @@ pub(crate) struct LinuxDisplay {
     pub pending_owner: Mutex<Option<String>>,
     pub client: Mutex<String>,
     pub preview_url: Mutex<Option<String>>,
-    pub numbers: Mutex<HashMap<i64, Numbers<AtspiRef>>>,
+    pub elements: Elements,
     pub dispositions: Mutex<HashMap<i64, String>>,
     pub launch_registry: Mutex<LaunchRegistry>,
     pub in_takeover: Arc<AtomicBool>,
@@ -65,12 +72,36 @@ pub(crate) struct LinuxDisplay {
     pub sway_pid: Option<(u32, u64)>,
     #[cfg(target_os = "linux")]
     pub runtime_dir: PathBuf,
+    /// Fixed for the display's life. Kept out of `compositor`, whose lock is
+    /// held while Sway answers.
+    #[cfg(target_os = "linux")]
+    pub env: DisplayEnv,
     #[cfg(target_os = "linux")]
     pub compositor: Mutex<HeadlessCompositor>,
     #[cfg(target_os = "linux")]
     pub capture: Arc<CaptureHandle>,
     #[cfg(target_os = "linux")]
     pub input: Arc<InputHandle>,
+}
+
+/// How long a click waits for Sway to say where it lands. All other input to
+/// the display waits meanwhile.
+#[cfg(target_os = "linux")]
+const LANDS_PATIENCE: Duration = Duration::from_millis(500);
+
+/// Which window a click at a point lands in, asked right before it goes out.
+/// None where Sway can't tell in time, or the click is cancelled.
+#[cfg(target_os = "linux")]
+pub(crate) fn click_lands(
+    sway_socket: PathBuf,
+) -> impl Fn((f64, f64), &TaskCancel<'_>) -> Option<i64> + Send + 'static {
+    move |at, cancel| {
+        let deadline = Instant::now() + LANDS_PATIENCE;
+        window_at(
+            &read_windows_until(&sway_socket, deadline, cancel).ok()?,
+            at,
+        )
+    }
 }
 
 impl LinuxDisplay {
@@ -91,11 +122,14 @@ impl LinuxDisplay {
         let sway_pid = compositor.sway_pid();
         let in_takeover = Arc::new(AtomicBool::new(false));
         let capture = CaptureHandle::new(compositor.env.wayland_socket.clone());
+        let elements = Elements::default();
         let input = Arc::new(InputHandle::start(
             compositor.env.wayland_socket.clone(),
             width,
             height,
             in_takeover.clone(),
+            elements.clone(),
+            click_lands(compositor.env.sway_socket.clone()),
         )?);
 
         let cap_for_web = capture.clone();
@@ -118,7 +152,7 @@ impl LinuxDisplay {
             pending_owner: Mutex::new(None),
             client: Mutex::new(client),
             preview_url: Mutex::new(preview_url),
-            numbers: Mutex::new(HashMap::new()),
+            elements,
             dispositions: Mutex::new(HashMap::new()),
             launch_registry: Mutex::new(LaunchRegistry {
                 closing: false,
@@ -137,6 +171,7 @@ impl LinuxDisplay {
             profile_dir,
             sway_pid,
             runtime_dir,
+            env: compositor.env.clone(),
             compositor: Mutex::new(compositor),
             capture,
             input,
@@ -182,11 +217,14 @@ impl LinuxDisplay {
         let width = compositor.width;
         let height = compositor.height;
         let capture = CaptureHandle::new(compositor.env.wayland_socket.clone());
+        let elements = Elements::default();
         let input = Arc::new(InputHandle::start(
             compositor.env.wayland_socket.clone(),
             width,
             height,
             in_takeover.clone(),
+            elements.clone(),
+            click_lands(compositor.env.sway_socket.clone()),
         )?);
 
         let cap_for_web = capture.clone();
@@ -209,7 +247,7 @@ impl LinuxDisplay {
             pending_owner: Mutex::new(pending_owner),
             client: Mutex::new(String::new()),
             preview_url: Mutex::new(preview_url),
-            numbers: Mutex::new(HashMap::new()),
+            elements,
             dispositions: Mutex::new(HashMap::new()),
             launch_registry: Mutex::new(LaunchRegistry {
                 closing: false,
@@ -228,6 +266,7 @@ impl LinuxDisplay {
             profile_dir,
             sway_pid,
             runtime_dir,
+            env: compositor.env.clone(),
             compositor: Mutex::new(compositor),
             capture,
             input,
@@ -282,6 +321,17 @@ impl LinuxDisplay {
             .or_else(|| crate::web::preview_url(self.id))
     }
 
+    /// Runs under the Takeover lock, so whoever holds it sees a Takeover that
+    /// is over as input cancelled.
+    fn hand_back(&self) {
+        if self.in_takeover.load(Ordering::Acquire) {
+            self.elements.sent(Sent::Navigate, None);
+        }
+        self.in_takeover.store(false, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        self.input.cancel_all();
+    }
+
     pub(crate) fn is_in_takeover(&self) -> bool {
         self.in_takeover.load(Ordering::Acquire)
     }
@@ -313,9 +363,10 @@ impl LinuxDisplay {
         self.client.lock().clone()
     }
 
+    /// Takes no lock, so nobody who asks waits for Sway.
     #[cfg(target_os = "linux")]
-    pub(crate) fn display_env(&self) -> crate::linux::DisplayEnv {
-        self.compositor.lock().env.clone()
+    pub(crate) fn display_env(&self) -> &DisplayEnv {
+        &self.env
     }
 
     /// Atomically snapshot `(in_takeover, has_open_help, last_resolution)` under the Takeover lock.
@@ -352,13 +403,11 @@ impl LinuxDisplay {
             if ended {
                 state.last_resolution = Some("withdrawn");
                 state.generation = state.generation.wrapping_add(1);
-                self.in_takeover.store(false, Ordering::Release);
+                self.hand_back();
             }
             (had, ended)
         };
         if ended_takeover {
-            #[cfg(target_os = "linux")]
-            self.input.cancel_all();
             self.takeover_notify.notify_waiters();
         }
         had
@@ -375,13 +424,11 @@ impl LinuxDisplay {
             if ended {
                 state.last_resolution = Some("continue");
                 state.generation = state.generation.wrapping_add(1);
-                self.in_takeover.store(false, Ordering::Release);
+                self.hand_back();
             }
             ended
         };
         if ended_takeover {
-            #[cfg(target_os = "linux")]
-            self.input.cancel_all();
             self.takeover_notify.notify_waiters();
         }
         Ok(())
@@ -397,15 +444,15 @@ impl LinuxDisplay {
                 if !self.in_takeover.swap(true, Ordering::AcqRel) {
                     state.generation = state.generation.wrapping_add(1);
                 }
+                #[cfg(target_os = "linux")]
+                self.input.cancel_all();
             } else {
                 state.help_reason = None;
                 state.last_resolution = Some("handedBack");
                 state.generation = state.generation.wrapping_add(1);
-                self.in_takeover.store(false, Ordering::Release);
+                self.hand_back();
             }
         }
-        #[cfg(target_os = "linux")]
-        self.input.cancel_all();
         self.takeover_notify.notify_waiters();
     }
 
@@ -486,7 +533,20 @@ impl LinuxDisplay {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn windows(&self) -> Result<Vec<SwayWindow>> {
-        self.compositor.lock().windows()
+        // Sway may take seconds, so nobody waits for the compositor meanwhile.
+        let windows = read_windows(&self.display_env().sway_socket)?;
+        self.saw_windows(&windows);
+        Ok(windows)
+    }
+
+    /// Retire the numbers of windows that are not among `windows`, all there are.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn saw_windows(&self, windows: &[SwayWindow]) {
+        for (id, nums) in self.elements.lock().iter_mut() {
+            if !windows.iter().any(|w| w.id == *id) {
+                nums.left();
+            }
+        }
     }
 
     #[cfg(target_os = "linux")]

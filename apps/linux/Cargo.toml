@@ -33,6 +33,7 @@ libc.workspace = true
 memmap2 = "0.9"
 parking_lot.workspace = true
 serde.workspace = true
+socket2 = "0.6"
 tempfile.workspace = true
 thiserror.workspace = true
 tokio-util.workspace = true

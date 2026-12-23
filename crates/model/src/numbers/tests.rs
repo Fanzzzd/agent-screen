@@ -572,3 +572,57 @@ fn an_action_sends_what_its_input_can_do() {
         assert!(!edits(quiet));
     }
 }
+
+#[test]
+fn a_tree_role_maps_to_the_role_its_rules_know() {
+    for (ax, roles) in [
+        ("AXTextField", &["textfield", "spinner"][..]),
+        ("AXTextArea", &["document", "textarea"]),
+        ("AXComboBox", &["combobox"]),
+        ("AXButton", &["button", "splitbutton"]),
+        ("AXCheckBox", &["checkbox"]),
+        ("AXRadioButton", &["radiobutton"]),
+        ("AXLink", &["link"]),
+        ("AXMenuItem", &["menuitem"]),
+        ("AXStaticText", &["statictext"]),
+        ("AXWindow", &["window"]),
+        ("AXRow", &["row", "listitem", "treeitem", "dataitem"]),
+        ("AXCell", &["cell"]),
+    ] {
+        for role in roles {
+            let face = Face::from_tree_role(role, Some("Name"));
+            assert_eq!(face.role, ax, "{role}");
+            assert_eq!(face.subrole.as_deref(), Some(*role));
+            assert_eq!(face.label.as_deref(), Some("Name"));
+        }
+    }
+}
+
+#[test]
+fn a_tree_role_without_rules_keeps_its_name() {
+    for role in ["tab", "slider", "hyperlink", "Button", "AXButton", ""] {
+        let face = Face::from_tree_role(role, None);
+        assert_eq!(face.role, role);
+        assert_eq!(face.subrole.as_deref(), Some(role));
+        assert_eq!(face.label, None);
+    }
+}
+
+#[test]
+fn tree_roles_that_share_a_role_still_tell_elements_apart() {
+    let face = |role| Face::from_tree_role(role, Some("Total"));
+    assert!(face("textfield").matches(&face("textfield")));
+    assert!(!face("textfield").matches(&face("spinner")));
+    assert!(!face("listitem").matches(&face("treeitem")));
+}
+
+#[test]
+fn a_tree_label_is_trimmed_and_an_empty_one_is_none() {
+    let label = |text| Face::from_tree_role("button", text).label;
+    assert_eq!(label(Some("  Send \n")).as_deref(), Some("Send"));
+    assert_eq!(label(Some("\u{200e}Send\u{200b}")).as_deref(), Some("Send"));
+    assert_eq!(label(Some("Send now")).as_deref(), Some("Send now"));
+    for empty in [Some(""), Some("  \t"), Some("\u{200b}"), None] {
+        assert_eq!(label(empty), None, "{empty:?}");
+    }
+}

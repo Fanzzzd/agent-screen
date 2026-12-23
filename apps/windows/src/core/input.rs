@@ -42,6 +42,7 @@ impl WindowsCore {
         all_windows: &[WindowInfo],
         bounds: ScreenRect,
     ) -> HashMap<u64, u32> {
+        self.elements.lock().track(display_id, all_windows, bounds);
         let live_pids: HashMap<u64, u32> = all_windows.iter().map(|w| (w.hwnd, w.pid)).collect();
         let mut reg = self.registry.lock();
         let Some(disp) = reg.displays.get_mut(&display_id) else {

@@ -2,15 +2,20 @@
 //! and pointer/keyboard control method handlers for [`super::WindowsCore`].
 
 use super::backend::CdpAction;
+use super::elements::Outgoing;
 use super::input::display_point_to_screen;
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
 use crate::win::cdp::cdp_modifiers_mask;
 use crate::win::input::{parse_modifier_vk, wheel_delta_units};
-use crate::win::windows::{MouseButton, WindowInfo, parse_key_chord, window_belongs_to_display};
+use crate::win::windows::{
+    KeyChord, MouseButton, WindowError, WindowInfo, parse_key_chord, window_belongs_to_display,
+};
 use agent_screen_mcp::protocol::{
     ClickRequest, DisplayOnlyRequest, DragRequest, HoldKeyRequest, KeyRequest, MouseButtonRequest,
     MoveRequest, ScrollRequest, TypeRequest,
 };
+use agent_screen_model::keychord;
+use agent_screen_model::numbers::Sent;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
@@ -88,10 +93,16 @@ impl WindowsCore {
         port: u16,
         title: &str,
         action: &CdpAction,
+        going: Option<Outgoing>,
     ) -> Result<bool, CoreError> {
         match self.backend.dispatch_cdp(port, Some(title), action) {
             Ok(()) => Ok(true),
-            Err(err) if err.is_pre_dispatch() => Ok(false),
+            Err(err) if err.is_pre_dispatch() => {
+                if let Some(going) = going {
+                    going.withdraw();
+                }
+                Ok(false)
+            }
             Err(err) => Err(CoreError::failed(format!(
                 "CDP dispatch failed after delivery started: {err}"
             ))),
@@ -167,98 +178,6 @@ impl WindowsCore {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal pointer click dispatcher shared by computer and act_on_element"
-    )]
-    pub(super) fn execute_click_at(
-        &self,
-        managed: &ManagedDisplay,
-        x: f64,
-        y: f64,
-        button: MouseButton,
-        count: u8,
-        modifiers: &[String],
-        real_input: bool,
-        purpose: Option<&str>,
-        expect_seconds: Option<u64>,
-    ) -> Result<(InputRoute, WindowInfo), CoreError> {
-        let modifier_vks = parse_modifiers(modifiers)?;
-        let (screen_x, screen_y) = display_point_to_screen(managed.bounds, x, y)?;
-        let target = self.resolve_window_at(managed, screen_x, screen_y, x, y)?;
-        let policy = self.check_target_policy(target.pid)?;
-        let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
-
-        if policy.blocks_background() && !real_input {
-            return Err(CoreError::forbidden(
-                "target belongs to a Protected App; use real_input with user approval or enable unrestricted mode",
-            ));
-        }
-
-        let route = choose_input_route(cdp_port.is_some(), real_input, !modifier_vks.is_empty());
-        let cdp_sent = if route == InputRoute::Cdp
-            && let Some(port) = cdp_port
-        {
-            let (lx, ly) = screen_to_window_local_f64(&target, screen_x, screen_y);
-            let action = CdpAction::Click {
-                x: lx,
-                y: ly,
-                button,
-                count: count.max(1),
-                modifiers: cdp_modifiers_mask(modifiers),
-            };
-            self.try_dispatch_cdp(port, &target.title, &action)?
-        } else {
-            false
-        };
-        let actual_route = if cdp_sent {
-            InputRoute::Cdp
-        } else {
-            match choose_input_route(false, real_input, !modifier_vks.is_empty()) {
-                InputRoute::PostMessage => {
-                    self.backend
-                        .post_click_screen(target.hwnd, screen_x, screen_y, button, count.max(1))
-                        .map_err(|e| CoreError::failed(e.to_string()))?;
-                    InputRoute::PostMessage
-                }
-                InputRoute::SendInput => {
-                    let mods_key = modifier_vks_key(&modifier_vks);
-                    self.with_foreground_loan(
-                        managed,
-                        target.pid,
-                        None,
-                        &format!(
-                            "click:{}:{button:?}:{}:{mods_key}:{screen_x},{screen_y}",
-                            target.hwnd,
-                            count.max(1)
-                        ),
-                        format!("foreground click on {}", target.title),
-                        purpose,
-                        expect_seconds,
-                        |permit| {
-                            self.backend
-                                .send_input_click(
-                                    permit,
-                                    target.hwnd,
-                                    screen_x,
-                                    screen_y,
-                                    button,
-                                    count.max(1),
-                                    &modifier_vks,
-                                )
-                                .map_err(|e| CoreError::failed(e.to_string()))
-                        },
-                    )?;
-                    InputRoute::SendInput
-                }
-                InputRoute::Cdp => unreachable!("CDP disabled in fallback route"),
-            }
-        };
-
-        self.record_pointer_and_focus(managed.display_id, x, y, Some(target.hwnd));
-        Ok((actual_route, target))
-    }
-
     pub(super) fn handle_click(
         &self,
         connection: u64,
@@ -273,6 +192,7 @@ impl WindowsCore {
             other => return Err(CoreError::invalid(format!("unsupported button {other:?}"))),
         };
         let (route, target) = self.execute_click_at(
+            None,
             &managed,
             req.x,
             req.y,
@@ -314,7 +234,7 @@ impl WindowsCore {
                 y: ly,
                 modifiers: cdp_modifiers_mask(&req.modifiers),
             };
-            self.try_dispatch_cdp(port, &target.title, &action)?
+            self.try_dispatch_cdp(port, &target.title, &action, None)?
         } else {
             false
         };
@@ -376,6 +296,7 @@ impl WindowsCore {
         }
         let cross_window = !target.bounds.contains_point(to_sx, to_sy)
             || dest_window.as_ref().is_some_and(|w| w.hwnd != target.hwnd);
+        let going = || self.outgoing(managed.display_id, Sent::Navigate, None);
         let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
         let route = choose_input_route(
             cdp_port.is_some() && !cross_window,
@@ -394,7 +315,7 @@ impl WindowsCore {
                 to_y: ty,
                 modifiers: cdp_modifiers_mask(&req.modifiers),
             };
-            self.try_dispatch_cdp(port, &target.title, &action)?
+            self.try_dispatch_cdp(port, &target.title, &action, Some(going()))?
         } else {
             false
         };
@@ -407,9 +328,12 @@ impl WindowsCore {
                 !modifier_vks.is_empty() || cross_window,
             ) {
                 InputRoute::PostMessage => {
-                    self.backend
-                        .post_drag_screen(target.hwnd, from_sx, from_sy, to_sx, to_sy)
-                        .map_err(|e| CoreError::failed(e.to_string()))?;
+                    let going = Some(going());
+                    delivered(
+                        going,
+                        self.backend
+                            .post_drag_screen(target.hwnd, from_sx, from_sy, to_sx, to_sy),
+                    )?;
                     InputRoute::PostMessage
                 }
                 InputRoute::SendInput => {
@@ -427,8 +351,10 @@ impl WindowsCore {
                         req.purpose.as_deref(),
                         req.expect_seconds,
                         |permit| {
-                            self.backend
-                                .send_input_drag(
+                            let going = Some(going());
+                            delivered(
+                                going,
+                                self.backend.send_input_drag(
                                     permit,
                                     target.hwnd,
                                     from_sx,
@@ -436,8 +362,8 @@ impl WindowsCore {
                                     to_sx,
                                     to_sy,
                                     &modifier_vks,
-                                )
-                                .map_err(|e| CoreError::failed(e.to_string()))
+                                ),
+                            )
                         },
                     )?;
                     InputRoute::SendInput
@@ -480,6 +406,8 @@ impl WindowsCore {
                 "target belongs to a Protected App; use real_input with user approval or enable unrestricted mode",
             ));
         }
+        let what = Sent::Click((screen_x.into(), screen_y.into()));
+        let going = || self.outgoing(managed.display_id, what, Some(target.hwnd));
         let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
         let route =
             choose_input_route(cdp_port.is_some(), req.real_input, !modifier_vks.is_empty());
@@ -494,7 +422,7 @@ impl WindowsCore {
                 down,
                 modifiers: cdp_modifiers_mask(&req.modifiers),
             };
-            self.try_dispatch_cdp(port, &target.title, &action)?
+            self.try_dispatch_cdp(port, &target.title, &action, Some(going()))?
         } else {
             false
         };
@@ -503,15 +431,17 @@ impl WindowsCore {
         } else {
             match choose_input_route(false, req.real_input, !modifier_vks.is_empty()) {
                 InputRoute::PostMessage => {
-                    self.backend
-                        .post_mouse_button_screen(
+                    let going = Some(going());
+                    delivered(
+                        going,
+                        self.backend.post_mouse_button_screen(
                             target.hwnd,
                             screen_x,
                             screen_y,
                             MouseButton::Left,
                             down,
-                        )
-                        .map_err(|e| CoreError::failed(e.to_string()))?;
+                        ),
+                    )?;
                     InputRoute::PostMessage
                 }
                 InputRoute::SendInput => {
@@ -550,6 +480,7 @@ impl WindowsCore {
                 "target belongs to a Protected App; enable unrestricted mode to scroll without approval",
             ));
         }
+        let going = || self.outgoing(managed.display_id, Sent::Scroll, None);
         let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
         let route = choose_input_route(cdp_port.is_some(), false, !modifier_vks.is_empty());
         let cdp_sent = if route == InputRoute::Cdp
@@ -563,7 +494,7 @@ impl WindowsCore {
                 delta_y: req.delta_y,
                 modifiers: cdp_modifiers_mask(&req.modifiers),
             };
-            self.try_dispatch_cdp(port, &target.title, &action)?
+            self.try_dispatch_cdp(port, &target.title, &action, Some(going()))?
         } else {
             false
         };
@@ -572,15 +503,17 @@ impl WindowsCore {
         } else {
             match choose_input_route(false, false, !modifier_vks.is_empty()) {
                 InputRoute::PostMessage => {
-                    self.backend
-                        .post_scroll_screen(
+                    let going = Some(going());
+                    delivered(
+                        going,
+                        self.backend.post_scroll_screen(
                             target.hwnd,
                             screen_x,
                             screen_y,
                             req.delta_x,
                             req.delta_y,
-                        )
-                        .map_err(|e| CoreError::failed(e.to_string()))?;
+                        ),
+                    )?;
                     InputRoute::PostMessage
                 }
                 InputRoute::SendInput => {
@@ -599,8 +532,10 @@ impl WindowsCore {
                         req.purpose.as_deref(),
                         req.expect_seconds,
                         |permit| {
-                            self.backend
-                                .send_input_scroll(
+                            let going = Some(going());
+                            delivered(
+                                going,
+                                self.backend.send_input_scroll(
                                     permit,
                                     target.hwnd,
                                     screen_x,
@@ -608,8 +543,8 @@ impl WindowsCore {
                                     req.delta_x,
                                     req.delta_y,
                                     &modifier_vks,
-                                )
-                                .map_err(|e| CoreError::failed(e.to_string()))
+                                ),
+                            )
                         },
                     )?;
                     InputRoute::SendInput
@@ -650,21 +585,22 @@ impl WindowsCore {
                 "target belongs to a Protected App; enable unrestricted mode to type without approval",
             ));
         }
+        let navigates = keychord::text_navigates(&req.text);
+        let going = || navigates.then(|| self.outgoing(managed.display_id, Sent::Navigate, None));
         let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
         let cdp_sent = if let Some(port) = cdp_port {
             let action = CdpAction::InsertText {
                 text: req.text.clone(),
             };
-            self.try_dispatch_cdp(port, &target.title, &action)?
+            self.try_dispatch_cdp(port, &target.title, &action, going())?
         } else {
             false
         };
         let actual_route = if cdp_sent {
             InputRoute::Cdp
         } else {
-            self.backend
-                .post_text(target.hwnd, &req.text)
-                .map_err(|e| CoreError::failed(e.to_string()))?;
+            let going = going();
+            delivered(going, self.backend.post_text(target.hwnd, &req.text))?;
             InputRoute::PostMessage
         };
 
@@ -700,21 +636,21 @@ impl WindowsCore {
                 "target belongs to a Protected App; enable unrestricted mode to send keys without approval",
             ));
         }
+        let going = || key_sent(&chord).map(|what| self.outgoing(managed.display_id, what, None));
         let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
         let cdp_sent = if let Some(port) = cdp_port {
             let action = CdpAction::KeyChord {
                 chord: chord.clone(),
             };
-            self.try_dispatch_cdp(port, &target.title, &action)?
+            self.try_dispatch_cdp(port, &target.title, &action, going())?
         } else {
             false
         };
         let actual_route = if cdp_sent {
             InputRoute::Cdp
         } else {
-            self.backend
-                .post_key_chord(target.hwnd, &chord)
-                .map_err(|e| CoreError::failed(e.to_string()))?;
+            let going = going();
+            delivered(going, self.backend.post_key_chord(target.hwnd, &chord))?;
             InputRoute::PostMessage
         };
 
@@ -744,6 +680,7 @@ impl WindowsCore {
             reason = "clamped finite duration in [0, 10000] fits in u64"
         )]
         let dur = Duration::from_millis(sleep_ms as u64);
+        let going = || key_sent(&chord).map(|what| self.outgoing(managed.display_id, what, None));
         self.with_foreground_loan(
             &managed,
             target.pid,
@@ -753,9 +690,12 @@ impl WindowsCore {
             req.purpose.as_deref(),
             req.expect_seconds,
             |permit| {
-                self.backend
-                    .send_input_hold_key(permit, target.hwnd, &chord, dur)
-                    .map_err(|e| CoreError::failed(e.to_string()))
+                let going = going();
+                delivered(
+                    going,
+                    self.backend
+                        .send_input_hold_key(permit, target.hwnd, &chord, dur),
+                )
             },
         )?;
 
@@ -789,3 +729,22 @@ impl WindowsCore {
         Ok(out)
     }
 }
+
+/// Settle `going` with how its input ended: a failure before the first
+/// event left the view alone, and any other may have changed it.
+fn delivered(going: Option<Outgoing>, sent: Result<(), WindowError>) -> Result<(), CoreError> {
+    sent.map_err(|why| {
+        if why.is_not_sent()
+            && let Some(going) = going
+        {
+            going.withdraw();
+        }
+        CoreError::failed(why.to_string())
+    })
+}
+
+fn key_sent(chord: &KeyChord) -> Option<Sent> {
+    chord.navigates().then_some(Sent::Navigate)
+}
+
+mod click;

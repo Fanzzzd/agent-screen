@@ -206,6 +206,21 @@ impl HeadlessCompositor {
         })
     }
 
+    /// A compositor whose Sway is the test itself.
+    #[cfg(test)]
+    pub(crate) fn stand_in(env: DisplayEnv, bus: PrivateBus) -> Self {
+        Self {
+            output_name: "HEADLESS-1".into(),
+            width: 1280,
+            height: 800,
+            env,
+            bus,
+            sway_child: None,
+            sway_pid: None,
+            scope_unit: None,
+        }
+    }
+
     /// Verified `(pid, starttime_ticks)` of this headless Sway compositor process.
     pub(crate) fn sway_pid(&self) -> Option<(u32, u64)> {
         self.sway_pid
@@ -213,11 +228,7 @@ impl HeadlessCompositor {
 
     /// List every live window on this headless Sway output.
     pub(crate) fn windows(&self) -> Result<Vec<SwayWindow>> {
-        let mut stream = UnixStream::connect(&self.env.sway_socket)?;
-        stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
-        stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
-        let tree = exchange(&mut stream, MSG_GET_TREE, &[])?;
-        Ok(parse_windows(&tree))
+        read_windows(&self.env.sway_socket)
     }
 
     /// Move and/or resize a window by Sway container id.
@@ -541,6 +552,14 @@ fn query_primary_output(sway_sock: &Path) -> Result<PrimaryOutput> {
     })
 }
 
+pub(crate) fn read_windows(sway_sock: &Path) -> Result<Vec<SwayWindow>> {
+    let mut stream = UnixStream::connect(sway_sock)?;
+    stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
+    stream.set_write_timeout(Some(Duration::from_secs(3))).ok();
+    let tree = exchange(&mut stream, MSG_GET_TREE, &[])?;
+    Ok(parse_windows(&tree))
+}
+
 fn run_sway_command(sway_sock: &Path, command: &str) -> Result<()> {
     let mut stream = UnixStream::connect(sway_sock)?;
     stream.set_read_timeout(Some(Duration::from_secs(3))).ok();
@@ -756,34 +775,5 @@ pub(crate) fn terminate_verified_pid(pid: u32, expected_start: u64) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn scope_names_are_unique_and_include_instance_and_pid() {
-        let a = scope_unit_name(1);
-        let b = scope_unit_name(1);
-        assert_ne!(a, b);
-        assert!(a.starts_with("agent-screen-"));
-        assert!(
-            Path::new(&a)
-                .extension()
-                .is_some_and(|e| e.eq_ignore_ascii_case("scope"))
-        );
-        assert!(a.contains(&format!("-d1-p{}-", std::process::id())));
-    }
-
-    #[test]
-    fn launched_pids_roundtrip_filters_mismatched_start_ticks() {
-        let dir = tempfile::tempdir().expect("tempdir");
-        let self_pid = std::process::id();
-        let self_start = proc_start_ticks(self_pid).expect("self /proc stat");
-        append_launched_pid(dir.path(), self_pid, self_start);
-        // Write a bogus entry for PID 1 with an impossible start time.
-        append_launched_pid(dir.path(), 1, u64::MAX);
-
-        let loaded = load_verified_launched_pids(dir.path());
-        assert_eq!(loaded.get(&self_pid), Some(&self_start));
-        assert!(!loaded.contains_key(&1));
-    }
-}
+#[path = "compositor_tests.rs"]
+mod tests;

@@ -3,6 +3,7 @@ use super::{
     wheel_delta_units,
 };
 use crate::win::ccd::ScreenRect;
+use crate::win::delivery::{Began, deliver};
 use crate::win::windows::{KeyChord, MouseButton, WindowError, is_extended_vk, pack_point_lparam};
 use agent_screen_model::user_activity::Hands;
 use std::io;
@@ -128,18 +129,27 @@ fn screen_to_client(hwnd: HWND, screen_x: i32, screen_y: i32) -> Result<(i32, i3
     Ok((pt.x, pt.y))
 }
 
-fn post_msg(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: LPARAM) -> Result<(), WindowError> {
+fn post_msg(
+    began: &Began,
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> Result<(), WindowError> {
     // SAFETY: `hwnd` was validated with `IsWindow`.
     if unsafe { PostMessageW(hwnd, msg, wparam, lparam) } == 0 {
         return Err(WindowError::Io(io::Error::last_os_error()));
     }
+    began.set();
     Ok(())
 }
 
 pub(super) fn post_move_screen(hwnd: u64, screen_x: i32, screen_y: i32) -> Result<(), WindowError> {
-    let raw = require_window(hwnd)?;
-    let (cx, cy) = screen_to_client(raw, screen_x, screen_y)?;
-    post_msg(raw, WM_MOUSEMOVE, 0, pack_point_lparam(cx, cy))
+    deliver(|began| {
+        let raw = require_window(hwnd)?;
+        let (cx, cy) = screen_to_client(raw, screen_x, screen_y)?;
+        post_msg(began, raw, WM_MOUSEMOVE, 0, pack_point_lparam(cx, cy))
+    })
 }
 
 pub(super) fn post_mouse_button_screen(
@@ -149,18 +159,20 @@ pub(super) fn post_mouse_button_screen(
     button: MouseButton,
     down: bool,
 ) -> Result<(), WindowError> {
-    let raw = require_window(hwnd)?;
-    let (cx, cy) = screen_to_client(raw, screen_x, screen_y)?;
-    let lparam = pack_point_lparam(cx, cy);
-    let (msg, wparam) = match (button, down) {
-        (MouseButton::Left, true) => (WM_LBUTTONDOWN, MK_LBUTTON),
-        (MouseButton::Left, false) => (WM_LBUTTONUP, 0),
-        (MouseButton::Right, true) => (WM_RBUTTONDOWN, MK_RBUTTON),
-        (MouseButton::Right, false) => (WM_RBUTTONUP, 0),
-        (MouseButton::Middle, true) => (WM_MBUTTONDOWN, MK_MBUTTON),
-        (MouseButton::Middle, false) => (WM_MBUTTONUP, 0),
-    };
-    post_msg(raw, msg, wparam, lparam)
+    deliver(|began| {
+        let raw = require_window(hwnd)?;
+        let (cx, cy) = screen_to_client(raw, screen_x, screen_y)?;
+        let lparam = pack_point_lparam(cx, cy);
+        let (msg, wparam) = match (button, down) {
+            (MouseButton::Left, true) => (WM_LBUTTONDOWN, MK_LBUTTON),
+            (MouseButton::Left, false) => (WM_LBUTTONUP, 0),
+            (MouseButton::Right, true) => (WM_RBUTTONDOWN, MK_RBUTTON),
+            (MouseButton::Right, false) => (WM_RBUTTONUP, 0),
+            (MouseButton::Middle, true) => (WM_MBUTTONDOWN, MK_MBUTTON),
+            (MouseButton::Middle, false) => (WM_MBUTTONUP, 0),
+        };
+        post_msg(began, raw, msg, wparam, lparam)
+    })
 }
 
 pub(super) fn post_scroll_screen(
@@ -170,20 +182,22 @@ pub(super) fn post_scroll_screen(
     delta_x: f64,
     delta_y: f64,
 ) -> Result<(), WindowError> {
-    let raw = require_window(hwnd)?;
-    // Per Win32 spec, `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` carry SCREEN coordinates in `lParam`.
-    let lparam = pack_point_lparam(screen_x, screen_y);
-    let dy = wheel_delta_units(delta_y);
-    if dy != 0 {
-        let wparam = (usize::from(dy.cast_unsigned())) << 16;
-        post_msg(raw, WM_MOUSEWHEEL, wparam, lparam)?;
-    }
-    let dx = wheel_delta_units(delta_x);
-    if dx != 0 {
-        let wparam = (usize::from(dx.cast_unsigned())) << 16;
-        post_msg(raw, WM_MOUSEHWHEEL, wparam, lparam)?;
-    }
-    Ok(())
+    deliver(|began| {
+        let raw = require_window(hwnd)?;
+        // Per Win32 spec, `WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL` carry SCREEN coordinates in `lParam`.
+        let lparam = pack_point_lparam(screen_x, screen_y);
+        let dy = wheel_delta_units(delta_y);
+        if dy != 0 {
+            let wparam = (usize::from(dy.cast_unsigned())) << 16;
+            post_msg(began, raw, WM_MOUSEWHEEL, wparam, lparam)?;
+        }
+        let dx = wheel_delta_units(delta_x);
+        if dx != 0 {
+            let wparam = (usize::from(dx.cast_unsigned())) << 16;
+            post_msg(began, raw, WM_MOUSEHWHEEL, wparam, lparam)?;
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn post_drag_screen(
@@ -193,15 +207,29 @@ pub(super) fn post_drag_screen(
     to_x: i32,
     to_y: i32,
 ) -> Result<(), WindowError> {
-    let raw = require_window(hwnd)?;
-    let (fx, fy) = screen_to_client(raw, from_x, from_y)?;
-    post_msg(raw, WM_LBUTTONDOWN, MK_LBUTTON, pack_point_lparam(fx, fy))?;
-    for (sx, sy) in drag_waypoints(from_x, from_y, to_x, to_y, 8) {
-        let (cx, cy) = screen_to_client(raw, sx, sy)?;
-        post_msg(raw, WM_MOUSEMOVE, MK_LBUTTON, pack_point_lparam(cx, cy))?;
-    }
-    let (tx, ty) = screen_to_client(raw, to_x, to_y)?;
-    post_msg(raw, WM_LBUTTONUP, 0, pack_point_lparam(tx, ty))
+    deliver(|began| {
+        let raw = require_window(hwnd)?;
+        let (fx, fy) = screen_to_client(raw, from_x, from_y)?;
+        post_msg(
+            began,
+            raw,
+            WM_LBUTTONDOWN,
+            MK_LBUTTON,
+            pack_point_lparam(fx, fy),
+        )?;
+        for (sx, sy) in drag_waypoints(from_x, from_y, to_x, to_y, 8) {
+            let (cx, cy) = screen_to_client(raw, sx, sy)?;
+            post_msg(
+                began,
+                raw,
+                WM_MOUSEMOVE,
+                MK_LBUTTON,
+                pack_point_lparam(cx, cy),
+            )?;
+        }
+        let (tx, ty) = screen_to_client(raw, to_x, to_y)?;
+        post_msg(began, raw, WM_LBUTTONUP, 0, pack_point_lparam(tx, ty))
+    })
 }
 
 fn virtual_desktop_rect() -> ScreenRect {
@@ -249,7 +277,7 @@ fn key_input(vk: u16, scan: u16, flags: u32) -> INPUT {
     }
 }
 
-fn dispatch_inputs(inputs: &[INPUT]) -> Result<(), WindowError> {
+fn dispatch_inputs(began: &Began, inputs: &[INPUT]) -> Result<(), WindowError> {
     if inputs.is_empty() {
         return Ok(());
     }
@@ -262,6 +290,9 @@ fn dispatch_inputs(inputs: &[INPUT]) -> Result<(), WindowError> {
     let cb_size = i32::try_from(size_of::<INPUT>()).unwrap_or(0);
     // SAFETY: `inputs` is a valid contiguous slice of `INPUT` structs.
     let sent = unsafe { SendInput(count, inputs.as_ptr(), cb_size) };
+    if sent > 0 {
+        began.set();
+    }
     if sent != count {
         return Err(WindowError::Io(io::Error::last_os_error()));
     }
@@ -307,34 +338,36 @@ pub(super) fn send_input_click(
     count: u8,
     modifier_vks: &[u16],
 ) -> Result<(), WindowError> {
-    ensure_permit_active(permit)?;
-    let raw = require_window(hwnd)?;
-    let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
-    let (down_flag, up_flag) = button_flags(button);
-    let move_in = abs_move_input(screen_x, screen_y)?;
+    deliver(|began| {
+        ensure_permit_active(permit)?;
+        let raw = require_window(hwnd)?;
+        let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
+        let (down_flag, up_flag) = button_flags(button);
+        let move_in = abs_move_input(screen_x, screen_y)?;
 
-    let mut releases = Vec::with_capacity(1 + modifier_vks.len());
-    releases.push(mouse_input(0, 0, 0, up_flag));
-    for &vk in modifier_vks.iter().rev() {
-        releases.push(key_input(vk, 0, KEYEVENTF_KEYUP));
-    }
-    let mut cleanup = InputReleaseGuard::armed(releases);
+        let mut releases = Vec::with_capacity(1 + modifier_vks.len());
+        releases.push(mouse_input(0, 0, 0, up_flag));
+        for &vk in modifier_vks.iter().rev() {
+            releases.push(key_input(vk, 0, KEYEVENTF_KEYUP));
+        }
+        let mut cleanup = InputReleaseGuard::armed(began, releases);
 
-    let mut seq = Vec::with_capacity(1 + modifier_vks.len() * 2 + usize::from(count) * 2);
-    seq.push(move_in);
-    for &vk in modifier_vks {
-        seq.push(key_input(vk, 0, 0));
-    }
-    for _ in 0..count.max(1) {
-        seq.push(mouse_input(0, 0, 0, down_flag));
-        seq.push(mouse_input(0, 0, 0, up_flag));
-    }
-    for &vk in modifier_vks.iter().rev() {
-        seq.push(key_input(vk, 0, KEYEVENTF_KEYUP));
-    }
-    dispatch_inputs(&seq)?;
-    cleanup.disarm();
-    Ok(())
+        let mut seq = Vec::with_capacity(1 + modifier_vks.len() * 2 + usize::from(count) * 2);
+        seq.push(move_in);
+        for &vk in modifier_vks {
+            seq.push(key_input(vk, 0, 0));
+        }
+        for _ in 0..count.max(1) {
+            seq.push(mouse_input(0, 0, 0, down_flag));
+            seq.push(mouse_input(0, 0, 0, up_flag));
+        }
+        for &vk in modifier_vks.iter().rev() {
+            seq.push(key_input(vk, 0, KEYEVENTF_KEYUP));
+        }
+        dispatch_inputs(began, &seq)?;
+        cleanup.disarm();
+        Ok(())
+    })
 }
 
 pub(super) fn send_input_drag(
@@ -346,33 +379,35 @@ pub(super) fn send_input_drag(
     to_y: i32,
     modifier_vks: &[u16],
 ) -> Result<(), WindowError> {
-    ensure_permit_active(permit)?;
-    let raw = require_window(hwnd)?;
-    let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
+    deliver(|began| {
+        ensure_permit_active(permit)?;
+        let raw = require_window(hwnd)?;
+        let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
 
-    let mut releases = Vec::with_capacity(1 + modifier_vks.len());
-    releases.push(mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP));
-    for &vk in modifier_vks.iter().rev() {
-        releases.push(key_input(vk, 0, KEYEVENTF_KEYUP));
-    }
-    let mut cleanup = InputReleaseGuard::armed(releases);
+        let mut releases = Vec::with_capacity(1 + modifier_vks.len());
+        releases.push(mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP));
+        for &vk in modifier_vks.iter().rev() {
+            releases.push(key_input(vk, 0, KEYEVENTF_KEYUP));
+        }
+        let mut cleanup = InputReleaseGuard::armed(began, releases);
 
-    let mut seq = Vec::new();
-    for &vk in modifier_vks {
-        seq.push(key_input(vk, 0, 0));
-    }
-    seq.push(abs_move_input(from_x, from_y)?);
-    seq.push(mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN));
-    for (sx, sy) in drag_waypoints(from_x, from_y, to_x, to_y, 8) {
-        seq.push(abs_move_input(sx, sy)?);
-    }
-    seq.push(mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP));
-    for &vk in modifier_vks.iter().rev() {
-        seq.push(key_input(vk, 0, KEYEVENTF_KEYUP));
-    }
-    dispatch_inputs(&seq)?;
-    cleanup.disarm();
-    Ok(())
+        let mut seq = Vec::new();
+        for &vk in modifier_vks {
+            seq.push(key_input(vk, 0, 0));
+        }
+        seq.push(abs_move_input(from_x, from_y)?);
+        seq.push(mouse_input(0, 0, 0, MOUSEEVENTF_LEFTDOWN));
+        for (sx, sy) in drag_waypoints(from_x, from_y, to_x, to_y, 8) {
+            seq.push(abs_move_input(sx, sy)?);
+        }
+        seq.push(mouse_input(0, 0, 0, MOUSEEVENTF_LEFTUP));
+        for &vk in modifier_vks.iter().rev() {
+            seq.push(key_input(vk, 0, KEYEVENTF_KEYUP));
+        }
+        dispatch_inputs(began, &seq)?;
+        cleanup.disarm();
+        Ok(())
+    })
 }
 
 pub(super) fn send_input_scroll(
@@ -384,46 +419,48 @@ pub(super) fn send_input_scroll(
     delta_y: f64,
     modifier_vks: &[u16],
 ) -> Result<(), WindowError> {
-    ensure_permit_active(permit)?;
-    let raw = require_window(hwnd)?;
-    let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
+    deliver(|began| {
+        ensure_permit_active(permit)?;
+        let raw = require_window(hwnd)?;
+        let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
 
-    let releases: Vec<INPUT> = modifier_vks
-        .iter()
-        .rev()
-        .map(|&vk| key_input(vk, 0, KEYEVENTF_KEYUP))
-        .collect();
-    let mut cleanup = InputReleaseGuard::armed(releases);
+        let releases: Vec<INPUT> = modifier_vks
+            .iter()
+            .rev()
+            .map(|&vk| key_input(vk, 0, KEYEVENTF_KEYUP))
+            .collect();
+        let mut cleanup = InputReleaseGuard::armed(began, releases);
 
-    let mut seq = Vec::with_capacity(modifier_vks.len() * 2 + 3);
-    seq.push(abs_move_input(screen_x, screen_y)?);
-    for &vk in modifier_vks {
-        seq.push(key_input(vk, 0, 0));
-    }
-    let dy = wheel_delta_units(delta_y);
-    if dy != 0 {
-        seq.push(mouse_input(
-            0,
-            0,
-            i32::from(dy).cast_unsigned(),
-            MOUSEEVENTF_WHEEL,
-        ));
-    }
-    let dx = wheel_delta_units(delta_x);
-    if dx != 0 {
-        seq.push(mouse_input(
-            0,
-            0,
-            i32::from(dx).cast_unsigned(),
-            MOUSEEVENTF_HWHEEL,
-        ));
-    }
-    for &vk in modifier_vks.iter().rev() {
-        seq.push(key_input(vk, 0, KEYEVENTF_KEYUP));
-    }
-    dispatch_inputs(&seq)?;
-    cleanup.disarm();
-    Ok(())
+        let mut seq = Vec::with_capacity(modifier_vks.len() * 2 + 3);
+        seq.push(abs_move_input(screen_x, screen_y)?);
+        for &vk in modifier_vks {
+            seq.push(key_input(vk, 0, 0));
+        }
+        let dy = wheel_delta_units(delta_y);
+        if dy != 0 {
+            seq.push(mouse_input(
+                0,
+                0,
+                i32::from(dy).cast_unsigned(),
+                MOUSEEVENTF_WHEEL,
+            ));
+        }
+        let dx = wheel_delta_units(delta_x);
+        if dx != 0 {
+            seq.push(mouse_input(
+                0,
+                0,
+                i32::from(dx).cast_unsigned(),
+                MOUSEEVENTF_HWHEEL,
+            ));
+        }
+        for &vk in modifier_vks.iter().rev() {
+            seq.push(key_input(vk, 0, KEYEVENTF_KEYUP));
+        }
+        dispatch_inputs(began, &seq)?;
+        cleanup.disarm();
+        Ok(())
+    })
 }
 
 pub(super) fn send_input_text(
@@ -431,16 +468,18 @@ pub(super) fn send_input_text(
     hwnd: u64,
     text: &str,
 ) -> Result<(), WindowError> {
-    ensure_permit_active(permit)?;
-    let raw = require_window(hwnd)?;
-    let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
-    let units = encode_unicode_units(text);
-    let mut seq = Vec::with_capacity(units.len() * 2);
-    for unit in units {
-        seq.push(key_input(0, unit, KEYEVENTF_UNICODE));
-        seq.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
-    }
-    dispatch_inputs(&seq)
+    deliver(|began| {
+        ensure_permit_active(permit)?;
+        let raw = require_window(hwnd)?;
+        let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
+        let units = encode_unicode_units(text);
+        let mut seq = Vec::with_capacity(units.len() * 2);
+        for unit in units {
+            seq.push(key_input(0, unit, KEYEVENTF_UNICODE));
+            seq.push(key_input(0, unit, KEYEVENTF_UNICODE | KEYEVENTF_KEYUP));
+        }
+        dispatch_inputs(began, &seq)
+    })
 }
 
 pub(super) fn send_input_key_chord(
@@ -448,43 +487,47 @@ pub(super) fn send_input_key_chord(
     hwnd: u64,
     chord: &KeyChord,
 ) -> Result<(), WindowError> {
-    ensure_permit_active(permit)?;
-    let raw = require_window(hwnd)?;
-    let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
-    let ext = if is_extended_vk(chord.key) {
-        KEYEVENTF_EXTENDEDKEY
-    } else {
-        0
-    };
-    let mut releases = Vec::with_capacity(chord.modifiers.len() + 1);
-    releases.push(key_input(chord.key, 0, ext | KEYEVENTF_KEYUP));
-    for &vk in chord.modifiers.iter().rev() {
-        releases.push(key_input(vk, 0, KEYEVENTF_KEYUP));
-    }
-    let mut cleanup = InputReleaseGuard::armed(releases);
+    deliver(|began| {
+        ensure_permit_active(permit)?;
+        let raw = require_window(hwnd)?;
+        let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
+        let ext = if is_extended_vk(chord.key) {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            0
+        };
+        let mut releases = Vec::with_capacity(chord.modifiers.len() + 1);
+        releases.push(key_input(chord.key, 0, ext | KEYEVENTF_KEYUP));
+        for &vk in chord.modifiers.iter().rev() {
+            releases.push(key_input(vk, 0, KEYEVENTF_KEYUP));
+        }
+        let mut cleanup = InputReleaseGuard::armed(began, releases);
 
-    let mut seq = Vec::with_capacity(chord.modifiers.len() * 2 + 2);
-    for &vk in &chord.modifiers {
-        seq.push(key_input(vk, 0, 0));
-    }
-    seq.push(key_input(chord.key, 0, ext));
-    seq.push(key_input(chord.key, 0, ext | KEYEVENTF_KEYUP));
-    for &vk in chord.modifiers.iter().rev() {
-        seq.push(key_input(vk, 0, KEYEVENTF_KEYUP));
-    }
-    dispatch_inputs(&seq)?;
-    cleanup.disarm();
-    Ok(())
+        let mut seq = Vec::with_capacity(chord.modifiers.len() * 2 + 2);
+        for &vk in &chord.modifiers {
+            seq.push(key_input(vk, 0, 0));
+        }
+        seq.push(key_input(chord.key, 0, ext));
+        seq.push(key_input(chord.key, 0, ext | KEYEVENTF_KEYUP));
+        for &vk in chord.modifiers.iter().rev() {
+            seq.push(key_input(vk, 0, KEYEVENTF_KEYUP));
+        }
+        dispatch_inputs(began, &seq)?;
+        cleanup.disarm();
+        Ok(())
+    })
 }
 
-struct InputReleaseGuard {
+struct InputReleaseGuard<'a> {
+    began: &'a Began,
     releases: Vec<INPUT>,
     disarmed: bool,
 }
 
-impl InputReleaseGuard {
-    fn armed(releases: Vec<INPUT>) -> Self {
+impl<'a> InputReleaseGuard<'a> {
+    fn armed(began: &'a Began, releases: Vec<INPUT>) -> Self {
         Self {
+            began,
             releases,
             disarmed: false,
         }
@@ -495,7 +538,7 @@ impl InputReleaseGuard {
     }
 
     fn release_now(mut self) -> Result<(), WindowError> {
-        let res = dispatch_inputs(&self.releases);
+        let res = dispatch_inputs(self.began, &self.releases);
         if res.is_ok() {
             self.disarmed = true;
         }
@@ -503,13 +546,14 @@ impl InputReleaseGuard {
     }
 }
 
-impl Drop for InputReleaseGuard {
+impl Drop for InputReleaseGuard<'_> {
     fn drop(&mut self) {
-        if !self.disarmed {
+        // With nothing pressed, a release would be a stray event of its own.
+        if !self.disarmed && self.began.get() {
             // Best-effort per-event release retry so a partial batch failure cannot
             // strand held modifiers or keys globally.
             for input in &self.releases {
-                drop(dispatch_inputs(std::slice::from_ref(input)));
+                drop(dispatch_inputs(self.began, std::slice::from_ref(input)));
             }
             self.disarmed = true;
         }
@@ -522,39 +566,41 @@ pub(super) fn send_input_hold_key(
     chord: &KeyChord,
     duration: std::time::Duration,
 ) -> Result<(), WindowError> {
-    ensure_permit_active(permit)?;
-    let raw = require_window(hwnd)?;
-    let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
-    let ext = if is_extended_vk(chord.key) {
-        KEYEVENTF_EXTENDEDKEY
-    } else {
-        0
-    };
-    let mut downs = Vec::with_capacity(chord.modifiers.len() + 1);
-    for &vk in &chord.modifiers {
-        downs.push(key_input(vk, 0, 0));
-    }
-    downs.push(key_input(chord.key, 0, ext));
+    deliver(|began| {
+        ensure_permit_active(permit)?;
+        let raw = require_window(hwnd)?;
+        let _restore = LoanRestoreGuard::capture_and_focus(raw, hwnd)?;
+        let ext = if is_extended_vk(chord.key) {
+            KEYEVENTF_EXTENDEDKEY
+        } else {
+            0
+        };
+        let mut downs = Vec::with_capacity(chord.modifiers.len() + 1);
+        for &vk in &chord.modifiers {
+            downs.push(key_input(vk, 0, 0));
+        }
+        downs.push(key_input(chord.key, 0, ext));
 
-    let mut ups = Vec::with_capacity(chord.modifiers.len() + 1);
-    ups.push(key_input(chord.key, 0, ext | KEYEVENTF_KEYUP));
-    for &vk in chord.modifiers.iter().rev() {
-        ups.push(key_input(vk, 0, KEYEVENTF_KEYUP));
-    }
+        let mut ups = Vec::with_capacity(chord.modifiers.len() + 1);
+        ups.push(key_input(chord.key, 0, ext | KEYEVENTF_KEYUP));
+        for &vk in chord.modifiers.iter().rev() {
+            ups.push(key_input(vk, 0, KEYEVENTF_KEYUP));
+        }
 
-    // Arm the RAII release guard BEFORE injecting any key-down so partial `SendInput`
-    // failures or Takeover interruptions cannot leave physical modifiers or keys stuck down.
-    let guard = InputReleaseGuard::armed(ups);
-    dispatch_inputs(&downs)?;
-    let interrupted = !duration.is_zero() && permit.wait_or_cancel(duration);
-    guard.release_now()?;
-    if interrupted {
-        return Err(WindowError::Io(io::Error::new(
-            io::ErrorKind::Interrupted,
-            "input loan interrupted by user takeover or stop",
-        )));
-    }
-    Ok(())
+        // Arm the RAII release guard BEFORE injecting any key-down so partial `SendInput`
+        // failures or Takeover interruptions cannot leave physical modifiers or keys stuck down.
+        let guard = InputReleaseGuard::armed(began, ups);
+        dispatch_inputs(began, &downs)?;
+        let interrupted = !duration.is_zero() && permit.wait_or_cancel(duration);
+        guard.release_now()?;
+        if interrupted {
+            return Err(WindowError::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                "input loan interrupted by user takeover or stop",
+            )));
+        }
+        Ok(())
+    })
 }
 
 fn token_integrity_rid(process: HANDLE) -> Result<u32, io::Error> {
