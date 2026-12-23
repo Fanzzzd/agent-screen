@@ -339,7 +339,7 @@ pub(super) fn perform_uia_action(
     runtime_id: &[i32],
     action: &UiaAction,
     unrestricted: bool,
-    start: &dyn Fn() -> bool,
+    start: &dyn Fn(i32, &str) -> Result<(), UiaError>,
 ) -> Result<UiaActionOutcome, UiaError> {
     let _com = ComGuard::init_mta()?;
     let uia = create_automation()?;
@@ -371,7 +371,14 @@ pub(super) fn perform_uia_action(
     }
 
     // Reads can hang too, so each action asks right before it changes something.
-    let start = || start().then_some(()).ok_or(UiaError::Unresponsive);
+    let start = || {
+        // SAFETY: elem is the live COM element held throughout execute_pattern.
+        let (role, name) = unsafe { (elem.CurrentControlType(), elem.CurrentName()) };
+        start(
+            role.map_err(|_| UiaError::ElementStale(0))?.0,
+            &name.map_err(|_| UiaError::ElementStale(0))?.to_string(),
+        )
+    };
     // SAFETY: executing UIA pattern calls on the validated live COM element.
     unsafe { execute_pattern(&elem, action, start) }
 }
@@ -525,7 +532,10 @@ unsafe fn execute_pattern(
                     .map_err(|e| UiaError::Platform(format!("SetValue(insert): {e}")))?;
                 Ok(UiaActionOutcome::Done { note: None })
             }
-            UiaAction::ReadText => Ok(execute_read_text(elem)),
+            UiaAction::ReadText => {
+                start()?;
+                Ok(execute_read_text(elem))
+            }
             UiaAction::ScrollIntoView => {
                 let pat = elem
                     .GetCurrentPatternAs::<IUIAutomationScrollItemPattern>(UIA_ScrollItemPatternId)

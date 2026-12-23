@@ -7,9 +7,14 @@ use crate::win::uia::{
     ElementNumbers, UiaAction, UiaActionOutcome, UiaElementEntry, UiaError, UiaTreeRead,
     render_uia_read,
 };
+use crate::win::uia::{control_type_role, face, find_node_by_runtime_id};
 use crate::win::windows::{MouseButton, WindowInfo, window_belongs_to_display};
 use agent_screen_mcp::protocol::{ElementActionRequest, WindowStateRequest};
 use agent_screen_model::tree::Scope;
+use agent_screen_model::{
+    model::Rect,
+    numbers::{Epoch, Live, Sent, Stamp},
+};
 use base64::Engine as _;
 use parking_lot::RwLockReadGuard;
 use serde_json::{Map, Value, json};
@@ -29,16 +34,109 @@ pub(super) struct ElementTable {
     acting: Vec<(u64, Weak<AtomicBool>)>,
 }
 
+#[derive(Clone)]
+pub(super) struct Target {
+    hwnd: u64,
+    display: u64,
+    bounds: ScreenRect,
+    entry: UiaElementEntry,
+    stamp: Stamp,
+}
+
+impl Target {
+    fn live(
+        &self,
+        backend: &dyn super::backend::HostBackend,
+        role: i32,
+        name: &str,
+    ) -> Result<Live, UiaError> {
+        let win = backend
+            .inspect_window(self.hwnd)
+            .filter(|w| {
+                w.visible
+                    && !w.cloaked
+                    && !w.minimized
+                    && window_belongs_to_display(w.bounds, self.bounds)
+            })
+            .ok_or_else(|| self.stale())?;
+        Ok(Live {
+            face: face(control_type_role(role), name),
+            title: Some(win.title),
+        })
+    }
+
+    fn stale(&self) -> UiaError {
+        UiaError::ElementStale(self.entry.index)
+    }
+
+    fn check(&self, tables: &mut ElementTable, live: &Live) -> Result<(), UiaError> {
+        let ids = &mut tables.entry_mut(self.display, self.hwnd).ids;
+        ids.check(self.entry.index, &live.face, live.title.as_deref())
+            .map_err(|_| self.stale())?;
+        self.stamp.check(live).map_err(|_| self.stale())
+    }
+
+    pub(super) fn pointer(&self, core: &WindowsCore, hwnd: u64) -> Result<(), CoreError> {
+        if hwnd != self.hwnd || core.is_takeover_active(self.display) {
+            return Err(map_uia_error(self.stale()));
+        }
+        let read = core
+            .backend
+            .read_window_uia_tree(hwnd)
+            .map_err(map_uia_error)?;
+        let node = find_node_by_runtime_id(&read.root, &self.entry.runtime_id)
+            .filter(|n| n.bounds == self.entry.bounds)
+            .ok_or_else(|| map_uia_error(self.stale()))?;
+        let live = self
+            .live(core.backend.as_ref(), node.control_type, &node.name)
+            .map_err(map_uia_error)?;
+        self.check(&mut core.elements.lock(), &live)
+            .map_err(map_uia_error)
+    }
+}
+
 impl ElementTable {
+    pub(super) fn track(&mut self, id: u64, windows: &[WindowInfo], bounds: ScreenRect) {
+        self.retire(|(d, h)| {
+            d == id
+                && !windows.iter().any(|w| {
+                    w.hwnd == h && !w.minimized && window_belongs_to_display(w.bounds, bounds)
+                })
+        });
+    }
+
+    pub(super) fn sent(&mut self, id: u64, what: Sent) {
+        for ((d, _), numbers) in &mut self.tables {
+            if *d == id {
+                numbers.ids.sent(what);
+            }
+        }
+    }
+
     pub(super) fn entry_mut(&mut self, display_id: u64, hwnd: u64) -> &mut ElementNumbers {
         self.tables.entry((display_id, hwnd)).or_default()
     }
 
-    pub(super) fn get(&self, display_id: u64, hwnd: u64, index: usize) -> Option<UiaElementEntry> {
-        self.tables
-            .get(&(display_id, hwnd))
-            .and_then(|numbers| numbers.get(index))
-            .cloned()
+    fn target(
+        &self,
+        managed: &ManagedDisplay,
+        hwnd: u64,
+        index: usize,
+    ) -> Result<Target, CoreError> {
+        let display = managed.display_id;
+        let table = self
+            .tables
+            .get(&(display, hwnd))
+            .filter(|t| t.ids.issued(index))
+            .ok_or_else(|| CoreError::not_found("unknown element number; call get_window_state"))?;
+        let stale = || map_uia_error(UiaError::ElementStale(index));
+        Ok(Target {
+            display,
+            bounds: managed.bounds,
+            hwnd,
+            entry: table.get(index).cloned().ok_or_else(stale)?,
+            stamp: table.ids.stamp(index).cloned().ok_or_else(stale)?,
+        })
     }
 
     /// Whether an action on `hwnd` is still running, even if its caller stopped waiting.
@@ -77,9 +175,11 @@ fn map_uia_error(err: UiaError) -> CoreError {
         UiaError::RootUnavailable => CoreError::not_found(
             "requested root element no longer belongs to this window; call get_window_state without root",
         ),
-        UiaError::ElementStale(idx) => CoreError::not_found(format!(
-            "element [{idx}] is no longer present in this window; call get_window_state to refresh"
-        )),
+        UiaError::ElementStale(_) => CoreError {
+            code: "stale_element",
+            message: "The element may have changed. Call get_window_state again.".into(),
+            extra: None,
+        },
         UiaError::InvalidArgument(msg) => CoreError::invalid(msg),
         UiaError::UnsupportedAction(msg) => CoreError::failed(msg),
         err @ UiaError::Unresponsive => CoreError::failed(err.to_string()),
@@ -105,6 +205,7 @@ fn element_center_display_local(
 
 type PlacedRead<'a> = (
     UiaTreeRead,
+    Epoch,
     ManagedDisplay,
     WindowInfo,
     RwLockReadGuard<'a, u64>,
@@ -150,13 +251,19 @@ impl WindowsCore {
                 ));
             }
 
+            let epoch = self
+                .elements
+                .lock()
+                .entry_mut(managed.display_id, win.hwnd)
+                .ids
+                .epoch();
             let uia_read = self
                 .backend
                 .read_window_uia_tree(win.hwnd)
                 .map_err(map_uia_error)?;
             let placement = self.placement.read();
             if *placement == revision {
-                return Ok((uia_read, managed, win, placement));
+                return Ok((uia_read, epoch, managed, win, placement));
             }
         }
         Err(CoreError::failed(
@@ -170,7 +277,8 @@ impl WindowsCore {
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
         let req: WindowStateRequest = parse_request(params)?;
-        let (uia_read, managed, win, _placement) = self.read_placed_window(connection, &req)?;
+        let (uia_read, epoch, managed, win, _placement) =
+            self.read_placed_window(connection, &req)?;
         let scope = Scope {
             root: req.root,
             max_depth: req.max_depth,
@@ -178,13 +286,25 @@ impl WindowsCore {
         let snapshot = {
             let mut tables = self.elements.lock();
             let numbers = tables.entry_mut(managed.display_id, win.hwnd);
-            render_uia_read(
+            let snapshot = render_uia_read(
                 &uia_read,
                 (managed.bounds.x, managed.bounds.y),
                 scope,
                 numbers,
             )
-            .map_err(map_uia_error)?
+            .map_err(map_uia_error)?;
+            let shown: Vec<_> = snapshot
+                .elements
+                .iter()
+                .map(|e| {
+                    let frame = e.bounds.map(|b| {
+                        Rect::new(b.x.into(), b.y.into(), b.width.into(), b.height.into())
+                    });
+                    (e.index, face(&e.role, &e.name), frame)
+                })
+                .collect();
+            numbers.ids.saw(&shown, Some(&win.title), epoch);
+            snapshot
         };
 
         let mut out = Map::new();
@@ -237,21 +357,22 @@ impl WindowsCore {
     ) -> Result<Map<String, Value>, CoreError> {
         let req: ElementActionRequest = parse_request(params)?;
         let managed = self.live_owned_display_for_action(connection, req.display_id)?;
-        let win = self.resolve_display_window(&managed, req.window_id)?;
-        let policy = self.check_target_policy(win.pid)?;
-
+        let hwnd =
+            u64::try_from(req.window_id).map_err(|_| CoreError::invalid("invalid windowId"))?;
         let elem_index = usize::try_from(req.element)
             .map_err(|_| CoreError::invalid("element index must be a non-negative integer"))?;
-        let entry = self
-            .elements
-            .lock()
-            .get(managed.display_id, win.hwnd, elem_index)
-            .ok_or_else(|| {
-                CoreError::not_found(format!(
-                    "element [{elem_index}] is stale or unknown in window {}; call get_window_state first",
-                    win.hwnd
-                ))
-            })?;
+        let target = self.elements.lock().target(&managed, hwnd, elem_index)?;
+        let win = self.resolve_display_window(&managed, req.window_id)?;
+        let policy = self.check_target_policy(win.pid)?;
+        target
+            .check(
+                &mut self.elements.lock(),
+                &Live {
+                    face: face(&target.entry.role, &target.entry.name),
+                    title: Some(win.title),
+                },
+            )
+            .map_err(map_uia_error)?;
 
         let parsed = UiaAction::parse(&req.action, req.value.clone()).map_err(map_uia_error)?;
         let real_input = req.real_input.unwrap_or(false);
@@ -271,9 +392,7 @@ impl WindowsCore {
         if let Some(uia_action) = parsed {
             self.dispatch_uia_element_action(
                 &managed,
-                &win,
-                &entry,
-                elem_index,
+                &target,
                 &uia_action,
                 policy.unrestricted,
                 real_input,
@@ -283,7 +402,7 @@ impl WindowsCore {
         } else {
             self.dispatch_pointer_element_action(
                 &managed,
-                &entry,
+                &target,
                 &req.action,
                 real_input,
                 req.purpose.as_deref(),
@@ -296,22 +415,72 @@ impl WindowsCore {
     /// its window. An action that did not start by then never does.
     fn act_in_time(
         &self,
-        hwnd: u64,
-        runtime_id: &[i32],
+        target: &Target,
         action: &UiaAction,
         unrestricted: bool,
     ) -> Result<UiaActionOutcome, UiaError> {
+        let hwnd = target.hwnd;
         let claimed = Arc::new(AtomicBool::new(false));
         let acting = (hwnd, Arc::downgrade(&claimed));
         self.elements.lock().acting.push(acting);
         let (tx, rx) = std::sync::mpsc::channel();
         {
             let (backend, claimed) = (Arc::clone(&self.backend), Arc::clone(&claimed));
-            let (runtime_id, action) = (runtime_id.to_vec(), action.clone());
+            let target = target.clone();
+            let tables = self.elements.clone();
+            let takeovers = self.takeover_displays.clone();
+            let action = action.clone();
             std::thread::spawn(move || {
-                let start = || !claimed.swap(true, Ordering::SeqCst);
-                let done =
-                    backend.perform_uia_action(hwnd, &runtime_id, &action, unrestricted, &start);
+                let started = AtomicBool::new(false);
+                let start = |role, name: &str| {
+                    let live = target.live(backend.as_ref(), role, name)?;
+                    if takeovers.lock().contains(&target.display) {
+                        return Err(target.stale());
+                    }
+                    target.check(&mut tables.lock(), &live)?;
+                    if claimed.swap(true, Ordering::SeqCst) {
+                        return Err(UiaError::Unresponsive);
+                    }
+                    started.store(true, Ordering::SeqCst);
+                    Ok(())
+                };
+                let done = backend.perform_uia_action(
+                    hwnd,
+                    &target.entry.runtime_id,
+                    &action,
+                    unrestricted,
+                    &start,
+                );
+                if started.load(Ordering::SeqCst) {
+                    match action {
+                        UiaAction::SetValue(_)
+                        | UiaAction::InsertText(_)
+                        | UiaAction::Increment
+                        | UiaAction::Decrement => {
+                            if let Ok(read) = backend.read_window_uia_tree(hwnd)
+                                && let Some(node) =
+                                    find_node_by_runtime_id(&read.root, &target.entry.runtime_id)
+                                && let Ok(live) =
+                                    target.live(backend.as_ref(), node.control_type, &node.name)
+                            {
+                                tables
+                                    .lock()
+                                    .entry_mut(target.display, hwnd)
+                                    .ids
+                                    .edited(&target.stamp.edited(&live));
+                            }
+                        }
+                        UiaAction::Press => {
+                            if let Some(sent) = target.stamp.face().press() {
+                                tables.lock().sent(target.display, sent);
+                            }
+                        }
+                        UiaAction::ScrollIntoView => {
+                            tables.lock().sent(target.display, Sent::Scroll);
+                        }
+                        _ => {}
+                    }
+                }
                 // Nobody listens once the wait ended.
                 tx.send(done).ok();
             });
@@ -341,15 +510,14 @@ impl WindowsCore {
     fn dispatch_uia_element_action(
         &self,
         managed: &ManagedDisplay,
-        win: &WindowInfo,
-        entry: &UiaElementEntry,
-        elem_index: usize,
+        target: &Target,
         uia_action: &UiaAction,
         unrestricted: bool,
         real_input: bool,
         purpose: Option<&str>,
         expect_seconds: Option<u64>,
     ) -> Result<Map<String, Value>, CoreError> {
+        let entry = &target.entry;
         if entry.is_password
             && !unrestricted
             && matches!(
@@ -361,7 +529,7 @@ impl WindowsCore {
                 "cannot read or modify password field while restrictions are active",
             ));
         }
-        match self.act_in_time(win.hwnd, &entry.runtime_id, uia_action, unrestricted) {
+        match self.act_in_time(target, uia_action, unrestricted) {
             Ok(UiaActionOutcome::ReadText { text, selected }) => {
                 let mut out = Map::new();
                 if let Some(t) = text {
@@ -383,13 +551,14 @@ impl WindowsCore {
                 Ok(out)
             }
             Err(UiaError::UnsupportedAction(_)) if matches!(uia_action, UiaAction::Press) => {
-                let (cx, cy) =
-                    element_center_display_local(entry, managed.bounds).ok_or_else(|| {
+                let (cx, cy) = element_center_display_local(&target.entry, managed.bounds)
+                    .ok_or_else(|| {
                         CoreError::failed(
                             "element exposes no press pattern and has no clickable bounds",
                         )
                     })?;
                 let (route, _) = self.execute_click_at(
+                    Some(target),
                     managed,
                     cx,
                     cy,
@@ -409,9 +578,7 @@ impl WindowsCore {
                 );
                 Ok(out)
             }
-            Err(UiaError::ElementStale(_)) => {
-                Err(map_uia_error(UiaError::ElementStale(elem_index)))
-            }
+            Err(UiaError::ElementStale(_)) => Err(map_uia_error(target.stale())),
             Err(err) => Err(map_uia_error(err)),
         }
     }
@@ -419,13 +586,13 @@ impl WindowsCore {
     fn dispatch_pointer_element_action(
         &self,
         managed: &ManagedDisplay,
-        entry: &UiaElementEntry,
+        target: &Target,
         action: &str,
         real_input: bool,
         purpose: Option<&str>,
         expect_seconds: Option<u64>,
     ) -> Result<Map<String, Value>, CoreError> {
-        let (cx, cy) = element_center_display_local(entry, managed.bounds)
+        let (cx, cy) = element_center_display_local(&target.entry, managed.bounds)
             .ok_or_else(|| CoreError::failed("element has no visible bounds to click"))?;
         let (button, count) = match action {
             "click" => (MouseButton::Left, 1),
@@ -438,6 +605,7 @@ impl WindowsCore {
             }
         };
         let (route, _) = self.execute_click_at(
+            Some(target),
             managed,
             cx,
             cy,

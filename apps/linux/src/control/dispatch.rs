@@ -527,7 +527,13 @@ async fn handle_window_and_element(
             let action = args.req_str("action")?;
             windows::element_action(display, window_id, element, action, args.opt_str("value"))
                 .await
-                .map_err(|e| ControlError::failed(e.to_string()))
+                .map_err(|e| {
+                    if e.is::<windows::StaleElement>() {
+                        ControlError::with_code("stale_element", e.to_string())
+                    } else {
+                        ControlError::failed(e.to_string())
+                    }
+                })
         }
         ControlMethod::WaitForChange => {
             handle_wait_for_change(core, connection, display, args).await

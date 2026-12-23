@@ -10,7 +10,7 @@ use crate::win::ccd::ScreenRect;
 use agent_screen_model::tree::{
     Branch, Completeness, Scope, TruncationReasons, cut_line, preview, walk,
 };
-use std::collections::{HashMap, HashSet};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use thiserror::Error;
 
@@ -216,46 +216,37 @@ pub fn control_type_role(control_type: i32) -> &'static str {
 /// Once an element receives number `N`, subsequent snapshots keep `N` for the
 /// same `runtime_id`. When an element disappears in a complete read, its number
 /// is retired rather than reassigned to another control.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct ElementNumbers {
-    by_runtime: HashMap<UiaRuntimeId, usize>,
+    pub(crate) ids: agent_screen_model::numbers::Numbers<UiaRuntimeId>,
     by_index: HashMap<usize, UiaElementEntry>,
-    next_index: usize,
 }
 
 impl ElementNumbers {
-    /// Look up the live element entry for bracketed number `index`.
     pub fn get(&self, index: usize) -> Option<&UiaElementEntry> {
         self.by_index.get(&index)
     }
 
-    /// Make every number wait for the next read, which gives an element its old number again
-    /// and never gives that number to another element.
     pub fn retire(&mut self) {
+        self.ids.left();
         self.by_index.clear();
     }
 
-    /// Assign stable numbers to `entries`, retiring vanished elements on a complete read.
     pub fn assign(&mut self, entries: &mut [UiaElementEntry], complete: bool) {
-        let mut seen = HashSet::with_capacity(entries.len());
-        for entry in entries.iter_mut() {
-            let idx = if let Some(&existing) = self.by_runtime.get(&entry.runtime_id) {
-                existing
-            } else {
-                let assigned = self.next_index;
-                self.next_index += 1;
-                self.by_runtime.insert(entry.runtime_id.clone(), assigned);
-                assigned
-            };
-            entry.index = idx;
-            seen.insert(idx);
-            self.by_index.insert(idx, entry.clone());
-        }
+        let ids = entries.iter().map(|e| e.runtime_id.clone()).collect();
         if complete {
-            self.by_index.retain(|idx, _| seen.contains(idx));
-            self.by_runtime.retain(|_, idx| seen.contains(idx));
+            self.by_index.clear();
+        }
+        for (entry, index) in entries.iter_mut().zip(self.ids.refresh(ids, complete)) {
+            entry.index = index;
+            self.by_index.insert(index, entry.clone());
         }
     }
+}
+
+pub(crate) fn face(role: &str, name: &str) -> agent_screen_model::numbers::Face {
+    let role = if role == "text" { "statictext" } else { role };
+    agent_screen_model::numbers::Face::from_tree_role(role, Some(name))
 }
 
 fn is_named_node(node: &UiaNode) -> bool {
@@ -495,7 +486,7 @@ pub fn perform_uia_action(
     runtime_id: &[i32],
     action: &UiaAction,
     unrestricted: bool,
-    start: &dyn Fn() -> bool,
+    start: &dyn Fn(i32, &str) -> Result<(), UiaError>,
 ) -> Result<UiaActionOutcome, UiaError> {
     #[cfg(windows)]
     {

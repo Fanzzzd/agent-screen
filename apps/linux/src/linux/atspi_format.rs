@@ -3,6 +3,7 @@
 //! Output lines match `agent_screen_model::tree` and `agent_screen_model::watch::Element::parse`:
 //! `  [n] role "label" value="val" disabled focused at (cx,cy) W×H`
 
+use agent_screen_model::numbers::{Live, Numbers, Stale, Stamp};
 use agent_screen_model::tree::{TruncationReasons, preview};
 use std::fmt::Write as _;
 
@@ -102,6 +103,36 @@ pub(crate) const fn map_atspi_role(role_id: u32) -> RoleKind {
         88 => RoleKind::Named("link"),              // LINK
         _ => RoleKind::Container("group"),
     }
+}
+
+pub(crate) fn check_target<E: Clone + Eq + std::hash::Hash>(
+    nums: &mut Numbers<E>,
+    n: usize,
+    stamp: &Stamp,
+    now: &Live,
+) -> Result<(), Stale> {
+    nums.check(n, &now.face, now.title.as_deref())?;
+    stamp.check(now)
+}
+
+impl RoleKind {
+    pub(crate) fn face(self, label: Option<&str>) -> agent_screen_model::numbers::Face {
+        let (Self::Named(role) | Self::Container(role)) = self;
+        agent_screen_model::numbers::Face::from_tree_role(
+            if role == "text" { "textarea" } else { role },
+            label,
+        )
+    }
+}
+
+pub(crate) fn key_sent(
+    chords: &[agent_screen_model::keychord::KeyChord],
+) -> Option<agent_screen_model::numbers::Sent> {
+    chords
+        .iter()
+        .copied()
+        .any(agent_screen_model::keychord::navigates)
+        .then_some(agent_screen_model::numbers::Sent::Navigate)
 }
 
 /// True when the AT-SPI2 role is a password field (`ATSPI_ROLE_PASSWORD_TEXT`).
@@ -275,5 +306,55 @@ mod tests {
                 TruncationReasons::empty()
             )
         );
+    }
+}
+
+#[cfg(test)]
+mod reuse {
+    use super::*;
+    use agent_screen_model::keychord::KeyChord;
+
+    fn stale_reuse(change_title: bool) {
+        let mut nums = Numbers::default();
+        let field = ("bus", "/field");
+        let role = map_atspi_role(79);
+        let title = "First chat";
+        let at = nums.epoch();
+        let n = nums.refresh(vec![field], true)[0];
+        let face = role.face(Some("Message"));
+        nums.saw(&[(n, face.clone(), None)], Some(title), at);
+        let type_text = |nums: &mut Numbers<(&str, &str)>, title: &str| {
+            let stamp = nums.stamp(n).unwrap().clone();
+            let live = Live {
+                face: face.clone(),
+                title: Some(title.into()),
+            };
+            if nums.get(n) != Some(&field) || check_target(nums, n, &stamp, &live).is_err() {
+                return false;
+            }
+            nums.edited(&stamp.edited(&live));
+            true
+        };
+        assert!(type_text(&mut nums, title));
+        assert!(type_text(&mut nums, title));
+        let live_title = if change_title {
+            "Another chat"
+        } else {
+            nums.sent(key_sent(&[KeyChord::parse("Return").unwrap()]).unwrap());
+            title
+        };
+        assert!(
+            !type_text(&mut nums, live_title),
+            "accepted a reused text field"
+        );
+    }
+
+    #[test]
+    fn stale_reuse_after_title_change() {
+        stale_reuse(true);
+    }
+    #[test]
+    fn stale_reuse_after_return() {
+        stale_reuse(false);
     }
 }

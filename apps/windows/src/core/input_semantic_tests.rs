@@ -100,6 +100,18 @@ fn uia_window_state_and_element_actions_cover_patterns_fallback_and_passwords() 
     );
     assert_eq!(backend.state.lock().post_clicks.len(), 1);
 
+    core.dispatch(
+        1,
+        "windowState",
+        &to_params(&WindowStateRequest {
+            display_id,
+            window_id: 9001,
+            root: None,
+            max_depth: None,
+            image: Some(false),
+        }),
+    )
+    .unwrap();
     // 4. read_text returns text + selected; password field refuses read_text when restricted.
     let read = core
         .dispatch(
@@ -587,4 +599,70 @@ fn cdp_in_flight_failure_does_not_fallback_to_post_message() {
         "mid-flight CDP failure must NOT fall back to PostMessage"
     );
     server.join().unwrap();
+}
+
+fn stale_reuse(change_title: bool) {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
+    let display_id = create_default_display(&core, 1, "reuse")["displayId"]
+        .as_i64()
+        .unwrap();
+    let read = || {
+        core.dispatch(
+            1,
+            "windowState",
+            &to_params(&WindowStateRequest {
+                display_id,
+                window_id: 9001,
+                root: None,
+                max_depth: None,
+                image: Some(false),
+            }),
+        )
+        .unwrap()
+    };
+    read();
+    let mut edit = element_action_req(display_id, 3, "insert_text");
+    edit.value = Some("draft".into());
+    let type_text = || core.dispatch(1, "elementAction", &to_params(&edit));
+    type_text().unwrap();
+    type_text().unwrap();
+    if change_title {
+        backend.state.lock().windows[0].title = "Another chat".into();
+    } else {
+        core.dispatch(
+            1,
+            "key",
+            &to_params(&KeyRequest {
+                display_id,
+                keys: "Return".into(),
+                via_input_method: false,
+                input_source: None,
+                purpose: None,
+                expect_seconds: None,
+            }),
+        )
+        .unwrap();
+    }
+    let err = type_text().unwrap_err();
+    assert_eq!(err.code, "stale_element");
+    assert!(!err.message.contains("Notes") && !err.message.contains("Another chat"));
+    assert_eq!(backend.state.lock().uia_actions.len(), 2);
+    read();
+    type_text().unwrap();
+    let weak = std::sync::Arc::downgrade(&backend);
+    backend.state.lock().uia_find_hook = Some(std::sync::Arc::new(move || {
+        weak.upgrade().unwrap().state.lock().windows[0].title = "Changed during lookup".into();
+    }));
+    assert_eq!(type_text().unwrap_err().code, "stale_element");
+    assert_eq!(backend.state.lock().uia_actions.len(), 3);
+}
+
+#[test]
+fn stale_reuse_after_title_change() {
+    stale_reuse(true);
+}
+#[test]
+fn stale_reuse_after_return() {
+    stale_reuse(false);
 }

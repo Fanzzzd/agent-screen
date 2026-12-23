@@ -56,6 +56,7 @@ impl InputHandle {
         width: u32,
         height: u32,
         paused: Arc<AtomicBool>,
+        sent: impl Fn(agent_screen_model::numbers::Sent) + Send + 'static,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<InputMessage>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
@@ -100,7 +101,13 @@ impl InputHandle {
                                     .ok();
                                 continue;
                             }
+                            let effect = task.cmd.effect();
                             let result = worker.execute(task.cmd, &cancel);
+                            if let Some(what) = effect
+                                && result.is_ok()
+                            {
+                                sent(what);
+                            }
                             if cancel.is_cancelled() {
                                 worker.release_held_state();
                             }

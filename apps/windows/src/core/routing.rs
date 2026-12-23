@@ -11,6 +11,7 @@ use agent_screen_mcp::protocol::{
     ClickRequest, DisplayOnlyRequest, DragRequest, HoldKeyRequest, KeyRequest, MouseButtonRequest,
     MoveRequest, ScrollRequest, TypeRequest,
 };
+use agent_screen_model::{keychord, numbers::Sent};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
@@ -167,98 +168,6 @@ impl WindowsCore {
         }
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "internal pointer click dispatcher shared by computer and act_on_element"
-    )]
-    pub(super) fn execute_click_at(
-        &self,
-        managed: &ManagedDisplay,
-        x: f64,
-        y: f64,
-        button: MouseButton,
-        count: u8,
-        modifiers: &[String],
-        real_input: bool,
-        purpose: Option<&str>,
-        expect_seconds: Option<u64>,
-    ) -> Result<(InputRoute, WindowInfo), CoreError> {
-        let modifier_vks = parse_modifiers(modifiers)?;
-        let (screen_x, screen_y) = display_point_to_screen(managed.bounds, x, y)?;
-        let target = self.resolve_window_at(managed, screen_x, screen_y, x, y)?;
-        let policy = self.check_target_policy(target.pid)?;
-        let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
-
-        if policy.blocks_background() && !real_input {
-            return Err(CoreError::forbidden(
-                "target belongs to a Protected App; use real_input with user approval or enable unrestricted mode",
-            ));
-        }
-
-        let route = choose_input_route(cdp_port.is_some(), real_input, !modifier_vks.is_empty());
-        let cdp_sent = if route == InputRoute::Cdp
-            && let Some(port) = cdp_port
-        {
-            let (lx, ly) = screen_to_window_local_f64(&target, screen_x, screen_y);
-            let action = CdpAction::Click {
-                x: lx,
-                y: ly,
-                button,
-                count: count.max(1),
-                modifiers: cdp_modifiers_mask(modifiers),
-            };
-            self.try_dispatch_cdp(port, &target.title, &action)?
-        } else {
-            false
-        };
-        let actual_route = if cdp_sent {
-            InputRoute::Cdp
-        } else {
-            match choose_input_route(false, real_input, !modifier_vks.is_empty()) {
-                InputRoute::PostMessage => {
-                    self.backend
-                        .post_click_screen(target.hwnd, screen_x, screen_y, button, count.max(1))
-                        .map_err(|e| CoreError::failed(e.to_string()))?;
-                    InputRoute::PostMessage
-                }
-                InputRoute::SendInput => {
-                    let mods_key = modifier_vks_key(&modifier_vks);
-                    self.with_foreground_loan(
-                        managed,
-                        target.pid,
-                        None,
-                        &format!(
-                            "click:{}:{button:?}:{}:{mods_key}:{screen_x},{screen_y}",
-                            target.hwnd,
-                            count.max(1)
-                        ),
-                        format!("foreground click on {}", target.title),
-                        purpose,
-                        expect_seconds,
-                        |permit| {
-                            self.backend
-                                .send_input_click(
-                                    permit,
-                                    target.hwnd,
-                                    screen_x,
-                                    screen_y,
-                                    button,
-                                    count.max(1),
-                                    &modifier_vks,
-                                )
-                                .map_err(|e| CoreError::failed(e.to_string()))
-                        },
-                    )?;
-                    InputRoute::SendInput
-                }
-                InputRoute::Cdp => unreachable!("CDP disabled in fallback route"),
-            }
-        };
-
-        self.record_pointer_and_focus(managed.display_id, x, y, Some(target.hwnd));
-        Ok((actual_route, target))
-    }
-
     pub(super) fn handle_click(
         &self,
         connection: u64,
@@ -273,6 +182,7 @@ impl WindowsCore {
             other => return Err(CoreError::invalid(format!("unsupported button {other:?}"))),
         };
         let (route, target) = self.execute_click_at(
+            None,
             &managed,
             req.x,
             req.y,
@@ -447,6 +357,9 @@ impl WindowsCore {
         };
 
         self.record_pointer_and_focus(managed.display_id, req.to_x, req.to_y, Some(target.hwnd));
+        self.elements
+            .lock()
+            .sent(managed.display_id, Sent::Navigate);
         let mut out = Map::new();
         out.insert("ok".into(), json!(true));
         out.insert("route".into(), json!(actual_route.as_str()));
@@ -524,6 +437,12 @@ impl WindowsCore {
         };
 
         self.record_pointer_and_focus(managed.display_id, x, y, Some(target.hwnd));
+        if down {
+            self.elements.lock().sent(
+                managed.display_id,
+                Sent::Click((screen_x.into(), screen_y.into())),
+            );
+        }
         let mut out = Map::new();
         out.insert("ok".into(), json!(true));
         out.insert("route".into(), json!(actual_route.as_str()));
@@ -619,6 +538,7 @@ impl WindowsCore {
         };
 
         self.record_pointer_and_focus(managed.display_id, req.x, req.y, None);
+        self.elements.lock().sent(managed.display_id, Sent::Scroll);
         let mut out = Map::new();
         out.insert("ok".into(), json!(true));
         out.insert("route".into(), json!(actual_route.as_str()));
@@ -668,6 +588,11 @@ impl WindowsCore {
             InputRoute::PostMessage
         };
 
+        if keychord::text_navigates(&req.text) {
+            self.elements
+                .lock()
+                .sent(managed.display_id, Sent::Navigate);
+        }
         let mut out = Map::new();
         out.insert("ok".into(), json!(true));
         out.insert("route".into(), json!(actual_route.as_str()));
@@ -718,6 +643,9 @@ impl WindowsCore {
             InputRoute::PostMessage
         };
 
+        if let Some(sent) = key_sent(&req.keys) {
+            self.elements.lock().sent(managed.display_id, sent);
+        }
         let mut out = Map::new();
         out.insert("ok".into(), json!(true));
         out.insert("route".into(), json!(actual_route.as_str()));
@@ -759,6 +687,9 @@ impl WindowsCore {
             },
         )?;
 
+        if let Some(sent) = key_sent(&req.keys) {
+            self.elements.lock().sent(managed.display_id, sent);
+        }
         let mut out = Map::new();
         out.insert("ok".into(), json!(true));
         out.insert("route".into(), json!(InputRoute::SendInput.as_str()));
@@ -789,3 +720,11 @@ impl WindowsCore {
         Ok(out)
     }
 }
+
+fn key_sent(keys: &str) -> Option<Sent> {
+    keychord::KeyChord::parse(keys)
+        .map_or(true, keychord::navigates)
+        .then_some(Sent::Navigate)
+}
+
+mod click;

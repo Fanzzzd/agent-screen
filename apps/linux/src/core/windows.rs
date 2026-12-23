@@ -319,7 +319,27 @@ pub(crate) async fn window_state(
         .into_iter()
         .find(|w| w.id == window_id)
         .with_context(|| format!("window {window_id} not found on display {}", display.id))?;
-    window_state_for_window(display, window, root, max_depth, want_image).await
+    let (reply, shown) =
+        window_state_for_window(display.clone(), window, root, max_depth, want_image).await?;
+    shown.record(&display, window_id);
+    Ok(reply)
+}
+
+struct Shown {
+    epoch: agent_screen_model::numbers::Epoch,
+    title: String,
+    entries: Vec<(
+        usize,
+        agent_screen_model::numbers::Face,
+        Option<agent_screen_model::model::Rect>,
+    )>,
+}
+impl Shown {
+    fn record(self, display: &LinuxDisplay, id: i64) {
+        if let Some(nums) = display.numbers.lock().get_mut(&id) {
+            nums.saw(&self.entries, Some(&self.title), self.epoch);
+        }
+    }
 }
 
 /// Snapshot a pre-fetched `SwayWindow` without blocking the async worker on Sway IPC.
@@ -329,7 +349,7 @@ async fn window_state_for_window(
     root: Option<usize>,
     max_depth: Option<usize>,
     want_image: bool,
-) -> Result<Map<String, Value>> {
+) -> Result<(Map<String, Value>, Shown)> {
     let window_id = window.id;
 
     let root_ref = if let Some(n) = root {
@@ -345,6 +365,7 @@ async fn window_state_for_window(
     };
 
     let atspi_address = display.compositor.lock().env.atspi_address.clone();
+    let epoch = display.numbers.lock().entry(window_id).or_default().epoch();
     let snap = atspi::snapshot_window(
         &atspi_address,
         &window,
@@ -399,109 +420,23 @@ async fn window_state_for_window(
         }
     }
 
-    Ok(out)
-}
-
-/// Perform an `act_on_element` action on a previously numbered element.
-pub(crate) async fn element_action(
-    display: Arc<LinuxDisplay>,
-    window_id: i64,
-    element: usize,
-    action: &str,
-    value: Option<&str>,
-) -> Result<Map<String, Value>> {
-    let disp = display.clone();
-    let window = tokio::task::spawn_blocking(move || disp.windows())
-        .await??
+    let entries = assigned
         .into_iter()
-        .find(|w| w.id == window_id)
-        .with_context(|| format!("window {window_id} not found on display {}", display.id))?;
-
-    let target_ref = {
-        let guard = display.numbers.lock();
-        guard
-            .get(&window_id)
-            .and_then(|nums| nums.get(element))
-            .cloned()
-            .with_context(|| {
-                format!(
-                    "element [{element}] is unknown or stale in window {window_id}; call get_window_state first"
-                )
-            })?
-    };
-
-    if display.is_in_takeover() {
-        anyhow::bail!(
-            "user took over display {} during action; call wait_for_control",
-            display.id
-        );
-    }
-    let atspi_address = display.compositor.lock().env.atspi_address.clone();
-    let outcome = atspi::perform_action(
-        &atspi_address,
-        &target_ref,
-        window.content_origin,
-        action,
-        value,
-        &display.in_takeover,
-    )
-    .await?;
-
-    let mut out = Map::new();
-    match outcome {
-        ElementOutcome::Done { note } => {
-            out.insert("ok".into(), json!(true));
-            if let Some(n) = note {
-                out.insert("note".into(), json!(n));
-            }
-        }
-        ElementOutcome::ReadText { text, selected } => {
-            out.insert("text".into(), json!(text));
-            if let Some(sel) = selected {
-                out.insert("selected".into(), json!(sel));
-            }
-        }
-        ElementOutcome::ClickAt { x, y, right } => {
-            let button = if right {
-                MouseButton::Right
-            } else {
-                MouseButton::Left
-            };
-            let disp_check = display.clone();
-            let target_id = window.id;
-            let expected_rect = window.rect;
-            let expected_origin = window.content_origin;
-            let pre_check = PreClickCheck::new(move || {
-                if disp_check.is_in_takeover() {
-                    anyhow::bail!(
-                        "user took over display {} during action; call wait_for_control",
-                        disp_check.id
-                    );
-                }
-                let live_windows = disp_check.windows()?;
-                verify_click_target_unobstructed(
-                    &live_windows,
-                    target_id,
-                    expected_rect,
-                    expected_origin,
-                    x,
-                    y,
-                )
-            });
-            display
-                .input
-                .send(InputCommand::GuardedClick {
-                    x,
-                    y,
-                    button,
-                    pre_check,
-                })
-                .await?;
-            out.insert("ok".into(), json!(true));
-        }
-    }
-    Ok(out)
+        .zip(snap.faces)
+        .map(|(n, (face, frame))| (n, face, frame))
+        .collect();
+    Ok((
+        out,
+        Shown {
+            epoch,
+            title: window.title,
+            entries,
+        },
+    ))
 }
+
+mod element;
+pub(crate) use element::{StaleElement, element_action};
 
 /// Poll `window`'s AT-SPI2 tree until `conditions` fire, the window/display ends,
 /// timeout expires, or `cancel` triggers.
@@ -627,6 +562,7 @@ pub(crate) async fn wait_for_change(
     let baseline_from_agent = baseline.is_some();
     let initial = baseline.map(|tree| Read::new(tree, baseline_completeness));
     let mut watch = Watch::new(conditions, initial);
+    let mut last_shown = None;
     let mut last_elements: Option<usize> = None;
     let mut unanswered = 0u64;
     let mut any_depth_limited = false;
@@ -678,7 +614,7 @@ pub(crate) async fn wait_for_change(
             break;
         };
 
-        if let Ok(state) = read_res {
+        if let Ok((state, shown)) = read_res {
             let tree = state
                 .get("tree")
                 .and_then(Value::as_str)
@@ -696,6 +632,7 @@ pub(crate) async fn wait_for_change(
 
             let fired = watch.read(Read::new(tree, completeness));
             if !fired.is_empty() {
+                shown.record(&display, window_id);
                 return Ok(wait_fired_reply(
                     started,
                     baseline_from_agent,
@@ -705,6 +642,7 @@ pub(crate) async fn wait_for_change(
                     any_depth_limited,
                 ));
             }
+            last_shown = Some(shown);
         } else {
             unanswered += 1;
         }
@@ -721,6 +659,9 @@ pub(crate) async fn wait_for_change(
         }
     }
 
+    if let Some(shown) = last_shown {
+        shown.record(&display, window_id);
+    }
     Ok(wait_timeout_reply(
         started,
         baseline_from_agent,

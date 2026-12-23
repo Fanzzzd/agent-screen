@@ -567,7 +567,7 @@ impl HostBackend for SemanticMockBackend {
         runtime_id: &[i32],
         action: &UiaAction,
         unrestricted: bool,
-        start: &dyn Fn() -> bool,
+        start: &dyn Fn(i32, &str) -> Result<(), UiaError>,
     ) -> Result<UiaActionOutcome, UiaError> {
         let (find, act) = {
             let st = self.state.lock();
@@ -576,20 +576,24 @@ impl HostBackend for SemanticMockBackend {
         if let Some(find) = find {
             find();
         }
-        if !start() {
-            return Err(UiaError::Unresponsive);
+        let node = {
+            let st = self.state.lock();
+            let root = st
+                .uia_trees
+                .get(&hwnd)
+                .ok_or(UiaError::WindowUnavailable(hwnd))?;
+            crate::win::uia::find_node_by_runtime_id(root, runtime_id)
+                .cloned()
+                .ok_or(UiaError::ElementStale(0))?
+        };
+        if matches!(action, UiaAction::Press) && !node.patterns.invoke {
+            return Err(UiaError::UnsupportedAction("no Invoke pattern".into()));
         }
+        start(node.control_type, &node.name)?;
         if let Some(act) = act {
             act();
         }
         let mut st = self.state.lock();
-        let root = st
-            .uia_trees
-            .get(&hwnd)
-            .ok_or(UiaError::WindowUnavailable(hwnd))?;
-        let node = crate::win::uia::find_node_by_runtime_id(root, runtime_id)
-            .cloned()
-            .ok_or(UiaError::ElementStale(0))?;
         if node.is_password
             && !unrestricted
             && matches!(
@@ -602,13 +606,7 @@ impl HostBackend for SemanticMockBackend {
         st.uia_actions
             .push((hwnd, runtime_id.to_vec(), action.clone()));
         match action {
-            UiaAction::Press => {
-                if node.patterns.invoke {
-                    Ok(UiaActionOutcome::Done { note: None })
-                } else {
-                    Err(UiaError::UnsupportedAction("no Invoke pattern".into()))
-                }
-            }
+            UiaAction::Press => Ok(UiaActionOutcome::Done { note: None }),
             UiaAction::ReadText => Ok(UiaActionOutcome::ReadText {
                 text: node.value,
                 selected: Some("notes".into()),

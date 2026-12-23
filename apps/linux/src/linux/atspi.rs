@@ -14,9 +14,11 @@ use super::sway_ipc::SwayWindow;
 use agent_screen_model::tree::{
     Completeness, Cut, MAX_DEPTH, MAX_ELEMENTS, MAX_VISITS, TruncationReasons, cut_line,
 };
+use agent_screen_model::{model::Rect, numbers::Face};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+mod action;
+pub(crate) use action::{live_face, perform_action};
 use std::time::Duration;
 use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy};
@@ -39,9 +41,14 @@ const STATE_SENSITIVE: u32 = 24;
 pub(crate) struct AtspiSnapshot {
     pub tree: String,
     pub elements: Vec<AtspiRef>,
+    pub faces: Vec<(Face, Option<Rect>)>,
     pub completeness: Completeness,
     pub depth_limited: bool,
 }
+
+#[derive(Debug, thiserror::Error)]
+#[error("The element may have changed. Call get_window_state again.")]
+pub(crate) struct StaleElement;
 
 /// Outcome of an `act_on_element` request.
 #[derive(Debug)]
@@ -97,6 +104,7 @@ pub(crate) async fn snapshot_window(
     let mut visited = 0usize;
     let mut truncation = TruncationReasons::empty();
     let mut depth_limited = false;
+    let mut faces = Vec::new();
     let mut elements = Vec::new();
     let mut lines = Vec::new();
     let mut cuts: Vec<Cut> = Vec::new();
@@ -136,6 +144,16 @@ pub(crate) async fn snapshot_window(
             let role = match info.role_kind {
                 RoleKind::Named(r) | RoleKind::Container(r) => r,
             };
+            let frame = info.bounds.map(|(cx, cy, w, h)| {
+                let native = |v: i32| f64::from(v) / shot_scale;
+                Rect::new(
+                    native(cx) - native(w) / 2.,
+                    native(cy) - native(h) / 2.,
+                    native(w),
+                    native(h),
+                )
+            });
+            faces.push((info.role_kind.face(info.label.as_deref()), frame));
             let formatted = FormattedNode {
                 depth,
                 role,
@@ -178,6 +196,7 @@ pub(crate) async fn snapshot_window(
     Ok(AtspiSnapshot {
         tree,
         elements,
+        faces,
         completeness: Completeness::from_reasons(truncation),
         depth_limited,
     })
@@ -195,70 +214,6 @@ fn render_tree_with_cuts(lines: &[String], cuts: &[Cut]) -> String {
         }
     }
     out.join("\n")
-}
-
-fn ensure_agent_control(in_takeover: &AtomicBool) -> Result<()> {
-    if in_takeover.load(Ordering::Acquire) {
-        anyhow::bail!("user took over display during action; call wait_for_control");
-    }
-    Ok(())
-}
-
-/// Perform an accessibility action on a resolved `AtspiRef`, re-checking `in_takeover`
-/// immediately before every mutating AT-SPI2 call.
-pub(crate) async fn perform_action(
-    atspi_address: &str,
-    target: &AtspiRef,
-    window_origin: (i32, i32),
-    action: &str,
-    value: Option<&str>,
-    in_takeover: &AtomicBool,
-) -> Result<ElementOutcome> {
-    let conn = connect_atspi(atspi_address).await?;
-    ensure_agent_control(in_takeover)?;
-    match action {
-        "read_text" => read_element_text(&conn, target).await,
-        "set_value" => {
-            let text = value.unwrap_or("");
-            set_element_text(&conn, target, text, in_takeover).await?;
-            Ok(ElementOutcome::Done { note: None })
-        }
-        "insert_text" => {
-            let text = value.unwrap_or("");
-            insert_element_text(&conn, target, text, in_takeover).await?;
-            Ok(ElementOutcome::Done { note: None })
-        }
-        "focus" => {
-            grab_focus(&conn, target, in_takeover).await?;
-            Ok(ElementOutcome::Done { note: None })
-        }
-        "right_click" => {
-            let (cx, cy) = element_center(&conn, target, window_origin)
-                .await
-                .context("element has no screen coordinates for right_click")?;
-            ensure_agent_control(in_takeover)?;
-            Ok(ElementOutcome::ClickAt {
-                x: f64::from(cx),
-                y: f64::from(cy),
-                right: true,
-            })
-        }
-        "press" => {
-            if try_do_action(&conn, target, in_takeover).await? {
-                return Ok(ElementOutcome::Done { note: None });
-            }
-            let (cx, cy) = element_center(&conn, target, window_origin)
-                .await
-                .context("element exposes no AT-SPI Action and has no clickable bounds")?;
-            ensure_agent_control(in_takeover)?;
-            Ok(ElementOutcome::ClickAt {
-                x: f64::from(cx),
-                y: f64::from(cy),
-                right: false,
-            })
-        }
-        other => anyhow::bail!("unsupported element action: {other}"),
-    }
 }
 
 /// Return `true` when the currently focused accessible element in `window` is a
@@ -628,120 +583,6 @@ async fn element_center(
     // Element click fallback sends native compositor pixels directly to InputHandle.
     let (cx, cy, _, _) = get_bounds(conn, target, window_origin, 1.0).await?;
     Some((cx, cy))
-}
-
-async fn try_do_action(
-    conn: &Connection,
-    target: &AtspiRef,
-    in_takeover: &AtomicBool,
-) -> Result<bool> {
-    let Ok(proxy) = uncached_proxy(
-        conn,
-        target.bus_name.as_str(),
-        target.path.as_str(),
-        "org.a11y.atspi.Action",
-    )
-    .await
-    else {
-        return Ok(false);
-    };
-    let n: i32 = proxy.get_property("NActions").await.unwrap_or(0);
-    if n <= 0 {
-        return Ok(false);
-    }
-    ensure_agent_control(in_takeover)?;
-    Ok(proxy
-        .call::<_, _, bool>("DoAction", &(0_i32,))
-        .await
-        .unwrap_or(false))
-}
-
-async fn grab_focus(conn: &Connection, target: &AtspiRef, in_takeover: &AtomicBool) -> Result<()> {
-    let proxy = uncached_proxy(
-        conn,
-        target.bus_name.as_str(),
-        target.path.as_str(),
-        "org.a11y.atspi.Component",
-    )
-    .await?;
-    ensure_agent_control(in_takeover)?;
-    let focused: bool = proxy.call("GrabFocus", &()).await?;
-    if !focused {
-        anyhow::bail!("AT-SPI Component.GrabFocus returned false");
-    }
-    Ok(())
-}
-
-async fn read_element_text(conn: &Connection, target: &AtspiRef) -> Result<ElementOutcome> {
-    // Fail closed: never read text or selection unless role lookup succeeds
-    // and confirms the element is not a password field.
-    let role = get_role(conn, target)
-        .await
-        .context("failed to verify AT-SPI element role before reading text")?;
-    if is_password_role(role) {
-        return Ok(ElementOutcome::ReadText {
-            text: "(password)".to_string(),
-            selected: None,
-        });
-    }
-    let proxy = node_proxy(conn, target, "org.a11y.atspi.Text").await?;
-    let count: i32 = proxy.get_property("CharacterCount").await.unwrap_or(0);
-    let text = if count > 0 {
-        proxy
-            .call::<_, _, String>("GetText", &(0_i32, count))
-            .await
-            .unwrap_or_default()
-    } else {
-        get_name(conn, target).await.unwrap_or_default()
-    };
-    let n_sel: i32 = proxy.call("GetNSelections", &()).await.unwrap_or(0);
-    let selected = if n_sel > 0
-        && let Ok((start, end)) = proxy
-            .call::<_, _, (i32, i32)>("GetSelection", &(0_i32,))
-            .await
-        && end > start
-    {
-        proxy
-            .call::<_, _, String>("GetText", &(start, end))
-            .await
-            .ok()
-    } else {
-        None
-    };
-    Ok(ElementOutcome::ReadText { text, selected })
-}
-
-async fn set_element_text(
-    conn: &Connection,
-    target: &AtspiRef,
-    text: &str,
-    in_takeover: &AtomicBool,
-) -> Result<()> {
-    let proxy = node_proxy(conn, target, "org.a11y.atspi.EditableText").await?;
-    ensure_agent_control(in_takeover)?;
-    let ok: bool = proxy.call("SetTextContents", &(text,)).await?;
-    if !ok {
-        anyhow::bail!("AT-SPI EditableText.SetTextContents returned false");
-    }
-    Ok(())
-}
-
-async fn insert_element_text(
-    conn: &Connection,
-    target: &AtspiRef,
-    text: &str,
-    in_takeover: &AtomicBool,
-) -> Result<()> {
-    let text_proxy = node_proxy(conn, target, "org.a11y.atspi.Text").await?;
-    let caret: i32 = text_proxy.get_property("CaretOffset").await.unwrap_or(0);
-    let edit_proxy = node_proxy(conn, target, "org.a11y.atspi.EditableText").await?;
-    ensure_agent_control(in_takeover)?;
-    let len = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
-    let ok: bool = edit_proxy.call("InsertText", &(caret, text, len)).await?;
-    if !ok {
-        anyhow::bail!("AT-SPI EditableText.InsertText returned false");
-    }
-    Ok(())
 }
 
 #[cfg(test)]

@@ -180,6 +180,34 @@ pub(crate) enum InputCommand {
 }
 
 impl InputCommand {
+    pub(super) fn effect(&self) -> Option<agent_screen_model::numbers::Sent> {
+        use crate::linux::atspi_format::key_sent;
+        use agent_screen_model::numbers::Sent;
+        match self {
+            Self::Click { x, y, .. }
+            | Self::GuardedClick { x, y, .. }
+            | Self::PortalButton {
+                x,
+                y,
+                pressed: true,
+                ..
+            } => Some(Sent::Click((*x, *y))),
+            Self::MouseDown {
+                x: Some(x),
+                y: Some(y),
+                ..
+            } => Some(Sent::Click((*x, *y))),
+            Self::MouseDown { .. } | Self::Drag { .. } => Some(Sent::Navigate),
+            Self::Scroll { .. } => Some(Sent::Scroll),
+            Self::Key { chords } => key_sent(chords),
+            Self::HoldKey { chord, .. } => key_sent(&[*chord]),
+            Self::TypeText { text } => {
+                agent_screen_model::keychord::text_navigates(text).then_some(Sent::Navigate)
+            }
+            _ => None,
+        }
+    }
+
     /// Reply timeout covering the command's own sleep schedule plus I/O headroom,
     /// without truncating legitimate long inputs; a stalled compositor still trips
     /// `INPUT_IO_TIMEOUT` inside `flush()`.

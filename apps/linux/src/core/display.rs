@@ -11,7 +11,7 @@ use crate::linux::input::InputHandle;
 #[cfg(target_os = "linux")]
 use crate::linux::sway_ipc::SwayWindow;
 use agent_screen_model::model::DisplayId;
-use agent_screen_model::numbers::Numbers;
+use agent_screen_model::numbers::{Numbers, Sent};
 #[cfg(target_os = "linux")]
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -20,6 +20,13 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+
+type Tables = Arc<Mutex<HashMap<i64, Numbers<AtspiRef>>>>;
+pub(super) fn sent(tables: &Tables, what: Sent) {
+    for nums in tables.lock().values_mut() {
+        nums.sent(what);
+    }
+}
 
 /// Coordinated registry of launched app PIDs and shutdown state so concurrent
 /// `launch_app` and `end_display`/`shutdown` calls can never orphan a child.
@@ -51,7 +58,7 @@ pub(crate) struct LinuxDisplay {
     pub pending_owner: Mutex<Option<String>>,
     pub client: Mutex<String>,
     pub preview_url: Mutex<Option<String>>,
-    pub numbers: Mutex<HashMap<i64, Numbers<AtspiRef>>>,
+    pub numbers: Tables,
     pub dispositions: Mutex<HashMap<i64, String>>,
     pub launch_registry: Mutex<LaunchRegistry>,
     pub in_takeover: Arc<AtomicBool>,
@@ -91,11 +98,14 @@ impl LinuxDisplay {
         let sway_pid = compositor.sway_pid();
         let in_takeover = Arc::new(AtomicBool::new(false));
         let capture = CaptureHandle::new(compositor.env.wayland_socket.clone());
+        let numbers = Tables::default();
+        let tables = numbers.clone();
         let input = Arc::new(InputHandle::start(
             compositor.env.wayland_socket.clone(),
             width,
             height,
             in_takeover.clone(),
+            move |what| sent(&tables, what),
         )?);
 
         let cap_for_web = capture.clone();
@@ -118,7 +128,7 @@ impl LinuxDisplay {
             pending_owner: Mutex::new(None),
             client: Mutex::new(client),
             preview_url: Mutex::new(preview_url),
-            numbers: Mutex::new(HashMap::new()),
+            numbers,
             dispositions: Mutex::new(HashMap::new()),
             launch_registry: Mutex::new(LaunchRegistry {
                 closing: false,
@@ -182,11 +192,14 @@ impl LinuxDisplay {
         let width = compositor.width;
         let height = compositor.height;
         let capture = CaptureHandle::new(compositor.env.wayland_socket.clone());
+        let numbers = Tables::default();
+        let tables = numbers.clone();
         let input = Arc::new(InputHandle::start(
             compositor.env.wayland_socket.clone(),
             width,
             height,
             in_takeover.clone(),
+            move |what| sent(&tables, what),
         )?);
 
         let cap_for_web = capture.clone();
@@ -209,7 +222,7 @@ impl LinuxDisplay {
             pending_owner: Mutex::new(pending_owner),
             client: Mutex::new(String::new()),
             preview_url: Mutex::new(preview_url),
-            numbers: Mutex::new(HashMap::new()),
+            numbers,
             dispositions: Mutex::new(HashMap::new()),
             launch_registry: Mutex::new(LaunchRegistry {
                 closing: false,
@@ -282,6 +295,13 @@ impl LinuxDisplay {
             .or_else(|| crate::web::preview_url(self.id))
     }
 
+    fn hand_back(&self) {
+        if self.in_takeover.load(Ordering::Acquire) {
+            sent(&self.numbers, Sent::Navigate);
+        }
+        self.in_takeover.store(false, Ordering::Release);
+    }
+
     pub(crate) fn is_in_takeover(&self) -> bool {
         self.in_takeover.load(Ordering::Acquire)
     }
@@ -352,7 +372,7 @@ impl LinuxDisplay {
             if ended {
                 state.last_resolution = Some("withdrawn");
                 state.generation = state.generation.wrapping_add(1);
-                self.in_takeover.store(false, Ordering::Release);
+                self.hand_back();
             }
             (had, ended)
         };
@@ -375,7 +395,7 @@ impl LinuxDisplay {
             if ended {
                 state.last_resolution = Some("continue");
                 state.generation = state.generation.wrapping_add(1);
-                self.in_takeover.store(false, Ordering::Release);
+                self.hand_back();
             }
             ended
         };
@@ -401,7 +421,7 @@ impl LinuxDisplay {
                 state.help_reason = None;
                 state.last_resolution = Some("handedBack");
                 state.generation = state.generation.wrapping_add(1);
-                self.in_takeover.store(false, Ordering::Release);
+                self.hand_back();
             }
         }
         #[cfg(target_os = "linux")]
@@ -486,7 +506,13 @@ impl LinuxDisplay {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn windows(&self) -> Result<Vec<SwayWindow>> {
-        self.compositor.lock().windows()
+        let windows = self.compositor.lock().windows()?;
+        for (id, nums) in self.numbers.lock().iter_mut() {
+            if !windows.iter().any(|w| w.id == *id) {
+                nums.left();
+            }
+        }
+        Ok(windows)
     }
 
     #[cfg(target_os = "linux")]
