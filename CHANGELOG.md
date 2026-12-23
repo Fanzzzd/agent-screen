@@ -1,5 +1,53 @@
 # Changelog
 
+## 0.1.63 (2026-12-23)
+
+### Fixes
+
+- Stopping a drag on a User Display could move your pointer to another screen. Agent Screen now skips the move and global mouse-up if it cannot find a safe spot on the target display.
+- When an agent ended its display while an app you had handed over showed an Open or Save panel, the app's window came back to you and its panel stayed on the hidden display. The app then took no input, and nothing said why. Now the panel comes back with its app, also when you were taking the window back yourself as the display ended. A panel on a document of the agent's stays with that document for you to review. If macOS won't let the panel leave, the Viewer opens on it so you can close it, unless you already have a Viewer open, and `end_display` tells the agent which app waits on which panel. An app with such a panel also comes straight back to your screen instead of waiting on the Transit Display.
+- Queued input could still run after you cancelled an MCP call. Cancelling `computer`, `act_on_element` or an Input Queue wait now stops the app from waiting on that call's behalf.
+- On Mac, an out-of-process Open or Save panel left on a Review or unheld display could cause `place_window` to fail with `Accessibility refused: no such window` and `launch_app` to loop back to `place_window`. Agent Screen now skips hosted Open/Save panels when choosing movable windows, falls back cleanly to other windows or explains why a panel cannot be moved, and recognizes an Open/Save panel's Go-to-Folder sheet on an Agent Display so pressing `Return` or clicking it works even while the host app is in front with another window on the user's screen.
+- After rolling back OmniWM or restarting it with External Claims off, creating a display, launching an app or placing a window could time out after five seconds. Agent Screen now ignores capability files that predate every running OmniWM instance.
+- After an agent moved an app's window to its second Agent Display, the app's search results, drop-down lists and new windows could still open in the middle of the first one. They now open where the app puts them, on the display its window is on. A search or drop-down list that an app needs a moment to place, as Qt apps do, also stays under its field.
+- On Mac, an approved real click could make an app resize or move its window onto your screen, as a chat app's search box can. The window stayed there, and the log did not say what had moved it. Agent Screen now watches the window for 3 seconds after a real click, menu choice or drag and puts it back on its Agent Display, at most twice. It stops as soon as you move the mouse, press a key or take over, and leaves the window where it is. Each escape is logged with where the window was and whether its app or the window manager most likely moved it, and never with its title.
+- Calling `act_on_element` `set_value` on a search field (`AXSearchField` role or subrole, such as a macOS Open/Save panel search box) previously returned success without warning when the field updated its text visually without starting an incremental search. `set_value` now stays write-only (without pressing Return) and returns an actionable note on non-empty writes reminding agents to focus the field and type or press Return if results did not update, while the agent skill now advises using `cmd+shift+g` (Go to Folder) in macOS file pickers.
+- On Linux and Windows, an agent could type into the wrong chat when an app reused a text field. Agent Screen now refuses stale element numbers and asks the agent to read the window again. Repeated edits in the same field still work.
+- On Mac, an agent could read a window, open another chat, document or page in it, and then act on an element number from the first view. Chat apps show every conversation in the same text field, so the text could land in the wrong chat. Agent Screen now refuses such a number with `stale_element` and sends nothing, and the agent reads the window again. A number is refused when its element's role or label changed, when the window's title changed, when the window left the display, and when the agent's own click, drag, Return, Escape, Tab, up or down arrow or shortcut, or your takeover, came after the read. Typing into a field, moving the caret and pressing buttons with a name still work without another read.
+- On Mac, some controls could not be used by their element number, however often the agent read the window again. TextEdit's text area and Calculator's Show Sidebar and Mode buttons were listed with a number, but each action on them failed with `stale_element` and "it appeared after your last read", the tree was reported as truncated, and reading with the text area as `root` said the app didn't answer. macOS answers such a control's description or subrole with an error on every read. Agent Screen now treats that part as missing, so these controls take actions and the tree is complete. A labelled element that has no role works too. An element the app didn't answer for in time no longer gets a number that can't be used: it is left out, and the tree says it is truncated. Numbers from another view are still refused.
+- On Mac, the pointer could speed up or reverse direction as soon as you dragged a window by its title bar in the Viewer. It now keeps its usual speed when you drag, including in virtual machines. A delayed pointer return from an earlier drag can no longer move the pointer during a new one.
+- On Mac, the Viewer ignored clicks and drags while another app kept a bar or panel at the pop-up menu window level anywhere on your screens, as OmniWM's workspace bar does by default. The pointer could flash back to your display and the app in the Viewer got nothing. Agent Screen now tells an open menu from a panel that stays there, so clicks and drags in the Viewer work beside such a bar. A bar that covers the pointer still gets the click, and an open menu still takes the click that closes it.
+
+#### Choosing a menu item of an Electron app with a real click could stop with "the menu item is no longer where it was in the app's menu bar". Figma's Edit > Paste did this every time, because Figma rebuilds its menus when its window comes to the front. Agent Screen now finds the item in the menu that is on screen, even if it moved.
+
+- An item that is off while the app is in the background can be chosen with `real_input: true` if the app turns it on in front. If it stays off, the agent hears that it is disabled.
+- A menu that is already open on the Agent Display stays open for the click. If you have one of the app's menus open on your own screen, or the app doesn't say whether it has one, the click is refused before the app comes to the front.
+- If the menu changes while the button is down, Agent Screen asks the app to close the menu and lets the button go away from it. The agent's reply says that it had clicked.
+- An item that scrolled out of sight is refused with the reason.
+- A request you declined stays declined after the app rebuilds its menus.
+- When nothing was clicked, the agent's reply says so. A click that was withdrawn after it went out is no longer reported as not sent, and one the app doesn't confirm is reported as unconfirmed.
+- While you work in another window of the same app, a menu command that Agent Screen can't identify is no longer sent.
+- The status of a stopped input request says whether any of its input went out, as when typing stopped partway. A reply about input on your own screen says so too.
+- Input that was withdrawn or replaced before its turn is reported as over. The agent used to hear that it still waits.
+- A drag or click on an Agent Display that has to stop never lets go of the button on another display.
+
+#### A key, click or text that waited for you to leave an app could still go in up to 10 minutes later, after the agent's call had stopped waiting. A Return the agent was about to cancel could be sent anyway. Such an action now runs only while a call of the agent waits for it. Auto and YOLO no longer bring it in once that call has answered.
+
+- The agent repeats the action or calls `input_queue` with `wait` to wait again. An action asked for more than 10 minutes ago is not sent.
+- Cancelling it with `input_queue` `withdraw` also stops one that is about to run or in the middle of its input, keys through your input method included. The answer comes once it is over and says whether it finished, or stopped after part of its input went out.
+- If you take over the display just before it runs, nothing is sent.
+- `input_queue` `wait` keeps to its `timeout_seconds` for these actions, 60 seconds by default. It used to stop at 30.
+- "Let the agent continue" shows after 15 seconds instead of 30, while the agent still waits, and goes away when it stops waiting.
+- When two calls wait for the same action, both hear how it ended.
+
+#### An update that had downloaded and waited to be installed kept every newer version away. Restart to Update installed the older one, and the next restart asked again for the one after it. Agent Screen now looks for a newer version before it installs, and goes straight to the newest one.
+
+- Restart to Update asks the update feed first. If a newer version is out, Agent Screen cancels the one that waited, downloads the newer one with Sparkle's progress window and restarts into it. Without a network, or when the feed doesn't answer within 2 seconds, it installs the version it has.
+- An update that waits for your agents' displays to end is replaced in the background when a newer version comes out. The Update card then names the newer version.
+- Restart Anyway, once you were told that agents' displays end, doesn't ask a second time after the newer version downloads. If an agent opens another display meanwhile, even in place of one that closed, the Update card asks again and nothing restarts.
+- Switching from Nightly to Stable cancels a nightly that had downloaded. It used to install at the next quit. A Sparkle window that still offers a nightly closes. If the nightly is still downloading when you quit, Agent Screen ends the download first.
+- Quitting while an older update is being cancelled waits until its installer is gone, and ends the installer after 3 seconds. The cancelled version doesn't install. If the installer can't be ended, Agent Screen stays open and your agents' displays stay as they are.
+
 ## 0.1.62 (2026-12-22)
 
 ### Features
