@@ -13,10 +13,10 @@ use agent_screen_mcp::protocol::{ElementActionRequest, WindowStateRequest};
 use agent_screen_model::tree::Scope;
 use agent_screen_model::{
     model::Rect,
-    numbers::{Epoch, Live, Sent, Stamp},
+    numbers::{Epoch, Live, Sent, Stamp, Traffic},
 };
 use base64::Engine as _;
-use parking_lot::RwLockReadGuard;
+use parking_lot::{Mutex, RwLockReadGuard};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -24,12 +24,17 @@ use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Weak};
 use std::time::Duration;
 
+mod outgoing;
+pub(super) use outgoing::Outgoing;
+
 const ELEMENT_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 /// Per-`(display_id, hwnd)` stable element numbering tables.
 #[derive(Default)]
 pub(super) struct ElementTable {
     tables: HashMap<(u64, u64), ElementNumbers>,
+    /// Navigating input on its way to each display.
+    traffic: HashMap<u64, Traffic>,
     /// The window each running action is for. The action holds the other end.
     acting: Vec<(u64, Weak<AtomicBool>)>,
 }
@@ -70,13 +75,22 @@ impl Target {
     }
 
     fn check(&self, tables: &mut ElementTable, live: &Live) -> Result<(), UiaError> {
-        let ids = &mut tables.entry_mut(self.display, self.hwnd).ids;
+        let key = (self.display, self.hwnd);
+        let numbers = tables.tables.get_mut(&key).ok_or_else(|| self.stale())?;
+        let ids = &mut numbers.ids;
         ids.check(self.entry.index, &live.face, live.title.as_deref())
             .map_err(|_| self.stale())?;
         self.stamp.check(live).map_err(|_| self.stale())
     }
 
-    pub(super) fn pointer(&self, core: &WindowsCore, hwnd: u64) -> Result<(), CoreError> {
+    /// The last look before a click on it that does `what` goes out to
+    /// `hwnd`. The click is on its way before any other action can pass.
+    pub(super) fn pointer(
+        &self,
+        core: &WindowsCore,
+        hwnd: u64,
+        what: Sent,
+    ) -> Result<Outgoing, CoreError> {
         if hwnd != self.hwnd || core.is_takeover_active(self.display) {
             return Err(map_uia_error(self.stale()));
         }
@@ -90,8 +104,9 @@ impl Target {
         let live = self
             .live(core.backend.as_ref(), node.control_type, &node.name)
             .map_err(map_uia_error)?;
-        self.check(&mut core.elements.lock(), &live)
-            .map_err(map_uia_error)
+        let mut tables = core.elements.lock();
+        self.check(&mut tables, &live).map_err(map_uia_error)?;
+        Ok(tables.outgoing(&core.elements, self.display, what, Some(hwnd)))
     }
 }
 
@@ -103,18 +118,6 @@ impl ElementTable {
                     w.hwnd == h && !w.minimized && window_belongs_to_display(w.bounds, bounds)
                 })
         });
-    }
-
-    pub(super) fn sent(&mut self, id: u64, what: Sent) {
-        for ((d, _), numbers) in &mut self.tables {
-            if *d == id {
-                numbers.ids.sent(what);
-            }
-        }
-    }
-
-    pub(super) fn entry_mut(&mut self, display_id: u64, hwnd: u64) -> &mut ElementNumbers {
-        self.tables.entry((display_id, hwnd)).or_default()
     }
 
     fn target(
@@ -164,6 +167,7 @@ impl ElementTable {
 
     pub(super) fn clear_display(&mut self, display_id: u64) {
         self.tables.retain(|(d, _), _| *d != display_id);
+        self.traffic.remove(&display_id);
     }
 }
 
@@ -431,17 +435,25 @@ impl WindowsCore {
             let takeovers = self.takeover_displays.clone();
             let action = action.clone();
             std::thread::spawn(move || {
-                let started = AtomicBool::new(false);
+                // Held until the app is done, even once nobody waits for it.
+                let going = Mutex::new(None);
+                let what = match action {
+                    UiaAction::Press => target.stamp.face().press(),
+                    UiaAction::ScrollIntoView => Some(Sent::Scroll),
+                    _ => None,
+                };
                 let start = |role, name: &str| {
                     let live = target.live(backend.as_ref(), role, name)?;
                     if takeovers.lock().contains(&target.display) {
                         return Err(target.stale());
                     }
-                    target.check(&mut tables.lock(), &live)?;
+                    let mut locked = tables.lock();
+                    target.check(&mut locked, &live)?;
                     if claimed.swap(true, Ordering::SeqCst) {
                         return Err(UiaError::Unresponsive);
                     }
-                    started.store(true, Ordering::SeqCst);
+                    *going.lock() =
+                        what.map(|what| locked.outgoing(&tables, target.display, what, Some(hwnd)));
                     Ok(())
                 };
                 let done = backend.perform_uia_action(
@@ -451,36 +463,25 @@ impl WindowsCore {
                     unrestricted,
                     &start,
                 );
-                if started.load(Ordering::SeqCst) {
-                    match action {
-                        UiaAction::SetValue(_)
+                let edits = matches!(
+                    action,
+                    UiaAction::SetValue(_)
                         | UiaAction::InsertText(_)
                         | UiaAction::Increment
-                        | UiaAction::Decrement => {
-                            if let Ok(read) = backend.read_window_uia_tree(hwnd)
-                                && let Some(node) =
-                                    find_node_by_runtime_id(&read.root, &target.entry.runtime_id)
-                                && let Ok(live) =
-                                    target.live(backend.as_ref(), node.control_type, &node.name)
-                            {
-                                tables
-                                    .lock()
-                                    .entry_mut(target.display, hwnd)
-                                    .ids
-                                    .edited(&target.stamp.edited(&live));
-                            }
-                        }
-                        UiaAction::Press => {
-                            if let Some(sent) = target.stamp.face().press() {
-                                tables.lock().sent(target.display, sent);
-                            }
-                        }
-                        UiaAction::ScrollIntoView => {
-                            tables.lock().sent(target.display, Sent::Scroll);
-                        }
-                        _ => {}
-                    }
+                        | UiaAction::Decrement
+                );
+                if edits
+                    && done.is_ok()
+                    && let Ok(read) = backend.read_window_uia_tree(hwnd)
+                    && let Some(node) =
+                        find_node_by_runtime_id(&read.root, &target.entry.runtime_id)
+                    && let Ok(live) = target.live(backend.as_ref(), node.control_type, &node.name)
+                    && let Some(numbers) = tables.lock().tables.get_mut(&(target.display, hwnd))
+                {
+                    numbers.ids.edited(&target.stamp.edited(&live));
                 }
+                // Counted before the caller hears back.
+                drop(going.into_inner());
                 // Nobody listens once the wait ended.
                 tx.send(done).ok();
             });

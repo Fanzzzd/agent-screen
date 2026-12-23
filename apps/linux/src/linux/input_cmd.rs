@@ -1,6 +1,8 @@
 //! Input command definitions, cancellation guards, and reply timeout sizing.
 
-use agent_screen_model::keychord::{KeyChord, Modifiers};
+use crate::linux::elements::{Elements, Outgoing};
+use agent_screen_model::keychord::{KeyChord, Modifiers, navigates};
+use agent_screen_model::numbers::Sent;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, Instant};
@@ -20,7 +22,7 @@ pub(crate) enum InputOrigin {
     UserPortal,
 }
 
-pub(super) struct TaskCancel<'a> {
+pub(crate) struct TaskCancel<'a> {
     pub(super) task: &'a AtomicBool,
     pub(super) paused: &'a AtomicBool,
     pub(super) generation: &'a AtomicU64,
@@ -82,25 +84,79 @@ pub(super) fn clamped_hold_seconds(seconds: f64) -> f64 {
     }
 }
 
-pub(crate) struct PreClickCheck(Box<dyn FnOnce() -> anyhow::Result<()> + Send>);
+/// Where a click on an element goes, already counted as on its way.
+pub(crate) struct Aimed {
+    pub(crate) at: (f64, f64),
+    pub(crate) out: Outgoing,
+}
 
-impl PreClickCheck {
+/// The last look at an element, taken when its click's turn comes: where it
+/// is by then, or why it must not be clicked.
+pub(crate) struct Aim(Box<dyn FnOnce() -> anyhow::Result<Aimed> + Send>);
+
+impl Aim {
     pub(crate) fn new<F>(f: F) -> Self
     where
-        F: FnOnce() -> anyhow::Result<()> + Send + 'static,
+        F: FnOnce() -> anyhow::Result<Aimed> + Send + 'static,
     {
         Self(Box::new(f))
     }
 
-    pub(super) fn run(self) -> anyhow::Result<()> {
+    pub(super) fn take(self) -> anyhow::Result<Aimed> {
         (self.0)()
     }
 }
 
-impl std::fmt::Debug for PreClickCheck {
+impl std::fmt::Debug for Aim {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str("PreClickCheck(..)")
+        f.write_str("Aim(..)")
     }
+}
+
+/// What carries input to the compositor.
+pub(crate) trait Device {
+    fn execute(&mut self, cmd: InputCommand, cancel: &TaskCancel<'_>) -> anyhow::Result<()>;
+
+    /// Release any key, mouse button, or modifier left held after
+    /// `MouseDown`, Takeover cancellation, or a partial flush failure.
+    fn release_held_state(&mut self);
+}
+
+/// Send one command. While it goes out, no element number vouches for the
+/// view it may leave; its `Outgoing` counts it before the caller hears back.
+pub(super) fn deliver(
+    device: &mut impl Device,
+    cmd: InputCommand,
+    cancel: &TaskCancel<'_>,
+    pointer: Option<(f64, f64)>,
+    elements: &Elements,
+    lands: impl Fn((f64, f64)) -> Option<i64>,
+) -> anyhow::Result<()> {
+    let (cmd, _out) = if let InputCommand::GuardedClick { button, aim } = cmd {
+        let Aimed { at: (x, y), out } = aim.take()?;
+        if let Err(why) = cancel.check() {
+            out.withdraw();
+            return Err(why);
+        }
+        let click = InputCommand::Click {
+            x,
+            y,
+            button,
+            count: 1,
+            modifiers: Modifiers::default(),
+        };
+        (click, Some(out))
+    } else {
+        let out = cmd.effect(pointer).map(|what| {
+            let hit = match what {
+                Sent::Click(at) => lands(at),
+                _ => None,
+            };
+            elements.outgoing(what, hit)
+        });
+        (cmd, out)
+    };
+    device.execute(cmd, cancel)
 }
 
 pub(super) enum InputMessage {
@@ -126,10 +182,8 @@ pub(crate) enum InputCommand {
         modifiers: Modifiers,
     },
     GuardedClick {
-        x: f64,
-        y: f64,
         button: MouseButton,
-        pre_check: PreClickCheck,
+        aim: Aim,
     },
     Move {
         x: f64,
@@ -180,31 +234,25 @@ pub(crate) enum InputCommand {
 }
 
 impl InputCommand {
-    pub(super) fn effect(&self) -> Option<agent_screen_model::numbers::Sent> {
-        use crate::linux::atspi_format::key_sent;
-        use agent_screen_model::numbers::Sent;
+    /// What the display's element numbers hear of this input, with the
+    /// pointer at `pointer`.
+    pub(super) fn effect(&self, pointer: Option<(f64, f64)>) -> Option<Sent> {
         match self {
-            Self::Click { x, y, .. }
-            | Self::GuardedClick { x, y, .. }
-            | Self::PortalButton {
-                x,
-                y,
-                pressed: true,
-                ..
-            } => Some(Sent::Click((*x, *y))),
-            Self::MouseDown {
-                x: Some(x),
-                y: Some(y),
-                ..
-            } => Some(Sent::Click((*x, *y))),
-            Self::MouseDown { .. } | Self::Drag { .. } => Some(Sent::Navigate),
+            Self::Click { x, y, .. } | Self::PortalButton { x, y, .. } => {
+                Some(Sent::Click((*x, *y)))
+            }
+            Self::MouseDown { x, y, .. } | Self::MouseUp { x, y, .. } => {
+                let at = x.zip(*y).or(pointer);
+                Some(at.map_or(Sent::Navigate, Sent::Click))
+            }
+            Self::Drag { .. } | Self::GuardedClick { .. } => Some(Sent::Navigate),
             Self::Scroll { .. } => Some(Sent::Scroll),
             Self::Key { chords } => key_sent(chords),
             Self::HoldKey { chord, .. } => key_sent(&[*chord]),
             Self::TypeText { text } => {
                 agent_screen_model::keychord::text_navigates(text).then_some(Sent::Navigate)
             }
-            _ => None,
+            Self::Move { .. } => None,
         }
     }
 
@@ -266,4 +314,9 @@ impl MouseButton {
             Self::Middle => BTN_MIDDLE,
         }
     }
+}
+
+fn key_sent(chords: &[KeyChord]) -> Option<Sent> {
+    let shown = chords.iter().copied().any(navigates);
+    shown.then_some(Sent::Navigate)
 }

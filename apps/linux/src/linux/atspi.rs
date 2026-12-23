@@ -18,7 +18,7 @@ use agent_screen_model::{model::Rect, numbers::Face};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 mod action;
-pub(crate) use action::{live_face, perform_action};
+pub(crate) use action::LiveElement;
 use std::time::Duration;
 use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy};
@@ -30,6 +30,10 @@ const ATSPI_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 const COORD_TYPE_WINDOW: u32 = 1;
 /// `ATSPI_COORD_TYPE_SCREEN = 0` (fallback when window coords are empty).
 const COORD_TYPE_SCREEN: u32 = 0;
+
+/// Ancestors an element can have below its window, with room for the unnamed
+/// ones a walk skips.
+const MAX_ANCESTORS: usize = 256;
 
 /// Bit positions in AT-SPI2 `GetState()` bitset (`[u32; 2]`).
 const STATE_ENABLED: u32 = 8;
@@ -60,10 +64,8 @@ pub(crate) enum ElementOutcome {
         text: String,
         selected: Option<String>,
     },
-    /// Action requested virtual pointer fallback at `(x, y)` in display pixels.
-    ClickAt {
-        x: f64,
-        y: f64,
+    /// Nothing was done yet: the element takes a virtual pointer click.
+    Click {
         right: bool,
     },
 }
@@ -89,17 +91,18 @@ pub(crate) async fn snapshot_window(
     shot_scale: f64,
 ) -> Result<AtspiSnapshot> {
     let conn = connect_atspi(atspi_address).await?;
-    let root_ref = match subtree_root {
-        Some(r) => r.clone(),
-        None => find_window_accessible(&conn, window)
-            .await?
-            .with_context(|| {
-                format!(
-                    "no AT-SPI2 accessible tree found for window {} (pid {}, app {})",
-                    window.id, window.pid, window.app_id
-                )
-            })?,
-    };
+    let frame = find_window_accessible(&conn, window)
+        .await?
+        .with_context(|| {
+            format!(
+                "no AT-SPI2 accessible tree found for window {} (pid {}, app {})",
+                window.id, window.pid, window.app_id
+            )
+        })?;
+    if let Some(root) = subtree_root {
+        belongs(&conn, root, &frame).await?;
+    }
+    let root_ref = subtree_root.unwrap_or(&frame).clone();
 
     let mut visited = 0usize;
     let mut truncation = TruncationReasons::empty();
@@ -190,6 +193,11 @@ pub(crate) async fn snapshot_window(
         for child in children.into_iter().rev() {
             stack.push((child, next_depth, raw_depth + 1));
         }
+    }
+
+    // The app may have moved the root to another window during the walk.
+    if let Some(root) = subtree_root {
+        belongs(&conn, root, &frame).await?;
     }
 
     let tree = render_tree_with_cuts(&lines, &cuts);
@@ -447,6 +455,31 @@ async fn find_window_accessible(
     Ok(None)
 }
 
+/// Whether `node` is in the window whose AT-SPI2 root is `frame`. An app can
+/// move an element to another window or drop it, and its reference still
+/// answers, so only its ancestors tell.
+async fn belongs(conn: &Connection, node: &AtspiRef, frame: &AtspiRef) -> Result<()> {
+    let mut at = node.clone();
+    for _ in 0..MAX_ANCESTORS {
+        if at == *frame {
+            return Ok(());
+        }
+        at = get_parent(conn, &at).await.map_err(|_| StaleElement)?;
+    }
+    Err(StaleElement.into())
+}
+
+async fn get_parent(conn: &Connection, node: &AtspiRef) -> Result<AtspiRef> {
+    let proxy = node_proxy(conn, node, "org.a11y.atspi.Accessible").await?;
+    let parent: zbus::zvariant::OwnedValue = proxy.get_property("Parent").await?;
+    let (bus_name, path): (String, zbus::zvariant::ObjectPath<'_>) =
+        zbus::zvariant::Value::from(parent).downcast()?;
+    Ok(AtspiRef {
+        bus_name,
+        path: path.to_string(),
+    })
+}
+
 async fn connection_pid(conn: &Connection, bus_name: &str) -> Option<u32> {
     let proxy = uncached_proxy(
         conn,
@@ -573,16 +606,6 @@ async fn get_bounds(
         return Some(center);
     }
     None
-}
-
-async fn element_center(
-    conn: &Connection,
-    target: &AtspiRef,
-    window_origin: (i32, i32),
-) -> Option<(i32, i32)> {
-    // Element click fallback sends native compositor pixels directly to InputHandle.
-    let (cx, cy, _, _) = get_bounds(conn, target, window_origin, 1.0).await?;
-    Some((cx, cy))
 }
 
 #[cfg(test)]

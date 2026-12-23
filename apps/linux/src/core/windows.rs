@@ -5,13 +5,9 @@ use super::Core;
 use super::display::LinuxDisplay;
 #[path = "window_match.rs"]
 mod window_match;
-use self::window_match::{
-    find_launched_window, find_window_by_app, launch_identity_tokens,
-    verify_click_target_unobstructed,
-};
-use crate::linux::atspi::{self, ElementOutcome};
+use self::window_match::{find_launched_window, find_window_by_app, launch_identity_tokens};
+use crate::linux::atspi;
 use crate::linux::capture;
-use crate::linux::input::{InputCommand, MouseButton, PreClickCheck};
 use crate::linux::launcher;
 use crate::linux::sway_ipc::SwayWindow;
 use agent_screen_model::launch::{LaunchOutcomeKind, resolve_polled_launch};
@@ -336,7 +332,7 @@ struct Shown {
 }
 impl Shown {
     fn record(self, display: &LinuxDisplay, id: i64) {
-        if let Some(nums) = display.numbers.lock().get_mut(&id) {
+        if let Some(nums) = display.elements.lock().get_mut(&id) {
             nums.saw(&self.entries, Some(&self.title), self.epoch);
         }
     }
@@ -353,7 +349,7 @@ async fn window_state_for_window(
     let window_id = window.id;
 
     let root_ref = if let Some(n) = root {
-        let guard = display.numbers.lock();
+        let guard = display.elements.lock();
         let found = guard
             .get(&window_id)
             .and_then(|nums| nums.get(n))
@@ -365,7 +361,7 @@ async fn window_state_for_window(
     };
 
     let atspi_address = display.compositor.lock().env.atspi_address.clone();
-    let epoch = display.numbers.lock().entry(window_id).or_default().epoch();
+    let epoch = display.elements.numbers(window_id, |nums| nums.epoch());
     let snap = atspi::snapshot_window(
         &atspi_address,
         &window,
@@ -376,11 +372,9 @@ async fn window_state_for_window(
     .await?;
 
     let complete = root.is_none() && max_depth.is_none() && snap.completeness.is_complete();
-    let assigned = {
-        let mut guard = display.numbers.lock();
-        let nums = guard.entry(window_id).or_default();
-        nums.refresh(snap.elements, complete)
-    };
+    let assigned = display
+        .elements
+        .numbers(window_id, |nums| nums.refresh(snap.elements, complete));
     let relabeled = relabel(&snap.tree, &assigned);
 
     let mut out = Map::new();

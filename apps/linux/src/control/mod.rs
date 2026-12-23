@@ -1,6 +1,8 @@
 //! Local NDJSON Unix control socket server, in-process MCP host pipe, and method dispatch.
 
 pub(crate) mod dispatch;
+#[cfg(test)]
+mod element_tests;
 pub(crate) mod server;
 mod takeover;
 pub(crate) mod wire;

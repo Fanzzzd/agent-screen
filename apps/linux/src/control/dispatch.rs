@@ -512,7 +512,9 @@ async fn handle_window_and_element(
             .await
             .map_err(|e| {
                 let msg = e.to_string();
-                if msg.contains("not found") {
+                if e.is::<windows::StaleElement>() {
+                    ControlError::with_code("stale_element", msg)
+                } else if msg.contains("not found") {
                     ControlError::not_found(msg)
                 } else {
                     ControlError::failed(msg)

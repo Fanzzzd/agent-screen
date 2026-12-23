@@ -223,6 +223,14 @@ pub struct ElementNumbers {
 }
 
 impl ElementNumbers {
+    /// Numbers of a window on the display `traffic` goes to.
+    pub(crate) fn on(traffic: &agent_screen_model::numbers::Traffic) -> Self {
+        Self {
+            ids: agent_screen_model::numbers::Numbers::on(traffic),
+            by_index: HashMap::new(),
+        }
+    }
+
     pub fn get(&self, index: usize) -> Option<&UiaElementEntry> {
         self.by_index.get(&index)
     }

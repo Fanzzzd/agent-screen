@@ -102,6 +102,13 @@ impl Core {
         })
     }
 
+    /// Put a display a test made in place.
+    #[cfg(all(test, target_os = "linux"))]
+    pub(crate) fn show(&self, display: LinuxDisplay) {
+        let mut inner = self.inner.lock();
+        inner.displays.insert(display.id, Arc::new(display));
+    }
+
     #[cfg(target_os = "linux")]
     pub(crate) fn subscribe_ui(&self) -> tokio::sync::watch::Receiver<u64> {
         self.ui_rev.subscribe()

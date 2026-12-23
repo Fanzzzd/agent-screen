@@ -4,6 +4,7 @@
 //! directly on the display's private Wayland socket — never touching the user's
 //! host pointer, keyboard, clipboard, or IME.
 
+use super::elements::Elements;
 use super::keymap::{
     self, build_unicode_batches, chord_to_evdev, standard_us_keymap, xkb_mod_mask,
 };
@@ -30,11 +31,11 @@ mod cmd;
 #[path = "input_proto.rs"]
 mod proto;
 
+pub(crate) use self::cmd::{Aim, Aimed, Device, InputCommand, MouseButton, TaskCancel};
 use self::cmd::{
-    CancelGuard, InputMessage, InputOrigin, InputTask, TaskCancel, clamped_hold_seconds,
+    CancelGuard, InputMessage, InputOrigin, InputTask, clamped_hold_seconds, deliver,
     sleep_cancellable,
 };
-pub(crate) use self::cmd::{InputCommand, MouseButton, PreClickCheck};
 use self::proto::InputRegistryState;
 
 /// Upper bounds preventing a stalled compositor from hanging display startup or input.
@@ -51,17 +52,35 @@ pub(crate) struct InputHandle {
 
 impl InputHandle {
     /// Start the dedicated virtual input thread connected to `wayland_socket`.
+    /// `elements` hears of what goes out, and `lands` says which window a
+    /// click at a point goes to.
     pub(crate) fn start(
         wayland_socket: PathBuf,
         width: u32,
         height: u32,
         paused: Arc<AtomicBool>,
-        sent: impl Fn(agent_screen_model::numbers::Sent) + Send + 'static,
+        elements: Elements,
+        lands: impl Fn((f64, f64)) -> Option<i64> + Send + 'static,
+    ) -> Result<Self> {
+        Self::start_on(
+            move |cursor| WaylandInputWorker::connect(&wayland_socket, width, height, cursor),
+            paused,
+            elements,
+            lands,
+        )
+    }
+
+    /// As [`Self::start`], on the device that `connect` opens on the thread.
+    pub(crate) fn start_on<D: Device>(
+        connect: impl FnOnce(Arc<Mutex<Option<(f64, f64)>>>) -> Result<D> + Send + 'static,
+        paused: Arc<AtomicBool>,
+        elements: Elements,
+        lands: impl Fn((f64, f64)) -> Option<i64> + Send + 'static,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<InputMessage>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);
         let cursor = Arc::new(Mutex::new(None));
-        let cursor_clone = cursor.clone();
+        let cursor_worker = cursor.clone();
         let generation = Arc::new(AtomicU64::new(0));
         let paused_worker = paused.clone();
         let gen_worker = generation.clone();
@@ -69,23 +88,19 @@ impl InputHandle {
         std::thread::Builder::new()
             .name("agent-screen-input".into())
             .spawn(move || {
-                let mut worker =
-                    match WaylandInputWorker::connect(&wayland_socket, width, height, cursor_clone)
-                    {
-                        Ok(w) => {
-                            ready_tx.send(Ok(())).ok();
-                            w
-                        }
-                        Err(err) => {
-                            ready_tx.send(Err(err)).ok();
-                            return;
-                        }
-                    };
+                let mut device = match connect(cursor_worker.clone()) {
+                    Ok(device) => {
+                        ready_tx.send(Ok(())).ok();
+                        device
+                    }
+                    Err(err) => {
+                        ready_tx.send(Err(err)).ok();
+                        return;
+                    }
+                };
                 while let Ok(msg) = rx.recv() {
                     match msg {
-                        InputMessage::ReleaseAll => {
-                            worker.release_held_state();
-                        }
+                        InputMessage::ReleaseAll => device.release_held_state(),
                         InputMessage::Task(task) => {
                             let cancel = TaskCancel {
                                 task: &task.cancelled,
@@ -94,22 +109,12 @@ impl InputHandle {
                                 expected_gen: task.expected_gen,
                                 origin: task.origin,
                             };
+                            let result = cancel.check().and_then(|()| {
+                                let pointer = *cursor_worker.lock();
+                                deliver(&mut device, task.cmd, &cancel, pointer, &elements, &lands)
+                            });
                             if cancel.is_cancelled() {
-                                worker.release_held_state();
-                                task.reply
-                                    .send(Err(anyhow::anyhow!("input command cancelled")))
-                                    .ok();
-                                continue;
-                            }
-                            let effect = task.cmd.effect();
-                            let result = worker.execute(task.cmd, &cancel);
-                            if let Some(what) = effect
-                                && result.is_ok()
-                            {
-                                sent(what);
-                            }
-                            if cancel.is_cancelled() {
-                                worker.release_held_state();
+                                device.release_held_state();
                             }
                             task.reply.send(result).ok();
                         }
@@ -231,6 +236,90 @@ fn input_roundtrip_until(
         wayland_io::dispatch_once_until(conn, eq, state, deadline, "Wayland input")?;
     }
     Ok(())
+}
+
+impl Device for WaylandInputWorker {
+    fn execute(&mut self, cmd: InputCommand, cancel: &TaskCancel<'_>) -> Result<()> {
+        if cancel.is_cancelled() {
+            anyhow::bail!("input command cancelled");
+        }
+        match cmd {
+            InputCommand::Click {
+                x,
+                y,
+                button,
+                count,
+                modifiers,
+            } => self.do_click(x, y, button, count, modifiers, cancel),
+            InputCommand::GuardedClick { .. } => {
+                anyhow::bail!("a click on an element must be aimed before it goes out")
+            }
+            InputCommand::Move { x, y, modifiers } => {
+                let has_mods = xkb_mod_mask(modifiers) != 0;
+                let res = (|| -> Result<()> {
+                    if has_mods {
+                        self.set_mods(modifiers)?;
+                    }
+                    cancel.check()?;
+                    self.move_to(x, y)
+                })();
+                if has_mods {
+                    let clear_res = self.clear_mods();
+                    if res.is_ok() {
+                        clear_res?;
+                    }
+                }
+                res
+            }
+            InputCommand::MouseDown { x, y, modifiers } => {
+                self.do_button(x, y, MouseButton::Left, true, modifiers, cancel)
+            }
+            InputCommand::MouseUp { x, y, modifiers } => {
+                self.do_button(x, y, MouseButton::Left, false, modifiers, cancel)
+            }
+            InputCommand::PortalButton {
+                x,
+                y,
+                button,
+                pressed,
+                modifiers,
+            } => self.do_button(Some(x), Some(y), button, pressed, modifiers, cancel),
+            InputCommand::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
+                modifiers,
+            } => self.do_drag(from_x, from_y, to_x, to_y, modifiers, cancel),
+            InputCommand::Scroll {
+                x,
+                y,
+                delta_x,
+                delta_y,
+                modifiers,
+            } => self.do_scroll(x, y, delta_x, delta_y, modifiers, cancel),
+            InputCommand::Key { chords } => self.do_keys(&chords, cancel),
+            InputCommand::HoldKey { chord, seconds } => self.do_hold_key(chord, seconds, cancel),
+            InputCommand::TypeText { text } => self.do_type_text(&text, cancel),
+        }
+    }
+
+    fn release_held_state(&mut self) {
+        if let Some(evdev) = self.held_key {
+            self.keyboard.key(self.time_ms(), evdev, 0);
+            if self.flush().is_ok() {
+                self.held_key = None;
+            }
+        }
+        for button in MouseButton::ALL {
+            if self.held_buttons & button.bit() != 0 {
+                self.press_button(button, false).ok();
+            }
+        }
+        if self.mods_held {
+            self.clear_mods().ok();
+        }
+    }
 }
 
 impl WaylandInputWorker {
@@ -403,97 +492,6 @@ impl WaylandInputWorker {
             }
         }
         res
-    }
-
-    /// Release any key, mouse button, or keyboard modifier left held after
-    /// `MouseDown`, Takeover cancellation, or a partial Wayland flush failure.
-    fn release_held_state(&mut self) {
-        if let Some(evdev) = self.held_key {
-            self.keyboard.key(self.time_ms(), evdev, 0);
-            if self.flush().is_ok() {
-                self.held_key = None;
-            }
-        }
-        for button in MouseButton::ALL {
-            if self.held_buttons & button.bit() != 0 {
-                self.press_button(button, false).ok();
-            }
-        }
-        if self.mods_held {
-            self.clear_mods().ok();
-        }
-    }
-
-    fn execute(&mut self, cmd: InputCommand, cancel: &TaskCancel<'_>) -> Result<()> {
-        if cancel.is_cancelled() {
-            anyhow::bail!("input command cancelled");
-        }
-        match cmd {
-            InputCommand::Click {
-                x,
-                y,
-                button,
-                count,
-                modifiers,
-            } => self.do_click(x, y, button, count, modifiers, cancel),
-            InputCommand::GuardedClick {
-                x,
-                y,
-                button,
-                pre_check,
-            } => {
-                pre_check.run()?;
-                cancel.check()?;
-                self.do_click(x, y, button, 1, Modifiers::default(), cancel)
-            }
-            InputCommand::Move { x, y, modifiers } => {
-                let has_mods = xkb_mod_mask(modifiers) != 0;
-                let res = (|| -> Result<()> {
-                    if has_mods {
-                        self.set_mods(modifiers)?;
-                    }
-                    cancel.check()?;
-                    self.move_to(x, y)
-                })();
-                if has_mods {
-                    let clear_res = self.clear_mods();
-                    if res.is_ok() {
-                        clear_res?;
-                    }
-                }
-                res
-            }
-            InputCommand::MouseDown { x, y, modifiers } => {
-                self.do_button(x, y, MouseButton::Left, true, modifiers, cancel)
-            }
-            InputCommand::MouseUp { x, y, modifiers } => {
-                self.do_button(x, y, MouseButton::Left, false, modifiers, cancel)
-            }
-            InputCommand::PortalButton {
-                x,
-                y,
-                button,
-                pressed,
-                modifiers,
-            } => self.do_button(Some(x), Some(y), button, pressed, modifiers, cancel),
-            InputCommand::Drag {
-                from_x,
-                from_y,
-                to_x,
-                to_y,
-                modifiers,
-            } => self.do_drag(from_x, from_y, to_x, to_y, modifiers, cancel),
-            InputCommand::Scroll {
-                x,
-                y,
-                delta_x,
-                delta_y,
-                modifiers,
-            } => self.do_scroll(x, y, delta_x, delta_y, modifiers, cancel),
-            InputCommand::Key { chords } => self.do_keys(&chords, cancel),
-            InputCommand::HoldKey { chord, seconds } => self.do_hold_key(chord, seconds, cancel),
-            InputCommand::TypeText { text } => self.do_type_text(&text, cancel),
-        }
     }
 
     fn do_button(

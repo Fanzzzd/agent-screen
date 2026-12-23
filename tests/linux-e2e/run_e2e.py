@@ -200,6 +200,16 @@ def verify_optional_apps(
     return launched
 
 
+def text_element(tree: str) -> int:
+    """The number of the first text field in a window's tree."""
+    for line in tree.splitlines():
+        m = re.match(r"^\s*\[(\d+)\]\s+(textfield|text|text_area|document|edit)\b", line)
+        if m:
+            return int(m.group(1))
+    fail(f"no textfield found in GTK4 AT-SPI2 tree:\n{tree}")
+    raise AssertionError("unreachable")
+
+
 def run_headless_suite(binary: Path, tier: str, require_all_apps: bool) -> None:
     tmp_root = Path(tempfile.mkdtemp(prefix="as-linux-e2e-"))
     xdg_state = tmp_root / "state"
@@ -360,14 +370,7 @@ def run_headless_suite(binary: Path, tier: str, require_all_apps: bool) -> None:
         ws_text = extract_text(ws_res)
         if not ws_text.strip() or "[" not in ws_text or not extract_image(ws_res):
             fail(f"GTK4 get_window_state missing tree or image:\n{ws_text}")
-        text_elem_num = None
-        for line in ws_text.splitlines():
-            m = re.match(r"^\s*\[(\d+)\]\s+(textfield|text|text_area|document|edit)\b", line)
-            if m:
-                text_elem_num = int(m.group(1))
-                break
-        if text_elem_num is None:
-            fail(f"no textfield found in GTK4 AT-SPI2 tree:\n{ws_text}")
+        text_elem_num = text_element(ws_text)
 
         cx = int(w0["x"] + w0["width"] / 2)
         cy = int(w0["y"] + w0["height"] / 2)
@@ -375,17 +378,23 @@ def run_headless_suite(binary: Path, tier: str, require_all_apps: bool) -> None:
         time.sleep(0.2)
         sample_text = "Hello Agent Screen 你好世界 42"
         mcp.call_tool("computer", {"action": "type", "display_id": display_id, "text": sample_text})
-        time.sleep(0.4)
-
-        rt = extract_text(
-            mcp.call_tool(
-                "act_on_element",
-                {"display_id": display_id, "window_id": win_id, "element": text_elem_num, "action": "read_text"},
-            )
-        )
+        # The editor names the window after its text, so the number read before
+        # it is of another view, until the window is read again.
+        deadline = time.monotonic() + 5.0
+        while "Hello Agent Screen" not in str(mcp_list_windows(mcp, display_id)[0].get("title")):
+            if time.monotonic() > deadline:
+                fail("gnome-text-editor did not name its window after the typed text")
+            time.sleep(0.1)
+        read = {"display_id": display_id, "window_id": win_id, "element": text_elem_num, "action": "read_text"}
+        stale = mcp.call_tool("act_on_element", read, allow_error=True)
+        if not stale.get("isError") or "stale_element" not in extract_text(stale):
+            fail(f"an element number from before the window was renamed still worked: {stale}")
+        ws_text = extract_text(mcp.call_tool("get_window_state", {"display_id": display_id, "window_id": win_id}))
+        read["element"] = text_element(ws_text)
+        rt = extract_text(mcp.call_tool("act_on_element", read))
         if sample_text not in rt:
             fail(f"act_on_element(read_text) missing typed UTF-8 text: {rt!r}")
-        log("GTK4 ASCII + Chinese UTF-8 typing & AT-SPI2 read_text OK")
+        log("GTK4 ASCII + Chinese UTF-8 typing, stale number & AT-SPI2 read_text OK")
 
         for key in ("ctrl+a", "ctrl+c", "Right", "Return", "ctrl+v"):
             mcp.call_tool("computer", {"action": "key", "display_id": display_id, "text": key})

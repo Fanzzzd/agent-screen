@@ -34,11 +34,10 @@ impl WindowsCore {
             ));
         }
 
-        let check = || {
-            if let Some(e) = element {
-                e.pointer(self, target.hwnd)?;
-            }
-            Ok::<_, CoreError>(())
+        let what = Sent::Click((screen_x.into(), screen_y.into()));
+        let going = || match element {
+            Some(e) => e.pointer(self, target.hwnd, what),
+            None => Ok(self.outgoing(managed.display_id, what, Some(target.hwnd))),
         };
         let route = choose_input_route(cdp_port.is_some(), real_input, !modifier_vks.is_empty());
         let cdp_sent = if route == InputRoute::Cdp
@@ -52,8 +51,7 @@ impl WindowsCore {
                 count: count.max(1),
                 modifiers: cdp_modifiers_mask(modifiers),
             };
-            check()?;
-            self.try_dispatch_cdp(port, &target.title, &action)?
+            self.try_dispatch_cdp(port, &target.title, &action, Some(going()?))?
         } else {
             false
         };
@@ -62,7 +60,7 @@ impl WindowsCore {
         } else {
             match choose_input_route(false, real_input, !modifier_vks.is_empty()) {
                 InputRoute::PostMessage => {
-                    check()?;
+                    let _going = going()?;
                     self.backend
                         .post_click_screen(target.hwnd, screen_x, screen_y, button, count.max(1))
                         .map_err(|e| CoreError::failed(e.to_string()))?;
@@ -83,7 +81,7 @@ impl WindowsCore {
                         purpose,
                         expect_seconds,
                         |permit| {
-                            check()?;
+                            let _going = going()?;
                             self.backend
                                 .send_input_click(
                                     permit,
@@ -103,10 +101,6 @@ impl WindowsCore {
             }
         };
 
-        self.elements.lock().sent(
-            managed.display_id,
-            Sent::Click((screen_x.into(), screen_y.into())),
-        );
         self.record_pointer_and_focus(managed.display_id, x, y, Some(target.hwnd));
         Ok((actual_route, target))
     }

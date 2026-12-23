@@ -1,17 +1,18 @@
 //! Live handle to one Linux Agent Display (headless Sway + private D-Bus/AT-SPI2
 //! + Wayland capture + virtual input + per-window element numbering).
 
-use crate::linux::AtspiRef;
 #[cfg(target_os = "linux")]
 use crate::linux::capture::{self, CaptureHandle};
 #[cfg(target_os = "linux")]
-use crate::linux::compositor::HeadlessCompositor;
+use crate::linux::compositor::{HeadlessCompositor, read_windows};
+#[cfg(target_os = "linux")]
+use crate::linux::elements::Elements;
 #[cfg(target_os = "linux")]
 use crate::linux::input::InputHandle;
 #[cfg(target_os = "linux")]
-use crate::linux::sway_ipc::SwayWindow;
+use crate::linux::sway_ipc::{SwayWindow, window_at};
 use agent_screen_model::model::DisplayId;
-use agent_screen_model::numbers::{Numbers, Sent};
+use agent_screen_model::numbers::Sent;
 #[cfg(target_os = "linux")]
 use anyhow::Result;
 use parking_lot::Mutex;
@@ -20,13 +21,6 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-
-type Tables = Arc<Mutex<HashMap<i64, Numbers<AtspiRef>>>>;
-pub(super) fn sent(tables: &Tables, what: Sent) {
-    for nums in tables.lock().values_mut() {
-        nums.sent(what);
-    }
-}
 
 /// Coordinated registry of launched app PIDs and shutdown state so concurrent
 /// `launch_app` and `end_display`/`shutdown` calls can never orphan a child.
@@ -58,7 +52,7 @@ pub(crate) struct LinuxDisplay {
     pub pending_owner: Mutex<Option<String>>,
     pub client: Mutex<String>,
     pub preview_url: Mutex<Option<String>>,
-    pub numbers: Tables,
+    pub elements: Elements,
     pub dispositions: Mutex<HashMap<i64, String>>,
     pub launch_registry: Mutex<LaunchRegistry>,
     pub in_takeover: Arc<AtomicBool>,
@@ -80,6 +74,15 @@ pub(crate) struct LinuxDisplay {
     pub input: Arc<InputHandle>,
 }
 
+/// Which window a click at a point lands in, asked right before it goes out.
+/// None where Sway can't tell.
+#[cfg(target_os = "linux")]
+pub(crate) fn click_lands(
+    sway_socket: PathBuf,
+) -> impl Fn((f64, f64)) -> Option<i64> + Send + 'static {
+    move |at| window_at(&read_windows(&sway_socket).ok()?, at)
+}
+
 impl LinuxDisplay {
     #[cfg(target_os = "linux")]
     pub(crate) async fn create(
@@ -98,14 +101,14 @@ impl LinuxDisplay {
         let sway_pid = compositor.sway_pid();
         let in_takeover = Arc::new(AtomicBool::new(false));
         let capture = CaptureHandle::new(compositor.env.wayland_socket.clone());
-        let numbers = Tables::default();
-        let tables = numbers.clone();
+        let elements = Elements::default();
         let input = Arc::new(InputHandle::start(
             compositor.env.wayland_socket.clone(),
             width,
             height,
             in_takeover.clone(),
-            move |what| sent(&tables, what),
+            elements.clone(),
+            click_lands(compositor.env.sway_socket.clone()),
         )?);
 
         let cap_for_web = capture.clone();
@@ -128,7 +131,7 @@ impl LinuxDisplay {
             pending_owner: Mutex::new(None),
             client: Mutex::new(client),
             preview_url: Mutex::new(preview_url),
-            numbers,
+            elements,
             dispositions: Mutex::new(HashMap::new()),
             launch_registry: Mutex::new(LaunchRegistry {
                 closing: false,
@@ -192,14 +195,14 @@ impl LinuxDisplay {
         let width = compositor.width;
         let height = compositor.height;
         let capture = CaptureHandle::new(compositor.env.wayland_socket.clone());
-        let numbers = Tables::default();
-        let tables = numbers.clone();
+        let elements = Elements::default();
         let input = Arc::new(InputHandle::start(
             compositor.env.wayland_socket.clone(),
             width,
             height,
             in_takeover.clone(),
-            move |what| sent(&tables, what),
+            elements.clone(),
+            click_lands(compositor.env.sway_socket.clone()),
         )?);
 
         let cap_for_web = capture.clone();
@@ -222,7 +225,7 @@ impl LinuxDisplay {
             pending_owner: Mutex::new(pending_owner),
             client: Mutex::new(String::new()),
             preview_url: Mutex::new(preview_url),
-            numbers,
+            elements,
             dispositions: Mutex::new(HashMap::new()),
             launch_registry: Mutex::new(LaunchRegistry {
                 closing: false,
@@ -297,7 +300,7 @@ impl LinuxDisplay {
 
     fn hand_back(&self) {
         if self.in_takeover.load(Ordering::Acquire) {
-            sent(&self.numbers, Sent::Navigate);
+            self.elements.sent(Sent::Navigate, None);
         }
         self.in_takeover.store(false, Ordering::Release);
     }
@@ -507,7 +510,7 @@ impl LinuxDisplay {
     #[cfg(target_os = "linux")]
     pub(crate) fn windows(&self) -> Result<Vec<SwayWindow>> {
         let windows = self.compositor.lock().windows()?;
-        for (id, nums) in self.numbers.lock().iter_mut() {
+        for (id, nums) in self.elements.lock().iter_mut() {
             if !windows.iter().any(|w| w.id == *id) {
                 nums.left();
             }
