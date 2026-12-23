@@ -2,6 +2,7 @@
 
 mod above;
 mod cf;
+mod tags;
 mod windows;
 
 pub(crate) use above::{WindowProbe, above};
