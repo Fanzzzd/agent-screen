@@ -13,6 +13,7 @@ const REGISTRY: (&str, &str) = ("org.a11y.atspi.Registry", "/org/a11y/atspi/acce
 
 pub(super) const FRAME: u32 = 23;
 pub(super) const PANEL: u32 = 39;
+pub(super) const BUTTON: u32 = 43;
 pub(super) const ENTRY: u32 = 79;
 pub(super) const LINK: u32 = 88;
 
@@ -37,6 +38,8 @@ pub(super) struct World {
     /// A press arrived, and may go on.
     pub press_began: Semaphore,
     pub press_may_end: Semaphore,
+    /// The element whose next press waits before it hears of any action.
+    pub undecided: Mutex<Option<&'static str>>,
     /// The element that no longer says where it is, and each time it was
     /// asked since.
     pub silent: Mutex<Option<&'static str>>,
@@ -50,6 +53,7 @@ impl World {
             pressed: Mutex::default(),
             press_began: Semaphore::new(0),
             press_may_end: Semaphore::new(0),
+            undecided: Mutex::default(),
             silent: Mutex::default(),
             asked: Semaphore::new(0),
         })
@@ -142,7 +146,14 @@ struct Action(Element);
 #[zbus::interface(name = "org.a11y.atspi.Action")]
 impl Action {
     #[zbus(property, name = "NActions")]
-    fn n_actions(&self) -> i32 {
+    async fn n_actions(&self) -> i32 {
+        let world = &self.0.world;
+        let path = self.0.path;
+        let waits = world.undecided.lock().take_if(|p| *p == path);
+        if waits.is_some() {
+            world.press_began.add_permits(1);
+            world.press_may_end.acquire().await.unwrap().forget();
+        }
         self.0.node().actions
     }
 

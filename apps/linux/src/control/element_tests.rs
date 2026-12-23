@@ -5,7 +5,7 @@ mod app;
 mod delivery;
 mod takeover;
 
-use self::app::{APP, ENTRY, FRAME, LINK, Node, PANEL, World};
+use self::app::{APP, BUTTON, ENTRY, FRAME, LINK, Node, PANEL, World};
 use crate::control::{Reply, dispatch::handle_request};
 use crate::core::Core;
 use crate::core::display::{LaunchRegistry, LinuxDisplay, TakeoverState, click_lands};
@@ -172,6 +172,10 @@ fn chat_app() -> Arc<World> {
         (
             "/second/tile",
             node(PANEL, "Tile", Some("/second"), (20, 200, 60, 60), 0),
+        ),
+        (
+            "/second/send",
+            node(BUTTON, "Send", Some("/second"), (100, 210, 60, 40), 0),
         ),
     ])
 }

@@ -321,11 +321,15 @@ impl LinuxDisplay {
             .or_else(|| crate::web::preview_url(self.id))
     }
 
+    /// Runs under the Takeover lock, so whoever holds it sees a Takeover that
+    /// is over as input cancelled.
     fn hand_back(&self) {
         if self.in_takeover.load(Ordering::Acquire) {
             self.elements.sent(Sent::Navigate, None);
         }
         self.in_takeover.store(false, Ordering::Release);
+        #[cfg(target_os = "linux")]
+        self.input.cancel_all();
     }
 
     pub(crate) fn is_in_takeover(&self) -> bool {
@@ -404,8 +408,6 @@ impl LinuxDisplay {
             (had, ended)
         };
         if ended_takeover {
-            #[cfg(target_os = "linux")]
-            self.input.cancel_all();
             self.takeover_notify.notify_waiters();
         }
         had
@@ -427,8 +429,6 @@ impl LinuxDisplay {
             ended
         };
         if ended_takeover {
-            #[cfg(target_os = "linux")]
-            self.input.cancel_all();
             self.takeover_notify.notify_waiters();
         }
         Ok(())
@@ -444,6 +444,8 @@ impl LinuxDisplay {
                 if !self.in_takeover.swap(true, Ordering::AcqRel) {
                     state.generation = state.generation.wrapping_add(1);
                 }
+                #[cfg(target_os = "linux")]
+                self.input.cancel_all();
             } else {
                 state.help_reason = None;
                 state.last_resolution = Some("handedBack");
@@ -451,8 +453,6 @@ impl LinuxDisplay {
                 self.hand_back();
             }
         }
-        #[cfg(target_os = "linux")]
-        self.input.cancel_all();
         self.takeover_notify.notify_waiters();
     }
 

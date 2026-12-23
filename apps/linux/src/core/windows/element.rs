@@ -73,12 +73,8 @@ impl Gate {
     async fn window(&self) -> Result<SwayWindow> {
         let sway_socket = self.display.display_env().sway_socket.clone();
         let seen = read_windows_within(sway_socket, WINDOW_PATIENCE, self.control.clone()).await;
-        if self.control.ended() {
-            // The Takeover is the reason to give. One that is over by now has
-            // retired every number.
-            self.taken()?;
-            return Err(StaleElement.into());
-        }
+        // The Takeover is the reason to give.
+        self.in_control()?;
         let windows = seen?;
         self.display.saw_windows(&windows);
         let window = windows.into_iter().find(|w| w.id == self.window);
@@ -91,14 +87,20 @@ impl Gate {
         Ok(Live { face, title })
     }
 
-    fn taken(&self) -> Result<()> {
+    /// Refuse once the user has taken over since the action began, even if
+    /// they have handed back by now. Some numbers outlive that, such as a
+    /// named button's.
+    fn in_control(&self) -> Result<()> {
+        if !self.control.ended() {
+            return Ok(());
+        }
         if self.display.is_in_takeover() {
             anyhow::bail!(
                 "user took over display {} during action; call wait_for_control",
                 self.display.id
             );
         }
-        Ok(())
+        Err(StaleElement.into())
     }
 
     /// Let the action go out if the element still is what the agent saw. One
@@ -107,7 +109,7 @@ impl Gate {
     /// before `elements`.
     pub(crate) fn open(&self, now: &Live, what: Option<Sent>) -> Result<Option<Outgoing>> {
         let _control = self.display.takeover.lock();
-        self.taken()?;
+        self.in_control()?;
         let mut tables = self.display.elements.lock();
         let nums = tables.get_mut(&self.window).ok_or(StaleElement)?;
         check_target(nums, self.element, &self.stamp, now).map_err(|_| StaleElement)?;

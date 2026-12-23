@@ -58,3 +58,23 @@ async fn an_action_waits_for_a_takeover_that_is_beginning() {
         assert!(why.to_string().contains("took over"), "{why}");
     });
 }
+
+/// The number of a button with a name outlives a Takeover, so only the Takeover
+/// itself can end the click that stands in for the button's own action.
+#[tokio::test(flavor = "multi_thread")]
+async fn a_press_never_clicks_a_named_button_though_the_user_already_handed_back() {
+    let desk = Desk::open().await;
+    let send = desk.number(SECOND, "Send").await;
+    let display = desk.core.get_display(1).unwrap();
+    *desk.world.undecided.lock() = Some("/second/send");
+    let press = desk.start("elementAction", act(SECOND, send, "press"));
+    desk.world.press_began.acquire().await.unwrap().forget();
+    display.set_user_control(true);
+    display.set_user_control(false);
+    desk.world.press_may_end.add_permits(1);
+    refused(press.await.unwrap());
+    assert!(desk.clicks.lock().is_empty());
+
+    desk.act(SECOND, send, "press").await.unwrap();
+    assert_eq!(*desk.clicks.lock(), [(230.0, 330.0)]);
+}
