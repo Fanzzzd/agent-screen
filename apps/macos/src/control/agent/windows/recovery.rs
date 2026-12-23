@@ -83,7 +83,7 @@ pub(in crate::control::agent) enum Recovery {
 pub(in crate::control::agent) async fn recover_onto(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     candidates: &[(windows::Window, Option<String>)],
     cx: &mut AsyncApp,
 ) -> Result<Recovery, ControlError> {
@@ -271,7 +271,7 @@ pub(in crate::control::agent) fn closed_app(
 pub(in crate::control::agent) async fn reopen_for_place(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     pid: i32,
     bundle: std::path::PathBuf,
     name: String,
@@ -284,7 +284,7 @@ pub(in crate::control::agent) async fn reopen_for_place(
     let reopen_only = wanted.and_then(|w| u32::try_from(w).ok());
     let launched = launch(
         core,
-        id,
+        (id, initial.map(|(_, lifetime)| lifetime)),
         &bundle.to_string_lossy(),
         None,
         &Start::reopen(reopen_only, pid),

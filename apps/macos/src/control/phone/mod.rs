@@ -26,8 +26,8 @@ use crate::phone::{self, ActionOutput, PhoneAction};
 use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::display_policy::admit;
 use agent_screen_model::phone::{
-    AccessDecision, AttachAttempt, PhoneId, PhoneInfo, PhonePlatform, PhoneSession, UsbAttachError,
-    decide_access,
+    AccessDecision, AttachAttempt, PhoneId, PhoneInfo, PhoneInput, PhonePlatform, PhoneSession,
+    UsbAttachError, decide_access,
 };
 use futures::FutureExt;
 use gpui::{AsyncApp, Entity};
@@ -510,20 +510,34 @@ async fn perform(
     info: &PhoneInfo,
     action: PhoneAction,
     cx: &mut AsyncApp,
-) -> Result<ActionOutput, ControlError> {
-    if let Some((x, y)) = action.pointer_target() {
-        core.update(cx, |c, cx| {
-            c.phones.note_pointer(&info.id, x, y, true);
-            cx.notify();
-        });
-    }
+) -> Result<(ActionOutput, PhoneInput), ControlError> {
+    let mut input = core
+        .update(cx, |c, cx| {
+            let input = c.phones.begin_input(&info.id)?;
+            if let Some((x, y)) = action.pointer_target() {
+                c.phones.note_pointer(&info.id, x, y, true);
+                cx.notify();
+            }
+            Some(input)
+        })
+        .ok_or_else(|| ControlError::failed("phone input is no longer available"))?;
     let info = info.clone();
-    off(cx, move || phone::perform(&info, &action))
+    // The device finishes an action even when its call is cancelled.
+    let (done, sent) = futures::channel::oneshot::channel();
+    let core = core.clone();
+    cx.spawn(async move |cx| {
+        let result = off(cx, move || phone::perform(&info, &action)).await;
+        core.update(cx, |c, _| c.phones.finish_input(&mut input));
+        done.send((result, input)).ok();
+    })
+    .detach();
+    let (result, input) = sent
         .await
-        .map_err(ControlError::failed)
+        .map_err(|_| ControlError::failed("the phone input ended without an answer"))?;
+    result.map(|out| (out, input)).map_err(ControlError::failed)
 }
 
-fn noted(output: ActionOutput) -> Value {
+fn noted((output, _): (ActionOutput, PhoneInput)) -> Value {
     let mut out = json!({});
     if let Some(note) = output.note {
         out["note"] = json!(note);
@@ -644,12 +658,12 @@ pub(super) async fn on_display(
         ControlMethod::Type => actions::type_text(core, &info, p, cx).await,
         ControlMethod::Key => actions::key(core, &info, p, cx).await,
         ControlMethod::LaunchApp => actions::launch_app(core, &info, p, cx).await,
-        ControlMethod::ListWindows => actions::list_windows(core, &info, cx).await,
+        ControlMethod::ListWindows => actions::list_windows(&info, cx).await,
         ControlMethod::WindowState => {
             elements::window_state(core, connection, handle, &info, attachment_id, p, cx).await
         }
         ControlMethod::ElementAction => {
-            elements::element_action(core, connection, handle, &info, attachment_id, p, cx).await
+            elements::element_action(core, connection, handle, &info, p, cx).await
         }
         ControlMethod::EndDisplay => {
             core.update(cx, |c, cx| c.disconnect_phone(&info.id, false, cx));

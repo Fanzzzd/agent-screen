@@ -4,7 +4,7 @@ use super::super::access::handover::hand_over;
 use super::super::access::held::{held_window, take_held};
 use super::super::access::request::{ByMode, by_mode, request_window, same_lifetime_in};
 use super::super::displays::lifetime::{
-    ended_during_lifetime, ended_during_lifetime_in, input_display,
+    ended_during_lifetime, ended_during_lifetime_in, input_display, still_live_in,
 };
 use super::super::displays::sync_user_made;
 use super::super::wire::{self, PlaceConsentParams, PlaceTargetParams};
@@ -91,7 +91,7 @@ pub(in crate::control::agent) async fn place_window_action(
 struct Place<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     wanted: Option<i64>,
     app: Option<String>,
     asked: FrameRequest,
@@ -106,13 +106,8 @@ struct Place<'a> {
 impl Place<'_> {
     fn ensure_same_live(&self, cx: &AsyncApp) -> Result<(), ControlError> {
         let (id, initial) = (self.id, self.initial);
-        self.core.read_with(cx, |c, _| {
-            if initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-                Ok(())
-            } else {
-                Err(ended_during_lifetime_in(c, id, initial))
-            }
-        })
+        self.core
+            .read_with(cx, |c, _| still_live_in(c, id, initial))
     }
 
     async fn framed(
@@ -724,9 +719,7 @@ impl Place<'_> {
         });
         if let Some(from) = recorded_by {
             let moved = core.update(cx, |c, cx| {
-                if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-                    return Err(ended_during_lifetime_in(c, id, initial));
-                }
+                still_live_in(c, id, initial)?;
                 cx.notify();
                 c.window_left(from, target.window_id);
                 c.displays
@@ -736,9 +729,7 @@ impl Place<'_> {
             return Ok(StrayClaim::Moved(Box::new(moved)));
         }
         core.update(cx, |c, cx| {
-            if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-                return Err(ended_during_lifetime_in(c, id, initial));
-            }
+            still_live_in(c, id, initial)?;
             let (serial, token) = c
                 .displays
                 .claim_stray(id, target)

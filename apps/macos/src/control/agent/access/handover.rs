@@ -1,6 +1,6 @@
 //! Places a user’s window under a Window Authorization.
 
-use super::super::displays::lifetime::ended_during_lifetime_in;
+use super::super::displays::lifetime::{ended_during_lifetime_in, still_live_in};
 use super::super::windows::place_lifecycle::{MoveAuth, guard_placed_with};
 use super::super::windows::reopen::{begin_reopen_handover, forget_reopened};
 use super::request::{HELD_ELSEWHERE, NOW_ON_SCREEN, same_lifetime_in, transit_in_use};
@@ -32,7 +32,7 @@ pub(in crate::control::agent) const NO_SUCH_WINDOW: &str = "no_such_window";
 pub(in crate::control::agent) async fn hand_over(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     authority: Authority,
     words: Option<String>,
@@ -171,7 +171,7 @@ type Confirmed = (
 struct Moving<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: crate::model::WindowTarget,
     ticket: &'a crate::model::Ticket,
     request_seq: Option<u64>,
@@ -353,7 +353,7 @@ async fn recheck_mode(
 
 struct Claim<'a> {
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     request_seq: Option<u64>,
     app_name: &'a str,
     target: crate::model::WindowTarget,
@@ -380,9 +380,7 @@ impl Claim<'_> {
             home,
             words,
         } = self;
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
+        still_live_in(c, id, initial)?;
         if request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq)) {
             return Err(super::withdrawn_error(app_name));
         }

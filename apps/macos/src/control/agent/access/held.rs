@@ -1,6 +1,6 @@
 //! Acquires windows held by another Agent Session or a Review Display.
 
-use super::super::displays::lifetime::ended_during_lifetime_in;
+use super::super::displays::lifetime::{ended_during_lifetime_in, still_live_in};
 use super::super::windows::frame_window;
 use super::super::windows::strays::{AppIds, is_named};
 use super::ask::Asked;
@@ -92,7 +92,7 @@ pub(in crate::control::agent) async fn held_window(
 pub(in crate::control::agent) async fn take_held(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     held: Held,
     words: Option<String>,
@@ -123,10 +123,8 @@ pub(in crate::control::agent) async fn take_held(
     let mode = crate::autonomy::mode();
     hands.unrestricted = crate::autonomy::unrestricted();
     let subject = core.read_with(cx, |c, _| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
-        Ok(autonomy::Subject {
+        still_live_in(c, id, initial)?;
+        Ok::<_, ControlError>(autonomy::Subject {
             kept: c.autonomy.kept.contains(target.window_id),
             protected: c.autonomy.protected(protected.as_deref()),
             ..autonomy::Subject::default()
@@ -138,16 +136,14 @@ pub(in crate::control::agent) async fn take_held(
     let mut reply = match words {
         Some(text) if named => {
             core.update(cx, |c, _| {
-                if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-                    return Err(ended_during_lifetime_in(c, id, initial));
-                }
+                still_live_in(c, id, initial)?;
                 if let Some(access) = c.displays.access_mut(id) {
                     access.last = Some(Instruction {
                         action: ChatAction::Place,
                         text: text.clone(),
                     });
                 }
-                Ok(())
+                Ok::<_, ControlError>(())
             })?;
             tracing::info!(
                 "display {id}: window {} ({app}) taken from {} on the user's words {text:?}",
@@ -208,12 +204,7 @@ pub(in crate::control::agent) async fn take_held(
             reply
         }
     };
-    core.read_with(cx, |c, _| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
-        Ok(())
-    })?;
+    core.read_with(cx, |c, _| still_live_in(c, id, initial))?;
     reply.extend(frame_window(core, id, initial, target, asked, cx).await?);
     Ok(reply)
 }
@@ -258,7 +249,7 @@ pub(in crate::control::agent) fn settle_ended_holder(
 async fn via_window_turn(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     held: Held,
     timeout: Option<f64>,
@@ -269,12 +260,10 @@ async fn via_window_turn(
     let app = window.app.clone();
     let reply = {
         let seq = core.update(cx, |c, cx| {
-            if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-                return Err(ended_during_lifetime_in(c, id, initial));
-            }
+            still_live_in(c, id, initial)?;
             let seq = c.begin_window_request(id);
             cx.notify();
-            Ok(seq)
+            Ok::<_, ControlError>(seq)
         })?;
         let started = std::time::Instant::now();
         match crate::control::turn::take_turn(
@@ -374,7 +363,7 @@ async fn via_window_turn(
 fn expired(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     seq: u64,
     app: &str,
     w: u32,
@@ -402,7 +391,7 @@ fn expired(
 pub(super) async fn take_review_by_mode(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     app: &str,
     held: &Held,

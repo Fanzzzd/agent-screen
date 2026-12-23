@@ -1,6 +1,6 @@
 //! The `click` action.
 
-use super::super::displays::lifetime::ended_during_lifetime_in;
+use super::super::displays::lifetime::still_live_in;
 use super::super::elements::stale::Gate;
 use super::super::queue::gestures::{queued_click, real_click_button};
 use super::super::user_display::{
@@ -168,7 +168,7 @@ struct ClickCall<'a> {
     button: Button,
     count: i64,
     modifiers: crate::keychord::Modifiers,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     /// Set once the click is known to post on an Agent Display.
     forwarder: Option<crate::mac::input::Forwarder>,
     /// For a click an element action waits as: asked as it goes out.
@@ -178,13 +178,8 @@ struct ClickCall<'a> {
 impl ClickCall<'_> {
     fn ensure_same_live(&self, cx: &AsyncApp) -> Result<(), ControlError> {
         let (id, initial) = (self.id, self.initial);
-        self.core.read_with(cx, |c, _| {
-            if initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-                Ok(())
-            } else {
-                Err(ended_during_lifetime_in(c, id, initial))
-            }
-        })
+        self.core
+            .read_with(cx, |c, _| still_live_in(c, id, initial))
     }
 
     fn forwarder(&self) -> Result<&crate::mac::input::Forwarder, ControlError> {

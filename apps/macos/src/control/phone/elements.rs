@@ -7,8 +7,7 @@ use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::model::{DisplayId, EndReason};
 use crate::phone::{self, PhoneAction};
-use agent_screen_model::phone::PhoneInfo;
-use agent_screen_model::phone_tree::PhoneTree;
+use agent_screen_model::phone::{ElementError, PhoneInfo};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -53,6 +52,9 @@ pub(super) async fn window_state(
         window_id,
     } = wire::window_state_params(p)?;
     screen_window(window_id)?;
+    let read = core
+        .update(cx, |c, _| c.phones.begin_tree_read(&info.id))
+        .ok_or_else(|| ended(handle, EndReason::Finished, true))?;
     let target = info.clone();
     let tree = off(cx, move || phone::ui_tree(&target)).await;
     let (_, now_att) = owned_phone(core, connection, p, handle, &info.id, false, cx)?;
@@ -74,17 +76,28 @@ pub(super) async fn window_state(
         return Ok(shot);
     }
     let tree = tree.map_err(ControlError::failed)?;
-    let formatted = tree
-        .format_snapshot(scope.root, scope.max_depth, 400)
-        .map_err(|gone| ControlError::with_code("tree_unavailable", gone))?;
-    let total = tree.total_numbered;
     let mut out = json!({
         "window": format!("{} \"{}\"", info.platform.display_name_en(), info.name),
-        "elements": total,
-        "tree": formatted.tree,
-        "truncated": formatted.is_truncated(),
+        "elements": tree.total_numbered,
         "depthLimited": scope.max_depth.is_some(),
     });
+    if want_image {
+        let shot = capture_screenshot(core, connection, handle, info, attachment_id, p, cx).await;
+        apply_optional_screenshot(&mut out, shot)?;
+    }
+    let formatted = core
+        .update(cx, |c, _| c.phones.publish_tree(read, tree, scope))
+        .map_err(|error| {
+            let superseded = matches!(error, ElementError::Superseded);
+            let error = element_error(error);
+            if superseded {
+                error
+            } else {
+                ControlError::with_code("tree_unavailable", error.message)
+            }
+        })?;
+    out["truncated"] = json!(formatted.is_truncated());
+    out["tree"] = Value::String(formatted.tree);
     let truncation_reasons = formatted.completeness.wire_tags();
     if !truncation_reasons.is_empty() {
         out["truncationReasons"] = json!(truncation_reasons);
@@ -92,35 +105,27 @@ pub(super) async fn window_state(
     if let Some(root) = scope.root {
         out["root"] = json!(root);
     }
-    if want_image {
-        let shot = capture_screenshot(core, connection, handle, info, attachment_id, p, cx).await;
-        apply_optional_screenshot(&mut out, shot)?;
-    }
-    core.update(cx, |c, _| {
-        c.phone_trees.insert(info.id.clone(), tree);
-    });
     Ok(out)
 }
 
-/// Validate any requested `root` and look up the target `number` in the
-/// phone's cached element tree before performing an action or `read_text`.
-pub(super) fn resolve_phone_element(
-    tree: &PhoneTree,
-    root: Option<usize>,
-    number: usize,
-) -> Result<&agent_screen_model::phone_tree::PhoneNode, ControlError> {
-    if let Some(root) = root
-        && tree.find(root).is_none()
-    {
-        return Err(ControlError::invalid(format!(
+pub(super) fn element_error(error: ElementError) -> ControlError {
+    match error {
+        ElementError::NoTree => ControlError::invalid(
+            "no element tree for this phone yet; call get_window_state first"
+        ),
+        ElementError::InvalidRoot(root) => ControlError::invalid(format!(
             "element [{root}] not found in current phone UI tree"
-        )));
-    }
-    tree.find(number).ok_or_else(|| {
-        ControlError::not_found(format!(
+        )),
+        ElementError::Missing(number) => ControlError::not_found(format!(
             "element [{number}] is not in the last tree; call get_window_state again"
-        ))
-    })
+        )),
+        ElementError::Stale(number) => ControlError::with_code("stale_element", format!(
+            "element [{number}] may belong to an earlier phone view; call get_window_state again"
+        )).with_sent(false),
+        ElementError::Superseded => ControlError::failed(
+            "this phone tree read expired; call get_window_state again"
+        ),
+    }
 }
 
 /// An element action on the last tree `windowState` read: `press`, `click`
@@ -131,7 +136,6 @@ pub(super) async fn element_action(
     connection: u64,
     handle: DisplayId,
     info: &PhoneInfo,
-    attachment_id: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
@@ -152,10 +156,10 @@ pub(super) async fn element_action(
         .filter(|v| *v >= 1)
         .ok_or_else(|| ControlError::invalid("element is required"))?;
     let (center, label, value) = core.read_with(cx, |c, _| {
-        let tree = c.phone_trees.get(&info.id).ok_or_else(|| {
-            ControlError::invalid("no element tree for this phone yet; call get_window_state first")
-        })?;
-        let node = resolve_phone_element(tree, scope.root, number)?;
+        let node = c
+            .phones
+            .resolve_element(&info.id, scope.root, number)
+            .map_err(element_error)?;
         Ok::<_, ControlError>((node.center(), node.label.clone(), node.value.clone()))
     })?;
     if action == "read_text" {
@@ -171,16 +175,26 @@ pub(super) async fn element_action(
         "set_value" | "insert_text" => {
             let text = input_value
                 .ok_or_else(|| ControlError::invalid(format!("value is required for {action}")))?;
-            perform(core, info, PhoneAction::Tap(center), cx).await?;
+            let (_, tap) = perform(core, info, PhoneAction::Tap(center), cx).await?;
             cx.background_executor()
                 .timer(Duration::from_millis(200))
                 .await;
-            let (now_info, now_att) = owned_phone(core, connection, p, handle, &info.id, true, cx)?;
-            if now_att != attachment_id {
-                return Err(ended(handle, EndReason::Finished, true));
+            if !core.read_with(cx, |c, _| c.phones.can_continue_input(&tap)) {
+                return Err(interrupted());
             }
+            let (now_info, _) = owned_phone(core, connection, p, handle, &info.id, true, cx)
+                .map_err(|_| interrupted())?;
             let req = PhoneAction::Type(text);
-            return Ok(noted(perform(core, &now_info, req, cx).await?));
+            return perform(core, &now_info, req, cx)
+                .await
+                .map(noted)
+                .map_err(|err| {
+                    ControlError::failed(format!(
+                        "Tapped the field. Typing was not confirmed: {}. Check the phone before retrying.",
+                        err.message
+                    ))
+                    .with_sent(true)
+                });
         }
         other => {
             return Err(ControlError::invalid(format!(
@@ -189,4 +203,10 @@ pub(super) async fn element_action(
         }
     };
     Ok(noted(perform(core, info, req, cx).await?))
+}
+
+pub(super) fn interrupted() -> ControlError {
+    ControlError::failed(
+        "Tapped the field, then phone control changed. No text was typed. Check the phone before retrying."
+    ).with_sent(true)
 }

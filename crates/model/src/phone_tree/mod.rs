@@ -15,6 +15,9 @@ use core::fmt::Write as _;
 pub struct PhoneNode {
     /// 1-based handle for interactive/labeled elements (`act_on_element`).
     pub number: Option<usize>,
+    /// UI Automator's original identity, before mapping classes to display roles.
+    pub package: Option<String>,
+    pub class: String,
     /// Short readable role: `button`, `text_field`, `text`, `switch`, etc.
     pub role: String,
     pub label: Option<String>,
@@ -63,6 +66,25 @@ pub struct PhoneTree {
 }
 
 impl PhoneTree {
+    /// UI Automator reports walk positions, which name another control once
+    /// anything on screen changes. Only an identical dump keeps its numbers.
+    /// Returns the last number issued.
+    pub(crate) fn renumber(&mut self, previous: Option<&Self>, issued: usize) -> usize {
+        fn shift(nodes: &mut [PhoneNode], by: usize) {
+            for node in nodes {
+                node.number = node.number.map(|n| n + by);
+                shift(&mut node.children, by);
+            }
+        }
+        let start = previous.map_or(issued, |tree| issued - tree.total_numbered);
+        shift(&mut self.roots, start);
+        if previous == Some(&*self) {
+            return issued;
+        }
+        shift(&mut self.roots, issued - start);
+        issued + self.total_numbered
+    }
+
     pub fn find(&self, number: usize) -> Option<&PhoneNode> {
         find_node(&self.roots, number)
     }
@@ -217,7 +239,8 @@ fn format_node_line(node: &PhoneNode, depth: usize) -> String {
     if let Some(rid) = &node.resource_id
         && !rid.is_empty()
     {
-        write!(line, " #{rid}").expect("writing to a String cannot fail");
+        let name = rid.rsplit('/').next().unwrap_or(rid);
+        write!(line, " #{name}").expect("writing to a String cannot fail");
     }
     if node.has_area() {
         let [x1, y1, x2, y2] = node.bounds;
@@ -269,7 +292,7 @@ fn convert_android(el: &XmlElement, counter: &mut usize) -> PhoneNode {
         .attrs
         .get("resource-id")
         .filter(|s| !s.is_empty())
-        .map(|s| s.rsplit('/').next().unwrap_or(s).to_string());
+        .cloned();
     let bounds = el
         .attrs
         .get("bounds")
@@ -291,6 +314,8 @@ fn convert_android(el: &XmlElement, counter: &mut usize) -> PhoneNode {
 
     let mut node = PhoneNode {
         number: None,
+        package: non_empty(el.attrs.get("package")),
+        class: class.into(),
         role,
         label,
         value,

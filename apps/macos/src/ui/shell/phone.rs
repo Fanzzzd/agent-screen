@@ -435,7 +435,6 @@ impl Shell {
                 core.wake_phone_control(id, &serde_json::json!({ "event": "disconnectedByUser" }));
                 core.phones.devices.remove(id);
                 core.phones.kept.remove(id);
-                core.phone_trees.remove(id);
                 phone::disconnected(id);
                 cx.notify();
             });

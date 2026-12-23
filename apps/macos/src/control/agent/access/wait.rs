@@ -1,6 +1,6 @@
 //! Waits for a request or an in-use window to become available.
 
-use super::super::displays::lifetime::{ended_during_lifetime, ended_during_lifetime_in};
+use super::super::displays::lifetime::{ended_during_lifetime, still_live_in};
 use super::ask::{Asked, ask_window};
 use super::current_window::{Now, where_now, window_autonomy_state};
 use super::handover::hand_over;
@@ -33,7 +33,7 @@ use std::time::{Duration, Instant};
 pub(in crate::control::agent) async fn wait_for_window(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     candidates: &[(windows::Window, Option<String>)],
     index: usize,
     expected_seq: Option<u64>,
@@ -52,9 +52,7 @@ pub(in crate::control::agent) async fn wait_for_window(
     let initial = initial
         .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
     let (seq, serial, mut answer) = core.update(cx, |c, cx| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
+        still_live_in(c, id, initial)?;
         c.wait_for_window(id, named, expected_seq, cx)
             .ok_or_else(|| super::withdrawn_error(&app))
     })?;
@@ -168,7 +166,7 @@ pub(in crate::control::agent) async fn wait_for_window(
 struct WaitLine<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: &'a windows::Window,
     index: usize,
     seq: u64,
@@ -348,7 +346,7 @@ impl WaitLine<'_> {
 struct Requesting<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: &'a windows::Window,
     seq: u64,
     total_seconds: f64,
@@ -620,7 +618,7 @@ impl Requesting<'_> {
 pub(in crate::control::agent) async fn request_window_loop(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     held: &mut Option<Held>,
     seq: u64,

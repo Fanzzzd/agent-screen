@@ -23,7 +23,7 @@ pub(in crate::control) struct Drive<'a> {
     pub(in crate::control) connection: u64,
     pub(in crate::control) id: DisplayId,
     pub(in crate::control) request: RequestId,
-    pub(in crate::control) initial: Option<(crate::model::DisplayKind, u64)>,
+    pub(in crate::control) initial: Option<crate::model::Lifetime>,
     /// When the call stops waiting for the request to start.
     pub(in crate::control) until: Instant,
 }

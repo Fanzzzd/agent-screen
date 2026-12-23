@@ -252,6 +252,10 @@ pub struct Moved {
     pub(super) placing: u64,
 }
 
+/// Which display a call began on: a handle can be reused by a later one, of
+/// either kind.
+pub type Lifetime = (DisplayKind, u64);
+
 /// What a display handle addresses: a virtual Agent Display created by
 /// Agent Screen, a physical User Display attached through `use_display`,
 /// or a connected Phone Screen attached through `use_display` with

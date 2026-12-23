@@ -5,8 +5,10 @@
 use crate::prelude::*;
 mod attachment;
 mod dismissal;
+mod elements;
 
 pub use attachment::owner_matches;
+pub use elements::{ElementError, PhoneInput, TreeRead};
 
 use crate::phone::PHONE_HANDLE_BASE;
 use crate::phone::PHONE_HANDLE_SPAN;
@@ -95,6 +97,7 @@ pub struct Phones {
     /// Display handles by phone, stable for the app's run so a phone
     /// unplugged and plugged back keeps its `display_id`.
     handles: BTreeMap<PhoneId, u32>,
+    elements: BTreeMap<PhoneId, elements::Elements>,
     /// Last session `(session_key, connection)` that attached each phone in
     /// this app run, preserved across detach/unplug so an ended-display reply
     /// knows whether the calling session owned it in the current run.
@@ -136,6 +139,11 @@ impl Phones {
                 gone.push(info.id.clone());
             }
             if let Some(existing) = self.devices.get_mut(&info.id) {
+                if (!info.available || info.route != existing.info.route)
+                    && let Some(view) = self.elements.get_mut(&info.id)
+                {
+                    view.clear();
+                }
                 if info.screen_size.0 == 0 || info.screen_size.1 == 0 {
                     info.screen_size = existing.info.screen_size;
                 }
@@ -155,6 +163,9 @@ impl Phones {
             .cloned()
             .collect();
         for id in missing {
+            if let Some(view) = self.elements.get_mut(&id) {
+                view.clear();
+            }
             // Dismissed devices leave immediately so offline-restore and
             // twin-propagation state stay exact.
             if self.dismissed.contains(&id) || max_misses == 1 {

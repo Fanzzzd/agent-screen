@@ -222,6 +222,7 @@ pub(super) fn new_window_in(
 pub(in crate::control::agent) async fn fit_agents_window(
     launched: Launched,
     id: DisplayId,
+    allowed: crate::mac::catch::MoveGuard,
     cx: &AsyncApp,
 ) -> Launched {
     let Some(window) = launched.window.clone() else {
@@ -236,7 +237,7 @@ pub(in crate::control::agent) async fn fit_agents_window(
     let margin = agent_screen_model::launch::WINDOW_MARGIN;
     let fitted = off(cx, move || {
         let set = devtools::channel(target.pid, Duration::from_secs(2))
-            .is_some_and(|c| c.fit_window(current, display.inset(margin, margin)));
+            .is_some_and(|c| allowed() && c.fit_window(current, display.inset(margin, margin)));
         tracing::info!(
             "launch: window {} of the agents' instance was {}x{}, past the display; fitted through its pipe: {set}",
             target.window_id,

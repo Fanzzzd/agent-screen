@@ -446,7 +446,7 @@ fn late_window_correlation_accepts_pending_and_timed_out_within_adr_0007_and_rej
     let mut user_probe = probe(7, 10, 900, 500, 5_000);
     user_probe.user_acted = true;
     assert_eq!(
-        coord.correlate_late_window(&user_probe),
+        coord.evaluate_late_window(cold, &user_probe),
         LateWindowVerdict::Reject(LateWindowRejection::Adr0007OwnerNotAgent(Owner::Unknown))
     );
 
@@ -454,25 +454,28 @@ fn late_window_correlation_accepts_pending_and_timed_out_within_adr_0007_and_rej
     let mut other_probe = probe(7, 10, 900, 500, 5_000);
     other_probe.other_display_active = true;
     assert_eq!(
-        coord.correlate_late_window(&other_probe),
+        coord.evaluate_late_window(cold, &other_probe),
         LateWindowVerdict::Reject(LateWindowRejection::Adr0007OwnerNotAgent(Owner::Unknown))
     );
 
     // Rejected on wrong display lifetime (Spare reused handle 7 with lifetime 11).
     assert_eq!(
-        coord.correlate_late_window(&probe(7, 11, 900, 500, 5_000)),
+        coord.evaluate_late_window(cold, &probe(7, 11, 900, 500, 5_000)),
         LateWindowVerdict::Reject(LateWindowRejection::LifetimeMismatch)
     );
 
-    // Rejected past deadline.
+    assert!(matches!(
+        coord.evaluate_late_window(cold, &probe(7, 10, 900, 500, 31_000)),
+        LateWindowVerdict::Accept { launch_id, .. } if launch_id == cold
+    ));
     assert_eq!(
-        coord.correlate_late_window(&probe(7, 10, 900, 500, 31_001)),
+        coord.evaluate_late_window(cold, &probe(7, 10, 900, 500, 31_001)),
         LateWindowVerdict::Reject(LateWindowRejection::Expired)
     );
 
     // Accepted within deadline under clean ADR 0007 conditions.
     assert_eq!(
-        coord.correlate_late_window(&probe(7, 10, 900, 500, 5_000)),
+        coord.evaluate_late_window(cold, &probe(7, 10, 900, 500, 5_000)),
         LateWindowVerdict::Accept {
             launch_id: cold,
             display_id: 7,
@@ -494,7 +497,7 @@ fn late_window_correlation_accepts_pending_and_timed_out_within_adr_0007_and_rej
     // Cold start can still adopt a second startup window (e.g. main window after splash)
     // within COLD_START until user intervention or expiry.
     assert_eq!(
-        coord.correlate_late_window(&probe(7, 10, 900, 501, 8_000)),
+        coord.evaluate_late_window(cold, &probe(7, 10, 900, 501, 8_000)),
         LateWindowVerdict::Accept {
             launch_id: cold,
             display_id: 7,
@@ -521,7 +524,7 @@ fn late_window_correlation_accepts_pending_and_timed_out_within_adr_0007_and_rej
         .finish_timed_out(timed, TimeoutStage::SettleWindow, Some(5_000), 4_000)
         .unwrap();
     assert_eq!(
-        coord.correlate_late_window(&probe(9, 2, 901, 600, 4_500)),
+        coord.evaluate_late_window(timed, &probe(9, 2, 901, 600, 4_500)),
         LateWindowVerdict::Accept {
             launch_id: timed,
             display_id: 9,
@@ -537,7 +540,7 @@ fn late_window_correlation_accepts_pending_and_timed_out_within_adr_0007_and_rej
         Some(LaunchOutcomeKind::TimedOut)
     );
     assert_eq!(
-        coord.correlate_late_window(&probe(9, 2, 901, 601, 4_600)),
+        coord.evaluate_late_window(timed, &probe(9, 2, 901, 601, 4_600)),
         LateWindowVerdict::Reject(LateWindowRejection::WindowLimitReached)
     );
 }
@@ -566,7 +569,7 @@ fn user_intervention_and_display_end_permanently_block_late_windows() {
     );
     assert_eq!(coord.active_len(), 0);
     assert_eq!(
-        coord.correlate_late_window(&probe(7, 1, 300, 700, 3_000)),
+        coord.evaluate_late_window(id1, &probe(7, 1, 300, 700, 3_000)),
         LateWindowVerdict::Reject(LateWindowRejection::UserIntervened(
             UserIntervention::DisplayTakeover
         ))
@@ -603,7 +606,7 @@ fn user_intervention_and_display_end_permanently_block_late_windows() {
         "terminal Launched outcome remains immutable"
     );
     assert_eq!(
-        coord.correlate_late_window(&probe(8, 1, 400, 801, 6_000)),
+        coord.evaluate_late_window(id2, &probe(8, 1, 400, 801, 6_000)),
         LateWindowVerdict::Reject(LateWindowRejection::UserIntervened(
             UserIntervention::WindowTakenBack
         ))
@@ -628,7 +631,7 @@ fn user_intervention_and_display_end_permanently_block_late_windows() {
         Some(LaunchOutcomeKind::Failed)
     );
     assert_eq!(
-        coord.correlate_late_window(&probe(9, 1, 401, 901, 8_500)),
+        coord.evaluate_late_window(id3, &probe(9, 1, 401, 901, 8_500)),
         LateWindowVerdict::Reject(LateWindowRejection::DisplayEnded)
     );
 }
@@ -727,40 +730,62 @@ fn document_and_reopen_only_windows_enforce_strict_matching_and_expiry() {
 }
 
 #[test]
-fn newer_user_intervention_blocks_falling_back_to_older_launch_for_same_app() {
-    let mut coord = LaunchCoordinator::new();
-
-    let older = coord
-        .try_begin(
-            spec(7, 1, "Safari", Some("/Applications/Safari.app")),
-            1_000,
-        )
+fn taking_back_a_window_revokes_both_launches_of_the_same_process() {
+    let mut c = LaunchCoordinator::new();
+    let app = spec(7, 1, "Safari", Some("/Applications/Safari.app"));
+    let old = c.try_begin(app.clone(), 1_000).unwrap();
+    c.bind_process_checked(
+        old,
+        700,
+        None,
+        Some(test_identity(700)),
+        false,
+        LaunchMode::ColdStart,
+    )
+    .unwrap();
+    c.finish_pending(old, PendingReason::StillStarting, Some(31_000), None)
         .unwrap();
-    coord
-        .bind_process(older, 700, None, false, LaunchMode::ColdStart)
-        .unwrap();
-    coord
-        .finish_pending(older, PendingReason::StillStarting, Some(31_000), None)
-        .unwrap();
-    coord.release_execution_slot(older);
-
-    let newer = coord
-        .try_begin(
-            spec(7, 1, "Safari", Some("/Applications/Safari.app")),
-            2_000,
-        )
-        .unwrap();
-    coord
-        .bind_process(newer, 700, None, true, LaunchMode::RunningApp)
-        .unwrap();
-    coord
-        .finish_user_intervened(newer, UserIntervention::UserActedInApp, 2_500)
-        .unwrap();
-
+    c.release_execution_slot(old);
+    let new = c.try_begin(app, 2_000).unwrap();
+    c.bind_process_checked(
+        new,
+        700,
+        None,
+        Some(test_identity(700)),
+        true,
+        LaunchMode::RunningApp,
+    )
+    .unwrap();
+    let mut take_back = c.clone();
+    assert!(matches!(
+        c.evaluate_late_window(old, &probe(7, 1, 700, 999, 2_100)),
+        LateWindowVerdict::Accept { launch_id, .. } if launch_id == old
+    ));
+    assert!(c.note_user_intervened(new, UserIntervention::UserActedInApp, 2_500));
+    c.release_execution_slot(new);
+    let p = probe(7, 1, 700, 999, 8_000);
     assert_eq!(
-        coord.correlate_late_window(&probe(7, 1, 700, 999, 3_000)),
+        c.evaluate_late_window(new, &p),
         LateWindowVerdict::Reject(LateWindowRejection::UserIntervened(
             UserIntervention::UserActedInApp
         ))
     );
+
+    let active = LateWindowProbe {
+        user_acted: true,
+        ..p.clone()
+    };
+    assert!(matches!(
+        c.evaluate_late_window(old, &active),
+        LateWindowVerdict::Reject(LateWindowRejection::Adr0007OwnerNotAgent(_))
+    ));
+    take_back.note_user_intervened_app(7, 1, 700, UserIntervention::WindowTakenBack, 2_500);
+    for id in [old, new] {
+        assert_eq!(
+            take_back.evaluate_late_window(id, &p),
+            LateWindowVerdict::Reject(LateWindowRejection::UserIntervened(
+                UserIntervention::WindowTakenBack
+            ))
+        );
+    }
 }

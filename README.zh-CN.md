@@ -56,7 +56,7 @@ brew install --cask agent-screen
 
 ## 核心能力
 
-- **每个会话独立虚拟显示器。** 支持多个 agent 同时操作不同 app，单会话最多开 4 块显示器（共享同一个 app 的会话自动轮流操作）。子 agent 共享父会话的显示器。Agent 显示器自动停放在屏幕顶部一角之外，避开你的光标。Google Chrome 会自动使用独立的 agent 配置档，不影响你日常用的浏览器。
+- **每个会话独立虚拟显示器。** 支持多个 agent 同时操作不同 app，单会话最多开 4 块显示器（共享同一个 app 的会话自动轮流操作）。子 agent 共享父会话的显示器。在 Mac 上，agent 结束一块显示器后，若应用已转交给同一会话的另一块显示器，稍后打开的窗口也会跟过去。你手动关闭显示器时，Agent Screen 会停止跟踪这些窗口。Agent 显示器自动停放在屏幕顶部一角之外，避开你的光标。Google Chrome 会自动使用独立的 agent 配置档，不影响你日常用的浏览器。
 
 - **Peek 与网页预览。** 悬停或点击菜单栏图标，Peek 会实时展示所有显示器画面；你也可以在浏览器里打开只读的本地 `127.0.0.1` `preview_url`。在 macOS 菜单栏选择“停止共享”后，Peek 和 Viewer 会停止显示实时画面，该显示器的网页预览链接也会失效。要重新共享，请关闭这块显示器并新建一块。Agent 可将显示器画面录制为 MP4，保存在 `~/Movies/Agent Screen`，包含应用音频与指针回放。
 
@@ -68,7 +68,7 @@ brew install --cask agent-screen
 
 - **窗口移交与轮用。** 你可以直接把窗口拖进 Agent 显示器，或给会话授予可随时撤销的窗口授权。你移交出去的窗口会在显示器结束时自动还回原处。如果原显示器已断开，窗口会回到你其他可用的屏幕上。你在 Peek 中自行创建的 Agent 显示器上的窗口仍算作你的窗口。Agent 会通过卡片请求或按你的自主模式取用。只有原显示器仍开着且没有会话占用，窗口才会回到那里。多个会话共享同一 app 或窗口时，会通过轮用（Window Turn）和轮流输入（App Turn）自动排队协调。如果 agent 等待松开鼠标键超时，可以重试 `left_mouse_up`。接手或新的按下操作也会在 app 最后收到的位置重试松开。
 
-- **连接手机屏幕。** agent 可通过 `use_display` 操控 Android 真机与模拟器、USB 连接的 iPhone、iPhone 镜像以及已启动的 iOS 模拟器。USB 控制需要 iOS 27 或更高版本，使用 CoreDevice，无需安装 Xcode。较早版本的 iPhone 可在支持时使用“iPhone 镜像”。agent 通过截图和坐标操作 iOS，Android 还提供带编号的元素树。CoreDevice 会话期间 USB 断开后，三分钟内重新接入同一台 iPhone 即可恢复。断开期间无法输入或截图。应用内置 ADB 和 scrcpy。Android 和 CoreDevice 串流最高可达 60 fps，Peek 与 Viewer 均支持直接触控与实体按键。
+- **连接手机屏幕。** agent 可通过 `use_display` 操控 Android 真机与模拟器、USB 连接的 iPhone、iPhone 镜像以及已启动的 iOS 模拟器。USB 控制需要 iOS 27 或更高版本，使用 CoreDevice，无需安装 Xcode。较早版本的 iPhone 可在支持时使用“iPhone 镜像”。agent 通过截图和坐标操作 iOS，Android 还提供带编号的元素树。agent 可以直接按截图坐标点击。元素编号过期时，重新读取元素树后再按编号操作。CoreDevice 会话期间 USB 断开后，三分钟内重新接入同一台 iPhone 即可恢复。断开期间无法输入或截图。应用内置 ADB 和 scrcpy。Android 和 CoreDevice 串流最高可达 60 fps，Peek 与 Viewer 均支持直接触控与实体按键。
 
 - **手机连接设置。** 在菜单栏点开手机卡片，按 Viewer 提示操作。点“复制给 agent”可复制一段英文排查说明，包含应用构建版本、连接方式、可识别的系统版本和当前阶段，不含设备名称、序列号、网络地址或原始报错。需要原始报错时，点“查看详情”再点“复制详情”。其中可能包含网络地址，分享前请检查内容。
 

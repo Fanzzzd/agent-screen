@@ -19,7 +19,7 @@ use std::time::Instant;
 struct Grant<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     app: &'a str,
     seq: u64,
@@ -259,7 +259,7 @@ impl Grant<'_> {
 pub(in crate::control::agent) async fn after_mode_grant(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     app: &str,
     seq: u64,

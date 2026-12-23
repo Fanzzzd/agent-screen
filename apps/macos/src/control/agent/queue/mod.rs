@@ -4,7 +4,7 @@ pub(super) mod front_drive;
 pub(super) mod gestures;
 
 use super::Args;
-use super::displays::lifetime::{display, ended_during_lifetime_in};
+use super::displays::lifetime::{display, still_live_in};
 use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::model::DisplayId;
@@ -282,9 +282,7 @@ async fn wait_for_queue_request(
     loop {
         waiter.check_cancelled()?;
         let state = core.update(cx, |c, cx| -> Result<(Value, bool), ControlError> {
-            if !initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime)) {
-                return Err(ended_during_lifetime_in(c, id, initial));
-            }
+            still_live_in(c, id, initial)?;
             if !c
                 .input_queue
                 .owner(id, connection)

@@ -1,6 +1,6 @@
 //! Queues gestures that need the user’s pointer.
 
-use super::super::displays::lifetime::ended_during_lifetime_in;
+use super::super::displays::lifetime::still_live_in;
 use super::super::elements::stale::{stale, stale_loan};
 use super::super::input::drag_route::modifier_bits;
 use super::super::input::popups::{Aimed, aimed_at, forget_shown, popup_closed};
@@ -161,7 +161,7 @@ pub(in crate::control::agent) async fn queued_click(
     core: &Entity<Core>,
     connection: u64,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     at: (f64, f64),
     click: real_click::Click,
     modifiers: crate::keychord::Modifiers,
@@ -216,9 +216,7 @@ pub(in crate::control::agent) async fn queued_click(
     };
     let intent = super::super::wire::turn_intent_arg(p)?;
     let (owner, request) = core.update(cx, |c, cx| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
+        still_live_in(c, id, initial)?;
         if let Some(named) = &named {
             let still = named.stamp().still();
             still.map_err(|why| stale(named.number(), why))?;

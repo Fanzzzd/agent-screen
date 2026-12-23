@@ -490,13 +490,7 @@ pub(crate) fn reopened_user_took_for(target: WindowTarget, expected_token: Optio
 pub(crate) fn keep_reopened_with_user(c: &mut Core, id: DisplayId, target: WindowTarget) {
     forget_reopened(target.window_id);
     if let Some(lt) = c.displays.get(id).map(|d| d.lifetime) {
-        c.launches.note_user_intervened_app(
-            id,
-            lt,
-            target.pid,
-            agent_screen_model::launch::UserIntervention::WindowTakenBack,
-            c.elapsed_ms(),
-        );
+        c.note_launch_app_taken_back(id, lt, target.pid);
     }
     let _ = c.displays.give_back(id, target);
     c.autonomy.keep(target.window_id);
