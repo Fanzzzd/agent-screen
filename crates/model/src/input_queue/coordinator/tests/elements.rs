@@ -120,3 +120,18 @@ fn an_element_goes_as_soon_as_its_request_ends() {
     assert!(input.plan(id).is_some_and(Plan::on_element));
     assert_eq!(named(&input, id), None);
 }
+
+#[test]
+fn a_loan_that_ran_is_recorded_without_its_element() {
+    let (mut input, a) = queued();
+    let id = submit(&mut input, &a, "click 3", "Click", Some(element_click(5)));
+    approve(&mut input);
+    run_loan(&mut input, id);
+    let [(_, _, Plan::Click(click))] = input.ran() else {
+        panic!("one click ran")
+    };
+    assert_eq!(
+        click.named.as_ref().map(HeldElement::get::<u64>),
+        Some(None)
+    );
+}

@@ -59,7 +59,8 @@ impl InputQueue {
         let plan = self.plans.get(&id).cloned();
         self.follow_grant();
         if let (Some(plan), Some(request)) = (&plan, self.queue.request(id)) {
-            self.ran.push((id, request.owner.display, plan.clone()));
+            self.ran
+                .push((id, request.owner.display, plan.clone().without_element()));
         }
         if plan.is_none() {
             // Not reachable: a request without a plan is never attached.

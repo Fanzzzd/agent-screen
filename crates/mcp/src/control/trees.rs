@@ -20,15 +20,15 @@ pub(crate) struct SeenTree {
 }
 
 impl Control {
-    fn with_trees<R>(&self, f: impl FnOnce(&mut TreeBaselines) -> R) -> R {
+    fn with_trees<R>(&self, f: impl FnOnce(&mut TreeBaselines, &mut u64) -> R) -> R {
         const MAX_CACHED_SESSIONS: usize = 32;
         let key = SESSION_KEY.try_with(Clone::clone).unwrap_or_default();
-        let sessions = &mut self.trees.lock().sessions;
+        let Trees { sessions, epoch } = &mut *self.trees.lock();
         if sessions.len() >= MAX_CACHED_SESSIONS && !sessions.contains_key(&key) {
-            return f(&mut TreeBaselines::with_capacity(0));
+            return f(&mut TreeBaselines::with_capacity(0), epoch);
         }
         let trees = sessions.entry(key.clone()).or_default();
-        let result = f(trees);
+        let result = f(trees, epoch);
         if trees.is_empty() {
             sessions.remove(&key);
         }
@@ -48,16 +48,18 @@ impl Control {
 
     /// The tree a compact answer can build on: one the agent has seen.
     pub(crate) fn seen_tree(&self, key: &BaselineKey) -> Option<TreeSnapshot> {
-        self.with_trees(|trees| trees.shown(key).cloned())
+        self.with_trees(|trees, _| trees.shown(key).cloned())
     }
 
-    /// Take an answer's tree as seen, unless trees were dropped since it was read.
+    /// Take an answer's tree as seen. When trees were dropped since it was read, it may be
+    /// one of them, and what came before it is no longer what the agent saw last.
     pub(crate) fn saw(&self, seen: SeenTree) {
-        if seen.epoch != self.tree_epoch() {
-            return;
-        }
-        self.with_trees(|trees| {
-            trees.update(seen.key, seen.snapshot, seen.delivery);
+        self.with_trees(|trees, epoch| {
+            if seen.epoch == *epoch {
+                trees.update(seen.key, seen.snapshot, seen.delivery);
+            } else {
+                trees.forget(&seen.key);
+            }
         });
     }
 
@@ -71,23 +73,27 @@ impl Control {
         scope: Scope,
         snapshot: TreeSnapshot,
     ) -> Option<TreeSnapshot> {
-        self.with_trees(|trees| trees.record(display, window, scope, snapshot))
+        self.with_trees(|trees, _| trees.record(display, window, scope, snapshot))
     }
 
     /// A window's latest stored tree snapshot in a scope.
     pub fn last_tree(&self, display: i64, window: i64, scope: Scope) -> Option<TreeSnapshot> {
-        self.with_trees(|trees| trees.get(display, window, scope).cloned())
+        self.with_trees(|trees, _| trees.get(display, window, scope).cloned())
     }
 
     /// Drop every cached tree baseline for a window that closed or left.
     pub fn invalidate_window_trees(&self, display: i64, window: i64) {
-        self.trees.lock().epoch += 1;
-        self.with_trees(|trees| trees.invalidate_window(display, window));
+        self.with_trees(|trees, epoch| {
+            *epoch += 1;
+            trees.invalidate_window(display, window);
+        });
     }
 
     /// Drop every cached tree baseline for a display that ended.
     pub fn invalidate_display_trees(&self, display: i64) {
-        self.trees.lock().epoch += 1;
-        self.with_trees(|trees| trees.invalidate_display(display));
+        self.with_trees(|trees, epoch| {
+            *epoch += 1;
+            trees.invalidate_display(display);
+        });
     }
 }

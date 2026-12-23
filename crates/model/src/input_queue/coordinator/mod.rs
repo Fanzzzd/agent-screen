@@ -404,6 +404,14 @@ impl Plan {
         }
     }
 
+    /// For a record of what ran, which keeps no element.
+    fn without_element(mut self) -> Self {
+        if let Some(held) = self.held() {
+            *held = HeldElement::default();
+        }
+        self
+    }
+
     /// Whether it acts on an element the agent named.
     pub fn on_element(&self) -> bool {
         match self {

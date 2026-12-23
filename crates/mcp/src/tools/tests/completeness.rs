@@ -312,7 +312,12 @@ async fn image_survives_a_tree_timeout_without_repeating_input_or_replacing_the_
 
 #[tokio::test]
 async fn an_answers_tree_counts_as_seen_only_once_nothing_can_cancel_it() {
-    let (control, _) = scripted(vec![window("[1] button A"), window("[1] button B")]);
+    let (control, _) = scripted(vec![
+        window("[1] button A"),
+        window("[1] button B"),
+        window("[1] button A"),
+        window("[1] button B"),
+    ]);
     let read = || {
         let request = args(json!({"display_id":7,"window_id":8}));
         let params = decode(&request).unwrap();
@@ -331,6 +336,12 @@ async fn an_answers_tree_counts_as_seen_only_once_nothing_can_cancel_it() {
     // A tree read before the display ended does not come back.
     let late = read().await;
     control.invalidate_display_trees(7);
+    control.saw(late);
+    assert_eq!(control.last_tree(7, 8, Scope::default()), None);
+    // Nor does the agent keep an older baseline than the answer it was given.
+    control.saw(read().await);
+    let late = read().await;
+    control.invalidate_window_trees(7, 9);
     control.saw(late);
     assert_eq!(control.last_tree(7, 8, Scope::default()), None);
 }

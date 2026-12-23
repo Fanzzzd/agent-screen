@@ -470,6 +470,10 @@ impl TreeBaselines {
             .map(|i| &self.entries[i].1)
     }
 
+    pub fn forget(&mut self, key: &BaselineKey) {
+        self.entries.retain(|(k, ..)| k != key);
+    }
+
     pub fn invalidate_window(&mut self, display: i64, window: i64) {
         self.entries
             .retain(|&((d, w, _), ..)| d != display || w != window);
