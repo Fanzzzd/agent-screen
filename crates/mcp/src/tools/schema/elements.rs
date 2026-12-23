@@ -62,8 +62,10 @@ pub(crate) struct ActOnElementParams {
     pub(crate) value: Option<String>,
     /// For right_click on an Agent Display, true retries a failed background click with the real pointer in Auto or YOLO. For press on an Electron menu bar item, true requests a real click, false uses its shortcut. By default press requests a real click only while a text field has focus.
     pub(crate) real_input: Option<bool>,
-    /// What to return after the action. Default state.
+    /// Default: changes with an image, or the current tree when a diff would lose context.
     pub(crate) result: Option<ElementResultParam>,
+    /// Override the image independently. With result none, true returns a display screenshot without reading the tree.
+    pub(crate) image: Option<bool>,
     pub(crate) root: Option<TreeRootParam>,
     pub(crate) max_depth: Option<MaxDepthParam>,
     pub(crate) expect_seconds: Option<ExpectSecondsParam>,
@@ -100,7 +102,8 @@ pub(super) fn tools() -> Vec<Value> {
             "get_window_state",
             "See one window",
             &[
-                "Screenshot of one window on your display plus its accessibility tree. Every element has a number in",
+                "Read one window's image and available controls. If the tree is unavailable, use computer with a display screenshot.",
+                "Every element has a number in",
                 "brackets that act_on_element takes, and its center in screenshot pixels. A number stays with its element;",
                 "one whose element went away fails instead of hitting another, and one that may show another view since",
                 "you read it fails with stale_element (see act_on_element). In a large window, read first with a small",
@@ -116,8 +119,8 @@ pub(super) fn tools() -> Vec<Value> {
                 "Act on an element from get_window_state, then return the window's new state. press, show_menu, focus,",
                 "set_value, increment, decrement and scroll_into_view use accessibility actions, which reach the app without",
                 "focusing it; click, double_click and right_click post a click at the element's center, in the background.",
-                "If right_click opens no menu, retry with real_input true in Auto or YOLO. Unless result is none, the image",
-                "then shows the whole display. Choose the visible item immediately with computer left_click and real_input true.",
+                "A newly detected menu is shown in a display screenshot. If right_click opens no menu, retry with real_input",
+                "true in Auto or YOLO, then choose the visible item immediately with computer left_click and real_input true.",
                 "press falls back to that click when the element has no press action; increment and decrement never do.",
                 "Pressing a menubaritem lists that menu's items instead of opening it.",
                 "set_value replaces a field's text. On a popupbutton or a web page's select it takes the exact full title of",
@@ -128,11 +131,10 @@ pub(super) fn tools() -> Vec<Value> {
                 "stale_element means nothing was done and the number may name another view's element: its role, label or",
                 "window title changed, or your click, Return, Escape, Tab, up or down key, shortcut or drag, or the end of a",
                 "takeover, came after your last read. Read the window again and use the new state's numbers.",
-                "result picks what comes back: state (default), the whole window state with its image; changes, only the",
-                "elements that appeared (+), changed (~) or went away (-) since the last read with the same root and",
-                "max_depth without a window screenshot (right_click with real_input true still captures the display); none,",
-                "only that it is done without reading the tree or capturing a screenshot. root and max_depth scope the",
-                "returned state, not the target.",
+                "By default get the window image and changed rows, or the current tree if needed. Unchanged trees are omitted.",
+                "For a full read use result state. For changes alone use changes (+ added, ~ changed, - gone).",
+                "Use none to skip both. image overrides the picture choice. A real right_click includes the display",
+                "image by default even with changes. root and max_depth scope the reply and its comparison, not the target.",
                 "On Android: press, click and focus tap; double_click double-taps; right_click and show_menu long-press;",
                 "set_value and insert_text tap the element and type; read_text reads it.",
             ],

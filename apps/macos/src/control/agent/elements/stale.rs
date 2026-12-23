@@ -271,20 +271,35 @@ pub(super) async fn read_root(
     target: WindowTarget,
     root: Option<usize>,
     cx: &mut AsyncApp,
-) -> Result<Option<ax::Sendable>, ControlError> {
+) -> Result<Option<ax::Sendable>, ax::SnapshotError> {
     let Some(number) = root else { return Ok(None) };
-    let element = core.read_with(cx, |c, _| {
-        c.elements.get(&(id, target.window_id)).and_then(|numbers| numbers.get(number)).cloned()
-    }).ok_or_else(|| ControlError::invalid(format!(
-        "root element {number} is unavailable in this window; call get_window_state without root and with a small max_depth to find it"
-    )))?;
+    let element = core
+        .read_with(cx, |c, _| {
+            let numbers = c.elements.get(&(id, target.window_id))?;
+            numbers.get(number).cloned()
+        })
+        .ok_or(ax::SnapshotError::RootUnavailable)?;
     let retained = ax::Sendable(element.clone());
-    match off(cx, move || ax::belongs(retained.get(), target, false)).await {
-        ax::Belongs::Here(_) => Ok(Some(ax::Sendable(element))),
-        ax::Belongs::Gone => Err(ControlError::invalid(format!(
-            "root element {number} no longer belongs to this window; call get_window_state without root to find it again"
-        ))),
-        ax::Belongs::Unanswered => Err(ControlError::failed(UNANSWERED)),
+    off(cx, move || {
+        ax::belongs(retained.get(), target, false).as_root()
+    })
+    .await?;
+    Ok(Some(ax::Sendable(element)))
+}
+
+impl From<ax::SnapshotError> for ControlError {
+    fn from(error: ax::SnapshotError) -> Self {
+        Self::with_code(
+            "tree_unavailable",
+            match error {
+                ax::SnapshotError::WindowUnavailable => {
+                    "the app did not answer Accessibility in time; it may be busy. Try again shortly"
+                }
+                ax::SnapshotError::RootUnavailable => {
+                    "the root element is not in this window; call get_window_state without root and with a small max_depth to find it"
+                }
+            },
+        )
     }
 }
 

@@ -5,22 +5,16 @@ use super::wire::Args;
 use super::{ControlError, Reply};
 use crate::core::Core;
 use crate::core::display::LinuxDisplay;
-#[cfg(target_os = "linux")]
 use crate::core::windows;
-#[cfg(target_os = "linux")]
 use crate::linux::capture;
-#[cfg(target_os = "linux")]
 use crate::linux::input::{InputCommand, MouseButton};
 use agent_screen_mcp::ledger::Ledger;
 use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::app_notes as notes;
-#[cfg(target_os = "linux")]
 use agent_screen_model::keychord::KeyChord;
 use agent_screen_model::model::{DisplayId, EndReason};
-#[cfg(target_os = "linux")]
 use agent_screen_model::{tree::Completeness, watch::Conditions};
 use serde_json::{Map, Value, json};
-#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -131,7 +125,6 @@ fn handle_agent_ready(args: &Args<'_>) -> Map<String, Value> {
     }))
 }
 
-#[cfg(target_os = "linux")]
 async fn handle_create_display(
     core: &Arc<Core>,
     ledger: &Arc<Ledger>,
@@ -188,18 +181,6 @@ async fn handle_create_display(
     Ok(out)
 }
 
-#[cfg(not(target_os = "linux"))]
-async fn handle_create_display(
-    _core: &Arc<Core>,
-    _ledger: &Arc<Ledger>,
-    _connection: u64,
-    _args: &Args<'_>,
-) -> Reply {
-    Err(ControlError::failed(
-        "agent-screen-linux runs only on Linux",
-    ))
-}
-
 fn handle_end_display(
     core: &Arc<Core>,
     ledger: &Arc<Ledger>,
@@ -254,7 +235,6 @@ pub(super) fn require_display(
     Err(ControlError::not_found(format!("display {id} not found")))
 }
 
-#[cfg(target_os = "linux")]
 async fn handle_screenshot(core: &Arc<Core>, connection: u64, args: &Args<'_>) -> Reply {
     let id = args.req_display_id()?;
     let display = require_display(core, connection, args, id, false)?;
@@ -290,6 +270,9 @@ async fn handle_screenshot(core: &Arc<Core>, connection: u64, args: &Args<'_>) -
     .await
     .map_err(|e| ControlError::failed(e.to_string()))?
     .map_err(|e| ControlError::failed(e.to_string()))?;
+    if settle {
+        require_display(core, connection, args, id, true)?;
+    }
 
     Ok(obj(json!({
         "width": img.width,
@@ -299,12 +282,6 @@ async fn handle_screenshot(core: &Arc<Core>, connection: u64, args: &Args<'_>) -
     })))
 }
 
-#[cfg(not(target_os = "linux"))]
-async fn handle_screenshot(_core: &Arc<Core>, _connection: u64, _args: &Args<'_>) -> Reply {
-    Err(ControlError::failed("Linux only"))
-}
-
-#[cfg(target_os = "linux")]
 async fn handle_settle(core: &Arc<Core>, connection: u64, args: &Args<'_>) -> Reply {
     let id = args.req_display_id()?;
     let display = require_display(core, connection, args, id, false)?;
@@ -313,15 +290,10 @@ async fn handle_settle(core: &Arc<Core>, connection: u64, args: &Args<'_>) -> Re
         .await
         .map_err(|e| ControlError::failed(e.to_string()))?
         .map_err(|e| ControlError::failed(e.to_string()))?;
+    require_display(core, connection, args, id, true)?;
     Ok(obj(json!({ "settled": true })))
 }
 
-#[cfg(not(target_os = "linux"))]
-async fn handle_settle(_core: &Arc<Core>, _connection: u64, _args: &Args<'_>) -> Reply {
-    Err(ControlError::failed("Linux only"))
-}
-
-#[cfg(target_os = "linux")]
 async fn handle_input(
     core: &Arc<Core>,
     connection: u64,
@@ -352,17 +324,6 @@ async fn handle_input(
     Ok(obj(json!({ "ok": true })))
 }
 
-#[cfg(not(target_os = "linux"))]
-async fn handle_input(
-    _core: &Arc<Core>,
-    _connection: u64,
-    _method: ControlMethod,
-    _args: &Args<'_>,
-) -> Reply {
-    Err(ControlError::failed("Linux only"))
-}
-
-#[cfg(target_os = "linux")]
 fn parse_input_command(
     method: ControlMethod,
     args: &Args<'_>,
@@ -438,7 +399,6 @@ fn parse_input_command(
     }
 }
 
-#[cfg(target_os = "linux")]
 async fn handle_window_and_element(
     core: &Arc<Core>,
     _ledger: &Arc<Ledger>,
@@ -513,7 +473,7 @@ async fn handle_window_and_element(
             .map_err(|e| {
                 let msg = e.to_string();
                 if e.is::<windows::StaleElement>() {
-                    ControlError::with_code("stale_element", msg)
+                    ControlError::with_code("tree_unavailable", msg)
                 } else if msg.contains("not found") {
                     ControlError::not_found(msg)
                 } else {
@@ -544,7 +504,6 @@ async fn handle_window_and_element(
     }
 }
 
-#[cfg(target_os = "linux")]
 async fn handle_wait_for_change(
     core: &Arc<Core>,
     connection: u64,
@@ -579,30 +538,20 @@ async fn handle_wait_for_change(
     result
 }
 
-#[cfg(not(target_os = "linux"))]
-async fn handle_window_and_element(
-    _core: &Arc<Core>,
-    _ledger: &Arc<Ledger>,
-    _connection: u64,
-    _method: ControlMethod,
-    _args: &Args<'_>,
-) -> Reply {
-    Err(ControlError::failed("Linux only"))
-}
-
 fn handle_app_notes(method: ControlMethod, args: &Args<'_>) -> Reply {
+    let store = crate::state::store();
     match method {
         ControlMethod::AppNotesGet => {
             if let Some(bundle) = args.opt_str("bundleId") {
                 let bundle =
                     notes::bundle_id(bundle).map_err(|e| ControlError::invalid(e.to_string()))?;
-                let found = crate::state::get_app_note(&bundle);
+                let found = store.app_note(&bundle);
                 Ok(obj(match found {
                     Some(n) => n.to_json(),
                     None => json!({ "bundleId": bundle, "note": Value::Null }),
                 }))
             } else {
-                let all = crate::state::all_app_notes();
+                let all = store.app_notes();
                 let items: Vec<Value> = all.list().into_iter().map(|n| n.to_json()).collect();
                 Ok(obj(json!({ "notes": items })))
             }
@@ -612,33 +561,20 @@ fn handle_app_notes(method: ControlMethod, args: &Args<'_>) -> Reply {
                 .map_err(|e| ControlError::invalid(e.to_string()))?;
             let note_text = args.req_str("note")?;
             let append = args.opt_bool("append").unwrap_or(false);
-            let updated = crate::state::change_app_notes(|all| {
-                if append {
-                    all.append(&bundle, note_text).map(|(n, _)| n)
-                } else {
-                    all.set(&bundle, note_text)
-                }
-            })
-            .map_err(|e| ControlError::invalid(e.to_string()))?;
+            let (updated, _) = store
+                .write_app_note(&bundle, note_text, append)
+                .map_err(|e| ControlError::invalid(e.to_string()))?;
             Ok(obj(updated.to_json()))
         }
         ControlMethod::AppNotesDelete => {
             let bundle = notes::bundle_id(args.req_str("bundleId")?)
                 .map_err(|e| ControlError::invalid(e.to_string()))?;
             let reset = args.opt_bool("resetDefaults").unwrap_or(false);
-            let changed = crate::state::change_app_notes(|all| {
-                if reset {
-                    Ok(all.reset(&bundle))
-                } else {
-                    Ok(all.delete(&bundle))
-                }
-            })
-            .map_err(|e| ControlError::invalid(e.to_string()))?;
-            let now = crate::state::get_app_note(&bundle).map(|n| n.to_json());
+            let (changed, now) = store.remove_app_note(&bundle, reset);
             Ok(obj(json!({
                 "bundleId": bundle,
                 "changed": changed,
-                "now": now,
+                "now": now.map(|note| note.to_json()),
             })))
         }
         _ => Err(ControlError::invalid("unexpected app_notes method")),

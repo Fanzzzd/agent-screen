@@ -1,12 +1,9 @@
 //! Instance state store and App Notes cache backed by `agent_screen_store::Store`.
 
-use agent_screen_model::app_notes::{AppNote, AppNotes, NoteError};
 use agent_screen_store::{Record, Scope, Store};
-use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Persisted display ownership and profile binding stored in SQLite via `crates/store`.
 /// Survives consecutive daemon restarts prior to client reconnection, and binds
@@ -150,43 +147,6 @@ pub(crate) fn store() -> &'static Store {
         fs_err::create_dir_all(&dir).ok();
         Store::open(&dir, agent_screen_mcp::endpoint::instance().as_deref())
     })
-}
-
-fn notes_cache() -> MutexGuard<'static, AppNotes> {
-    static CACHE: OnceLock<Mutex<AppNotes>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| Mutex::new(store().get().unwrap_or_default()))
-        .lock()
-}
-
-static NOTES_REVISION: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn get_app_note(bundle_id: &str) -> Option<AppNote> {
-    notes_cache().get(bundle_id)
-}
-
-pub(crate) fn all_app_notes() -> AppNotes {
-    notes_cache().clone()
-}
-
-pub(crate) fn change_app_notes<T>(
-    mutate: impl FnOnce(&mut AppNotes) -> Result<T, NoteError>,
-) -> Result<T, NoteError> {
-    let mut cache = notes_cache();
-    let mut notes = cache.clone();
-    let result = mutate(&mut notes)?;
-    if notes != *cache {
-        if !store().put(&notes) {
-            tracing::warn!("app notes: couldn't save them; they last until the daemon quits");
-        }
-        *cache = notes;
-        NOTES_REVISION.fetch_add(1, Ordering::Relaxed);
-    }
-    Ok(result)
-}
-
-pub(crate) fn reply_app_note(bundle_id: Option<&str>) -> Option<serde_json::Value> {
-    get_app_note(bundle_id?).map(|note| note.to_json())
 }
 
 #[cfg(test)]

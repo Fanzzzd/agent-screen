@@ -149,9 +149,6 @@ impl Core {
                 if !self.input_queue.rebind_owner(id, &owner) {
                     return Err("the connection closed".into());
                 }
-                for token in self.input_queue.drain_retired_element_tokens() {
-                    crate::loan::release_direct_element(token);
-                }
                 if let Some(d) = self.displays.get_mut(id) {
                     d.name = name;
                     d.width = size.0;
@@ -375,9 +372,6 @@ impl Core {
                 forwarder.stop_agent(true);
             }
             self.input_queue.end_display(id);
-            for token in self.input_queue.drain_retired_element_tokens() {
-                crate::loan::release_direct_element(token);
-            }
             self.stop_live_flags(id);
             super::hooks::release_hold(id);
             super::hooks::forget_display(id);

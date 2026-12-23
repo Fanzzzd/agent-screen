@@ -168,13 +168,9 @@ fn mutate_notes<T>(
     mutate: impl FnOnce(&mut agent_screen_model::app_notes::AppNotes) -> T + 'static,
 ) {
     local(this, cx, move |setup, cx| {
-        if let Err(error) = crate::app_notes::change(|notes| {
-            mutate(notes);
-            Ok(())
-        }) {
-            tracing::warn!("app notes: {error}");
-        }
-        setup.app_notes = crate::app_notes::all();
+        let store = crate::state::store();
+        store.update_app_notes(mutate);
+        setup.app_notes = store.app_notes();
         cx.notify();
     });
 }

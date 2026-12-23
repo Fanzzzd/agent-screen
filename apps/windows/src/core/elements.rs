@@ -216,11 +216,14 @@ impl ElementTable {
 fn map_uia_error(err: UiaError) -> CoreError {
     match err {
         UiaError::WindowUnavailable(w) => {
-            CoreError::not_found(format!("window {w} is unavailable to UI Automation"))
+            CoreError::failed(format!("window {w} is unavailable to UI Automation"))
         }
-        UiaError::RootUnavailable => CoreError::not_found(
-            "requested root element no longer belongs to this window; call get_window_state without root",
-        ),
+        UiaError::RootUnavailable => CoreError {
+            code: "tree_unavailable",
+            ..CoreError::failed(
+                "requested root element no longer belongs to this window; call get_window_state without root",
+            )
+        },
         UiaError::ElementStale(_) => CoreError {
             code: "stale_element",
             message: "The element may have changed. Call get_window_state again.".into(),
@@ -250,7 +253,7 @@ fn element_center_display_local(
 }
 
 type PlacedRead<'a> = (
-    UiaTreeRead,
+    Result<UiaTreeRead, UiaError>,
     Epoch,
     ManagedDisplay,
     WindowInfo,
@@ -303,10 +306,7 @@ impl WindowsCore {
                 .entry_mut(managed.display_id, win.hwnd)
                 .ids
                 .epoch();
-            let uia_read = self
-                .backend
-                .read_window_uia_tree(win.hwnd)
-                .map_err(map_uia_error)?;
+            let uia_read = self.backend.read_window_uia_tree(win.hwnd);
             let placement = self.placement.read();
             if *placement == revision {
                 return Ok((uia_read, epoch, managed, win, placement));
@@ -328,6 +328,71 @@ impl WindowsCore {
         let scope = Scope {
             root: req.root,
             max_depth: req.max_depth,
+        };
+        let mut out = Map::new();
+        out.insert(
+            "window".into(),
+            json!({
+                "windowId": win.hwnd,
+                "pid": win.pid,
+                "title": win.title,
+                "className": win.class_name,
+                "bounds": win.bounds,
+            }),
+        );
+        let in_place = || {
+            let current = self.live_owned_display(connection, req.display_id)?;
+            if current.bounds != managed.bounds
+                || self.resolve_display_window(&current, req.window_id)? != win
+                || self.check_target_policy(win.pid)?.blocks_background()
+            {
+                return Err(CoreError::failed("the window changed during the read"));
+            }
+            Ok(())
+        };
+        let uia_read = match uia_read {
+            Ok(read) => Some(read),
+            Err(
+                UiaError::WindowUnavailable(_) | UiaError::Unresponsive | UiaError::Platform(_),
+            ) if req.root.is_none() => {
+                in_place()?;
+                if req.image == Some(false) {
+                    return Err(CoreError {
+                        code: "tree_unavailable",
+                        ..CoreError::failed("the window did not answer UI Automation")
+                    });
+                }
+                None
+            }
+            Err(error) => return Err(map_uia_error(error)),
+        };
+        if req.image != Some(false)
+            && let Ok(frame) = self.backend.capture_display(managed.bounds)
+            && let Some((cx, cy, cw, ch)) =
+                crop_window_in_display(managed.bounds, win.bounds, frame.width, frame.height)
+            && let Ok(cropped) = frame.crop(cx, cy, cw, ch)
+            && let Ok(png) = cropped.encode_png()
+        {
+            let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
+            out.insert("width".into(), json!(cropped.width));
+            out.insert("height".into(), json!(cropped.height));
+            out.insert("mimeType".into(), json!("image/png"));
+            out.insert("data".into(), json!(encoded));
+        }
+
+        let Some(uia_read) = uia_read else {
+            if !out.contains_key("data") {
+                return Err(CoreError::failed(
+                    "neither UI Automation nor capture returned a window",
+                ));
+            }
+            // Windows can move the display before the capture finds its monitor.
+            in_place()?;
+            out.insert(
+                "treeError".into(),
+                json!("the window did not answer UI Automation"),
+            );
+            return Ok(out);
         };
         let snapshot = {
             let mut tables = self.elements.lock();
@@ -352,18 +417,6 @@ impl WindowsCore {
             numbers.ids.saw(&shown, Some(&win.title), epoch);
             snapshot
         };
-
-        let mut out = Map::new();
-        out.insert(
-            "window".into(),
-            json!({
-                "windowId": win.hwnd,
-                "pid": win.pid,
-                "title": win.title,
-                "className": win.class_name,
-                "bounds": win.bounds,
-            }),
-        );
         out.insert("tree".into(), json!(snapshot.tree));
         out.insert("elements".into(), json!(snapshot.elements.len()));
         out.insert(
@@ -378,21 +431,6 @@ impl WindowsCore {
         if let Some(root) = req.root {
             out.insert("root".into(), json!(root));
         }
-
-        if req.image != Some(false)
-            && let Ok(frame) = self.backend.capture_display(managed.bounds)
-            && let Some((cx, cy, cw, ch)) =
-                crop_window_in_display(managed.bounds, win.bounds, frame.width, frame.height)
-            && let Ok(cropped) = frame.crop(cx, cy, cw, ch)
-            && let Ok(png) = cropped.encode_png()
-        {
-            let encoded = base64::engine::general_purpose::STANDARD.encode(&png);
-            out.insert("width".into(), json!(cropped.width));
-            out.insert("height".into(), json!(cropped.height));
-            out.insert("mimeType".into(), json!("image/png"));
-            out.insert("data".into(), json!(encoded));
-        }
-
         Ok(out)
     }
 

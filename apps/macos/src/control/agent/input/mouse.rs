@@ -3,17 +3,16 @@
 use super::super::displays::lifetime::input_display;
 use super::super::queue::gestures::{queued_drag, real_click_button};
 use super::super::user_display::{
-    DisplayBinding, display_binding, hit_user_display_at, live_user_display_guard,
-    queued_direct_input,
+    DisplayBinding, direct_point, display_binding, queued_direct_input,
 };
 use super::super::{Args, reply};
 use super::drag_route::{modifier_bits, pipe_drag, unmapped, web_route};
 use super::keyboard::{app_busy, busy_error, forwarder_stopped};
 use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, pointer_point, popup_closed};
 use super::{
-    Arm, GRAB, HOLDS, check_pointer_bounds, drag_to, ensure_still_acting, global_in, going_out,
-    guard_agent_point, live_generation, note_sent, outside_menu_bar, show_pointer, stopped_input,
-    title_bar_for,
+    Acted, GRAB, HOLDS, check_pointer_bounds, drag_to, ensure_still_acting, finished, global_in,
+    going_out, guard_agent_point, live_generation, note_sent, outside_menu_bar, show_pointer,
+    stopped_input, title_bar_for,
 };
 use crate::control::server::{ControlError, Reply};
 use crate::control::{off, shared_app};
@@ -22,7 +21,6 @@ use crate::mac::devtools::Route;
 use crate::mac::input::{Button, PrepareError, Sent};
 use crate::mac::{ax, cg, devtools, windows};
 use crate::numbers;
-use agent_screen_model::real_click;
 use gpui::{AsyncApp, Entity};
 use serde_json::json;
 
@@ -33,7 +31,7 @@ pub(in crate::control::agent) async fn drag_action(
     connection: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let id = input_display(core, p, cx).await?;
     let super::super::wire::DragParams {
         from: (from_x, from_y),
@@ -67,12 +65,10 @@ pub(in crate::control::agent) async fn drag_action(
     // is aimed at one: no route presses anything else (#348).
     let aim = aimed_popup(p);
     if real_input {
-        return Ok(Arm::Early(
-            call.queue("Requested real-input retry", aim, cx).await,
-        ));
+        return Ok(call.queue("Requested real-input retry", aim, cx).await);
     }
-    if let Some(arm) = call.routed(aim, cx).await? {
-        return Ok(arm);
+    if let Some(answer) = call.routed(aim, cx).await? {
+        return Ok(answer);
     }
     call.post(aim, cx).await
 }
@@ -142,11 +138,7 @@ impl DragCall<'_> {
         .await
     }
 
-    async fn on_user_display(
-        &self,
-        binding: &DisplayBinding,
-        cx: &mut AsyncApp,
-    ) -> Result<Arm, ControlError> {
+    async fn on_user_display(&self, binding: &DisplayBinding, cx: &mut AsyncApp) -> Acted {
         let (core, id, p, from, to, modifiers) = (
             self.core,
             self.id,
@@ -155,48 +147,42 @@ impl DragCall<'_> {
             self.to,
             self.modifiers,
         );
-        live_user_display_guard(core, binding, cx)?;
         let button = self.button;
-        let target_pid = hit_user_display_at(from, cx).await?;
+        let (target_pid, (fx, fy)) = direct_point(core, binding, from, cx).await?;
         // Also reject dragging onto Agent Screen's own UI at enqueue time.
-        let _ = hit_user_display_at(to, cx).await?;
-        let area = cg::display_bounds(id);
-        let (fx, fy) = real_click::display_point(from, area);
-        let (tx, ty) = real_click::display_point(to, area);
+        let (_, (tx, ty)) = direct_point(core, binding, to, cx).await?;
         let button_tag = match button {
             Button::Left => "left",
             Button::Right => "right",
             Button::Middle => "middle",
         };
-        Ok(Arm::Early(
-            queued_direct_input(
-                core,
-                self.connection,
-                binding,
-                p,
-                format!(
-                    "direct-drag:{id}:{fx}:{fy}:{tx}:{ty}:{button_tag}:{}",
-                    modifier_bits(modifiers)
-                ),
-                format!("Drag from ({fx}, {fy}) to ({tx}, {ty}) on the user's screen"),
-                target_pid,
-                agent_screen_model::input_queue::DirectAction::Drag {
-                    from,
-                    to,
-                    button: real_click_button(button),
-                    flags: crate::mac::input::flags(modifiers).0,
-                },
-                cx,
-            )
-            .await,
-        ))
+        Ok(queued_direct_input(
+            core,
+            self.connection,
+            binding,
+            p,
+            format!(
+                "direct-drag:{id}:{fx}:{fy}:{tx}:{ty}:{button_tag}:{}",
+                modifier_bits(modifiers)
+            ),
+            format!("Drag from ({fx}, {fy}) to ({tx}, {ty}) on the user's screen"),
+            target_pid,
+            agent_screen_model::input_queue::DirectAction::Drag {
+                from,
+                to,
+                button: real_click_button(button),
+                flags: crate::mac::input::flags(modifiers).0,
+            },
+            cx,
+        )
+        .await)
     }
 
     async fn routed(
         &self,
         aim: Option<Aimed>,
         cx: &mut AsyncApp,
-    ) -> Result<Option<Arm>, ControlError> {
+    ) -> Result<Option<Reply>, ControlError> {
         let (core, id, p, from, to, modifiers) = (
             self.core,
             self.id,
@@ -215,9 +201,9 @@ impl DragCall<'_> {
                     "the app would not let its window move",
                 ));
             }
-            return Ok(Some(Arm::Early(reply(
+            return Ok(Some(reply(
                 json!({ "movedWindow": true, "route": "placement" }),
-            ))));
+            )));
         }
         // A drag from one window to another needs a system drag
         // session, which follows only the real pointer: posted, it
@@ -230,7 +216,7 @@ impl DragCall<'_> {
         .await;
         if agent_screen_model::real_drag::between_windows(ends.0, ends.1) {
             let why = agent_screen_model::real_drag::BETWEEN_WINDOWS;
-            return Ok(Some(Arm::Early(self.queue(why, aim, cx).await)));
+            return Ok(Some(self.queue(why, aim, cx).await));
         }
         // A web page takes a drag through the app's DevTools pipe, or
         // not at all (#37, ADR 0010).
@@ -241,7 +227,7 @@ impl DragCall<'_> {
                 let _going = going_out(core, id, navigates, cx);
                 let dragged = pipe_drag(core, id, page, from, to, modifiers, cx).await;
                 note_sent(core, id, &dragged, Some(numbers::Sent::Navigate), None, cx);
-                return Ok(Some(Arm::Early(dragged)));
+                return Ok(Some(dragged));
             }
             Route::Refused(app) => Some(app),
             Route::Unmapped(why) => return Err(unmapped(&why)),
@@ -271,17 +257,17 @@ impl DragCall<'_> {
             let changed = changed.map_err(ControlError::failed)?;
             if changed {
                 show_pointer(core, id, to, false, cx);
-                return Ok(Some(Arm::Early(reply(json!({ "route": "accessibility" })))));
+                return Ok(Some(reply(json!({ "route": "accessibility" }))));
             }
         }
         if let Some(app) = refused {
             let why = devtools::refused_message(&app);
-            return Ok(Some(Arm::Early(self.queue(&why, aim, cx).await)));
+            return Ok(Some(self.queue(&why, aim, cx).await));
         }
         Ok(None)
     }
 
-    async fn post(&self, aim: Option<Aimed>, cx: &mut AsyncApp) -> Result<Arm, ControlError> {
+    async fn post(&self, aim: Option<Aimed>, cx: &mut AsyncApp) -> Acted {
         let (core, id, p, from, to, modifiers) = (
             self.core,
             self.id,
@@ -329,7 +315,7 @@ impl DragCall<'_> {
                 crate::num::round_i64(fy)
             )));
         }
-        Ok(Arm::Finish(Ok(json!({ "route": "posted" }))))
+        Ok(finished(id, Ok(json!({ "route": "posted" }))))
     }
 }
 
@@ -339,7 +325,7 @@ pub(in crate::control::agent) async fn mouse_button_action(
     down: bool,
     p: &Args<'_>,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let id = input_display(core, p, cx).await?;
     let super::super::wire::MouseButtonParams {
         point: asked_point,
@@ -372,14 +358,12 @@ pub(in crate::control::agent) async fn mouse_button_action(
         show_pointer(core, id, point, true, cx);
         let window = grab.target.window_id;
         GRAB.with(|g| g.borrow_mut().insert(id, grab));
-        return Ok(Arm::Early(reply(json!({ "windowId": window }))));
+        return Ok(reply(json!({ "windowId": window })));
     }
     if !down && let Some(grab) = grabbed {
         show_pointer(core, id, point, false, cx);
         drag_to(grab, point, cx).await;
-        return Ok(Arm::Early(reply(
-            json!({ "windowId": grab.target.window_id }),
-        )));
+        return Ok(reply(json!({ "windowId": grab.target.window_id })));
     }
     if down {
         ensure_still_acting(core, id, generation, "before the press started", cx)?;
@@ -394,19 +378,17 @@ pub(in crate::control::agent) async fn mouse_button_action(
         }
     }
     if down && real_input {
-        return Ok(Arm::Early(
-            queued_drag(
-                core,
-                connection,
-                id,
-                (point, None),
-                modifiers,
-                "Requested real-input press",
-                aimed,
-                cx,
-            )
-            .await,
-        ));
+        return Ok(queued_drag(
+            core,
+            connection,
+            id,
+            (point, None),
+            modifiers,
+            "Requested real-input press",
+            aimed,
+            cx,
+        )
+        .await);
     }
     if down {
         let press = PipePress {
@@ -419,8 +401,8 @@ pub(in crate::control::agent) async fn mouse_button_action(
             generation,
             aim,
         };
-        if let Some(arm) = press.route(cx).await? {
-            return Ok(arm);
+        if let Some(answer) = press.route(cx).await? {
+            return Ok(answer);
         }
     }
     let forwarder = show_pointer(core, id, point, down, cx);
@@ -441,16 +423,21 @@ pub(in crate::control::agent) async fn mouse_button_action(
     {
         return Err(core.read_with(cx, |c, _| busy_error(c, busy)));
     }
-    Ok(Arm::Finish(match hit {
-        Some(window) => Ok(json!({ "windowId": window.window_id })),
-        None if down && forwarder_stopped(core, id, cx) => Err(ControlError::takeover(format!(
-            "the user took over display {id}, so the press was not sent. Call wait_for_control to wait until they hand it back."
-        ))),
-        None if down => Err(ControlError::not_found(
-            "nothing under the pointer to press on",
-        )),
-        None => Err(ControlError::invalid("the left button is not down")),
-    }))
+    Ok(finished(
+        id,
+        match hit {
+            Some(window) => Ok(json!({ "windowId": window.window_id })),
+            None if down && forwarder_stopped(core, id, cx) => {
+                Err(ControlError::takeover(format!(
+                    "the user took over display {id}, so the press was not sent. Call wait_for_control to wait until they hand it back."
+                )))
+            }
+            None if down => Err(ControlError::not_found(
+                "nothing under the pointer to press on",
+            )),
+            None => Err(ControlError::invalid("the left button is not down")),
+        },
+    ))
 }
 
 async fn release_pipe(
@@ -459,7 +446,7 @@ async fn release_pipe(
     point: (f64, f64),
     drag: devtools::Drag,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     show_pointer(core, id, point, false, cx);
     let window = drag.window();
     let what = Some(numbers::Sent::Click(point));
@@ -469,7 +456,7 @@ async fn release_pipe(
         .map_err(|e| ControlError::failed(format!("the release didn't reach the page: {e}")));
     note_sent(core, id, &released, what, Some(window), cx);
     released?;
-    Ok(Arm::Early(reply(json!({ "windowId": window }))))
+    Ok(reply(json!({ "windowId": window })))
 }
 
 struct PipePress<'a> {
@@ -484,7 +471,7 @@ struct PipePress<'a> {
 }
 
 impl PipePress<'_> {
-    async fn route(&self, cx: &mut AsyncApp) -> Result<Option<Arm>, ControlError> {
+    async fn route(&self, cx: &mut AsyncApp) -> Result<Option<Reply>, ControlError> {
         let (core, id, p, point, modifiers, generation, aim) = (
             self.core,
             self.id,
@@ -525,11 +512,11 @@ impl PipePress<'_> {
                     return Err(err);
                 }
                 HOLDS.with(|h| h.borrow_mut().insert(id, drag));
-                return Ok(Some(Arm::Early(reply(json!({ "windowId": window })))));
+                return Ok(Some(reply(json!({ "windowId": window }))));
             }
             Route::Unmapped(why) => return Err(unmapped(&why)),
             Route::Refused(app) => {
-                return Ok(Some(Arm::Early(
+                return Ok(Some(
                     queued_drag(
                         core,
                         self.connection,
@@ -541,7 +528,7 @@ impl PipePress<'_> {
                         cx,
                     )
                     .await,
-                )));
+                ));
             }
             Route::Posted => {}
         }

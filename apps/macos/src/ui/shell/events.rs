@@ -333,7 +333,7 @@ impl Shell {
             (core.park_setting(), core.uc_recommended)
         };
         // An agent changed an App Note (ADR 0037).
-        let notes = crate::app_notes::revision();
+        let notes = crate::state::store().app_notes_revision();
         if notes != self.app_notes_seen {
             self.app_notes_seen = notes;
             self.push_setup(cx);

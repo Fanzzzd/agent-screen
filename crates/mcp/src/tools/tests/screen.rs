@@ -1,10 +1,10 @@
-use super::{args as object, scripted, shot};
+use super::wait_output;
+use super::{args as object, call, first_text, methods, scripted, shot};
 use crate::control::{Control, ControlError, Object};
 use crate::session::Session;
 use crate::tools::args::{decode, duration};
-use crate::tools::computer::computer;
 use crate::tools::displays::use_display;
-use crate::tools::elements::{WindowState, act_on_element, closed_window_text, wait_output};
+use crate::tools::elements::WindowState;
 use crate::tools::schema::computer::ComputerParams;
 use crate::tools::schema::elements::GetWindowStateParams;
 use crate::tools::{Output, run, text, with_turns};
@@ -60,12 +60,15 @@ fn state(before: Option<&str>, tree: &str) -> WindowState {
         snapshot: TreeSnapshot::complete(tree),
         before: before.map(TreeSnapshot::complete),
         image: Some(json!({ "type": "image", "data": "AAAA" })),
-        app_note: None,
     }
 }
 
-fn first_text(content: &[Value]) -> &str {
-    content[0]["text"].as_str().unwrap()
+#[test]
+fn empty_tree_keeps_the_window_picture_and_points_to_display_coordinates() {
+    let content = state(None, "").content(None);
+    assert!(first_text(&content).contains("computer(screenshot)"));
+    assert!(!first_text(&content).contains("at (x,y)"));
+    assert_eq!(content[1]["type"], "image");
 }
 
 #[test]
@@ -95,17 +98,14 @@ fn act_on_element_changes_list_only_what_moved() {
 
 #[test]
 fn wait_output_names_what_fired_and_lists_changes() {
-    let reply = |v: Value| v.as_object().unwrap().clone();
     let fired = wait_output(
-        3,
-        5,
         None,
-        &reply(json!({
+        json!({
             "outcome": "fired", "fired": ["appeared", "disappeared"],
             "matched": ["[9] statictext value=\"Delivered\"", "[7] statictext value=\"Sending\""],
             "changes": "+ [9] statictext value=\"Delivered\"\n- [7] statictext value=\"Sending\"",
             "baselineFromAgent": true, "waitedSeconds": 1.6
-        })),
+        }),
     );
     assert!(
         fired.starts_with("appeared and disappeared after 1.6 s in window 5."),
@@ -120,12 +120,8 @@ fn wait_output_names_what_fired_and_lists_changes() {
     );
     assert!(!fired.contains("operating"), "{fired}");
     let mine = wait_output(
-        3,
-        5,
         Some(4),
-        &reply(
-            json!({ "outcome": "fired", "fired": ["changed"], "changes": "~ [6] row", "takeover": true, "waitedSeconds": 0.5 }),
-        ),
+        json!({ "outcome": "fired", "fired": ["changed"], "changes": "~ [6] row", "takeover": true, "waitedSeconds": 0.5 }),
     );
     assert!(
         mine.starts_with("changed after 0.5 s in window 5, subtree [4]."),
@@ -139,26 +135,17 @@ fn wait_output_names_what_fired_and_lists_changes() {
 
 #[test]
 fn wait_output_summarizes_a_timeout_and_says_why_nothing_could_fire() {
-    let reply = |v: Value| v.as_object().unwrap().clone();
     let quiet = wait_output(
-        3,
-        5,
         None,
-        &reply(
-            json!({ "outcome": "timedOut", "elements": 12, "baselineFromAgent": false, "waitedSeconds": 2.0 }),
-        ),
+        json!({ "outcome": "timedOut", "elements": 12, "baselineFromAgent": false, "waitedSeconds": 2.0 }),
     );
     assert!(
         !quiet.contains("budget") && !quiet.contains("max_depth"),
         "{quiet}"
     );
     let cut = wait_output(
-        3,
-        5,
         None,
-        &reply(
-            json!({ "outcome": "fired", "fired": ["appeared"], "changes": "+ [500] row", "truncated": true, "depthLimited": true }),
-        ),
+        json!({ "outcome": "fired", "fired": ["appeared"], "changes": "+ [500] row", "truncated": true, "depthLimited": true }),
     );
     assert!(
         cut.contains("budget of 400 elements") && cut.contains("pass root"),
@@ -178,12 +165,8 @@ fn wait_output_summarizes_a_timeout_and_says_why_nothing_could_fire() {
         .collect::<Vec<_>>()
         .join("\n");
     let busy = wait_output(
-        3,
-        5,
         None,
-        &reply(
-            json!({ "outcome": "timedOut", "elements": 40, "changes": many, "disappearsAbsent": true, "waitedSeconds": 30.0 }),
-        ),
+        json!({ "outcome": "timedOut", "elements": 40, "changes": many, "disappearsAbsent": true, "waitedSeconds": 30.0 }),
     );
     assert!(
         busy.contains("matched no condition") && busy.ends_with("… and 10 more"),
@@ -191,10 +174,8 @@ fn wait_output_summarizes_a_timeout_and_says_why_nothing_could_fire() {
     );
     assert!(busy.contains("nothing could disappear"), "{busy}");
     let silent = wait_output(
-        3,
-        5,
         None,
-        &reply(json!({ "outcome": "timedOut", "elements": null, "unanswered": 4 })),
+        json!({ "outcome": "timedOut", "elements": null, "unanswered": 4 }),
     );
     assert!(silent.contains("answered no read"), "{silent}");
     for (outcome, start) in [
@@ -209,18 +190,16 @@ fn wait_output_summarizes_a_timeout_and_says_why_nothing_could_fire() {
         (json!({ "outcome": "rootGone" }), "root_gone"),
         (json!({ "outcome": "displayEnded" }), "display_ended"),
     ] {
-        assert!(wait_output(3, 5, None, &reply(outcome)).starts_with(start));
+        assert!(wait_output(None, outcome).starts_with(start));
     }
     // An app that says why: the agent reads its words.
     let why = wait_output(
-        3,
-        5,
         None,
-        &reply(json!({
+        json!({
             "outcome": "displayEnded",
             "endedReason": "end_display",
             "endedMessage": "display 3 has ended: this session ended it with end_display. Call create_display for a new one",
-        })),
+        }),
     );
     assert!(
         why.starts_with("display_ended after 0 s: display 3 has ended: this session ended it"),
@@ -228,27 +207,15 @@ fn wait_output_summarizes_a_timeout_and_says_why_nothing_could_fire() {
     );
     // A window out of sight is never called closed, and the agent is
     // told how place_window brings it back (#413).
-    let space = wait_output(
-        3,
-        5,
-        None,
-        &reply(json!({ "outcome": "windowOnOtherSpace" })),
-    );
+    let space = wait_output(None, json!({ "outcome": "windowOnOtherSpace" }));
     assert!(
         space.contains("still open") && space.contains("doesn't switch Spaces"),
         "{space}"
     );
     assert!(!space.contains("closed"), "{space}");
-    let hidden = wait_output(3, 5, None, &reply(json!({ "outcome": "windowHidden" })));
+    let hidden = wait_output(None, json!({ "outcome": "windowHidden" }));
     assert!(hidden.contains("place_window with window_id"), "{hidden}");
     assert!(!hidden.contains("Ask the user"), "{hidden}");
-}
-
-#[test]
-fn a_closed_window_answer_names_the_window() {
-    let list = json!({ "windows": [] });
-    let text = closed_window_text(5, list.as_object().unwrap(), json!({}).as_object().unwrap());
-    assert!(text.contains("closed window 5"), "{text}");
 }
 
 #[test]
@@ -373,8 +340,11 @@ fn click_args(extra: Value) -> Object {
     args
 }
 
-fn only_text(content: &[Value]) -> String {
-    content[0]["text"].as_str().unwrap().to_string()
+async fn pointer_reply(control: &Control, options: Value) -> String {
+    let Ok(Output::Content(content)) = call("computer", &click_args(options), control).await else {
+        panic!("not content");
+    };
+    first_text(&content).to_owned()
 }
 
 #[tokio::test]
@@ -387,16 +357,7 @@ async fn mouse_move_on_empty_space_keeps_the_strayed_window_hint() {
             Ok(json!({ "strayed": [{ "app": "TextEdit", "windowId": 12 }] })),
         ),
     ]);
-    let args = click_args(json!({ "action": "mouse_move" }));
-    let out = computer(
-        decode(&args).unwrap(),
-        None,
-        &control,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let said = only_text(&out);
+    let said = pointer_reply(&control, json!({ "action": "mouse_move" })).await;
     assert!(said.contains(note), "{said}");
     assert!(said.contains("call place_window with that id"), "{said}");
     assert!(!said.contains("Input route:"), "{said}");
@@ -410,15 +371,7 @@ async fn a_click_whose_screenshot_fails_reports_that_it_ran() {
         ("click", Ok(json!({ "route": "background" }))),
         ("screenshot", Err("display 7 ended")),
     ]);
-    let out = computer(
-        decode(&click_args(json!({}))).unwrap(),
-        None,
-        &control,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let said = only_text(&out);
+    let said = pointer_reply(&control, json!({})).await;
     assert!(said.contains("action ran"), "{said}");
     assert!(
         said.contains("screenshot failed: display 7 ended"),
@@ -433,16 +386,7 @@ async fn a_click_whose_settle_fails_reports_that_it_ran() {
         ("click", Ok(json!({}))),
         ("settle", Err("display 7 ended")),
     ]);
-    let args = click_args(json!({ "screenshot": false }));
-    let out = computer(
-        decode(&args).unwrap(),
-        None,
-        &control,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let said = only_text(&out);
+    let said = pointer_reply(&control, json!({ "screenshot": false })).await;
     assert!(said.contains("action ran"), "{said}");
     assert!(said.contains("settle failed: display 7 ended"), "{said}");
 }
@@ -473,14 +417,7 @@ async fn a_bad_screenshot_argument_fails_before_the_click() {
 async fn a_failed_screenshot_action_is_still_an_error() {
     let (control, _) = scripted(vec![("screenshot", Err("capture failed"))]);
     let args = object(json!({ "display_id": 7, "action": "screenshot" }));
-    let error = computer(
-        decode(&args).unwrap(),
-        None,
-        &control,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap_err();
+    let error = call("computer", &args, &control).await.err().unwrap();
     assert!(
         error.message.contains("capture failed"),
         "{}",
@@ -488,12 +425,9 @@ async fn a_failed_screenshot_action_is_still_an_error() {
     );
 }
 
-fn press_args() -> Object {
-    object(json!({ "display_id": 7, "window_id": 3, "element": 5, "action": "press" }))
-}
-
-fn content_text(output: Output) -> String {
-    let Output::Content(content) = output else {
+async fn press(control: &Control) -> String {
+    let args = object(json!({ "display_id": 7, "window_id": 3, "element": 5, "action": "press" }));
+    let Ok(Output::Content(content)) = call("act_on_element", &args, control).await else {
         panic!("not content");
     };
     content
@@ -509,15 +443,7 @@ async fn an_element_action_whose_settle_fails_reports_that_it_ran() {
         ("elementAction", Ok(json!({ "note": "pressed it" }))),
         ("settle", Err("display 7 ended")),
     ]);
-    let out = act_on_element(
-        decode(&press_args()).unwrap(),
-        None,
-        &control,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let said = content_text(out);
+    let said = press(&control).await;
     assert!(said.contains("pressed it"), "{said}");
     assert!(said.contains("action ran"), "{said}");
     assert!(said.contains("display 7 ended"), "{said}");
@@ -530,15 +456,7 @@ async fn an_element_action_whose_state_read_fails_reports_that_it_ran() {
         ("settle", Ok(json!({}))),
         ("windowState", Err("capture_failed|capture failed")),
     ]);
-    let out = act_on_element(
-        decode(&press_args()).unwrap(),
-        None,
-        &control,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let said = content_text(out);
+    let said = press(&control).await;
     assert!(said.contains("action ran"), "{said}");
     assert!(said.contains("capture failed"), "{said}");
 }
@@ -551,17 +469,9 @@ async fn a_closed_window_action_keeps_its_note_when_list_windows_fails() {
         ("windowState", Err("not_found|window 3 is gone")),
         ("listWindows", Err("display 7 ended")),
     ]);
-    let out = act_on_element(
-        decode(&press_args()).unwrap(),
-        None,
-        &control,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let said = content_text(out);
+    let said = press(&control).await;
     assert!(said.contains("closed dialog"), "{said}");
-    assert!(said.contains("closed window 3"), "{said}");
+    assert!(!said.contains("closed window"), "{said}");
     assert!(said.contains("display 7 ended"), "{said}");
     assert!(said.contains("Do not repeat"), "{said}");
 }
@@ -581,17 +491,9 @@ async fn a_closed_window_action_keeps_list_and_note_when_screenshot_fails() {
         ),
         ("screenshot", Err("capture timed out")),
     ]);
-    let out = act_on_element(
-        decode(&press_args()).unwrap(),
-        None,
-        &control,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap();
-    let said = content_text(out);
+    let said = press(&control).await;
     assert!(said.contains("saved and closed"), "{said}");
-    assert!(said.contains("closed window 3"), "{said}");
+    assert!(said.contains("Window 3 is no longer listed"), "{said}");
     assert!(said.contains("Safari"), "{said}");
     assert!(said.contains("12"), "{said}");
     assert!(said.contains("capture timed out"), "{said}");
@@ -646,50 +548,24 @@ async fn computer_rejects_window_id_instead_of_releasing_whole_display() {
         )
         .await;
         assert!(ok.is_ok(), "{:?}", ok.err());
-        assert_eq!(*called.lock(), ["screenshot", "setDisposition"]);
+        assert_eq!(methods(&called), ["screenshot", "setDisposition"]);
     }
 }
 
 #[tokio::test]
 async fn use_display_and_act_on_element_forward_intent_fields() {
-    use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let received = std::sync::Arc::new(parking_lot::Mutex::new(Vec::<(String, Value)>::new()));
-    let seen = received.clone();
-    let link = crate::control::AppLink::InProcess(std::sync::Arc::new(move || {
-        let (host_writes, app_reads) = tokio::io::duplex(1 << 16);
-        let (mut app_writes, host_reads) = tokio::io::duplex(1 << 16);
-        let seen = seen.clone();
-        tokio::spawn(async move {
-            let mut lines = BufReader::new(app_reads).lines();
-            while let Ok(Some(line)) = lines.next_line().await {
-                let request: Value = serde_json::from_str(&line).unwrap();
-                let method = request["method"].as_str().unwrap().to_string();
-                let result = match method.as_str() {
-                    "useDisplay" => {
-                        seen.lock().push((method, request["params"].clone()));
-                        json!({ "displayId": 1, "displayKind": "user", "name": "Main", "isMain": true, "width": 1440, "height": 900, "scale": 2.0, "reused": false, "screens": [] })
-                    }
-                    "elementAction" => {
-                        seen.lock().push((method, request["params"].clone()));
-                        json!({})
-                    }
-                    _ => json!({}),
-                };
-                let mut out =
-                    serde_json::to_string(&json!({ "id": request["id"], "result": result }))
-                        .unwrap();
-                out.push('\n');
-                if app_writes.write_all(out.as_bytes()).await.is_err() {
-                    break;
-                }
-            }
-        });
+    let (control, received) = scripted(vec![
         (
-            Box::new(host_reads) as crate::endpoint::Reader,
-            Box::new(host_writes) as crate::endpoint::Writer,
-        )
-    }));
-    let control = Control::new(link, std::sync::Arc::default());
+            "useDisplay",
+            Ok(json!({
+                "displayId": 1, "displayKind": "user", "name": "Main", "isMain": true,
+                "width": 1440, "height": 900, "scale": 2.0, "reused": false, "screens": []
+            })),
+        ),
+        ("elementAction", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        ("setDisposition", Ok(json!({}))),
+    ]);
     let session = Session {
         key: "s1".into(),
         client: "Codex".into(),

@@ -20,7 +20,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/logger/**", &[]),
     ("apps/macos/src/num.rs", &[]),
     ("apps/macos/src/state.rs", &[Settings, Autonomy, Displays]),
-    ("apps/macos/src/app_notes.rs", &[Settings, Elements]),
+    ("crates/store/src/app_notes.rs", &[Settings, Elements]),
     ("apps/macos/src/control/app_notes.rs", &[Settings, Elements]),
     ("apps/macos/src/mac/keychain.rs", &[Settings, Autonomy]),
     (
@@ -392,6 +392,8 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         &[Viewer, Peek, Recording, InputQueue],
     ),
     ("crates/model/src/cursor_guard.rs", &[Displays, InputQueue]),
+    // Every control method: every script drives them.
+    ("crates/model/src/control_method.rs", &[]),
     // Which debug methods each build answers: every script drives them.
     ("crates/model/src/debug_gate.rs", &[]),
     ("crates/model/src/devtools.rs", &[Browser]),

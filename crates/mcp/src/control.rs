@@ -15,13 +15,15 @@
 
 mod error;
 mod launch;
+mod trees;
 
 pub use error::{AbortOnDrop, Abortable, ControlError, ErrorCode};
+
+pub(crate) use trees::SeenTree;
 
 use crate::endpoint::{self, Reader, Writer};
 use crate::ledger::Ledger;
 use crate::protocol::ControlMethod;
-use agent_screen_model::tree::{Scope, TreeBaselines, TreeSnapshot};
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -114,9 +116,7 @@ pub struct Control {
     /// The displays sessions made here and the apps they started, for a
     /// display that ended when the app quit.
     ledger: Arc<Ledger>,
-    /// The last element tree snapshot each window sent, by display, window and
-    /// read scope, for `act_on_element`'s changes and `wait_for_change`.
-    trees: parking_lot::Mutex<TreeBaselines>,
+    trees: parking_lot::Mutex<trees::Trees>,
     /// The App Notes each session was shown (ADR 0037).
     notes_seen: crate::session::NotesSeen,
     /// Cancels background tasks owned by this `Control` when dropped.
@@ -293,33 +293,6 @@ impl Control {
         &self.notes_seen
     }
 
-    /// Record a window's latest tree snapshot and return the baseline to diff
-    /// against. Truncated snapshots never overwrite a complete baseline.
-    pub fn record_tree(
-        &self,
-        display: i64,
-        window: i64,
-        scope: Scope,
-        snapshot: TreeSnapshot,
-    ) -> Option<TreeSnapshot> {
-        self.trees.lock().record(display, window, scope, snapshot)
-    }
-
-    /// A window's latest stored tree snapshot in a scope.
-    pub fn last_tree(&self, display: i64, window: i64, scope: Scope) -> Option<TreeSnapshot> {
-        self.trees.lock().get(display, window, scope).cloned()
-    }
-
-    /// Drop every cached tree baseline for a window that closed or left.
-    pub fn invalidate_window_trees(&self, display: i64, window: i64) {
-        self.trees.lock().invalidate_window(display, window);
-    }
-
-    /// Drop every cached tree baseline for a display that ended.
-    pub fn invalidate_display_trees(&self, display: i64) {
-        self.trees.lock().invalidate_display(display);
-    }
-
     /// Invoke a production control method with a typed serializable request.
     pub async fn call<R: Serialize>(
         &self,
@@ -408,6 +381,7 @@ impl Control {
             let mut slot = self.connection.lock().await;
             if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &connection)) {
                 *slot = None;
+                self.forget_trees();
             }
         }
         match outcome? {
@@ -632,6 +606,9 @@ impl Control {
             return Ok(connection.clone());
         }
         let (reader, writer) = self.link.connect(start).await?;
+        if slot.is_some() {
+            self.forget_trees();
+        }
         self.ledger.connected();
         let connection = attach(reader, writer);
         self.send_greeting(&connection).await;

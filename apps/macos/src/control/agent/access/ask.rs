@@ -7,7 +7,7 @@ use super::current_window::{
 use super::handover::hand_over;
 use super::mode_grant::after_mode_grant;
 use super::request::card_note;
-use super::transfer::transfer_window_with_seq;
+use super::transfer::Transfer;
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
@@ -92,19 +92,20 @@ async fn after_hand_over(
     }
     let result = match held::decide_after_hand_over(state, named) {
         held::HandOverAction::AlreadyHere => Ok(Asked::Done(Map::new())),
-        held::HandOverAction::Transfer(now) => transfer_window_with_seq(
+        held::HandOverAction::Transfer(now) => Transfer {
             core,
-            now.display,
-            &now.label,
-            id,
-            initial,
+            from: now.display,
+            label: &now.label,
+            to: id,
+            to_initial: initial,
             target,
             app,
-            window_turn::Why::User,
-            None,
-            Some(seq),
-            cx,
-        )
+            why: window_turn::Why::User,
+            due: None,
+            request_seq: Some(seq),
+            auto_review: false,
+        }
+        .run(cx)
         .await
         .map(Asked::Done),
         held::HandOverAction::AskAgain(now) => Ok(Asked::Again(now)),

@@ -14,8 +14,7 @@ use self::mouse::click_action;
 use self::popups::Aimed;
 use super::displays::lifetime::{display, input_display};
 use super::user_display::{
-    display_binding, display_size, hit_user_display_at, live_user_display_guard,
-    queued_direct_input,
+    direct_point, display_binding, display_size, live_user_display_guard, queued_direct_input,
 };
 use super::{Args, reply};
 use crate::control::off;
@@ -26,22 +25,12 @@ use crate::mac::windows::Grab;
 use crate::mac::{cg, devtools};
 use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowId, WindowTarget, shot_scale};
 use crate::numbers::{Delivery, Sent};
-use agent_screen_model::{held, real_click};
+use agent_screen_model::held;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
 
-/// Outcome of an extracted `handle_one` arm: preserves the exact control flow
-/// of inline arms with respect to `handle_one`'s trailing `agent_acted` refresh
-/// (ADR 0007).
-pub(super) enum Arm {
-    /// Arm completed via its tail expression; `handle_one` refreshes
-    /// `agent_acted` before encoding the reply.
-    Finish(Result<Value, ControlError>),
-    /// Arm returned early (`return reply(...)`, `queued_click`, `queued_drag`,
-    /// `pipe_drag`, `through_input_method`, `shared_app::...`); `handle_one`
-    /// returns directly and skips the trailing `agent_acted` refresh.
-    Early(Reply),
-}
+/// What an input action came to. Its own error is one from before any input.
+pub(super) type Acted = Result<Reply, ControlError>;
 
 pub(in crate::control) use crate::mac::input::RunStop;
 
@@ -59,31 +48,19 @@ pub(in crate::control) async fn replay(
 ) -> Reply {
     use agent_screen_model::input_queue::FrontMethod;
     let stop = Some(stop);
-    let acted = super::wire::opt_display_id(p);
-    let refresh = || {
-        if let Some(id) = acted {
-            crate::mac::catch::agent_acted(id);
-        }
-    };
-    // An action that ends without an `Arm` ended before its input, unless
-    // its error says otherwise.
-    let arm = match method {
+    let acted = match method {
         // Boxed: a click with real_input waits in the Input Queue too.
         FrontMethod::Click => Box::pin(click_action(core, connection, p, named, stop, cx)).await,
         FrontMethod::Type => Box::pin(type_action(core, connection, p, stop, cx)).await,
         FrontMethod::Key => Box::pin(key_action(core, connection, p, stop, cx)).await,
     };
-    finish_arm(arm.map_err(ControlError::before_input), refresh)
+    acted.map_err(ControlError::before_input)?
 }
 
-pub(super) fn finish_arm(arm: Result<Arm, ControlError>, on_finish: impl FnOnce()) -> Reply {
-    match arm? {
-        Arm::Finish(result) => {
-            on_finish();
-            result.and_then(reply)
-        }
-        Arm::Early(reply) => reply,
-    }
+/// The reply of input sent to display `id`, which the agent acted on until now.
+pub(super) fn finished(id: DisplayId, result: Result<Value, ControlError>) -> Reply {
+    crate::mac::catch::agent_acted(id);
+    result.and_then(reply)
 }
 
 /// Refuse agent pointer input at `at` on `id` if the visibly topmost window
@@ -353,7 +330,11 @@ fn global_in(
 
 /// A display can move without changing its lifetime. A global point
 /// computed before the release wait then names a different location.
-fn check_pointer_bounds(before: Rect, now: Rect, point: (f64, f64)) -> Result<(), ControlError> {
+pub(super) fn check_pointer_bounds(
+    before: Rect,
+    now: Rect,
+    point: (f64, f64),
+) -> Result<(), ControlError> {
     if before != now || !now.contains(point) {
         return Err(ControlError::failed(
             "the display bounds changed or the point left the display. Take a new screenshot before retrying",
@@ -443,37 +424,32 @@ pub(super) async fn move_pointer(
     connection: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let (id, point, bounds) = target_with_bounds(core, p, cx).await?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
-        live_user_display_guard(core, &binding, cx)?;
         let modifiers = super::wire::modifiers(p)?;
-        let target_pid = hit_user_display_at(point, cx).await?;
-        let area = cg::display_bounds(id);
-        let (x, y) = real_click::display_point(point, area);
-        return Ok(Arm::Early(
-            queued_direct_input(
-                core,
-                connection,
-                &binding,
-                p,
-                format!("direct-move:{id}:{x}:{y}:{}", modifier_bits(modifiers)),
-                format!("Move pointer to ({x}, {y}) on the user's screen"),
-                target_pid,
-                agent_screen_model::input_queue::DirectAction::Move {
-                    at: point,
-                    flags: crate::mac::input::flags(modifiers).0,
-                },
-                cx,
-            )
-            .await,
-        ));
+        let (target_pid, (x, y)) = direct_point(core, &binding, point, cx).await?;
+        return Ok(queued_direct_input(
+            core,
+            connection,
+            &binding,
+            p,
+            format!("direct-move:{id}:{x}:{y}:{}", modifier_bits(modifiers)),
+            format!("Move pointer to ({x}, {y}) on the user's screen"),
+            target_pid,
+            agent_screen_model::input_queue::DirectAction::Move {
+                at: point,
+                flags: crate::mac::input::flags(modifiers).0,
+            },
+            cx,
+        )
+        .await);
     }
     if let Some(grab) = GRAB.with(|g| g.borrow().get(&id).copied()) {
         show_pointer(core, id, point, false, cx);
         drag_to(grab, point, cx).await;
-        return Ok(Arm::Early(reply(json!({}))));
+        return Ok(reply(json!({})));
     }
     if let Some(mut drag) = HOLDS.with(|h| h.borrow_mut().remove(&id)) {
         let generation = live_generation(core, id, cx);
@@ -506,7 +482,7 @@ pub(super) async fn move_pointer(
             return Err(err);
         }
         HOLDS.with(|h| h.borrow_mut().insert(id, drag));
-        return Ok(Arm::Early(reply(json!({}))));
+        return Ok(reply(json!({})));
     }
     let modifiers = super::wire::modifiers(p)?;
     background_move(core, id, point, bounds, modifiers, cx).await
@@ -519,7 +495,7 @@ async fn background_move(
     bounds: Rect,
     modifiers: crate::keychord::Modifiers,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let generation = live_generation(core, id, cx);
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
     let route = forwarder
@@ -546,7 +522,7 @@ async fn background_move(
                 .map_err(|e| {
                     ControlError::failed(format!("the move didn't reach the page: {e}"))
                 })?;
-            return Ok(Arm::Finish(Ok(json!({ "route": "devtools" }))));
+            return Ok(finished(id, Ok(json!({ "route": "devtools" }))));
         }
         Some(Route::Unmapped(why)) => Some(format!(
             "Sent a background move only; could not map the web page under that point ({why}), so hover may follow the system pointer."
@@ -574,7 +550,7 @@ async fn background_move(
         (true, Some(note)) => json!({ "route": "posted", "note": note }),
         (true, None) => json!({}),
     };
-    Ok(Arm::Finish(Ok(result)))
+    Ok(finished(id, Ok(result)))
 }
 
 pub(super) async fn cursor_position(
@@ -671,38 +647,33 @@ pub(super) async fn scroll(
     connection: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let (id, point) = target(core, p, cx).await?;
     let super::wire::ScrollParams { delta, modifiers } = super::wire::scroll_params(p)?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
-        live_user_display_guard(core, &binding, cx)?;
-        let target_pid = hit_user_display_at(point, cx).await?;
-        let area = cg::display_bounds(id);
-        let (x, y) = real_click::display_point(point, area);
-        return Ok(Arm::Early(
-            queued_direct_input(
-                core,
-                connection,
-                &binding,
-                p,
-                format!(
-                    "direct-scroll:{id}:{x}:{y}:{}:{}:{}",
-                    crate::num::round_i64(delta.0),
-                    crate::num::round_i64(delta.1),
-                    modifier_bits(modifiers)
-                ),
-                format!("Scroll at ({x}, {y}) on the user's screen"),
-                target_pid,
-                agent_screen_model::input_queue::DirectAction::Scroll {
-                    at: point,
-                    delta,
-                    flags: crate::mac::input::flags(modifiers).0,
-                },
-                cx,
-            )
-            .await,
-        ));
+        let (target_pid, (x, y)) = direct_point(core, &binding, point, cx).await?;
+        return Ok(queued_direct_input(
+            core,
+            connection,
+            &binding,
+            p,
+            format!(
+                "direct-scroll:{id}:{x}:{y}:{}:{}:{}",
+                crate::num::round_i64(delta.0),
+                crate::num::round_i64(delta.1),
+                modifier_bits(modifiers)
+            ),
+            format!("Scroll at ({x}, {y}) on the user's screen"),
+            target_pid,
+            agent_screen_model::input_queue::DirectAction::Scroll {
+                at: point,
+                delta,
+                flags: crate::mac::input::flags(modifiers).0,
+            },
+            cx,
+        )
+        .await);
     }
     guard_agent_point(core, id, point, cx).await?;
     let forwarder = show_pointer(core, id, point, false, cx);
@@ -716,5 +687,5 @@ pub(super) async fn scroll(
     if let Some(busy) = app_busy(core, &forwarder, cx).await {
         return Err(busy);
     }
-    Ok(Arm::Finish(Ok(json!({}))))
+    Ok(finished(id, Ok(json!({}))))
 }

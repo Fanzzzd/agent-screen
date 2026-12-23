@@ -33,8 +33,7 @@ thread_local! {
     static FAILED: RefCell<HashMap<(u32, DisplayId, u64, u64), Failed>> =
         RefCell::new(HashMap::new());
     /// Active display request sequence owned by a queued `take_turn` waiter so
-    /// the mover enforces supersession inside `transfer_window` and the move
-    /// lane (#414).
+    /// `Transfer` and the move lane enforce supersession (#414).
     static WAIT_SEQ: RefCell<HashMap<(u32, DisplayId, u64, u64), u64>> =
         RefCell::new(HashMap::new());
 }
@@ -382,24 +381,21 @@ pub(in crate::control) async fn user_move(
         Ok(c.displays
             .turn_join(w, held.display, target.pid, &window.app, id, now))
     })?;
-    let moved = match inputs_done(core, held.display, w, cx).await {
-        Ok(()) => {
-            crate::control::agent::transfer_window(
-                core,
-                held.display,
-                &held.label,
-                id,
-                to_initial,
-                target,
-                &window.app,
-                Why::User,
-                None,
-                cx,
-            )
-            .await
-        }
-        Err(e) => Err(e),
-    };
+    let moved = crate::control::agent::Transfer {
+        core,
+        from: held.display,
+        label: &held.label,
+        to: id,
+        to_initial,
+        target,
+        app: &window.app,
+        why: Why::User,
+        due: None,
+        request_seq: None,
+        auto_review: false,
+    }
+    .run(cx)
+    .await;
     core.update(cx, |c, cx| {
         if moved.is_err()
             && to_initial
@@ -640,19 +636,20 @@ async fn move_window(
             ))
         })
         .ok_or_else(|| ControlError::with_code(NOT_DUE, "it has no turn any more"))?;
-    crate::control::agent::transfer_window_with_seq(
+    crate::control::agent::Transfer {
         core,
         from,
-        &label,
+        label: &label,
         to,
         to_initial,
         target,
-        &app,
+        app: &app,
         why,
-        Some(next),
+        due: Some(next),
         request_seq,
-        cx,
-    )
+        auto_review: false,
+    }
+    .run(cx)
     .await
     .map(|_| ())
 }

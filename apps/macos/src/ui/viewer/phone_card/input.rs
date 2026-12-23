@@ -227,7 +227,14 @@ impl Viewer {
 
 /// Send one pointer step to the phone it names.
 fn send_pointer_action(shell: &WeakEntity<Shell>, action: PointerAction<PhoneId>, cx: &mut App) {
-    let (id, input) = match action {
+    let (id, input) = pointer_input(action);
+    tell(shell, cx, move |shell, cx| {
+        shell.phone_direct_input(id, input, cx);
+    });
+}
+
+fn pointer_input(action: PointerAction<PhoneId>) -> (PhoneId, DirectInput) {
+    match action {
         PointerAction::Down {
             target,
             point,
@@ -259,10 +266,7 @@ fn send_pointer_action(shell: &WeakEntity<Shell>, action: PointerAction<PhoneId>
                 click_count,
             },
         ),
-    };
-    tell(shell, cx, move |shell, cx| {
-        shell.phone_direct_input(id, input, cx);
-    });
+    }
 }
 
 /// Map GPUI's trackpad/wheel `TouchPhase` to `ScrollPhase` so downstream
@@ -287,40 +291,7 @@ impl Viewer {
     /// shell can enqueue the `PointerUp` synchronously before stopping streams.
     pub(crate) fn take_phone_touch_lift(&mut self) -> Option<(PhoneId, DirectInput)> {
         self.phone_press = None;
-        self.phone_pointer.cancel().map(|action| match action {
-            PointerAction::Up {
-                target,
-                point,
-                click_count,
-            } => (
-                target,
-                DirectInput::PointerUp {
-                    x: point.0,
-                    y: point.1,
-                    click_count,
-                },
-            ),
-            PointerAction::Down {
-                target,
-                point,
-                click_count,
-            } => (
-                target,
-                DirectInput::PointerUp {
-                    x: point.0,
-                    y: point.1,
-                    click_count,
-                },
-            ),
-            PointerAction::Drag { target, point } => (
-                target,
-                DirectInput::PointerUp {
-                    x: point.0,
-                    y: point.1,
-                    click_count: 1,
-                },
-            ),
-        })
+        self.phone_pointer.cancel().map(pointer_input)
     }
 
     /// Lift a touch held on a phone and drop a half-made gesture, because the

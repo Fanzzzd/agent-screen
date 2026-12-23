@@ -373,7 +373,7 @@ impl Shell {
                 setup.update_channel = update_channel;
                 setup.reports_on = reports_on;
                 setup.transit_on = transit_on;
-                setup.app_notes = crate::app_notes::all();
+                setup.app_notes = crate::state::store().app_notes();
                 setup.temporary = temporary;
                 setup.moving = moving;
                 setup.reset = reset;

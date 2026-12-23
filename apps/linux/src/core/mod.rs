@@ -2,13 +2,10 @@
 //! adoption across restarts, and active `wait_for_change` cancellation tokens.
 
 pub(crate) mod display;
-#[cfg(target_os = "linux")]
 pub(crate) mod ui_api;
-#[cfg(target_os = "linux")]
 pub(crate) mod windows;
 
 use self::display::LinuxDisplay;
-#[cfg(target_os = "linux")]
 use agent_screen_mcp::ledger::Ledger;
 use agent_screen_model::model::{DEFAULT_SIZE, DisplayId, EndReason};
 use parking_lot::Mutex;
@@ -63,9 +60,7 @@ pub(crate) struct EndedDisplay {
 /// Shared daemon state managing every live Linux Agent Display.
 pub(crate) struct Core {
     inner: Mutex<CoreState>,
-    #[cfg(target_os = "linux")]
     persist_lock: Mutex<()>,
-    #[cfg(target_os = "linux")]
     ui_rev: tokio::sync::watch::Sender<u64>,
 }
 
@@ -82,7 +77,6 @@ struct CoreState {
 
 impl Core {
     pub(crate) fn new() -> Arc<Self> {
-        #[cfg(target_os = "linux")]
         let (ui_rev, _) = tokio::sync::watch::channel(0_u64);
         Arc::new(Self {
             inner: Mutex::new(CoreState {
@@ -95,31 +89,26 @@ impl Core {
                 session_create_locks: HashMap::new(),
                 waits: HashMap::new(),
             }),
-            #[cfg(target_os = "linux")]
             persist_lock: Mutex::new(()),
-            #[cfg(target_os = "linux")]
             ui_rev,
         })
     }
 
     /// Put a display a test made in place.
-    #[cfg(all(test, target_os = "linux"))]
+    #[cfg(test)]
     pub(crate) fn show(&self, display: LinuxDisplay) {
         let mut inner = self.inner.lock();
         inner.displays.insert(display.id, Arc::new(display));
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn subscribe_ui(&self) -> tokio::sync::watch::Receiver<u64> {
         self.ui_rev.subscribe()
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn notify_ui(&self) {
         self.ui_rev.send_modify(|rev| *rev = rev.saturating_add(1));
     }
 
-    #[cfg(target_os = "linux")]
     fn session_create_lock(&self, session_key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut state = self.inner.lock();
         state
@@ -134,7 +123,6 @@ impl Core {
 
     /// Re-attach any surviving headless Sway displays found under `$XDG_RUNTIME_DIR`,
     /// binding each to its persisted ownership & profile record verified by Sway PID.
-    #[cfg(target_os = "linux")]
     pub(crate) async fn recover_surviving_displays(&self) {
         let base = crate::state::runtime_dir();
         let saved = crate::state::load_saved_displays();
@@ -161,7 +149,6 @@ impl Core {
 
     /// Persist ownership and profile tokens for all live and verified pending displays
     /// so consecutive daemon crashes before reconnection never lose recovery state.
-    #[cfg(target_os = "linux")]
     pub(crate) fn persist_display_ownership(&self) {
         let _persist_guard = self.persist_lock.lock();
         let mut entries: Vec<crate::state::SavedDisplayMeta> = {
@@ -228,19 +215,15 @@ impl Core {
         for tok in wait_tokens {
             tok.cancel();
         }
-        #[cfg(target_os = "linux")]
         for display in displays_to_release {
             display.input.cancel_all();
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = displays_to_release;
     }
 
     /// Return an existing display for this session, adopt surviving displays
     /// verified against the trusted persistent `ledger`, or start a new headless
     /// Sway compositor. Serialized per session so concurrent `new: false` calls
     /// never race to create duplicate displays.
-    #[cfg(target_os = "linux")]
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors CreateDisplayRequest parameters cleanly"
@@ -317,7 +300,6 @@ impl Core {
         Ok((display, false, false))
     }
 
-    #[cfg(target_os = "linux")]
     fn adopt_surviving(
         &self,
         trusted_orphans: &[(u64, Vec<i64>)],
@@ -413,7 +395,6 @@ impl Core {
             );
             display
         };
-        #[cfg(target_os = "linux")]
         self.persist_display_ownership();
         removed.shutdown();
         Some(removed)
@@ -526,7 +507,6 @@ impl Core {
             }
             list
         };
-        #[cfg(target_os = "linux")]
         self.persist_display_ownership();
         for display in all {
             display.shutdown();

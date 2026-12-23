@@ -2,7 +2,7 @@
 
 use crate::control::agent::Args;
 use crate::control::agent::queue::gestures::submitted_click;
-use crate::control::agent::resolve_queue_intent;
+use crate::control::agent::set_intent;
 use crate::control::agent::user_display::{DisplayBinding, submitted_direct_input};
 use crate::control::agent::wire;
 use crate::control::server::Reply;
@@ -56,17 +56,15 @@ impl Asked<'_> {
     ) -> Option<Reply> {
         let id = binding.id;
         let operation = self.operation(id, binding.kind)?;
-        let (purpose, expect) = wire::turn_intent_arg(p).unwrap_or((None, None));
+        let intent = wire::turn_intent_arg(p).unwrap_or((None, None));
         let (owner, request) = core.update(cx, |c, cx| {
             if !c.displays.is_same_live_display(id, binding.lifetime) {
                 return None;
             }
             let owner = c.input_queue.owner(id, connection).ok()?;
             let request = c.input_queue.join(&owner, &operation)?;
-            if purpose.is_some() || expect.is_some() {
-                let (purpose, expect) = resolve_queue_intent(c, id, purpose.as_deref(), expect);
-                c.input_queue
-                    .set_intent(&owner, request, purpose.as_deref(), expect);
+            if intent != (None, None) {
+                set_intent(c, &owner, request, intent);
             }
             cx.notify();
             Some((owner, request))

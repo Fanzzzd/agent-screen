@@ -1,4 +1,4 @@
-use super::{HeldPopup, InputQueue, Plan};
+use super::{HeldElement, HeldPopup, InputQueue, Plan};
 use crate::input_queue::{GrantEnd, Owner, RequestId, Status, Stop};
 use crate::model::DisplayId;
 use crate::popup_hold::{self, Transient};
@@ -59,7 +59,8 @@ impl InputQueue {
         let plan = self.plans.get(&id).cloned();
         self.follow_grant();
         if let (Some(plan), Some(request)) = (&plan, self.queue.request(id)) {
-            self.ran.push((id, request.owner.display, plan.clone()));
+            self.ran
+                .push((id, request.owner.display, plan.clone().without_element()));
         }
         if plan.is_none() {
             // Not reachable: a request without a plan is never attached.
@@ -363,23 +364,18 @@ impl InputQueue {
                 .is_some_and(|r| r.status == Status::Queued)
         });
         let requests = &self.queue;
-        let retired = &mut self.retired_element_tokens;
-        self.plans.retain(|id, plan| {
-            let req = requests.request(*id);
-            let keep = req.is_some();
-            let terminal = req.is_none_or(|r| r.status.terminal());
-            if terminal {
-                retired.extend(plan.take_element());
+        self.plans.retain(|id, _| requests.request(*id).is_some());
+        self.fronts.retain(|id, _| requests.request(*id).is_some());
+        for ended in requests.requests().filter(|r| r.status.terminal()) {
+            let plan = self.plans.get_mut(&ended.id).and_then(Plan::held);
+            let front = self.fronts.get_mut(&ended.id);
+            for held in plan
+                .into_iter()
+                .chain(front.and_then(|f| f.element.as_mut()))
+            {
+                *held = HeldElement::default();
             }
-            keep
-        });
-        self.fronts.retain(|id, front| {
-            let request = requests.request(*id);
-            if request.is_none_or(|r| r.status.terminal()) {
-                retired.extend(front.element.take());
-            }
-            request.is_some()
-        });
+        }
         self.outcomes
             .retain(|id, _| requests.request(*id).is_some());
         self.previews.retain(|id| {

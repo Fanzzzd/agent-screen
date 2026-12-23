@@ -25,7 +25,9 @@ pub(super) fn build_launch_reply(
             c.displays.get(id).is_some_and(|d| d.started.contains(pid))
         })
     });
-    let app_note = crate::app_notes::reply_value(bundle);
+    let app_note = bundle
+        .and_then(|id| crate::state::store().app_note(id))
+        .map(|n| n.to_json());
     build_launch_reply_value(launched, scale, bundle, app_note, started_pid)
 }
 

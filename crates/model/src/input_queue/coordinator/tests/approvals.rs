@@ -258,7 +258,7 @@ fn direct_user_display_plan_tracks_ended_only_direct() {
             label: "return".into(),
         },
         DirectAction::Element {
-            token: 1,
+            held: HeldElement::new(1_u64),
             window: WindowTarget {
                 pid: 42,
                 window_id: 99,
@@ -310,82 +310,22 @@ fn a_direct_plan_that_needs_allow_runs_only_on_the_users_allow() {
 }
 
 #[test]
-fn rebind_owner_migrates_same_session_and_retires_element_tokens() {
+fn rebind_owner_moves_a_display_only_within_its_session() {
     let mut input = queue();
-    let mut first = owner(1);
-    first.session_key = "shared-session".into();
-    let mut second = owner(2);
-    second.session_key = "shared-session".into();
-    let foreign = owner(3);
-
-    input.register(10, &first);
-    let a = input.owner(10, 1).unwrap();
-    let element_plan = |token| {
-        direct_plan(
-            Some(42),
-            DirectAction::Element {
-                token,
-                window: WindowTarget {
-                    pid: 42,
-                    window_id: 99,
-                },
-                element: 3,
-                action: "press".into(),
-                value: None,
-            },
-            false,
-        )
+    let shared = |connection| {
+        let mut owner = owner(connection);
+        owner.session_key = "shared-session".into();
+        owner
     };
+    input.register(10, &shared(1));
+    let a = input.owner(10, 1).unwrap();
+    let id = submit(&mut input, &a, "press:99:3", "Press button", None);
 
-    // First submit holds token 77; duplicate submit with the same operation
-    // keeps the original plan and immediately retires redundant token 88.
-    let id = submit(
-        &mut input,
-        &a,
-        "press:99:3",
-        "Press button",
-        Some(element_plan(77)),
-    );
-    let dup = submit(
-        &mut input,
-        &a,
-        "press:99:3",
-        "Press button",
-        Some(element_plan(88)),
-    );
-    assert_eq!(dup, id);
-    assert_eq!(input.drain_retired_element_tokens(), vec![88]);
-
-    // A foreign session cannot steal ownership via rebind.
-    assert!(!input.rebind_owner(10, &foreign));
+    assert!(!input.rebind_owner(10, &owner(3)));
     assert!(input.owner(10, 1).is_ok());
 
-    // Rebinding to another connection of the same session succeeds, stops the
-    // previous connection's queued plan, and retires token 77.
-    assert!(input.rebind_owner(10, &second));
+    assert!(input.rebind_owner(10, &shared(2)));
     assert!(input.owner(10, 1).is_err());
-    let b = input.owner(10, 2).expect("new connection owns display");
-    assert_eq!(input.drain_retired_element_tokens(), vec![77]);
-
-    // The new connection can submit fresh element actions, and terminal
-    // states (decline or end_display) retire their tokens immediately.
-    submit(
-        &mut input,
-        &b,
-        "press:99:4",
-        "Press next",
-        Some(element_plan(99)),
-    );
-    input.decline(input.queue.approval());
-    assert_eq!(input.drain_retired_element_tokens(), vec![99]);
-
-    submit(
-        &mut input,
-        &b,
-        "press:99:5",
-        "Press last",
-        Some(element_plan(101)),
-    );
-    input.end_display(10);
-    assert_eq!(input.drain_retired_element_tokens(), vec![101]);
+    assert!(input.owner(10, 2).is_ok());
+    assert!(input.queue.request(id).is_none_or(|r| r.status.terminal()));
 }

@@ -1,4 +1,4 @@
-use super::{EXPIRED_ELEMENT, LoanAuth, check_containment, take_direct_element, unfit};
+use super::{LoanAuth, check_containment, held_element, unfit};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
@@ -114,10 +114,7 @@ pub(super) fn execute_click(
     if !input::aimed_press_reaches(click.aim, click.at) {
         return Outcome::Refused(AIM_GONE);
     }
-    let named = match click.named.map(take_direct_element) {
-        Some(None) => return Outcome::Refused(EXPIRED_ELEMENT),
-        named => named.flatten(),
-    };
+    let named = click.named.as_ref().map(|n| held_element(n).delivering());
     // Looked at last before each step up to the press, whose own effects
     // on the view don't count.
     let element_unfit = || {

@@ -1,4 +1,5 @@
 use super::*;
+use agent_screen_model::tree::{Scope, TreeSnapshot};
 
 /// A call that reaches a connection after its reader ended, and after
 /// the reader answered every waiting call, hears that it closed.
@@ -36,6 +37,62 @@ fn a_call_after_the_connection_ended_does_not_wait_forever() {
             let reply = answered.expect("the call waited for an answer that never comes");
             assert_eq!(reply.unwrap_err().code, "unavailable");
         });
+}
+
+#[test]
+fn one_pipe_never_diffs_against_another_sessions_read() {
+    let control = Control::default();
+    let read = |session: &str| {
+        SESSION_KEY.sync_scope(session.to_owned(), || {
+            control.record_tree(7, 8, Scope::default(), TreeSnapshot::complete(session))
+        })
+    };
+    assert_eq!(read("first"), None);
+    assert_eq!(read("second"), None);
+    SESSION_KEY.sync_scope("second".into(), || {
+        control.invalidate_window_trees(7, 8);
+        for window in 1..=100 {
+            control.record_tree(
+                7,
+                window,
+                Scope::default(),
+                TreeSnapshot::complete("second"),
+            );
+        }
+    });
+    assert_eq!(read("first"), Some(TreeSnapshot::complete("first")));
+    SESSION_KEY.sync_scope("second".into(), || control.invalidate_display_trees(7));
+    assert_eq!(read("second"), None);
+    assert_eq!(read("first"), Some(TreeSnapshot::complete("first")));
+    for i in 0..100 {
+        assert_eq!(read(&format!("other-{i}")), None);
+    }
+    assert_eq!(read("first"), Some(TreeSnapshot::complete("first")));
+    assert_eq!(read("other-99"), None);
+}
+
+#[tokio::test]
+async fn a_new_connection_forgets_the_trees_of_one_that_closed_during_a_call() {
+    let app = Arc::new(parking_lot::Mutex::new(None));
+    let end = app.clone();
+    let mut control = Control::default();
+    control.link = AppLink::InProcess(Arc::new(move || {
+        let (host, app) = tokio::io::duplex(4096);
+        *end.lock() = Some(app);
+        let (reader, writer) = tokio::io::split(host);
+        (Box::new(reader), Box::new(writer))
+    }));
+    control.open().await.unwrap();
+    let (scope, tree) = (Scope::default(), TreeSnapshot::complete("before"));
+    control.record_tree(7, 8, scope, tree);
+    app.lock().take();
+    let target = crate::protocol::DisplayOnlyRequest { display_id: 7 };
+    control
+        .call(ControlMethod::Settle, &target)
+        .await
+        .unwrap_err();
+    control.open().await.unwrap();
+    assert_eq!(control.last_tree(7, 8, scope), None);
 }
 
 #[test]

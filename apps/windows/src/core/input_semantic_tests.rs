@@ -43,6 +43,31 @@ fn choose_input_route_enforces_four_tier_precedence() {
 }
 
 #[test]
+fn a_window_without_uia_can_still_return_its_picture() {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
+    let display = create_default_display(&core, 1, "no-uia");
+    backend.state.lock().uia_trees.clear();
+    let mut request = WindowStateRequest {
+        display_id: display["displayId"].as_i64().unwrap(),
+        window_id: 9001,
+        root: None,
+        max_depth: None,
+        image: None,
+    };
+    let reply = core
+        .dispatch(1, "windowState", &to_params(&request))
+        .unwrap();
+    assert!(reply["data"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(reply.contains_key("treeError") && !reply.contains_key("tree"));
+    request.image = Some(false);
+    let error = core
+        .dispatch(1, "windowState", &to_params(&request))
+        .unwrap_err();
+    assert_eq!(error.code, "tree_unavailable");
+}
+
+#[test]
 fn uia_window_state_and_element_actions_cover_patterns_fallback_and_passwords() {
     let backend = SemanticMockBackend::with_primary_and_window();
     let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));

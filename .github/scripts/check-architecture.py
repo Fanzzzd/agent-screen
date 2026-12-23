@@ -168,7 +168,6 @@ FORBIDDEN: Dict[str, Set[str]] = {
     # Services the runtime composes.
     "web": RUNTIME | {"loan", "phone"},
     "loan": RUNTIME | {"web", "phone"},
-    "app_notes": RUNTIME,
     "autonomy": RUNTIME,
     "crash": RUNTIME,
     "dismissal": RUNTIME,

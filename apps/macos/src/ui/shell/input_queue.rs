@@ -234,16 +234,12 @@ impl Shell {
         if self.loan_running || self.restoring {
             return;
         }
-        let (granted, ending, retired_tokens) = self.core.update(cx, |core, _| {
+        let (granted, ending) = self.core.update(cx, |core, _| {
             (
                 core.input_queue.queue.grant().is_some(),
                 core.input_queue.ending(),
-                core.input_queue.drain_retired_element_tokens(),
             )
         });
-        for token in retired_tokens {
-            crate::loan::release_direct_element(token);
-        }
         // By whether a hold was armed for the grant, not by who opened it
         // last: Allow makes a mode's grant the user's, and its hold must
         // still end.

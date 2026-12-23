@@ -32,7 +32,6 @@ macro_rules! cli_err {
 // First, so `tf!` is in scope in every module below.
 #[macro_use]
 mod i18n;
-mod app_notes;
 mod autonomy;
 mod cli;
 mod control;

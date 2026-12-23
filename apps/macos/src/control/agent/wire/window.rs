@@ -268,6 +268,15 @@ pub(in crate::control) struct ElementActionBody {
     pub(in crate::control) value: Option<String>,
 }
 
+pub(in crate::control) fn reads_element(p: &Args<'_>) -> bool {
+    use agent_screen_model::direct_input::{ElementOpKind, classify_element_action};
+    p.raw()
+        .get("action")
+        .and_then(Value::as_str)
+        .and_then(classify_element_action)
+        == Some(ElementOpKind::ReadOnly)
+}
+
 pub(in crate::control) fn element_action_body(
     p: &Args<'_>,
 ) -> Result<ElementActionBody, ControlError> {

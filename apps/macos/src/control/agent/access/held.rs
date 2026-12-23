@@ -6,7 +6,7 @@ use super::super::windows::strays::{AppIds, is_named};
 use super::ask::Asked;
 use super::current_window::{Now, where_now};
 use super::request::{card_note, request_window, request_window_with};
-use super::transfer::transfer_window_inner;
+use super::transfer::Transfer;
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
@@ -410,20 +410,20 @@ pub(super) async fn take_review_by_mode(
     seq: Option<u64>,
     cx: &mut AsyncApp,
 ) -> Reply {
-    let mut reply = transfer_window_inner(
+    let mut reply = Transfer {
         core,
-        held.display,
-        &held.label,
-        id,
-        initial,
+        from: held.display,
+        label: &held.label,
+        to: id,
+        to_initial: initial,
         target,
         app,
-        window_turn::Why::User,
-        None,
-        true,
-        seq,
-        cx,
-    )
+        why: window_turn::Why::User,
+        due: None,
+        auto_review: true,
+        request_seq: seq,
+    }
+    .run(cx)
     .await?;
     let line = format!(
         "autonomy: took {app} window {} from {} for display {id} ({}, review)",

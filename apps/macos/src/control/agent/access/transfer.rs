@@ -22,193 +22,18 @@ use serde_json::{Map, Value, json};
 /// The holder's records let it go; a Handover the user gave the holder
 /// still returns to the user (ADR 0017). A window coming back from a visit
 /// gets the record its session had. Both sessions hear it once in `turns`.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "window transfer threads source, destination, session, and display metadata"
-)]
-pub(in crate::control) async fn transfer_window(
-    core: &Entity<Core>,
-    from: DisplayId,
-    label: &str,
-    to: DisplayId,
-    to_initial: Option<(crate::model::DisplayKind, u64)>,
-    target: WindowTarget,
-    app: &str,
-    why: window_turn::Why,
-    due: Option<window_turn::Next>,
-    cx: &mut AsyncApp,
-) -> Result<Map<String, Value>, ControlError> {
-    transfer_window_with_seq(
-        core, from, label, to, to_initial, target, app, why, due, None, cx,
-    )
-    .await
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "sequenced window transfer threads source, destination, session, and turn sequence"
-)]
-pub(in crate::control) async fn transfer_window_with_seq(
-    core: &Entity<Core>,
-    from: DisplayId,
-    label: &str,
-    to: DisplayId,
-    to_initial: Option<(crate::model::DisplayKind, u64)>,
-    target: WindowTarget,
-    app: &str,
-    why: window_turn::Why,
-    due: Option<window_turn::Next>,
-    request_seq: Option<u64>,
-    cx: &mut AsyncApp,
-) -> Result<Map<String, Value>, ControlError> {
-    transfer_window_inner(
-        core,
-        from,
-        label,
-        to,
-        to_initial,
-        target,
-        app,
-        why,
-        due,
-        false,
-        request_seq,
-        cx,
-    )
-    .await
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "inner window transfer threads source, destination, session, and optional sequence"
-)]
-pub(in crate::control::agent) async fn transfer_window_inner(
-    core: &Entity<Core>,
-    from: DisplayId,
-    label: &str,
-    to: DisplayId,
-    to_initial: Option<(crate::model::DisplayKind, u64)>,
-    target: WindowTarget,
-    app: &str,
-    why: window_turn::Why,
-    due: Option<window_turn::Next>,
-    auto_review: bool,
-    request_seq: Option<u64>,
-    cx: &mut AsyncApp,
-) -> Result<Map<String, Value>, ControlError> {
-    let w = target.window_id;
-    let to_initial = to_initial
-        .or_else(|| core.read_with(cx, |c, _| c.displays.get(to).map(|d| (d.kind, d.lifetime))));
-    let xfer = Xfer {
-        core,
-        from,
-        label,
-        to,
-        to_initial,
-        target,
-        app,
-        why,
-        due,
-        auto_review,
-        request_seq,
-        w,
-    };
-    let prep = xfer.prepare(cx).await?;
-    let begun = core.update(cx, |c, cx| xfer.begin(c, cx, &prep))?;
-    let handed_over = begun.moved.record.origin == Origin::HandedOver;
-    let explicit_user_transfer = why == window_turn::Why::User && !auto_review;
-    let _explicit_handover_guard = explicit_user_transfer.then(|| begin_reopen_handover(w));
-    // Capture the reopen token ONCE before the transfer begins so retries and
-    // the post-placement guard stay bound to this exact token and never lose
-    // protection if an explicit Hand Over clears `REOPEN` meanwhile (#413).
-    let captured_reopen_token = (!explicit_user_transfer)
-        .then(|| reopened_token(target))
-        .flatten();
-    let transfer_reopen = match captured_reopen_token {
-        Some(token) => ReopenCheck::TokenFrom {
-            token,
-            from,
-            allow_from_source: true,
-        },
-        None => ReopenCheck::None,
-    };
-    // `debugTurn`'s `failMoves` fails a mover's move here, before the
-    // window moves, so the unwind below runs as for a real failure.
-    let placed = if due.is_some() && crate::control::turn::take_failed_move() {
-        Err(format!(
-            "the {app} window could not move: its placement failed (debugTurn)"
-        ))
-    } else {
-        place_and_hold_for_lifetime_with(
-            core,
-            target,
-            to,
-            to_initial,
-            prep.move_auth.clone(),
-            begun.review_source,
-            request_seq,
-            Some(begun.moved.to_serial()),
-            Some(begun.moved.serial()),
-            transfer_reopen,
-            cx,
-        )
-        .await
-    };
-    let begun = match placed {
-        Ok(()) => begun,
-        Err(e) => xfer.unwind(&e, begun, &prep, cx).await?,
-    };
-    let from_lifetime = begun.moved.from_lifetime;
-    let (ended_err, kick_turn, release_from) = core.update(cx, |c, cx| xfer.commit(c, cx, begun));
-    if release_from {
-        xfer.stop_holders_input(from_lifetime, false, cx);
-    }
-    if kick_turn {
-        crate::control::turn::kick(core, cx);
-    }
-    if let Some(err) = ended_err {
-        return Err(err);
-    }
-    xfer.stop_holders_input(from_lifetime, true, cx);
-    tracing::info!(
-        "window {w} ({app}) moved from display {from} ({label}) to display {to}, another session's ({})",
-        why.as_str()
-    );
-    let guard_reopen_token = if explicit_user_transfer {
-        forget_reopened(w);
-        None
-    } else {
-        captured_reopen_token
-    };
-    guard_placed_with(
-        core,
-        target,
-        to,
-        prep.move_auth.map(MoveAuth::for_retry),
-        request_seq,
-        guard_reopen_token,
-        cx,
-    );
-    let mut reply = Map::from_iter([("takenFrom".into(), json!(label))]);
-    if handed_over {
-        reply.insert("handedOver".into(), Value::Bool(true));
-    }
-    Ok(reply)
-}
-
-struct Xfer<'a> {
-    core: &'a Entity<Core>,
-    from: DisplayId,
-    label: &'a str,
-    to: DisplayId,
-    to_initial: Option<(crate::model::DisplayKind, u64)>,
-    target: WindowTarget,
-    app: &'a str,
-    why: window_turn::Why,
-    due: Option<window_turn::Next>,
-    auto_review: bool,
-    request_seq: Option<u64>,
-    w: u32,
+pub(in crate::control) struct Transfer<'a> {
+    pub(in crate::control) core: &'a Entity<Core>,
+    pub(in crate::control) from: DisplayId,
+    pub(in crate::control) label: &'a str,
+    pub(in crate::control) to: DisplayId,
+    pub(in crate::control) to_initial: Option<(crate::model::DisplayKind, u64)>,
+    pub(in crate::control) target: WindowTarget,
+    pub(in crate::control) app: &'a str,
+    pub(in crate::control) why: window_turn::Why,
+    pub(in crate::control) due: Option<window_turn::Next>,
+    pub(in crate::control) auto_review: bool,
+    pub(in crate::control) request_seq: Option<u64>,
 }
 
 enum TurnBundle {
@@ -232,9 +57,119 @@ struct Begun {
     review_source: Option<(DisplayId, bool)>,
 }
 
-impl Xfer<'_> {
+impl Transfer<'_> {
+    pub(in crate::control) async fn run(
+        mut self,
+        cx: &mut AsyncApp,
+    ) -> Result<Map<String, Value>, ControlError> {
+        self.to_initial = self.to_initial.or_else(|| {
+            let to = |c: &Core| c.displays.get(self.to).map(|d| (d.kind, d.lifetime));
+            self.core.read_with(cx, |c, _| to(c))
+        });
+        let Self {
+            core,
+            from,
+            label,
+            to,
+            to_initial,
+            target: target @ WindowTarget { window_id: w, .. },
+            app,
+            why,
+            due,
+            auto_review,
+            request_seq,
+        } = self;
+        let prep = self.prepare(cx).await?;
+        let begun = core.update(cx, |c, cx| self.begin(c, cx, &prep))?;
+        let handed_over = begun.moved.record.origin == Origin::HandedOver;
+        let explicit_user_transfer = why == window_turn::Why::User && !auto_review;
+        let _explicit_handover_guard = explicit_user_transfer.then(|| begin_reopen_handover(w));
+        // Capture the reopen token ONCE before the transfer begins so retries and
+        // the post-placement guard stay bound to this exact token and never lose
+        // protection if an explicit Hand Over clears `REOPEN` meanwhile (#413).
+        let captured_reopen_token = (!explicit_user_transfer)
+            .then(|| reopened_token(target))
+            .flatten();
+        let transfer_reopen = match captured_reopen_token {
+            Some(token) => ReopenCheck::TokenFrom {
+                token,
+                from,
+                allow_from_source: true,
+            },
+            None => ReopenCheck::None,
+        };
+        // `debugTurn`'s `failMoves` fails a mover's move here, before the
+        // window moves, so the unwind below runs as for a real failure.
+        let placed = if due.is_some() && crate::control::turn::take_failed_move() {
+            Err(format!(
+                "the {app} window could not move: its placement failed (debugTurn)"
+            ))
+        } else {
+            place_and_hold_for_lifetime_with(
+                core,
+                target,
+                to,
+                to_initial,
+                prep.move_auth.clone(),
+                begun.review_source,
+                request_seq,
+                Some(begun.moved.to_serial()),
+                Some(begun.moved.serial()),
+                transfer_reopen,
+                cx,
+            )
+            .await
+        };
+        let begun = match placed {
+            Ok(()) => begun,
+            Err(e) => self.unwind(&e, begun, &prep, cx).await?,
+        };
+        let from_lifetime = begun.moved.from_lifetime;
+        let (ended_err, kick_turn, release_from) =
+            core.update(cx, |c, cx| self.commit(c, cx, begun));
+        if release_from {
+            self.stop_holders_input(from_lifetime, false, cx);
+        }
+        if kick_turn {
+            crate::control::turn::kick(core, cx);
+        }
+        if let Some(err) = ended_err {
+            return Err(err);
+        }
+        self.stop_holders_input(from_lifetime, true, cx);
+        tracing::info!(
+            "window {w} ({app}) moved from display {from} ({label}) to display {to}, another session's ({})",
+            why.as_str()
+        );
+        let guard_reopen_token = if explicit_user_transfer {
+            forget_reopened(w);
+            None
+        } else {
+            captured_reopen_token
+        };
+        guard_placed_with(
+            core,
+            target,
+            to,
+            prep.move_auth.map(MoveAuth::for_retry),
+            request_seq,
+            guard_reopen_token,
+            cx,
+        );
+        let mut reply = Map::from_iter([("takenFrom".into(), json!(label))]);
+        if handed_over {
+            reply.insert("handedOver".into(), Value::Bool(true));
+        }
+        Ok(reply)
+    }
+
     fn stop_holders_input(&self, from_lifetime: u64, log: bool, cx: &mut AsyncApp) {
-        let Self { core, from, w, .. } = *self;
+        let Self {
+            target: WindowTarget { window_id: w, .. },
+            core,
+            from,
+            ..
+        } = *self;
         // The window is the asker's now: the original holder's drag in it, held or
         // queued, stops, as it would act on the window on the asker's display.
         let from_same_lt = core.read_with(cx, |c, _| {
@@ -271,11 +206,10 @@ impl Xfer<'_> {
             core,
             from,
             label,
-            target,
+            target: target @ WindowTarget { window_id: w, .. },
             app,
             due,
             auto_review,
-            w,
             ..
         } = *self;
         // A move on the user's word waits for the holder's input to end; the
@@ -352,12 +286,11 @@ impl Xfer<'_> {
             from,
             to,
             to_initial,
-            target,
+            target: target @ WindowTarget { window_id: w, .. },
             app,
             due,
             auto_review,
             request_seq,
-            w,
             ..
         } = *self;
         let stranded_from_lt = prep.stranded_from_lt;
@@ -466,9 +399,8 @@ impl Xfer<'_> {
             label,
             to,
             to_initial,
-            target,
+            target: target @ WindowTarget { window_id: w, .. },
             app,
-            w,
             ..
         } = *self;
         let same_lt_now = core.read_with(cx, |c, _| same_lifetime_in(c, to, to_initial));
@@ -556,12 +488,12 @@ impl Xfer<'_> {
         begun: Begun,
     ) -> (Option<ControlError>, bool, bool) {
         let Self {
+            target: WindowTarget { window_id: w, .. },
             from,
             to,
             to_initial,
             app,
             why,
-            w,
             ..
         } = *self;
         let Begun {

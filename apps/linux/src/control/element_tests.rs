@@ -459,7 +459,8 @@ async fn an_element_moved_to_another_window_is_refused() {
         refused(desk.type_in(FIRST, field).await);
         refused(desk.act(FIRST, field, "read_text").await);
         refused(desk.act(FIRST, field, "press").await);
-        refused(desk.read(FIRST, Some(field)).await);
+        let gone = desk.read(FIRST, Some(field)).await.unwrap_err();
+        assert_eq!(gone.code, "tree_unavailable", "{gone}");
     }
     assert_eq!(desk.world.text("/first/field"), "");
     assert!(desk.clicks.lock().is_empty());

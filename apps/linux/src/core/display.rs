@@ -1,31 +1,21 @@
 //! Live handle to one Linux Agent Display (headless Sway + private D-Bus/AT-SPI2
 //! + Wayland capture + virtual input + per-window element numbering).
 
-#[cfg(target_os = "linux")]
 use crate::linux::DisplayEnv;
-#[cfg(target_os = "linux")]
 use crate::linux::capture::{self, CaptureHandle};
-#[cfg(target_os = "linux")]
 use crate::linux::compositor::{HeadlessCompositor, read_windows};
-#[cfg(target_os = "linux")]
 use crate::linux::elements::Elements;
-#[cfg(target_os = "linux")]
 use crate::linux::input::{InputHandle, TaskCancel};
-#[cfg(target_os = "linux")]
 use crate::linux::sway_ipc::{SwayWindow, window_at};
-#[cfg(target_os = "linux")]
 use crate::linux::sway_query::read_windows_until;
 use agent_screen_model::model::DisplayId;
 use agent_screen_model::numbers::Sent;
-#[cfg(target_os = "linux")]
 use anyhow::Result;
 use parking_lot::Mutex;
 use std::collections::HashMap;
-#[cfg(target_os = "linux")]
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-#[cfg(target_os = "linux")]
 use std::time::{Duration, Instant};
 
 /// Coordinated registry of launched app PIDs and shutdown state so concurrent
@@ -35,7 +25,6 @@ pub(crate) struct LaunchRegistry {
     /// Active launched PIDs paired with their spawn-time `/proc/<pid>/stat` start ticks.
     pub pids: Vec<(u32, u64)>,
     /// Verified `<pid> -> <start_ticks>` loaded from `launched.pids` on crash recovery.
-    #[cfg(target_os = "linux")]
     pub saved_pids: HashMap<u32, u64>,
 }
 
@@ -64,34 +53,37 @@ pub(crate) struct LinuxDisplay {
     pub in_takeover: Arc<AtomicBool>,
     pub takeover: Mutex<TakeoverState>,
     pub takeover_notify: Arc<tokio::sync::Notify>,
-    #[cfg(target_os = "linux")]
     pub profile_token: String,
-    #[cfg(target_os = "linux")]
     pub profile_dir: PathBuf,
-    #[cfg(target_os = "linux")]
     pub sway_pid: Option<(u32, u64)>,
-    #[cfg(target_os = "linux")]
     pub runtime_dir: PathBuf,
     /// Fixed for the display's life. Kept out of `compositor`, whose lock is
     /// held while Sway answers.
-    #[cfg(target_os = "linux")]
     pub env: DisplayEnv,
-    #[cfg(target_os = "linux")]
     pub compositor: Mutex<HeadlessCompositor>,
-    #[cfg(target_os = "linux")]
     pub capture: Arc<CaptureHandle>,
-    #[cfg(target_os = "linux")]
     pub input: Arc<InputHandle>,
+}
+
+/// Whose display this is, and the Takeover state it starts in.
+#[derive(Default)]
+struct Origin {
+    session_key: Option<String>,
+    pending_owner: Option<String>,
+    client: String,
+    profile_token: String,
+    saved_pids: HashMap<u32, u64>,
+    in_takeover: bool,
+    user_takeover: bool,
+    help_reason: Option<String>,
 }
 
 /// How long a click waits for Sway to say where it lands. All other input to
 /// the display waits meanwhile.
-#[cfg(target_os = "linux")]
 const LANDS_PATIENCE: Duration = Duration::from_millis(500);
 
 /// Which window a click at a point lands in, asked right before it goes out.
 /// None where Sway can't tell in time, or the click is cancelled.
-#[cfg(target_os = "linux")]
 pub(crate) fn click_lands(
     sway_socket: PathBuf,
 ) -> impl Fn((f64, f64), &TaskCancel<'_>) -> Option<i64> + Send + 'static {
@@ -105,7 +97,6 @@ pub(crate) fn click_lands(
 }
 
 impl LinuxDisplay {
-    #[cfg(target_os = "linux")]
     pub(crate) async fn create(
         base_runtime: &Path,
         id: DisplayId,
@@ -116,69 +107,20 @@ impl LinuxDisplay {
         height: u32,
     ) -> Result<Arc<Self>> {
         let profile_token = crate::state::generate_profile_token()?;
-        let profile_dir = crate::state::profiles_dir_for_token(&profile_token);
         let compositor = HeadlessCompositor::start(base_runtime, id, width, height).await?;
-        let runtime_dir = compositor.env.runtime_dir.clone();
-        let sway_pid = compositor.sway_pid();
-        let in_takeover = Arc::new(AtomicBool::new(false));
-        let capture = CaptureHandle::new(compositor.env.wayland_socket.clone());
-        let elements = Elements::default();
-        let input = Arc::new(InputHandle::start(
-            compositor.env.wayland_socket.clone(),
-            width,
-            height,
-            in_takeover.clone(),
-            elements.clone(),
-            click_lands(compositor.env.sway_socket.clone()),
-        )?);
-
-        let cap_for_web = capture.clone();
-        let preview_url = crate::web::register_display(
-            id,
-            label.clone(),
-            (width, height),
-            Arc::new(move || {
-                let frame = cap_for_web.capture_now()?;
-                capture::encode_preview_jpeg(&frame, 80)
-            }),
-        );
-
-        Ok(Arc::new(Self {
+        Self::assemble(
             id,
             label,
-            width,
-            height,
-            session_key: Mutex::new(Some(session_key)),
-            pending_owner: Mutex::new(None),
-            client: Mutex::new(client),
-            preview_url: Mutex::new(preview_url),
-            elements,
-            dispositions: Mutex::new(HashMap::new()),
-            launch_registry: Mutex::new(LaunchRegistry {
-                closing: false,
-                pids: Vec::new(),
-                saved_pids: HashMap::new(),
-            }),
-            in_takeover,
-            takeover: Mutex::new(TakeoverState {
-                help_reason: None,
-                user_takeover: false,
-                last_resolution: None,
-                generation: 0,
-            }),
-            takeover_notify: Arc::new(tokio::sync::Notify::new()),
-            profile_token,
-            profile_dir,
-            sway_pid,
-            runtime_dir,
-            env: compositor.env.clone(),
-            compositor: Mutex::new(compositor),
-            capture,
-            input,
-        }))
+            compositor,
+            Origin {
+                session_key: Some(session_key),
+                client,
+                profile_token,
+                ..Origin::default()
+            },
+        )
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) async fn attach_existing(
         dir: &Path,
         id: DisplayId,
@@ -186,36 +128,37 @@ impl LinuxDisplay {
         saved_meta: Option<&crate::state::SavedDisplayMeta>,
     ) -> Result<Arc<Self>> {
         let compositor = HeadlessCompositor::attach_existing(dir).await?;
-        let runtime_dir = compositor.env.runtime_dir.clone();
         let sway_pid = compositor.sway_pid();
-        let saved_pids = crate::linux::compositor::load_verified_launched_pids(&runtime_dir);
+        let mut from = Origin {
+            saved_pids: crate::linux::compositor::load_verified_launched_pids(
+                &compositor.env.runtime_dir,
+            ),
+            ..Origin::default()
+        };
         // Only trust persisted ownership, profile token, and Takeover state when bound
         // to this exact live Sway compositor `(pid, starttime_ticks)`.
-        let matched = saved_meta.filter(|m| m.sway_pid.is_some() && m.sway_pid == sway_pid);
-        let (pending_owner, profile_token, in_takeover_flag, user_takeover_flag, help_reason) =
-            if let Some(meta) = matched {
-                (
-                    Some(meta.session_key.clone()),
-                    meta.profile_token.clone(),
-                    meta.in_takeover,
-                    meta.user_takeover,
-                    meta.help_reason.clone(),
-                )
-            } else {
-                (
-                    None,
-                    crate::state::generate_profile_token()?,
-                    false,
-                    false,
-                    None,
-                )
-            };
+        if let Some(meta) = saved_meta.filter(|m| m.sway_pid.is_some() && m.sway_pid == sway_pid) {
+            from.pending_owner = Some(meta.session_key.clone());
+            from.profile_token.clone_from(&meta.profile_token);
+            from.in_takeover = meta.in_takeover;
+            from.user_takeover = meta.user_takeover;
+            from.help_reason.clone_from(&meta.help_reason);
+        } else {
+            from.profile_token = crate::state::generate_profile_token()?;
+        }
+        Self::assemble(id, label, compositor, from)
+    }
+
+    fn assemble(
+        id: DisplayId,
+        label: String,
+        compositor: HeadlessCompositor,
+        from: Origin,
+    ) -> Result<Arc<Self>> {
+        let (width, height) = (compositor.width, compositor.height);
         let in_takeover = Arc::new(AtomicBool::new(
-            in_takeover_flag || user_takeover_flag || help_reason.is_some(),
+            from.in_takeover || from.user_takeover || from.help_reason.is_some(),
         ));
-        let profile_dir = crate::state::profiles_dir_for_token(&profile_token);
-        let width = compositor.width;
-        let height = compositor.height;
         let capture = CaptureHandle::new(compositor.env.wayland_socket.clone());
         let elements = Elements::default();
         let input = Arc::new(InputHandle::start(
@@ -243,29 +186,29 @@ impl LinuxDisplay {
             label,
             width,
             height,
-            session_key: Mutex::new(None),
-            pending_owner: Mutex::new(pending_owner),
-            client: Mutex::new(String::new()),
+            session_key: Mutex::new(from.session_key),
+            pending_owner: Mutex::new(from.pending_owner),
+            client: Mutex::new(from.client),
             preview_url: Mutex::new(preview_url),
             elements,
             dispositions: Mutex::new(HashMap::new()),
             launch_registry: Mutex::new(LaunchRegistry {
                 closing: false,
                 pids: Vec::new(),
-                saved_pids,
+                saved_pids: from.saved_pids,
             }),
             in_takeover,
             takeover: Mutex::new(TakeoverState {
-                help_reason,
-                user_takeover: user_takeover_flag,
+                help_reason: from.help_reason,
+                user_takeover: from.user_takeover,
                 last_resolution: None,
                 generation: 0,
             }),
             takeover_notify: Arc::new(tokio::sync::Notify::new()),
-            profile_token,
-            profile_dir,
-            sway_pid,
-            runtime_dir,
+            profile_dir: crate::state::profiles_dir_for_token(&from.profile_token),
+            profile_token: from.profile_token,
+            sway_pid: compositor.sway_pid(),
+            runtime_dir: compositor.env.runtime_dir.clone(),
             env: compositor.env.clone(),
             compositor: Mutex::new(compositor),
             capture,
@@ -290,7 +233,6 @@ impl LinuxDisplay {
     }
 
     /// Snapshot persisted metadata for surviving consecutive daemon restarts.
-    #[cfg(target_os = "linux")]
     pub(crate) fn saved_meta(&self) -> Option<crate::state::SavedDisplayMeta> {
         let session_key = self
             .owner_session()
@@ -328,7 +270,6 @@ impl LinuxDisplay {
             self.elements.sent(Sent::Navigate, None);
         }
         self.in_takeover.store(false, Ordering::Release);
-        #[cfg(target_os = "linux")]
         self.input.cancel_all();
     }
 
@@ -336,19 +277,16 @@ impl LinuxDisplay {
         self.in_takeover.load(Ordering::Acquire)
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn user_takeover_generation(&self) -> Option<u64> {
         let state = self.takeover.lock();
         state.user_takeover.then_some(state.generation)
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn is_same_takeover(&self, generation: u64) -> bool {
         let state = self.takeover.lock();
         self.in_takeover.load(Ordering::Acquire) && state.generation == generation
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn ui_takeover_state(&self) -> (bool, bool, Option<String>) {
         let state = self.takeover.lock();
         (
@@ -358,13 +296,11 @@ impl LinuxDisplay {
         )
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn client_name(&self) -> String {
         self.client.lock().clone()
     }
 
     /// Takes no lock, so nobody who asks waits for Sway.
-    #[cfg(target_os = "linux")]
     pub(crate) fn display_env(&self) -> &DisplayEnv {
         &self.env
     }
@@ -389,7 +325,6 @@ impl LinuxDisplay {
                 state.generation = state.generation.wrapping_add(1);
             }
         }
-        #[cfg(target_os = "linux")]
         self.input.cancel_all();
         self.takeover_notify.notify_waiters();
     }
@@ -444,7 +379,6 @@ impl LinuxDisplay {
                 if !self.in_takeover.swap(true, Ordering::AcqRel) {
                     state.generation = state.generation.wrapping_add(1);
                 }
-                #[cfg(target_os = "linux")]
                 self.input.cancel_all();
             } else {
                 state.help_reason = None;
@@ -467,7 +401,6 @@ impl LinuxDisplay {
 
     /// Atomically register a freshly spawned app PID or terminate it immediately
     /// if the display has already begun shutting down.
-    #[cfg(target_os = "linux")]
     pub(crate) fn register_launched_pid(&self, pid: u32, start_ticks: Option<u64>) -> bool {
         let closing = {
             let mut reg = self.launch_registry.lock();
@@ -507,7 +440,6 @@ impl LinuxDisplay {
     /// in `<display_dir>/launched.pids`; when `trusted_ledger_pids` is provided
     /// (first restart), PIDs are additionally intersected with the ledger's
     /// identity-verified list.
-    #[cfg(target_os = "linux")]
     pub(crate) fn restore_launched_pids(&self, trusted_ledger_pids: Option<&[i64]>) {
         let mut reg = self.launch_registry.lock();
         if reg.closing {
@@ -531,7 +463,6 @@ impl LinuxDisplay {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn windows(&self) -> Result<Vec<SwayWindow>> {
         // Sway may take seconds, so nobody waits for the compositor meanwhile.
         let windows = read_windows(&self.display_env().sway_socket)?;
@@ -540,7 +471,6 @@ impl LinuxDisplay {
     }
 
     /// Retire the numbers of windows that are not among `windows`, all there are.
-    #[cfg(target_os = "linux")]
     pub(crate) fn saw_windows(&self, windows: &[SwayWindow]) {
         for (id, nums) in self.elements.lock().iter_mut() {
             if !windows.iter().any(|w| w.id == *id) {
@@ -549,7 +479,6 @@ impl LinuxDisplay {
         }
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn shutdown(&self) {
         let pids: Vec<(u32, u64)> = {
             let mut reg = self.launch_registry.lock();
@@ -578,12 +507,5 @@ impl LinuxDisplay {
             crate::linux::compositor::terminate_verified_pid(pid, expected);
         }
         fs_err::remove_dir_all(&self.profile_dir).ok();
-    }
-
-    #[cfg(not(target_os = "linux"))]
-    pub(crate) fn shutdown(&self) {
-        self.launch_registry.lock().closing = true;
-        self.takeover_notify.notify_waiters();
-        crate::web::expire_display(self.id);
     }
 }

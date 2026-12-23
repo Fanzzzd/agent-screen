@@ -1,7 +1,7 @@
 mod actions;
 mod setup;
 
-use super::{By, DebugPointerEvent, Shell, fit_into, rect};
+use super::{By, DebugPointerEvent, Shell, rect};
 use crate::mac::native;
 use crate::mac::viewer_input;
 use crate::phone;
@@ -11,7 +11,7 @@ use crate::ui::viewer::{self, Viewer};
 use agent_screen_model::phone::PhoneId;
 use gpui::{App, Context};
 use objc2_foundation::NSRect;
-use std::time::{Duration, Instant};
+use std::time::Duration;
 
 impl Shell {
     pub(crate) fn debug_phones(&self, cx: &App) -> serde_json::Value {
@@ -200,34 +200,7 @@ impl Shell {
             native::order_front(&window);
             return;
         }
-        if let Some(old_display) = self.viewer_display.take() {
-            // As a switch to another display does: the Give menu was for the
-            // display the Viewer leaves, and leaving it during a Takeover is
-            // the user's Done Signal, which asks them with the Control
-            // Request card (ADR 0027).
-            if self.picker_display(cx).is_some() {
-                self.close_picker(false, cx);
-            }
-            self.streams
-                .update(cx, |s, cx| s.want(old_display, "viewer", 0, (0, 0), cx));
-            if self.viewer_open {
-                self.viewer_left(old_display, By::User, true, cx);
-            }
-        }
-        let lift = viewer
-            .update(cx, |viewer, _, _| {
-                if viewer.phone.as_ref() != Some(&id) {
-                    viewer.take_phone_touch_lift()
-                } else {
-                    None
-                }
-            })
-            .ok()
-            .flatten();
-        if let Some((phone_id, input)) = lift {
-            self.phone_direct_input(phone_id, input, cx);
-        }
-        self.stop_phone_subscriber(PhoneSurface::Viewer, cx);
+        self.switch_viewer(&viewer, None, By::User, cx);
         viewer_input::show(None);
         self.viewer_phone = Some(id.clone());
 
@@ -240,7 +213,7 @@ impl Shell {
                     viewer.clear_phone_notice();
                     viewer.clear_phone_setup_preview();
                 }
-                viewer.phone = Some(id.clone());
+                viewer.phone = Some(id);
                 viewer.collapsing = false;
                 viewer.switches += 1;
                 cx.notify();
@@ -258,55 +231,19 @@ impl Shell {
             (visible.size.width, visible.size.height),
             keys,
         );
-        if self.viewer_open {
-            self.remember_resting(&window);
-        }
         let frame = rect(
             (visible.origin.x + (visible.size.width - w) / 2.0).round(),
             (visible.origin.y + (visible.size.height - h) / 2.0).round(),
             w,
             h,
         );
-        self.viewer_generation += 1;
-        if self.viewer_open {
-            native::set_frame_later(&window, frame);
-            self.set_morphing(false, cx);
-        } else {
-            let from = from.unwrap_or_else(|| self.anchor());
-            let shown = window.clone();
-            native::later(move || {
-                native::set_alpha(&shown, 0.0);
-                native::set_frame(&shown, fit_into(frame, from));
-                native::order_front(&shown);
-                native::animate_frame(&shown, frame, 0.45, native::Curve::Spring);
-                native::animate_alpha(&shown, 1.0, 0.16, native::Curve::Settle);
-            });
-            self.set_morphing(true, cx);
-            let generation = self.viewer_generation;
-            self.after(Duration::from_millis(450), cx, move |shell, cx| {
-                if shell.viewer_generation == generation {
-                    shell.set_morphing(false, cx);
-                }
-            });
-        }
-        self.viewer_open = true;
-        self.sync_card(cx);
-        self.resting = Some(frame);
-        self.viewer_settled_at = Instant::now() + Duration::from_millis(460);
+        self.present_viewer(window, frame, from, cx);
         if !info.available {
             let changed = Self::make_phone_changed_cb(cx);
             phone::on_surface_opened(&info, changed);
         }
         self.phone_streams
             .update(cx, |s, cx| s.subscribe(info, PhoneSurface::Viewer, cx));
-        if let Some(peek) = self.peek.handle() {
-            peek.update(cx, |peek, _, cx| {
-                peek.active = None;
-                peek.active_phone = Some(id);
-                cx.notify();
-            })
-            .ok();
-        }
     }
 
     pub(crate) fn refresh_phones(&mut self, cx: &mut Context<Self>) {

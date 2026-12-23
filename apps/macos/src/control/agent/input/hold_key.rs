@@ -8,7 +8,7 @@ use super::super::user_display::{
 use super::keyboard::{
     keys_allowed, keys_refused_known, keys_send, keys_turns, no_keyboard_target,
 };
-use super::{Arm, going_out, note_sent, stopped_input};
+use super::{Acted, finished, going_out, note_sent, stopped_input};
 use crate::control::server::ControlError;
 use crate::control::server::cast;
 use crate::core::Core;
@@ -22,7 +22,7 @@ pub(in crate::control::agent) async fn hold_key(
     connection: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let id = input_display(core, p, cx).await?;
     let super::super::wire::HoldKeyParams {
         keys,
@@ -41,24 +41,22 @@ pub(in crate::control::agent) async fn hold_key(
         let duration_ms = agent_screen_model::direct_input::validate_hold_duration_ms(raw_ms)
             .map_err(ControlError::invalid)?;
         let target_pid = direct_keyboard_target_pid(cx).await?;
-        return Ok(Arm::Early(
-            queued_direct_input(
-                core,
-                connection,
-                &binding,
-                p,
-                format!("direct-hold-key:{id}:{keys}:{duration_ms}"),
-                format!("Hold {keys} for {duration_ms} ms on the user's screen"),
-                target_pid,
-                agent_screen_model::input_queue::DirectAction::HoldKey {
-                    chord,
-                    duration_ms,
-                    label: keys,
-                },
-                cx,
-            )
-            .await,
-        ));
+        return Ok(queued_direct_input(
+            core,
+            connection,
+            &binding,
+            p,
+            format!("direct-hold-key:{id}:{keys}:{duration_ms}"),
+            format!("Hold {keys} for {duration_ms} ms on the user's screen"),
+            target_pid,
+            agent_screen_model::input_queue::DirectAction::HoldKey {
+                chord,
+                duration_ms,
+                label: keys,
+            },
+            cx,
+        )
+        .await);
     }
     let held = Duration::from_secs_f64(seconds.clamp(0.05, 10.0));
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
@@ -127,5 +125,5 @@ pub(in crate::control::agent) async fn hold_key(
             "the user took over display {id}, so the keys were released early. Call wait_for_control to wait until they hand it back."
         )));
     }
-    Ok(Arm::Finish(Ok(json!({}))))
+    Ok(finished(id, Ok(json!({}))))
 }

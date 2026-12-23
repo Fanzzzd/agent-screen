@@ -3,17 +3,36 @@ use super::displays::changes::{
 };
 use super::input::keyboard::refused_error;
 use super::input::keyboard_borrow::borrow_stopped;
-use super::input::{Arm, finish_arm};
 use super::launch::file_target;
 use super::launch::running::waited_long_enough;
 use super::windows::apply_frame_request;
 use super::wire::read_scope;
-use super::{Args, Params, needs_permissions, reply, turn_refused};
+use super::{Args, Params, needs_permissions, turn_refused};
 use crate::control::server::ControlError;
 use crate::mac::ax;
 use crate::model::{FrameRequest, Rect, shot_scale};
 use serde_json::json;
 use std::time::{Duration, Instant};
+
+#[test]
+fn reading_text_preserves_pending_input_and_popup_holds() {
+    use agent_screen_mcp::protocol::ControlMethod;
+    use agent_screen_model::popup_hold::is_next_input;
+
+    for (action, writes) in [("read_text", false), ("press", true), ("set_value", true)] {
+        let params = json!({"displayId":7,"windowId":8,"element":1,"action":action});
+        let call = super::parse_call_meta(
+            Some(ControlMethod::ElementAction),
+            params.as_object().unwrap(),
+        )
+        .unwrap();
+        let method = call.effects.unwrap();
+        assert_eq!(method.replaces_front_queue_on_start(), writes);
+        assert_eq!(is_next_input(method), writes);
+        assert_eq!(method.clears_shown_popups_on_ok(), writes);
+        assert_eq!(method.focuses_target_window(), writes);
+    }
+}
 
 #[cfg(test)]
 mod borrow_stopped_tests {
@@ -348,49 +367,7 @@ mod key_window_refusal_tests {
 }
 
 #[cfg(test)]
-mod handle_one_arm_tests {
-    use super::{Arm, ControlError, finish_arm, reply};
-    use serde_json::json;
-
-    #[test]
-    fn finish_arm_refreshes_only_for_tail_outcomes() {
-        let mut refreshed = 0;
-        let ok = finish_arm(Ok(Arm::Finish(Ok(json!({ "windowId": 1 })))), || {
-            refreshed += 1;
-        })
-        .unwrap();
-        assert_eq!(refreshed, 1);
-        assert_eq!(ok.get("windowId"), Some(&json!(1)));
-
-        let err = finish_arm(
-            Ok(Arm::Finish(Err(ControlError::not_found("none")))),
-            || {
-                refreshed += 1;
-            },
-        );
-        assert_eq!(refreshed, 2);
-        assert!(err.is_err());
-
-        let early_ok = finish_arm(Ok(Arm::Early(reply(json!({ "route": "queued" })))), || {
-            refreshed += 1;
-        })
-        .unwrap();
-        assert_eq!(refreshed, 2);
-        assert_eq!(early_ok.get("route"), Some(&json!("queued")));
-
-        let early_err = finish_arm(Ok(Arm::Early(Err(ControlError::takeover("user")))), || {
-            refreshed += 1;
-        });
-        assert_eq!(refreshed, 2);
-        assert!(early_err.is_err());
-
-        let propagated_err = finish_arm(Err(ControlError::invalid("bad")), || {
-            refreshed += 1;
-        });
-        assert_eq!(refreshed, 2);
-        assert!(propagated_err.is_err());
-    }
-
+mod change_count_tests {
     #[test]
     fn change_count_hold_keeps_safety_timer_waiting_across_threads_until_released() {
         use super::{SafetyTimerStep, count_holds, hold_change_counting, safety_timer_step};

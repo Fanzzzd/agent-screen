@@ -262,23 +262,31 @@ impl WindowsCore {
         let interval = self.backend.settle_poll_interval();
         let max_polls = self.backend.settle_max_polls().max(2);
         let mut prev: Option<CapturedFrame> = None;
-        let mut last_managed = self.live_owned_display(connection, display_id)?;
+        let mut managed = self.live_owned_display_for_action(connection, display_id)?;
         for poll in 0..max_polls {
             if !interval.is_zero() {
                 std::thread::sleep(interval);
             }
-            last_managed = self.live_owned_display(connection, display_id)?;
+            let bounds = self
+                .live_owned_display_for_action(connection, display_id)?
+                .bounds;
             let frame = self
                 .backend
-                .capture_display(last_managed.bounds)
+                .capture_display(bounds)
                 .map_err(|e| CoreError::failed(e.to_string()))?;
+            // The user can take over during the capture, and Windows can move the display.
+            managed = self.live_owned_display_for_action(connection, display_id)?;
+            if managed.bounds != bounds {
+                prev = None;
+                continue;
+            }
             if prev.as_ref().is_some_and(|p| p == &frame) {
-                return Ok((last_managed, frame, true, poll + 1));
+                return Ok((managed, frame, true, poll + 1));
             }
             prev = Some(frame);
         }
         let final_frame = prev.ok_or_else(|| CoreError::failed("settle captured no frames"))?;
-        Ok((last_managed, final_frame, false, max_polls))
+        Ok((managed, final_frame, false, max_polls))
     }
 
     pub(super) fn resolve_keyboard_target(
