@@ -11,11 +11,12 @@ mod tests;
 #[cfg(test)]
 pub(crate) use lanes::Lanes;
 pub(crate) use lanes::{
-    NOW_ON_SCREEN, SpaceMove, in_window_lane, is_users, move_to_space_unless_returned_if,
-    place_for_agent, place_for_agent_if, place_from_review_if, place_handed_over_if,
-    place_stranded_on_review_if, put_back_unless_returned, put_back_unless_returned_if,
-    raise_on_display_if, recover_own_if, return_home, return_reopened_if, still_stray_on_space,
-    times_returned, try_in_window_lane, write_frame_unless_returned,
+    NOW_ON_SCREEN, SpaceMove, file_for_agent_if, in_window_lane, is_users,
+    move_to_space_unless_returned_if, place_for_agent, place_for_agent_if, place_from_review_if,
+    place_handed_over_if, place_stranded_on_review_if, put_back_unless_returned,
+    put_back_unless_returned_if, raise_on_display_if, recover_own_if, return_home,
+    return_reopened_if, still_stray_on_space, times_returned, try_in_window_lane,
+    write_frame_unless_returned,
 };
 pub(crate) use placement::{keep_inside, keep_inside_window_if, place_if, place_returning};
 #[cfg(test)]
@@ -23,12 +24,14 @@ pub(crate) use presence::physically_occupied_displays;
 pub(crate) use presence::{
     LeftWhen, already_left, any_still_shows, counts, counts_and_physical, departure,
     filter_on_display, forget_seen, has_record_serial, held_off_screen, hosted_panels_on,
-    menus_after_input, menus_on, on_display, on_user_display, online_display_areas,
+    menus_after_input, menus_on, on_display, on_display_in, on_user_display, online_display_areas,
     physical_display_of, physically_on_display, presence, record_serials_handle, recorded_owner,
     recorded_owners_handle, recorded_owners_snapshot, seen_on, space_eligible_handle,
     space_eligible_owner, window_presence,
 };
-pub(crate) use presence::{unheld_handle, unheld_lifetime};
+pub(crate) use presence::{
+    session_displays_handle, session_siblings, unheld_handle, unheld_lifetime,
+};
 pub(crate) use recovery::{Recovered, app_state, recover_if};
 pub(crate) use restore::{PutBackError, put_back};
 

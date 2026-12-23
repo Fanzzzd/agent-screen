@@ -11,7 +11,7 @@ pub(super) mod strays;
 
 use self::place_lifecycle::{ReopenCheck, guard_placed_with, place_and_hold_for_lifetime_with};
 use self::reopen::reopened_token;
-use self::strays::strays;
+use self::strays::{app_followed, strays};
 use super::Args;
 use super::access::request::same_lifetime_in;
 use super::displays::lifetime::{display, ended_during_lifetime_in};
@@ -319,12 +319,15 @@ pub(super) async fn move_between_own(
         if let Some(err) = ended_err {
             return Err(err);
         }
+        // It may have landed all the same, and then kept its record there.
+        app_followed(core, to, target, physically_on_to, cx).await;
         return Err(ControlError::failed(format!(
             "could not move window {} from display {from}: {e}",
             target.window_id
         )));
     }
     core.update(cx, |c, _| c.displays.placed(&moved));
+    app_followed(core, to, target, true, cx).await;
     core.read_with(cx, |c, _| {
         if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)) {
             return Err(ended_during_lifetime_in(c, to, to_initial));

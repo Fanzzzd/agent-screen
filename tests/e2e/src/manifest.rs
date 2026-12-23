@@ -354,6 +354,7 @@ pub const SCRIPTS: &[Script] = &[
     script("placefront", &[Windows, WindowAccess], Full, Hook, 3).hands_off(),
     script("placesize", &[Windows], Core, Agent, 1),
     script("onboarding", &[Settings], Full, Hook, 0).hands_off().env(&[("E2E_NOW", "1")]),
+    script("popupanchor", &[Windows], Full, Agent, 2).hands_off(),
     script("pointer", &[Viewer], Full, Hook, 2)
         .manual("it records the Agent Pointer to judge by eye and checks nothing"),
     script("promptshome", &[Windows, InputQueue], Full, Real, 1).hands_off(),

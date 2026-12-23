@@ -418,17 +418,7 @@ async fn place_found(
     if should_cold_watch {
         let mut seen = a.before.clone();
         seen.insert(placed.target.window_id);
-        watch_cold_start(
-            core,
-            a.launch_id,
-            id,
-            pid,
-            seen,
-            true,
-            a.launched_at,
-            a.screen.clone(),
-            cx,
-        );
+        watch_cold_start(core, a.launch_id, id, pid, seen, true, a.launched_at, cx);
     }
     tracing::debug!(
         "launch: {name} answered at {} ms",
@@ -650,7 +640,6 @@ async fn no_window(
         tabs,
         before,
         was_running,
-        screen,
         is_url,
         asked_for_window,
         document,
@@ -697,17 +686,7 @@ async fn no_window(
                 .ok();
             c.sync_launch_auth(launch_id);
         });
-        watch_cold_start(
-            core,
-            launch_id,
-            id,
-            pid,
-            before,
-            false,
-            launched_at,
-            screen,
-            cx,
-        );
+        watch_cold_start(core, launch_id, id, pid, before, false, launched_at, cx);
     }
     if let Some(why) = lock_why {
         return Err(ControlError::failed(format!(

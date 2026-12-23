@@ -231,38 +231,10 @@ fn a_page_is_the_url_asked_for_by_scheme_host_and_path() {
 
 #[test]
 fn only_a_launchs_catch_keeps_a_window_the_app_cant_describe_yet() {
-    assert_eq!(
-        keep_undescribed(false, false, false, Some(1)),
-        (true, Some(0))
-    );
-    // An app the launch starts: its launch watches it start.
-    assert_eq!(keep_undescribed(false, false, false, None), (false, None));
-    assert_eq!(
-        keep_undescribed(false, false, false, Some(0)),
-        (false, Some(0))
-    );
-    assert_eq!(
-        keep_undescribed(true, false, false, Some(1)),
-        (false, Some(1))
-    );
-    assert_eq!(keep_undescribed(false, true, false, None), (false, None));
-    assert_eq!(
-        keep_undescribed(false, false, true, Some(1)),
-        (false, Some(1))
-    );
-}
-
-#[test]
-fn the_kept_window_uses_up_the_launchs_one_window() {
-    // The busy app's window is kept; the user's Command-N after it
-    // is neither kept nor taken.
-    let (kept, left) = keep_undescribed(false, false, false, Some(1));
-    assert!(kept);
-    assert_eq!(left, Some(0));
-    assert_eq!(
-        keep_undescribed(false, false, false, left),
-        (false, Some(0))
-    );
+    assert!(keep_undescribed(false, false, false));
+    assert!(!keep_undescribed(true, false, false));
+    assert!(!keep_undescribed(false, true, false));
+    assert!(!keep_undescribed(false, false, true));
 }
 
 #[test]

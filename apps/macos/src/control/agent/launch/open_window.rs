@@ -318,7 +318,7 @@ async fn open_url_in_window(
     } = *attempt;
     let url = target.expect("a URL to open");
     if let Some(c) = catch.as_ref() {
-        c.pause(false);
+        c.authority().pause(false);
     }
     // From before the browser can navigate until its numbers heard of it.
     let going = core.update(cx, |c, _| c.navigating(id));

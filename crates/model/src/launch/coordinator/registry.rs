@@ -410,6 +410,30 @@ impl LaunchCoordinator {
         )
     }
 
+    /// App `pid`, which display `from` started cold, is display `to`'s now
+    /// (#702): the watches for its late windows go on there until the same
+    /// deadline, and end when `to` does. Each display comes with its
+    /// lifetime. Returns their launches. One still in flight keeps the
+    /// display it was asked for, as does a watch for one document.
+    pub fn hand_on_cold_starts(
+        &mut self,
+        pid: i32,
+        from: (DisplayId, u64),
+        to: (DisplayId, u64),
+    ) -> Vec<LaunchId> {
+        self.active
+            .iter_mut()
+            .chain(self.settled.iter_mut())
+            .filter(|(_, req)| {
+                (req.display_id, req.display_lifetime) == from && req.watches_cold_start_of(pid)
+            })
+            .map(|(&id, req)| {
+                (req.display_id, req.display_lifetime) = to;
+                id
+            })
+            .collect()
+    }
+
     /// Evaluate a late-arriving window directly against a specific launch ticket.
     pub fn evaluate_late_window(&self, id: LaunchId, probe: &LateWindowProbe) -> LateWindowVerdict {
         match self.get(id) {

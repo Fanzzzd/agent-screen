@@ -12,7 +12,7 @@ use std::sync::LazyLock;
 )]
 mod model_sinks {
     use crate::model::DisplayId;
-    use agent_screen_model::model::UnheldMap;
+    use agent_screen_model::model::{SessionDisplaysMap, UnheldMap};
     use std::collections::BTreeMap;
     use std::sync::{Arc, LazyLock, RwLock};
 
@@ -36,6 +36,15 @@ mod model_sinks {
     pub(super) static UNHELD: LazyLock<Arc<RwLock<UnheldMap>>> =
         LazyLock::new(|| Arc::new(RwLock::new(UnheldMap::new())));
 
+    /// Each live Agent Display an Agent Session uses, with the session
+    /// (`Displays::session_displays`), for the catches' threads.
+    pub(super) static SESSION_DISPLAYS: LazyLock<Arc<RwLock<SessionDisplaysMap>>> =
+        LazyLock::new(|| Arc::new(RwLock::new(SessionDisplaysMap::new())));
+
+    pub(crate) fn session_displays_handle() -> Arc<RwLock<SessionDisplaysMap>> {
+        SESSION_DISPLAYS.clone()
+    }
+
     pub(crate) fn unheld_handle() -> Arc<RwLock<UnheldMap>> {
         UNHELD.clone()
     }
@@ -55,15 +64,30 @@ mod model_sinks {
     }
 }
 
-use model_sinks::{RECORDED_OWNERS, RECORDED_SERIALS, SPACE_ELIGIBLE, UNHELD};
+use model_sinks::{RECORDED_OWNERS, RECORDED_SERIALS, SESSION_DISPLAYS, SPACE_ELIGIBLE, UNHELD};
 pub(crate) use model_sinks::{
-    record_serials_handle, recorded_owners_handle, space_eligible_handle, unheld_handle,
+    record_serials_handle, recorded_owners_handle, session_displays_handle, space_eligible_handle,
+    unheld_handle,
 };
 
 /// The lifetime of live Agent Display `id` if no Agent Session holds it,
 /// such as one the user made with Peek's +.
 pub(crate) fn unheld_lifetime(id: DisplayId) -> Option<u64> {
     UNHELD.read().ok()?.get(&id).copied()
+}
+
+/// The other live Agent Displays of the session using `display`.
+pub(crate) fn session_siblings(display: DisplayId) -> Vec<DisplayId> {
+    let Ok(all) = SESSION_DISPLAYS.read() else {
+        return Vec::new();
+    };
+    let Some(session) = all.get(&display) else {
+        return Vec::new();
+    };
+    all.iter()
+        .filter(|&(id, key)| *id != display && key == session)
+        .map(|(id, _)| *id)
+        .collect()
 }
 
 /// Whether `(display, window_id)` still holds an active (not returned, not
@@ -275,10 +299,14 @@ pub(crate) fn counts(displays: &[DisplayId]) -> HashMap<DisplayId, usize> {
 /// Windows on a display, with display-relative bounds, resolved through
 /// `effective_agent_display` and `RECORDED_OWNERS` (ADR 0018).
 pub(crate) fn on_display(display: DisplayId) -> Vec<Window> {
-    let windows = all();
+    on_display_in(display, &all())
+}
+
+/// `on_display`, by a window list (`all`) the caller read.
+pub(crate) fn on_display_in(display: DisplayId, windows: &[Window]) -> Vec<Window> {
     let online = online_display_areas();
     let owners = recorded_owners_snapshot();
-    let on = filter_on_display(display, &windows, &online, &owners);
+    let on = filter_on_display(display, windows, &online, &owners);
     note_seen(display, &on);
     on
 }

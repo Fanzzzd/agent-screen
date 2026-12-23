@@ -2,6 +2,7 @@
 //! handles, input queues and the latest element trees.
 
 mod autonomy;
+mod catches;
 mod elements;
 pub(crate) mod handover;
 pub(crate) mod hooks;
@@ -177,7 +178,8 @@ pub(crate) struct Core {
     /// Catches on apps `launch_app` started, kept while their display lives:
     /// a window such an app opens later, as `TextEdit` does for a second
     /// `open`, goes to the agent's display instead of the user's screen.
-    pub kept_catches: Vec<(DisplayId, crate::mac::catch::Catch)>,
+    /// One whose app hasn't taken it yet counts too.
+    pub(crate) kept_catches: catches::Kept,
     /// For apps the user took back: returns their new windows that open on
     /// the display by themselves.
     pub returning: Vec<(DisplayId, crate::mac::catch::Catch)>,
@@ -249,6 +251,7 @@ impl Core {
         displays.bind_space_eligible(windows::space_eligible_handle());
         displays.bind_record_serials(windows::record_serials_handle());
         displays.bind_unheld(windows::unheld_handle());
+        displays.bind_session_displays(windows::session_displays_handle());
         displays.transit = agent_screen_model::transit::Transit::new(crate::transit::load());
         let mut phones = Phones::default();
         load_dismissed_phones_into(&mut phones);
@@ -293,7 +296,7 @@ impl Core {
             launches: agent_screen_model::launch::LaunchCoordinator::new(),
             launch_auths: FxHashMap::default(),
             dropped_launches: std::sync::Arc::default(),
-            kept_catches: Vec::new(),
+            kept_catches: catches::Kept::default(),
             returning: Vec::new(),
             pending_returns: agent_screen_model::returns::Returns::default(),
             told: FxHashSet::default(),

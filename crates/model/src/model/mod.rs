@@ -8,6 +8,7 @@ use crate::prelude::*;
 mod display;
 mod displays;
 mod displays_access;
+mod displays_apps;
 mod displays_handover;
 mod displays_lifecycle;
 mod displays_placement;
@@ -19,7 +20,8 @@ mod types;
 
 pub use crate::request::{ControlAsk, Wait};
 pub use display::Display;
-pub use displays::{Displays, RecordSerialsMap, SpaceEligibleMap, UnheldMap};
+pub use displays::{Displays, RecordSerialsMap, SessionDisplaysMap, SpaceEligibleMap, UnheldMap};
+pub use displays_apps::{AppHandOn, At, Found, HandOn};
 pub use displays_transit::TransitCandidate;
 pub use geometry::{FrameRequest, Rect, frame_in_shot, shot_scale, usable_area};
 pub use serials::{

@@ -9,6 +9,13 @@ or "frameless". A pick in the results sets got=itemN; a press on a row sets
 got=rowN.
 QTLIST_STATE names a file the app rewrites on each change with the window,
 pop-up and item frames in global top-left points, as JSON.
+The JSON counts the results' "shows" and "hides" too, so a test can tell
+one opening from the next.
+QTLIST_ASK names a file the app reads every 50 ms for "N what", and does
+each new N once, with no input, as results that come from a server open:
+"results" opens the results, "hide" closes them, "window" opens an ordinary
+window in the middle of the main display, "close" closes that window. The
+JSON has the last N done as "asked".
 QTLIST_LOG names a file each press, open and close is appended to.
 
     python qtlist.py
@@ -47,6 +54,10 @@ class Window(QMainWindow):
         self.got = "none"
         self.picked = False
         self.keyed = False
+        self.shows = 0
+        self.hides = 0
+        self.asked = 0
+        self.other = None
         central = QWidget()
         layout = QVBoxLayout(central)
         layout.setContentsMargins(20, 20, 20, 20)
@@ -102,6 +113,42 @@ class Window(QMainWindow):
         self.results.installEventFilter(self)
         self.resize(600, 560)
         self.update_title()
+        if os.environ.get("QTLIST_ASK"):
+            self.asking = QTimer(self)
+            self.asking.timeout.connect(self.read_ask)
+            self.asking.start(50)
+
+    def read_ask(self):
+        try:
+            with open(os.environ["QTLIST_ASK"]) as f:
+                number, what = f.read().split()
+        except (FileNotFoundError, ValueError):
+            return
+        if int(number) == self.asked:
+            return
+        self.asked = int(number)
+        log(f"ask {number} {what}")
+        if what == "results":
+            self.search.setText("item")
+            self.completer.setCompletionPrefix("item")
+            self.completer.complete()
+        elif what == "hide":
+            self.results.hide()
+        elif what == "window":
+            self.open_other()
+        elif what == "close":
+            self.other.close()
+        self.update_title()
+
+    def open_other(self):
+        self.other = QMainWindow()
+        self.other.setWindowTitle("qtlist window")
+        self.other.setCentralWidget(QWidget())
+        self.other.resize(360, 240)
+        # Where the user is, so only Agent Screen can put it elsewhere.
+        main = QApplication.primaryScreen().availableGeometry()
+        self.other.move(main.center() - self.other.rect().center())
+        self.other.show()
 
     # The frames change as Agent Screen places the window.
     def moveEvent(self, event):
@@ -161,10 +208,14 @@ class Window(QMainWindow):
         kind = event.type()
         if kind == QEvent.Show:
             self.picked = False
+            if obj is self.results:
+                self.shows += 1
             log("open")
             # The frames once the pop-up has its place.
             QTimer.singleShot(50, self.update_title)
         elif kind == QEvent.Hide:
+            if obj is self.results:
+                self.hides += 1
             log("close" + (" after a pick" if self.picked else ""))
             self.update_title()
         elif kind == QEvent.WindowActivate and obj is self.results:
@@ -208,6 +259,9 @@ class Window(QMainWindow):
             rows.append([g.x(), g.y(), r.width(), r.height()])
         state = {
             "open": is_open,
+            "shows": self.shows,
+            "hides": self.hides,
+            "asked": self.asked,
             "got": self.got,
             "window": [
                 self.frameGeometry().x(),

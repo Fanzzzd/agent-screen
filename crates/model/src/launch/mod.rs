@@ -604,23 +604,11 @@ pub fn same_page(asked: &str, shown: &str) -> bool {
 
 /// Whether a catch keeps a window its app couldn't describe as it showed,
 /// as a busy running app's (#270), for the launch to take once the app
-/// describes it, and how many windows the catch may take after. Only a
-/// launch's own catch on a running app keeps one: not kept past the
-/// launch, not returning windows to the user, not waiting for a file, and
-/// with a window still to take. A catch on an app the launch starts takes
-/// any number of windows (`left` None); its launch watches the app start
-/// instead. The window kept uses up the one, so the next window the app
-/// makes, such as the user's Command-N, stays where it opens.
-pub fn keep_undescribed(
-    kept: bool,
-    returning: bool,
-    for_document: bool,
-    left: Option<usize>,
-) -> (bool, Option<usize>) {
-    match left {
-        Some(n) if n > 0 && !kept && !returning && !for_document => (true, Some(n - 1)),
-        _ => (false, left),
-    }
+/// describes it. Only a launch's own catch does: not kept past the launch,
+/// not returning windows to the user, not waiting for a file. The window
+/// must also be one the launch asked for (`Asked::enter_undescribed`).
+pub fn keep_undescribed(kept: bool, returning: bool, for_document: bool) -> bool {
+    !kept && !returning && !for_document
 }
 
 /// A window of the app, as accessibility lists it once the app answers.

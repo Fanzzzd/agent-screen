@@ -163,6 +163,18 @@ pub(crate) fn place_for_agent_if(
     })
 }
 
+/// Have AeroSpace file an agent's window under the monitor `screen_name`
+/// names, where it already is, inside its move lane. Blocking.
+pub(crate) fn file_for_agent_if(
+    target: WindowTarget,
+    screen_name: &str,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), String> {
+    LANES.agent_move(target.window_id, || {
+        super::placement::file_if(target, screen_name, &still_valid)
+    })
+}
+
 /// Move a recorded window from Review Display `from` onto `display` inside
 /// the per-window move lane (#414). Verifies `physically_on_display(from)`
 /// once before `AXPosition` (never inside `still_valid`, which AX re-checks

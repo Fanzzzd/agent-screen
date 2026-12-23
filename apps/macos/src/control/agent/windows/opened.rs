@@ -91,9 +91,8 @@ fn user_owned(
     };
     let undecided: std::collections::HashSet<u32> = c
         .kept_catches
-        .iter()
-        .filter(|(display, _)| *display == id)
-        .flat_map(|(_, k)| k.undecided())
+        .on(id)
+        .flat_map(crate::mac::catch::Catch::undecided)
         .collect();
     (
         d.released.clone(),
