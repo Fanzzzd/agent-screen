@@ -290,6 +290,18 @@ async fn real_right_click_keeps_menu_on_tree_timeout_only_while_authorized() {
             assert_eq!(calls.lock().len(), if picture { 3 } else { 2 });
         }
     }
+    // A platform that answers without the tree costs the menu's picture nothing either.
+    let (control, _) = scripted(vec![
+        ("elementAction", Ok(json!({"menuOpened":true}))),
+        (
+            "windowState",
+            Ok(json!({"treeError":"the window did not answer AT-SPI2"})),
+        ),
+        ("screenshot", Ok(shot())),
+    ]);
+    let result = action(&control, json!({"action":"press"})).await;
+    assert!(first_text(&result).starts_with("Tree unavailable: "));
+    assert_eq!(result.last().unwrap()["type"], "image");
 }
 
 #[tokio::test]

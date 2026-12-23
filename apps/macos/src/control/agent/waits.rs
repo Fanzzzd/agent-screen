@@ -24,6 +24,9 @@ enum Wait {
 /// Forget early cancels older than this, as for a wait that never came.
 const EARLY_CANCEL: Duration = Duration::from_secs(30);
 
+/// The oldest of more goes first, so a client can't pile them up.
+const MAX_EARLY_CANCELS: usize = 256;
+
 pub(super) type Cancel = Fuse<BoxFuture<'static, ()>>;
 
 fn with_live<R>(f: impl FnOnce(&mut HashMap<(u64, u64), Wait>) -> R) -> R {
@@ -58,6 +61,15 @@ pub(super) fn cancel(connection: u64, p: &Args<'_>) -> Result<Value, ControlErro
     let key = (connection, wire::cancel_wait_params(p)?);
     with_live(|waits| {
         if !matches!(waits.remove(&key), Some(Wait::Running(_))) {
+            let early = waits.iter().filter_map(|(key, wait)| match wait {
+                Wait::Cancelled(at) => Some((*at, *key)),
+                Wait::Running(_) => None,
+            });
+            if early.clone().count() >= MAX_EARLY_CANCELS
+                && let Some((_, oldest)) = early.min()
+            {
+                waits.remove(&oldest);
+            }
             waits.insert(key, Wait::Cancelled(Instant::now()));
         }
     });
@@ -84,6 +96,14 @@ fn a_cancel_ends_its_own_wait_whether_it_runs_yet_or_not() {
     assert!(begin(10, Some(2)).is_err());
     assert!(begin(10, Some(2)).is_ok());
     assert!(begin(10, None).unwrap().now_or_never().is_none());
+
+    let mut running = begin(30, Some(0)).unwrap();
+    for id in 1..=300 {
+        stop(30, id);
+    }
+    with_live(|waits| assert_eq!(waits.len(), 1 + MAX_EARLY_CANCELS));
+    assert!((&mut running).now_or_never().is_none());
+    assert!(begin(30, Some(1)).is_ok() && begin(30, Some(300)).is_err());
 
     drop(begin(10, Some(3)).unwrap());
     with_live(|waits| assert!(!waits.contains_key(&(10, 3))));

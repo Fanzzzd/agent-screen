@@ -65,7 +65,6 @@ impl Feedback<'_> {
         content: &mut Vec<Value>,
         pending: &mut Option<Pending>,
     ) -> Result<(), ControlError> {
-        let mut menu_read = None;
         let (image, settle) = match self {
             Self::Screenshot => (true, false),
             Self::Input { image, .. } => (*image, true),
@@ -96,14 +95,19 @@ impl Feedback<'_> {
                         .call_cancellable(ControlMethod::Settle, &target, cancel)
                         .await?;
                 }
-                let read =
-                    window_state(control, (display, window, scope), image && !menu, cancel).await;
-                match read {
-                    Ok(rows) if menu_shot => menu_read = Some((rows, p.result)),
+                let read = window_state(
+                    control,
+                    (display, window, scope),
+                    image && !menu,
+                    ReadResult::After(p.result),
+                    cancel,
+                );
+                match read.await {
                     Ok(rows) => {
-                        (*content, *pending) =
-                            rows.content(control, ReadResult::After(p.result))?;
-                        return Ok(());
+                        (*content, *pending) = rows;
+                        if !menu_shot {
+                            return Ok(());
+                        }
                     }
                     Err(e) if e.code_kind() == ErrorCode::OffScreen => {
                         content.push(text(format!("Done. Afterwards {}.", e.message)));
@@ -142,17 +146,8 @@ impl Feedback<'_> {
             settle,
             news: true,
         };
-        let result = self
-            .display_read(control, request, image, cancel, content)
-            .await;
-        if let Some((rows_read, mode)) = menu_read
-            && !cancel.is_cancelled()
-        {
-            let rows;
-            (rows, *pending) = rows_read.content(control, ReadResult::After(mode))?;
-            content.splice(..0, rows);
-        }
-        result
+        self.display_read(control, request, image, cancel, content)
+            .await
     }
 
     async fn display_read(

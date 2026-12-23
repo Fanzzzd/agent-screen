@@ -119,7 +119,7 @@ Each session only drives its own display. Agents are guided in their use of the 
 
 Tree comparisons stay in memory per connection and session. They store no screenshots. App Notes are shared tips saved by the app instance.
 
-`computer` works from screenshots alone, even if the app exposes no controls. `act_on_element` normally returns an image and only the changed rows. It returns the current tree when there is no reliable comparison or the layout changes. On macOS, a newly detected menu can extend beyond the window, so the image shows the whole display. `read_text` leaves pending clicks and popup holds alone. Use `result: "state"` for a full read, `"changes"` for changes alone, or `"none"` to skip both. Add `image: true` to `"none"` for a display screenshot without a tree read.
+`computer` works from screenshots alone, even if the app exposes no controls. `act_on_element` normally returns an image and only the changed rows. It returns the current tree when there is no reliable comparison or the layout changes. On macOS, a newly detected menu can extend beyond the window, so the image shows the whole display. `read_text` leaves pending clicks and popup holds alone. Use `result: "state"` for a full read, `"changes"` for changes and a picture only when a menu opens, or `"none"` to skip both. Add `image: true` to `"none"` for a display screenshot without a tree read.
 
 If the focused window leaves an Agent Display, keyboard input stops until the agent selects a window again. If the window closes, keys can return to another window of the same app on that display. When macOS opens a document as a tab in a window on another display, `launch_app` leaves that window in place and tries to close only the new tab.
 

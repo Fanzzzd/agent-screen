@@ -35,10 +35,10 @@ pub(super) async fn get_window_state(
         control,
         (p.display_id.0, p.window_id.0, scope),
         p.image.unwrap_or(true),
+        ReadResult::Inspect(session),
         cancel,
     )
-    .await?
-    .content(control, ReadResult::Inspect(session))
+    .await
     .map(|(content, pending)| (Output::Content(content), pending))
 }
 
@@ -237,21 +237,16 @@ pub(super) fn put_first(
     }
 }
 
-pub(super) struct WindowRead {
-    epoch: u64,
-    key: BaselineKey,
-    want_image: bool,
-    state: Object,
-}
-
+/// Read a window. Its tree goes into the content as the call ends.
 pub(super) async fn window_state(
     control: &Control,
     key @ (display, window, scope): BaselineKey,
     want_image: bool,
+    read: ReadResult<'_>,
     cancel: &CancellationToken,
-) -> Result<WindowRead, ControlError> {
+) -> Result<(Vec<Value>, Option<Pending>), ControlError> {
     let epoch = control.tree_epoch();
-    let state = control
+    let mut state = control
         .call_cancellable(
             ControlMethod::WindowState,
             &WindowStateRequest {
@@ -265,106 +260,84 @@ pub(super) async fn window_state(
         )
         .await
         .inspect_err(window_error(control, display, window))?;
-    Ok(WindowRead {
-        epoch,
-        key,
-        want_image,
-        state,
-    })
-}
-
-impl WindowRead {
-    pub(super) fn content(
-        self,
-        control: &Control,
-        read: ReadResult<'_>,
-    ) -> Result<(Vec<Value>, Option<Pending>), ControlError> {
-        let Self {
+    let mut pending = None;
+    let image = want_image.then(|| reply_image(&state)).flatten();
+    let mut strayed = strayed_note(&state);
+    let window_label = state.remove("window").unwrap_or(Value::Null);
+    let mut content = if let Some(reason) = state.get("treeError").and_then(Value::as_str) {
+        let Some(image) = image else {
+            return Err(ControlError::new("tree_unavailable", reason));
+        };
+        vec![
+            text(format!(
+                "Window {window}: {window_label}. Tree unavailable: {reason}. This image shows the window only. Use computer(screenshot) for display coordinates.{strayed}"
+            )),
+            image,
+        ]
+    } else {
+        if image.is_some() {
+            strayed.push_str(" The image shows just this window.");
+        } else if want_image {
+            strayed.push_str(" Window screenshot unavailable.");
+        }
+        let completeness = Completeness::from_wire_json(
+            state.get("truncated").and_then(Value::as_bool),
+            state.get("truncationReasons"),
+        );
+        let truncated = if completeness.is_complete() {
+            String::new()
+        } else if completeness.reasons().is_empty() {
+            " (truncated)".into()
+        } else {
+            format!(" (truncated: {})", completeness.reasons().describe())
+        };
+        let Some(Value::String(tree)) = state.remove("tree") else {
+            return Err(ControlError::new(
+                "failed",
+                "windowState reply is missing a string tree",
+            ));
+        };
+        let snapshot = TreeSnapshot::new(tree, completeness);
+        let root_note = scope
+            .root
+            .map(|root| format!(" Subtree root [{root}]."))
+            .unwrap_or_default();
+        let elements = state.get("elements").unwrap_or(&Value::Null);
+        let (delivery, render): (_, Render) = match read {
+            ReadResult::After(None) => (Delivery::State, WindowState::automatic),
+            ReadResult::After(Some(ElementResultParam::Changes)) => {
+                (Delivery::Changes, WindowState::changes)
+            }
+            _ => (Delivery::State, WindowState::content),
+        };
+        let seen = SeenTree {
             epoch,
             key,
-            want_image,
-            mut state,
-        } = self;
-        let (_, window, scope) = key;
-        let mut pending = None;
-        let image = want_image.then(|| reply_image(&state)).flatten();
-        let mut strayed = strayed_note(&state);
-        let window_label = state.remove("window").unwrap_or(Value::Null);
-        let mut content = if let Some(reason) = state.get("treeError").and_then(Value::as_str) {
-            let Some(image) = image else {
-                return Err(ControlError::new("tree_unavailable", reason));
-            };
-            vec![
-                text(format!(
-                    "Window {window}: {window_label}. Tree unavailable: {reason}. This image shows the window only. Use computer(screenshot) for display coordinates.{strayed}"
-                )),
-                image,
-            ]
-        } else {
-            if image.is_some() {
-                strayed.push_str(" The image shows just this window.");
-            } else if want_image {
-                strayed.push_str(" Window screenshot unavailable.");
-            }
-            let completeness = Completeness::from_wire_json(
-                state.get("truncated").and_then(Value::as_bool),
-                state.get("truncationReasons"),
-            );
-            let truncated = if completeness.is_complete() {
-                String::new()
-            } else if completeness.reasons().is_empty() {
-                " (truncated)".into()
-            } else {
-                format!(" (truncated: {})", completeness.reasons().describe())
-            };
-            let Some(Value::String(tree)) = state.remove("tree") else {
-                return Err(ControlError::new(
-                    "failed",
-                    "windowState reply is missing a string tree",
-                ));
-            };
-            let snapshot = TreeSnapshot::new(tree, completeness);
-            let root_note = scope
-                .root
-                .map(|root| format!(" Subtree root [{root}]."))
-                .unwrap_or_default();
-            let elements = state.get("elements").unwrap_or(&Value::Null);
-            let (delivery, render): (_, Render) = match read {
-                ReadResult::After(None) => (Delivery::State, WindowState::automatic),
-                ReadResult::After(Some(ElementResultParam::Changes)) => {
-                    (Delivery::Changes, WindowState::changes)
-                }
-                _ => (Delivery::State, WindowState::content),
-            };
-            let seen = SeenTree {
-                epoch,
-                key,
-                snapshot: snapshot.clone(),
-                delivery,
-            };
-            let view = WindowState {
-                window,
-                root: scope.root,
-                depth_limited: state.get("depthLimited") == Some(&Value::Bool(true)),
-                header: format!(
-                    "Window {window}: {window_label} {elements} elements{truncated}.{root_note}"
-                ),
-                strayed,
-                before: None,
-                snapshot,
-                image,
-            };
-            pending = Some(Pending {
-                seen,
-                rows: Some((0, view, render)),
-            });
-            Vec::new()
+            snapshot: snapshot.clone(),
+            delivery,
         };
-        if let ReadResult::Inspect(session) = read
-            && let Some(note) = unseen_note(state.get("appNote"), session, control)
-        {
-            put_first(&mut content, &mut pending, note_text(&note));
-        }
-        Ok((content, pending))
+        let view = WindowState {
+            window,
+            root: scope.root,
+            depth_limited: state.get("depthLimited") == Some(&Value::Bool(true)),
+            header: format!(
+                "Window {window}: {window_label} {elements} elements{truncated}.{root_note}"
+            ),
+            strayed,
+            before: None,
+            snapshot,
+            image,
+        };
+        pending = Some(Pending {
+            seen,
+            rows: Some((0, view, render)),
+        });
+        Vec::new()
+    };
+    if let ReadResult::Inspect(session) = read
+        && let Some(note) = unseen_note(state.get("appNote"), session, control)
+    {
+        put_first(&mut content, &mut pending, note_text(&note));
     }
+    Ok((content, pending))
 }

@@ -493,3 +493,20 @@ fn completeness_wire_decoding_is_backwards_compatible_and_fails_closed() {
         "time budget, partial read error"
     );
 }
+
+#[test]
+fn only_rows_the_agent_could_rebuild_become_a_baseline() {
+    let key = (7, 8, Scope::default());
+    let (a, b) = (
+        TreeSnapshot::complete("[1] button A"),
+        TreeSnapshot::complete("[1] button B"),
+    );
+    assert!(a.same_layout(&b));
+    assert!(!a.same_layout(&TreeSnapshot::complete("  [1] button A")));
+    let mut trees = TreeBaselines::new();
+    assert_eq!(trees.update(key, a.clone(), Delivery::State), None);
+    // A wait names the changes only, so its tree is no baseline for a compact answer.
+    assert_eq!(trees.update(key, b.clone(), Delivery::WaitOnly), Some(a));
+    assert_eq!(trees.update(key, b.clone(), Delivery::Changes), None);
+    assert_eq!(trees.update(key, b.clone(), Delivery::State), Some(b));
+}

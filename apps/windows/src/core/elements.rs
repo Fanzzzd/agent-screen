@@ -340,18 +340,22 @@ impl WindowsCore {
                 "bounds": win.bounds,
             }),
         );
+        let in_place = || {
+            let current = self.live_owned_display(connection, req.display_id)?;
+            if current.bounds != managed.bounds
+                || self.resolve_display_window(&current, req.window_id)? != win
+                || self.check_target_policy(win.pid)?.blocks_background()
+            {
+                return Err(CoreError::failed("the window changed during the read"));
+            }
+            Ok(())
+        };
         let uia_read = match uia_read {
             Ok(read) => Some(read),
             Err(
                 UiaError::WindowUnavailable(_) | UiaError::Unresponsive | UiaError::Platform(_),
             ) if req.root.is_none() => {
-                let current = self.live_owned_display(connection, req.display_id)?;
-                if current.bounds != managed.bounds
-                    || self.resolve_display_window(&current, req.window_id)? != win
-                    || self.check_target_policy(win.pid)?.blocks_background()
-                {
-                    return Err(CoreError::failed("the window changed during the read"));
-                }
+                in_place()?;
                 if req.image == Some(false) {
                     return Err(CoreError {
                         code: "tree_unavailable",
@@ -382,6 +386,8 @@ impl WindowsCore {
                     "neither UI Automation nor capture returned a window",
                 ));
             }
+            // Windows can move the display before the capture finds its monitor.
+            in_place()?;
             out.insert(
                 "treeError".into(),
                 json!("the window did not answer UI Automation"),
