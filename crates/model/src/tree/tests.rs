@@ -516,4 +516,18 @@ fn only_rows_the_agent_could_rebuild_become_a_baseline() {
     let moved = TreeSnapshot::complete("  [1] button C");
     assert_eq!(trees.update(key, moved.clone(), Delivery::Changes), Some(b));
     assert_eq!(trees.update(key, moved, Delivery::State), None);
+
+    // Merging keeps the old order, which a shown partial tree contradicts.
+    let whole = TreeSnapshot::complete("[1] button A\n[2] button B");
+    let partial = |tree| TreeSnapshot::truncated(tree, TruncationReasons::NODE_CAP);
+    for (cut, usable) in [
+        ("[2] button B\n[1] button A", false),
+        ("[2] button B", true),
+    ] {
+        let mut trees = TreeBaselines::new();
+        trees.update(key, whole.clone(), Delivery::State);
+        trees.update(key, partial(cut), Delivery::State);
+        let before = trees.update(key, whole.clone(), Delivery::State);
+        assert_eq!(before.is_some(), usable, "{cut}");
+    }
 }

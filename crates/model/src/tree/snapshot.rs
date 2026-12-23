@@ -232,13 +232,22 @@ impl TreeSnapshot {
     /// A row edit can describe an update only if order, nesting and
     /// unnumbered lines (such as depth limits) still match.
     pub fn same_layout(&self, after: &Self) -> bool {
-        fn key(line: &str) -> &str {
-            match (number(line), line.split_once(']')) {
+        self.layout().eq(after.layout())
+    }
+
+    fn layout(&self) -> impl Iterator<Item = &str> {
+        self.tree
+            .lines()
+            .map(|line| match (number(line), line.split_once(']')) {
                 (Some(_), Some((prefix, _))) => prefix,
                 _ => line,
-            }
-        }
-        self.tree.lines().map(key).eq(after.tree.lines().map(key))
+            })
+    }
+
+    /// Whether `whole` has every row of this tree, in the same order.
+    fn is_part_of(&self, whole: &Self) -> bool {
+        let mut rows = whole.layout();
+        self.layout().all(|row| rows.any(|other| other == row))
     }
 
     /// What changed from `self` (before) to `after`, by element number.
@@ -422,21 +431,20 @@ impl TreeBaselines {
             .filter(|(_, _, shown)| *shown)
             .map(|(_, tree, _)| tree);
         let unchanged = before == Some(&snapshot);
-        let next = match (&previous, snapshot.is_truncated()) {
-            (Some((_, existing, visible)), true)
-                if *visible || matches!(delivery, Delivery::WaitOnly) =>
-            {
-                existing.merge_partial(&snapshot)
-            }
-            _ => snapshot,
-        };
+        let merged = previous
+            .as_ref()
+            .filter(|(_, _, shown)| *shown || matches!(delivery, Delivery::WaitOnly))
+            .filter(|_| snapshot.is_truncated())
+            .map(|(_, tree, _)| tree.merge_partial(&snapshot));
+        let next = merged.as_ref().unwrap_or(&snapshot);
         let shown = match delivery {
-            Delivery::State => true,
+            Delivery::State => snapshot.is_part_of(next),
             Delivery::Changes => {
-                before.is_none_or(|before| before.is_complete() && before.same_layout(&next))
+                before.is_none_or(|before| before.is_complete() && before.same_layout(next))
             }
             Delivery::WaitOnly => unchanged,
         };
+        let next = merged.unwrap_or(snapshot);
         let before = previous.and_then(|(_, tree, visible)| visible.then_some(tree));
         let mut bytes = next.tree.capacity();
         if bytes > MAX_TREE_BYTES {
