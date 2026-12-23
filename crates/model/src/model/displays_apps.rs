@@ -3,7 +3,7 @@
 //! started it (#702). `Displays::end` hands on the apps of a display that
 //! ended.
 
-use super::{Display, DisplayId, Displays, SessionDisplaysMap, WindowTarget};
+use super::{Display, DisplayId, DisplayRole, Displays, SessionDisplaysMap, WindowTarget};
 #[cfg(not(test))]
 use crate::prelude::*;
 
@@ -35,8 +35,9 @@ pub struct Found {
     pub landed: bool,
     /// `AppHandOn::from` still has a window of the app.
     pub holds_some: bool,
-    /// The app made a window since the caller looked, which its catch heard
-    /// of and no record has yet: it may be on `AppHandOn::from`.
+    /// The app made a window since the caller looked, or its catch hadn't
+    /// decided one (`new_window::made::Made::moved_on`). No record has it
+    /// yet: it may be on `AppHandOn::from`, or on its way there.
     pub made_since: bool,
 }
 
@@ -50,6 +51,23 @@ pub enum HandOn {
     Refused,
     /// Nothing changed: look at the windows again first.
     LookAgain,
+}
+
+impl AppHandOn {
+    /// Whether `window`, off `from` at a display of role `at`, is on its
+    /// way there: a window is claimed for its display before it moves onto
+    /// it, and `claimed` is the display it is claimed for.
+    pub fn is_coming(
+        &self,
+        window: WindowTarget,
+        at: DisplayRole,
+        claimed: Option<DisplayId>,
+    ) -> bool {
+        window.pid == self.target.pid
+            && window != self.target
+            && at == DisplayRole::User
+            && claimed == Some(self.from)
+    }
 }
 
 impl<H> Displays<H> {

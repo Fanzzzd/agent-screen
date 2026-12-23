@@ -1,11 +1,14 @@
 use super::authority::{Aim, Authority};
 use super::follow::{Place, follow, not_elsewhere};
 use super::settle::Newcomer;
+use super::ticket::Ticket;
 use super::workers::{self, Lease};
 use super::{acted_recently, end_cold_start, others_acted_recently, seen, user_acted_recently};
 use crate::mac::{ax, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use agent_screen_model::new_window::caught::{Caught, SETTLE_BY, Settled, Waited};
+use agent_screen_model::new_window::asked::{Asked, Turn};
+use agent_screen_model::new_window::caught::{Caught, LOOK_EVERY, Settled, Waited};
+use agent_screen_model::new_window::made::Made;
 use agent_screen_model::new_window::{Owner, Seen};
 use objc2_application_services::AXUIElement;
 use objc2_core_foundation::CFString;
@@ -13,7 +16,7 @@ use parking_lot::Mutex;
 use std::ffi::c_void;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 type Observer = *mut c_void;
 
@@ -85,27 +88,6 @@ struct Options {
     kept: bool,
 }
 
-/// The windows an app made since its catch began, for whoever read the
-/// window list meanwhile.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-pub(crate) struct Made {
-    count: u64,
-    last: Option<Instant>,
-}
-
-impl Made {
-    fn another(&mut self) {
-        self.count += 1;
-        self.last = Some(Instant::now());
-    }
-
-    /// How long until the window list surely has the last one: it can
-    /// come later than Accessibility's notice.
-    pub(crate) fn listed_in(self) -> Option<Duration> {
-        SETTLE_BY.checked_sub(self.last?.elapsed())
-    }
-}
-
 struct Target {
     tabs: super::TabGuard,
     can_move: Option<MoveGuard>,
@@ -113,8 +95,8 @@ struct Target {
     /// Which display it takes windows onto, and until when.
     authority: Arc<Authority>,
     made: Mutex<Made>,
-    /// How many more windows to take; None for every one.
-    left: Mutex<Option<usize>>,
+    /// Which of the app's new windows to take.
+    asked: Arc<Mutex<Asked>>,
     /// The last window taken.
     taken: Mutex<Option<u32>>,
     /// The first window the app made that it couldn't describe as it
@@ -149,12 +131,20 @@ impl Target {
     }
 }
 
-/// Whether to take a new window, and how many are left after it.
-fn take(left: Option<usize>) -> (bool, Option<usize>) {
-    match left {
-        None => (true, None),
-        Some(0) => (false, Some(0)),
-        Some(n) => (true, Some(n - 1)),
+/// A window the app just made, until the catch moved it or left it where it
+/// is (`Made`).
+struct Deciding(Arc<Target>);
+
+impl Deciding {
+    fn begin(target: &Arc<Target>) -> Self {
+        target.made.lock().another(Instant::now());
+        Self(Arc::clone(target))
+    }
+}
+
+impl Drop for Deciding {
+    fn drop(&mut self) {
+        self.0.made.lock().decided();
     }
 }
 
@@ -265,7 +255,7 @@ impl Catch {
                     pid,
                     authority,
                     made: Mutex::new(Made::default()),
-                    left: Mutex::new(limit),
+                    asked: Arc::new(Mutex::new(Asked::new(limit))),
                     taken: Mutex::new(None),
                     undescribed: Mutex::new(None),
                     threads: Mutex::new(Vec::new()),
@@ -449,18 +439,19 @@ unsafe fn tear_down(observer: usize, target: &Arc<Target>) {
 
 fn note_undescribed(target: &Target, window: &AXUIElement) {
     let mut undescribed = target.undescribed.lock();
-    let mut left = target.left.lock();
+    let mut asked = target.asked.lock();
     if undescribed.is_none() {
-        let (keeps, after) = agent_screen_model::launch::keep_undescribed(
+        let (keeps, _) = agent_screen_model::launch::keep_undescribed(
             target.kept.load(Ordering::Relaxed),
             target.home.is_some(),
             target.document.is_some(),
-            *left,
+            asked.free(),
         );
         if keeps {
             *undescribed =
                 Some(ax::window_id(window).map_or(Undescribed::Unnumbered, Undescribed::Numbered));
-            *left = after;
+            let window = asked.enter();
+            asked.take(window);
         }
     }
 }
@@ -482,7 +473,7 @@ extern "C" fn created(
         Arc::increment_strong_count(target);
         (&*element, &Arc::from_raw(target))
     };
-    target.made.lock().another();
+    let deciding = Deciding::begin(target);
     if target.authority.paused() {
         return;
     }
@@ -559,44 +550,64 @@ extern "C" fn created(
     if !target.kept.load(Ordering::Relaxed) && !can_move_launch_target(target) {
         return;
     }
-    if !take(*target.left.lock()).0 {
-        tracing::info!(
-            "catch: pid {} made another window, {:?}, after the one Agent Screen asked for; left where it is",
-            target.pid,
-            ax::window_id(window)
-        );
+    let ticket = Ticket::new(&target.asked);
+    let turn = ticket.turn();
+    if turn == Turn::Never {
+        leave_another(target, ax::window_id(window));
         return;
     }
     let kept = target.kept.load(Ordering::Relaxed);
     let mut newcomer = Newcomer::new(window);
     match newcomer.caught(&aim, kept) {
-        Caught::Goes => bring(target, &aim, kept, &newcomer),
-        Caught::Stays => leave(target, &aim, &mut newcomer),
-        Caught::NotYet => settle_later(target, aim, kept, newcomer),
+        Caught::Goes if turn == Turn::Now => bring(target, &aim, kept, &newcomer, ticket),
+        Caught::Stays => {
+            ticket.pass();
+            leave(target, &aim, &mut newcomer);
+        }
+        Caught::Goes | Caught::NotYet => settle_later(deciding, aim, kept, newcomer, ticket),
     }
+}
+
+/// One window more than Agent Screen asked for: it may be the user's.
+fn leave_another(target: &Target, window: Option<u32>) {
+    tracing::info!(
+        "catch: pid {} made another window, {window:?}, after the one Agent Screen asked for; left where it is",
+        target.pid
+    );
 }
 
 /// Look at the window again on a thread of its own, while this one hears
 /// of the app's other windows (`Newcomer::settle`), then move it, unless
-/// the app or its display changed hands meanwhile.
-fn settle_later(target: &Arc<Target>, aim: Aim, kept: bool, mut newcomer: Newcomer) {
-    let on = Arc::clone(target);
+/// the app or its display changed hands meanwhile, or the windows before it
+/// turn out to be all Agent Screen asked for.
+fn settle_later(deciding: Deciding, aim: Aim, kept: bool, mut newcomer: Newcomer, ticket: Ticket) {
+    let target = Arc::clone(&deciding.0);
     let looks = std::thread::Builder::new()
         .name("agent-screen-catch-settle".into())
         .spawn(move || {
+            let on = &deciding.0;
             let (errand, began) = (aim.errand(), Instant::now());
-            let settled = newcomer.settle(&aim, kept, |span| {
+            let holding = |span| {
                 on.authority.wait(&errand, span);
-                let holding = still_authorized_for_move(&on, &aim, kept);
+                still_authorized_for_move(on, &aim, kept)
+            };
+            let mut settled = newcomer.settle(&aim, kept, |span| {
+                let holding = holding(span);
                 Waited::after(began.elapsed(), holding)
             });
+            if settled == Settled::Goes && !ticket.wait(|| holding(LOOK_EVERY)) {
+                settled = Settled::Over;
+            }
             // Somebody may have taken the window on or back since.
             let ours = newcomer
                 .id()
                 .is_none_or(|id| !windows::is_users(id) && not_elsewhere(id, aim.display));
             match settled {
-                Settled::Goes if ours => bring(&on, &aim, kept, &newcomer),
-                Settled::Stays => leave(&on, &aim, &mut newcomer),
+                Settled::Goes if ours => bring(on, &aim, kept, &newcomer, ticket),
+                Settled::Stays => {
+                    ticket.pass();
+                    leave(on, &aim, &mut newcomer);
+                }
                 Settled::Goes | Settled::Over => tracing::info!(
                     "catch: window {:?} or its app changed hands before it settled; not moved to display {}",
                     newcomer.id(),
@@ -612,19 +623,15 @@ fn settle_later(target: &Arc<Target>, aim: Aim, kept: bool, mut newcomer: Newcom
 
 /// Move the window onto the display `aim` had as the app made it, while
 /// the catch still has a say there. Blocking.
-fn bring(target: &Target, aim: &Aim, kept: bool, newcomer: &Newcomer) {
+fn bring(target: &Target, aim: &Aim, kept: bool, newcomer: &Newcomer, ticket: Ticket) {
     let window: &AXUIElement = newcomer.window.get();
     let still_valid = || still_authorized_for_move(target, aim, kept);
     if !still_valid() {
         return;
     }
-    {
-        let mut left = target.left.lock();
-        let (taken, after) = take(*left);
-        if !taken {
-            return;
-        }
-        *left = after;
+    if !ticket.take() {
+        leave_another(target, newcomer.id());
+        return;
     }
     if !kept && !target.tabs.allows(target.pid, window) {
         return;
@@ -761,20 +768,4 @@ fn return_users_window(window: &AXUIElement, home: Rect) {
     let _returning = crate::mac::claims::returning();
     let moved = ax::set_element_frame_if(window, frame, &|| true).is_ok();
     tracing::debug!("catch: returned a window of the user's app: {moved}");
-}
-
-#[cfg(test)]
-mod tests {
-    use super::take;
-
-    #[test]
-    fn takes_only_as_many_windows_as_asked() {
-        assert_eq!(take(Some(1)), (true, Some(0)));
-        assert_eq!(
-            take(Some(0)),
-            (false, Some(0)),
-            "the user's next window stays"
-        );
-        assert_eq!(take(None), (true, None));
-    }
 }

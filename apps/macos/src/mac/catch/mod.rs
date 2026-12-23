@@ -9,6 +9,7 @@ mod observer;
 mod settle;
 mod tabs;
 pub(crate) use tabs::{BlockedTab, TabGuard};
+mod ticket;
 mod workers;
 
 pub(crate) use authority::{Authority, Hold};

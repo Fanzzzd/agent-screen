@@ -4,13 +4,15 @@ use super::super::displays::sync_user_made;
 use crate::control::off;
 use crate::core::Core;
 use crate::mac::catch::{Authority, Catch, Hold};
-use crate::mac::{app, cg, windows};
+use crate::mac::{app, cg, claims, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::model::{Found, HandOn};
+use agent_screen_model::new_window::made::Made;
 use agent_screen_model::placement::{Holder, NamedApp};
 use gpui::{AsyncApp, Context, Entity};
 use objc2::MainThreadMarker;
 use serde_json::{Value, json};
+use std::time::{Duration, Instant};
 
 /// Windows of the agent's apps left on the user's screen because both the
 /// user and the agent had just acted, or neither, not reported before.
@@ -162,6 +164,33 @@ pub(in crate::control::agent) async fn try_catch(
 /// How often `app_followed` looks at an app that keeps making windows.
 const FOLLOW_LOOKS: u32 = 4;
 
+/// How long `app_followed` waits for the app's catch to decide the windows
+/// it made. A pop-up settles in 150 ms, but a busy app answers late.
+const DECIDED_BY: Duration = Duration::from_secs(2);
+
+/// Wait until the window list has each window app `target` made where it
+/// belongs (`Made::settles_in`). Returns whether that came by `until`.
+async fn windows_settled(
+    core: &Entity<Core>,
+    to: DisplayId,
+    target: WindowTarget,
+    until: Instant,
+    cx: &mut AsyncApp,
+) -> bool {
+    loop {
+        let rest = core.read_with(cx, |c, _| {
+            c.displays.app_to_hand_on(to, target)?;
+            let made = c.kept_catches.of(target.pid)?.made();
+            made.settles_in(Instant::now())
+        });
+        let Some(rest) = rest else { return true };
+        if Instant::now() >= until {
+            return false;
+        }
+        cx.background_executor().timer(rest).await;
+    }
+}
+
 /// `place_window` put the window `target` on display `to`, or failed with
 /// it there (`landed`): when another display of the session started its app
 /// and has no window of it left, `to` started it from now on, with its
@@ -175,14 +204,11 @@ pub(in crate::control::agent) async fn app_followed(
     cx: &mut AsyncApp,
 ) {
     let pid = target.pid;
+    let until = Instant::now() + DECIDED_BY;
     for _ in 0..FOLLOW_LOOKS {
         let made = |c: &Core| c.kept_catches.of(pid).map(Catch::made);
-        // The window list may not have the app's newest window yet.
-        if let Some(rest) = core.read_with(cx, |c, _| {
-            c.displays.app_to_hand_on(to, target)?;
-            made(c)?.listed_in()
-        }) {
-            cx.background_executor().timer(rest).await;
+        if !windows_settled(core, to, target, until, cx).await {
+            break;
         }
         let found = core.read_with(cx, |c, _| {
             let on = c.displays.app_to_hand_on(to, target)?;
@@ -194,7 +220,7 @@ pub(in crate::control::agent) async fn app_followed(
         let Some((on, not_its, made_before)) = found else {
             return;
         };
-        let (from, recorded) = (on.from, on.recorded.clone());
+        let (from, recorded, coming) = (on.from, on.recorded.clone(), on.clone());
         let holds_some = off(cx, move || {
             let shown = windows::on_display(from);
             let ids = shown.iter().map(|w| w.target.window_id).collect();
@@ -203,6 +229,16 @@ pub(in crate::control::agent) async fn app_followed(
                 .iter()
                 .chain(away.iter().map(|(w, _)| w))
                 .any(|w| w.target.pid == pid && w.target != target)
+                || windows::all().iter().any(|w| {
+                    let window = w.target.window_id;
+                    w.target.pid == pid
+                        && !not_its.contains(&window)
+                        && coming.is_coming(
+                            w.target,
+                            windows::display_role(w),
+                            claims::display_of(window),
+                        )
+                })
         })
         .await;
         let done = core.update(cx, |c, cx| {
@@ -211,7 +247,7 @@ pub(in crate::control::agent) async fn app_followed(
             let found = Found {
                 landed,
                 holds_some,
-                made_since: made(c) != made_before,
+                made_since: Made::moved_on(made_before, made(c)),
             };
             let done = c.displays.hand_on_app(&on, found);
             if done == HandOn::Done {
@@ -223,7 +259,9 @@ pub(in crate::control::agent) async fn app_followed(
             return;
         }
     }
-    tracing::info!("app {pid}: it keeps making windows; it stays with the display that started it");
+    tracing::info!(
+        "app {pid}: its new windows never settled; it stays with the display that started it"
+    );
 }
 
 /// What goes on with an app the model just handed on.

@@ -27,8 +27,8 @@ pub(super) struct Aim {
 pub(super) struct Errand {
     aim: Aim,
     /// The display it keeps the window on: the aim's, or for a window its
-    /// app opened on a sibling, that one. The latter goes on as the app
-    /// moves to that sibling.
+    /// app opened on a sibling, that one. The latter goes on if the app
+    /// next moves to that sibling, and ends with any other move.
     onto: DisplayId,
 }
 
@@ -53,8 +53,11 @@ struct State {
 impl State {
     fn allows(&self, errand: &Errand) -> bool {
         !self.over
-            && (self.aim.generation == errand.aim.generation
-                || (errand.onto != errand.aim.display && errand.onto == self.aim.display))
+            && match self.aim.generation - errand.aim.generation {
+                0 => true,
+                1 => errand.onto != errand.aim.display && errand.onto == self.aim.display,
+                _ => false,
+            }
     }
 }
 
@@ -205,6 +208,17 @@ pub(super) mod tests {
         assert!(authority.allows(&on_sibling), "the app came to it");
         authority.turn_to(3, SECOND, None);
         assert!(!authority.allows(&on_sibling), "and went on");
+        turn_to_second(&authority);
+        assert!(!authority.allows(&on_sibling), "for good, also once back");
+    }
+
+    #[test]
+    fn work_on_a_sibling_ends_as_the_app_goes_elsewhere_first() {
+        let authority = on_first();
+        let on_sibling = authority.aim().errand_on(2);
+        authority.turn_to(3, SECOND, None);
+        turn_to_second(&authority);
+        assert!(!authority.allows(&on_sibling));
     }
 
     #[test]
