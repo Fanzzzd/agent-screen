@@ -609,11 +609,10 @@ fn a_wait_fails_when_omniwm_stops_running() {
     ));
     publisher.state.lock().desired.windows.push(window(9, 99));
     publisher.publish().unwrap();
-    std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(50));
-        running.store(false, Ordering::Release);
-    });
-    let error = publisher.wait_window(9, || {}).unwrap_err();
+    // Stop after the initial liveness check, before capability validation.
+    let error = publisher
+        .wait_window(9, || running.store(false, Ordering::Release))
+        .unwrap_err();
     assert!(error.contains("stopped running"), "{error}");
 }
 
