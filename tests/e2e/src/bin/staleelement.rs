@@ -172,40 +172,52 @@ fn unless_yours(
         "expected a fresh {app}: {}",
         launched.first_text()
     );
-    let window = if let Some(window) = launched.window() {
-        window.window_id
-    } else {
-        anyhow::ensure!(
-            launched.get("pending_late_window") == true,
-            "{}",
-            launched.first_text()
-        );
-        let start = std::time::Instant::now();
-        loop {
-            if let Ok(view) = View::of(client, id, app) {
-                break view.window;
-            }
-            anyhow::ensure!(start.elapsed().as_secs() < 30, "no {app} window");
-            sleep_ms(250);
-        }
-    };
     let pattern = format!("/MacOS/{app} .* -AgentScreenTest {marker}$");
     let pid = pid_of(&pattern).context("no marked test process")?;
-    anyhow::ensure!(
-        agent_screen_tests::windows_of(pid)
-            .iter()
-            .any(|w| w.id == window),
-        "the marked {app} process does not own window {window}"
-    );
-    let view = View { client, id, window };
-    let result = body(&view);
-    if pid_of(&pattern) == Some(pid) && app == "TextEdit" {
-        close_document(&view)?;
+    let mut owned = None;
+    let result = (|| {
+        let window = launch_window(client, id, app, &launched)?;
+        anyhow::ensure!(
+            agent_screen_tests::app_window_ids(pid)?.contains(&window),
+            "the marked {app} process does not own window {window}"
+        );
+        owned = Some(window);
+        let view = View { client, id, window };
+        let result = body(&view);
+        if pid_of(&pattern) == Some(pid) && app == "TextEdit" {
+            close_document(&view)?;
+        }
+        result
+    })();
+    quit_marked(app, &pattern, pid, owned)?;
+    result
+}
+
+fn launch_window(client: &McpClient, id: u64, app: &str, launched: &ToolResult) -> Result<u64> {
+    if let Some(window) = launched.window() {
+        return Ok(window.window_id);
     }
-    if pid_of(&pattern) == Some(pid) {
-        if agent_screen_tests::windows_of(pid)
+    anyhow::ensure!(
+        launched.get("pending_late_window") == true,
+        "{}",
+        launched.first_text()
+    );
+    let start = std::time::Instant::now();
+    loop {
+        if let Ok(view) = View::of(client, id, app) {
+            return Ok(view.window);
+        }
+        anyhow::ensure!(start.elapsed().as_secs() < 30, "no {app} window");
+        sleep_ms(250);
+    }
+}
+
+fn quit_marked(app: &str, pattern: &str, pid: u32, owned: Option<u64>) -> Result<()> {
+    if pid_of(pattern) == Some(pid) {
+        if agent_screen_tests::app_window_ids(pid)
+            .with_context(|| format!("leaving {app} running because its windows are unknown"))?
             .iter()
-            .any(|w| w.layer == 0 && w.id != window)
+            .any(|&id| Some(id) != owned)
         {
             anyhow::bail!("leaving {app} running because it has another window");
         }
@@ -214,14 +226,14 @@ fn unless_yours(
         );
         sh("/usr/bin/osascript", &["-l", "JavaScript", "-e", &quit])?;
         for _ in 0..50 {
-            if pid_of(&pattern) != Some(pid) {
-                return result;
+            if pid_of(pattern) != Some(pid) {
+                return Ok(());
             }
             sleep_ms(100);
         }
         anyhow::bail!("{app} test process did not quit");
     }
-    result
+    Ok(())
 }
 
 /// Close only the test window. Its save sheet belongs to that same window.

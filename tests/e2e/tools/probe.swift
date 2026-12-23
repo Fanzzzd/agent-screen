@@ -1,6 +1,7 @@
 // Read-only lookups for the end-to-end tests.
 //
 //   probe windows PID         on-screen windows of PID as JSON lines
+//   probe axwindows PID       accessibility window IDs, including minimized windows, as JSON
 //   probe allwindows PID      as windows, with windows not on screen too
 //   probe hideloop PID S      hide PID whenever it shows, every 20 ms for S seconds
 //   probe unhide PID          unhide PID without activating it; "shown" once it isn't hidden
@@ -70,6 +71,19 @@ case "popup":
     }
     usleep(50000)
   }
+case "axwindows":
+  let app = AXUIElementCreateApplication(pid_t(args[2])!)
+  var value: CFTypeRef?
+  guard AXUIElementCopyAttributeValue(app, "AXWindows" as CFString, &value) == .success,
+    let windows = value as? [AXUIElement]
+  else { exit(1) }
+  var ids: [CGWindowID] = []
+  for window in windows {
+    var id: CGWindowID = 0
+    guard _AXUIElementGetWindow(window, &id) == .success, id != 0 else { exit(1) }
+    ids.append(id)
+  }
+  print(String(decoding: try JSONEncoder().encode(ids), as: UTF8.self))
 case "windows":
   let pid = Int32(args[2])!
   let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
