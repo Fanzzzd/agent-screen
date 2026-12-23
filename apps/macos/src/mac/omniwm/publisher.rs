@@ -242,6 +242,16 @@ impl Publisher {
         self.write_locked(&mut client)
     }
 
+    fn ensure_omniwm_running(&self) -> Result<(), WaitError> {
+        if (self.running)().is_empty() {
+            return Err(WaitError::Unavailable(
+                "OmniWM stopped running; the action needs its acknowledgement and did not run"
+                    .into(),
+            ));
+        }
+        Ok(())
+    }
+
     fn wait_loop(
         &self,
         what: &str,
@@ -260,18 +270,15 @@ impl Publisher {
             .map_or(default_deadline, |cap| cap.min(default_deadline));
         let budget = deadline.saturating_duration_since(started);
         loop {
-            if (self.running)().is_empty() {
-                return Err(WaitError::Unavailable(
-                    "OmniWM stopped running; the action needs its acknowledgement and did not run"
-                        .into(),
-                ));
-            }
+            self.ensure_omniwm_running()?;
             refresh();
             let (outcome, session) = {
                 let mut client = self.state.lock();
                 self.write_locked(&mut client)
                     .map_err(WaitError::Unavailable)?;
                 let Some(capability) = self.capability(&client.root) else {
+                    // OmniWM may have exited during refresh or publication.
+                    self.ensure_omniwm_running()?;
                     return Err(WaitError::Unavailable(
                         "OmniWM external claims became unavailable; the action needs its acknowledgement and did not run"
                             .into(),
