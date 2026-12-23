@@ -32,8 +32,8 @@ mod cmd;
 mod proto;
 
 pub(crate) use self::cmd::{
-    Aim, Aimed, CANCEL_SLICE, CancelGuard, Device, InputCommand, InputOrigin, MouseButton,
-    TaskCancel,
+    Aim, Aimed, CANCEL_SLICE, CancelGuard, ControlWatch, Device, InputCommand, InputOrigin,
+    MouseButton, TaskCancel,
 };
 use self::cmd::{InputMessage, InputTask, clamped_hold_seconds, deliver, sleep_cancellable};
 use self::proto::InputRegistryState;
@@ -145,6 +145,15 @@ impl InputHandle {
     pub(crate) fn cancel_all(&self) {
         self.generation.fetch_add(1, Ordering::AcqRel);
         self.tx.send(InputMessage::ReleaseAll).ok();
+    }
+
+    /// Watch from now on for a Takeover, or anything else that cancels input.
+    pub(crate) fn watch(&self) -> ControlWatch {
+        ControlWatch {
+            paused: self.paused.clone(),
+            generation: self.generation.clone(),
+            expected_gen: self.generation.load(Ordering::Acquire),
+        }
     }
 
     /// Execute one agent input command on the worker thread asynchronously.

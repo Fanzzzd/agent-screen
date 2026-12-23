@@ -2,6 +2,8 @@
 //! + Wayland capture + virtual input + per-window element numbering).
 
 #[cfg(target_os = "linux")]
+use crate::linux::DisplayEnv;
+#[cfg(target_os = "linux")]
 use crate::linux::capture::{self, CaptureHandle};
 #[cfg(target_os = "linux")]
 use crate::linux::compositor::{HeadlessCompositor, read_windows};
@@ -70,6 +72,10 @@ pub(crate) struct LinuxDisplay {
     pub sway_pid: Option<(u32, u64)>,
     #[cfg(target_os = "linux")]
     pub runtime_dir: PathBuf,
+    /// Fixed for the display's life. Kept out of `compositor`, whose lock is
+    /// held while Sway answers.
+    #[cfg(target_os = "linux")]
+    pub env: DisplayEnv,
     #[cfg(target_os = "linux")]
     pub compositor: Mutex<HeadlessCompositor>,
     #[cfg(target_os = "linux")]
@@ -165,6 +171,7 @@ impl LinuxDisplay {
             profile_dir,
             sway_pid,
             runtime_dir,
+            env: compositor.env.clone(),
             compositor: Mutex::new(compositor),
             capture,
             input,
@@ -259,6 +266,7 @@ impl LinuxDisplay {
             profile_dir,
             sway_pid,
             runtime_dir,
+            env: compositor.env.clone(),
             compositor: Mutex::new(compositor),
             capture,
             input,
@@ -351,9 +359,10 @@ impl LinuxDisplay {
         self.client.lock().clone()
     }
 
+    /// Takes no lock, so nobody who asks waits for Sway.
     #[cfg(target_os = "linux")]
-    pub(crate) fn display_env(&self) -> crate::linux::DisplayEnv {
-        self.compositor.lock().env.clone()
+    pub(crate) fn display_env(&self) -> &DisplayEnv {
+        &self.env
     }
 
     /// Atomically snapshot `(in_takeover, has_open_help, last_resolution)` under the Takeover lock.
@@ -525,8 +534,7 @@ impl LinuxDisplay {
     #[cfg(target_os = "linux")]
     pub(crate) fn windows(&self) -> Result<Vec<SwayWindow>> {
         // Sway may take seconds, so nobody waits for the compositor meanwhile.
-        let sway_socket = self.display_env().sway_socket;
-        let windows = read_windows(&sway_socket)?;
+        let windows = read_windows(&self.display_env().sway_socket)?;
         self.saw_windows(&windows);
         Ok(windows)
     }

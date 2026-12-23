@@ -5,10 +5,9 @@ use super::{
 use crate::linux::AtspiRef;
 use crate::linux::atspi::{ElementOutcome, LiveElement};
 use crate::linux::elements::Outgoing;
-use crate::linux::input::{Aim, Aimed, InputCommand, MouseButton, TaskCancel};
+use crate::linux::input::{Aim, Aimed, ControlWatch, InputCommand, MouseButton, TaskCancel};
 use crate::linux::sway_query::{read_windows_until, read_windows_within};
 use agent_screen_model::numbers::{Face, Live, Numbers, Sent, Stale, Stamp, edits};
-use std::path::PathBuf;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
@@ -36,9 +35,7 @@ const WINDOW_PATIENCE: Duration = Duration::from_secs(2);
 /// after every wait for the app or for other input.
 pub(crate) struct Gate {
     display: Arc<LinuxDisplay>,
-    /// Kept here because others hold the compositor's lock while they wait
-    /// for Sway.
-    sway_socket: PathBuf,
+    control: ControlWatch,
     window: i64,
     element: usize,
     /// As the agent saw it when it asked.
@@ -53,6 +50,8 @@ impl Gate {
         window: i64,
         element: usize,
     ) -> Result<(Self, AtspiRef)> {
+        // Before the numbers: a Takeover from here on ends the action.
+        let control = display.input.watch();
         let (target, stamp) = {
             let guard = display.elements.lock();
             let nums = guard.get(&window).ok_or(StaleElement)?;
@@ -62,8 +61,8 @@ impl Gate {
             )
         };
         let gate = Self {
-            sway_socket: display.display_env().sway_socket,
             display,
+            control,
             window,
             element,
             stamp,
@@ -72,10 +71,14 @@ impl Gate {
     }
 
     async fn window(&self) -> Result<SwayWindow> {
-        let paused = self.display.in_takeover.clone();
-        let seen = read_windows_within(self.sway_socket.clone(), WINDOW_PATIENCE, paused).await;
-        // A Takeover also ends the read, so it is the reason to give.
-        self.taken()?;
+        let sway_socket = self.display.display_env().sway_socket.clone();
+        let seen = read_windows_within(sway_socket, WINDOW_PATIENCE, self.control.clone()).await;
+        if self.control.ended() {
+            // The Takeover is the reason to give. One that is over by now has
+            // retired every number.
+            self.taken()?;
+            return Err(StaleElement.into());
+        }
         let windows = seen?;
         self.display.saw_windows(&windows);
         let window = windows.into_iter().find(|w| w.id == self.window);
@@ -146,7 +149,8 @@ impl Gate {
                 }
             }
         })?;
-        let windows = read_windows_until(&self.sway_socket, deadline, cancel)?;
+        let windows =
+            read_windows_until(&self.display.display_env().sway_socket, deadline, cancel)?;
         self.display.saw_windows(&windows);
         let (width, height) = (self.display.width, self.display.height);
         if !(0.0..f64::from(width)).contains(&at.0) || !(0.0..f64::from(height)).contains(&at.1) {

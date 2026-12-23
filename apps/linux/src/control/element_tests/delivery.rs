@@ -180,6 +180,49 @@ async fn an_edit_that_waits_for_the_compositor_ends_with_its_caller_or_a_takeove
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn an_edit_that_waits_for_the_compositor_ends_though_the_user_already_handed_back() {
+    for answers in LOOKS {
+        let desk = Desk::open().await;
+        let display = desk.core.get_display(1).unwrap();
+        let (edit, stalled) = desk.stalled_edit(answers).await;
+        // Over before the read looks again whether the user has the display.
+        display.set_user_control(true);
+        display.set_user_control(false);
+        refused(soon(edit).await.unwrap());
+        drop(stalled);
+        assert_eq!(desk.world.text("/first/field"), "");
+
+        let field = desk.number(FIRST, "Message").await;
+        desk.type_in(FIRST, field).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_read_and_an_edit_never_wait_for_who_holds_the_compositor() {
+    let desk = Desk::open().await;
+    let field = desk.number(FIRST, "Message").await;
+    let display = desk.core.get_display(1).unwrap();
+    // As `place_window` does while Sway keeps it waiting.
+    let (held, holds) = tokio::sync::oneshot::channel();
+    let (done, until) = mpsc::channel::<()>();
+    let placing = std::thread::spawn(move || {
+        let _compositor = display.compositor.lock();
+        held.send(()).unwrap();
+        until.recv().ok();
+    });
+    holds.await.unwrap();
+
+    let edit = desk.start("elementAction", act(FIRST, field, "insert_text"));
+    soon(edit).await.unwrap().unwrap();
+    let read = json!({ "windowId": FIRST, "image": false });
+    let read = desk.start("windowState", read);
+    soon(read).await.unwrap().unwrap();
+    assert_eq!(desk.world.text("/first/field"), "hi ");
+    drop(done);
+    placing.join().unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_stalled_compositor_never_holds_up_a_release() {
     for method in ["click", "mouseDown", "mouseUp"] {
         let desk = Desk::open().await;

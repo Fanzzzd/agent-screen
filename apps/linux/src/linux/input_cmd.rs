@@ -60,6 +60,32 @@ impl TaskCancel<'_> {
     }
 }
 
+/// How an agent's action found its display when it began. It tells whether the
+/// user has taken over since, even if they have handed back by now.
+#[derive(Clone)]
+pub(crate) struct ControlWatch {
+    pub(super) paused: Arc<AtomicBool>,
+    pub(super) generation: Arc<AtomicU64>,
+    pub(super) expected_gen: u64,
+}
+
+impl ControlWatch {
+    /// What cancels one step of the action, which `task` ends on its own.
+    pub(crate) fn cancel<'a>(&'a self, task: &'a AtomicBool) -> TaskCancel<'a> {
+        TaskCancel {
+            task,
+            paused: &self.paused,
+            generation: &self.generation,
+            expected_gen: self.expected_gen,
+            origin: InputOrigin::Agent,
+        }
+    }
+
+    pub(crate) fn ended(&self) -> bool {
+        self.cancel(&AtomicBool::new(false)).is_cancelled()
+    }
+}
+
 /// Sets `flag` when dropped, unless disarmed: nobody waits for the work any more.
 pub(crate) struct CancelGuard {
     pub(crate) flag: Arc<AtomicBool>,

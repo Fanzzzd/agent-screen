@@ -99,7 +99,7 @@ async fn spawn_linux_launch(
     arguments: Option<Vec<String>>,
     environment: Option<BTreeMap<String, String>>,
 ) -> Result<(u32, launcher::ResolvedLaunch)> {
-    let env = display.compositor.lock().env.clone();
+    let env = display.display_env().clone();
     let profiles = display.profile_dir.clone();
     let disp_for_spawn = display.clone();
     let app_for_spawn = app.to_string();
@@ -360,10 +360,9 @@ async fn window_state_for_window(
         None
     };
 
-    let atspi_address = display.compositor.lock().env.atspi_address.clone();
     let epoch = display.elements.numbers(window_id, |nums| nums.epoch());
     let snap = atspi::snapshot_window(
-        &atspi_address,
+        &display.display_env().atspi_address,
         &window,
         root_ref.as_ref(),
         max_depth,

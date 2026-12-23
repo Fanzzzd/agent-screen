@@ -267,6 +267,7 @@ impl Desk {
             profile_dir: runtime_dir.join("profile"),
             sway_pid: None,
             capture: CaptureHandle::new(env.wayland_socket.clone()),
+            env: env.clone(),
             compositor: Mutex::new(HeadlessCompositor::stand_in(env, bus)),
             runtime_dir,
             input: Arc::new(input),

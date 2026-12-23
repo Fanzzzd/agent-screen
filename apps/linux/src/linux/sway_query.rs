@@ -1,7 +1,7 @@
 //! Questions to Sway from the input thread and for element actions. They end at
 //! a deadline, or at once when their command is cancelled, however Sway stalls.
 
-use super::input::{CANCEL_SLICE, CancelGuard, InputOrigin, TaskCancel};
+use super::input::{CANCEL_SLICE, CancelGuard, ControlWatch, TaskCancel};
 use super::sway_ipc::{MSG_GET_TREE, SwayWindow, exchange, parse_windows};
 use super::wayland_io::poll_fd_until;
 use anyhow::Result;
@@ -10,7 +10,7 @@ use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd as _;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, AtomicU64};
+use std::sync::atomic::AtomicBool;
 use std::time::{Duration, Instant};
 
 /// The windows of the Sway at `sway_sock`, if it says so by `deadline`.
@@ -31,11 +31,11 @@ pub(crate) fn read_windows_until(
 
 /// As [`read_windows_until`], for an agent's action that waits on an async
 /// worker, which stays free meanwhile. It ends after `patience`, or at once
-/// when dropped or `paused`.
+/// when dropped or once `control` has seen a Takeover, over by now or not.
 pub(crate) async fn read_windows_within(
     sway_sock: PathBuf,
     patience: Duration,
-    paused: Arc<AtomicBool>,
+    control: ControlWatch,
 ) -> Result<Vec<SwayWindow>> {
     let deadline = Instant::now() + patience;
     let task = Arc::new(AtomicBool::new(false));
@@ -44,14 +44,7 @@ pub(crate) async fn read_windows_within(
         disarmed: false,
     };
     tokio::task::spawn_blocking(move || {
-        let cancel = TaskCancel {
-            task: &task,
-            paused: &paused,
-            generation: &AtomicU64::new(0),
-            expected_gen: 0,
-            origin: InputOrigin::Agent,
-        };
-        read_windows_until(&sway_sock, deadline, &cancel)
+        read_windows_until(&sway_sock, deadline, &control.cancel(&task))
     })
     .await?
 }
