@@ -1,11 +1,10 @@
 use super::wait_output;
-use super::{args as object, first_text, methods, scripted, shot};
+use super::{args as object, call, first_text, methods, scripted, shot};
 use crate::control::{Control, ControlError, Object};
 use crate::session::Session;
 use crate::tools::args::{decode, duration};
-use crate::tools::computer::computer;
 use crate::tools::displays::use_display;
-use crate::tools::elements::{WindowState, act_on_element};
+use crate::tools::elements::WindowState;
 use crate::tools::schema::computer::ComputerParams;
 use crate::tools::schema::elements::GetWindowStateParams;
 use crate::tools::{Output, run, text, with_turns};
@@ -342,10 +341,9 @@ fn click_args(extra: Value) -> Object {
 }
 
 async fn pointer_reply(control: &Control, options: Value) -> String {
-    let params = decode(&click_args(options)).unwrap();
-    let content = computer(params, None, control, &CancellationToken::new())
-        .await
-        .unwrap();
+    let Ok(Output::Content(content)) = call("computer", &click_args(options), control).await else {
+        panic!("not content");
+    };
     first_text(&content).to_owned()
 }
 
@@ -419,14 +417,7 @@ async fn a_bad_screenshot_argument_fails_before_the_click() {
 async fn a_failed_screenshot_action_is_still_an_error() {
     let (control, _) = scripted(vec![("screenshot", Err("capture failed"))]);
     let args = object(json!({ "display_id": 7, "action": "screenshot" }));
-    let error = computer(
-        decode(&args).unwrap(),
-        None,
-        &control,
-        &CancellationToken::new(),
-    )
-    .await
-    .unwrap_err();
+    let error = call("computer", &args, &control).await.err().unwrap();
     assert!(
         error.message.contains("capture failed"),
         "{}",
@@ -436,11 +427,7 @@ async fn a_failed_screenshot_action_is_still_an_error() {
 
 async fn press(control: &Control) -> String {
     let args = object(json!({ "display_id": 7, "window_id": 3, "element": 5, "action": "press" }));
-    let params = decode(&args).unwrap();
-    let output = act_on_element(params, None, control, &CancellationToken::new())
-        .await
-        .unwrap();
-    let Output::Content(content) = output else {
+    let Ok(Output::Content(content)) = call("act_on_element", &args, control).await else {
         panic!("not content");
     };
     content

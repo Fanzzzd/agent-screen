@@ -452,6 +452,12 @@ impl TreeBaselines {
         before
     }
 
+    /// The snapshot whose numbered rows the agent could reconstruct.
+    pub fn shown(&self, key: &BaselineKey) -> Option<&TreeSnapshot> {
+        let (_, tree, shown) = &self.entries[self.position(key)?];
+        shown.then_some(tree)
+    }
+
     /// Refresh this baseline's recency.
     pub fn get(&mut self, display: i64, window: i64, scope: Scope) -> Option<&TreeSnapshot> {
         let i = self.position(&(display, window, scope))?;

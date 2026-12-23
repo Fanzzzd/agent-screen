@@ -109,3 +109,14 @@ fn a_front_click_keeps_its_element_until_its_last_run_is_over() {
     input.withdraw(&a, id).unwrap();
     keeps(&mut input);
 }
+
+#[test]
+fn an_element_goes_as_soon_as_its_request_ends() {
+    let (mut input, a) = queued();
+    let id = submit(&mut input, &a, "click 3", "Click", Some(element_click(5)));
+    assert_eq!(named(&input, id), Some(5));
+    input.withdraw(&a, id).unwrap();
+    // How it ended can still be read.
+    assert!(input.plan(id).is_some_and(Plan::on_element));
+    assert_eq!(named(&input, id), None);
+}

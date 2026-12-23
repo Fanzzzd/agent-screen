@@ -7,10 +7,13 @@ mod screen;
 mod takeover;
 mod turns;
 
-use crate::control::{Control, Object};
+use super::Output;
+use crate::control::{Control, ControlError, Object};
+use crate::session::Session;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
 use std::sync::Arc;
+use tokio_util::sync::CancellationToken;
 
 fn args(value: Value) -> Object {
     let Value::Object(object) = value else {
@@ -21,6 +24,18 @@ fn args(value: Value) -> Object {
 
 fn first_text(content: &[Value]) -> &str {
     content[0]["text"].as_str().unwrap()
+}
+
+fn session() -> Session {
+    Session {
+        key: "s".into(),
+        client: "Codex".into(),
+        folder: "repo".into(),
+    }
+}
+
+async fn call(name: &str, args: &Object, control: &Control) -> Result<Output, ControlError> {
+    super::run(name, args, &session(), control, CancellationToken::new()).await
 }
 
 type ScriptStep = (&'static str, Result<Value, &'static str>);

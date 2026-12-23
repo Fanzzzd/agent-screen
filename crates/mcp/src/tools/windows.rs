@@ -1,10 +1,10 @@
-use super::Output;
 use super::args::{parse_expect_seconds, parse_user_instruction};
 use super::queue::add_app_note;
 use super::schema::apps::{LaunchAppParams, SetDispositionParams};
 use super::schema::windows::{
     ListWindowsParams, PlaceWindowParams, WindowAccessActionParam, WindowAccessParams,
 };
+use super::{Answer, Output};
 use crate::control::{Control, ControlError, Object};
 use crate::protocol::{
     ControlMethod, LaunchAppRequest, ListWindowsRequest, PlaceWindowRequest, SetDispositionRequest,
@@ -39,7 +39,7 @@ pub(super) async fn place_window(
     session: &Session,
     control: &Control,
     cancel: &CancellationToken,
-) -> Result<Output, ControlError> {
+) -> Result<Answer, ControlError> {
     let asked = [
         ("x", p.x),
         ("y", p.y),
@@ -73,7 +73,7 @@ pub(super) async fn place_window(
         .await?;
     let mut out = place_output(&reply, &asked);
     add_app_note(&mut out, &reply, session, control);
-    Ok(Output::Object(out))
+    Ok((Output::Object(out), None))
 }
 
 pub(super) async fn launch_app(

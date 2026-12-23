@@ -12,8 +12,8 @@ use super::schema::elements::{
 };
 use super::schema::parameters::tree_scope;
 use super::windows::strayed_note;
-use super::{Output, reply_image, text};
-use crate::control::{Control, ControlError, Object};
+use super::{Answer, Output, reply_image, text};
+use crate::control::{Control, ControlError, Object, SeenTree};
 use crate::protocol::{
     CancelWaitForChangeRequest, ControlMethod, ElementActionRequest, WaitConditionsRequest,
     WaitElementMatchRequest, WaitForChangeRequest, WindowStateRequest,
@@ -29,7 +29,7 @@ pub(super) async fn get_window_state(
     session: &Session,
     control: &Control,
     cancel: &CancellationToken,
-) -> Result<Output, ControlError> {
+) -> Result<Answer, ControlError> {
     let scope = tree_scope(p.root, p.max_depth);
     window_state(
         control,
@@ -39,14 +39,14 @@ pub(super) async fn get_window_state(
     )
     .await?
     .content(control, ReadResult::Inspect(session))
-    .map(Output::Content)
+    .map(|(content, seen)| (Output::Content(content), seen))
 }
 
 pub(super) async fn wait_for_change(
     p: WaitForChangeParams,
     control: &Control,
     cancel: &CancellationToken,
-) -> Result<Output, ControlError> {
+) -> Result<Answer, ControlError> {
     let display = p.display_id.0;
     let window = p.window_id.0;
     let scope = tree_scope(p.root, p.max_depth);
@@ -67,6 +67,7 @@ pub(super) async fn wait_for_change(
         agent_screen_model::watch::timeout(p.timeout_seconds).map_err(ControlError::invalid)?;
     let wait = super::next_wait_id();
     let baseline = control.last_tree(display, window, scope);
+    let epoch = control.tree_epoch();
     let wait_request = WaitForChangeRequest {
         display_id: display,
         window_id: window,
@@ -103,12 +104,13 @@ pub(super) async fn wait_for_change(
         _ => {}
     }
     let (message, next) = wait_output(display, window, scope.root, &reply, baseline.as_ref());
-    if let Some(next) = next {
-        control.with_trees(|trees| {
-            trees.update((display, window, scope), next, Delivery::WaitOnly);
-        });
-    }
-    Ok(Output::Content(vec![text(message)]))
+    let seen = next.map(|snapshot| SeenTree {
+        epoch,
+        key: (display, window, scope),
+        snapshot,
+        delivery: Delivery::WaitOnly,
+    });
+    Ok((Output::Content(vec![text(message)]), seen))
 }
 
 pub(super) async fn act_on_element(
@@ -116,7 +118,7 @@ pub(super) async fn act_on_element(
     purpose: Option<String>,
     control: &Control,
     cancel: &CancellationToken,
-) -> Result<Output, ControlError> {
+) -> Result<Answer, ControlError> {
     let display = p.display_id.0;
     let window = p.window_id.0;
     let scope = tree_scope(p.root, p.max_depth);
@@ -151,15 +153,14 @@ pub(super) async fn act_on_element(
         .await
         .inspect_err(window_error(control, display, window))?;
     if p.action == ElementActionParam::ReadText {
-        return Ok(format_read_text_reply(&reply));
+        return Ok((format_read_text_reply(&reply), None));
     }
     if let Some(menu) = format_menu_reply(&reply) {
-        return Ok(menu);
+        return Ok((menu, None));
     }
-    let content = Feedback::Element { request: &p, reply }
+    Feedback::Element { request: &p, reply }
         .read(control, display, cancel)
-        .await?;
-    Ok(Output::Content(content))
+        .await
 }
 
 #[derive(Clone, Copy)]
@@ -201,6 +202,7 @@ fn window_error(control: &Control, display: i64, window: i64) -> impl FnOnce(&Co
 }
 
 pub(super) struct WindowRead {
+    epoch: u64,
     key: BaselineKey,
     want_image: bool,
     state: Object,
@@ -212,6 +214,7 @@ pub(super) async fn window_state(
     want_image: bool,
     cancel: &CancellationToken,
 ) -> Result<WindowRead, ControlError> {
+    let epoch = control.tree_epoch();
     let state = control
         .call_cancellable(
             ControlMethod::WindowState,
@@ -227,6 +230,7 @@ pub(super) async fn window_state(
         .await
         .inspect_err(window_error(control, display, window))?;
     Ok(WindowRead {
+        epoch,
         key,
         want_image,
         state,
@@ -238,12 +242,15 @@ impl WindowRead {
         self,
         control: &Control,
         read: ReadResult<'_>,
-    ) -> Result<Vec<Value>, ControlError> {
+    ) -> Result<(Vec<Value>, Option<SeenTree>), ControlError> {
         let Self {
-            key: (display, window, scope),
+            epoch,
+            key,
             want_image,
             mut state,
         } = self;
+        let (_, window, scope) = key;
+        let mut seen = None;
         let image = want_image.then(|| reply_image(&state)).flatten();
         let mut strayed = strayed_note(&state);
         let window_label = state.remove("window").unwrap_or(Value::Null);
@@ -290,8 +297,12 @@ impl WindowRead {
                 ReadResult::After(Some(ElementResultParam::Changes)) => Delivery::Changes,
                 _ => Delivery::State,
             };
-            let before = control.with_trees(|trees| {
-                trees.update((display, window, scope), snapshot.clone(), delivery)
+            let before = control.seen_tree(&key);
+            seen = Some(SeenTree {
+                epoch,
+                key,
+                snapshot: snapshot.clone(),
+                delivery,
             });
             let view = WindowState {
                 window,
@@ -317,6 +328,6 @@ impl WindowRead {
         {
             content.insert(0, text(note_text(&note)));
         }
-        Ok(content)
+        Ok((content, seen))
     }
 }

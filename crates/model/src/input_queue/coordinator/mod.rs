@@ -246,23 +246,26 @@ pub struct Direct {
 }
 
 /// The platform's own reference to an element, which this crate only holds:
-/// it goes with the last request that names it.
-#[derive(Clone)]
-pub struct HeldElement(Arc<dyn Any + Send + Sync>);
+/// it goes once the request that names it ends.
+#[derive(Clone, Default)]
+pub struct HeldElement(Option<Arc<dyn Any + Send + Sync>>);
 
 impl HeldElement {
     pub fn new(element: impl Any + Send + Sync) -> Self {
-        Self(Arc::new(element))
+        Self(Some(Arc::new(element)))
     }
 
     pub fn get<T: Any>(&self) -> Option<&T> {
-        self.0.downcast_ref()
+        self.0.as_ref()?.downcast_ref()
     }
 }
 
 impl PartialEq for HeldElement {
     fn eq(&self, other: &Self) -> bool {
-        Arc::ptr_eq(&self.0, &other.0)
+        match (&self.0, &other.0) {
+            (Some(a), Some(b)) => Arc::ptr_eq(a, b),
+            (a, b) => a.is_none() && b.is_none(),
+        }
     }
 }
 
@@ -390,6 +393,17 @@ pub struct Click {
 }
 
 impl Plan {
+    fn held(&mut self) -> Option<&mut HeldElement> {
+        match self {
+            Self::Click(click) => click.named.as_mut(),
+            Self::Direct(Direct {
+                action: DirectAction::Element { held, .. },
+                ..
+            }) => Some(held),
+            _ => None,
+        }
+    }
+
     /// Whether it acts on an element the agent named.
     pub fn on_element(&self) -> bool {
         match self {

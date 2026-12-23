@@ -22,7 +22,7 @@ use self::schema::computer::ComputerParams;
 use self::schema::elements::{ActOnElementParams, GetWindowStateParams, WaitForChangeParams};
 use self::schema::support::EmptyParams;
 use self::schema::windows::PlaceWindowParams;
-use crate::control::{Control, ControlError, Object};
+use crate::control::{Control, ControlError, Object, SeenTree};
 use crate::protocol::{ControlMethod, SetDispositionRequest};
 use crate::session::Session;
 use serde_json::{Value, json};
@@ -37,6 +37,9 @@ pub(crate) enum Output {
     Object(Value),
     ObjectWithImage(Value, Value),
 }
+
+/// A tool's output, and the tree it shows. The tree counts as seen once nothing can cancel the call.
+type Answer = (Output, Option<SeenTree>);
 
 pub(crate) fn text(value: impl Into<String>) -> Value {
     json!({ "type": "text", "text": value.into() })
@@ -56,7 +59,7 @@ fn next_wait_id() -> u64 {
 
 /// The turn a call says for its window takes effect as it ends, done or
 /// failed (ADR 0030). `set_disposition` carries its own.
-async fn with_turn<F: Future<Output = Result<Output, ControlError>>>(
+async fn with_turn<F: Future<Output = Result<Answer, ControlError>>>(
     name: &str,
     (display, window): (i64, Option<i64>),
     turn: ValidatedTurn,
@@ -69,7 +72,7 @@ async fn with_turn<F: Future<Output = Result<Output, ControlError>>>(
         && (turn.turn.is_some() || (turn.purpose.is_some() && name != "place_window"))
     {
         let placed = match &outcome {
-            Ok(Output::Object(out)) => out
+            Ok((Output::Object(out), _)) => out
                 .get("windowId")
                 .or_else(|| out.get("window")?.get("windowId"))
                 .and_then(Value::as_i64),
@@ -99,7 +102,11 @@ async fn with_turn<F: Future<Output = Result<Output, ControlError>>>(
         }
         return Err(ControlError::cancelled());
     }
-    outcome
+    let (output, seen) = outcome?;
+    if let Some(seen) = seen {
+        control.saw(seen);
+    }
+    Ok(output)
 }
 
 /// Privacy-safe static label for structured logs so arbitrary unknown tool
@@ -154,11 +161,14 @@ pub(crate) async fn run(
                 let turn = ValidatedTurn::parse(p.turn, p.purpose.take(), p.in_seconds, p.at_step_end)?;
                 let d = p.display_id.0;
                 let purpose = turn.purpose.clone();
-                with_turn(name, (d, None), turn, control, &cancel, async {
-                    computer::computer(p, purpose, control, &cancel)
-                        .await
-                        .map(Output::Content)
-                })
+                with_turn(
+                    name,
+                    (d, None),
+                    turn,
+                    control,
+                    &cancel,
+                    computer::computer(p, purpose, control, &cancel),
+                )
                 .await
             }
             "place_window" => {

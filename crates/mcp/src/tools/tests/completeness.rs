@@ -1,9 +1,8 @@
 use super::super::args::decode;
-use super::super::elements::{WindowState, act_on_element, get_window_state, wait_for_change};
-use super::{ScriptStep, args, first_text, methods, scripted, shot, wait_output};
+use super::super::elements::{WindowState, get_window_state};
+use super::{ScriptStep, args, call, first_text, methods, scripted, session, shot, wait_output};
 use crate::control::Control;
 use crate::protocol::{ControlMethod, DisplayOnlyRequest};
-use crate::session::Session;
 use crate::tools::Output;
 use agent_screen_model::tree::{Scope, TreeSnapshot, TruncationReasons};
 use serde_json::{Value, json};
@@ -105,24 +104,15 @@ fn wait_output_qualifies_truncated_timeouts_and_sanitizes_legacy_deletions() {
 async fn action(control: &Control, options: Value) -> Vec<Value> {
     let mut request = args(json!({"display_id":7,"window_id":8,"element":1,"action":"press"}));
     request.extend(args(options));
-    let params = decode(&request).unwrap();
-    let out = act_on_element(params, None, control, &CancellationToken::new())
-        .await
-        .unwrap();
-    let Output::Content(blocks) = out else {
+    let Ok(Output::Content(blocks)) = call("act_on_element", &request, control).await else {
         panic!("expected feedback")
     };
     blocks
 }
 
 async fn inspect(control: &Control, image: bool) -> Result<Output, crate::control::ControlError> {
-    let params = decode(&args(json!({"display_id":7,"window_id":8,"image":image}))).unwrap();
-    let session = Session {
-        key: "s".into(),
-        client: "Codex".into(),
-        folder: "repo".into(),
-    };
-    get_window_state(params, &session, control, &CancellationToken::new()).await
+    let request = args(json!({"display_id":7,"window_id":8,"image":image}));
+    call("get_window_state", &request, control).await
 }
 
 fn assert_baseline(control: &Control, tree: &str) {
@@ -155,11 +145,8 @@ async fn wait_summary_cannot_hide_numbers_never_sent_to_the_model() {
         window(tree),
     ]);
     for _ in 0..2 {
-        let wait = decode(&args(json!({"display_id":7,"window_id":8}))).unwrap();
-        let Output::Content(summary) = wait_for_change(wait, &control, &CancellationToken::new())
-            .await
-            .unwrap()
-        else {
+        let wait = args(json!({"display_id":7,"window_id":8}));
+        let Ok(Output::Content(summary)) = call("wait_for_change", &wait, &control).await else {
             panic!()
         };
         assert!(!first_text(&summary).contains("[2]"));
@@ -310,21 +297,42 @@ async fn image_survives_a_tree_timeout_without_repeating_input_or_replacing_the_
     let mut image = shot();
     image["treeError"] = json!("window unavailable to Accessibility");
     let (control, calls) = scripted(vec![
-        ("settle", Ok(json!({}))),
         ("elementAction", Ok(json!({}))),
         ("settle", Ok(json!({}))),
         ("windowState", Ok(image)),
     ]);
-    // The tree has to come from the connection the action uses.
-    let target = DisplayOnlyRequest { display_id: 7 };
-    control.call(ControlMethod::Settle, &target).await.unwrap();
     let baseline = TreeSnapshot::complete("[1] button Open");
     control.record_tree(7, 8, Scope::default(), baseline.clone());
     let content = action(&control, json!({})).await;
     assert_eq!(content.last().unwrap()["type"], "image");
     assert!(first_text(&content).contains("unavailable"));
     assert_eq!(control.last_tree(7, 8, Scope::default()), Some(baseline));
-    assert_eq!(calls.lock().len(), 4);
+    assert_eq!(calls.lock().len(), 3);
+}
+
+#[tokio::test]
+async fn an_answers_tree_counts_as_seen_only_once_nothing_can_cancel_it() {
+    let (control, _) = scripted(vec![window("[1] button A"), window("[1] button B")]);
+    let read = || {
+        let request = args(json!({"display_id":7,"window_id":8}));
+        let params = decode(&request).unwrap();
+        let (control, session) = (&control, session());
+        async move {
+            let (_, seen) = get_window_state(params, &session, control, &CancellationToken::new())
+                .await
+                .unwrap();
+            seen.unwrap()
+        }
+    };
+    let seen = read().await;
+    assert_eq!(control.last_tree(7, 8, Scope::default()), None);
+    control.saw(seen);
+    assert_baseline(&control, "[1] button A");
+    // A tree read before the display ended does not come back.
+    let late = read().await;
+    control.invalidate_display_trees(7);
+    control.saw(late);
+    assert_eq!(control.last_tree(7, 8, Scope::default()), None);
 }
 
 #[tokio::test]

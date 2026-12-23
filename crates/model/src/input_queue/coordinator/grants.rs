@@ -1,4 +1,4 @@
-use super::{HeldPopup, InputQueue, Plan};
+use super::{HeldElement, HeldPopup, InputQueue, Plan};
 use crate::input_queue::{GrantEnd, Owner, RequestId, Status, Stop};
 use crate::model::DisplayId;
 use crate::popup_hold::{self, Transient};
@@ -365,6 +365,16 @@ impl InputQueue {
         let requests = &self.queue;
         self.plans.retain(|id, _| requests.request(*id).is_some());
         self.fronts.retain(|id, _| requests.request(*id).is_some());
+        for ended in requests.requests().filter(|r| r.status.terminal()) {
+            let plan = self.plans.get_mut(&ended.id).and_then(Plan::held);
+            let front = self.fronts.get_mut(&ended.id);
+            for held in plan
+                .into_iter()
+                .chain(front.and_then(|f| f.element.as_mut()))
+            {
+                *held = HeldElement::default();
+            }
+        }
         self.outcomes
             .retain(|id, _| requests.request(*id).is_some());
         self.previews.retain(|id| {

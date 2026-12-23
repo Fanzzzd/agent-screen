@@ -2,7 +2,7 @@ use super::args::{duration, parse_expect_seconds, require_coordinate, require_te
 use super::feedback::Feedback;
 use super::schema::computer::{ComputerActionParam, ComputerParams, ScrollDirectionParam};
 use super::windows::strayed_note;
-use super::{reply_image, text};
+use super::{Answer, Output, reply_image, text};
 use crate::control::{Control, ControlError, Object};
 use crate::protocol::{
     ClickRequest, ControlMethod, DisplayOnlyRequest, DragRequest, HoldKeyRequest, KeyRequest,
@@ -17,7 +17,7 @@ pub(super) async fn computer(
     purpose: Option<String>,
     control: &Control,
     cancel: &CancellationToken,
-) -> Result<Vec<Value>, ControlError> {
+) -> Result<Answer, ControlError> {
     Request::parse(p, purpose, control, cancel)?.run().await
 }
 
@@ -73,7 +73,7 @@ impl<'a> Request<'a> {
         self.p.display_id.0
     }
 
-    async fn run(&self) -> Result<Vec<Value>, ControlError> {
+    async fn run(&self) -> Result<Answer, ControlError> {
         use ComputerActionParam as A;
         let reply = match self.p.action {
             A::Screenshot => {
@@ -88,12 +88,12 @@ impl<'a> Request<'a> {
             A::LeftClickDrag => self.drag().await,
             A::LeftMouseDown | A::LeftMouseUp => self.mouse_button().await,
             A::HoldKey => self.hold_key().await,
-            A::Zoom => return self.zoom().await,
-            A::CursorPosition => return self.cursor_position().await,
+            A::Zoom => return Ok((Output::Content(self.zoom().await?), None)),
+            A::CursorPosition => return Ok((Output::Content(self.cursor_position().await?), None)),
             A::Scroll => self.scroll().await,
             A::Type => self.keyboard(ControlMethod::Type).await,
             A::Key => self.keyboard(ControlMethod::Key).await,
-            A::Wait => return self.wait().await,
+            A::Wait => return Ok((Output::Content(self.wait().await?), None)),
         }?;
         Feedback::Input {
             reply,

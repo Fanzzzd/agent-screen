@@ -1,4 +1,5 @@
 use super::*;
+use agent_screen_model::tree::{Scope, TreeSnapshot};
 
 /// A call that reaches a connection after its reader ended, and after
 /// the reader answered every waiting call, hears that it closed.

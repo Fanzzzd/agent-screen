@@ -381,24 +381,20 @@ pub(in crate::control) async fn user_move(
         Ok(c.displays
             .turn_join(w, held.display, target.pid, &window.app, id, now))
     })?;
-    let moved = async {
-        inputs_done(core, held.display, w, cx).await?;
-        crate::control::agent::Transfer {
-            core,
-            from: held.display,
-            label: &held.label,
-            to: id,
-            to_initial,
-            target,
-            app: &window.app,
-            why: Why::User,
-            due: None,
-            request_seq: None,
-            auto_review: false,
-        }
-        .run(cx)
-        .await
+    let moved = crate::control::agent::Transfer {
+        core,
+        from: held.display,
+        label: &held.label,
+        to: id,
+        to_initial,
+        target,
+        app: &window.app,
+        why: Why::User,
+        due: None,
+        request_seq: None,
+        auto_review: false,
     }
+    .run(cx)
     .await;
     core.update(cx, |c, cx| {
         if moved.is_err()
