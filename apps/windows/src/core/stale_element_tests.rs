@@ -14,8 +14,8 @@ type Reply = Result<Map<String, Value>, CoreError>;
 
 const FRONT: u64 = 9001;
 const BEHIND: u64 = 9002;
-/// The mock's "Submit" link and "Notes" field.
-const LINK: usize = 1;
+/// The mock's "Submit" link, a button after [`Desk::button`], and "Notes" field.
+const SUBMIT: usize = 1;
 const FIELD: usize = 3;
 const WAIT: Duration = Duration::from_secs(10);
 
@@ -94,6 +94,29 @@ impl Desk {
         let (hook, began, go) = hold_up_once();
         self.backend.state.lock().read_tree_hook = Some(hook);
         (began, go)
+    }
+
+    /// Hold the app up before it says how the element of its next element
+    /// action can be pressed, as [`Self::hold_action`] does.
+    fn hold_find(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (hook, began, go) = hold_up_once();
+        self.backend.state.lock().uia_find_hook = Some(hook);
+        (began, go)
+    }
+
+    /// Make "Submit" a button, which the app can press itself if `invoke`.
+    fn button(&self, invoke: bool) {
+        for tree in self.backend.state.lock().uia_trees.values_mut() {
+            tree.children[SUBMIT - 1].control_type = 50000;
+            tree.children[SUBMIT - 1].patterns.invoke = invoke;
+        }
+    }
+
+    /// The user takes over and hands back before anyone looks.
+    fn brief_takeover(&self) {
+        let id = u64::try_from(self.display).unwrap();
+        self.core.set_takeover(id, true).unwrap();
+        self.core.set_takeover(id, false).unwrap();
     }
 
     fn clicks(&self) -> usize {
@@ -196,6 +219,64 @@ fn a_takeover_during_the_last_look_stops_the_click() {
     assert_eq!(desk.clicks(), 1);
 }
 
+/// The number of a button with a name outlives a Takeover, so only the
+/// Takeover itself can end the press.
+#[test]
+fn a_press_never_reaches_a_named_button_though_the_user_already_handed_back() {
+    // Pressed by the app itself, or clicked where it can't.
+    for invoke in [true, false] {
+        let desk = Desk::open();
+        desk.button(invoke);
+        desk.read(FRONT);
+        let (began, go) = desk.hold_find();
+        let press = {
+            let desk = desk.clone();
+            std::thread::spawn(move || desk.act(FRONT, SUBMIT, "press"))
+        };
+        began.recv_timeout(WAIT).unwrap();
+        desk.brief_takeover();
+        go.send(()).unwrap();
+        let late = press.join().unwrap();
+        assert_eq!((desk.actions(), desk.clicks()), (0, 0), "invoke: {invoke}");
+        refused(late);
+
+        desk.act(FRONT, SUBMIT, "press").unwrap();
+        let sent = (desk.actions(), desk.clicks());
+        assert_eq!(sent, if invoke { (1, 0) } else { (0, 1) });
+    }
+}
+
+#[test]
+fn a_click_never_reaches_a_named_button_though_the_user_already_handed_back() {
+    for (action, real) in [
+        ("press", false),
+        ("press", true),
+        ("click", false),
+        ("click", true),
+    ] {
+        let desk = Desk::open();
+        desk.yolo();
+        desk.button(false);
+        desk.read(FRONT);
+        let params = json!({
+            "windowId": FRONT, "element": SUBMIT, "action": action, "realInput": real,
+        });
+        let (began, go) = desk.hold_read();
+        let click = {
+            let (desk, params) = (desk.clone(), params.clone());
+            std::thread::spawn(move || desk.call("elementAction", params))
+        };
+        began.recv_timeout(WAIT).unwrap();
+        desk.brief_takeover();
+        go.send(()).unwrap();
+        let late = click.join().unwrap();
+        assert_eq!(desk.clicks(), 0, "{action}, real input: {real}");
+        late.unwrap_err();
+
+        desk.call("elementAction", params).unwrap();
+    }
+}
+
 #[test]
 fn no_edit_passes_while_a_line_break_goes_out() {
     let desk = Desk::open();
@@ -233,7 +314,7 @@ fn no_edit_passes_until_the_app_is_done_with_a_press_nobody_waits_for() {
     let (began, go) = desk.hold_action();
     let press = {
         let desk = desk.clone();
-        std::thread::spawn(move || desk.act(FRONT, LINK, "press"))
+        std::thread::spawn(move || desk.act(FRONT, SUBMIT, "press"))
     };
     began.recv_timeout(WAIT).unwrap();
     refused(desk.type_in(FRONT));

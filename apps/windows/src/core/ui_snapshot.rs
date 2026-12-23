@@ -136,7 +136,9 @@ impl WindowsCore {
         {
             let mut set = self.takeover_displays.lock();
             if active {
-                set.insert(display_id);
+                if set.insert(display_id) {
+                    self.elements.lock().taken_over(display_id);
+                }
             } else if set.remove(&display_id) {
                 self.elements.lock().sent(
                     display_id,

@@ -37,6 +37,8 @@ pub(super) struct ElementTable {
     traffic: HashMap<u64, Traffic>,
     /// The window each running action is for. The action holds the other end.
     acting: Vec<(u64, Weak<AtomicBool>)>,
+    /// How often the user took over each display.
+    takeovers: HashMap<u64, u64>,
 }
 
 #[derive(Clone)]
@@ -46,6 +48,8 @@ pub(super) struct Target {
     bounds: ScreenRect,
     entry: UiaElementEntry,
     stamp: Stamp,
+    /// The display's Takeovers when the action began.
+    takeovers: u64,
 }
 
 impl Target {
@@ -84,8 +88,10 @@ impl Target {
     }
 
     /// Let input to it start with `go` if it still is what the agent saw and
-    /// the user has not taken over. A Takeover waits for this, so it either
-    /// stops the input or comes after its start.
+    /// the user has not taken over since the action began, even if they have
+    /// handed back by now: some numbers outlive that, such as a named
+    /// button's. A Takeover waits for this, so it either stops the input or
+    /// comes after its start.
     fn admit<R>(
         &self,
         takeovers: &Mutex<HashSet<u64>>,
@@ -99,6 +105,9 @@ impl Target {
             return Err(self.stale());
         }
         let mut tables = tables.lock();
+        if tables.takeovers(self.display) != self.takeovers {
+            return Err(self.stale());
+        }
         self.check(&mut tables, live)?;
         go(&mut tables)
     }
@@ -146,6 +155,7 @@ impl ElementTable {
         managed: &ManagedDisplay,
         hwnd: u64,
         index: usize,
+        takeovers: u64,
     ) -> Result<Target, CoreError> {
         let display = managed.display_id;
         let table = self
@@ -160,7 +170,17 @@ impl ElementTable {
             hwnd,
             entry: table.get(index).cloned().ok_or_else(stale)?,
             stamp: table.ids.stamp(index).cloned().ok_or_else(stale)?,
+            takeovers,
         })
+    }
+
+    fn takeovers(&self, display_id: u64) -> u64 {
+        self.takeovers.get(&display_id).copied().unwrap_or(0)
+    }
+
+    /// The user took over the display, which ends every action that began before.
+    pub(super) fn taken_over(&mut self, display_id: u64) {
+        *self.takeovers.entry(display_id).or_default() += 1;
     }
 
     /// Whether an action on `hwnd` is still running, even if its caller stopped waiting.
@@ -189,6 +209,7 @@ impl ElementTable {
     pub(super) fn clear_display(&mut self, display_id: u64) {
         self.tables.retain(|(d, _), _| *d != display_id);
         self.traffic.remove(&display_id);
+        self.takeovers.remove(&display_id);
     }
 }
 
@@ -381,12 +402,18 @@ impl WindowsCore {
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
         let req: ElementActionRequest = parse_request(params)?;
+        // Before the look at who has the display: a Takeover from here on ends the action.
+        let takeovers = u64::try_from(req.display_id)
+            .map_or(0, |display| self.elements.lock().takeovers(display));
         let managed = self.live_owned_display_for_action(connection, req.display_id)?;
         let hwnd =
             u64::try_from(req.window_id).map_err(|_| CoreError::invalid("invalid windowId"))?;
         let elem_index = usize::try_from(req.element)
             .map_err(|_| CoreError::invalid("element index must be a non-negative integer"))?;
-        let target = self.elements.lock().target(&managed, hwnd, elem_index)?;
+        let target = self
+            .elements
+            .lock()
+            .target(&managed, hwnd, elem_index, takeovers)?;
         let win = self.resolve_display_window(&managed, req.window_id)?;
         let policy = self.check_target_policy(win.pid)?;
         target
