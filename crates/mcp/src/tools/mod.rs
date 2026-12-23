@@ -18,11 +18,12 @@ pub(crate) use schema::{definitions, read_only};
 
 use self::args::ValidatedTurn;
 pub(crate) use self::args::whole_i64;
+use self::elements::Pending;
 use self::schema::computer::ComputerParams;
 use self::schema::elements::{ActOnElementParams, GetWindowStateParams, WaitForChangeParams};
 use self::schema::support::EmptyParams;
 use self::schema::windows::PlaceWindowParams;
-use crate::control::{Control, ControlError, Object, SeenTree};
+use crate::control::{Control, ControlError, Object};
 use crate::protocol::{ControlMethod, SetDispositionRequest};
 use crate::session::Session;
 use serde_json::{Value, json};
@@ -38,8 +39,8 @@ pub(crate) enum Output {
     ObjectWithImage(Value, Value),
 }
 
-/// A tool's output, and the tree it shows. The tree counts as seen once nothing can cancel the call.
-type Answer = (Output, Option<SeenTree>);
+/// A tool's output, and the tree that goes into it as the call ends.
+type Answer = (Output, Option<Pending>);
 
 pub(crate) fn text(value: impl Into<String>) -> Value {
     json!({ "type": "text", "text": value.into() })
@@ -102,9 +103,9 @@ async fn with_turn<F: Future<Output = Result<Answer, ControlError>>>(
         }
         return Err(ControlError::cancelled());
     }
-    let (output, seen) = outcome?;
-    if let Some(seen) = seen {
-        control.saw(seen);
+    let (mut output, pending) = outcome?;
+    if let Some(pending) = pending {
+        pending.finish(control, &mut output);
     }
     Ok(output)
 }

@@ -1,9 +1,9 @@
-use super::elements::{ReadResult, window_state};
+use super::elements::{Pending, ReadResult, put_first, window_state};
 use super::schema::elements::{ActOnElementParams, ElementActionParam, ElementResultParam};
 use super::schema::parameters::tree_scope;
 use super::windows::strayed_note;
 use super::{Answer, Output, reply_image, text};
-use crate::control::{Control, ControlError, ErrorCode, Object, SeenTree};
+use crate::control::{Control, ControlError, ErrorCode, Object};
 use crate::protocol::{ControlMethod, DisplayOnlyRequest, FollowUpRequest};
 use serde_json::Value;
 use std::fmt::Write as _;
@@ -28,9 +28,9 @@ impl Feedback<'_> {
         display: i64,
         cancel: &CancellationToken,
     ) -> Result<Answer, ControlError> {
-        let (mut content, mut seen) = (Vec::new(), None);
+        let (mut content, mut pending) = (Vec::new(), None);
         let result = self
-            .collect(control, display, cancel, &mut content, &mut seen)
+            .collect(control, display, cancel, &mut content, &mut pending)
             .await;
         if cancel.is_cancelled() {
             return Err(ControlError::cancelled());
@@ -52,9 +52,9 @@ impl Feedback<'_> {
         if let Self::Element { reply, .. } = self
             && let Some(note) = reply.get("note").and_then(Value::as_str)
         {
-            content.insert(0, text(note));
+            put_first(&mut content, &mut pending, note);
         }
-        Ok((Output::Content(content), seen))
+        Ok((Output::Content(content), pending))
     }
 
     async fn collect(
@@ -63,7 +63,7 @@ impl Feedback<'_> {
         display: i64,
         cancel: &CancellationToken,
         content: &mut Vec<Value>,
-        seen: &mut Option<SeenTree>,
+        pending: &mut Option<Pending>,
     ) -> Result<(), ControlError> {
         let mut menu_read = None;
         let (image, settle) = match self {
@@ -101,7 +101,8 @@ impl Feedback<'_> {
                 match read {
                     Ok(rows) if menu_shot => menu_read = Some((rows, p.result)),
                     Ok(rows) => {
-                        (*content, *seen) = rows.content(control, ReadResult::After(p.result))?;
+                        (*content, *pending) =
+                            rows.content(control, ReadResult::After(p.result))?;
                         return Ok(());
                     }
                     Err(e) if e.code_kind() == ErrorCode::OffScreen => {
@@ -148,7 +149,7 @@ impl Feedback<'_> {
             && !cancel.is_cancelled()
         {
             let rows;
-            (rows, *seen) = rows_read.content(control, ReadResult::After(mode))?;
+            (rows, *pending) = rows_read.content(control, ReadResult::After(mode))?;
             content.splice(..0, rows);
         }
         result

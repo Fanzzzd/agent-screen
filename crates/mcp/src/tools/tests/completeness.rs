@@ -1,5 +1,5 @@
 use super::super::args::decode;
-use super::super::elements::{WindowState, get_window_state};
+use super::super::elements::{WindowState, act_on_element, get_window_state};
 use super::{ScriptStep, args, call, first_text, methods, scripted, session, shot, wait_output};
 use crate::control::Control;
 use crate::protocol::{ControlMethod, DisplayOnlyRequest};
@@ -326,7 +326,7 @@ async fn an_answers_tree_counts_as_seen_only_once_nothing_can_cancel_it() {
             let (_, seen) = get_window_state(params, &session, control, &CancellationToken::new())
                 .await
                 .unwrap();
-            seen.unwrap()
+            seen.unwrap().seen
         }
     };
     let seen = read().await;
@@ -344,6 +344,32 @@ async fn an_answers_tree_counts_as_seen_only_once_nothing_can_cancel_it() {
     control.invalidate_window_trees(7, 9);
     control.saw(late);
     assert_eq!(control.last_tree(7, 8, Scope::default()), None);
+}
+
+#[tokio::test]
+async fn an_answer_builds_on_what_another_call_delivered_meanwhile() {
+    let (a, b) = ("[1] button A", "[1] button B");
+    let (control, _) = scripted(vec![
+        window(a),
+        ("elementAction", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        window(a),
+        window(b),
+    ]);
+    inspect(&control, false).await.unwrap();
+    let press = decode(&args(
+        json!({"display_id":7,"window_id":8,"element":1,"action":"press"}),
+    ))
+    .unwrap();
+    let (mut slow, pending) = act_on_element(press, None, &control, &CancellationToken::new())
+        .await
+        .unwrap();
+    inspect(&control, false).await.unwrap();
+    pending.unwrap().finish(&control, &mut slow);
+    let Output::Content(slow) = slow else {
+        panic!("expected feedback")
+    };
+    assert!(first_text(&slow).contains(a), "{slow:?}");
 }
 
 #[tokio::test]

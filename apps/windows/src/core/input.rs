@@ -267,12 +267,19 @@ impl WindowsCore {
             if !interval.is_zero() {
                 std::thread::sleep(interval);
             }
+            let bounds = self
+                .live_owned_display_for_action(connection, display_id)?
+                .bounds;
             let frame = self
                 .backend
-                .capture_display(managed.bounds)
+                .capture_display(bounds)
                 .map_err(|e| CoreError::failed(e.to_string()))?;
-            // Asked again after the capture, which the user can take over during.
+            // The user can take over during the capture, and Windows can move the display.
             managed = self.live_owned_display_for_action(connection, display_id)?;
+            if managed.bounds != bounds {
+                prev = None;
+                continue;
+            }
             if prev.as_ref().is_some_and(|p| p == &frame) {
                 return Ok((managed, frame, true, poll + 1));
             }

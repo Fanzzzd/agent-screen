@@ -46,21 +46,18 @@ impl Control {
         self.trees.lock().epoch
     }
 
-    /// The tree a compact answer can build on: one the agent has seen.
-    pub(crate) fn seen_tree(&self, key: &BaselineKey) -> Option<TreeSnapshot> {
-        self.with_trees(|trees, _| trees.shown(key).cloned())
-    }
-
-    /// Take an answer's tree as seen. When trees were dropped since it was read, it may be
-    /// one of them, and what came before it is no longer what the agent saw last.
-    pub(crate) fn saw(&self, seen: SeenTree) {
+    /// Take an answer's tree as seen, and return the one a compact answer can build on.
+    /// When trees were dropped since it was read, it may be one of them, and what came
+    /// before it is no longer what the agent saw last.
+    pub(crate) fn saw(&self, seen: SeenTree) -> Option<TreeSnapshot> {
         self.with_trees(|trees, epoch| {
             if seen.epoch == *epoch {
-                trees.update(seen.key, seen.snapshot, seen.delivery);
+                trees.update(seen.key, seen.snapshot, seen.delivery)
             } else {
                 trees.forget(&seen.key);
+                None
             }
-        });
+        })
     }
 
     /// Record a window's latest tree snapshot and return the baseline to diff

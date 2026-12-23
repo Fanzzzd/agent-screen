@@ -39,7 +39,7 @@ pub(super) async fn get_window_state(
     )
     .await?
     .content(control, ReadResult::Inspect(session))
-    .map(|(content, seen)| (Output::Content(content), seen))
+    .map(|(content, pending)| (Output::Content(content), pending))
 }
 
 pub(super) async fn wait_for_change(
@@ -104,13 +104,16 @@ pub(super) async fn wait_for_change(
         _ => {}
     }
     let (message, next) = wait_output(display, window, scope.root, &reply, baseline.as_ref());
-    let seen = next.map(|snapshot| SeenTree {
-        epoch,
-        key: (display, window, scope),
-        snapshot,
-        delivery: Delivery::WaitOnly,
+    let pending = next.map(|snapshot| Pending {
+        seen: SeenTree {
+            epoch,
+            key: (display, window, scope),
+            snapshot,
+            delivery: Delivery::WaitOnly,
+        },
+        rows: None,
     });
-    Ok((Output::Content(vec![text(message)]), seen))
+    Ok((Output::Content(vec![text(message)]), pending))
 }
 
 pub(super) async fn act_on_element(
@@ -201,6 +204,39 @@ fn window_error(control: &Control, display: i64, window: i64) -> impl FnOnce(&Co
     }
 }
 
+type Render = fn(WindowState, Option<usize>) -> Vec<Value>;
+
+/// The tree of an answer, held back until nothing can cancel the call or come between it
+/// and the tree the agent saw last. A wait's has no rows, for its text says what changed.
+pub(super) struct Pending {
+    pub(super) seen: SeenTree,
+    /// Where they go in the content.
+    rows: Option<(usize, WindowState, Render)>,
+}
+
+impl Pending {
+    pub(super) fn finish(self, control: &Control, output: &mut Output) {
+        let depth = self.seen.key.2.max_depth;
+        let before = control.saw(self.seen);
+        if let Some((at, view, render)) = self.rows
+            && let Output::Content(content) = output
+        {
+            content.splice(at..at, render(WindowState { before, ..view }, depth));
+        }
+    }
+}
+
+pub(super) fn put_first(
+    content: &mut Vec<Value>,
+    pending: &mut Option<Pending>,
+    note: impl Into<String>,
+) {
+    content.insert(0, text(note));
+    if let Some((at, ..)) = pending.as_mut().and_then(|p| p.rows.as_mut()) {
+        *at += 1;
+    }
+}
+
 pub(super) struct WindowRead {
     epoch: u64,
     key: BaselineKey,
@@ -242,7 +278,7 @@ impl WindowRead {
         self,
         control: &Control,
         read: ReadResult<'_>,
-    ) -> Result<(Vec<Value>, Option<SeenTree>), ControlError> {
+    ) -> Result<(Vec<Value>, Option<Pending>), ControlError> {
         let Self {
             epoch,
             key,
@@ -250,7 +286,7 @@ impl WindowRead {
             mut state,
         } = self;
         let (_, window, scope) = key;
-        let mut seen = None;
+        let mut pending = None;
         let image = want_image.then(|| reply_image(&state)).flatten();
         let mut strayed = strayed_note(&state);
         let window_label = state.remove("window").unwrap_or(Value::Null);
@@ -293,17 +329,19 @@ impl WindowRead {
                 .map(|root| format!(" Subtree root [{root}]."))
                 .unwrap_or_default();
             let elements = state.get("elements").unwrap_or(&Value::Null);
-            let delivery = match read {
-                ReadResult::After(Some(ElementResultParam::Changes)) => Delivery::Changes,
-                _ => Delivery::State,
+            let (delivery, render): (_, Render) = match read {
+                ReadResult::After(None) => (Delivery::State, WindowState::automatic),
+                ReadResult::After(Some(ElementResultParam::Changes)) => {
+                    (Delivery::Changes, WindowState::changes)
+                }
+                _ => (Delivery::State, WindowState::content),
             };
-            let before = control.seen_tree(&key);
-            seen = Some(SeenTree {
+            let seen = SeenTree {
                 epoch,
                 key,
                 snapshot: snapshot.clone(),
                 delivery,
-            });
+            };
             let view = WindowState {
                 window,
                 root: scope.root,
@@ -312,22 +350,21 @@ impl WindowRead {
                     "Window {window}: {window_label} {elements} elements{truncated}.{root_note}"
                 ),
                 strayed,
-                before,
+                before: None,
                 snapshot,
                 image,
             };
-            let depth = scope.max_depth;
-            match read {
-                ReadResult::After(None) => view.automatic(depth),
-                ReadResult::After(Some(ElementResultParam::Changes)) => view.changes(depth),
-                _ => view.content(depth),
-            }
+            pending = Some(Pending {
+                seen,
+                rows: Some((0, view, render)),
+            });
+            Vec::new()
         };
         if let ReadResult::Inspect(session) = read
             && let Some(note) = unseen_note(state.get("appNote"), session, control)
         {
-            content.insert(0, text(note_text(&note)));
+            put_first(&mut content, &mut pending, note_text(&note));
         }
-        Ok((content, seen))
+        Ok((content, pending))
     }
 }
