@@ -54,6 +54,7 @@ pub mod input_front;
 pub mod input_lock;
 pub mod input_queue;
 pub mod inventory;
+pub mod kept_catches;
 pub mod key_hold;
 pub mod key_window;
 pub mod keychord;

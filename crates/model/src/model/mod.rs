@@ -21,7 +21,7 @@ mod types;
 pub use crate::request::{ControlAsk, Wait};
 pub use display::Display;
 pub use displays::{Displays, RecordSerialsMap, SessionDisplaysMap, SpaceEligibleMap, UnheldMap};
-pub use displays_apps::AppHandOn;
+pub use displays_apps::{AppHandOn, Found, HandOn};
 pub use displays_transit::TransitCandidate;
 pub use geometry::{FrameRequest, Rect, frame_in_shot, shot_scale, usable_area};
 pub use serials::{

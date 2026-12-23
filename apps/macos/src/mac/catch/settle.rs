@@ -2,121 +2,201 @@
 //! not one the app opened beside its window on another display of the
 //! session, and a pop-up only once its app had a moment to anchor it.
 
-use super::observer::Aim;
+use super::authority::Aim;
 use crate::mac::{ax, cg, windows};
-use crate::model::Rect;
-use agent_screen_model::new_window::caught::{self, Look, caught};
+use crate::model::{DisplayId, Rect};
+use agent_screen_model::new_window::caught::{self, Caught, Look, Settled, Waited, caught};
 use objc2_application_services::AXUIElement;
-use parking_lot::{Condvar, Mutex};
+use std::cell::RefCell;
 use std::time::Duration;
 
-/// Whether the window goes onto the display the catch aims at. Waits up to
-/// 150 ms (`caught::LOOKS_AGAIN`) for a pop-up that isn't in place, on the
-/// app's own catch worker, and ends at once when the catch stops. Blocking.
-pub(super) fn goes(
-    stopped: &(Mutex<bool>, Condvar),
-    aim: &Aim,
-    window: &AXUIElement,
-    kept: bool,
-    still_valid: &dyn Fn() -> bool,
-) -> bool {
-    let siblings: Vec<Rect> = windows::session_siblings(aim.display)
-        .into_iter()
-        .map(cg::display_bounds)
-        .collect();
-    let subrole = ax::string_attribute(window, "AXSubrole");
-    let id = ax::window_id(window);
-    // Asked once: a busy app takes a while to answer.
-    let described = ax::frame(window);
-    let look = || {
-        let listed = id.and_then(cg::listed);
-        Look {
-            frame: listed.map(|w| w.bounds).or(described),
-            layer: listed.map(|w| w.layer),
-        }
-    };
-    let goes = caught::goes(
-        |look| caught(aim.bounds, &siblings, kept, subrole.as_deref(), look),
-        look,
-        |span| waited(stopped, span, still_valid),
-    );
-    if !goes {
-        tracing::info!(
-            "catch: window {id:?} opened beside its app's window on another display of the session, or its catch ended; not moved to display {}",
-            aim.display
-        );
-    }
-    goes
+/// A new window as its app and `WindowServer` come to describe it.
+pub(super) struct Newcomer {
+    pub(super) window: ax::Sendable,
+    /// None while the app gives no number for it.
+    id: Option<u32>,
+    subrole: Option<String>,
 }
 
-/// Wait `span`, or until the catch stops. Returns whether the window may
-/// still be moved.
-fn waited(
-    stopped: &(Mutex<bool>, Condvar),
-    span: Duration,
-    still_valid: &dyn Fn() -> bool,
-) -> bool {
-    {
-        let mut guard = stopped.0.lock();
-        stopped.1.wait_while_for(&mut guard, |s| !*s, span);
+impl Newcomer {
+    pub(super) fn new(window: &AXUIElement) -> Self {
+        use objc2_core_foundation::Type;
+        Self {
+            window: ax::Sendable(window.retain()),
+            id: None,
+            subrole: None,
+        }
     }
-    // Takes the lock itself.
-    still_valid()
+
+    pub(super) fn id(&self) -> Option<u32> {
+        self.id
+    }
+
+    fn look(&mut self) -> Look {
+        let window = self.window.get();
+        if self.subrole.is_none() {
+            self.subrole = ax::string_attribute(window, "AXSubrole");
+        }
+        look(
+            &mut self.id,
+            || ax::window_id(window),
+            |id| cg::listed(id).map(|w| (w.bounds, w.layer)),
+            || ax::frame(window),
+        )
+    }
+
+    /// One look, for a catch of `aim`. Blocking.
+    pub(super) fn caught(&mut self, aim: &Aim, kept: bool) -> Caught {
+        let look = self.look();
+        let siblings = siblings(aim);
+        caught(aim.bounds, &siblings, kept, self.subrole.as_deref(), look)
+    }
+
+    /// Look again until the window settled. Blocking, up to
+    /// `caught::SETTLE_BY` and the app's last answer: off the thread that
+    /// hears of the app's windows.
+    pub(super) fn settle(
+        &mut self,
+        aim: &Aim,
+        kept: bool,
+        wait: impl FnMut(Duration) -> Waited,
+    ) -> Settled {
+        let siblings = siblings(aim);
+        let window = RefCell::new(self);
+        caught::settle(
+            |look| {
+                let subrole = &window.borrow().subrole;
+                caught(aim.bounds, &siblings, kept, subrole.as_deref(), look)
+            },
+            || window.borrow_mut().look(),
+            wait,
+        )
+    }
+
+    /// The display of the session the window is on, other than the aim's.
+    pub(super) fn sibling(&mut self, aim: &Aim) -> Option<DisplayId> {
+        let mid = self.look().frame?.mid();
+        windows::session_siblings(aim.display)
+            .into_iter()
+            .find(|&d| cg::display_bounds(d).contains(mid))
+    }
+}
+
+fn siblings(aim: &Aim) -> Vec<Rect> {
+    windows::session_siblings(aim.display)
+        .into_iter()
+        .map(cg::display_bounds)
+        .collect()
+}
+
+/// Read the window's frame and level anew. The app may give its number
+/// late, and `WindowServer` lists it later still: until then the frame is
+/// what the app says now, not what it said as it made the window.
+fn look(
+    id: &mut Option<u32>,
+    number: impl FnOnce() -> Option<u32>,
+    listed: impl FnOnce(u32) -> Option<(Rect, i64)>,
+    described: impl FnOnce() -> Option<Rect>,
+) -> Look {
+    if id.is_none() {
+        *id = number();
+    }
+    match id.and_then(listed) {
+        Some((frame, layer)) => Look {
+            frame: Some(frame),
+            layer: Some(layer),
+        },
+        None => Look {
+            frame: described(),
+            layer: None,
+        },
+    }
 }
 
 #[cfg(test)]
 mod tests {
+    use super::super::authority::tests::{FIRST, SECOND, on_first, turn_to_second};
+    use super::super::authority::{Authority, Errand};
     use super::*;
     use agent_screen_model::open_menu::MENU_LAYER;
     use std::cell::Cell;
     use std::time::Instant;
 
-    /// Agent Displays 1 and 2 of one session, right of the user's screen.
-    const FIRST: Rect = Rect::new(2000.0, 0.0, 1280.0, 800.0);
-    const SECOND: Rect = Rect::new(3280.0, 0.0, 1280.0, 800.0);
+    const UNPLACED: Rect = Rect::new(0.0, 0.0, 476.0, 23.0);
+    const ANCHOR: Rect = Rect::new(3500.0, 200.0, 476.0, 23.0);
 
-    fn completer(x: f64, y: f64) -> Look {
-        Look {
-            frame: Some(Rect::new(x, y, 476.0, 23.0)),
-            layer: Some(MENU_LAYER),
-        }
-    }
-
-    /// Run the catch of `aim` on a completer the app anchors on its second
-    /// look, waiting for real.
-    fn run(aim: Rect, sibling: Rect, stopped: &(Mutex<bool>, Condvar)) -> (bool, u32) {
-        let looks = Cell::new(0);
-        let goes = caught::goes(
-            |look| caught(aim, &[sibling], true, Some("AXDialog"), look),
+    /// Settle, for the catch of `authority`, a completer the app anchors on
+    /// `SECOND` by its look `anchored`, waiting for real. The app numbers it
+    /// a look before, and it is never listed.
+    fn run(authority: &Authority, errand: &Errand, anchored: u32) -> (Settled, u32) {
+        let (aim, looks) = (authority.aim(), Cell::new(0));
+        let mut id = None;
+        let began = Instant::now();
+        let settled = caught::settle(
+            |look| caught(aim.bounds, &[SECOND], true, Some("AXDialog"), look),
             || {
                 looks.set(looks.get() + 1);
-                if looks.get() == 1 {
-                    completer(0.0, 0.0)
-                } else {
-                    completer(3500.0, 200.0)
-                }
+                look(
+                    &mut id,
+                    || (looks.get() + 1 >= anchored).then_some(9),
+                    |_| None,
+                    || {
+                        Some(if looks.get() >= anchored {
+                            ANCHOR
+                        } else {
+                            UNPLACED
+                        })
+                    },
+                )
             },
-            |span| waited(stopped, span, &|| !*stopped.0.lock()),
+            |span| Waited::after(began.elapsed(), authority.wait(errand, span)),
         );
-        (goes, looks.get())
+        (settled, looks.get())
     }
 
     #[test]
     fn a_completer_anchored_late_is_not_taken_to_the_first_display() {
-        let running = (Mutex::new(false), Condvar::new());
-        assert_eq!(run(FIRST, SECOND, &running), (false, 2));
-        // The catch of its own display takes it where it is.
-        assert_eq!(run(SECOND, FIRST, &running), (true, 2));
+        let authority = on_first();
+        let errand = authority.aim().errand();
+        assert_eq!(run(&authority, &errand, 3), (Settled::Stays, 3));
     }
 
     #[test]
-    fn a_stopped_catch_leaves_the_popup_without_waiting() {
-        let stopped = (Mutex::new(true), Condvar::new());
-        let before = Instant::now();
-        assert!(!waited(&stopped, Duration::from_secs(30), &|| {
-            !*stopped.0.lock()
-        }));
-        assert!(before.elapsed() < Duration::from_secs(10));
-        assert_eq!(run(FIRST, SECOND, &stopped), (false, 1));
+    fn a_retarget_or_the_end_of_the_catch_stops_the_looks() {
+        for end in [turn_to_second as fn(&Authority), Authority::end] {
+            let authority = on_first();
+            let errand = authority.aim().errand();
+            end(&authority);
+            assert_eq!(run(&authority, &errand, 3), (Settled::Over, 1));
+        }
+    }
+
+    #[test]
+    fn a_popup_never_anchored_goes_after_its_span() {
+        let authority = on_first();
+        let errand = authority.aim().errand();
+        let began = Instant::now();
+        assert_eq!(run(&authority, &errand, u32::MAX).0, Settled::Goes);
+        assert!(began.elapsed() >= Duration::from_millis(100));
+    }
+
+    #[test]
+    fn a_window_numbered_late_is_looked_up_from_then_on() {
+        let mut id = None;
+        let unnumbered = look(&mut id, || None, |_| panic!("no number"), || Some(UNPLACED));
+        assert_eq!((unnumbered.frame, unnumbered.layer), (Some(UNPLACED), None));
+        // Numbered and moved by its app, not listed yet: the frame of now.
+        let numbered = look(&mut id, || Some(9), |_| None, || Some(ANCHOR));
+        assert_eq!((id, numbered.frame), (Some(9), Some(ANCHOR)));
+        let listed = look(
+            &mut id,
+            || panic!("has its number"),
+            |id| (id == 9).then_some((FIRST, MENU_LAYER)),
+            || panic!("the window list says it"),
+        );
+        assert_eq!(
+            (listed.frame, listed.layer),
+            (Some(FIRST), Some(MENU_LAYER))
+        );
     }
 }

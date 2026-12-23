@@ -8,12 +8,15 @@ use core::time::Duration;
 /// How often to look again at a pop-up that isn't in place yet.
 pub const LOOK_EVERY: Duration = Duration::from_millis(10);
 
-/// How many times to look again, 150 ms in all. As an app opens a pop-up,
+/// How many times to look again, `SETTLE_BY` in all. As an app opens a pop-up,
 /// Accessibility reports it before `WindowServer` lists it with its level
 /// and frame, as Qt's completer and combo box on macOS 26, and some apps
 /// anchor it only after. One still off the display after the last look is
 /// stuck there, and is moved.
 pub const LOOKS_AGAIN: u32 = 15;
+
+/// When the last look comes, however long the app takes to answer each.
+pub const SETTLE_BY: Duration = Duration::from_millis(150);
 
 /// A new window as one look finds it.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -63,22 +66,66 @@ pub fn caught(
     }
 }
 
-/// Whether the catch moves the new window onto `display`. `look` reads the
-/// window; `wait` sleeps and returns false once the catch stopped.
-pub fn goes(
-    decide: impl Fn(Look) -> Caught,
-    mut look: impl FnMut() -> Look,
-    mut wait: impl FnMut(Duration) -> bool,
-) -> bool {
-    for _ in 0..LOOKS_AGAIN {
-        match decide(look()) {
-            Caught::Stays => return false,
-            Caught::Goes => return true,
-            Caught::NotYet if !wait(LOOK_EVERY) => return false,
-            Caught::NotYet => {}
+/// What the wait between two looks says.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Waited {
+    Again,
+    /// `SETTLE_BY` passed, as with a busy app that takes long to answer:
+    /// the next look is the last.
+    Enough,
+    /// The catch ended, or its app went on to another display.
+    Over,
+}
+
+impl Waited {
+    /// After a wait that ended `elapsed` after the first look, with the
+    /// catch still `holding` the display it caught the window for.
+    pub fn after(elapsed: Duration, holding: bool) -> Self {
+        if !holding {
+            Self::Over
+        } else if elapsed >= SETTLE_BY {
+            Self::Enough
+        } else {
+            Self::Again
         }
     }
-    decide(look()) != Caught::Stays
+}
+
+/// Where a new window goes once it settled.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Settled {
+    /// Onto the catch's display.
+    Goes,
+    /// Nowhere: it is where the app put it, on a sibling.
+    Stays,
+    /// Nowhere: the catch has no say in it any more.
+    Over,
+}
+
+/// Look at the new window until it is in place or `SETTLE_BY`. `look`
+/// reads its frame and level anew each time, and `wait` sleeps.
+pub fn settle(
+    decide: impl Fn(Look) -> Caught,
+    mut look: impl FnMut() -> Look,
+    mut wait: impl FnMut(Duration) -> Waited,
+) -> Settled {
+    for _ in 0..LOOKS_AGAIN {
+        match decide(look()) {
+            Caught::Stays => return Settled::Stays,
+            Caught::Goes => return Settled::Goes,
+            Caught::NotYet => {}
+        }
+        match wait(LOOK_EVERY) {
+            Waited::Again => {}
+            Waited::Enough => break,
+            Waited::Over => return Settled::Over,
+        }
+    }
+    if decide(look()) == Caught::Stays {
+        Settled::Stays
+    } else {
+        Settled::Goes
+    }
 }
 
 #[cfg(test)]
@@ -105,7 +152,7 @@ mod tests {
     fn run(display: Rect, siblings: &[Rect], kept: bool, looks: &[Look]) -> (bool, Duration) {
         let (mut at, mut waited) = (0, Duration::ZERO);
         let mut last = looks[0];
-        let goes = goes(
+        let settled = settle(
             |look| caught(display, siblings, kept, None, look),
             || {
                 last = looks[at.min(looks.len() - 1)];
@@ -114,11 +161,11 @@ mod tests {
             },
             |span| {
                 waited += span;
-                true
+                Waited::Again
             },
         );
         (
-            goes && !keep_popup_frame(display, last.frame, None, last.layer),
+            settled == Settled::Goes && !keep_popup_frame(display, last.frame, None, last.layer),
             waited,
         )
     }
@@ -217,14 +264,40 @@ mod tests {
     fn a_stopped_catch_moves_nothing() {
         let stuck = popup(Rect::new(300.0, 300.0, 180.0, 90.0));
         let mut waits = 0;
-        assert!(!goes(
+        let settled = settle(
             |look| caught(SECOND, &[FIRST], true, None, look),
             || stuck,
             |_| {
                 waits += 1;
-                false
+                Waited::Over
             },
-        ));
-        assert_eq!(waits, 1);
+        );
+        assert_eq!((settled, waits), (Settled::Over, 1));
+    }
+
+    /// A busy app answers each look late: the looks end by the clock, and
+    /// the pop-up still off the display is moved (#626).
+    #[test]
+    fn a_slow_app_gets_no_more_than_its_span() {
+        let stuck = popup(Rect::new(300.0, 300.0, 180.0, 90.0));
+        let mut elapsed = Duration::ZERO;
+        let mut looks = 0;
+        let settled = settle(
+            |look| caught(SECOND, &[FIRST], true, None, look),
+            || {
+                looks += 1;
+                stuck
+            },
+            |span| {
+                elapsed += span + Duration::from_millis(60);
+                Waited::after(elapsed, true)
+            },
+        );
+        assert_eq!((settled, looks), (Settled::Goes, 4));
+        assert_eq!(
+            Waited::after(SETTLE_BY, false),
+            Waited::Over,
+            "never after the catch ended"
+        );
     }
 }

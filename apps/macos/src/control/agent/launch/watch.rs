@@ -1,7 +1,7 @@
 //! Watches for late windows from an app that is still opening.
 
 use super::super::windows::follow::settle_exact_for_lifetime;
-use super::super::windows::strays::{keep_catch, still_agents, users_windows};
+use super::super::windows::strays::{still_agents, try_catch, users_windows};
 use super::coordinator::{
     LateWindowActivity, LateWindowCheck, confirm_late_window_on_core, deadline_from_instant,
     evaluate_late_window_on_core, expire_pending_on_core, is_late_watch_cancelled,
@@ -332,7 +332,8 @@ async fn finish_late_undescribed(
 /// only after the frames are confirmed. A failed attempt leaves its windows
 /// marked for `list_windows` and `place_window`. `shown`: `launch_app`
 /// answered with a window of the app. `launched_at`: when the cold start
-/// began.
+/// began. An app that goes on to another display of the session (#702)
+/// takes the watch along, with its deadlines and the windows it waits for.
 #[expect(
     clippy::too_many_arguments,
     reason = "cold-start watcher threads core, launch ticket, display, app metadata, and launch timing"
@@ -345,34 +346,27 @@ pub(in crate::control::agent) fn watch_cold_start(
     mut seen: std::collections::HashSet<u32>,
     mut shown: bool,
     launched_at: Instant,
-    screen: Option<String>,
     cx: &mut AsyncApp,
 ) {
     use agent_screen_model::new_window::{RESOLVE_BY, Step, Tick, retries_catch, step};
     let core = core.clone();
-    let Some(lifetime) = core.read_with(cx, |c, _| {
-        let lt = c.launches.get(launch_id)?.display_lifetime;
-        c.displays.is_same_live_display(id, lt).then_some(lt)
-    }) else {
+    if core.read_with(cx, |c, _| {
+        let lt = c.launches.get(launch_id).map(|r| r.display_lifetime);
+        !lt.is_some_and(|lt| c.displays.is_same_live_display(id, lt))
+    }) {
         return;
-    };
-    let bounds = cg::display_bounds(id);
+    }
     cx.spawn(async move |cx: &mut AsyncApp| {
         let mut first_seen: std::collections::HashMap<u32, (Seen, Instant)> =
             std::collections::HashMap::default();
-        let cold = ColdStart {
-            core: &core,
-            launch_id,
-            lifetime,
-            id,
-            pid,
-            launched_at,
-            resolve_by: RESOLVE_BY,
-        };
         for tick in 0u32.. {
             cx.background_executor()
                 .timer(Duration::from_millis(150))
                 .await;
+            let Some((id, lifetime)) = watched_on(&core, launch_id, pid, cx) else {
+                return;
+            };
+            let bounds = cg::display_bounds(id);
             if is_late_watch_cancelled(&core, launch_id, id, lifetime, cx) {
                 return;
             }
@@ -404,9 +398,14 @@ pub(in crate::control::agent) fn watch_cold_start(
                     return;
                 }
                 Step::Recover => {
-                    run_cold_recovery(&core, launch_id, id, lifetime, pid, launched_at, seen, cx)
+                    let ours = seen.clone();
+                    run_cold_recovery(&core, launch_id, id, lifetime, pid, launched_at, ours, cx)
                         .await;
-                    return;
+                    if watched_on(&core, launch_id, pid, cx).is_none_or(|on| on == (id, lifetime)) {
+                        return;
+                    }
+                    // The app went on meanwhile, which ended the recovery.
+                    continue;
                 }
                 Step::GiveUp => {
                     give_up_cold_start(&core, launch_id, id, pid, &first_seen, cx);
@@ -429,10 +428,8 @@ pub(in crate::control::agent) fn watch_cold_start(
                 Step::Skip => continue,
                 Step::Look | Step::Resolve => {}
             }
-            let caught = |c: &Core| c.kept_catches.iter().any(|(_, k)| k.pid() == pid);
-            if now == Step::Look && retries_catch(tick) && !core.read_with(cx, |c, _| caught(c)) {
-                let catch = crate::mac::catch::Catch::start(pid, id, screen.clone(), None);
-                keep_catch(&core, id, catch.await, cx);
+            if now == Step::Look && retries_catch(tick) {
+                try_catch(&core, id, pid, cx).await;
             }
             let others: Vec<Rect> = core.read_with(cx, |c, _| {
                 c.displays
@@ -448,12 +445,45 @@ pub(in crate::control::agent) fn watch_cold_start(
             })
             .await;
             shown |= !late.is_empty();
-            for window in late {
-                cold.judge(window, &mut seen, &mut first_seen, cx).await;
-            }
+            let cold = ColdStart {
+                core: &core,
+                launch_id,
+                lifetime,
+                id,
+                pid,
+                launched_at,
+                resolve_by: RESOLVE_BY,
+            };
+            cold.judge_all(late, &mut seen, &mut first_seen, cx).await;
         }
     })
     .detach();
+}
+
+/// The display, with its lifetime, the cold start is watched on now
+/// (`Core::cold_start_watched_on`).
+fn watched_on(
+    core: &Entity<Core>,
+    launch_id: LaunchId,
+    pid: i32,
+    cx: &mut AsyncApp,
+) -> Option<(DisplayId, u64)> {
+    core.update(cx, |c, _| c.cold_start_watched_on(launch_id, pid))
+}
+
+/// `window` was judged for a display its app has left since: the next look
+/// judges it for the one that has the app now, by the facts from when it
+/// was first seen (`waited`).
+fn judge_again(
+    window: u32,
+    waited: Option<(Seen, Instant)>,
+    seen: &mut std::collections::HashSet<u32>,
+    first_seen: &mut std::collections::HashMap<u32, (Seen, Instant)>,
+) {
+    seen.remove(&window);
+    if let Some(facts) = waited {
+        first_seen.insert(window, facts);
+    }
 }
 
 #[expect(
@@ -602,6 +632,27 @@ struct ColdStart<'a> {
 }
 
 impl ColdStart<'_> {
+    /// Judge each window, until the app goes on to another display.
+    async fn judge_all(
+        &self,
+        late: Vec<(windows::Window, On, Seen, Instant, Role)>,
+        seen: &mut std::collections::HashSet<u32>,
+        first_seen: &mut std::collections::HashMap<u32, (Seen, Instant)>,
+        cx: &mut AsyncApp,
+    ) {
+        for window in late {
+            let number = window.0.target.window_id;
+            let waited = first_seen.get(&number).copied();
+            self.judge(window, seen, first_seen, cx).await;
+            if watched_on(self.core, self.launch_id, self.pid, cx)
+                .is_some_and(|on| on != (self.id, self.lifetime))
+            {
+                judge_again(number, waited, seen, first_seen);
+                return;
+            }
+        }
+    }
+
     async fn judge(
         &self,
         late: (windows::Window, On, Seen, Instant, Role),
@@ -702,5 +753,23 @@ impl ColdStart<'_> {
                 core.update(cx, |c, _| c.left_alone.push((id, target.window_id)));
             }
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_window_judged_for_the_display_before_is_judged_again() {
+        let facts = (Seen::from(true, false, false, || true), Instant::now());
+        // The judge marks a window it decided, and stops waiting for it.
+        let mut seen = std::collections::HashSet::from([1, 2, 3]);
+        let mut first_seen = std::collections::HashMap::new();
+        judge_again(2, None, &mut seen, &mut first_seen);
+        judge_again(3, Some(facts), &mut seen, &mut first_seen);
+        assert_eq!(seen, [1].into());
+        assert_eq!(first_seen.get(&3).map(|(_, at)| *at), Some(facts.1));
+        assert!(!first_seen.contains_key(&2));
     }
 }

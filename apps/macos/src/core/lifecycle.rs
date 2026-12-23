@@ -396,16 +396,14 @@ impl Core {
             // An app it handed to a live display of the session is caught
             // there instead.
             let mut handed = std::collections::BTreeMap::<DisplayId, Vec<i32>>::new();
-            for (display, catch) in &self.kept_catches {
-                if *display == id
-                    && let Some(to) = self.displays.starter_of(catch.pid())
-                {
-                    handed.entry(to).or_default().push(catch.pid());
+            for pid in self.kept_catches.apps_on(id) {
+                if let Some(to) = self.displays.starter_of(pid) {
+                    handed.entry(to).or_default().push(pid);
                 }
             }
-            self.kept_catches.retain(|(display, _)| *display != id);
+            self.kept_catches.forget_display(id);
             for (to, pids) in handed {
-                super::hooks::catch_again(cx.entity(), to, pids, cx);
+                super::hooks::catch_again(self, to, pids, cx);
             }
             // A window it took on a visit goes back, and one a session
             // waits for goes on, instead of home (ADR 0030).
@@ -636,7 +634,7 @@ impl Core {
 
     pub(super) fn forget_display_windows(&mut self, id: DisplayId) {
         self.elements.retain(|(display, _), _| *display != id);
-        self.kept_catches.retain(|(display, _)| *display != id);
+        self.kept_catches.forget_display(id);
         self.returning.retain(|(display, _)| *display != id);
         self.pending_returns.remove_display(id);
         self.told.retain(|(display, _)| *display != id);

@@ -273,14 +273,52 @@ impl Core {
     /// Pause or resume `kept_catches` for `pids` so a launch's own catch does
     /// not race a kept catch on the same bundle.
     pub(crate) fn pause_kept_catches(&self, pids: &[i32], on: bool) {
-        if pids.is_empty() {
-            return;
+        for hold in self.kept_catches.authorities(pids) {
+            hold.authority().pause(on);
         }
-        for (_, kept) in &self.kept_catches {
-            if pids.contains(&kept.pid()) {
-                kept.pause(on);
+    }
+
+    /// The watches for the late windows of `pid`, which display `from`
+    /// started cold, go on on display `to`, whose app it is now (#702).
+    /// What `from` still authorized for them ends, such as a move under
+    /// way. Each display comes with its lifetime.
+    pub(crate) fn hand_on_cold_starts(
+        &mut self,
+        pid: i32,
+        from: (DisplayId, u64),
+        to: (DisplayId, u64),
+    ) {
+        for id in self.launches.hand_on_cold_starts(pid, from, to) {
+            if let Some(before) = self.launch_auths.get(&id) {
+                before.revoke();
             }
+            if self.register_launch_auth(id, to.0, to.1).is_some() {
+                self.sync_launch_auth(id);
+            }
+            tracing::info!("launch {id}: watched on display {} from now on", to.0);
         }
+    }
+
+    /// The display, with its lifetime, that launch `id` watches for the late
+    /// windows of `pid`, which it started cold. An app that went on to
+    /// another display while its launch still ran takes the watch along
+    /// here.
+    pub(crate) fn cold_start_watched_on(
+        &mut self,
+        id: LaunchId,
+        pid: i32,
+    ) -> Option<(DisplayId, u64)> {
+        let req = self.launches.get(id)?;
+        let at = (req.display_id, req.display_lifetime);
+        if let Some(to) = self.displays.starter_of(pid)
+            && to != at.0
+            && self.displays.same_session(at.0, to)
+            && let Some(lifetime) = self.displays.get(to).map(|d| d.lifetime)
+        {
+            self.hand_on_cold_starts(pid, at, (to, lifetime));
+        }
+        let req = self.launches.get(id)?;
+        Some((req.display_id, req.display_lifetime))
     }
 
     /// Reclaim any bundle serialization slots and resume catches for launch

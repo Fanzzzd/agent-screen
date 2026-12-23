@@ -320,14 +320,14 @@ pub(super) async fn move_between_own(
             return Err(err);
         }
         // It may have landed all the same, and then kept its record there.
-        app_followed(core, to, target, cx).await;
+        app_followed(core, to, target, physically_on_to, cx).await;
         return Err(ControlError::failed(format!(
             "could not move window {} from display {from}: {e}",
             target.window_id
         )));
     }
     core.update(cx, |c, _| c.displays.placed(&moved));
-    app_followed(core, to, target, cx).await;
+    app_followed(core, to, target, true, cx).await;
     core.read_with(cx, |c, _| {
         if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)) {
             return Err(ended_during_lifetime_in(c, to, to_initial));

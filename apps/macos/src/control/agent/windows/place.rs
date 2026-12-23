@@ -698,7 +698,7 @@ impl Place<'_> {
             return Err(self.undo_failed_place(target, claim, before, e, cx).await);
         }
         core.update(cx, |c, _| claim.finish(c, target.window_id));
-        app_followed(core, id, target, cx).await;
+        app_followed(core, id, target, true, cx).await;
         self.ensure_same_live(cx)?;
         self.framed(target, cx).await
     }
@@ -780,7 +780,7 @@ impl Place<'_> {
             }
             (!same_live).then(|| ended_during_lifetime_in(c, id, initial))
         });
-        app_followed(core, id, target, cx).await;
+        app_followed(core, id, target, physically_on_id, cx).await;
         ended_err.unwrap_or_else(|| ControlError::failed(format!("could not move the window: {e}")))
     }
 }

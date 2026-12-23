@@ -3,12 +3,15 @@
 //! user's screen for a moment, and AeroSpace files it in the user's
 //! workspace and lays their windows out around it.
 
+mod authority;
+mod follow;
 mod observer;
 mod settle;
 mod tabs;
 pub(crate) use tabs::{BlockedTab, TabGuard};
 mod workers;
 
+pub(crate) use authority::{Authority, Hold};
 pub(crate) use observer::{Catch, MoveGuard};
 
 use super::{ax, windows};

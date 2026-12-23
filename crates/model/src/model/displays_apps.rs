@@ -21,8 +21,35 @@ pub struct AppHandOn {
     /// The app's windows `from` still records. One of them may have closed:
     /// nothing takes a closed window off the records.
     pub recorded: Vec<WindowTarget>,
-    from_lifetime: u64,
-    to_lifetime: u64,
+    pub from_lifetime: u64,
+    pub to_lifetime: u64,
+}
+
+/// What the caller found out about the windows themselves, which the
+/// records don't say, before `Displays::hand_on_app`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[must_use]
+pub struct Found {
+    /// The window is on `AppHandOn::to`. A placement that failed can leave
+    /// an older record of it there while the window is elsewhere.
+    pub landed: bool,
+    /// `AppHandOn::from` still has a window of the app.
+    pub holds_some: bool,
+    /// The app made a window since the caller looked, which its catch heard
+    /// of and no record has yet: it may be on `AppHandOn::from`.
+    pub made_since: bool,
+}
+
+/// What `Displays::hand_on_app` did.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[must_use]
+pub enum HandOn {
+    /// The app is `AppHandOn::to`'s now.
+    Done,
+    /// It stays with `AppHandOn::from`.
+    Refused,
+    /// Nothing changed: look at the windows again first.
+    LookAgain,
 }
 
 impl<H> Displays<H> {
@@ -37,12 +64,13 @@ impl<H> Displays<H> {
 
     /// The app of `target`, a window now recorded on `to`, when another
     /// live display of `to`'s session started it. A window the app moved
-    /// off a display on its own (`Record::left`) isn't that display's
-    /// reason to keep the app.
+    /// off a display on its own (`Record::left`) is no reason for that
+    /// display to keep the app, or to get it.
     pub fn app_to_hand_on(&self, to: DisplayId, target: WindowTarget) -> Option<AppHandOn> {
         let agents = |id| self.get(id).filter(|d: &&Display<H>| d.is_virtual());
         let there = agents(to)?;
-        if there.records.get(&target.window_id)?.target != target {
+        let record = there.records.get(&target.window_id)?;
+        if record.target != target || record.left {
             return None;
         }
         let from = self
@@ -66,24 +94,27 @@ impl<H> Displays<H> {
         })
     }
 
-    /// Make `on.to` the display that started the app, once the caller found
+    /// Make `on.to` the display that started the app, once the caller `found`
     /// that no window of the app is left on `on.from`: `on.recorded` have
     /// all closed. The app's later windows are then `on.to`'s, with what the
     /// user made in it and what went to another session kept out, as when
     /// `on.from` ends (`hand_on_apps`). Refused when either display ended,
     /// the window left `on.to`, the user took the app back, or another
     /// window of it came onto `on.from` meanwhile.
-    pub fn hand_on_app(&mut self, on: &AppHandOn) -> bool {
+    pub fn hand_on_app(&mut self, on: &AppHandOn, found: Found) -> HandOn {
         let still = self.app_to_hand_on(on.to, on.target).is_some_and(|now| {
             (now.from, now.from_lifetime, now.to_lifetime)
                 == (on.from, on.from_lifetime, on.to_lifetime)
                 && now.recorded.iter().all(|w| on.recorded.contains(w))
         });
-        if !still {
-            return false;
+        if !still || !found.landed || found.holds_some {
+            return HandOn::Refused;
+        }
+        if found.made_since {
+            return HandOn::LookAgain;
         }
         let Some(from) = self.get_mut(on.from) else {
-            return false;
+            return HandOn::Refused;
         };
         from.started.remove(&on.target.pid);
         let user_made = from.user_made.clone();
@@ -95,6 +126,6 @@ impl<H> Displays<H> {
             // Its own window, whatever `from` had given away before.
             to.given.remove(&on.target.window_id);
         }
-        true
+        HandOn::Done
     }
 }

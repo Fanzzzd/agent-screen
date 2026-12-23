@@ -534,6 +534,12 @@ pub(crate) fn remember_screen_name(display: DisplayId, name: &str) {
     made_names().remember(display, name);
 }
 
+/// The name of the screen showing `display`, if this app made it and no
+/// live twin shares the name. Any thread.
+pub(crate) fn made_name(display: DisplayId) -> Option<String> {
+    made_names().name(display).map(str::to_owned)
+}
+
 /// `display` is gone. Any thread.
 pub(crate) fn forget_screen_name(display: DisplayId) {
     made_names().forget(display);
@@ -545,8 +551,8 @@ pub(crate) fn forget_screen_name(display: DisplayId) {
 /// are cached per `cg::display_change_stamp()` and cleared on screen
 /// parameter changes to avoid repeated `SLSCopyDisplayInfoDictionary` IPCs.
 pub(crate) fn screen_name(display: DisplayId, mtm: MainThreadMarker) -> Option<String> {
-    if let Some(name) = made_names().name(display) {
-        return Some(name.to_owned());
+    if let Some(name) = made_name(display) {
+        return Some(name);
     }
     let stamp = crate::mac::cg::display_change_stamp();
     if let Some(name) = SCREEN_NAMES.with(|c| {

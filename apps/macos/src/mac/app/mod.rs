@@ -19,7 +19,7 @@ pub(crate) use process::{
 use wallpaper::support_folder;
 pub(crate) use wallpaper::{
     BUILT_IN_PICTURES, choose_wallpaper, custom_wallpaper, forget_screen_names, label_display,
-    screen_name, set_custom_wallpaper, wallpaper_choice,
+    made_name, screen_name, set_custom_wallpaper, wallpaper_choice,
 };
 pub(crate) use wallpaper::{
     Step, finish_label, forget_labels, forget_screen_name, relabel_display, remember_screen_name,

@@ -13,7 +13,7 @@ use std::sync::OnceLock;
 pub(crate) struct ControlHooks {
     pub(crate) release_hold: fn(DisplayId),
     pub(crate) forget_display: fn(DisplayId),
-    pub(crate) catch_again: fn(Entity<Core>, DisplayId, Vec<i32>, &mut App),
+    pub(crate) catch_again: fn(&mut Core, DisplayId, Vec<i32>, &mut Context<Core>),
     pub(crate) display_ended_turn: fn(&mut Core, DisplayId) -> Vec<WindowId>,
     pub(crate) kick_turn: fn(&Entity<Core>, &mut AsyncApp),
     pub(crate) reconcile_ended_handovers: fn(&mut Core, &mut Context<Core>),
@@ -64,7 +64,7 @@ pub(super) fn forget_display(id: DisplayId) {
     }
 }
 
-pub(super) fn catch_again(core: Entity<Core>, to: DisplayId, pids: Vec<i32>, cx: &mut App) {
+pub(super) fn catch_again(core: &mut Core, to: DisplayId, pids: Vec<i32>, cx: &mut Context<Core>) {
     if let Some(h) = CONTROL.get() {
         (h.catch_again)(core, to, pids, cx);
     }

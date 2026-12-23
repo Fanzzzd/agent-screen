@@ -621,3 +621,82 @@ fn failed_initial_identity_cannot_backfill_while_shared_retry_reset_allows_rebin
         Some(&shared_proc)
     );
 }
+
+/// Launch app `pid` cold on `(display, lifetime)`, answered with window 1,
+/// its late windows awaited until 30 s.
+fn cold_started(c: &mut LaunchCoordinator, at: (DisplayId, u64), pid: i32, name: &str) -> LaunchId {
+    let id = c
+        .try_begin(spec(at.0, at.1, name, &format!("/A/{name}.app")), 0)
+        .unwrap();
+    c.bind_process_checked(
+        id,
+        pid,
+        Some("a.b".into()),
+        Some(identity(pid, 9, 1, "a.b")),
+        false,
+        LaunchMode::ColdStart,
+    )
+    .unwrap();
+    c.finish_launched(
+        id,
+        LaunchedKind::NewWindow,
+        Some(1),
+        Some(pid),
+        Some(30_000),
+        1000,
+    )
+    .unwrap();
+    id
+}
+
+#[test]
+fn a_cold_start_is_watched_on_the_display_its_app_went_on_to() {
+    let mut c = LaunchCoordinator::default();
+    let late = |display, lifetime, now_ms| LateWindowProbe {
+        live_process: Some(identity(500, 9, 1, "a.b")),
+        ..probe(display, lifetime, 500, 2, now_ms)
+    };
+    let id = cold_started(&mut c, (7, 70), 500, "Moves");
+    let other = cold_started(&mut c, (7, 70), 600, "Stays");
+    assert_eq!(c.hand_on_cold_starts(500, (7, 70), (8, 80)), [id]);
+    assert!(matches!(
+        c.evaluate_late_window(id, &late(8, 80, 29_000)),
+        LateWindowVerdict::Accept { display_id: 8, .. }
+    ));
+    assert_eq!(
+        c.evaluate_late_window(id, &late(7, 70, 2000)),
+        LateWindowVerdict::Reject(LateWindowRejection::LifetimeMismatch),
+        "nothing goes back to the first display"
+    );
+    assert!(matches!(
+        c.evaluate_late_window(id, &late(8, 80, 30_001)),
+        LateWindowVerdict::Reject(_)
+    ));
+    // The first display's end is nothing to it now; the second's ends it.
+    c.note_display_ended(7, 70, 3000);
+    assert!(!c.get(id).unwrap().is_late_window_revoked());
+    assert!(c.get(other).unwrap().is_late_window_revoked());
+    c.note_display_ended(8, 80, 4000);
+    assert!(c.get(id).unwrap().is_late_window_revoked());
+    assert!(c.hand_on_cold_starts(500, (8, 80), (9, 90)).is_empty());
+}
+
+#[test]
+fn only_a_live_cold_start_of_the_app_goes_on() {
+    let mut c = LaunchCoordinator::default();
+    let in_flight = c.try_begin(spec(7, 70, "A", "/A/A.app"), 0).unwrap();
+    c.bind_process(in_flight, 500, None, false, LaunchMode::ColdStart)
+        .unwrap();
+    let running = c.try_begin(spec(7, 70, "B", "/A/B.app"), 0).unwrap();
+    c.bind_process(running, 500, None, true, LaunchMode::RunningApp)
+        .unwrap();
+    let done = Some(1);
+    c.finish_launched(running, LaunchedKind::NewWindow, done, Some(500), None, 1)
+        .unwrap();
+    // An earlier life of the display.
+    let earlier = cold_started(&mut c, (7, 69), 500, "C");
+    assert!(c.hand_on_cold_starts(500, (7, 70), (8, 80)).is_empty());
+    for id in [in_flight, running, earlier] {
+        assert_eq!(c.get(id).unwrap().display_id, 7);
+    }
+}

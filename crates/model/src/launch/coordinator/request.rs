@@ -129,6 +129,17 @@ impl LaunchRequest {
                 .is_none_or(|max| self.adopted_windows.len() < max)
     }
 
+    /// True when this request started app `pid` and may still take any late
+    /// window of it.
+    pub fn watches_cold_start_of(&self, pid: i32) -> bool {
+        self.mode == LaunchMode::ColdStart
+            && self.app.pid == Some(pid)
+            && !self.is_in_flight()
+            && !self.is_late_window_revoked()
+            && self.late_window_deadline_ms.is_some()
+            && !(self.is_awaiting_late_window() && self.document.is_some())
+    }
+
     /// True when this request is watching a specific `(pid, document)` pair.
     pub fn is_watching_document(&self, pid: i32, document: &str) -> bool {
         self.is_awaiting_late_window()

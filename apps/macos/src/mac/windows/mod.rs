@@ -11,11 +11,12 @@ mod tests;
 #[cfg(test)]
 pub(crate) use lanes::Lanes;
 pub(crate) use lanes::{
-    NOW_ON_SCREEN, SpaceMove, in_window_lane, is_users, move_to_space_unless_returned_if,
-    place_for_agent, place_for_agent_if, place_from_review_if, place_handed_over_if,
-    place_stranded_on_review_if, put_back_unless_returned, put_back_unless_returned_if,
-    raise_on_display_if, recover_own_if, return_home, return_reopened_if, still_stray_on_space,
-    times_returned, try_in_window_lane, write_frame_unless_returned,
+    NOW_ON_SCREEN, SpaceMove, file_for_agent_if, in_window_lane, is_users,
+    move_to_space_unless_returned_if, place_for_agent, place_for_agent_if, place_from_review_if,
+    place_handed_over_if, place_stranded_on_review_if, put_back_unless_returned,
+    put_back_unless_returned_if, raise_on_display_if, recover_own_if, return_home,
+    return_reopened_if, still_stray_on_space, times_returned, try_in_window_lane,
+    write_frame_unless_returned,
 };
 pub(crate) use placement::{keep_inside, keep_inside_window_if, place_if, place_returning};
 #[cfg(test)]

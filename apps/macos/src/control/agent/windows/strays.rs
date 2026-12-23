@@ -3,10 +3,12 @@
 use super::super::displays::sync_user_made;
 use crate::control::off;
 use crate::core::Core;
+use crate::mac::catch::{Authority, Catch, Hold};
 use crate::mac::{app, cg, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
+use agent_screen_model::model::{Found, HandOn};
 use agent_screen_model::placement::{Holder, NamedApp};
-use gpui::{App, AsyncApp, Entity};
+use gpui::{AsyncApp, Context, Entity};
 use objc2::MainThreadMarker;
 use serde_json::{Value, json};
 
@@ -18,9 +20,8 @@ fn undecided_strays(c: &mut Core, id: DisplayId) -> Vec<Value> {
     sync_user_made(c, id);
     let fresh: Vec<u32> = c
         .kept_catches
-        .iter()
-        .filter(|(display, _)| *display == id)
-        .flat_map(|(_, k)| k.undecided())
+        .on(id)
+        .flat_map(Catch::undecided)
         .chain(
             c.left_alone
                 .iter()
@@ -83,8 +84,8 @@ pub(in crate::control::agent) fn add_strayed(
 /// for sure.
 pub(in crate::control::agent) fn undecided(c: &Core, id: DisplayId, window: u32) -> bool {
     c.kept_catches
-        .iter()
-        .any(|(display, k)| *display == id && k.undecided().contains(&window))
+        .on(id)
+        .any(|k| k.undecided().contains(&window))
 }
 
 /// Whether a window that opened late is still the agent's to move: the
@@ -105,90 +106,160 @@ pub(in crate::control::agent) fn still_agents(
     })
 }
 
-/// Catch on display `to` the later windows of apps `pids`, which an ended
-/// display of the session started and handed to `to` (ADR 0016).
-pub(crate) fn catch_again(core: Entity<Core>, to: DisplayId, pids: Vec<i32>, cx: &mut App) {
-    let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(to, mtm));
-    cx.spawn(async move |cx: &mut AsyncApp| {
-        for pid in pids {
-            let catch = crate::mac::catch::Catch::start(pid, to, screen.clone(), None).await;
-            keep_catch(&core, to, catch, cx);
-        }
-    })
-    .detach();
+fn screen_of(display: DisplayId) -> Option<String> {
+    MainThreadMarker::new().and_then(|mtm| app::screen_name(display, mtm))
 }
 
-/// The window `target` landed on display `to`: when another display of the
-/// session started its app and has no window of it left, `to` started it
-/// from now on, with its catch and the rest of its cold start (#702).
-/// Otherwise the app's next pop-up on `to` would go to the display it left.
+/// Catch on display `to` the later windows of apps `pids`, which another
+/// display of the session started and handed to `to` (ADR 0016, #702).
+/// From here on `to` answers for each app: one that leaves it, or `to`'s
+/// end, stops a catch that still registers too.
+pub(crate) fn catch_again(c: &mut Core, to: DisplayId, pids: Vec<i32>, cx: &mut Context<Core>) {
+    for pid in pids {
+        let (token, authority) = expect_catch(c, to, pid);
+        cx.spawn(async move |core, cx| {
+            let catch = Catch::start_kept(pid, authority).await;
+            core.update(cx, |c, _| install_catch(c, token, pid, catch))
+                .ok();
+        })
+        .detach();
+    }
+}
+
+fn expect_catch(c: &mut Core, to: DisplayId, pid: i32) -> (u64, std::sync::Arc<Authority>) {
+    let authority = Authority::new(to, screen_of(to), false);
+    let token = c.kept_catches.expect(to, pid, Hold::new(&authority));
+    (token, authority)
+}
+
+/// The catch registered, or couldn't. One whose app or display went
+/// meanwhile has no say any more, and goes here.
+fn install_catch(c: &mut Core, token: u64, pid: i32, catch: Option<Catch>) {
+    if c.kept_catches.install(token, catch).is_some() {
+        tracing::info!("catch: app {pid} changed hands while its catch registered; dropped");
+    }
+}
+
+/// Try for a catch of app `pid`, which display `id` started and which took
+/// none so far.
+pub(in crate::control::agent) async fn try_catch(
+    core: &Entity<Core>,
+    id: DisplayId,
+    pid: i32,
+    cx: &mut AsyncApp,
+) {
+    let expected = core.update(cx, |c, _| {
+        let ours = c.displays.get(id).is_some_and(|d| d.started.contains(&pid));
+        (ours && !c.kept_catches.has(pid)).then(|| expect_catch(c, id, pid))
+    });
+    let Some((token, authority)) = expected else {
+        return;
+    };
+    let catch = Catch::start_kept(pid, authority).await;
+    core.update(cx, |c, _| install_catch(c, token, pid, catch));
+}
+
+/// How often `app_followed` looks at an app that keeps making windows.
+const FOLLOW_LOOKS: u32 = 4;
+
+/// `place_window` put the window `target` on display `to`, or failed with
+/// it there (`landed`): when another display of the session started its app
+/// and has no window of it left, `to` started it from now on, with its
+/// catch and the rest of its cold start (#702). Otherwise the app's next
+/// pop-up on `to` would go to the display it left.
 pub(in crate::control::agent) async fn app_followed(
     core: &Entity<Core>,
     to: DisplayId,
     target: WindowTarget,
+    landed: bool,
     cx: &mut AsyncApp,
 ) {
-    let found = core.read_with(cx, |c, _| {
-        let on = c.displays.app_to_hand_on(to, target)?;
-        let d = c.displays.get(on.from)?;
-        let not_its: std::collections::HashSet<u32> =
-            d.returned.iter().chain(&d.given).copied().collect();
-        Some((on, not_its))
-    });
-    let Some((on, not_its)) = found else { return };
-    let (from, recorded, pid) = (on.from, on.recorded.clone(), target.pid);
-    let holds_some = off(cx, move || {
-        let shown = windows::on_display(from);
-        let ids = shown.iter().map(|w| w.target.window_id).collect();
-        let away = windows::held_off_screen(from, &recorded, &ids, &not_its);
-        shown
-            .iter()
-            .chain(away.iter().map(|(w, _)| w))
-            .any(|w| w.target.pid == pid && w.target != target)
-    })
-    .await;
-    if holds_some {
-        return;
-    }
-    core.update(cx, |c, cx| {
-        // What the user made in the app goes with it.
-        sync_user_made(c, from);
-        if !c.displays.hand_on_app(&on) {
+    let pid = target.pid;
+    for _ in 0..FOLLOW_LOOKS {
+        let made = |c: &Core| c.kept_catches.of(pid).map(Catch::made);
+        // The window list may not have the app's newest window yet.
+        if let Some(rest) = core.read_with(cx, |c, _| {
+            c.displays.app_to_hand_on(to, target)?;
+            made(c)?.listed_in()
+        }) {
+            cx.background_executor().timer(rest).await;
+        }
+        let found = core.read_with(cx, |c, _| {
+            let on = c.displays.app_to_hand_on(to, target)?;
+            let d = c.displays.get(on.from)?;
+            let not_its: std::collections::HashSet<u32> =
+                d.returned.iter().chain(&d.given).copied().collect();
+            Some((on, not_its, made(c)))
+        });
+        let Some((on, not_its, made_before)) = found else {
+            return;
+        };
+        let (from, recorded) = (on.from, on.recorded.clone());
+        let holds_some = off(cx, move || {
+            let shown = windows::on_display(from);
+            let ids = shown.iter().map(|w| w.target.window_id).collect();
+            let away = windows::held_off_screen(from, &recorded, &ids, &not_its);
+            shown
+                .iter()
+                .chain(away.iter().map(|(w, _)| w))
+                .any(|w| w.target.pid == pid && w.target != target)
+        })
+        .await;
+        let done = core.update(cx, |c, cx| {
+            // What the user made in the app goes with it.
+            sync_user_made(c, from);
+            let found = Found {
+                landed,
+                holds_some,
+                made_since: made(c) != made_before,
+            };
+            let done = c.displays.hand_on_app(&on, found);
+            if done == HandOn::Done {
+                followed(c, &on, cx);
+            }
+            done
+        });
+        if done != HandOn::LookAgain {
             return;
         }
-        crate::mac::catch::hand_on_cold_start(from, to, pid);
-        match c.kept_catches.iter_mut().find(|(_, k)| k.pid() == pid) {
-            Some((display, catch)) => {
-                *display = to;
-                let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(to, mtm));
-                catch.aim_at(to, screen);
-            }
-            None => catch_again(cx.entity(), to, vec![pid], cx),
-        }
-        tracing::info!("app {pid}: its last window left display {from}; display {to} has it now");
-        cx.notify();
-    });
+    }
+    tracing::info!("app {pid}: it keeps making windows; it stays with the display that started it");
 }
 
-/// Keep the catch on an app this display's session started, for as long
-/// as the display lives. A running app's catch ends here: its later windows
-/// may be the user's.
+/// What goes on with an app the model just handed on.
+fn followed(c: &mut Core, on: &agent_screen_model::model::AppHandOn, cx: &mut Context<Core>) {
+    let (from, to, pid) = (on.from, on.to, on.target.pid);
+    crate::mac::catch::hand_on_cold_start(from, to, pid);
+    c.hand_on_cold_starts(pid, (from, on.from_lifetime), (to, on.to_lifetime));
+    match c.kept_catches.hand_on(pid, to) {
+        Some(hold) => hold.authority().aim_at(to, screen_of(to)),
+        None => catch_again(c, to, vec![pid], cx),
+    }
+    tracing::info!("app {pid}: its last window left display {from}; display {to} has it now");
+    cx.notify();
+}
+
+/// Keep a launch's catch on an app this display's session started, for as
+/// long as the display lives. A running app's catch ends here: its later
+/// windows may be the user's.
 pub(in crate::control::agent) fn keep_catch(
     core: &Entity<Core>,
     id: DisplayId,
-    catch: Option<crate::mac::catch::Catch>,
+    catch: Option<Catch>,
     cx: &mut AsyncApp,
 ) {
     let Some(catch) = catch else { return };
-    catch.keep();
     core.update(cx, |c, _| {
-        let ours = c
-            .displays
-            .get(id)
-            .is_some_and(|d| d.started.contains(&catch.pid()));
-        let kept = c.kept_catches.iter().any(|(_, k)| k.pid() == catch.pid());
-        if ours && !kept {
-            c.kept_catches.push((id, catch));
+        let pid = catch.pid();
+        let ours = c.displays.get(id).is_some_and(|d| d.started.contains(&pid));
+        if ours && c.kept_catches.installed(pid) {
+            // What this one still follows ends with its launch.
+            return;
+        }
+        catch.keep();
+        if ours {
+            let hold = Hold::new(catch.authority());
+            c.kept_catches.keep(id, pid, hold, catch);
         }
     });
 }
@@ -363,11 +434,7 @@ pub(in crate::control::agent) fn users_windows(
     id: DisplayId,
 ) -> std::collections::HashSet<u32> {
     sync_user_made(c, id);
-    let undecided = c
-        .kept_catches
-        .iter()
-        .filter(|(display, _)| *display == id)
-        .flat_map(|(_, k)| k.undecided());
+    let undecided = c.kept_catches.on(id).flat_map(Catch::undecided);
     let left = c
         .left_alone
         .iter()

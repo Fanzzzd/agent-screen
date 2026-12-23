@@ -85,6 +85,18 @@ pub(crate) fn place_if(
     })
 }
 
+/// Have AeroSpace file the window under the monitor `screen_name` names,
+/// without a move of our own when it doesn't manage it or refuses.
+pub(super) fn file_if(
+    target: WindowTarget,
+    screen_name: &str,
+    still_valid: impl Fn() -> bool,
+) -> Result<(), String> {
+    place_with(target, Some(screen_name), still_valid, |_| {
+        Err(ax::MoveError::Rejected)
+    })
+}
+
 /// AeroSpace's move to the monitor `screen_name` names when it manages the
 /// window, otherwise or when it refuses, `direct`.
 fn place_with<V: Fn() -> bool>(

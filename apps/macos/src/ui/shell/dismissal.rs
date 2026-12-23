@@ -358,7 +358,7 @@ impl Shell {
             // Taking a window back says the app is the user's now: its
             // later windows stay on the user's screen, even one it opens
             // beside a window of its own still on the display.
-            core.kept_catches.retain(|(_, k)| k.pid() != target.pid);
+            core.kept_catches.forget_app(target.pid);
             core.window_left(id, target.window_id);
             let lt = core.displays.get(id).map(|d| d.lifetime);
             if let Some(lt) = lt {

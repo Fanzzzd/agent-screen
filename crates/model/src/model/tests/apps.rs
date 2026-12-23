@@ -1,5 +1,12 @@
 use super::*;
 
+/// The window landed, and the first display has none of its app left.
+const LANDED: Found = Found {
+    landed: true,
+    holds_some: false,
+    made_since: false,
+};
+
 /// Display 7 of session "s" started app 5 with windows 1 and `more`, the
 /// user made window 30 in it, and window 31 went to another session.
 fn launched_on_7(more: &[WindowId]) -> Displays<()> {
@@ -23,7 +30,7 @@ fn place_on_8(d: &mut Displays<()>, window: WindowId, windows_left: bool) -> boo
         return false;
     };
     assert_eq!((on.from, on.to), (7, 8));
-    !windows_left && d.hand_on_app(&on)
+    !windows_left && d.hand_on_app(&on, LANDED) == HandOn::Done
 }
 
 #[test]
@@ -66,7 +73,7 @@ fn a_window_that_joined_the_first_display_meanwhile_keeps_the_app() {
     let on = d.app_to_hand_on(8, launched(1)).unwrap();
     assert_eq!(on.recorded, vec![launched(2)]);
     d.claim_on(7, launched(3), Origin::Launched, None);
-    assert!(!d.hand_on_app(&on));
+    assert_eq!(d.hand_on_app(&on, LANDED), HandOn::Refused);
     assert_eq!(d.starter_of(5), Some(7));
 }
 
@@ -77,7 +84,7 @@ fn a_failed_move_leaves_the_app_with_the_first_display() {
     let on = d.app_to_hand_on(8, launched(1)).unwrap();
     d.undo_move(moved);
     assert_eq!(d.app_to_hand_on(8, launched(1)), None);
-    assert!(!d.hand_on_app(&on));
+    assert_eq!(d.hand_on_app(&on, LANDED), HandOn::Refused);
     let first = d.get(7).unwrap();
     assert!(first.started.contains(&5) && first.records.contains_key(&1));
     assert!(!d.get(8).unwrap().started.contains(&5));
@@ -93,7 +100,7 @@ fn an_app_goes_to_no_other_session_and_to_no_ended_display() {
     let on = d.app_to_hand_on(8, launched(1)).unwrap();
     // The user closed display 8 while the caller looked at the windows.
     d.end(8, EndReason::ClosedByUser);
-    assert!(!d.hand_on_app(&on));
+    assert_eq!(d.hand_on_app(&on, LANDED), HandOn::Refused);
     assert!(d.get(7).unwrap().started.contains(&5));
 }
 
@@ -108,7 +115,11 @@ fn a_display_made_again_meanwhile_gets_nothing() {
     let owner = session_owner("s", 1, "again");
     d.add(8, "Agent Screen 2".into(), DEFAULT_SIZE, owner, ());
     d.claim_on(8, launched(1), Origin::Placed, None);
-    assert!(!d.hand_on_app(&on), "a newer display with the same id");
+    assert_eq!(
+        d.hand_on_app(&on, LANDED),
+        HandOn::Refused,
+        "a newer display with the same id"
+    );
 }
 
 #[test]
@@ -118,7 +129,7 @@ fn an_app_taken_back_meanwhile_goes_to_nobody() {
     d.placed(&moved);
     let on = d.app_to_hand_on(8, launched(1)).unwrap();
     d.give_back(8, launched(1));
-    assert!(!d.hand_on_app(&on));
+    assert_eq!(d.hand_on_app(&on, LANDED), HandOn::Refused);
     assert_eq!(d.starter_of(5), None);
 }
 
@@ -140,4 +151,75 @@ fn session_displays_are_the_live_agent_displays_of_sessions() {
     expect(&[(7, "s"), (9, "t")]);
     d.remove(9);
     expect(&[(7, "s")]);
+}
+
+#[test]
+fn a_window_that_left_the_display_brings_no_app_there() {
+    for left in [true, false] {
+        let mut d = launched_on_7(&[]);
+        let moved = d.move_between(7, 8, launched(1), true).unwrap();
+        d.placed(&moved);
+        d.mark_left_on(8, 1, left);
+        let on = d.app_to_hand_on(8, launched(1));
+        assert_eq!(on.is_none(), left, "left: {left}");
+        if let Some(on) = on {
+            assert_eq!(d.hand_on_app(&on, LANDED), HandOn::Done);
+        }
+        assert_eq!(d.starter_of(5), Some(if left { 7 } else { 8 }));
+    }
+}
+
+/// The window left display 8 between the look and the commit.
+#[test]
+fn a_window_that_leaves_meanwhile_brings_no_app() {
+    let mut d = launched_on_7(&[]);
+    let moved = d.move_between(7, 8, launched(1), true).unwrap();
+    d.placed(&moved);
+    let on = d.app_to_hand_on(8, launched(1)).unwrap();
+    d.mark_left_on(8, 1, true);
+    assert_eq!(d.hand_on_app(&on, LANDED), HandOn::Refused);
+    assert_eq!(d.starter_of(5), Some(7));
+}
+
+/// Display 8 had window 1 on record from before, and `place_window` failed
+/// to bring it back: the record is the old one, the window is elsewhere.
+#[test]
+fn a_failed_placement_brings_no_app_whatever_the_records_say() {
+    let mut d = launched_on_7(&[]);
+    d.claim_on(8, launched(1), Origin::Placed, None);
+    let on = d.app_to_hand_on(8, launched(1)).unwrap();
+    let elsewhere = Found {
+        landed: false,
+        ..LANDED
+    };
+    assert_eq!(d.hand_on_app(&on, elsewhere), HandOn::Refused);
+    assert_eq!(d.starter_of(5), Some(7));
+    // An error after it landed leaves it there, and the app goes with it.
+    assert_eq!(d.hand_on_app(&on, LANDED), HandOn::Done);
+    assert_eq!(d.starter_of(5), Some(8));
+}
+
+/// The app made a window after the caller read the window list. No record
+/// has it yet, only the catch's own notes.
+#[test]
+fn a_window_made_since_the_look_asks_for_another_look() {
+    let mut d = launched_on_7(&[]);
+    let moved = d.move_between(7, 8, launched(1), true).unwrap();
+    d.placed(&moved);
+    let on = d.app_to_hand_on(8, launched(1)).unwrap();
+    let made = Found {
+        made_since: true,
+        ..LANDED
+    };
+    assert_eq!(d.hand_on_app(&on, made), HandOn::LookAgain);
+    assert_eq!(d.starter_of(5), Some(7), "nothing changed meanwhile");
+    // The next look finds it on display 7, or finds it gone.
+    let holds = Found {
+        holds_some: true,
+        ..LANDED
+    };
+    assert_eq!(d.hand_on_app(&on, holds), HandOn::Refused);
+    assert_eq!(d.starter_of(5), Some(7));
+    assert_eq!(d.hand_on_app(&on, LANDED), HandOn::Done);
+    assert_eq!(d.starter_of(5), Some(8));
 }
