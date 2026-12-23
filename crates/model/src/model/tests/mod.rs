@@ -2,6 +2,7 @@ use super::*;
 use crate::access::{Authority, Refusal};
 
 mod access;
+mod apps;
 mod geometry;
 mod handover;
 mod lifecycle;

@@ -34,6 +34,19 @@ use crate::viewer_press::LIST_SHARE;
 /// The level of a pop-up menu window (kCGPopUpMenuWindowLevel).
 pub const MENU_LAYER: i64 = 101;
 
+/// Whether a new window is a pop-up the app anchors itself, as a menu, a
+/// completer's results or a search panel are.
+pub fn is_popup(subrole: Option<&str>, layer: Option<i64>) -> bool {
+    subrole == Some("AXSystemDialog") || layer == Some(MENU_LAYER)
+}
+
+/// Whether a window may be such a pop-up for all anyone knows: as an app
+/// makes one, Accessibility describes it before `WindowServer` lists it
+/// with its level (#702). A standard window never is.
+pub fn may_be_popup(subrole: Option<&str>, layer: Option<i64>) -> bool {
+    is_popup(subrole, layer) || (layer.is_none() && subrole != Some("AXStandardWindow"))
+}
+
 /// Preserve the app's anchor only when the whole pop-up fits on the
 /// target display. Use the display edges, before the usual placement inset.
 pub fn keep_popup_frame(
@@ -42,7 +55,7 @@ pub fn keep_popup_frame(
     subrole: Option<&str>,
     layer: Option<i64>,
 ) -> bool {
-    (subrole == Some("AXSystemDialog") || layer == Some(MENU_LAYER))
+    may_be_popup(subrole, layer)
         && frame.is_some_and(|f| f.width > 0.0 && f.height > 0.0 && f.kept_inside(&display) == f)
 }
 
@@ -350,6 +363,14 @@ mod tests {
         assert!(keep_popup_frame(display, menu, None, Some(MENU_LAYER)));
         assert!(keep_popup_frame(display, results, dialog, Some(0)));
         assert!(!keep_popup_frame(display, results, None, Some(0)));
+        // Not listed yet, so of no known level: Qt's completer says AXDialog.
+        assert!(keep_popup_frame(display, results, Some("AXDialog"), None));
+        assert!(!keep_popup_frame(
+            display,
+            results,
+            Some("AXStandardWindow"),
+            None
+        ));
         let moved = display.offset(1280.0, 0.0);
         assert!(!keep_popup_frame(moved, results, dialog, Some(0)));
     }

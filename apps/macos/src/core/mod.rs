@@ -249,6 +249,7 @@ impl Core {
         displays.bind_space_eligible(windows::space_eligible_handle());
         displays.bind_record_serials(windows::record_serials_handle());
         displays.bind_unheld(windows::unheld_handle());
+        displays.bind_session_displays(windows::session_displays_handle());
         displays.transit = agent_screen_model::transit::Transit::new(crate::transit::load());
         let mut phones = Phones::default();
         load_dismissed_phones_into(&mut phones);

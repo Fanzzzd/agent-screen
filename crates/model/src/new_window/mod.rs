@@ -557,5 +557,6 @@ pub fn next<T>(follow: Follow, closed: bool, other: Option<T>) -> Next<T> {
     }
 }
 
+pub mod caught;
 #[cfg(test)]
 mod tests;

@@ -9,6 +9,8 @@ or "frameless". A pick in the results sets got=itemN; a press on a row sets
 got=rowN.
 QTLIST_STATE names a file the app rewrites on each change with the window,
 pop-up and item frames in global top-left points, as JSON.
+QTLIST_REOPEN_MS closes the pop-up and opens it again by itself that often,
+with no input, as results that come from a server do.
 QTLIST_LOG names a file each press, open and close is appended to.
 
     python qtlist.py
@@ -102,6 +104,18 @@ class Window(QMainWindow):
         self.results.installEventFilter(self)
         self.resize(600, 560)
         self.update_title()
+        reopen = int(os.environ.get("QTLIST_REOPEN_MS", "0"))
+        if reopen and self.mode == "completer":
+            self.reopen = QTimer(self)
+            self.reopen.timeout.connect(self.open_results)
+            self.reopen.start(reopen)
+
+    def open_results(self):
+        self.results.hide()
+        self.search.setText("item")
+        self.completer.setCompletionPrefix("item")
+        # A moment for the old window to go, so this one is new.
+        QTimer.singleShot(300, self.completer.complete)
 
     # The frames change as Agent Screen places the window.
     def moveEvent(self, event):

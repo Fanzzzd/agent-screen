@@ -80,14 +80,21 @@ struct Options {
     can_move: Option<MoveGuard>,
 }
 
+/// The display a catch moves windows onto.
+#[derive(Clone)]
+pub(super) struct Aim {
+    pub(super) display: DisplayId,
+    pub(super) bounds: Rect,
+    /// The display's screen name, for AeroSpace.
+    screen: Option<String>,
+}
+
 struct Target {
     tabs: super::TabGuard,
     can_move: Option<MoveGuard>,
     pid: i32,
-    display: DisplayId,
-    bounds: Rect,
-    /// The display's screen name, for AeroSpace.
-    screen: Option<String>,
+    /// Changes when the app goes on to another display (`Catch::aim_at`).
+    aim: Mutex<Aim>,
     /// How many more windows to take; None for every one.
     left: Mutex<Option<usize>>,
     /// The last window taken.
@@ -118,6 +125,12 @@ struct Target {
     /// opens on the display without the agent acting, as an app does next
     /// to its main window.
     home: Option<Rect>,
+}
+
+impl Target {
+    fn display(&self) -> DisplayId {
+        self.aim.lock().display
+    }
 }
 
 /// Whether to take a new window, and how many are left after it.
@@ -239,9 +252,11 @@ impl Catch {
                     tabs,
                     can_move,
                     pid,
-                    display,
-                    bounds,
-                    screen,
+                    aim: Mutex::new(Aim {
+                        display,
+                        bounds,
+                        screen,
+                    }),
                     left: Mutex::new(limit),
                     taken: Mutex::new(None),
                     undescribed: Mutex::new(None),
@@ -323,6 +338,17 @@ impl Catch {
         self.target().paused.store(paused, Ordering::Release);
     }
 
+    /// Take the app's windows onto `display` from now on (#702). A window
+    /// it is moving onto the display before stays where it is.
+    pub(crate) fn aim_at(&self, display: DisplayId, screen: Option<String>) {
+        let bounds = crate::mac::cg::display_bounds(display);
+        *self.target().aim.lock() = Aim {
+            display,
+            bounds,
+            screen,
+        };
+    }
+
     pub(crate) fn pid(&self) -> i32 {
         self.target().pid
     }
@@ -397,6 +423,11 @@ impl Drop for Catch {
         let Some(lease) = self.lease.take() else {
             return;
         };
+        // A kept catch goes as the app stops being the display's: it moves
+        // no window it is still looking at (`settle`).
+        if self.target().kept.load(Ordering::Relaxed) {
+            self.target().paused.store(true, Ordering::Release);
+        }
         let (observer, target) = (self.observer as usize, self.target as usize);
         lease.run(move || {
             // SAFETY: this runs on the app's worker, and a dropped `Catch` leaves nothing else to tear this pair down or touch the target.
@@ -474,12 +505,13 @@ extern "C" fn created(
         }
         return;
     }
+    let aim = target.aim.lock().clone();
     // The user's app: send back what opens on the agent's display by itself.
     if let Some(home) = target.home {
-        let on_display = ax::frame(window).is_some_and(|f| target.bounds.contains(f.mid()));
+        let on_display = ax::frame(window).is_some_and(|f| aim.bounds.contains(f.mid()));
         // The app is the user's: a tie goes to them.
         if on_display
-            && (!acted_recently(target.display, target.pid) || user_acted_recently(target.pid))
+            && (!acted_recently(aim.display, target.pid) || user_acted_recently(target.pid))
         {
             return_users_window(window, home);
         }
@@ -488,15 +520,10 @@ extern "C" fn created(
     // A kept catch takes a window only right after its display was driven,
     // and records one the user made so nothing moves it later.
     if target.kept.load(Ordering::Relaxed) {
-        let seen = seen(
-            target.display,
-            target.pid,
-            target.bounds,
-            ax::window_id(window),
-        );
+        let seen = seen(aim.display, target.pid, aim.bounds, ax::window_id(window));
         let Seen { agent, user, .. } = seen;
         if seen.ends_cold_start() {
-            end_cold_start(target.display, target.pid);
+            end_cold_start(aim.display, target.pid);
         }
         match seen.owner() {
             Owner::Agent => {}
@@ -519,8 +546,8 @@ extern "C" fn created(
                 );
                 if let Some(id) = ax::window_id(window) {
                     target.undecided.lock().push(id);
-                    if ax::frame(window).is_some_and(|f| target.bounds.contains(f.mid())) {
-                        crate::mac::claims::claim(id, target.display);
+                    if ax::frame(window).is_some_and(|f| aim.bounds.contains(f.mid())) {
+                        crate::mac::claims::claim(id, aim.display);
                     }
                 }
                 return;
@@ -534,7 +561,6 @@ extern "C" fn created(
         return;
     }
     let (taken, left) = take(*target.left.lock());
-    *target.left.lock() = left;
     if !taken {
         tracing::info!(
             "catch: pid {} made another window, {:?}, after the one Agent Screen asked for; left where it is",
@@ -543,15 +569,19 @@ extern "C" fn created(
         );
         return;
     }
-    if !target.kept.load(Ordering::Relaxed) && !target.tabs.allows(target.pid, window) {
+    let is_kept = target.kept.load(Ordering::Relaxed);
+    let still_valid = || still_authorized_for_move(target, aim.display, is_kept);
+    if !super::settle::goes(&target.stopped, &aim, window, is_kept, &still_valid) {
         return;
     }
-    let is_kept = target.kept.load(Ordering::Relaxed);
-    let still_valid = || still_authorized_for_move(target, is_kept);
+    *target.left.lock() = left;
+    if !is_kept && !target.tabs.allows(target.pid, window) {
+        return;
+    }
     if !still_valid() {
         return;
     }
-    let bounds = crate::mac::cg::display_bounds(target.display);
+    let bounds = crate::mac::cg::display_bounds(aim.display);
     let move_result = ax::move_element_into_if(window, bounds, &still_valid);
     let moved = move_result.is_ok();
     tracing::debug!("catch: a new window, moved onto the display: {moved}");
@@ -562,7 +592,7 @@ extern "C" fn created(
     // AeroSpace registers the window a moment later, in the user's focused
     // workspace, and lays it out there. Move it to the display's workspace
     // as soon as AeroSpace knows it.
-    let (Some(id), Some(screen)) = (ax::window_id(window), target.screen.clone()) else {
+    let (Some(id), Some(screen)) = (ax::window_id(window), aim.screen) else {
         return;
     };
     let follow_guard = (!target.kept.load(Ordering::Relaxed))
@@ -573,7 +603,7 @@ extern "C" fn created(
             pid: target.pid,
             window_id: id,
         },
-        target.display,
+        aim.display,
         screen,
         Arc::clone(&target.stopped),
         follow_guard,
@@ -598,7 +628,7 @@ fn match_document_target(
     if target.taken.lock().is_some()
         || !can_move_launch_target(target)
         || user_acted_recently(target.pid)
-        || others_acted_recently(target.display, target.pid)
+        || others_acted_recently(target.display(), target.pid)
     {
         return false;
     }
@@ -619,14 +649,17 @@ fn can_move_launch_target(target: &Target) -> bool {
     target.can_move.as_ref().is_none_or(|guard| guard())
 }
 
-fn still_authorized_for_move(target: &Target, is_kept: bool) -> bool {
+/// Whether the window may still go onto `display`, where the catch aimed
+/// as the app made it.
+fn still_authorized_for_move(target: &Target, display: DisplayId, is_kept: bool) -> bool {
     !*target.stopped.0.lock()
         && !target.paused.load(Ordering::Acquire)
+        && target.display() == display
         && (is_kept
             || (can_move_launch_target(target)
                 && (target.document.is_none()
                     || (!user_acted_recently(target.pid)
-                        && !others_acted_recently(target.display, target.pid)))))
+                        && !others_acted_recently(display, target.pid)))))
 }
 
 /// Once AeroSpace registers a new window, which it files in the user's

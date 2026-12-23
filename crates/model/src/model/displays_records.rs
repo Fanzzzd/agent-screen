@@ -1,6 +1,6 @@
 use super::{
     Display, DisplayId, Displays, GivenBack, Home, Origin, Record, RecordSerialsMap,
-    SpaceEligibleMap, UnheldMap, WindowId, WindowTarget,
+    SessionDisplaysMap, SpaceEligibleMap, UnheldMap, WindowId, WindowTarget,
 };
 #[cfg(not(test))]
 use crate::prelude::*;
@@ -44,6 +44,16 @@ impl<H> Displays<H> {
         self.publish_recorded_owners();
     }
 
+    /// Bind a shared map of `session_displays`, updated with every display
+    /// lifecycle mutation (#702).
+    pub fn bind_session_displays(
+        &mut self,
+        sink: alloc::sync::Arc<crate::host::RwLock<SessionDisplaysMap>>,
+    ) {
+        self.session_displays_sink = Some(sink);
+        self.publish_recorded_owners();
+    }
+
     /// Live Agent Displays no Agent Session holds (`Display::is_unheld`),
     /// other than the Transit Display, which has its own rules (ADR 0031).
     /// `place_window` offers their windows as the user's (ADR 0017).
@@ -77,6 +87,11 @@ impl<H> Displays<H> {
             && let Ok(mut guard) = sink.write()
         {
             *guard = self.unheld().map(|d| (d.id, d.lifetime)).collect();
+        }
+        if let Some(sink) = &self.session_displays_sink
+            && let Ok(mut guard) = sink.write()
+        {
+            *guard = self.session_displays();
         }
     }
 

@@ -118,6 +118,58 @@ pub(crate) fn catch_again(core: Entity<Core>, to: DisplayId, pids: Vec<i32>, cx:
     .detach();
 }
 
+/// The window `target` landed on display `to`: when another display of the
+/// session started its app and has no window of it left, `to` started it
+/// from now on, with its catch and the rest of its cold start (#702).
+/// Otherwise the app's next pop-up on `to` would go to the display it left.
+pub(in crate::control::agent) async fn app_followed(
+    core: &Entity<Core>,
+    to: DisplayId,
+    target: WindowTarget,
+    cx: &mut AsyncApp,
+) {
+    let found = core.read_with(cx, |c, _| {
+        let on = c.displays.app_to_hand_on(to, target)?;
+        let d = c.displays.get(on.from)?;
+        let not_its: std::collections::HashSet<u32> =
+            d.returned.iter().chain(&d.given).copied().collect();
+        Some((on, not_its))
+    });
+    let Some((on, not_its)) = found else { return };
+    let (from, recorded, pid) = (on.from, on.recorded.clone(), target.pid);
+    let holds_some = off(cx, move || {
+        let shown = windows::on_display(from);
+        let ids = shown.iter().map(|w| w.target.window_id).collect();
+        let away = windows::held_off_screen(from, &recorded, &ids, &not_its);
+        shown
+            .iter()
+            .chain(away.iter().map(|(w, _)| w))
+            .any(|w| w.target.pid == pid && w.target != target)
+    })
+    .await;
+    if holds_some {
+        return;
+    }
+    core.update(cx, |c, cx| {
+        // What the user made in the app goes with it.
+        sync_user_made(c, from);
+        if !c.displays.hand_on_app(&on) {
+            return;
+        }
+        crate::mac::catch::hand_on_cold_start(from, to, pid);
+        match c.kept_catches.iter_mut().find(|(_, k)| k.pid() == pid) {
+            Some((display, catch)) => {
+                *display = to;
+                let screen = MainThreadMarker::new().and_then(|mtm| app::screen_name(to, mtm));
+                catch.aim_at(to, screen);
+            }
+            None => catch_again(cx.entity(), to, vec![pid], cx),
+        }
+        tracing::info!("app {pid}: its last window left display {from}; display {to} has it now");
+        cx.notify();
+    });
+}
+
 /// Keep the catch on an app this display's session started, for as long
 /// as the display lives. A running app's catch ends here: its later windows
 /// may be the user's.
