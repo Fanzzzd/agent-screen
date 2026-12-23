@@ -3,7 +3,10 @@
 use super::{PORTAL, Point, PortalEventKind, PortalRuntime, Rect, cg};
 use crate::mac::ax;
 use crate::model::{DisplayRole, WindowTarget};
-use agent_screen_model::{open_menu::Listed, viewer_portal::PortalStep};
+use agent_screen_model::{
+    open_menu::Listed,
+    viewer_portal::{PortalStep, WindowHit as Hit, WindowPress},
+};
 use dispatch2::{DispatchQueue, DispatchQueueGlobalPriority, DispatchTime, GlobalQueueIdentifier};
 use std::cell::Cell;
 use std::time::{Duration, Instant};
@@ -81,14 +84,6 @@ pub(super) fn rejected_tail(kind: PortalEventKind) -> bool {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum Hit {
-    Title,
-    Control,
-    Unclassified,
-    Sheet,
-}
-
 fn window_hit(window: Listed, at: Point, hit: ax::PointerHit) -> Hit {
     let ax::PointerHit::Other(element) = hit else {
         return Hit::Control;
@@ -143,45 +138,13 @@ pub(in crate::mac::viewer_input) fn sample_hit(
 #[derive(Clone, Copy)]
 pub(super) struct Press {
     window: Listed,
-    from: Point,
-    start: Instant,
+    id: WindowPress,
     last_drag: Option<Instant>,
-    state: DragState,
-}
-
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DragState {
-    Pressed,
-    Title,
-    Observing,
-    Moving,
-    Released,
 }
 
 impl Press {
-    fn same_press(self, rt: &PortalRuntime, state: DragState) -> bool {
-        rt.press
-            .is_some_and(|p| p.start == self.start && p.state == state)
-    }
-
-    fn resolve_title(self, rt: &mut PortalRuntime, hit: Hit) {
-        let Some(press) = rt.press.as_mut().filter(|p| p.start == self.start) else {
-            return;
-        };
-        match hit {
-            Hit::Control | Hit::Sheet if hit == Hit::Sheet || press.state != DragState::Moving => {
-                rt.model.release_window();
-                rt.press = None;
-            }
-            Hit::Title if press.state == DragState::Pressed => press.state = DragState::Title,
-            Hit::Title if press.state == DragState::Observing => {
-                press.state = DragState::Moving;
-                if !rt.model.dragging_window() {
-                    rt.model.grab_window(self.window.bounds, self.from);
-                }
-            }
-            _ => {}
-        }
+    fn current(self, rt: &PortalRuntime) -> bool {
+        rt.model.window_press() == Some(self.id)
     }
 
     fn target(self) -> WindowTarget {
@@ -191,79 +154,46 @@ impl Press {
         }
     }
 
-    fn translated(self, frame: Rect) -> bool {
-        let start = self.window.bounds;
-        (frame.width - start.width).abs() < 1.
-            && (frame.height - start.height).abs() < 1.
-            && (frame.x - start.x).hypot(frame.y - start.y) >= 1.
-    }
-
     fn sample_frame(self) {
         let rt = PORTAL.lock();
-        let Some(press) = rt
+        let Some(at) = rt
             .press
-            .filter(|p| p.start == self.start && p.state != DragState::Released)
+            .filter(|_| self.current(&rt))
+            .and_then(|p| p.last_drag)
         else {
             return;
         };
-        let probing = press.state == DragState::Observing && rt.model.dragging_window();
+        let settled = at.elapsed() >= Duration::from_millis(32);
+        let sample = self.id.sampling(&rt.model, settled);
         drop(rt);
-        let settled = press
-            .last_drag
-            .is_some_and(|t| t.elapsed() >= Duration::from_millis(32));
-        if !settled && !probing {
-            after(32, move || self.sample_frame());
+        if !sample {
+            if !settled {
+                after(32, move || self.sample_frame());
+            }
             return;
         }
         let live = cg::listed(self.window.window)
             .filter(|w| w.pid == self.window.pid && w.layer == self.window.layer)
             .map(|w| w.bounds);
         let mut rt = PORTAL.lock();
-        let Some(current) = rt
-            .press
-            .filter(|p| p.start == self.start && p.state != DragState::Released)
-        else {
+        if !self.current(&rt) {
             return;
-        };
-        current.confirm_translation(&mut rt, live);
-        let Some(p) = &mut rt.press else { return };
-        if !settled || p.last_drag != press.last_drag {
+        }
+        let settled = settled && rt.press.is_some_and(|p| p.last_drag == Some(at));
+        rt.model.window_frame(self.id, live, settled);
+        if !self.current(&rt) {
+            rt.press = None;
+        } else if !settled {
             after(32, move || self.sample_frame());
-            return;
-        }
-        p.last_drag = None;
-        if p.state == DragState::Moving
-            && let Some(frame) = live
-        {
-            rt.model.settle_window(frame);
-        }
-    }
-
-    fn confirm_translation(self, rt: &mut PortalRuntime, live: Option<Rect>) {
-        let Some(press) = rt
-            .press
-            .as_mut()
-            .filter(|p| p.start == self.start && p.state == DragState::Observing)
-        else {
-            return;
-        };
-        if live.is_some_and(|frame| self.translated(frame)) {
-            if !rt.model.dragging_window() {
-                rt.model.grab_window(self.window.bounds, self.from);
-            }
-            press.state = DragState::Moving;
-        } else {
-            rt.model.release_window();
-            if live.is_none_or(|f| f != self.window.bounds) {
-                rt.press = None;
-            }
+        } else if let Some(p) = &mut rt.press {
+            p.last_drag = None;
         }
     }
 
     // Some apps move a custom window asynchronously after mouseUp.
     fn check_release(self, display: u32, area: Rect, to: Point) {
         let current = || {
-            self.same_press(&PORTAL.lock(), DragState::Released)
+            self.id.released(&PORTAL.lock().model)
                 && cg::window_display_role(display) == DisplayRole::Agent
                 && cg::display_bounds(display) == area
         };
@@ -276,25 +206,15 @@ impl Press {
         else {
             return;
         };
-        let frame = live.bounds;
-        let escaped = !area.contains(frame.mid())
-            || (frame.width <= area.width && (frame.x < area.x || frame.max_x() > area.max_x()))
-            || (frame.height <= area.height && (frame.y < area.y || frame.max_y() > area.max_y()));
-        if !escaped
-            || !self.translated(frame)
-            || crate::mac::activity::session_pause().is_some()
-            || ax::host_window_target(self.target()) != self.target()
+        let Some(frame) = self.id.repair(&PORTAL.lock().model, live.bounds, area, to) else {
+            return;
+        };
+        let target = self.target();
+        if crate::mac::activity::session_pause().is_some()
+            || ax::host_window_target(target) != target
         {
             return;
         }
-        let (x, y) = agent_screen_model::viewer_press::dragged_window_origin(
-            window.bounds,
-            self.from,
-            to,
-            area,
-        );
-        let target = self.target();
-        let frame = Rect::new(x, y, window.bounds.width, window.bounds.height);
         if let Err(err) = ax::set_frame_asked_if(target, frame, current) {
             tracing::debug!("Viewer drag: window return failed: {err:?}");
         }
@@ -310,9 +230,6 @@ fn after(ms: u64, f: impl FnOnce() + Send + 'static) {
 
 impl PortalRuntime {
     pub(super) fn press_window(&mut self, window: Listed, from: Point) {
-        if !window.bounds.inset(4., 4.).contains(from) {
-            return;
-        }
         let hit = self
             .hit
             .take()
@@ -322,52 +239,44 @@ impl PortalRuntime {
                     && s.checked.elapsed() < Duration::from_millis(500)
             })
             .map(|s| s.hit);
-        if matches!(hit, Some(Hit::Control | Hit::Sheet)) {
+        let Some(id) = self
+            .model
+            .press_window(window.bounds, hit.unwrap_or(Hit::Unclassified))
+        else {
             return;
-        }
-        let press = Press {
-            window,
-            from,
-            start: Instant::now(),
-            last_drag: None,
-            state: if hit == Some(Hit::Title) {
-                DragState::Title
-            } else {
-                DragState::Pressed
-            },
         };
-        self.press = Some(press);
-        // AppKit permits performDrag from any view, including borderless
-        // content. The first packet can cross a seam before a frame update.
-        self.model.grab_window(window.bounds, from);
+        self.press = Some(Press {
+            window,
+            id,
+            last_drag: None,
+        });
         if hit.is_none() {
             queue().exec_async(move || {
                 if let Ok(pointer) = ax::pointer_hit(window.pid, from) {
                     let hit = window_hit(window, from, pointer);
-                    press.resolve_title(&mut PORTAL.lock(), hit);
+                    PORTAL.lock().model.window_hit(id, hit);
                 }
             });
         }
     }
 
     pub(super) fn end_window_tracking(&mut self, preempted: bool) {
-        if preempted || self.press.is_none_or(|p| p.state != DragState::Released) {
+        if preempted || self.press.is_none_or(|p| !p.id.released(&self.model)) {
             self.press = None;
+            self.model.cancel_window_press();
         }
     }
 
     pub(super) fn track_window(&mut self, kind: PortalEventKind, step: &PortalStep) {
-        let Some(press) = &mut self.press else {
+        let Some(press) = &mut self.press else { return };
+        if self.model.window_press() != Some(press.id) {
+            self.press = None;
             return;
-        };
+        }
         match (kind, step) {
-            (PortalEventKind::Drag(0), PortalStep::Route { .. }) => {
-                press.state = match press.state {
-                    DragState::Title => DragState::Moving,
-                    DragState::Pressed => DragState::Observing,
-                    DragState::Released => return,
-                    state => state,
-                };
+            (PortalEventKind::Drag(0), PortalStep::Route { .. })
+                if !press.id.released(&self.model) =>
+            {
                 if press.last_drag.replace(Instant::now()).is_none() {
                     let captured = *press;
                     after(32, move || captured.sample_frame());
@@ -376,25 +285,19 @@ impl PortalRuntime {
             (
                 PortalEventKind::Up(0),
                 PortalStep::Route { target, .. } | PortalStep::DeliverThenExit { target, .. },
-            ) if matches!(press.state, DragState::Observing | DragState::Moving) => {
-                press.state = DragState::Released;
+            ) if press.id.released(&self.model) => {
                 let captured = *press;
                 let to = *target;
                 if let Some(g) = self.model.geometry() {
                     after(160, move || {
                         captured.check_release(g.display, g.display_bounds, to);
                         let mut rt = PORTAL.lock();
-                        if captured.same_press(&rt, DragState::Released) {
-                            rt.press = None;
+                        if captured.id.released(&rt.model) {
+                            rt.end_window_tracking(true);
                         }
                     });
                 }
             }
-            (PortalEventKind::Down(0) | PortalEventKind::Up(0), _) => self.press = None,
-            (PortalEventKind::Down(_), _) if press.state == DragState::Released => {
-                self.press = None;
-            }
-            _ if !self.model.has_buttons_held() => self.end_window_tracking(false),
             _ => {}
         }
     }
@@ -429,16 +332,20 @@ mod tests {
                 Vec::new(),
             )
             .unwrap();
-        rt.press_window(
-            Listed {
-                window: 8,
-                pid: 100,
-                layer: 0,
-                alpha: 1.,
-                bounds,
-            },
-            from,
-        );
+        let window = Listed {
+            window: 8,
+            pid: 100,
+            layer: 0,
+            alpha: 1.,
+            bounds,
+        };
+        rt.hit = Some(HitSample {
+            window,
+            at: from,
+            hit: Hit::Unclassified,
+            checked: Instant::now(),
+        });
+        rt.press_window(window, from);
         rt
     }
 
@@ -455,7 +362,9 @@ mod tests {
             timestamp: crate::mac::clock::now(),
             any_button_down: true,
         };
-        let PortalStep::Route { target, .. } = rt.model.step(input, &[]) else {
+        let PortalStep::Route { target, .. } =
+            rt.model.prepare(input, &[]).deliver(|| None, |_| None)
+        else {
             panic!("missing drag")
         };
         assert!(
@@ -466,61 +375,12 @@ mod tests {
     }
 
     #[test]
-    fn unclassified_custom_drag_regions_keep_the_first_packet_guard_at_the_edge() {
-        let frame = Rect::new(1280., -644., 700., 488.);
-        let mut rt = pressed(frame);
-        let press = rt.press.unwrap();
-        assert!(rt.model.dragging_window());
-        press.resolve_title(&mut rt, Hit::Unclassified);
-        assert!(rt.model.dragging_window());
-    }
-
-    #[test]
-    fn a_fixed_control_or_resize_releases_the_provisional_bounds() {
-        let frame = Rect::new(1600., -644., 640., 488.);
-        for live in [
-            Some(frame),
-            Some(Rect {
-                width: 600.,
-                ..frame
-            }),
-            None,
-        ] {
-            let mut rt = pressed(frame);
-            let mut press = rt.press.unwrap();
-            press.state = DragState::Observing;
-            rt.press = Some(press);
-            press.confirm_translation(&mut rt, live);
-            assert!(!rt.model.dragging_window());
-            assert_eq!(rt.press.is_some(), live == Some(frame));
-        }
-        let rt = pressed(Rect::new(1280., -800., 1280., 800.));
-        assert!(rt.model.dragging_window());
-    }
-
-    #[test]
-    fn late_window_sample_cannot_constrain_a_new_press() {
-        let frame = Rect::new(1600., -644., 640., 488.);
-        let mut rt = pressed(frame);
-        let mut press = rt.press.unwrap();
-        press.state = DragState::Observing;
-        rt.press = Some(press);
-        press.confirm_translation(&mut rt, Some(frame.offset(10., 0.)));
-        assert!(rt.model.dragging_window());
-        assert!(press.same_press(&rt, DragState::Moving));
-        rt.press = None;
-        rt.model.release_window();
-        press.confirm_translation(&mut rt, Some(frame.offset(50., 0.)));
-        assert!(!rt.model.dragging_window());
-    }
-
-    #[test]
     fn a_control_on_a_full_size_window_owns_its_first_drag() {
         use agent_screen_model::viewer_portal::{PortalInput, PortalMotion};
         let mut rt = pressed(Rect::new(1280., -800., 1280., 800.));
         let from = rt.model.target().unwrap();
         let window = rt.press.take().unwrap().window;
-        rt.model.release_window();
+        rt.model.cancel_window_press();
         rt.hit = Some(HitSample {
             window,
             at: from,
@@ -536,43 +396,10 @@ mod tests {
             any_button_down: true,
         };
         assert!(rt.hit.is_none());
-        assert!(!rt.model.dragging_window());
+        assert!(rt.model.window_press().is_none());
         assert!(
-            matches!(rt.model.step(input, &[]), PortalStep::Route { target, .. } if target.0 > from.0 + 23.)
+            matches!(rt.model.prepare(input, &[]).deliver(||None, |_|None), PortalStep::Route { target, .. } if target.0 > from.0 + 23.)
         );
-    }
-
-    #[test]
-    fn late_title_hit_does_not_trap_controls_or_claim_a_sheet() {
-        let frame = Rect::new(1600., -644., 640., 488.);
-        let mut rt = pressed(frame);
-        let mut press = rt.press.unwrap();
-        press.state = DragState::Observing;
-        rt.press = Some(press);
-        press.resolve_title(&mut rt, Hit::Control);
-        assert!(!rt.model.dragging_window());
-        press.resolve_title(&mut rt, Hit::Sheet);
-        assert!(rt.press.is_none());
-        press.confirm_translation(&mut rt, Some(frame.offset(8., 0.)));
-        assert!(!rt.model.dragging_window());
-        let edge = pressed(Rect::new(1600., -402., 640., 488.));
-        assert!(edge.press.is_none());
-    }
-
-    #[test]
-    fn release_check_survives_immediate_exit_but_not_a_new_press_or_preemption() {
-        let mut rt = pressed(Rect::new(1600., -644., 640., 488.));
-        let mut press = rt.press.unwrap();
-        press.state = DragState::Released;
-        rt.press = Some(press);
-        rt.end_window_tracking(false);
-        rt.track_window(PortalEventKind::Move, &PortalStep::PassThrough);
-        assert!(press.same_press(&rt, DragState::Released));
-        rt.track_window(Down(1), &PortalStep::PassThrough);
-        assert!(rt.press.is_none());
-        rt.press = Some(press);
-        rt.end_window_tracking(true);
-        assert!(rt.press.is_none());
     }
 
     #[test]

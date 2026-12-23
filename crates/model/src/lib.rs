@@ -109,6 +109,9 @@ pub mod user_activity;
 pub mod viewer_frame;
 pub mod viewer_keys;
 pub mod viewer_portal;
+#[cfg(test)]
+#[path = "viewer_portal/tests/mod.rs"]
+mod viewer_portal_tests;
 pub mod viewer_press;
 pub mod wallpaper;
 pub mod watch;

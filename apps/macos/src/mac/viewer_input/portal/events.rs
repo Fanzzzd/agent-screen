@@ -1,12 +1,10 @@
 //! Event translation and geometry helpers for the Viewer Pointer Portal.
 
-use crate::mac::{clock::Capture, native, real_input, viewer_input};
-use crate::num::round_i64;
+use crate::mac::{native, viewer_input};
 use agent_screen_model::{
     model::Rect,
     viewer_portal::{Point, PortalEventKind, PortalGeometry},
 };
-use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType};
 
 pub(super) fn rebase_geometry_to_window(geom: PortalGeometry, live_window: Rect) -> PortalGeometry {
@@ -20,60 +18,6 @@ pub(super) fn rebase_geometry_to_window(geom: PortalGeometry, live_window: Rect)
         picture: geom.picture.offset(dx, dy),
         entry: geom.entry.offset(dx, dy),
         ..geom
-    }
-}
-
-pub(super) fn menubar_from_geom(geom: PortalGeometry) -> f64 {
-    let trim = (geom.entry.y - geom.picture.y).max(0.0);
-    if geom.picture.height > 0.0 {
-        trim * geom.display_bounds.height / geom.picture.height
-    } else {
-        0.0
-    }
-}
-
-pub(super) struct MotionDeltas {
-    origin: Point,
-    total: (i64, i64),
-}
-
-impl MotionDeltas {
-    pub(super) const fn new(origin: Point) -> Self {
-        Self {
-            origin,
-            total: (0, 0),
-        }
-    }
-
-    // Quartz stores integer mouse deltas even with the double setter.
-    // Rounding cumulative travel bounds the error to half a point per axis.
-    fn advance(&mut self, target: Point) -> (i64, i64) {
-        let next = (
-            round_i64(target.0 - self.origin.0),
-            round_i64(target.1 - self.origin.1),
-        );
-        let last = std::mem::replace(&mut self.total, next);
-        (next.0 - last.0, next.1 - last.1)
-    }
-
-    pub(super) fn write(&mut self, cg: &CGEvent, kind: PortalEventKind, target: Point) {
-        CGEvent::set_location(Some(cg), CGPoint::new(target.0, target.1));
-        if kind.moves_pointer() {
-            let (dx, dy) = self.advance(target);
-            CGEvent::set_integer_value_field(Some(cg), CGEventField::MouseEventDeltaX, dx);
-            CGEvent::set_integer_value_field(Some(cg), CGEventField::MouseEventDeltaY, dy);
-        }
-    }
-}
-
-pub(super) fn record_hid_user_event(kind: CGEventType, phase: PortalEventKind, capture: Capture) {
-    match phase {
-        PortalEventKind::Down(button) | PortalEventKind::Up(button) => {
-            real_input::user_event_at(kind, i64::from(button), capture.decoded.ok());
-        }
-        PortalEventKind::Move | PortalEventKind::Drag(_) | PortalEventKind::Scroll => {
-            real_input::note_user_input();
-        }
     }
 }
 

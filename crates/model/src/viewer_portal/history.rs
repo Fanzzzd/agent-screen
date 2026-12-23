@@ -1,22 +1,88 @@
 use super::{
-    ABSOLUTE_TOLERANCE, ENTRY_WARP_GRACE, MotionMode, Point, PortalEventKind, PortalInput,
-    PortalMotion, Stamp, ViewerPortal, close_pt, dist_sq,
+    ABSOLUTE_TOLERANCE, ActivePortal, DragTiming, ENTRY_WARP_GRACE, MotionMode, Point,
+    PortalEventKind, PortalInput, PortalMotion, PortalStep, Stamp, ViewerPortal, close_pt, dist_sq,
 };
 use alloc::collections::VecDeque;
+use core::cmp::Ordering;
+
+/// Direction only. The operating system applies its own speed curve to device counts.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DeviceDirection(Ordering, Ordering);
+
+impl DeviceDirection {
+    pub(super) fn from_counts((x, y): Point) -> Option<Self> {
+        if !super::is_finite_point((x, y)) {
+            return None;
+        }
+        Some(Self(x.partial_cmp(&0.)?, y.partial_cmp(&0.)?))
+    }
+
+    fn is_zero(self) -> bool {
+        self == Self(Ordering::Equal, Ordering::Equal)
+    }
+
+    fn agrees(self, raw: Point, origin: Point) -> bool {
+        let axis = |d: f64, direction| match direction {
+            Ordering::Less => d < 0.,
+            Ordering::Greater => d > 0.,
+            Ordering::Equal => d.abs() < 1.,
+        };
+        axis(raw.0 - origin.0, self.0) && axis(raw.1 - origin.1, self.1)
+    }
+}
+
+/// A routed sample holds the portal until the caller can move the pointer
+/// outside the display-layout lock. Only successful warps enter its history.
+#[must_use]
+pub struct PointerDelivery<'a> {
+    active: Option<&'a mut ActivePortal>,
+    input: PortalInput,
+    step: PortalStep,
+}
+
+impl PointerDelivery<'_> {
+    /// Return the completion time of a successful warp, or None on failure.
+    pub fn deliver(
+        self,
+        live: impl FnOnce() -> Option<Point>,
+        warp: impl FnOnce(Point) -> Option<Stamp>,
+    ) -> PortalStep {
+        if let PortalStep::Route { .. } = self.step
+            && let Some(active) = self.active
+            && let Some(at) = active.pointer_correction(self.input, live)
+            && let Some(completed) = warp(at)
+            && self.input.kind != PortalEventKind::Move
+            && active.motion_mode == MotionMode::Relative
+        {
+            active.history.corrected(self.input.raw, at, completed);
+        }
+        self.step
+    }
+}
 
 impl ViewerPortal {
-    /// Whole-point hardware correction for a routed event. Only report a
-    /// successful correction to [`Self::note_pointer_warp`].
-    pub fn pointer_correction(
+    /// Resolve one input against the current layout before performing any pointer I/O.
+    pub fn prepare(&mut self, input: PortalInput, users: &[super::Rect]) -> PointerDelivery<'_> {
+        let step = self.step(input, users);
+        PointerDelivery {
+            active: self.active.as_mut(),
+            input,
+            step,
+        }
+    }
+}
+
+impl ActivePortal {
+    fn pointer_correction(
         &self,
-        kind: PortalEventKind,
-        motion: PortalMotion,
-        raw: Point,
+        input: PortalInput,
         live: impl FnOnce() -> Option<Point>,
     ) -> Option<Point> {
-        let active = self.active.as_ref()?;
-        let g = active.geometry;
-        let target = active.last_target;
+        let PortalInput {
+            kind, motion, raw, ..
+        } = input;
+        let g = self.geometry;
+        let target = self.last_target;
         let aligned = |p: Point| {
             g.display_bounds.contains(p)
                 && (p.0 - target.0).abs() < 1.
@@ -27,12 +93,13 @@ impl ViewerPortal {
             // AppKit can track the hardware pointer between deliveries of
             // the rewritten drag event. Absolute devices own their origin.
             PortalEventKind::Drag(button) => match motion {
+                PortalMotion::Absolute => !g.display_bounds.contains(raw),
                 PortalMotion::Relative(_) => !aligned(raw),
-                PortalMotion::Quartz(_) => {
+                PortalMotion::Quartz(_) | PortalMotion::QuartzDrag { .. } => {
                     !g.display_bounds.contains(raw)
                         || (button == 0
-                            && active.window_drag.is_some()
-                            && active.motion_mode != MotionMode::Absolute
+                            && self.window_drag.is_some()
+                            && self.motion_mode != MotionMode::Absolute
                             && raw != target)
                 }
             },
@@ -64,6 +131,7 @@ struct Correction {
 pub(super) struct MotionHistory {
     origin: Origin,
     pending: VecDeque<Correction>,
+    device_observed: bool,
 }
 
 impl MotionHistory {
@@ -71,6 +139,7 @@ impl MotionHistory {
         Self {
             origin: Origin::Entry { target, completed },
             pending: VecDeque::new(),
+            device_observed: false,
         }
     }
 
@@ -96,21 +165,9 @@ impl MotionHistory {
         self.origin = Origin::Warped(raw);
     }
 
-    pub(super) fn corrected(&mut self, raw: Point, at: Point, completed: Stamp) {
+    fn corrected(&mut self, raw: Point, at: Point, completed: Stamp) {
         self.origin = Origin::Quartz(raw);
         self.pending.push_back(Correction { completed, at });
-    }
-
-    // Quartz can queue a sample between two warps. Keep the last correction
-    // in effect at capture and every correction that postdates the sample.
-    pub(super) fn advance_clock(&mut self, time: Stamp) {
-        while self
-            .pending
-            .get(1)
-            .is_some_and(|next| next.completed <= time)
-        {
-            self.pending.pop_front();
-        }
     }
 
     pub(super) fn travel(
@@ -119,38 +176,61 @@ impl MotionHistory {
         mode: MotionMode,
         target: Point,
         window_drag: bool,
+        on_agent: bool,
     ) -> Point {
+        if input.kind == PortalEventKind::Down(0) {
+            self.device_observed = matches!(self.origin, Origin::Device(_));
+        }
+        let raw = input.raw;
         let delta = input.motion.delta();
         let stationary = input.kind == PortalEventKind::Move && delta == (0., 0.);
-        if stationary && !self.pending.is_empty() && matches!(input.motion, PortalMotion::Quartz(_))
+        let ready = self
+            .pending
+            .partition_point(|warp| warp.completed <= input.timestamp);
+        if !on_agent
+            || !input.kind.moves_pointer()
+            || mode == MotionMode::Absolute
+            || (stationary
+                && !self.pending.is_empty()
+                && matches!(input.motion, PortalMotion::Quartz(_)))
         {
-            return delta;
+            // Stationary reposts and button events leave the last hardware correction in effect.
+            self.pending.drain(..ready.saturating_sub(1));
+            return (0., 0.);
         }
-        let at = if input.timestamp.0.is_zero() {
-            let latest = self.pending.back().map(|warp| warp.at);
-            self.pending.clear();
-            latest
+        let from = (raw.0 - delta.0, raw.1 - delta.1);
+        let timed = if input.timestamp.0.is_zero() {
+            self.pending.len()
         } else {
-            self.pending
-                .pop_front_if(|warp| warp.completed <= input.timestamp)
-                .map(|warp| warp.at)
+            ready
         };
-        let raw = input.raw;
+        let previous = core::mem::replace(&mut self.origin, Origin::Quartz(raw));
+        let since = |base: Point| (raw.0 - base.0, raw.1 - base.1);
+        let drag = input.kind == PortalEventKind::Drag(0);
+        if drag
+            && let PortalMotion::QuartzDrag {
+                direction, timing, ..
+            } = input.motion
+        {
+            self.device_observed |= !direction.is_zero();
+            if window_drag
+                && let Origin::Quartz(old) | Origin::Device(old) = previous
+                && let Some(origin) = self.drag_origin(raw, from, old, direction, timing, timed)
+            {
+                return since(origin);
+            }
+        }
+        let at = self.consume(timed);
         if matches!(input.motion, PortalMotion::Relative(_)) {
+            self.device_observed = true;
             self.origin = Origin::Device(raw);
             return delta;
         }
-
-        let previous = core::mem::replace(&mut self.origin, Origin::Quartz(raw));
-        let from = (raw.0 - delta.0, raw.1 - delta.1);
-        let since = |base: Point| (raw.0 - base.0, raw.1 - base.1);
-        if input.kind == PortalEventKind::Drag(0) {
-            // Quartz rounds deltas but retains fractional locations. Native
-            // window tracking starts at the hardware point, even during click slop.
+        if drag {
             if window_drag && let Origin::Quartz(old) | Origin::Device(old) = previous {
-                let hardware = at.unwrap_or(old);
-                if close_pt(from, old, 0.5) || close_pt(from, hardware, 0.5) {
-                    return since(hardware);
+                let origin = at.unwrap_or(old);
+                if close_pt(from, old, 0.5) || close_pt(from, origin, 0.5) {
+                    return since(origin);
                 }
             }
             if (window_drag || mode == MotionMode::Relative)
@@ -189,6 +269,61 @@ impl MotionHistory {
             }
             _ => delta,
         }
+    }
+
+    fn consume(&mut self, n: usize) -> Option<Point> {
+        self.pending.drain(..n).next_back().map(|warp| warp.at)
+    }
+
+    // WindowServer can stamp a coalesced drag before a warp but report
+    // a location measured from that warp. A queued drag can also predate
+    // the warp entirely. Keep the accelerated distance in screen points.
+    fn drag_origin(
+        &mut self,
+        raw: Point,
+        from: Point,
+        old: Point,
+        direction: DeviceDirection,
+        timing: DragTiming,
+        timed: usize,
+    ) -> Option<Point> {
+        let agrees = |at| direction.agrees(raw, at);
+        // Quartz reports zero counts both at rest and when the fields are
+        // absent. A delta from the last raw point may include a warp.
+        if !close_pt(from, old, 0.5) {
+            let mut exact = self.pending.iter().enumerate().filter(|(_, warp)| {
+                close_pt(from, warp.at, 0.5) && (direction.is_zero() || agrees(warp.at))
+            });
+            if let Some((index, _)) = exact.next()
+                && exact.next().is_none()
+            {
+                return self.consume(index + 1);
+            }
+        }
+        if !self.device_observed {
+            // A coalesced location can already be at the correction even
+            // when the timestamp predates it. A single packet stays queued.
+            if timing == DragTiming::MayCoalesce
+                && close_pt(from, old, 0.5)
+                && let Some(index) = self.pending.iter().rposition(|warp| warp.at == raw)
+                && index >= timed
+            {
+                return self.consume(index + 1);
+            }
+            return None;
+        }
+        let origin = self.consume(timed).unwrap_or(old);
+        if timing == DragTiming::Single && agrees(origin) {
+            return Some(origin);
+        }
+        if let Some(index) = self.pending.iter().rposition(|warp| agrees(warp.at)) {
+            return self.consume(index + 1);
+        }
+        Some(if agrees(origin) || !agrees(old) {
+            origin
+        } else {
+            old
+        })
     }
 }
 
