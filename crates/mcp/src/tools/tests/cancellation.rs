@@ -70,10 +70,10 @@ fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedApp {
                         out_tx.send(format!("{reply}\n")).ok();
                     });
                 } else {
-                    let result = if method == "windowState" {
-                        json!({"tree":"[1] button Save"})
-                    } else {
-                        json!({})
+                    let result = match method.as_str() {
+                        "windowState" => json!({"tree":"[1] button Save"}),
+                        "elementAction" => json!({"route":"real_input"}),
+                        _ => json!({}),
                     };
                     let reply = json!({ "id": req["id"], "result": result });
                     out_tx.send(format!("{reply}\n")).ok();

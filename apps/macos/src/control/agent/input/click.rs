@@ -4,8 +4,7 @@ use super::super::displays::lifetime::ended_during_lifetime_in;
 use super::super::elements::stale::Gate;
 use super::super::queue::gestures::{queued_click, real_click_button};
 use super::super::user_display::{
-    DisplayBinding, display_binding, hit_user_display_at, live_user_display_guard,
-    queued_direct_input,
+    DisplayBinding, direct_point, display_binding, queued_direct_input,
 };
 use super::super::wire::own_windows;
 use super::super::{Args, reply};
@@ -225,16 +224,13 @@ impl ClickCall<'_> {
             self.count,
             self.modifiers,
         );
-        live_user_display_guard(core, binding, cx)?;
         let click =
             real_click::Click::new(real_click_button(self.button), count).ok_or_else(|| {
                 ControlError::invalid(
                     "a click on a physical display presses its button one to three times",
                 )
             })?;
-        let target_pid = hit_user_display_at(point, cx).await?;
-        let area = cg::display_bounds(id);
-        let (x, y) = real_click::display_point(point, area);
+        let (target_pid, (x, y)) = direct_point(core, binding, point, cx).await?;
         let verb = super::super::queue::gestures::click_verb_label(click.verb());
         Ok(Arm::Early(
             queued_direct_input(

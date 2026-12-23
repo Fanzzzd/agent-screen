@@ -58,6 +58,39 @@ pub(super) fn submit_with_intent(
     Ok(req)
 }
 
+/// Submit a plan for the call's session and wait for the user's answer.
+pub(super) async fn submit_and_wait(
+    core: &Entity<Core>,
+    connection: u64,
+    id: DisplayId,
+    p: &Args<'_>,
+    (operation, reason): (String, String),
+    plan: Option<Plan>,
+    cx: &mut AsyncApp,
+) -> Result<(RequestId, Value), ControlError> {
+    let (purpose, expect_secs) = super::wire::turn_intent_arg(p)?;
+    let (owner, request) = core
+        .update(cx, |c, cx| {
+            let owner = c.input_queue.owner(id, connection)?;
+            let purpose = purpose.as_deref();
+            submit_with_intent(
+                c,
+                id,
+                &owner,
+                operation,
+                reason,
+                plan,
+                purpose,
+                expect_secs,
+                cx,
+            )
+            .map(|request| (owner, request))
+        })
+        .map_err(ControlError::invalid)?;
+    let submission = wait_submitted_request(core, connection, id, &owner, request, cx).await?;
+    Ok((request, submission.state))
+}
+
 pub(super) struct Submission {
     pub(super) state: Value,
     popup: Option<(agent_screen_model::popup_hold::Transient, bool)>,

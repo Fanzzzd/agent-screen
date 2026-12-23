@@ -7,8 +7,8 @@ use super::super::input::popups::{Aimed, aimed_at, forget_shown, popup_closed};
 use super::super::input::show_pointer;
 use super::super::{Args, reply};
 use super::{
-    ended_unrun, interrupted_note, mode_note, sent_note, stopped_midway, submit_with_intent,
-    wait_submitted_request,
+    ended_unrun, interrupted_note, mode_note, sent_note, stopped_midway, submit_and_wait,
+    submit_with_intent, wait_submitted_request,
 };
 
 pub(in crate::control::agent) fn click_verb_label(verb: real_click::Verb) -> &'static str {
@@ -99,28 +99,9 @@ pub(in crate::control::agent) async fn queued_drag(
         target.window_id,
         modifier_bits(modifiers)
     );
-    let (purpose, expect_secs) = super::super::wire::turn_intent_arg(p)?;
-    let owner = core
-        .read_with(cx, |c, _| c.input_queue.owner(id, connection))
-        .map_err(ControlError::invalid)?;
-    let request = core
-        .update(cx, |c, cx| {
-            submit_with_intent(
-                c,
-                id,
-                &owner,
-                operation,
-                reason,
-                plan.map(Plan::Drag),
-                purpose.as_deref(),
-                expect_secs,
-                cx,
-            )
-        })
-        .map_err(ControlError::invalid)?;
-    let state = wait_submitted_request(core, connection, id, &owner, request, cx)
-        .await?
-        .state;
+    let queued = plan.map(Plan::Drag);
+    let (request, state) =
+        submit_and_wait(core, connection, id, p, (operation, reason), queued, cx).await?;
     let r = &state["requests"][0];
     match r["state"].as_str() {
         Some("completed") => {
@@ -568,7 +549,6 @@ pub(in crate::control::agent) async fn queued_menu_press(
     path: MenuPath,
     cx: &mut AsyncApp,
 ) -> Reply {
-    let (purpose, expect_secs) = super::super::wire::turn_intent_arg(p)?;
     let area = cg::display_bounds(id);
     let app = off(cx, move || app::name(target.pid))
         .await
@@ -582,27 +562,9 @@ pub(in crate::control::agent) async fn queued_menu_press(
         app,
         path,
     };
-    let owner = core
-        .read_with(cx, |c, _| c.input_queue.owner(id, connection))
-        .map_err(ControlError::invalid)?;
-    let request = core
-        .update(cx, |c, cx| {
-            submit_with_intent(
-                c,
-                id,
-                &owner,
-                operation,
-                reason,
-                Some(Plan::MenuItem(item)),
-                purpose.as_deref(),
-                expect_secs,
-                cx,
-            )
-        })
-        .map_err(ControlError::invalid)?;
-    let state = wait_submitted_request(core, connection, id, &owner, request, cx)
-        .await?
-        .state;
+    let plan = Some(Plan::MenuItem(item));
+    let (request, state) =
+        submit_and_wait(core, connection, id, p, (operation, reason), plan, cx).await?;
     let r = &state["requests"][0];
     let ran = menu_press_ran(r, &state, &label)?;
     if ran {

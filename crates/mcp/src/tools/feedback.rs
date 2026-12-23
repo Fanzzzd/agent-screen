@@ -74,7 +74,11 @@ impl Feedback<'_> {
                 let scope = tree_scope(p.root, p.max_depth);
                 let menu = reply.get("menuOpened") == Some(&Value::Bool(true))
                     || reply.get("popup").is_some_and(|v| v["windowId"].is_u64())
-                    || p.action == ElementActionParam::RightClick && p.real_input == Some(true);
+                    || p.action == ElementActionParam::RightClick
+                        && matches!(
+                            reply.get("route").and_then(Value::as_str),
+                            Some("real_input" | "send_input")
+                        );
                 let image = p
                     .image
                     .unwrap_or_else(|| menu || p.result != Some(ElementResultParam::Changes));

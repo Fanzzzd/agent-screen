@@ -12,7 +12,9 @@ use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
 use crate::model::{DEFAULT_SIZE, DisplayId, EndReason, Owner, WindowTarget, shot_scale};
+use agent_screen_model::direct_input::EndpointPids;
 use agent_screen_model::input_queue::{Owner as QueueOwner, RequestId};
+use agent_screen_model::real_click;
 use gpui::{AsyncApp, Entity};
 use objc2::MainThreadMarker;
 use serde_json::{Value, json};
@@ -174,10 +176,24 @@ pub(super) async fn verify_user_display_window_read(
     Ok(())
 }
 
-pub(super) async fn hit_user_display_at(
+/// The app and display point direct input at `at` goes to, while the
+/// display is live and takes it.
+pub(super) async fn direct_point(
+    core: &Entity<Core>,
+    binding: &DisplayBinding,
     at: (f64, f64),
     cx: &AsyncApp,
-) -> Result<Option<agent_screen_model::direct_input::EndpointPids>, ControlError> {
+) -> Result<(Option<EndpointPids>, (i64, i64)), ControlError> {
+    live_user_display_guard(core, binding, cx)?;
+    let pids = hit_user_display_at(at, cx).await?;
+    let area = cg::display_bounds(binding.id);
+    Ok((pids, real_click::display_point(at, area)))
+}
+
+async fn hit_user_display_at(
+    at: (f64, f64),
+    cx: &AsyncApp,
+) -> Result<Option<EndpointPids>, ControlError> {
     let (hit, front_self) = off(cx, move || {
         let me = crate::num::own_pid();
         let hit = cg::user_display_hit_at(at).map(|h| {
@@ -226,7 +242,7 @@ pub(super) async fn hit_user_display_at(
 
 pub(super) async fn direct_keyboard_target_pid(
     cx: &AsyncApp,
-) -> Result<Option<agent_screen_model::direct_input::EndpointPids>, ControlError> {
+) -> Result<Option<EndpointPids>, ControlError> {
     let pid = off(cx, app::frontmost_pid).await;
     if pid == Some(crate::num::own_pid()) {
         return Err(ControlError::with_code(
@@ -234,7 +250,7 @@ pub(super) async fn direct_keyboard_target_pid(
             "cannot send direct keyboard input to Agent Screen's own window",
         ));
     }
-    Ok(pid.map(agent_screen_model::direct_input::EndpointPids::host_only))
+    Ok(pid.map(EndpointPids::host_only))
 }
 
 fn physical_display_name(id: DisplayId, main_id: DisplayId) -> String {
@@ -380,11 +396,11 @@ fn checked_intent(
 
 async fn direct_endpoints(
     drag_to: Option<(f64, f64)>,
-    target_pids: Option<agent_screen_model::direct_input::EndpointPids>,
+    target_pids: Option<EndpointPids>,
     cx: &mut AsyncApp,
-) -> (Option<agent_screen_model::direct_input::EndpointPids>, bool) {
+) -> (Option<EndpointPids>, bool) {
     off(cx, move || {
-        let protected = |pids: Option<agent_screen_model::direct_input::EndpointPids>| {
+        let protected = |pids: Option<EndpointPids>| {
             pids.is_some_and(|p| p.involves(crate::autonomy::is_protected_pid_raw))
         };
         let to_resolved = drag_to
@@ -415,7 +431,7 @@ pub(super) async fn queued_direct_input(
     p: &Args<'_>,
     operation: String,
     reason: String,
-    target_pids: Option<agent_screen_model::direct_input::EndpointPids>,
+    target_pids: Option<EndpointPids>,
     action: agent_screen_model::input_queue::DirectAction,
     cx: &mut AsyncApp,
 ) -> Reply {
@@ -650,9 +666,7 @@ pub(super) async fn user_element_action(
         p,
         op,
         format!("Act on element ({action}) on the user's screen"),
-        Some(agent_screen_model::direct_input::EndpointPids::host_only(
-            window.pid,
-        )),
+        Some(EndpointPids::host_only(window.pid)),
         agent_screen_model::input_queue::DirectAction::Element {
             token,
             window,

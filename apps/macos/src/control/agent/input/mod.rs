@@ -13,10 +13,7 @@ use self::keyboard::{app_busy, forwarder_stopped, key_action, type_action};
 use self::mouse::click_action;
 use self::popups::Aimed;
 use super::displays::lifetime::{display, input_display};
-use super::user_display::{
-    display_binding, display_size, hit_user_display_at, live_user_display_guard,
-    queued_direct_input,
-};
+use super::user_display::{direct_point, display_binding, display_size, queued_direct_input};
 use super::{Args, reply};
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
@@ -451,11 +448,8 @@ pub(super) async fn move_pointer(
     let (id, point, bounds) = target_with_bounds(core, p, cx).await?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
-        live_user_display_guard(core, &binding, cx)?;
         let modifiers = super::wire::modifiers(p)?;
-        let target_pid = hit_user_display_at(point, cx).await?;
-        let area = cg::display_bounds(id);
-        let (x, y) = real_click::display_point(point, area);
+        let (target_pid, (x, y)) = direct_point(core, &binding, point, cx).await?;
         return Ok(Arm::Early(
             queued_direct_input(
                 core,
@@ -680,10 +674,7 @@ pub(super) async fn scroll(
     let super::wire::ScrollParams { delta, modifiers } = super::wire::scroll_params(p)?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
-        live_user_display_guard(core, &binding, cx)?;
-        let target_pid = hit_user_display_at(point, cx).await?;
-        let area = cg::display_bounds(id);
-        let (x, y) = real_click::display_point(point, area);
+        let (target_pid, (x, y)) = direct_point(core, &binding, point, cx).await?;
         return Ok(Arm::Early(
             queued_direct_input(
                 core,

@@ -3,8 +3,7 @@
 use super::super::displays::lifetime::input_display;
 use super::super::queue::gestures::{queued_drag, real_click_button};
 use super::super::user_display::{
-    DisplayBinding, display_binding, hit_user_display_at, live_user_display_guard,
-    queued_direct_input,
+    DisplayBinding, direct_point, display_binding, queued_direct_input,
 };
 use super::super::{Args, reply};
 use super::drag_route::{modifier_bits, pipe_drag, unmapped, web_route};
@@ -155,14 +154,10 @@ impl DragCall<'_> {
             self.to,
             self.modifiers,
         );
-        live_user_display_guard(core, binding, cx)?;
         let button = self.button;
-        let target_pid = hit_user_display_at(from, cx).await?;
+        let (target_pid, (fx, fy)) = direct_point(core, binding, from, cx).await?;
         // Also reject dragging onto Agent Screen's own UI at enqueue time.
-        let _ = hit_user_display_at(to, cx).await?;
-        let area = cg::display_bounds(id);
-        let (fx, fy) = real_click::display_point(from, area);
-        let (tx, ty) = real_click::display_point(to, area);
+        let (_, (tx, ty)) = direct_point(core, binding, to, cx).await?;
         let button_tag = match button {
             Button::Left => "left",
             Button::Right => "right",

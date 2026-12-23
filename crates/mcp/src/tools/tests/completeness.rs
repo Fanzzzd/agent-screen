@@ -287,18 +287,20 @@ async fn real_right_click_keeps_menu_on_tree_timeout_only_while_authorized() {
         ("ended|display ended", false),
         ("takeover|user took control", false),
     ] {
-        let (control, calls) = scripted(vec![
-            ("elementAction", Ok(json!({}))),
-            ("windowState", Err(error)),
-            ("screenshot", Ok(shot())),
-        ]);
-        let result = action(&control, json!({"action":"right_click","real_input":true})).await;
-        assert_eq!(
-            result.last().unwrap()["type"] == "image",
-            picture,
-            "{error}"
-        );
-        assert_eq!(calls.lock().len(), if picture { 3 } else { 2 });
+        for route in ["real_input", "send_input"] {
+            let (control, calls) = scripted(vec![
+                ("elementAction", Ok(json!({ "route": route }))),
+                ("windowState", Err(error)),
+                ("screenshot", Ok(shot())),
+            ]);
+            let result = action(&control, json!({"action":"right_click"})).await;
+            assert_eq!(
+                result.last().unwrap()["type"] == "image",
+                picture,
+                "{route}: {error}"
+            );
+            assert_eq!(calls.lock().len(), if picture { 3 } else { 2 });
+        }
     }
 }
 
@@ -540,7 +542,7 @@ async fn scripted_app_logs_and_rejects_unexpected_calls() {
 #[tokio::test]
 async fn real_input_right_click_forwards_display_screenshot_news() {
     let (control, calls) = scripted(vec![
-        ("elementAction", Ok(json!({}))),
+        ("elementAction", Ok(json!({ "route": "real_input" }))),
         ("windowState", Err("not_found|window 8 is gone")),
         ("listWindows", Ok(json!({ "windows": [] }))),
         (
