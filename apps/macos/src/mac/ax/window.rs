@@ -381,6 +381,14 @@ pub(crate) fn belongs(element: &AXUIElement, target: WindowTarget, allow_menu: b
     Belongs::Here(Live { face, title })
 }
 
+/// An element's role and face from its `BELONGS_NAMES` slots. The outer error
+/// is a role the app failed to give.
+fn described(values: &[CFRetained<CFType>]) -> Result<(String, Result<Face, AXError>), AXError> {
+    let role = string_from_slot(&values[0])?.unwrap_or_else(|| Face::UNKNOWN.into());
+    let face = face_from([&values[0], &values[1], &values[2], &values[3]]);
+    Ok((role, face))
+}
+
 /// See [`place_in`].
 type Place = (Result<Face, AXError>, Option<Element>);
 
@@ -404,11 +412,7 @@ fn place_in(
         Err(why @ AXError::CannotComplete) => return Err(why),
         Err(_) => return Ok(None),
     };
-    let Some(role) = string_from_slot(&values[0])? else {
-        return Ok(None);
-    };
-    let face = face_from([&values[0], &values[1], &values[2], &values[3]])
-        .and_then(|face| face.ok_or(AXError::NoValue));
+    let (role, face) = described(&values)?;
     if allow_menu
         && pid == target.pid
         && matches!(role.as_str(), "AXMenuBarItem" | "AXMenuItem" | "AXMenu")
@@ -690,4 +694,53 @@ pub(crate) fn document_path(window: &AXUIElement) -> Option<std::path::PathBuf> 
     string_attribute(window, "AXDocument")
         .and_then(|url| file_url_path(&url))
         .and_then(|p| fs_err::canonicalize(p).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ffi::{error_slot, text_slot};
+    use super::*;
+
+    fn slots(
+        role: &CFRetained<CFType>,
+        subrole: AXError,
+        description: AXError,
+    ) -> Vec<CFRetained<CFType>> {
+        vec![
+            role.clone(),
+            error_slot(subrole),
+            text_slot("Mode"),
+            error_slot(description),
+            error_slot(AXError::NoValue),
+        ]
+    }
+
+    #[test]
+    fn an_element_whose_app_fails_a_part_of_its_face_still_belongs() {
+        let role = text_slot("AXButton");
+        let (role, face) = described(&slots(&role, AXError::Failure, AXError::Failure)).unwrap();
+        assert_eq!(role, "AXButton");
+        let subrole = Some(Face::UNKNOWN.into());
+        assert_eq!(face, Ok(Face::new("AXButton", subrole, Some("Mode"), None)));
+    }
+
+    #[test]
+    fn an_element_without_a_role_is_looked_up_as_unknown() {
+        let absent = error_slot(AXError::NoValue);
+        let (role, face) = described(&slots(&absent, AXError::NoValue, AXError::NoValue)).unwrap();
+        assert_eq!(role, "AXUnknown");
+        assert_eq!(face, Ok(Face::new("AXUnknown", None, Some("Mode"), None)));
+    }
+
+    #[test]
+    fn an_app_that_did_not_answer_vouches_for_no_element() {
+        let role = text_slot("AXButton");
+        for why in [AXError::CannotComplete, AXError::InvalidUIElement] {
+            let (_, face) = described(&slots(&role, why, AXError::NoValue)).unwrap();
+            assert_eq!(face, Err(why));
+            let unread = error_slot(why);
+            let found = described(&slots(&unread, AXError::NoValue, AXError::NoValue));
+            assert_eq!(found, Err(why));
+        }
+    }
 }

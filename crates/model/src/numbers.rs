@@ -31,6 +31,10 @@ pub struct Face {
 }
 
 impl Face {
+    /// The role of an element whose app gives it none, and the subrole of one
+    /// whose app fails to say it.
+    pub const UNKNOWN: &'static str = "AXUnknown";
+
     /// Identity of a control described by the Linux or Windows tree vocabulary.
     pub fn from_tree_role(role: &str, label: Option<&str>) -> Self {
         let ax = match role {
@@ -84,7 +88,9 @@ impl Face {
     pub fn press(&self) -> Option<Sent> {
         let stays = match self.role.as_str() {
             "AXButton" | "AXCheckBox" | "AXPopUpButton" | "AXMenuButton" => true,
-            "AXRadioButton" => self.subrole.as_deref() != Some("AXTabButton"),
+            "AXRadioButton" => {
+                !matches!(self.subrole.as_deref(), Some("AXTabButton" | Self::UNKNOWN))
+            }
             _ => false,
         };
         (!stays).then_some(Sent::Navigate)
@@ -120,7 +126,10 @@ impl Face {
 
     /// Lists reuse these for other content as they scroll.
     fn recycled(&self) -> bool {
-        matches!(self.role.as_str(), "AXStaticText" | "AXRow" | "AXCell")
+        matches!(
+            self.role.as_str(),
+            "AXStaticText" | "AXRow" | "AXCell" | Self::UNKNOWN
+        )
     }
 }
 
