@@ -197,18 +197,36 @@ pub(in crate::control::agent) async fn queued_click(
     at: (f64, f64),
     click: real_click::Click,
     modifiers: crate::keychord::Modifiers,
-    aim: Option<Aimed>,
-    named: Option<ax::Named>,
+    element: Option<(ax::Named, Vec<u32>)>,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Reply {
+    if !click.supported_on_agent_display(modifiers.control) {
+        return Err(ControlError::invalid(real_click::UNSUPPORTED_CLICK));
+    }
+    super::super::input::guard_agent_point(core, id, at, cx).await?;
+    let (aim, named, own) = match element {
+        Some((named, own)) => {
+            let area = cg::display_bounds(id);
+            let scale = super::super::screenshot::display_scale(core, id, cx);
+            let pixel = ((at.0 - area.x) * scale, (at.1 - area.y) * scale);
+            let aim =
+                super::super::input::popups::popup_at(core, id, at, Some(pixel), p, cx).await?;
+            (aim, Some(named), Some(own))
+        }
+        None => (
+            super::super::input::popups::aimed_popup(p),
+            None,
+            super::super::wire::own_windows(p),
+        ),
+    };
     // A click aimed at a pop-up asks for the user's pointer only while the
     // pop-up is at its point, and the loan clicks only then (#348).
     aimed_at(id, p, aim, at, cx).await?;
     let plan = click_plan(id, at, click, modifiers, aim, cx).await?;
     // A window may have covered the element since its center was read.
     // Bind the actual hit, including a menu, before the loan takes over.
-    if let Some(own) = super::super::wire::own_windows(p)
+    if let Some(own) = own
         && !own.contains(&plan.menu.map_or(plan.target, |(menu, _)| menu).window_id)
     {
         return Err(ControlError::failed(

@@ -517,7 +517,7 @@ impl Shell {
             displays: None,
             dock_opens: super::DockOpens::default(),
             park_seen: Default::default(),
-            app_notes_seen: crate::app_notes::revision(),
+            app_notes_seen: crate::state::store().app_notes_revision(),
             agent_ready: Vec::new(),
             tools_last: native::tools_last_loaded(),
             report_card: None,

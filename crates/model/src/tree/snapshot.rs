@@ -8,7 +8,6 @@
 //! exist beyond the truncation boundary, and [`TreeBaselines`] never replaces a
 //! complete baseline with a truncated read.
 
-use crate::host::HashMap;
 #[cfg(not(test))]
 use crate::prelude::*;
 use rustc_hash::{FxHashMap, FxHashSet};
@@ -230,6 +229,18 @@ impl TreeSnapshot {
         self.completeness.reasons()
     }
 
+    /// A row edit can describe an update only if order, nesting and
+    /// unnumbered lines (such as depth limits) still match.
+    pub fn same_layout(&self, after: &Self) -> bool {
+        fn key(line: &str) -> &str {
+            match (number(line), line.split_once(']')) {
+                (Some(_), Some((prefix, _))) => prefix,
+                _ => line,
+            }
+        }
+        self.tree.lines().map(key).eq(after.tree.lines().map(key))
+    }
+
     /// What changed from `self` (before) to `after`, by element number.
     ///
     /// Edits (`~`) are always reported for elements visited in both snapshots.
@@ -326,53 +337,30 @@ impl TreeSnapshot {
     /// invents fake `+` additions).
     #[must_use]
     pub fn overlay_prior(&self, prior: &Self) -> Self {
-        let mut prior_lines: FxHashMap<usize, &str> = FxHashMap::default();
-        let mut prior_order: Vec<usize> = Vec::new();
-        for line in prior.tree.lines() {
-            let Some(n) = number(line) else { continue };
-            if prior_lines.insert(n, line).is_none() {
-                prior_order.push(n);
-            }
-        }
-        let mut kept = FxHashSet::default();
-        let mut lines = Vec::new();
-        for line in self.tree.lines() {
-            if let Some(n) = number(line) {
-                if kept.insert(n) {
-                    lines.push(prior_lines.get(&n).copied().unwrap_or(line));
-                }
-            } else {
-                lines.push(line);
-            }
-        }
-        for n in prior_order {
-            if kept.insert(n)
-                && let Some(&line) = prior_lines.get(&n)
-            {
-                lines.push(line);
-            }
-        }
-        let completeness = match self.completeness {
-            Completeness::Complete => Completeness::Complete,
-            Completeness::Truncated(_) => self.completeness.merge(prior.completeness),
-        };
-        Self::new(lines.join("\n"), completeness)
+        self.merge_partial(prior)
     }
 }
 
-/// Default maximum number of `(display, window, scope)` baselines retained.
+/// Maximum stored baselines per session.
 pub const MAX_BASELINES: usize = 64;
+/// Total allocated bytes of the cached tree strings per session.
+pub(super) const MAX_TREE_BYTES: usize = 1024 * 1024;
 
-/// Key for a stored baseline tree snapshot: `(display_id, window_id, scope)`.
+/// Display, window and requested subtree and depth.
 pub type BaselineKey = (i64, i64, Scope);
 
-/// Stores the last tree snapshot per `(display, window, scope)` for diffs and
-/// `wait_for_change` baselines with bounded LRU eviction and partial-read merge
-/// semantics.
+/// Which numbers a reply makes available for a future compact read.
+#[derive(Clone, Copy)]
+pub enum Delivery {
+    State,
+    Changes,
+    WaitOnly,
+}
+
+/// Window reads ordered from least to most recently used.
 #[derive(Debug)]
 pub struct TreeBaselines {
-    entries: HashMap<BaselineKey, TreeSnapshot>,
-    order: Vec<BaselineKey>,
+    entries: Vec<(BaselineKey, TreeSnapshot, bool)>,
     max_entries: usize,
 }
 
@@ -389,8 +377,7 @@ impl TreeBaselines {
 
     pub fn with_capacity(max_entries: usize) -> Self {
         Self {
-            entries: HashMap::new(),
-            order: Vec::new(),
+            entries: Vec::new(),
             max_entries,
         }
     }
@@ -403,14 +390,11 @@ impl TreeBaselines {
         self.entries.is_empty()
     }
 
-    /// Record a new snapshot and return the baseline to diff it against.
-    ///
-    /// Invariant: a [`Completeness::Truncated`] snapshot merges its visited
-    /// edits and additions into any existing baseline while retaining unseen
-    /// nodes, so repeated identical partial reads are idempotent, reversions
-    /// are detected, and unseen nodes from a complete baseline are never lost.
-    /// A [`Completeness::Complete`] snapshot replaces the stored baseline.
-    /// When at capacity, the least-recently-updated key is evicted.
+    fn position(&self, key: &BaselineKey) -> Option<usize> {
+        self.entries.iter().rposition(|(k, ..)| k == key)
+    }
+
+    /// Return the prior baseline. Partial reads update only the rows visited.
     pub fn record(
         &mut self,
         display: i64,
@@ -418,62 +402,78 @@ impl TreeBaselines {
         scope: Scope,
         snapshot: TreeSnapshot,
     ) -> Option<TreeSnapshot> {
-        let key = (display, window, scope);
-        let before = self.entries.remove(&key);
-        if before.is_some() {
-            self.order.retain(|k| k != &key);
+        self.update((display, window, scope), snapshot, Delivery::State)
+    }
+
+    /// Waits can compare against any observation. Only return a baseline for
+    /// compact output when the agent could reconstruct its numbered rows.
+    pub fn update(
+        &mut self,
+        key: BaselineKey,
+        snapshot: TreeSnapshot,
+        delivery: Delivery,
+    ) -> Option<TreeSnapshot> {
+        if self.max_entries == 0 {
+            return None;
         }
-        let next = match (&before, snapshot.is_truncated()) {
-            (Some(existing), true) => existing.merge_partial(&snapshot),
+        let previous = self.position(&key).map(|i| self.entries.remove(i));
+        let before = previous
+            .as_ref()
+            .filter(|(_, _, shown)| *shown)
+            .map(|(_, tree, _)| tree);
+        let shown = match delivery {
+            Delivery::State => true,
+            Delivery::Changes => before.is_none_or(TreeSnapshot::is_complete),
+            Delivery::WaitOnly => before == Some(&snapshot),
+        };
+        let next = match (&previous, snapshot.is_truncated()) {
+            (Some((_, existing, visible)), true) if *visible || !shown => {
+                existing.merge_partial(&snapshot)
+            }
             _ => snapshot,
         };
-        if self.max_entries > 0 {
-            while self.entries.len() >= self.max_entries {
-                if self.order.is_empty() {
-                    break;
-                }
-                let oldest = self.order.remove(0);
-                self.entries.remove(&oldest);
-            }
-            self.entries.insert(key, next);
-            self.order.push(key);
+        let before = previous.and_then(|(_, tree, visible)| visible.then_some(tree));
+        let mut bytes = next.tree.capacity();
+        if bytes > MAX_TREE_BYTES {
+            return before;
         }
+        let keep = self
+            .entries
+            .iter()
+            .rev()
+            .take(self.max_entries - 1)
+            .take_while(|(_, tree, _)| {
+                bytes += tree.tree.capacity();
+                bytes <= MAX_TREE_BYTES
+            })
+            .count();
+        self.entries.drain(..self.entries.len() - keep);
+        self.entries.push((key, next, shown));
         before
     }
 
-    /// Look up a cached baseline and refresh its LRU recency.
+    /// Refresh this baseline's recency.
     pub fn get(&mut self, display: i64, window: i64, scope: Scope) -> Option<&TreeSnapshot> {
-        let key = (display, window, scope);
-        if self.entries.contains_key(&key) {
-            self.order.retain(|k| k != &key);
-            self.order.push(key);
-        }
-        self.entries.get(&key)
+        let i = self.position(&(display, window, scope))?;
+        self.entries[i..].rotate_left(1);
+        self.entries.last().map(|(_, snapshot, _)| snapshot)
     }
 
-    /// Inspect a cached baseline without modifying LRU recency.
     pub fn peek(&self, display: i64, window: i64, scope: Scope) -> Option<&TreeSnapshot> {
-        self.entries.get(&(display, window, scope))
+        self.position(&(display, window, scope))
+            .map(|i| &self.entries[i].1)
     }
 
-    /// Drop every cached baseline for a window (for example, when it closes or
-    /// leaves the display).
     pub fn invalidate_window(&mut self, display: i64, window: i64) {
         self.entries
-            .retain(|&(d, w, _), _| !(d == display && w == window));
-        self.order
-            .retain(|&(d, w, _)| !(d == display && w == window));
+            .retain(|&((d, w, _), ..)| d != display || w != window);
     }
 
-    /// Drop every cached baseline for a display (for example, when the display
-    /// ends or is removed).
     pub fn invalidate_display(&mut self, display: i64) {
-        self.entries.retain(|&(d, _, _), _| d != display);
-        self.order.retain(|&(d, _, _)| d != display);
+        self.entries.retain(|&((d, _, _), ..)| d != display);
     }
 
     pub fn clear(&mut self) {
         self.entries.clear();
-        self.order.clear();
     }
 }

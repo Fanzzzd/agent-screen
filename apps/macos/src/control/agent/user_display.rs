@@ -39,7 +39,7 @@ pub(super) fn display_size(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp) ->
         .unwrap_or(DEFAULT_SIZE)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct DisplayBinding {
     pub(super) id: DisplayId,
     pub(super) kind: crate::model::DisplayKind,
@@ -48,17 +48,23 @@ pub(super) struct DisplayBinding {
     pub(super) ended: Option<EndReason>,
 }
 
+impl DisplayBinding {
+    pub(super) fn capture<H>(id: DisplayId, d: &crate::model::Display<H>) -> Self {
+        Self {
+            id,
+            kind: d.kind,
+            lifetime: d.lifetime,
+            session: d.owner.as_ref().map(|o| o.session_key.clone()),
+            ended: d.ended,
+        }
+    }
+}
+
 pub(super) fn display_binding(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp) -> DisplayBinding {
     core.read_with(cx, |c, _| {
         c.displays
             .get(id)
-            .map(|d| DisplayBinding {
-                id,
-                kind: d.kind,
-                lifetime: d.lifetime,
-                session: d.owner.as_ref().map(|o| o.session_key.clone()),
-                ended: d.ended,
-            })
+            .map(|d| DisplayBinding::capture(id, d))
             .unwrap_or(DisplayBinding {
                 id,
                 kind: crate::model::DisplayKind::Virtual,
@@ -69,7 +75,10 @@ pub(super) fn display_binding(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp)
     })
 }
 
-fn live_user_display_guard_in(c: &Core, binding: &DisplayBinding) -> Result<(), ControlError> {
+pub(super) fn live_user_display_guard_in(
+    c: &Core,
+    binding: &DisplayBinding,
+) -> Result<(), ControlError> {
     let still_live = c.displays.get(binding.id).is_some_and(|d| {
         d.is_user_display()
             && d.is_live()

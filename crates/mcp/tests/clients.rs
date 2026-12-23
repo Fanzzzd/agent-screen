@@ -278,6 +278,44 @@ fn each_client_gets_its_own_session_by_the_documented_rules() {
 }
 
 #[test]
+fn tree_feedback_is_private_to_the_session_and_connection() {
+    let fixture = Fixture::new("clients-feedback");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _requests = start_app(&fixture, &runtime);
+    let mut shared = Pipe::stateless(&fixture, &[], "codex-mcp-client");
+    let mut other = Pipe::stateless(&fixture, &[], "codex-mcp-client");
+    let meta = |id: &str| json!({"x-codex-turn-metadata":{"session_id":id}});
+    let press = |pipe: &mut Pipe, id: &str| {
+        let reply = pipe.request(
+            "tools/call",
+            json!({
+                "_meta":meta(id), "name":"act_on_element",
+                "arguments":{"display_id":7,"window_id":8,"element":1,"action":"press"}
+            }),
+        );
+        let content = &reply["result"]["content"];
+        assert_eq!(content[1]["type"], "image", "{reply}");
+        content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[1] button Open")
+    };
+    assert!(press(&mut shared, "a"));
+    assert!(press(&mut shared, "b"));
+    assert!(!press(&mut shared, "a"));
+    assert!(press(&mut other, "a"));
+    shared.request(
+        "tools/call",
+        json!({
+            "_meta":meta("b"), "name":"end_display", "arguments":{"display_id":7}
+        }),
+    );
+    assert!(press(&mut shared, "b"));
+    assert!(!press(&mut shared, "a"));
+    assert!(!press(&mut other, "a"));
+}
+
+#[test]
 fn every_protocol_version_gets_its_own_wire_shape() {
     let fixture = Fixture::new("clients-versions");
     let runtime = tokio::runtime::Runtime::new().unwrap();

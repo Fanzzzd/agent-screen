@@ -305,8 +305,7 @@ pub struct NotesSeen(
     parking_lot::Mutex<std::collections::HashMap<String, std::collections::HashMap<String, u64>>>,
 );
 
-/// Sessions kept before the oldest are forgotten: one forgotten sees its
-/// notes once more.
+/// Additional sessions see notes without displacing another session's history.
 const NOTES_SEEN_SESSIONS: usize = 512;
 
 impl NotesSeen {
@@ -322,7 +321,7 @@ impl NotesSeen {
     pub fn first(&self, session: &str, bundle: &str, text: &str) -> bool {
         let mut seen = self.0.lock();
         if seen.len() >= NOTES_SEEN_SESSIONS && !seen.contains_key(session) {
-            seen.clear();
+            return true;
         }
         let hash = Self::hash(text);
         seen.entry(session.to_string())
@@ -341,6 +340,16 @@ impl NotesSeen {
 #[cfg(test)]
 mod notes_seen_tests {
     use super::NotesSeen;
+
+    #[test]
+    fn another_session_cannot_reset_seen_notes() {
+        let seen = NotesSeen::default();
+        assert!(seen.first("a", "editor", "Use Tab"));
+        for i in 0..super::NOTES_SEEN_SESSIONS {
+            assert!(seen.first(&i.to_string(), "editor", "Use Tab"));
+        }
+        assert!(!seen.first("a", "editor", "Use Tab"));
+    }
 
     #[test]
     fn a_note_shows_once_per_session_and_again_when_it_changes() {

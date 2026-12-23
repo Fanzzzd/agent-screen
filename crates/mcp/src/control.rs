@@ -114,9 +114,7 @@ pub struct Control {
     /// The displays sessions made here and the apps they started, for a
     /// display that ended when the app quit.
     ledger: Arc<Ledger>,
-    /// The last element tree snapshot each window sent, by display, window and
-    /// read scope, for `act_on_element`'s changes and `wait_for_change`.
-    trees: parking_lot::Mutex<TreeBaselines>,
+    trees: parking_lot::Mutex<FxHashMap<String, TreeBaselines>>,
     /// The App Notes each session was shown (ADR 0037).
     notes_seen: crate::session::NotesSeen,
     /// Cancels background tasks owned by this `Control` when dropped.
@@ -293,6 +291,21 @@ impl Control {
         &self.notes_seen
     }
 
+    pub(crate) fn with_trees<R>(&self, f: impl FnOnce(&mut TreeBaselines) -> R) -> R {
+        const MAX_CACHED_SESSIONS: usize = 32;
+        let key = SESSION_KEY.try_with(Clone::clone).unwrap_or_default();
+        let mut sessions = self.trees.lock();
+        if sessions.len() >= MAX_CACHED_SESSIONS && !sessions.contains_key(&key) {
+            return f(&mut TreeBaselines::with_capacity(0));
+        }
+        let trees = sessions.entry(key.clone()).or_default();
+        let result = f(trees);
+        if trees.is_empty() {
+            sessions.remove(&key);
+        }
+        result
+    }
+
     /// Record a window's latest tree snapshot and return the baseline to diff
     /// against. Truncated snapshots never overwrite a complete baseline.
     pub fn record_tree(
@@ -302,22 +315,22 @@ impl Control {
         scope: Scope,
         snapshot: TreeSnapshot,
     ) -> Option<TreeSnapshot> {
-        self.trees.lock().record(display, window, scope, snapshot)
+        self.with_trees(|trees| trees.record(display, window, scope, snapshot))
     }
 
     /// A window's latest stored tree snapshot in a scope.
     pub fn last_tree(&self, display: i64, window: i64, scope: Scope) -> Option<TreeSnapshot> {
-        self.trees.lock().get(display, window, scope).cloned()
+        self.with_trees(|trees| trees.get(display, window, scope).cloned())
     }
 
     /// Drop every cached tree baseline for a window that closed or left.
     pub fn invalidate_window_trees(&self, display: i64, window: i64) {
-        self.trees.lock().invalidate_window(display, window);
+        self.with_trees(|trees| trees.invalidate_window(display, window));
     }
 
     /// Drop every cached tree baseline for a display that ended.
     pub fn invalidate_display_trees(&self, display: i64) {
-        self.trees.lock().invalidate_display(display);
+        self.with_trees(|trees| trees.invalidate_display(display));
     }
 
     /// Invoke a production control method with a typed serializable request.
@@ -632,6 +645,9 @@ impl Control {
             return Ok(connection.clone());
         }
         let (reader, writer) = self.link.connect(start).await?;
+        if slot.is_some() {
+            self.trees.lock().clear();
+        }
         self.ledger.connected();
         let connection = attach(reader, writer);
         self.send_greeting(&connection).await;

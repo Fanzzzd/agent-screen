@@ -39,6 +39,38 @@ fn a_call_after_the_connection_ended_does_not_wait_forever() {
 }
 
 #[test]
+fn one_pipe_never_diffs_against_another_sessions_read() {
+    let control = Control::default();
+    let read = |session: &str| {
+        SESSION_KEY.sync_scope(session.to_owned(), || {
+            control.record_tree(7, 8, Scope::default(), TreeSnapshot::complete(session))
+        })
+    };
+    assert_eq!(read("first"), None);
+    assert_eq!(read("second"), None);
+    SESSION_KEY.sync_scope("second".into(), || {
+        control.invalidate_window_trees(7, 8);
+        for window in 1..=100 {
+            control.record_tree(
+                7,
+                window,
+                Scope::default(),
+                TreeSnapshot::complete("second"),
+            );
+        }
+    });
+    assert_eq!(read("first"), Some(TreeSnapshot::complete("first")));
+    SESSION_KEY.sync_scope("second".into(), || control.invalidate_display_trees(7));
+    assert_eq!(read("second"), None);
+    assert_eq!(read("first"), Some(TreeSnapshot::complete("first")));
+    for i in 0..100 {
+        assert_eq!(read(&format!("other-{i}")), None);
+    }
+    assert_eq!(read("first"), Some(TreeSnapshot::complete("first")));
+    assert_eq!(read("other-99"), None);
+}
+
+#[test]
 fn change_baselines_are_separate_for_roots_and_traversal_depths() {
     use agent_screen_model::tree::{Scope, TreeSnapshot, TruncationReasons};
     let control = Control::default();

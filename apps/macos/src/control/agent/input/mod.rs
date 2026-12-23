@@ -353,7 +353,11 @@ fn global_in(
 
 /// A display can move without changing its lifetime. A global point
 /// computed before the release wait then names a different location.
-fn check_pointer_bounds(before: Rect, now: Rect, point: (f64, f64)) -> Result<(), ControlError> {
+pub(super) fn check_pointer_bounds(
+    before: Rect,
+    now: Rect,
+    point: (f64, f64),
+) -> Result<(), ControlError> {
     if before != now || !now.contains(point) {
         return Err(ControlError::failed(
             "the display bounds changed or the point left the display. Take a new screenshot before retrying",

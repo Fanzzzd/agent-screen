@@ -3,6 +3,33 @@ use crate::migration::legacy_files;
 use crate::part::{prune_set_aside, quarantine, set_aside_exists};
 
 #[test]
+fn app_notes_publish_successful_edits_only_in_their_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Store::open(dir.path(), Some("e2e"));
+    let store = open();
+    let app = "test.editor";
+    assert!(store.app_note(app).is_none());
+    let save = || store.write_app_note(app, "Use Tab", false).unwrap().1;
+    assert!(save());
+    assert!(!save());
+    assert!(!store.write_app_note(app, "Use Tab", true).unwrap().1);
+    assert!(
+        store
+            .change_app_notes(|notes| {
+                notes.delete(app);
+                notes.set(app, "")
+            })
+            .is_err()
+    );
+    assert_eq!(store.app_notes_revision(), 1);
+    assert_eq!(store.app_note(app).unwrap().text, "Use Tab");
+    assert_eq!(open().app_notes(), store.app_notes());
+    assert!(Store::open(dir.path(), None).app_note(app).is_none());
+    assert_eq!(store.remove_app_note(app, false), (true, None));
+    assert!(open().app_note(app).is_none());
+}
+
+#[test]
 fn display_layouts_survive_restart_only_in_their_own_instance() {
     use agent_screen_model::display_drag::Layouts;
 

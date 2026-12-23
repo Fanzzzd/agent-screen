@@ -29,8 +29,8 @@ const INSTRUCTIONS: &[&str] = &[
     "Call create_display only when a task needs a screen, then launch_app or place_window to put windows on it.",
     "Only when a task must happen on the user's own screen (such as a macOS permission dialog or a window that cannot move), call use_display to attach to a physical screen; it requires the user's opt-in and sends real input through the Input Queue.",
     "For a connected phone, call use_display with phone. Use computer to operate it directly. On a USB iPhone, tap app icons using screenshot coordinates. If a dialog appears or the picture stalls, take a fresh screenshot and check the result before retrying.",
-    "Operate the whole display with computer, or one window at a time with get_window_state and act_on_element.",
-    "To wait for a window to update after an action, call wait_for_change instead of sleeping and taking another screenshot.",
+    "Use computer directly with screenshot pixels. No tree is required. Where controls are available, get_window_state and act_on_element also work.",
+    "Use wait_for_change for tree updates. For visual changes, check the returned picture or take a fresh screenshot.",
     "On a virtual display, mark each window with set_disposition so the user knows what to keep.",
     "Sessions take turns at a window with no card: a reply carries turns only for a window another agent session wants, has, or just took or returned, and you say what you need of a window with turn (use, free or done) on a call that names it.",
     "If an action returns input_pending, use input_queue to inspect, wait or withdraw. Queue approval is not completion. Complete drags may use the user's pointer after they allow it; only completed means the drag ran. An action that waits for the user to leave their app's window runs only while a call of yours waits for it: once none does, as after input_pending, repeat it or call input_queue wait. Meanwhile keep reading, or work elsewhere; another action on that display replaces it.",
@@ -197,6 +197,14 @@ impl ServerHandler for Host {
         let run = tools::run(&request.name, &args, &session, &self.control, ct);
         let run = control::TURNS.scope(std::cell::RefCell::default(), async move {
             let outcome = run.await;
+            if let Some(display) = display_id
+                && (matches!(
+                    tool,
+                    "wait_for_control" | "request_control" | "request_help"
+                ) || matches!(&outcome, Err(e) if e.code == "takeover" || e.code == "ended"))
+            {
+                self.control.invalidate_display_trees(display);
+            }
             (outcome, control::TURNS.with(std::cell::RefCell::take))
         });
         let (outcome, turns) = control::SESSION_KEY

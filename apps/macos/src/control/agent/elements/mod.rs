@@ -49,7 +49,7 @@ pub(super) async fn window_state_action(
     if binding.kind == crate::model::DisplayKind::User {
         verify_user_display_window_read(core, &binding, target, cx).await?;
     }
-    let root = read_root(core, id, target, scope.root, cx).await?;
+    let root = read_root(core, id, target, scope.root, cx).await;
     if binding.kind == crate::model::DisplayKind::User {
         verify_user_display_window_read(core, &binding, target, cx).await?;
     }
@@ -61,43 +61,82 @@ pub(super) async fn window_state_action(
     // parallel: both are read-only and run on background threads.
     let started = Instant::now();
     let epoch = core.update(cx, |c, _| c.numbers(id, target.window_id).epoch());
+    let capture_window = want_image && root.is_ok();
     let walk_task = cx.background_executor().spawn(async move {
-        let res = ax::snapshot(target, origin, scale, root.map(|r| r.0), scope.max_depth);
-        (res, started.elapsed())
+        let res = root
+            .map_err(|_| ax::SnapshotError::RootUnavailable)
+            .and_then(|root| {
+                ax::snapshot(target, origin, scale, root.map(|r| r.0), scope.max_depth)
+            });
+        (res, started.elapsed(), app::bundle_id(target.pid))
     });
-    let shot_task = want_image.then(|| {
-        cx.background_executor().spawn(async move {
-            let shot = screenshot::window(target, size)?;
-            Ok::<_, String>(encode_shot(&shot))
-        })
-    });
-    let ((snapshot, walked), shot) = match shot_task {
-        Some(shot_task) => {
-            let (walk, shot) = futures::future::join(walk_task, shot_task).await;
-            (walk, Some(shot))
+    let shot = async {
+        if !capture_window {
+            return None;
         }
-        None => (walk_task.await, None),
+        off(cx, move || {
+            screenshot::window(target, size).map(|shot| encode_shot(&shot))
+        })
+        .await
+        .ok()
     };
-    // The window is there, so this isn't `not_found`, which
-    // reads as closed: the app is busy, or AX is off.
-    let mut snapshot = snapshot.map_err(|error| match error {
-        ax::SnapshotError::WindowUnavailable => ControlError::failed(
-            "the app didn't answer accessibility in time, or Accessibility isn't granted; call get_window_state again",
-        ),
-        ax::SnapshotError::RootUnavailable => ControlError::invalid(
-            "the root element no longer belongs to this window; call get_window_state without root to find it again",
-        ),
-    })?;
+    let ((snapshot, walked, bundle), shot) = futures::future::join(walk_task, shot).await;
+    if snapshot.is_err() && !off(cx, || crate::mac::permissions::status().ready()).await {
+        return Err(ControlError::with_code(
+            "permission",
+            "window read permission changed",
+        ));
+    }
+    if binding.kind == crate::model::DisplayKind::User {
+        verify_user_display_window_read(core, &binding, target, cx).await?;
+    } else if (snapshot.is_err() || (capture_window && shot.is_none()))
+        && window_on(core, id, p, cx).await?.target != target
+    {
+        return Err(ControlError::failed("the window changed during the read"));
+    }
+    if display_binding(core, id, cx) != binding {
+        return Err(super::displays::lifetime::ended_during_lifetime(
+            core,
+            id,
+            Some((binding.kind, binding.lifetime)),
+            cx,
+        ));
+    }
+    let mut result = shot.map_or_else(|| json!({}), super::screenshot::EncodedShot::into_json);
+    result["window"] = in_shot(window.json(), scale);
+    // The window's app and its App Note (ADR 0037): the MCP server shows
+    // the note once per session.
+    if let Some(bundle) = bundle {
+        if let Some(note) = crate::state::store().app_note(&bundle) {
+            result["appNote"] = note.to_json();
+        }
+        result["window"]["bundleId"] = Value::String(bundle);
+    }
+    let mut snapshot = match snapshot {
+        Ok(snapshot) => snapshot,
+        Err(ax::SnapshotError::WindowUnavailable)
+            if scope.root.is_none() && result.get("data").is_some() =>
+        {
+            result["treeError"] = json!("the window did not answer Accessibility");
+            add_strayed(core, id, &mut result, cx);
+            return Ok(result);
+        }
+        Err(ax::SnapshotError::WindowUnavailable) => {
+            return Err(ControlError::with_code(
+                "tree_unavailable",
+                "the app did not answer Accessibility in time",
+            ));
+        }
+        Err(ax::SnapshotError::RootUnavailable) => {
+            return Err(ControlError::with_code(
+                "tree_unavailable",
+                "the root element no longer belongs to this window; call get_window_state without root to find it again",
+            ));
+        }
+    };
     let count = snapshot.elements.len();
     let complete =
         scope.root.is_none() && snapshot.completeness.is_complete() && !snapshot.depth_limited;
-    if binding.kind == crate::model::DisplayKind::User {
-        verify_user_display_window_read(core, &binding, target, cx).await?;
-    }
-    let mut result = match shot {
-        Some(shot) => shot.map_err(ControlError::failed)?.into_json(),
-        None => json!({}),
-    };
     let tree = core.update(cx, |c, _| {
         let numbers = c.numbers(id, target.window_id);
         let given = numbers.refresh(std::mem::take(&mut snapshot.elements), complete);
@@ -110,7 +149,6 @@ pub(super) async fn window_state_action(
         walked.as_millis(),
         started.elapsed().as_millis()
     );
-    result["window"] = in_shot(window.json(), scale);
     result["tree"] = json!(tree);
     result["elements"] = json!(count);
     result["truncated"] = json!(snapshot.completeness.is_truncated());
@@ -120,15 +158,6 @@ pub(super) async fn window_state_action(
     }
     result["depthLimited"] = json!(snapshot.depth_limited);
     result["root"] = json!(scope.root);
-    // The window's app and its App Note (ADR 0037): the MCP server shows
-    // the note once per session.
-    let bundle = off(cx, move || app::bundle_id(target.pid)).await;
-    if let Some(bundle) = &bundle {
-        result["window"]["bundleId"] = json!(bundle);
-    }
-    if let Some(note) = crate::app_notes::reply_value(bundle.as_deref()) {
-        result["appNote"] = note;
-    }
     add_strayed(core, id, &mut result, cx);
     Ok(result)
 }
@@ -151,8 +180,8 @@ pub(super) async fn add_app_note_placed(reply: &mut Map<String, Value>, cx: &mut
     let Some(bundle) = bundle else {
         return;
     };
-    if let Some(note) = crate::app_notes::reply_value(Some(&bundle)) {
-        reply.insert("appNote".into(), note);
+    if let Some(note) = crate::state::store().app_note(&bundle) {
+        reply.insert("appNote".into(), note.to_json());
     }
     reply.insert("bundleId".into(), json!(bundle));
 }
@@ -164,7 +193,11 @@ pub(super) async fn element_action(
     cx: &mut AsyncApp,
 ) -> Result<Arm, ControlError> {
     let scope = super::wire::read_scope(p)?;
-    let id = input_display(core, p, cx).await?;
+    let id = if super::wire::reads_element(p) {
+        super::displays::lifetime::acting_display(core, p, cx)?
+    } else {
+        input_display(core, p, cx).await?
+    };
     // Bind display kind, lifetime, session ownership, and Forwarder BEFORE any
     // await so detaching or tearing down the display mid-call stops this
     // handle instead of letting a later lookup fabricate a fresh unstopped one.
@@ -524,30 +557,41 @@ impl MenuAsk<'_> {
 }
 
 impl MenuAsk<'_> {
+    async fn click_center(
+        &self,
+        cx: &mut AsyncApp,
+    ) -> Result<((f64, f64), Vec<u32>), &'static str> {
+        let element = self.named.element();
+        let e = ax::Sendable(element.clone());
+        let bounds = cg::display_bounds(self.id);
+        let center = off(cx, move || ax::frame(e.get()))
+            .await
+            .map(|f| f.mid())
+            .filter(|c| bounds.contains(*c));
+        let (at, own) = element_center(element, self.target, center, cx).await;
+        let (Center::Window, Some(point)) = (at, center) else {
+            return Err(unreachable_center(at));
+        };
+        super::input::check_pointer_bounds(bounds, cg::display_bounds(self.id), point)
+            .map_err(|_| "the display moved while locating the element. Nothing was sent. Call get_window_state again")?;
+        Ok((point, own))
+    }
+
     async fn right_click(
         &self,
         binding: &super::user_display::DisplayBinding,
         cx: &mut AsyncApp,
     ) -> Result<Arm, ControlError> {
-        use super::input::popups::popup_still_open;
-        use agent_screen_mcp::protocol::ControlMethod;
-
-        let params = element_click(
+        let (point, own) = self.click_center(cx).await.map_err(ControlError::failed)?;
+        let id = self.id;
+        super::input::ensure_still_acting(
             self.core,
-            self.id,
-            self.target,
-            "right_click",
-            self.named.element(),
-            self.p,
+            id,
+            Some(binding.lifetime),
+            "while locating the element",
             cx,
-        )
-        .await
-        .map_err(|why| ControlError::failed(why.unwrap_or_else(|| "no click target".into())))?;
-        let p = Args::new(&params);
-        let (id, point) = super::input::target(self.core, &p, cx).await?;
+        )?;
         super::input::outside_menu_bar(id, point)?;
-        super::input::guard_agent_point(self.core, id, point, cx).await?;
-        let aim = popup_still_open(self.core, id, ControlMethod::Click, &p, cx).await?;
         Ok(Arm::Early(
             super::queue::gestures::queued_click(
                 self.core,
@@ -557,9 +601,8 @@ impl MenuAsk<'_> {
                 point,
                 RIGHT_CLICK,
                 crate::keychord::Modifiers::default(),
-                aim,
-                Some(self.named.clone()),
-                &p,
+                Some((self.named.clone(), own)),
+                self.p,
                 cx,
             )
             .await,
@@ -575,33 +618,38 @@ impl MenuAsk<'_> {
         refused: ControlError,
         cx: &mut AsyncApp,
     ) -> Result<Arm, ControlError> {
-        let Self {
-            core,
-            connection,
-            id,
-            p,
-            target,
-            named,
-            ..
-        } = *self;
-        let params = match element_click(core, id, target, action, named.element(), p, cx).await {
-            Ok(params) => params,
-            Err(None) => return Err(ControlError::failed(refused.message)),
-            Err(Some(why)) => {
-                return Err(ControlError::failed(format!(
-                    "{}. It can't wait for the user to leave the app either: {why}.",
-                    refused.message.trim_end_matches('.')
-                )));
-            }
+        let (button, count) = match action {
+            "press" | "click" => ("left", 1),
+            "double_click" => ("left", 2),
+            "right_click" => ("right", 1),
+            _ => return Err(refused),
         };
+        let ((x, y), own) = self.click_center(cx).await.map_err(|why| {
+            ControlError::failed(format!(
+                "{}. It can't wait for the user to leave the app either: {why}.",
+                refused.message.trim_end_matches('.')
+            ))
+        })?;
+        let (core, id, p) = (self.core, self.id, self.p);
+        let bounds = cg::display_bounds(id);
+        let scale = display_scale(core, id, cx);
+        let mut params = Params::from_iter([
+            ("displayId".into(), json!(id)),
+            ("x".into(), json!((x - bounds.x) * scale)),
+            ("y".into(), json!((y - bounds.y) * scale)),
+            ("button".into(), json!(button)),
+            ("count".into(), json!(count)),
+            ("ownWindows".into(), json!(own)),
+        ]);
+        super::wire::copy_element_click_context(p, &mut params);
         Ok(Arm::Early(
             crate::control::front_queue::queue_if_blocked(
                 core,
-                connection,
+                self.connection,
                 agent_screen_model::input_queue::FrontMethod::Click,
                 &Args::new(&params),
                 Err(refused),
-                Some((super::wire::element_operation(p), named.clone())),
+                Some((super::wire::element_operation(p), self.named.clone())),
                 cx,
             )
             .await,
@@ -647,52 +695,6 @@ pub(super) fn unreachable_center(at: Center) -> &'static str {
             "another window covers its center, and the click would land there. Move that window or close it, then try again"
         }
     }
-}
-
-/// The `click` call an element action stands for, to wait in the Input
-/// Queue: at the element's center, in screenshot pixels, with its button
-/// and count. The queue keeps the window at that point and runs the click
-/// only while it is still there, so that window must be the element's
-/// own (`Center`). Err(None) for an action that is no click, Err(Some)
-/// with why the click can't reach the element.
-async fn element_click(
-    core: &Entity<Core>,
-    id: DisplayId,
-    window: WindowTarget,
-    action: &str,
-    element: &ax::Element,
-    p: &Args<'_>,
-    cx: &mut AsyncApp,
-) -> Result<Params, Option<String>> {
-    let (button, count) = match action {
-        "press" | "click" => ("left", 1),
-        "double_click" => ("left", 2),
-        "right_click" => ("right", 1),
-        _ => return Err(None),
-    };
-    let e = ax::Sendable(element.clone());
-    let bounds = cg::display_bounds(id);
-    let center = off(cx, move || ax::frame(e.get()))
-        .await
-        .map(|f| f.mid())
-        .filter(|c| bounds.contains(*c));
-    let (at, own) = element_center(element, window, center, cx).await;
-    let (Center::Window, Some((x, y))) = (at, center) else {
-        return Err(Some(unreachable_center(at).to_string()));
-    };
-    let scale = display_scale(core, id, cx);
-    let mut params = Params::new();
-    params.insert("displayId".into(), json!(id));
-    // Unrounded, so the point maps back to the element's center itself.
-    params.insert("x".into(), json!((x - bounds.x) * scale));
-    params.insert("y".into(), json!((y - bounds.y) * scale));
-    params.insert("button".into(), json!(button));
-    params.insert("count".into(), json!(count));
-    // The queue keeps the window at the point only if it is one of these,
-    // and the click goes out only to one of them (`own_windows`).
-    params.insert("ownWindows".into(), json!(own));
-    super::wire::copy_element_click_context(p, &mut params);
-    Ok(params)
 }
 
 pub(super) async fn window_on(

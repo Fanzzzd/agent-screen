@@ -4,6 +4,7 @@ mod args;
 mod computer;
 mod displays;
 mod elements;
+mod feedback;
 mod queue;
 mod schema;
 mod takeover;
@@ -63,10 +64,9 @@ async fn with_turn<F: Future<Output = Result<Output, ControlError>>>(
     work: F,
 ) -> Result<Output, ControlError> {
     let outcome = work.await;
-    if cancel.is_cancelled() {
-        return outcome;
-    }
-    if turn.turn.is_some() || (turn.purpose.is_some() && name != "place_window") {
+    if !cancel.is_cancelled()
+        && (turn.turn.is_some() || (turn.purpose.is_some() && name != "place_window"))
+    {
         let placed = match &outcome {
             Ok(Output::Object(out)) => out
                 .get("windowId")
@@ -91,6 +91,12 @@ async fn with_turn<F: Future<Output = Result<Output, ControlError>>>(
                 .await
                 .ok();
         }
+    }
+    if cancel.is_cancelled() {
+        if let Some(window) = window {
+            control.invalidate_window_trees(display, window);
+        }
+        return Err(ControlError::cancelled());
     }
     outcome
 }

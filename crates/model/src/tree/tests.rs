@@ -390,6 +390,22 @@ fn baselines_handle_truncated_to_truncated_promotion_and_invalidation() {
 }
 
 #[test]
+fn the_byte_budget_keeps_recent_trees_and_drops_an_oversized_replacement() {
+    let mut store = TreeBaselines::new();
+    let scope = Scope::default();
+    let tree = |size| TreeSnapshot::complete("x".repeat(size));
+    let half = snapshot::MAX_TREE_BYTES / 2;
+    store.record(1, 1, scope, tree(half));
+    store.record(1, 2, scope, tree(half));
+    assert!(store.get(1, 1, scope).is_some());
+    store.record(1, 3, scope, tree(1));
+    assert!(store.peek(1, 2, scope).is_none());
+    assert!(store.record(1, 1, scope, tree(half * 2 + 1)).is_some());
+    assert!(store.peek(1, 1, scope).is_none());
+    assert!(store.peek(1, 3, scope).is_some());
+}
+
+#[test]
 fn baselines_enforce_bounded_lru_eviction_by_display_window_and_scope() {
     let mut small = TreeBaselines::with_capacity(2);
     let full = Scope::default();

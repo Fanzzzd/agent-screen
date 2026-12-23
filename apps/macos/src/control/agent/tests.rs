@@ -15,6 +15,26 @@ use crate::model::{FrameRequest, Rect, shot_scale};
 use serde_json::json;
 use std::time::{Duration, Instant};
 
+#[test]
+fn reading_text_preserves_pending_input_and_popup_holds() {
+    use agent_screen_mcp::protocol::ControlMethod;
+    use agent_screen_model::popup_hold::is_next_input;
+
+    for (action, writes) in [("read_text", false), ("press", true), ("set_value", true)] {
+        let params = json!({"displayId":7,"windowId":8,"element":1,"action":action});
+        let call = super::parse_call_meta(
+            Some(ControlMethod::ElementAction),
+            params.as_object().unwrap(),
+        )
+        .unwrap();
+        let method = call.effects.unwrap();
+        assert_eq!(method.replaces_front_queue_on_start(), writes);
+        assert_eq!(is_next_input(method.display_op().unwrap()), writes);
+        assert_eq!(method.clears_shown_popups_on_ok(), writes);
+        assert_eq!(method.focuses_target_window(), writes);
+    }
+}
+
 #[cfg(test)]
 mod borrow_stopped_tests {
     use super::borrow_stopped;

@@ -249,13 +249,29 @@ pub(in crate::control::agent) async fn popup_still_open(
     let Some(at) = press_point(core, id, method, p, cx) else {
         return Ok(None);
     };
+    let pixel = if method == ControlMethod::Click && super::super::wire::click_params(p)?.real_input
+    {
+        Some(super::super::wire::point_xy(p)?)
+    } else {
+        None
+    };
+    popup_at(core, id, at, pixel, p, cx).await
+}
+
+pub(in crate::control::agent) async fn popup_at(
+    core: &Entity<Core>,
+    id: DisplayId,
+    at: (f64, f64),
+    real_pixel: Option<(f64, f64)>,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<Option<Aimed>, ControlError> {
     let mut aim = shown_aim(id, at);
-    if method == ControlMethod::Click
+    if let Some(pixel) = real_pixel
         && let Some(popup) = core.read_with(cx, |c, _| c.displays.get(id)?.reported_popup)
-        && super::super::wire::click_params(p)?.real_input
     {
         aim = popup
-            .real_click_aim(super::super::wire::point_xy(p)?, aim)
+            .real_click_aim(pixel, aim)
             .map_err(|_| {
                 ControlError::failed(format!(
                     "the screenshot and the previous click reported different pop-ups at this point on display {id}, so nothing was sent. Take a fresh screenshot and check the target before clicking again."
@@ -414,11 +430,33 @@ fn finish_menu_check(
         };
         object.insert("note".into(), json!(note));
     }
+    if m == ControlMethod::ElementAction
+        && menus.iter().any(|id| !seen.contains(id))
+        && let Ok(object) = reply
+    {
+        object.insert("menuOpened".into(), Value::Bool(true));
+    }
     if m.chooses_menu_item() {
         let closed = agent_screen_model::open_menu::closed_by(seen, &menus);
         CLOSED.with(|m| m.borrow_mut().insert(id, closed));
     }
     MENUS.with(|m| m.borrow_mut().insert(id, menus));
+}
+
+#[test]
+fn only_a_new_menu_requests_a_display_image() {
+    for (menus, opened) in [(vec![1], false), (vec![], false), (vec![1, 2], true)] {
+        let mut reply = Ok(serde_json::Map::new());
+        finish_menu_check(
+            57,
+            ControlMethod::ElementAction,
+            &[1],
+            false,
+            &mut reply,
+            menus,
+        );
+        assert_eq!(reply.unwrap().contains_key("menuOpened"), opened);
+    }
 }
 
 #[test]

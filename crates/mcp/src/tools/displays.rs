@@ -9,6 +9,7 @@ use crate::protocol::{
     UseScreenDisplayRequest,
 };
 use crate::session::Session;
+use agent_screen_model::model::DisplayKind;
 use serde_json::{Value, json};
 use std::fmt::Write as _;
 use tokio_util::sync::CancellationToken;
@@ -55,32 +56,12 @@ pub(super) async fn create_display(
             cancel,
         )
         .await?;
-    let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
-    if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
-        // Only a display made takes the orphans: after a refusal, the
-        // session's next create_display still hands them on.
-        if orphans.is_some() || has_turns {
-            control.ledger().adopted(&session.key);
-        }
-        control.ledger().made_display(
-            id,
-            agent_screen_model::model::DisplayKind::Virtual,
-            &session.key,
-            reused,
-        );
+    if (orphans.is_some() || has_turns) && reply.get("displayId").is_some_and(Value::is_u64) {
+        control.ledger().adopted(&session.key);
     }
-    let mut out = json!({
-        "display_id": reply.get("displayId"),
-        "width": reply.get("width"),
-        "height": reply.get("height"),
-        "scale": reply.get("scale"),
-        "reused": reply.get("reused")
-    });
+    let mut out = opened_display(&reply, DisplayKind::Virtual, session, control);
     if let Some(preview_url) = reply.get("preview_url").filter(|v| !v.is_null()) {
         out["preview_url"] = preview_url.clone();
-    }
-    if let Some(mode) = reply.get("autonomyMode") {
-        out["autonomyMode"] = mode.clone();
     }
     if let Some(displays) = reply.get("displays").and_then(Value::as_array) {
         out["displays"] = json!(
@@ -90,12 +71,37 @@ pub(super) async fn create_display(
                 .collect::<Vec<_>>()
         );
     }
-    if let Some(note) = reply.get("note") {
-        out["note"] = note.clone();
-    } else if orphans.is_some() {
+    if !reply.contains_key("note") && orphans.is_some() {
         out["note"] = json!(RESTARTED);
     }
     Ok(Output::Object(out))
+}
+
+fn opened_display(
+    reply: &Object,
+    kind: DisplayKind,
+    session: &Session,
+    control: &Control,
+) -> Value {
+    if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
+        let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
+        control
+            .ledger()
+            .made_display(id, kind, &session.key, reused);
+    }
+    let mut out = json!({
+        "display_id": reply.get("displayId"),
+        "width": reply.get("width"),
+        "height": reply.get("height"),
+        "scale": reply.get("scale"),
+        "reused": reply.get("reused")
+    });
+    for key in ["autonomyMode", "note"] {
+        if let Some(value) = reply.get(key) {
+            out[key] = value.clone();
+        }
+    }
+    out
 }
 
 pub(super) async fn use_display(
@@ -109,159 +115,107 @@ pub(super) async fn use_display(
             "pass either screen or screen_id, not both",
         ));
     }
-    let title = p.title.clone().unwrap_or_else(|| session.folder.clone());
-    let purpose = parse_purpose(p.purpose.as_ref().map(|v| v.0.clone()))?;
+    let title = p.title.unwrap_or_else(|| session.folder.clone());
+    let purpose = parse_purpose(p.purpose.map(|v| v.0))?;
     let expect_seconds = parse_expect_seconds(p.expect_seconds.map(|v| v.0))?;
-    if p.phone.is_some() {
+    let phone = p.phone.is_some();
+    let reply = if phone {
         if p.screen.is_some() || p.screen_id.is_some() {
             return Err(ControlError::invalid(
                 "pass phone, or screen or screen_id, not both",
             ));
         }
-        return use_phone(p, session, control, title, purpose, expect_seconds, cancel).await;
-    }
-    let reply = control
-        .call_cancellable(
-            ControlMethod::UseDisplay,
-            &UseScreenDisplayRequest {
-                session_key: session.key.clone(),
-                client: session.client.clone(),
-                title,
-                screen: p.screen,
-                screen_id: p.screen_id,
-                purpose,
-                expect_seconds,
-            },
-            cancel,
-        )
-        .await?;
-    let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
-    if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
-        control.ledger().made_display(
-            id,
-            agent_screen_model::model::DisplayKind::User,
-            &session.key,
-            reused,
-        );
-    }
-    let screens: Vec<Value> = reply
-        .get("screens")
-        .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|s| {
-                    json!({
-                        "screen_id": s.get("screenId"),
-                        "name": s.get("name"),
-                        "is_main": s.get("isMain"),
-                        "width": s.get("width"),
-                        "height": s.get("height"),
-                        "attached": s.get("attached"),
-                    })
+        control
+            .call_cancellable(
+                ControlMethod::UseDisplay,
+                &UsePhoneDisplayRequest {
+                    session_key: session.key.clone(),
+                    client: session.client.clone(),
+                    title,
+                    phone: p.phone,
+                    user_instruction: parse_user_instruction(p.user_instruction)?,
+                    reason: p.reason,
+                    timeout_seconds: p.timeout_seconds,
+                    purpose,
+                    expect_seconds,
+                },
+                cancel,
+            )
+            .await
+    } else {
+        control
+            .call_cancellable(
+                ControlMethod::UseDisplay,
+                &UseScreenDisplayRequest {
+                    session_key: session.key.clone(),
+                    client: session.client.clone(),
+                    title,
+                    screen: p.screen,
+                    screen_id: p.screen_id,
+                    purpose,
+                    expect_seconds,
+                },
+                cancel,
+            )
+            .await
+    }?;
+    let kind = if phone {
+        DisplayKind::Phone
+    } else {
+        DisplayKind::User
+    };
+    let mut out = opened_display(&reply, kind, session, control);
+    out["display_kind"] = reply
+        .get("displayKind")
+        .cloned()
+        .unwrap_or_else(|| json!(kind.as_str()));
+    out["name"] = json!(reply.get("name"));
+    if !phone {
+        out["is_main"] = json!(reply.get("isMain"));
+        out["screens"] = reply
+            .get("screens")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .map(|s| {
+                json!({
+                    "screen_id": s.get("screenId"),
+                    "name": s.get("name"),
+                    "is_main": s.get("isMain"),
+                    "width": s.get("width"),
+                    "height": s.get("height"),
+                    "attached": s.get("attached"),
                 })
-                .collect()
-        })
-        .unwrap_or_default();
-    let mut out = json!({
-        "display_id": reply.get("displayId"),
-        "display_kind": reply.get("displayKind").cloned().unwrap_or_else(|| json!("user")),
-        "name": reply.get("name"),
-        "is_main": reply.get("isMain"),
-        "width": reply.get("width"),
-        "height": reply.get("height"),
-        "scale": reply.get("scale"),
-        "reused": reply.get("reused"),
-        "screens": screens,
-    });
-    if let Some(mode) = reply.get("autonomyMode") {
-        out["autonomyMode"] = mode.clone();
+            })
+            .collect();
+        return Ok(Output::Object(out));
     }
-    if let Some(note) = reply.get("note") {
-        out["note"] = note.clone();
+    out["phone_id"] = json!(reply.get("phoneId"));
+    out["platform"] = json!(reply.get("platform"));
+    if let Some(error) = reply.get("screenshotError") {
+        out["screenshotError"] = error.clone();
     }
-    Ok(Output::Object(out))
-}
-
-/// `use_display` with phone (ADR 0033): the phone's display handle, the
-/// connected phones and a first screenshot.
-async fn use_phone(
-    p: UseDisplayParams,
-    session: &Session,
-    control: &Control,
-    title: String,
-    purpose: Option<String>,
-    expect_seconds: Option<u64>,
-    cancel: &CancellationToken,
-) -> Result<Output, ControlError> {
-    let reply = control
-        .call_cancellable(
-            ControlMethod::UseDisplay,
-            &UsePhoneDisplayRequest {
-                session_key: session.key.clone(),
-                client: session.client.clone(),
-                title,
-                phone: p.phone,
-                user_instruction: parse_user_instruction(p.user_instruction)?,
-                reason: p.reason,
-                timeout_seconds: p.timeout_seconds,
-                purpose,
-                expect_seconds,
-            },
-            cancel,
-        )
-        .await?;
-    let reused = reply.get("reused").and_then(Value::as_bool) == Some(true);
-    if let Some(id) = reply.get("displayId").and_then(Value::as_u64) {
-        control.ledger().made_display(
-            id,
-            agent_screen_model::model::DisplayKind::Phone,
-            &session.key,
-            reused,
-        );
-    }
-    let phones: Vec<Value> = reply
+    out["phones"] = reply
         .get("phones")
         .and_then(Value::as_array)
-        .map(|items| {
-            items
-                .iter()
-                .map(|p| {
-                    let mut phone = json!({
-                        "display_id": p.get("displayId"),
-                        "phone_id": p.get("phoneId"),
-                        "name": p.get("name"),
-                        "platform": p.get("platform"),
-                        "available": p.get("available"),
-                        "status": p.get("statusNote"),
-                        "attached": p.get("attached"),
-                    });
-                    // The other entry of the same iPhone (#378), when one is.
-                    if let Some(same) = p.get("samePhoneAs").filter(|v| !v.is_null()) {
-                        phone["same_phone_as"] = same.clone();
-                    }
-                    phone
-                })
-                .collect()
+        .into_iter()
+        .flatten()
+        .map(|p| {
+            let mut phone = json!({
+                "display_id": p.get("displayId"),
+                "phone_id": p.get("phoneId"),
+                "name": p.get("name"),
+                "platform": p.get("platform"),
+                "available": p.get("available"),
+                "status": p.get("statusNote"),
+                "attached": p.get("attached"),
+            });
+            if let Some(same) = p.get("samePhoneAs").filter(|v| !v.is_null()) {
+                phone["same_phone_as"] = same.clone();
+            }
+            phone
         })
-        .unwrap_or_default();
-    let mut out = json!({
-        "display_id": reply.get("displayId"),
-        "display_kind": reply.get("displayKind").cloned().unwrap_or_else(|| json!("phone")),
-        "phone_id": reply.get("phoneId"),
-        "name": reply.get("name"),
-        "platform": reply.get("platform"),
-        "width": reply.get("width"),
-        "height": reply.get("height"),
-        "scale": reply.get("scale"),
-        "reused": reply.get("reused"),
-        "phones": phones,
-    });
-    for key in ["autonomyMode", "note", "screenshotError"] {
-        if let Some(value) = reply.get(key) {
-            out[key] = value.clone();
-        }
-    }
+        .collect();
     Ok(match reply_image(&reply) {
         Some(img) => Output::ObjectWithImage(out, img),
         None => Output::Object(out),
@@ -515,10 +469,7 @@ fn end_transaction_output(
 const RESTARTED: &str = "Agent Screen quit since your last call and restarted; your earlier display ended with it, and macOS moved its windows to the user's screen. Windows of apps you launched there are strays now: list_windows with strays: true, then place_window.";
 
 /// What a call naming a display that ended when the app quit gets back.
-pub(crate) fn ended_with_app(
-    id: i64,
-    kind: agent_screen_model::model::DisplayKind,
-) -> ControlError {
+pub(crate) fn ended_with_app(id: i64, kind: DisplayKind) -> ControlError {
     ControlError::new(
         "ended",
         agent_screen_model::ended::app_quit_message(id, kind),

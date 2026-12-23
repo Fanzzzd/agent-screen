@@ -8,7 +8,9 @@ mod takeover;
 mod turns;
 
 use crate::control::{Control, Object};
+use parking_lot::Mutex;
 use serde_json::{Value, json};
+use std::sync::Arc;
 
 fn args(value: Value) -> Object {
     let Value::Object(object) = value else {
@@ -17,21 +19,27 @@ fn args(value: Value) -> Object {
     object
 }
 
-/// A fake app that answers the scripted methods in order, and `{}` to
-/// anything else (hello and the like). A scripted `Err` is the app's
-/// error reply. Keeps the scripted methods it was called with.
-fn scripted(
-    script: Vec<(&'static str, Result<Value, &'static str>)>,
-) -> (Control, std::sync::Arc<parking_lot::Mutex<Vec<String>>>) {
+fn first_text(content: &[Value]) -> &str {
+    content[0]["text"].as_str().unwrap()
+}
+
+type ScriptStep = (&'static str, Result<Value, &'static str>);
+type RecordedCalls = Arc<Mutex<Vec<(String, Value)>>>;
+
+fn methods(calls: &RecordedCalls) -> Vec<String> {
+    calls
+        .lock()
+        .iter()
+        .map(|(method, _)| method.clone())
+        .collect()
+}
+
+fn scripted(script: Vec<ScriptStep>) -> (Control, RecordedCalls) {
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-    let called = std::sync::Arc::new(parking_lot::Mutex::new(Vec::new()));
-    let script = std::sync::Arc::new(parking_lot::Mutex::new(
-        script
-            .into_iter()
-            .collect::<std::collections::VecDeque<_>>(),
-    ));
+    let called = Arc::new(Mutex::new(Vec::new()));
+    let script = Arc::new(Mutex::new(script.into_iter().peekable()));
     let seen = called.clone();
-    let link = crate::control::AppLink::InProcess(std::sync::Arc::new(move || {
+    let link = crate::control::AppLink::InProcess(Arc::new(move || {
         let (host_writes, app_reads) = tokio::io::duplex(1 << 16);
         let (mut app_writes, host_reads) = tokio::io::duplex(1 << 16);
         let (script, seen) = (script.clone(), seen.clone());
@@ -40,34 +48,35 @@ fn scripted(
             while let Ok(Some(line)) = lines.next_line().await {
                 let request: Value = serde_json::from_str(&line).unwrap();
                 let method = request["method"].as_str().unwrap().to_string();
+                seen.lock()
+                    .push((method.clone(), request["params"].clone()));
                 let next = {
-                    let mut script = script.lock();
-                    match script.front() {
-                        Some((m, _)) if *m == method => script.pop_front().map(|(_, r)| r),
-                        _ => None,
+                    let mut steps = script.lock();
+                    match steps.peek() {
+                        Some((m, _)) if *m == method => Ok(steps.next().unwrap().1),
+                        expected => Err(expected.map_or("<end of script>", |(m, _)| *m)),
                     }
                 };
+                let id = &request["id"];
                 let reply = match next {
-                    Some(Ok(result)) => {
-                        seen.lock().push(method);
-                        json!({ "id": request["id"], "result": result })
+                    Ok(Ok(result)) => json!({ "id": id, "result": result }),
+                    Ok(Err(message)) => {
+                        let error = if message.starts_with('{') {
+                            serde_json::from_str(message).unwrap()
+                        } else {
+                            let (code, message) =
+                                message.split_once('|').unwrap_or(("not_found", message));
+                            json!({ "code": code, "message": message })
+                        };
+                        json!({ "id": id, "error": error })
                     }
-                    Some(Err(message)) => {
-                        seen.lock().push(method);
-                        {
-                            // "code|message" picks the error's code; a JSON
-                            // object is the whole error.
-                            if message.starts_with('{') {
-                                let error: Value = serde_json::from_str(message).unwrap();
-                                json!({ "id": request["id"], "error": error })
-                            } else {
-                                let (code, message) =
-                                    message.split_once('|').unwrap_or(("not_found", message));
-                                json!({ "id": request["id"], "error": { "code": code, "message": message } })
-                            }
+                    Err(expected) => json!({
+                        "id": id,
+                        "error": {
+                            "code": "failed",
+                            "message": format!("unexpected control call {method} (expected {expected})")
                         }
-                    }
-                    None => json!({ "id": request["id"], "result": {} }),
+                    }),
                 };
                 app_writes
                     .write_all(format!("{reply}\n").as_bytes())
@@ -80,9 +89,13 @@ fn scripted(
             Box::new(host_writes) as crate::endpoint::Writer,
         )
     }));
-    (Control::new(link, std::sync::Arc::default()), called)
+    (Control::new(link, Arc::default()), called)
 }
 
 fn shot() -> Value {
     json!({ "data": "AAAA", "mimeType": "image/png" })
+}
+
+fn wait_output(root: Option<usize>, reply: Value) -> String {
+    super::elements::wait_output(3, 5, root, &args(reply), None).0
 }

@@ -26,6 +26,7 @@
 
 #![forbid(unsafe_code)]
 
+mod app_notes;
 mod dump;
 mod later;
 mod migration;
@@ -115,6 +116,7 @@ pub enum UpdateError {
 
 /// The app's state, in two SQLite databases opened on first use.
 pub struct Store {
+    notes: app_notes::Notes,
     instance: Part,
     machine: Part,
     /// `seal::instance_label`, the first half of each seal's domain.
@@ -169,6 +171,7 @@ impl Store {
             None => "state.sqlite3".to_string(),
         };
         Self {
+            notes: app_notes::Notes::default(),
             instance: Part::disk(Scope::Instance, dir, dir.join(name), instance),
             machine: Part::disk(Scope::Machine, dir, dir.join("machine.sqlite3"), instance),
             label: seal::instance_label(instance),
@@ -179,6 +182,7 @@ impl Store {
     /// Databases in memory, for tests.
     pub fn open_in_memory() -> Self {
         Self {
+            notes: app_notes::Notes::default(),
             instance: Part::memory(Scope::Instance),
             machine: Part::memory(Scope::Machine),
             label: "memory".into(),

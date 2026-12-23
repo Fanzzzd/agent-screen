@@ -59,6 +59,20 @@ pub(super) async fn window_state(
     if now_att != attachment_id {
         return Err(ended(handle, EndReason::Finished, true));
     }
+    if let Err(reason) = &tree
+        && want_image
+        && scope.root.is_none()
+    {
+        let mut shot =
+            super::screenshot(core, connection, handle, info, attachment_id, p, cx).await?;
+        shot["window"] = json!(format!(
+            "{} \"{}\"",
+            info.platform.display_name_en(),
+            info.name
+        ));
+        shot["treeError"] = json!(reason);
+        return Ok(shot);
+    }
     let tree = tree.map_err(ControlError::failed)?;
     let formatted = tree
         .format_snapshot(scope.root, scope.max_depth, 400)

@@ -52,13 +52,7 @@ pub(crate) fn classify_end_request<H>(
     let own_key = |key: Option<&str>| mine.is_some() && key == mine;
 
     if let Some(d) = displays.get(id) {
-        let binding = DisplayBinding {
-            id,
-            kind: d.kind,
-            lifetime: d.lifetime,
-            session: d.owner.as_ref().map(|o| o.session_key.clone()),
-            ended: d.ended,
-        };
+        let binding = DisplayBinding::capture(id, d);
         let own = own_key(binding.session.as_deref());
         if d.is_user_display() {
             if let Some(reason) = d.ended {

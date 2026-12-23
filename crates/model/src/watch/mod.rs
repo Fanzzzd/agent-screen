@@ -271,11 +271,10 @@ impl Watch {
         let any_truncation = baseline
             .as_ref()
             .map_or(Completeness::Complete, |b| b.completeness);
-        let report_baseline = baseline.clone();
         Self {
             conditions,
             baseline,
-            report_baseline,
+            report_baseline: None,
             last: None,
             quiet: 0,
             any_truncation,
@@ -289,30 +288,17 @@ impl Watch {
         let fired = match &self.baseline {
             None => {
                 self.baseline = Some(read.clone());
-                self.report_baseline = Some(read.clone());
                 Vec::new()
             }
             Some(before) => {
                 let fired = check_snapshots(&self.conditions, before, &read);
                 if fired.is_empty() && before.is_truncated() {
+                    let expanded = read.overlay_prior(before);
                     if read.is_complete() {
-                        let report = self
-                            .report_baseline
-                            .as_ref()
-                            .map_or_else(|| read.clone(), |prior| read.overlay_prior(prior));
+                        self.report_baseline = Some(expanded);
                         self.baseline = Some(read.clone());
-                        self.report_baseline = Some(report);
                     } else {
-                        // Record first-seen lines for newly visited IDs across
-                        // intermediate partial reads while keeping existing
-                        // first-seen lines intact.
-                        let expanded = read.overlay_prior(before);
-                        let report = self
-                            .report_baseline
-                            .as_ref()
-                            .map_or_else(|| expanded.clone(), |prior| read.overlay_prior(prior));
                         self.baseline = Some(expanded);
-                        self.report_baseline = Some(report);
                     }
                 }
                 fired
@@ -348,7 +334,10 @@ impl Watch {
     /// baseline is truncated, while preserving observable edits across
     /// truncated-to-complete promotion.
     pub fn changes(&self) -> Option<String> {
-        self.report_baseline.as_ref()?.diff(self.last.as_ref()?)
+        self.report_baseline
+            .as_ref()
+            .or(self.baseline.as_ref())?
+            .diff(self.last.as_ref()?)
     }
 
     /// Whether a complete baseline has no element `disappears` matches, so

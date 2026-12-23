@@ -195,8 +195,8 @@ fn build_linux_launch_reply(
     out.insert("outcome".into(), json!(outcome.as_str()));
     if let Some(ref b) = bundle_id {
         out.insert("bundleId".into(), json!(b));
-        if let Some(note) = crate::state::reply_app_note(Some(b)) {
-            out.insert("appNote".into(), note);
+        if let Some(note) = crate::state::store().app_note(b) {
+            out.insert("appNote".into(), note.to_json());
         }
     }
     let scale = display.shot_scale();
@@ -281,8 +281,8 @@ pub(crate) fn place_window(
     out.insert("title".into(), json!(updated.title));
     out.insert("bundleId".into(), json!(updated.app_id));
     out.insert("window".into(), window_to_json(&updated, None, scale));
-    if let Some(note) = crate::state::reply_app_note(Some(&updated.app_id)) {
-        out.insert("appNote".into(), note);
+    if let Some(note) = crate::state::store().app_note(&updated.app_id) {
+        out.insert("appNote".into(), note.to_json());
     }
     Ok(out)
 }
@@ -315,9 +315,52 @@ pub(crate) async fn window_state(
         .into_iter()
         .find(|w| w.id == window_id)
         .with_context(|| format!("window {window_id} not found on display {}", display.id))?;
-    let (reply, shown) =
-        window_state_for_window(display.clone(), window, root, max_depth, want_image).await?;
-    shown.record(&display, window_id);
+    let read = window_state_for_window(&display, &window, root, max_depth).await;
+    let mut reply = Map::new();
+    if want_image && (read.is_ok() || root.is_none()) {
+        let cap = display.capture.clone();
+        let rect = window.rect;
+        if let Ok(Ok(img)) = tokio::task::spawn_blocking(move || {
+            let frame = cap.capture_now()?;
+            let x1 = u32::try_from(rect.0.max(0)).unwrap_or(0);
+            let y1 = u32::try_from(rect.1.max(0)).unwrap_or(0);
+            let x2 = x1.saturating_add(u32::try_from(rect.2.max(1)).unwrap_or(frame.width));
+            let y2 = y1.saturating_add(u32::try_from(rect.3.max(1)).unwrap_or(frame.height));
+            capture::encode_crop_png(&frame, x1, y1, x2, y2)
+        })
+        .await
+        {
+            reply.insert("data".into(), json!(img.data_base64));
+            reply.insert("mimeType".into(), json!(img.mime_type));
+        }
+    }
+    match read {
+        Ok((state, shown)) => {
+            shown.record(&display, window_id);
+            reply.extend(state);
+        }
+        Err(error)
+            if window.visible && root.is_none() && (!want_image || reply.contains_key("data")) =>
+        {
+            let disp = display.clone();
+            let current = tokio::task::spawn_blocking(move || disp.windows()).await??;
+            if display.is_closing() || !current.contains(&window) {
+                return Err(error);
+            }
+            reply.insert(
+                "window".into(),
+                window_to_json(&window, None, display.shot_scale()),
+            );
+            reply.insert(
+                "treeError".into(),
+                json!("the window did not answer AT-SPI2"),
+            );
+        }
+        Err(error) => return Err(error),
+    }
+    if let Some(note) = crate::state::store().app_note(&window.app_id) {
+        reply.insert("appNote".into(), note.to_json());
+    }
     Ok(reply)
 }
 
@@ -340,11 +383,10 @@ impl Shown {
 
 /// Snapshot a pre-fetched `SwayWindow` without blocking the async worker on Sway IPC.
 async fn window_state_for_window(
-    display: Arc<LinuxDisplay>,
-    window: SwayWindow,
+    display: &LinuxDisplay,
+    window: &SwayWindow,
     root: Option<usize>,
     max_depth: Option<usize>,
-    want_image: bool,
 ) -> Result<(Map<String, Value>, Shown)> {
     let window_id = window.id;
 
@@ -363,7 +405,7 @@ async fn window_state_for_window(
     let epoch = display.elements.numbers(window_id, |nums| nums.epoch());
     let snap = atspi::snapshot_window(
         &display.display_env().atspi_address,
-        &window,
+        window,
         root_ref.as_ref(),
         max_depth,
         display.shot_scale(),
@@ -391,27 +433,6 @@ async fn window_state_for_window(
         out.insert("truncationReasons".into(), json!(reasons));
     }
     out.insert("depthLimited".into(), json!(snap.depth_limited));
-    if let Some(note) = crate::state::reply_app_note(Some(&window.app_id)) {
-        out.insert("appNote".into(), note);
-    }
-
-    if want_image {
-        let cap = display.capture.clone();
-        let rect = window.rect;
-        if let Ok(Ok(img)) = tokio::task::spawn_blocking(move || {
-            let frame = cap.capture_now()?;
-            let x1 = u32::try_from(rect.0.max(0)).unwrap_or(0);
-            let y1 = u32::try_from(rect.1.max(0)).unwrap_or(0);
-            let x2 = x1.saturating_add(u32::try_from(rect.2.max(1)).unwrap_or(frame.width));
-            let y2 = y1.saturating_add(u32::try_from(rect.3.max(1)).unwrap_or(frame.height));
-            capture::encode_crop_png(&frame, x1, y1, x2, y2)
-        })
-        .await
-        {
-            out.insert("data".into(), json!(img.data_base64));
-            out.insert("mimeType".into(), json!(img.mime_type));
-        }
-    }
 
     let entries = assigned
         .into_iter()
@@ -422,7 +443,7 @@ async fn window_state_for_window(
         out,
         Shown {
             epoch,
-            title: window.title,
+            title: window.title.clone(),
             entries,
         },
     ))
@@ -602,7 +623,7 @@ pub(crate) async fn wait_for_change(
         let Some(read_res) = race_until(
             &cancel,
             tokio_deadline,
-            window_state_for_window(display.clone(), window, root, max_depth, false),
+            window_state_for_window(&display, &window, root, max_depth),
         )
         .await
         else {

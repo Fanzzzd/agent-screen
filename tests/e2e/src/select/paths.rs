@@ -20,7 +20,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/logger/**", &[]),
     ("apps/macos/src/num.rs", &[]),
     ("apps/macos/src/state.rs", &[Settings, Autonomy, Displays]),
-    ("apps/macos/src/app_notes.rs", &[Settings, Elements]),
+    ("crates/store/src/app_notes.rs", &[Settings, Elements]),
     ("apps/macos/src/control/app_notes.rs", &[Settings, Elements]),
     ("apps/macos/src/mac/keychain.rs", &[Settings, Autonomy]),
     (

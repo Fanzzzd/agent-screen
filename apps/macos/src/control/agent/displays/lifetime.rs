@@ -59,7 +59,7 @@ pub(in crate::control) fn display(
 }
 
 /// A live display the user isn't operating.
-fn acting_display(
+pub(in crate::control::agent) fn acting_display(
     core: &Entity<Core>,
     p: &Args<'_>,
     cx: &mut AsyncApp,

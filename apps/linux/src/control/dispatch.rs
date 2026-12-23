@@ -591,18 +591,19 @@ async fn handle_window_and_element(
 }
 
 fn handle_app_notes(method: ControlMethod, args: &Args<'_>) -> Reply {
+    let store = crate::state::store();
     match method {
         ControlMethod::AppNotesGet => {
             if let Some(bundle) = args.opt_str("bundleId") {
                 let bundle =
                     notes::bundle_id(bundle).map_err(|e| ControlError::invalid(e.to_string()))?;
-                let found = crate::state::get_app_note(&bundle);
+                let found = store.app_note(&bundle);
                 Ok(obj(match found {
                     Some(n) => n.to_json(),
                     None => json!({ "bundleId": bundle, "note": Value::Null }),
                 }))
             } else {
-                let all = crate::state::all_app_notes();
+                let all = store.app_notes();
                 let items: Vec<Value> = all.list().into_iter().map(|n| n.to_json()).collect();
                 Ok(obj(json!({ "notes": items })))
             }
@@ -612,33 +613,20 @@ fn handle_app_notes(method: ControlMethod, args: &Args<'_>) -> Reply {
                 .map_err(|e| ControlError::invalid(e.to_string()))?;
             let note_text = args.req_str("note")?;
             let append = args.opt_bool("append").unwrap_or(false);
-            let updated = crate::state::change_app_notes(|all| {
-                if append {
-                    all.append(&bundle, note_text).map(|(n, _)| n)
-                } else {
-                    all.set(&bundle, note_text)
-                }
-            })
-            .map_err(|e| ControlError::invalid(e.to_string()))?;
+            let (updated, _) = store
+                .write_app_note(&bundle, note_text, append)
+                .map_err(|e| ControlError::invalid(e.to_string()))?;
             Ok(obj(updated.to_json()))
         }
         ControlMethod::AppNotesDelete => {
             let bundle = notes::bundle_id(args.req_str("bundleId")?)
                 .map_err(|e| ControlError::invalid(e.to_string()))?;
             let reset = args.opt_bool("resetDefaults").unwrap_or(false);
-            let changed = crate::state::change_app_notes(|all| {
-                if reset {
-                    Ok(all.reset(&bundle))
-                } else {
-                    Ok(all.delete(&bundle))
-                }
-            })
-            .map_err(|e| ControlError::invalid(e.to_string()))?;
-            let now = crate::state::get_app_note(&bundle).map(|n| n.to_json());
+            let (changed, now) = store.remove_app_note(&bundle, reset);
             Ok(obj(json!({
                 "bundleId": bundle,
                 "changed": changed,
-                "now": now,
+                "now": now.map(|note| note.to_json()),
             })))
         }
         _ => Err(ControlError::invalid("unexpected app_notes method")),

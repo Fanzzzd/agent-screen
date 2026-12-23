@@ -155,15 +155,17 @@ fn test() -> Result<()> {
         quiet.first_text(),
     );
 
-    // The default stays the whole state.
     let default = client.tool(
         "act_on_element",
         at(json!({ "element": seven, "action": "press" })),
     )?;
     check(
-        "a press without result returns the whole window state",
-        default.first_text().contains("elements.") && default.first_text().len() * 2 > full_len,
-        format!("{} bytes", default.first_text().len()),
+        "a press returns a window image and just the changed calculator rows",
+        !default.is_error
+            && has_image(&default)
+            && default.first_text().contains("~ ")
+            && default.first_text().len() * 2 < full_len,
+        default.first_text(),
     );
 
     // end_display names the window left for review (#283).

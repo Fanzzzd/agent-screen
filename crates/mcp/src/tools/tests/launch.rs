@@ -2,7 +2,7 @@
 //! outcomes, structured metadata propagation, and legacy wire compatibility.
 
 use super::super::windows::launch_output;
-use super::{args, scripted};
+use super::{args, methods, scripted};
 use crate::session::Session;
 use crate::tools::{Output, run};
 use serde_json::json;
@@ -207,7 +207,7 @@ async fn launch_app_tool_round_trip_preserves_wire_fields_and_typed_outcome() {
     let Output::Object(out) = result else {
         panic!("launch_app returns a JSON object");
     };
-    assert_eq!(called.lock().as_slice(), ["launchApp"]);
+    assert_eq!(methods(&called), ["launchApp"]);
     assert_eq!(out["outcome"], "user_intervened");
     assert_eq!(out["intervention"], "display_takeover");
     assert_eq!(out["launch_id"], 42);
