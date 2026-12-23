@@ -1,0 +1,71 @@
+name: Package desktop app
+
+on:
+  workflow_call:
+    inputs:
+      platform:
+        required: true
+        type: string
+      commit:
+        required: true
+        type: string
+      ref:
+        required: true
+        type: string
+      version:
+        required: true
+        type: string
+      publish:
+        required: true
+        type: boolean
+
+permissions:
+  contents: read
+
+jobs:
+  package:
+    permissions:
+      contents: read
+      id-token: write
+      attestations: write
+    runs-on: ${{ inputs.platform == 'linux' && 'ubuntu-22.04' || 'windows-latest' }}
+    timeout-minutes: 60
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          ref: ${{ inputs.ref }}
+      - name: Check the selected commit and toolchain
+        shell: bash
+        env:
+          COMMIT: ${{ inputs.commit }}
+        run: |
+          test "$(git rev-parse HEAD)" = "$COMMIT"
+          rustup show active-toolchain
+      - name: Build and verify the x86_64 Linux packages
+        if: inputs.platform == 'linux'
+        env:
+          VERSION: ${{ inputs.version }}
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends \
+            dpkg-dev libfontconfig1-dev libvulkan-dev libwayland-dev libxcb1-dev \
+            libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config
+          apps/linux/scripts/package.sh "$VERSION"
+      - name: Build and verify the x86_64 Windows Preview
+        if: inputs.platform == 'windows'
+        shell: pwsh
+        env:
+          VERSION: ${{ inputs.version }}
+        run: ./apps/windows/scripts/package-beta.ps1 -Version $env:VERSION
+      - name: Attest the packages and checksums
+        if: inputs.publish
+        uses: actions/attest-build-provenance@4d101475d8b20a2381f78447822ac1eab6504dd8 # v4.2.2
+        with:
+          subject-path: dist/AgentScreen-*
+      - uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: desktop-${{ inputs.platform }}
+          path: dist/AgentScreen-*
+          compression-level: 0
+          if-no-files-found: error

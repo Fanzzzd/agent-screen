@@ -322,7 +322,7 @@ impl NotificationsService {
         (
             "agent-screen".to_string(),
             "Agent Screen".to_string(),
-            env!("CARGO_PKG_VERSION").to_string(),
+            agent_screen_mcp::diagnostics::release_version(env!("CARGO_PKG_VERSION")),
             "1.2".to_string(),
         )
     }

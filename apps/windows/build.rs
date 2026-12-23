@@ -3,6 +3,18 @@ use image::{ExtendedColorType, imageops::FilterType};
 use std::path::PathBuf;
 
 fn main() -> Result<(), Box<dyn std::error::Error>> {
+    println!("cargo:rerun-if-env-changed=AGENTSCREEN_VERSION");
+    let version = std::env::var("AGENTSCREEN_VERSION")
+        .ok()
+        .filter(|s| !s.is_empty())
+        .unwrap_or_else(|| env!("CARGO_PKG_VERSION").into());
+    if !version
+        .bytes()
+        .all(|c| c.is_ascii_alphanumeric() || b".-+".contains(&c))
+    {
+        return Err("invalid AGENTSCREEN_VERSION".into());
+    }
+    println!("cargo:rustc-env=AGENTSCREEN_BUILD_VERSION={version}");
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("windows") {
         return Ok(());
     }
@@ -20,14 +32,16 @@ fn main() -> Result<(), Box<dyn std::error::Error>> {
         })
         .collect::<Result<Vec<_>, _>>()?;
     IcoEncoder::new(fs_err::File::create(&icon)?).encode_images(&frames)?;
-    let version = env!("CARGO_PKG_VERSION");
-    let numeric = [
-        env!("CARGO_PKG_VERSION_MAJOR"),
-        env!("CARGO_PKG_VERSION_MINOR"),
-        env!("CARGO_PKG_VERSION_PATCH"),
-        "0",
-    ]
-    .join(",");
+    // VERSIONINFO has four 16-bit fields. The string entries retain the full nightly suffix.
+    let base = version.split(['-', '+']).next().ok_or("missing version")?;
+    let parts = base
+        .split('.')
+        .map(str::parse::<u16>)
+        .collect::<Result<Vec<_>, _>>()?;
+    let [major, minor, patch] = parts.as_slice() else {
+        return Err("expected major.minor.patch".into());
+    };
+    let numeric = format!("{major},{minor},{patch},0");
     let rc = output.join("app.rc");
     let path = icon.to_string_lossy().replace('\\', "/");
     fs_err::write(

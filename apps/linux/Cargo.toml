@@ -1,6 +1,6 @@
 [package]
 name = "agent-screen-linux"
-version = "0.1.0"
+version = "0.1.61"
 edition.workspace = true
 license.workspace = true
 publish = false

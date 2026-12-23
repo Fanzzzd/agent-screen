@@ -3,7 +3,7 @@
 # (ADR 0012, Promotion). The release commit passes when some `nightly-build/*`
 # tag points at a commit that differs from it only in what knope's release
 # pull request writes, and that nightly was published long enough ago:
-#   - `version = "..."` lines of apps/macos/Cargo.toml, crates/*/Cargo.toml
+#   - `version = "..."` lines of the desktop apps' Cargo.toml, crates/*/Cargo.toml
 #     and Cargo.lock that move apps/macos/Cargo.toml's version from the
 #     nightly's to the release's
 #   - CHANGELOG.md and .changeset/
@@ -27,6 +27,7 @@ if [[ "${1:-}" == --skip-soak ]]; then
   shift
 fi
 target="$(git rev-parse "${1:-HEAD}^{commit}")"
+"$(dirname "$0")/check-packagers.sh" "$target"
 soak="${SOAK_SECONDS:-7200}"
 now="${NOW:-$(date +%s)}"
 
@@ -35,16 +36,14 @@ out() {
   if [[ -n "${GITHUB_OUTPUT:-}" ]]; then echo "$1" >> "$GITHUB_OUTPUT"; fi
 }
 
-# The files a release pull request may change, as pathspecs.
-release_paths=(
+version_paths=(
   apps/macos/Cargo.toml
+  apps/linux/Cargo.toml
+  apps/windows/Cargo.toml
   ':(glob)crates/*/Cargo.toml'
   Cargo.lock
-  CHANGELOG.md
-  .changeset
 )
-# Of those, the files where only version lines may change.
-version_paths=(apps/macos/Cargo.toml ':(glob)crates/*/Cargo.toml' Cargo.lock)
+release_paths=("${version_paths[@]}" CHANGELOG.md .changeset)
 
 # Whether <commit> differs from the target only as a release does: 0 when
 # it does, 1 when it doesn't, 2 when git or the filter failed, which the

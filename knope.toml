@@ -6,9 +6,15 @@
 [package]
 versioned_files = [
   "apps/macos/Cargo.toml",
+  "apps/linux/Cargo.toml",
+  "apps/windows/Cargo.toml",
+  "crates/ui/Cargo.toml",
   "crates/mcp/Cargo.toml",
   "crates/model/Cargo.toml",
   { path = "Cargo.lock", dependency = "agent-screen" },
+  { path = "Cargo.lock", dependency = "agent-screen-linux" },
+  { path = "Cargo.lock", dependency = "agent-screen-windows" },
+  { path = "Cargo.lock", dependency = "agent-screen-ui" },
   { path = "Cargo.lock", dependency = "agent-screen-mcp" },
   { path = "Cargo.lock", dependency = "agent-screen-model" },
 ]
@@ -52,7 +58,7 @@ base = "main"
 template = "chore(release): Agent Screen $version"
 
 [workflows.steps.body]
-template = "Merging this releases Agent Screen $version: a signed DMG on GitHub and the Homebrew cask.\n\n$changelog"
+template = "Merging this releases Agent Screen $version: the signed macOS DMG, Homebrew cask, Windows Preview zip and Linux packages.\n\n$changelog"
 
 [[workflows]]
 name = "release"
