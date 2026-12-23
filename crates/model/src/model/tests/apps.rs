@@ -224,23 +224,47 @@ fn a_window_made_since_the_look_asks_for_another_look() {
     assert_eq!(d.starter_of(5), Some(8));
 }
 
+/// The app of window 1, which went from display 7 to 8.
+fn going_to_8() -> AppHandOn {
+    let mut d = launched_on_7(&[]);
+    let moved = d.move_between(7, 8, launched(1), true).unwrap();
+    d.placed(&moved);
+    d.app_to_hand_on(8, launched(1)).unwrap()
+}
+
 /// Display 7 claimed window 2 for a move onto it, and the window list still
 /// has it on the user's screen.
 #[test]
 fn a_window_on_its_way_to_the_first_display_keeps_the_app() {
-    let mut d = launched_on_7(&[2]);
-    let moved = d.move_between(7, 8, launched(1), true).unwrap();
-    d.placed(&moved);
-    let on = d.app_to_hand_on(8, launched(1)).unwrap();
-    let coming = |window, at, claimed| on.is_coming(window, at, claimed);
-    assert!(coming(launched(2), DisplayRole::User, Some(7)));
-    assert!(!coming(launched(2), DisplayRole::User, None), "left there");
-    assert!(!coming(launched(2), DisplayRole::User, Some(8)));
-    assert!(!coming(launched(2), DisplayRole::Agent, Some(7)));
-    assert!(!coming(launched(1), DisplayRole::User, Some(7)), "it moved");
+    let on = going_to_8();
+    let has = |window, at, claimed| on.still_has(|| vec![(window, at)], |_| claimed);
+    assert!(has(launched(2), At::Users, Some(7)));
+    assert!(!has(launched(2), At::Users, None), "left there");
+    assert!(!has(launched(2), At::Users, Some(8)));
+    assert!(!has(launched(2), At::Elsewhere, Some(7)));
+    assert!(has(launched(2), At::From, None), "opened there");
+    assert!(!has(launched(1), At::Users, Some(7)), "it moved");
     let other_app = WindowTarget {
         pid: 6,
         window_id: 2,
     };
-    assert!(!coming(other_app, DisplayRole::User, Some(7)));
+    assert!(!has(other_app, At::Users, Some(7)));
+    assert!(!has(other_app, At::From, Some(7)));
+}
+
+/// Display 7 claimed window 2, which lands there during the look, before or
+/// after any read of the window list.
+#[test]
+fn a_window_that_lands_during_the_look_keeps_the_app() {
+    let on = going_to_8();
+    for before in [0, 1, 2] {
+        let mut reads = 0;
+        let list = || {
+            reads += 1;
+            let at = if reads <= before { At::Users } else { At::From };
+            vec![(launched(1), At::Elsewhere), (launched(2), at)]
+        };
+        let claimed = |w| (w == 2).then_some(7);
+        assert!(on.still_has(list, claimed), "landed after read {before}");
+    }
 }

@@ -299,10 +299,14 @@ pub(crate) fn counts(displays: &[DisplayId]) -> HashMap<DisplayId, usize> {
 /// Windows on a display, with display-relative bounds, resolved through
 /// `effective_agent_display` and `RECORDED_OWNERS` (ADR 0018).
 pub(crate) fn on_display(display: DisplayId) -> Vec<Window> {
-    let windows = all();
+    on_display_in(display, &all())
+}
+
+/// `on_display`, by a window list (`all`) the caller read.
+pub(crate) fn on_display_in(display: DisplayId, windows: &[Window]) -> Vec<Window> {
     let online = online_display_areas();
     let owners = recorded_owners_snapshot();
-    let on = filter_on_display(display, &windows, &online, &owners);
+    let on = filter_on_display(display, windows, &online, &owners);
     note_seen(display, &on);
     on
 }

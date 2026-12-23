@@ -6,7 +6,7 @@ use super::workers::{self, Lease};
 use super::{acted_recently, end_cold_start, others_acted_recently, seen, user_acted_recently};
 use crate::mac::{ax, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use agent_screen_model::new_window::asked::{Asked, Turn};
+use agent_screen_model::new_window::asked::{Asked, Turn, Undescribed};
 use agent_screen_model::new_window::caught::{Caught, LOOK_EVERY, Settled, Waited};
 use agent_screen_model::new_window::made::Made;
 use agent_screen_model::new_window::{Owner, Seen};
@@ -55,25 +55,6 @@ pub(crate) struct Catch {
 // is `Sync`: its fields are atomics, mutexes and values nothing changes.
 unsafe impl Send for Catch {}
 
-/// A window an app made without describing it yet.
-#[derive(Clone, Copy)]
-pub(crate) enum Undescribed {
-    /// The app gave the window's number.
-    Numbered(u32),
-    /// The app gave not even that.
-    Unnumbered,
-}
-
-impl Undescribed {
-    /// The window's number, if the app gave one.
-    pub(crate) fn window_id(self) -> Option<u32> {
-        match self {
-            Self::Numbered(id) => Some(id),
-            Self::Unnumbered => None,
-        }
-    }
-}
-
 /// Thread-safe authorization predicate evaluated on the catch worker thread
 /// immediately before moving a newly created window (or before an AeroSpace
 /// follower moves it).
@@ -99,10 +80,6 @@ struct Target {
     asked: Arc<Mutex<Asked>>,
     /// The last window taken.
     taken: Mutex<Option<u32>>,
-    /// The first window the app made that it couldn't describe as it
-    /// showed, as a busy app does (#270), by its number where the app
-    /// gave even that: the launch's watch decides it.
-    undescribed: Mutex<Option<Undescribed>>,
     /// The threads that look at a pop-up again or follow a window for this
     /// catch, joined before `Catch::stop` returns (#413).
     threads: Mutex<Vec<std::thread::JoinHandle<()>>>,
@@ -257,7 +234,6 @@ impl Catch {
                     made: Mutex::new(Made::default()),
                     asked: Arc::new(Mutex::new(Asked::new(limit))),
                     taken: Mutex::new(None),
-                    undescribed: Mutex::new(None),
                     threads: Mutex::new(Vec::new()),
                     document,
                     kept: AtomicBool::new(kept),
@@ -336,10 +312,10 @@ impl Catch {
         self.target.pid
     }
 
-    /// The first window the app made that it couldn't describe as it
-    /// showed, which a launch's catch would have taken.
+    /// The window a launch's catch would have taken, had the app described
+    /// it as it showed: the launch's watch decides it.
     pub(crate) fn undescribed(&self) -> Option<Undescribed> {
-        *self.target.undescribed.lock()
+        self.target.asked.lock().undescribed()
     }
 
     /// The window id of the last window taken, if any.
@@ -438,21 +414,13 @@ unsafe fn tear_down(observer: usize, target: &Arc<Target>) {
 }
 
 fn note_undescribed(target: &Target, window: &AXUIElement) {
-    let mut undescribed = target.undescribed.lock();
-    let mut asked = target.asked.lock();
-    if undescribed.is_none() {
-        let (keeps, _) = agent_screen_model::launch::keep_undescribed(
-            target.kept.load(Ordering::Relaxed),
-            target.home.is_some(),
-            target.document.is_some(),
-            asked.free(),
-        );
-        if keeps {
-            *undescribed =
-                Some(ax::window_id(window).map_or(Undescribed::Unnumbered, Undescribed::Numbered));
-            let window = asked.enter();
-            asked.take(window);
-        }
+    if agent_screen_model::launch::keep_undescribed(
+        target.kept.load(Ordering::Relaxed),
+        target.home.is_some(),
+        target.document.is_some(),
+    ) {
+        let window = ax::window_id(window).map_or(Undescribed::Unnumbered, Undescribed::Numbered);
+        target.asked.lock().enter_undescribed(window);
     }
 }
 

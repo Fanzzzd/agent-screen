@@ -6,12 +6,13 @@ use crate::core::Core;
 use crate::mac::catch::{Authority, Catch, Hold};
 use crate::mac::{app, cg, claims, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use agent_screen_model::model::{Found, HandOn};
+use agent_screen_model::model::{AppHandOn, At, Found, HandOn};
 use agent_screen_model::new_window::made::Made;
 use agent_screen_model::placement::{Holder, NamedApp};
 use gpui::{AsyncApp, Context, Entity};
 use objc2::MainThreadMarker;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::time::{Duration, Instant};
 
 /// Windows of the agent's apps left on the user's screen because both the
@@ -191,6 +192,40 @@ async fn windows_settled(
     }
 }
 
+/// Whether `on.from` still has a window of the app: there, on its way
+/// there, or off screen. `not_its` are windows that went to the user or
+/// another session. Blocking.
+fn holds_some(on: &AppHandOn, not_its: &HashSet<u32>) -> bool {
+    let mut shown = HashSet::new();
+    let list = || {
+        let all = windows::all();
+        shown = windows::on_display_in(on.from, &all)
+            .iter()
+            .map(|w| w.target.window_id)
+            .collect();
+        all.iter()
+            .filter(|w| w.target.pid == on.target.pid)
+            .map(|w| {
+                let window = w.target.window_id;
+                let at = if shown.contains(&window) {
+                    At::From
+                } else if !not_its.contains(&window)
+                    && windows::display_role(w) == crate::model::DisplayRole::User
+                {
+                    At::Users
+                } else {
+                    At::Elsewhere
+                };
+                (w.target, at)
+            })
+            .collect()
+    };
+    on.still_has(list, claims::display_of)
+        || windows::held_off_screen(on.from, &on.recorded, &shown, not_its)
+            .iter()
+            .any(|(w, _)| w.target.pid == on.target.pid && w.target != on.target)
+}
+
 /// `place_window` put the window `target` on display `to`, or failed with
 /// it there (`landed`): when another display of the session started its app
 /// and has no window of it left, `to` started it from now on, with its
@@ -213,34 +248,14 @@ pub(in crate::control::agent) async fn app_followed(
         let found = core.read_with(cx, |c, _| {
             let on = c.displays.app_to_hand_on(to, target)?;
             let d = c.displays.get(on.from)?;
-            let not_its: std::collections::HashSet<u32> =
-                d.returned.iter().chain(&d.given).copied().collect();
+            let not_its: HashSet<u32> = d.returned.iter().chain(&d.given).copied().collect();
             Some((on, not_its, made(c)))
         });
         let Some((on, not_its, made_before)) = found else {
             return;
         };
-        let (from, recorded, coming) = (on.from, on.recorded.clone(), on.clone());
-        let holds_some = off(cx, move || {
-            let shown = windows::on_display(from);
-            let ids = shown.iter().map(|w| w.target.window_id).collect();
-            let away = windows::held_off_screen(from, &recorded, &ids, &not_its);
-            shown
-                .iter()
-                .chain(away.iter().map(|(w, _)| w))
-                .any(|w| w.target.pid == pid && w.target != target)
-                || windows::all().iter().any(|w| {
-                    let window = w.target.window_id;
-                    w.target.pid == pid
-                        && !not_its.contains(&window)
-                        && coming.is_coming(
-                            w.target,
-                            windows::display_role(w),
-                            claims::display_of(window),
-                        )
-                })
-        })
-        .await;
+        let (from, looked) = (on.from, on.clone());
+        let holds_some = off(cx, move || holds_some(&looked, &not_its)).await;
         let done = core.update(cx, |c, cx| {
             // What the user made in the app goes with it.
             sync_user_made(c, from);
@@ -265,7 +280,7 @@ pub(in crate::control::agent) async fn app_followed(
 }
 
 /// What goes on with an app the model just handed on.
-fn followed(c: &mut Core, on: &agent_screen_model::model::AppHandOn, cx: &mut Context<Core>) {
+fn followed(c: &mut Core, on: &AppHandOn, cx: &mut Context<Core>) {
     let (from, to, pid) = (on.from, on.to, on.target.pid);
     crate::mac::catch::hand_on_cold_start(from, to, pid);
     c.hand_on_cold_starts(pid, (from, on.from_lifetime), (to, on.to_lifetime));
@@ -350,7 +365,7 @@ pub(in crate::control::agent) async fn strays(
         }
         // The session's own records count as its strays once off its
         // displays; another session's records don't (ADR 0016).
-        let recorded: std::collections::HashSet<u32> = c
+        let recorded: HashSet<u32> = c
             .displays
             .list
             .iter()
@@ -467,10 +482,7 @@ impl Holders {
 
 /// The windows of the display's apps that are the user's: made by them,
 /// taken back, or left with them undecided.
-pub(in crate::control::agent) fn users_windows(
-    c: &mut Core,
-    id: DisplayId,
-) -> std::collections::HashSet<u32> {
+pub(in crate::control::agent) fn users_windows(c: &mut Core, id: DisplayId) -> HashSet<u32> {
     sync_user_made(c, id);
     let undecided = c.kept_catches.on(id).flat_map(Catch::undecided);
     let left = c
@@ -478,7 +490,7 @@ pub(in crate::control::agent) fn users_windows(
         .iter()
         .filter(|(display, _)| *display == id)
         .map(|(_, w)| *w);
-    let mut theirs: std::collections::HashSet<u32> = undecided.chain(left).collect();
+    let mut theirs: HashSet<u32> = undecided.chain(left).collect();
     if let Some(d) = c.displays.get(id) {
         theirs.extend(d.user_made.iter().chain(&d.returned).copied());
     }

@@ -24,7 +24,7 @@ pub(crate) use presence::physically_occupied_displays;
 pub(crate) use presence::{
     LeftWhen, already_left, any_still_shows, counts, counts_and_physical, departure,
     filter_on_display, forget_seen, has_record_serial, held_off_screen, hosted_panels_on,
-    menus_after_input, menus_on, on_display, on_user_display, online_display_areas,
+    menus_after_input, menus_on, on_display, on_display_in, on_user_display, online_display_areas,
     physical_display_of, physically_on_display, presence, record_serials_handle, recorded_owner,
     recorded_owners_handle, recorded_owners_snapshot, seen_on, space_eligible_handle,
     space_eligible_owner, window_presence,

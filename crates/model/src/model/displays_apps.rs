@@ -3,7 +3,7 @@
 //! started it (#702). `Displays::end` hands on the apps of a display that
 //! ended.
 
-use super::{Display, DisplayId, DisplayRole, Displays, SessionDisplaysMap, WindowTarget};
+use super::{Display, DisplayId, Displays, SessionDisplaysMap, WindowId, WindowTarget};
 #[cfg(not(test))]
 use crate::prelude::*;
 
@@ -54,20 +54,37 @@ pub enum HandOn {
 }
 
 impl AppHandOn {
-    /// Whether `window`, off `from` at a display of role `at`, is on its
-    /// way there: a window is claimed for its display before it moves onto
-    /// it, and `claimed` is the display it is claimed for.
-    pub fn is_coming(
+    /// Whether `from` still has a window of the app, or one is on its way
+    /// there: a window is claimed for its display before it moves onto it,
+    /// and `claimed` is the display it is claimed for. Takes a single `list`
+    /// of windows, read before the claims: one that lands between two lists
+    /// would be on its way in neither, nor on `from`.
+    pub fn still_has(
         &self,
-        window: WindowTarget,
-        at: DisplayRole,
-        claimed: Option<DisplayId>,
+        list: impl FnOnce() -> Vec<(WindowTarget, At)>,
+        claimed: impl Fn(WindowId) -> Option<DisplayId>,
     ) -> bool {
-        window.pid == self.target.pid
-            && window != self.target
-            && at == DisplayRole::User
-            && claimed == Some(self.from)
+        list().into_iter().any(|(window, at)| {
+            window.pid == self.target.pid
+                && window != self.target
+                && match at {
+                    At::From => true,
+                    At::Users => claimed(window.window_id) == Some(self.from),
+                    At::Elsewhere => false,
+                }
+        })
     }
+}
+
+/// Where a window list has a window, for `AppHandOn::still_has`.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum At {
+    /// On `AppHandOn::from`.
+    From,
+    /// On a screen of the user's.
+    Users,
+    /// On another Agent Display, or no business of `AppHandOn::from`'s.
+    Elsewhere,
 }
 
 impl<H> Displays<H> {
