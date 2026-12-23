@@ -1,3 +1,4 @@
+use super::tags::{MENU_TAG, window_tags};
 use super::windows::{alpha_of, list_raw, owner_of};
 use super::{active_displays, display_bounds, hit_window_at, window_display_role};
 use crate::model::Rect;
@@ -11,6 +12,7 @@ struct AboveScan<'a> {
     border_level: i64,
     popup_level: i64,
     agent_screens: &'a [Rect],
+    window_tags: fn(u32) -> Option<u64>,
     bounds: Option<Rect>,
     menu: bool,
     /// `(window_id, bounds, is_dock)` for non-desktop, visible, user-screen
@@ -27,7 +29,13 @@ fn rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
 }
 
 impl<'a> AboveScan<'a> {
-    fn new(window: u32, at: (f64, f64), me: i32, agent_screens: &'a [Rect]) -> Self {
+    fn new(
+        window: u32,
+        at: (f64, f64),
+        me: i32,
+        agent_screens: &'a [Rect],
+        window_tags: fn(u32) -> Option<u64>,
+    ) -> Self {
         Self {
             window,
             at,
@@ -35,6 +43,7 @@ impl<'a> AboveScan<'a> {
             border_level: crate::mac::native::BORDER_LEVEL as i64,
             popup_level: crate::mac::native::LEVEL_POP_UP_MENU as i64,
             agent_screens,
+            window_tags,
             bounds: None,
             menu: false,
             above: Vec::new(),
@@ -68,7 +77,13 @@ impl<'a> AboveScan<'a> {
         if on_agent {
             return;
         }
-        if pid != self.me && layer == self.popup_level {
+        // An app can keep a panel at the menus' level, as OmniWM does its
+        // workspace bar. Only an open menu takes a press beside it. When
+        // SkyLight cannot say, assume a menu so its dismissal still works.
+        if pid != self.me
+            && layer == self.popup_level
+            && (self.window_tags)(id).is_none_or(|tags| tags & MENU_TAG != 0)
+        {
             self.menu = true;
         }
         // Dock keeps a full-screen layer-20 backing window whose non-Dock area
@@ -170,7 +185,7 @@ pub(crate) fn above(window: u32, at: (f64, f64)) -> Option<WindowProbe> {
         .filter(|&id| window_display_role(id) == crate::model::DisplayRole::Agent)
         .map(display_bounds)
         .collect();
-    let mut scan = AboveScan::new(window, at, own_pid(), &agent_screens);
+    let mut scan = AboveScan::new(window, at, own_pid(), &agent_screens, window_tags);
     list_raw(
         CGWindowListOption::OptionOnScreenAboveWindow | CGWindowListOption::OptionIncludingWindow,
         window,
@@ -185,9 +200,66 @@ pub(crate) fn above(window: u32, at: (f64, f64)) -> Option<WindowProbe> {
 mod above_tests {
     use super::*;
 
+    /// The tags of an open `NSMenu`, measured on macOS 26.6.2.
+    const MENU: u64 = 0x0000_0041_400f_2c80;
+
+    /// The tags of a nonactivating panel an app keeps at the pop-up menu
+    /// level, as `OmniWM` does its workspace bar. Measured on macOS 26.6.2.
+    const BAR: u64 = 0x0000_2041_000d_2800;
+
+    /// Scan a Viewer (window 77) with one level-101 window (9) of another app
+    /// above it and the pointer at the Viewer's middle, over window `hit`.
+    fn probe_under(popup: Rect, tags: fn(u32) -> Option<u64>, hit: u32) -> WindowProbe {
+        let viewer = Rect::new(100., 100., 400., 300.);
+        let mut scan = AboveScan::new(77, viewer.mid(), 500, &[], tags);
+        scan.visit(42, 9, scan.popup_level, popup, || 1., String::new);
+        scan.visit(500, 77, 3, viewer, || 1., String::new);
+        scan.probe(|_| Some(hit)).unwrap()
+    }
+
+    const BESIDE: Rect = Rect::new(0., 0., 1280., 32.);
+    const OVER: Rect = Rect::new(0., 234., 1280., 32.);
+
+    #[test]
+    fn a_persistent_bar_beside_the_viewer_leaves_it_interactive() {
+        let probe = probe_under(BESIDE, |_| Some(BAR), 77);
+        assert!(!probe.covered && !probe.menu);
+    }
+
+    #[test]
+    fn a_persistent_bar_over_the_pointer_takes_the_press() {
+        let probe = probe_under(OVER, |_| Some(BAR), 9);
+        assert!(probe.covered && !probe.menu);
+        assert_eq!(probe.sample(|_| Some(9)), [OVER]);
+    }
+
+    #[test]
+    fn a_popup_level_window_without_readable_tags_counts_as_a_menu() {
+        let probe = probe_under(BESIDE, |_| None, 77);
+        assert!(!probe.covered && probe.menu);
+    }
+
+    #[test]
+    fn only_other_apps_popup_level_windows_are_asked_for_tags() {
+        let viewer = Rect::new(100., 100., 400., 300.);
+        let agent_screens = [Rect::new(2000., 0., 1280., 800.)];
+        let unasked = |id| panic!("asked for the tags of window {id}");
+        let mut scan = AboveScan::new(77, viewer.mid(), 500, &agent_screens, unasked);
+        let popup = scan.popup_level;
+        for (id, layer) in [(1, 0), (2, 3), (3, 25), (4, popup - 1), (5, popup + 1)] {
+            scan.visit(42, id, layer, BESIDE, || 1., String::new);
+        }
+        scan.visit(500, 6, popup, BESIDE, || 1., String::new);
+        scan.visit(42, 7, popup, BESIDE, || 0., String::new);
+        let on_agent = Rect::new(2100., 100., 150., 150.);
+        scan.visit(42, 8, popup, on_agent, || 1., String::new);
+        scan.visit(500, 77, 3, viewer, || 1., String::new);
+        assert!(!scan.probe(|_| Some(77)).unwrap().menu);
+    }
+
     #[test]
     fn point_probe_does_not_sample_unrelated_windows() {
-        let mut scan = AboveScan::new(7, (50., 50.), 1, &[]);
+        let mut scan = AboveScan::new(7, (50., 50.), 1, &[], |_| Some(MENU));
         let viewer = Rect::new(0., 0., 100., 100.);
         scan.visit(2, 3, 0, Rect::new(55., 55., 35., 30.), || 1., String::new);
         scan.visit(1, 7, 0, viewer, || 1., String::new);
@@ -200,7 +272,7 @@ mod above_tests {
 
     #[test]
     fn clear_window_needs_no_point_queries() {
-        let mut scan = AboveScan::new(7, (50., 50.), 1, &[]);
+        let mut scan = AboveScan::new(7, (50., 50.), 1, &[], |_| Some(MENU));
         scan.visit(1, 7, 0, Rect::new(0., 0., 100., 100.), || 1., String::new);
         let (_, covered, menu, occluders) = scan
             .finish_with_hit(|_| panic!("nothing above the Viewer to hit"))
@@ -212,7 +284,7 @@ mod above_tests {
     fn a_menu_beside_the_viewer_takes_the_next_uncovered_press() {
         let viewer = Rect::new(100., 100., 400., 300.);
         let menu = Rect::new(600., 100., 150., 150.);
-        let mut scan = AboveScan::new(77, viewer.mid(), 500, &[]);
+        let mut scan = AboveScan::new(77, viewer.mid(), 500, &[], |_| Some(MENU));
         scan.visit(42, 9, scan.popup_level, menu, || 1., String::new);
         scan.visit(500, 77, 3, viewer, || 1., String::new);
         let probe = scan.probe(|_| Some(77)).unwrap();
@@ -223,7 +295,7 @@ mod above_tests {
     fn high_layer_windows_block_only_when_they_receive_the_hit() {
         let viewer = Rect::new(100., 100., 400., 300.);
         for (pid, offset) in [(42, 0), (500, 1)] {
-            let mut scan = AboveScan::new(77, viewer.mid(), 500, &[]);
+            let mut scan = AboveScan::new(77, viewer.mid(), 500, &[], |_| Some(MENU));
             scan.visit(
                 pid,
                 82,
@@ -249,7 +321,9 @@ mod above_tests {
         let menu_on_user = Rect::new(120.0, 120.0, 100.0, 80.0);
         let agent_screens = [Rect::new(2000.0, 0.0, 1280.0, 800.0)];
 
-        let mut scan = AboveScan::new(viewer_id, (260.0, 160.0), me, &agent_screens);
+        let mut scan = AboveScan::new(viewer_id, (260.0, 160.0), me, &agent_screens, |_| {
+            Some(MENU)
+        });
         scan.visit(me, 1, border, viewer, || 1.0, || "Agent Screen".into());
         scan.visit(
             10,
@@ -312,7 +386,7 @@ mod above_tests {
         let (viewer_id, me) = (77, 500);
         let viewer = Rect::new(100.0, 100.0, 400.0, 300.0);
         let popup = crate::mac::native::LEVEL_POP_UP_MENU as i64;
-        let mut scan = AboveScan::new(viewer_id, (200.0, 200.0), me, &[]);
+        let mut scan = AboveScan::new(viewer_id, (200.0, 200.0), me, &[], |_| Some(MENU));
         scan.visit(
             10,
             3,
@@ -339,7 +413,7 @@ mod above_tests {
 
     #[test]
     fn above_scan_returns_none_when_viewer_is_not_on_screen() {
-        let mut scan = AboveScan::new(77, (150.0, 150.0), 500, &[]);
+        let mut scan = AboveScan::new(77, (150.0, 150.0), 500, &[], |_| Some(MENU));
         scan.visit(
             10,
             1,
