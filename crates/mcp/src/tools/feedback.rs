@@ -101,12 +101,13 @@ impl Feedback<'_> {
                         content.extend(rows.content(control, ReadResult::After(p.result))?);
                         return Ok(());
                     }
-                    Err(e) if menu_shot && e.code == "tree_unavailable" => {
-                        content.push(text(format!("Tree unavailable: {}.", e.message)));
-                    }
                     Err(e) if e.code_kind() == ErrorCode::OffScreen => {
                         content.push(text(format!("Done. Afterwards {}.", e.message)));
                         return Ok(());
+                    }
+                    // A picture outlasts its tree, as when the action removed the root.
+                    Err(e) if image && e.code == "tree_unavailable" => {
+                        content.push(text(format!("Tree unavailable: {}.", e.message)));
                     }
                     Err(e)
                         if e.code_kind() == ErrorCode::NotFound

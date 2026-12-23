@@ -1,4 +1,5 @@
 use super::*;
+use agent_screen_model::input_queue::FrontMethod;
 use strum::IntoEnumIterator;
 
 #[test]
@@ -115,37 +116,7 @@ fn control_method_app_predicates_match_expected_sets() {
 }
 
 #[test]
-fn control_method_maps_exhaustively_to_display_ops_and_front_methods() {
-    let mut mapped_ops = std::collections::HashSet::new();
-    let mut non_display = Vec::new();
-    for method in ControlMethod::iter() {
-        match method.display_op() {
-            Some(op) => assert!(mapped_ops.insert(op), "duplicate mapping for {op:?}"),
-            None => non_display.push(method),
-        }
-    }
-    assert_eq!(mapped_ops.len(), ControlOp::ALL.len());
-    for op in ControlOp::ALL {
-        assert!(mapped_ops.contains(&op), "unmapped ControlOp {op:?}");
-    }
-    assert_eq!(
-        non_display,
-        vec![
-            ControlMethod::GetDiagnostics,
-            ControlMethod::CreateDisplay,
-            ControlMethod::UseDisplay,
-            ControlMethod::CancelWaitForChange,
-            ControlMethod::ReportContext,
-            ControlMethod::FileReport,
-            ControlMethod::ResetPermissions,
-            ControlMethod::AgentReady,
-            ControlMethod::CancelWaitForControl,
-            ControlMethod::AppNotesGet,
-            ControlMethod::AppNotesSet,
-            ControlMethod::AppNotesDelete,
-        ]
-    );
-
+fn front_methods_map_both_ways() {
     for fm in [FrontMethod::Click, FrontMethod::Type, FrontMethod::Key] {
         let cm = ControlMethod::from_front_method(fm);
         assert_eq!(cm.front_method(), Some(fm));

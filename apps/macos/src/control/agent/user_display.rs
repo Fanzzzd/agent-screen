@@ -3,9 +3,7 @@
 use super::displays::lifetime::ended_error;
 use super::elements::stale::stale_loan;
 use super::elements::{format_read_text, read_element_text};
-use super::queue::{
-    ended_unrun, mode_note, stopped_midway, submit_with_intent, wait_submitted_request,
-};
+use super::queue::{mode_note, ran, submit, wait_submitted_request};
 use super::{Args, reply};
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
@@ -383,17 +381,6 @@ pub(super) async fn use_display(
     }))
 }
 
-fn checked_intent(
-    core: &Entity<Core>,
-    binding: &DisplayBinding,
-    p: &Args<'_>,
-    cx: &mut AsyncApp,
-) -> Result<(Option<String>, Option<u64>), ControlError> {
-    let (purpose, expect_secs) = super::wire::turn_intent_arg(p)?;
-    live_user_display_guard(core, binding, cx)?;
-    Ok((purpose, expect_secs))
-}
-
 async fn direct_endpoints(
     drag_to: Option<(f64, f64)>,
     target_pids: Option<EndpointPids>,
@@ -436,22 +423,8 @@ pub(super) async fn queued_direct_input(
     cx: &mut AsyncApp,
 ) -> Reply {
     let id = binding.id;
-    let element_token = match &action {
-        agent_screen_model::input_queue::DirectAction::Element { token, .. } => Some(*token),
-        _ => None,
-    };
-    let release_on_err = |token: Option<u64>| {
-        if let Some(token) = token {
-            crate::loan::release_direct_element(token);
-        }
-    };
-    let (purpose, expect_secs) = match checked_intent(core, binding, p, cx) {
-        Ok(intent) => intent,
-        Err(err) => {
-            release_on_err(element_token);
-            return Err(err);
-        }
-    };
+    let intent = super::wire::turn_intent_arg(p)?;
+    live_user_display_guard(core, binding, cx)?;
     let area = cg::display_bounds(id);
     let display_name = core.read_with(cx, |c, _| {
         c.displays
@@ -475,35 +448,11 @@ pub(super) async fn queued_direct_input(
             action,
             needs_allow,
         });
-    let (owner, request) = match core.update(cx, |c, cx| {
+    let (owner, request) = core.update(cx, |c, cx| {
         live_user_display_guard_in(c, binding)?;
-        let owner = c
-            .input_queue
-            .owner(id, connection)
-            .map_err(ControlError::invalid)?;
-        let req = submit_with_intent(
-            c,
-            id,
-            &owner,
-            operation,
-            reason,
-            Some(plan),
-            purpose.as_deref(),
-            expect_secs,
-            cx,
-        )
-        .map_err(ControlError::invalid)?;
-        for tok in c.input_queue.drain_retired_element_tokens() {
-            crate::loan::release_direct_element(tok);
-        }
-        Ok((owner, req))
-    }) {
-        Ok(pair) => pair,
-        Err(err) => {
-            release_on_err(element_token);
-            return Err(err);
-        }
-    };
+        let ask = (operation, reason, Some(plan));
+        submit(c, id, connection, ask, intent, cx)
+    })?;
     submitted_direct_input(core, connection, id, (&owner, request), cx).await
 }
 
@@ -520,8 +469,7 @@ pub(super) async fn submitted_direct_input(
         .await?
         .state;
     let r = &state["requests"][0];
-    let ran = direct_input_ran(r, &state)?;
-    if ran {
+    if direct_input_ran(&state)? {
         return reply(json!({
             "route": "real_input",
             "requestId": request,
@@ -540,31 +488,18 @@ pub(super) async fn submitted_direct_input(
 
 /// Whether the input ran to its end; the error while it waits or when it
 /// never had its turn.
-fn direct_input_ran(r: &Value, state: &Value) -> Result<bool, ControlError> {
-    Ok(match r["state"].as_str() {
-        Some("completed") => true,
-        _ if stopped_midway(r) => false,
-        Some("stopped") => {
-            return Err(ended_unrun(
-                r,
-                "The input on the user's screen",
-                "None of it was sent.",
-            ));
-        }
-        state_now => {
-            let next = if state_now == Some("declined") {
-                "The user declined this input on their screen. Ask the user or call request_help."
-            } else {
-                "Input on the user's physical display runs through the Input Queue once allowed (or in Auto when hands are at rest). Retry to wait again, or use input_queue to inspect or withdraw it."
-            };
-            return Err(ControlError::input_pending(
-                format!(
-                    "Input on the user's screen waits in the Input Queue. Status: {state}. {}{next}",
-                    mode_note(state),
-                ),
-                state.get("queue").and_then(Value::as_array).cloned(),
-            ));
-        }
+fn direct_input_ran(state: &Value) -> Result<bool, ControlError> {
+    let what = "The input on the user's screen";
+    ran(state, what, "None of it was sent.", |declined| {
+        let next = if declined {
+            "The user declined this input on their screen. Ask the user or call request_help."
+        } else {
+            "Input on the user's physical display runs through the Input Queue once allowed (or in Auto when hands are at rest). Retry to wait again, or use input_queue to inspect or withdraw it."
+        };
+        format!(
+            "Input on the user's screen waits in the Input Queue. Status: {state}. {}{next}",
+            mode_note(state),
+        )
     })
 }
 
@@ -586,7 +521,10 @@ fn direct_input_stopped(r: &Value) -> String {
 #[test]
 fn stopped_input_on_the_users_screen_says_whether_it_was_sent() {
     let stopped = |r: Value| {
-        assert!(stopped_midway(&r), "{r}");
+        assert!(matches!(
+            direct_input_ran(&json!({ "requests": [r] })),
+            Ok(false)
+        ));
         direct_input_stopped(&r)
     };
     let withdrawn = stopped(json!({ "state": "stopped", "stopReason": "Withdrawn", "sent": true }));
@@ -657,7 +595,6 @@ pub(super) async fn user_element_action(
             "value is required for {action}"
         )));
     }
-    let token = crate::loan::stash_direct_element(named.clone());
     let op = element_operation_token(id, window.window_id, action, element_num, value.as_deref());
     queued_direct_input(
         core,
@@ -668,7 +605,7 @@ pub(super) async fn user_element_action(
         format!("Act on element ({action}) on the user's screen"),
         Some(EndpointPids::host_only(window.pid)),
         agent_screen_model::input_queue::DirectAction::Element {
-            token,
+            held: crate::loan::hold_element(named.clone()),
             window,
             element: element_num,
             action: action.to_string(),
@@ -683,7 +620,7 @@ pub(super) async fn user_element_action(
 fn withdrawn_input_on_the_users_screen_is_over_not_waiting() {
     let reply = |state: &str, why: &str, sent: Value| {
         let r = json!({ "state": state, "stopReason": why, "sent": sent });
-        direct_input_ran(&r, &json!({}))
+        direct_input_ran(&json!({ "requests": [r] }))
     };
     for why in ["Withdrawn", "Replaced"] {
         for (sent, says) in [

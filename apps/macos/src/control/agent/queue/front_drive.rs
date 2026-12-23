@@ -394,21 +394,18 @@ impl Drive<'_> {
         });
         let result = if may_send {
             let args = Args::new(&params);
-            Some(match asked_element(front) {
-                Ok(named) => {
-                    replay(
-                        self.core,
-                        self.connection,
-                        front.method,
-                        &args,
-                        named,
-                        &stop,
-                        cx,
-                    )
-                    .await
-                }
-                Err(expired) => Err(expired),
-            })
+            Some(
+                replay(
+                    self.core,
+                    self.connection,
+                    front.method,
+                    &args,
+                    asked_element(front),
+                    &stop,
+                    cx,
+                )
+                .await,
+            )
         } else {
             None
         };
@@ -508,13 +505,8 @@ async fn prepare_replay(
 
 /// The element an element's click was asked with, as the agent saw it then.
 /// Every run of the request looks at that one again.
-fn asked_element(front: &Front) -> Result<Option<Named>, ControlError> {
-    let Some(token) = front.element else {
-        return Ok(None);
-    };
-    crate::loan::stashed_element(token)
-        .map(Some)
-        .ok_or_else(|| ControlError::failed(crate::loan::EXPIRED_ELEMENT).with_sent(false))
+fn asked_element(front: &Front) -> Option<Named> {
+    front.element.as_ref().map(crate::loan::held_element)
 }
 
 /// What a call may do after the look at its click's target, which other
@@ -589,7 +581,7 @@ mod tests {
         let traffic = crate::numbers::Traffic::default();
         let (_numbers, named) = crate::mac::ax::chat_field(&traffic);
         let number = named.number();
-        let token = crate::loan::stash_direct_element(named);
+        let held = crate::loan::hold_element(named);
         let click = |element| Front {
             method: FrontMethod::Click,
             params: json!({}),
@@ -598,17 +590,12 @@ mod tests {
             look: None,
             element,
         };
-        let asked = |element| asked_element(&click(element)).map(|n| n.map(|n| n.number()));
-        assert_eq!(asked(None).unwrap(), None);
+        let asked = |element| asked_element(&click(element)).map(|n| n.number());
+        assert_eq!(asked(None), None);
         // The app may come back to the front before a run sends anything.
         for _ in 0..2 {
-            assert_eq!(asked(Some(token)).unwrap(), Some(number));
+            assert_eq!(asked(Some(held.clone())), Some(number));
         }
-        crate::loan::release_direct_element(token);
-        let expired = asked(Some(token)).unwrap_err();
-        assert_eq!(expired.sent, Some(false));
-        // It is over: no later run finds the element again.
-        assert!(!unsent(&Err(expired)));
     }
 
     #[test]

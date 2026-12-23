@@ -24,7 +24,7 @@ use crate::model::{DisplayId, DisplayKind, EndReason, Owner};
 use crate::phone::FirstShotError;
 use crate::phone::{self, ActionOutput, PhoneAction};
 use agent_screen_mcp::protocol::ControlMethod;
-use agent_screen_model::display_policy::{ControlOp, admit};
+use agent_screen_model::display_policy::admit;
 use agent_screen_model::phone::{
     AccessDecision, AttachAttempt, PhoneId, PhoneInfo, PhonePlatform, PhoneSession, UsbAttachError,
     decide_access,
@@ -596,23 +596,22 @@ pub(super) async fn on_display(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let op = parsed.and_then(ControlMethod::display_op).ok_or_else(|| {
-        ControlError::invalid(format!("{method} doesn't apply to a phone display"))
-    })?;
+    let unknown = || ControlError::invalid(format!("{method} doesn't apply to a phone display"));
+    let op = parsed.ok_or_else(unknown)?;
     admit(DisplayKind::Phone, op).map_err(ControlError::invalid)?;
     let input = matches!(
         op,
-        ControlOp::Click
-            | ControlOp::Drag
-            | ControlOp::Scroll
-            | ControlOp::Type
-            | ControlOp::Key
-            | ControlOp::ElementAction
-            | ControlOp::LaunchApp
+        ControlMethod::Click
+            | ControlMethod::Drag
+            | ControlMethod::Scroll
+            | ControlMethod::Type
+            | ControlMethod::Key
+            | ControlMethod::ElementAction
+            | ControlMethod::LaunchApp
     );
     let (info, attachment_id) = owned_phone(core, connection, p, handle, phone_id, input, cx)?;
     match op {
-        ControlOp::Screenshot => {
+        ControlMethod::Screenshot => {
             if wire::region_arg(p)?.is_some() {
                 return Err(ControlError::invalid(
                     "zoom is not supported on a phone; take a screenshot, which is at full resolution",
@@ -622,37 +621,37 @@ pub(super) async fn on_display(
                 cx.background_executor()
                     .timer(Duration::from_millis(300))
                     .await;
-                let (_, now_att) = owned_phone(core, connection, p, handle, phone_id, false, cx)?;
+                let (_, now_att) = owned_phone(core, connection, p, handle, phone_id, true, cx)?;
                 if now_att != attachment_id {
                     return Err(ended(handle, EndReason::Finished, true));
                 }
             }
             screenshot(core, connection, handle, &info, attachment_id, p, cx).await
         }
-        ControlOp::Settle => {
+        ControlMethod::Settle => {
             cx.background_executor()
                 .timer(Duration::from_millis(300))
                 .await;
-            let (_, now_att) = owned_phone(core, connection, p, handle, phone_id, false, cx)?;
+            let (_, now_att) = owned_phone(core, connection, p, handle, phone_id, true, cx)?;
             if now_att != attachment_id {
                 return Err(ended(handle, EndReason::Finished, true));
             }
             Ok(json!({}))
         }
-        ControlOp::Click => actions::click(core, &info, p, cx).await,
-        ControlOp::Drag => actions::drag(core, &info, p, cx).await,
-        ControlOp::Scroll => actions::scroll(core, &info, p, cx).await,
-        ControlOp::Type => actions::type_text(core, &info, p, cx).await,
-        ControlOp::Key => actions::key(core, &info, p, cx).await,
-        ControlOp::LaunchApp => actions::launch_app(core, &info, p, cx).await,
-        ControlOp::ListWindows => actions::list_windows(core, &info, cx).await,
-        ControlOp::WindowState => {
+        ControlMethod::Click => actions::click(core, &info, p, cx).await,
+        ControlMethod::Drag => actions::drag(core, &info, p, cx).await,
+        ControlMethod::Scroll => actions::scroll(core, &info, p, cx).await,
+        ControlMethod::Type => actions::type_text(core, &info, p, cx).await,
+        ControlMethod::Key => actions::key(core, &info, p, cx).await,
+        ControlMethod::LaunchApp => actions::launch_app(core, &info, p, cx).await,
+        ControlMethod::ListWindows => actions::list_windows(core, &info, cx).await,
+        ControlMethod::WindowState => {
             elements::window_state(core, connection, handle, &info, attachment_id, p, cx).await
         }
-        ControlOp::ElementAction => {
+        ControlMethod::ElementAction => {
             elements::element_action(core, connection, handle, &info, attachment_id, p, cx).await
         }
-        ControlOp::EndDisplay => {
+        ControlMethod::EndDisplay => {
             core.update(cx, |c, cx| c.disconnect_phone(&info.id, false, cx));
             Ok(json!({
                 "ended": true,
@@ -660,13 +659,11 @@ pub(super) async fn on_display(
                 "note": "Detached from the phone. Nothing on it was closed.",
             }))
         }
-        ControlOp::RequestHelp => takeover::request_help(core, &info, p, cx),
-        ControlOp::WithdrawHelp => Ok(takeover::withdraw_help(core, &info, cx)),
-        ControlOp::AnswerHelp => takeover::answer_help(core, &info, p, cx),
-        ControlOp::RequestControl => takeover::request_control(core, &info, p, cx),
-        ControlOp::WaitForControl => takeover::wait_for_control(core, &info, p, cx).await,
-        _ => Err(ControlError::invalid(format!(
-            "{method} doesn't apply to a phone display"
-        ))),
+        ControlMethod::RequestHelp => takeover::request_help(core, &info, p, cx),
+        ControlMethod::WithdrawHelp => Ok(takeover::withdraw_help(core, &info, cx)),
+        ControlMethod::AnswerHelp => takeover::answer_help(core, &info, p, cx),
+        ControlMethod::RequestControl => takeover::request_control(core, &info, p, cx),
+        ControlMethod::WaitForControl => takeover::wait_for_control(core, &info, p, cx).await,
+        _ => Err(unknown()),
     }
 }

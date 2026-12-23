@@ -262,12 +262,12 @@ impl WindowsCore {
         let interval = self.backend.settle_poll_interval();
         let max_polls = self.backend.settle_max_polls().max(2);
         let mut prev: Option<CapturedFrame> = None;
-        let mut last_managed = self.live_owned_display(connection, display_id)?;
+        let mut last_managed = self.live_owned_display_for_action(connection, display_id)?;
         for poll in 0..max_polls {
             if !interval.is_zero() {
                 std::thread::sleep(interval);
             }
-            last_managed = self.live_owned_display(connection, display_id)?;
+            last_managed = self.live_owned_display_for_action(connection, display_id)?;
             let frame = self
                 .backend
                 .capture_display(last_managed.bounds)

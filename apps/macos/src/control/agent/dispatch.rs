@@ -4,24 +4,23 @@ use super::access::window_access;
 use super::displays::changes::watch_for_changes;
 use super::displays::lifetime::ended_error;
 use super::displays::{create, end_display};
-use super::elements::watch::{cancel_wait_for_change, wait_for_change};
+use super::elements::watch::wait_for_change;
 use super::elements::{add_app_note_placed, element_action, window_state_action};
 use super::input::hold_key::hold_key;
 use super::input::keyboard::{key_action, type_action};
 use super::input::mouse::{click_action, drag_action, mouse_button_action};
-use super::input::{cursor_position, finish_arm, move_pointer, scroll};
+use super::input::{Acted, cursor_position, move_pointer, scroll};
 use super::launch::launch_app;
 use super::queue::input_queue_action;
 use super::screenshot::{record_start, record_stop, screenshot, settle_screenshot};
 use super::takeover::{
-    agent_ready, answer_help, cancel_wait_for_control, file_report, report_context,
-    request_control, request_help, reset_permissions, wait_for_control, withdraw_control_request,
-    withdraw_help,
+    agent_ready, answer_help, file_report, report_context, request_control, request_help,
+    reset_permissions, wait_for_control, withdraw_control_request, withdraw_help,
 };
 use super::user_display::{DisplayBinding, is_user_display, use_display, user_displays_off};
 use super::windows::place::place_window_action;
 use super::windows::{list_strays, list_windows, set_disposition};
-use super::{Args, CallMeta, Params, needs_permissions, permitted, reply, usable, wire};
+use super::{Args, CallMeta, Params, needs_permissions, permitted, reply, usable, waits, wire};
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::cg;
@@ -86,13 +85,8 @@ async fn handle_one_inner(
         ControlFlow::Break(reply) => return reply,
         ControlFlow::Continue(acting) => acting,
     };
-    let refresh_acted = || {
-        if let Some(id) = acting {
-            crate::mac::catch::agent_acted(id);
-        }
-    };
     if let Some(m) = parsed
-        && let Some(reply) = route_acting(core, connection, m, &args, refresh_acted, cx).await
+        && let Some(reply) = route_acting(core, connection, m, &args, cx).await
     {
         return reply;
     }
@@ -100,7 +94,9 @@ async fn handle_one_inner(
         Some(m) => route_plain(core, connection, m, &args, cx).await,
         None => debug_or_unknown(core, connection, method, p, cx).await,
     };
-    refresh_acted();
+    if let Some(id) = acting {
+        crate::mac::catch::agent_acted(id);
+    }
     result.and_then(reply)
 }
 
@@ -155,9 +151,9 @@ async fn admit(
     }
     if let Some(id) = scoped_display {
         usable(core, connection, p, id, parsed, cx)?;
-        if let Some(op) = parsed.and_then(ControlMethod::display_op)
+        if let Some(method) = parsed
             && let Some(kind) = core.read_with(cx, |c, _| c.displays.get(id).map(|d| d.kind))
-            && let Err(reason) = agent_screen_model::display_policy::admit(kind, op)
+            && let Err(reason) = agent_screen_model::display_policy::admit(kind, method)
         {
             return Err(ControlError::invalid(reason));
         }
@@ -197,12 +193,7 @@ fn check_binding(
             };
         };
         let owned = own(binding.session.as_ref());
-        if !now.is_some_and(|d| {
-            d.kind == binding.kind
-                && d.lifetime == binding.lifetime
-                && d.ended == binding.ended
-                && d.owner.as_ref().map(|o| &o.session_key) == binding.session.as_ref()
-        }) {
+        if now.map(|d| DisplayBinding::capture(id, d)).as_ref() != Some(binding) {
             let reason = binding
                 .ended
                 .or_else(|| c.displays.ended_reason_for_lifetime(id, binding.lifetime))
@@ -255,12 +246,15 @@ async fn before_action(
     ControlFlow::Continue(Some(id))
 }
 
+fn flat(acted: Acted) -> Reply {
+    acted?
+}
+
 async fn route_acting(
     core: &Entity<Core>,
     connection: u64,
     method: ControlMethod,
     p: &Args<'_>,
-    refresh_acted: impl Fn(),
     cx: &mut AsyncApp,
 ) -> Option<Reply> {
     if let Some(front_method) = method.front_method() {
@@ -269,14 +263,13 @@ async fn route_acting(
             FrontMethod::Type => type_action(core, connection, p, None, cx).await,
             FrontMethod::Key => key_action(core, connection, p, None, cx).await,
         };
-        let first = finish_arm(first, refresh_acted);
         return Some(
             crate::control::front_queue::queue_if_blocked(
                 core,
                 connection,
                 front_method,
                 p,
-                first,
+                flat(first),
                 None,
                 cx,
             )
@@ -284,20 +277,13 @@ async fn route_acting(
         );
     }
     Some(match method {
-        ControlMethod::Move => {
-            finish_arm(move_pointer(core, connection, p, cx).await, refresh_acted)
-        }
-        ControlMethod::Drag => {
-            finish_arm(drag_action(core, connection, p, cx).await, refresh_acted)
-        }
-        ControlMethod::MouseDown | ControlMethod::MouseUp => finish_arm(
+        ControlMethod::Move => flat(move_pointer(core, connection, p, cx).await),
+        ControlMethod::Drag => flat(drag_action(core, connection, p, cx).await),
+        ControlMethod::MouseDown | ControlMethod::MouseUp => flat(
             mouse_button_action(core, connection, method == ControlMethod::MouseDown, p, cx).await,
-            refresh_acted,
         ),
-        ControlMethod::Scroll => finish_arm(scroll(core, connection, p, cx).await, refresh_acted),
-        ControlMethod::HoldKey => {
-            finish_arm(hold_key(core, connection, p, cx).await, refresh_acted)
-        }
+        ControlMethod::Scroll => flat(scroll(core, connection, p, cx).await),
+        ControlMethod::HoldKey => flat(hold_key(core, connection, p, cx).await),
         ControlMethod::PlaceWindow => match place_window_action(core, p, cx).await {
             Ok(mut reply) => {
                 add_app_note_placed(&mut reply, cx).await;
@@ -305,9 +291,7 @@ async fn route_acting(
             }
             Err(e) => Err(e),
         },
-        ControlMethod::ElementAction => {
-            finish_arm(element_action(core, connection, p, cx).await, refresh_acted)
-        }
+        ControlMethod::ElementAction => flat(element_action(core, connection, p, cx).await),
         _ => return None,
     })
 }
@@ -338,7 +322,9 @@ async fn route_plain(
         ControlMethod::SetDisposition => set_disposition(core, p, cx).await,
         ControlMethod::WindowState => window_state_action(core, p, cx).await,
         ControlMethod::WaitForChange => wait_for_change(core, connection, p, cx).await,
-        ControlMethod::CancelWaitForChange => cancel_wait_for_change(connection, p),
+        ControlMethod::CancelWaitForChange | ControlMethod::CancelWaitForControl => {
+            waits::cancel(connection, p)
+        }
         ControlMethod::LaunchApp => launch_app(core, p, cx).await,
         other => route_help(core, connection, other, p, cx).await,
     }
@@ -363,7 +349,6 @@ async fn route_help(
         ControlMethod::WindowAccess => window_access(core, p, cx).await,
         ControlMethod::WithdrawControlRequest => withdraw_control_request(core, p, cx),
         ControlMethod::WaitForControl => wait_for_control(core, connection, p, cx).await,
-        ControlMethod::CancelWaitForControl => cancel_wait_for_control(connection, p),
         other => Err(ControlError::invalid(format!(
             "unknown method {}",
             other.as_ref()

@@ -17,6 +17,7 @@ pub(crate) use schema::support::ReportIssueParams;
 pub(crate) use schema::{definitions, read_only};
 
 use self::args::ValidatedTurn;
+pub(crate) use self::args::whole_i64;
 use self::schema::computer::ComputerParams;
 use self::schema::elements::{ActOnElementParams, GetWindowStateParams, WaitForChangeParams};
 use self::schema::support::EmptyParams;

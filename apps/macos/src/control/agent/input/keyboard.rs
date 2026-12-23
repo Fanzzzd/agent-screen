@@ -7,7 +7,7 @@ use super::super::user_display::{
     queued_direct_input,
 };
 use super::keyboard_borrow::through_input_method;
-use super::{Arm, RunStop, going_out, note_sent, stopped_input};
+use super::{Acted, RunStop, finished, going_out, note_sent, stopped_input};
 use crate::control::server::ControlError;
 use crate::control::server::cast;
 use crate::control::shared_app::Beside;
@@ -31,7 +31,7 @@ pub(in crate::control::agent) async fn type_action(
     p: &Args<'_>,
     stop: Option<&RunStop>,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let id = input_display(core, p, cx).await?;
     let super::super::wire::TypeParams {
         text,
@@ -49,20 +49,18 @@ pub(in crate::control::agent) async fn type_action(
         let target_pid = direct_keyboard_target_pid(cx).await?;
         let op = agent_screen_model::direct_input::type_operation_token(id, &text);
         let reason = agent_screen_model::direct_input::type_reason(&text);
-        return Ok(Arm::Early(
-            queued_direct_input(
-                core,
-                connection,
-                &binding,
-                p,
-                op,
-                reason,
-                target_pid,
-                agent_screen_model::input_queue::DirectAction::Type { text },
-                cx,
-            )
-            .await,
-        ));
+        return Ok(queued_direct_input(
+            core,
+            connection,
+            &binding,
+            p,
+            op,
+            reason,
+            target_pid,
+            agent_screen_model::input_queue::DirectAction::Type { text },
+            cx,
+        )
+        .await);
     }
     if via_input_method {
         let keys = crate::keychord::keys_for_text(&text).map_err(|c| {
@@ -74,7 +72,7 @@ pub(in crate::control::agent) async fn type_action(
         let _going = going_out(core, id, what, cx);
         let typed = through_input_method(core, id, keys, input_source, stop, cx).await;
         note_sent(core, id, &typed, what, None, cx);
-        return Ok(Arm::Early(typed));
+        return Ok(typed);
     }
     type_on_agent_display(core, id, &text, stop, cx).await
 }
@@ -85,7 +83,7 @@ async fn type_on_agent_display(
     text: &str,
     stop: Option<&RunStop>,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let forwarder = core.update(cx, |c, _| c.forwarder(id)).for_run(stop);
     let bounds = cg::display_bounds(id);
     let chars: Vec<char> = crate::mac::input::typed_text(text).chars().collect();
@@ -182,7 +180,7 @@ async fn type_on_agent_display(
     .await;
     forwarder.keys_done().await;
     note_sent(core, id, &typed, what, None, cx);
-    Ok(Arm::Finish(typed))
+    Ok(finished(id, typed))
 }
 
 /// `e` stopped the text after `done` of its `total` characters went out.
@@ -204,7 +202,7 @@ pub(in crate::control::agent) async fn key_action(
     p: &Args<'_>,
     stop: Option<&RunStop>,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let id = input_display(core, p, cx).await?;
     let params = super::super::wire::key_params(p)?;
     let binding = display_binding(core, id, cx);
@@ -223,7 +221,7 @@ pub(in crate::control::agent) async fn key_action(
         let _going = going_out(core, id, what, cx);
         let pressed = through_input_method(core, id, chords, input_source, stop, cx).await;
         note_sent(core, id, &pressed, what, None, cx);
-        return Ok(Arm::Early(pressed));
+        return Ok(pressed);
     }
     let forwarder = core.update(cx, |c, _| c.forwarder(id)).for_run(stop);
     let bounds = cg::display_bounds(id);
@@ -262,7 +260,7 @@ pub(in crate::control::agent) async fn key_action(
     .await;
     forwarder.keys_done().await;
     note_sent(core, id, &pressed, what, None, cx);
-    Ok(Arm::Finish(pressed))
+    Ok(finished(id, pressed))
 }
 
 /// What pressing all of `keys` sends.
@@ -278,7 +276,7 @@ async fn queue_user_keys(
     p: &Args<'_>,
     params: super::super::wire::KeyParams,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let super::super::wire::KeyParams {
         keys,
         chords,
@@ -298,23 +296,21 @@ async fn queue_user_keys(
         }
     }
     let target_pid = direct_keyboard_target_pid(cx).await?;
-    Ok(Arm::Early(
-        queued_direct_input(
-            core,
-            connection,
-            binding,
-            p,
-            format!("direct-key:{id}:{keys}:{repeat}"),
-            format!("Press {keys} on the user's screen"),
-            target_pid,
-            agent_screen_model::input_queue::DirectAction::Key {
-                chords: expanded,
-                label: keys,
-            },
-            cx,
-        )
-        .await,
-    ))
+    Ok(queued_direct_input(
+        core,
+        connection,
+        binding,
+        p,
+        format!("direct-key:{id}:{keys}:{repeat}"),
+        format!("Press {keys} on the user's screen"),
+        target_pid,
+        agent_screen_model::input_queue::DirectAction::Key {
+            chords: expanded,
+            label: keys,
+        },
+        cx,
+    )
+    .await)
 }
 
 struct KeyRun<'a> {

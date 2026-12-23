@@ -18,7 +18,7 @@ mod waiters;
 
 pub use coordinator::{
     Click, Direct, DirectAction, DisplayGeometry, Drag, Front, FrontMethod, Gate, GeometryChange,
-    HeldPopup, InputQueue, Look, MenuItem, Plan, WAITING_LINE_MS,
+    HeldElement, HeldPopup, InputQueue, Look, MenuItem, Plan, WAITING_LINE_MS,
 };
 
 pub use waiters::{Seat, Waiters};

@@ -14,6 +14,7 @@ mod takeover;
 #[cfg(test)]
 mod tests;
 mod user_display;
+mod waits;
 mod windows;
 pub(super) mod wire;
 
@@ -36,7 +37,7 @@ use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value, json};
 use std::time::Instant;
 
-pub(super) use access::transfer::{transfer_window, transfer_window_with_seq};
+pub(super) use access::transfer::Transfer;
 pub(super) use access::withdrawn_error;
 pub(super) use displays::changes::{ChangeCountHold, hold_change_counting};
 pub(super) use displays::lifetime::{display, ended_during_lifetime, ended_during_lifetime_in};
@@ -45,7 +46,7 @@ pub(crate) use input::release_hold;
 pub(super) use input::{RunStop, replay, target};
 pub(super) use int_gate::whole as whole_int;
 pub(super) use queue::front_drive::{Drive, Pass, Step};
-pub(super) use queue::{Waiter, resolve_queue_intent};
+pub(super) use queue::{Waiter, set_intent};
 pub(crate) use windows::place_lifecycle::{guard_after_real_input, place_and_hold};
 pub(crate) use windows::reopen::{
     begin_reopen_handover, forget_reopened, forget_reopened_for_pid, keep_reopened_with_user,
@@ -226,9 +227,7 @@ pub(crate) async fn handle(
         update_menus(id, effects, seen, held.is_some(), &mut reply, cx).await;
     }
     if let Some(request) = held
-        && let Some(op) = effects
-            .and_then(ControlMethod::display_op)
-            .filter(|op| agent_screen_model::popup_hold::is_next_input(*op))
+        && let Some(op) = effects.filter(|op| agent_screen_model::popup_hold::is_next_input(*op))
     {
         let next = wire::popup_hold_next(Some(op), &Args::new(&p));
         end_popup_hold(&core, request, next, &mut reply, cx).await;
@@ -433,9 +432,7 @@ async fn before_input(
     }
     // A pop-up an earlier click opened may close by this input: the
     // watches of those clicks end here (ADR 0028).
-    if parsed
-        .and_then(ControlMethod::display_op)
-        .is_some_and(agent_screen_model::popup_hold::is_next_input)
+    if parsed.is_some_and(agent_screen_model::popup_hold::is_next_input)
         || matches!(parsed, Some(ControlMethod::MouseDown | ControlMethod::Move))
     {
         crate::mac::popups::acted(id);

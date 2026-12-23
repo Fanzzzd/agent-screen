@@ -141,7 +141,7 @@ pub(super) async fn queue_if_blocked(
         FrontMethod::Type | FrontMethod::Key => None,
     };
     let params = wire::front_queue_params(p);
-    let (call_purpose, call_expect) = wire::turn_intent_arg(p)?;
+    let intent = wire::turn_intent_arg(p)?;
     let (operation, named) = match asked {
         Some((operation, named)) => (operation, Some(named)),
         None => (operation(control, p), None),
@@ -150,7 +150,7 @@ pub(super) async fn queue_if_blocked(
         "{} in {app} once the user's window there no longer has focus",
         control.front_queue_verb()
     );
-    let element = named.map(crate::loan::stash_direct_element);
+    let element = named.map(crate::loan::hold_element);
     let front = Front {
         method,
         params,
@@ -164,18 +164,8 @@ pub(super) async fn queue_if_blocked(
             let result = c
                 .input_queue
                 .submit_front(owner.clone(), operation, reason, front);
-            if let Ok(req_id) = result {
-                let (purpose, expect_secs) =
-                    super::agent::resolve_queue_intent(c, id, call_purpose.as_deref(), call_expect);
-                if purpose.is_some() || expect_secs.is_some() {
-                    c.input_queue
-                        .set_intent(&owner, req_id, purpose.as_deref(), expect_secs);
-                }
-            }
-            let unsent = element.filter(|_| result.is_err());
-            let retired = c.input_queue.drain_retired_element_tokens();
-            for token in retired.into_iter().chain(unsent) {
-                crate::loan::release_direct_element(token);
+            if let Ok(request) = result {
+                super::agent::set_intent(c, &owner, request, intent);
             }
             cx.notify();
             result.map(|request| (request, c.input_queue.submitter_seat(request)))
@@ -196,7 +186,7 @@ pub(super) async fn rejoin(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Option<Reply> {
-    let (call_purpose, call_expect) = wire::turn_intent_arg(p).unwrap_or((None, None));
+    let intent = wire::turn_intent_arg(p).unwrap_or((None, None));
     let (owner, request) = core.read_with(cx, |c, _| {
         let owner = c.input_queue.owner(id, connection).ok()?;
         let req = c.input_queue.retry_front(&owner, operation)?;
@@ -204,14 +194,9 @@ pub(super) async fn rejoin(
     })?;
     let seat = core.update(cx, |c, cx| {
         let seat = c.input_queue.attach(request);
-        if call_purpose.is_some() || call_expect.is_some() {
-            let (purpose, expect_secs) =
-                super::agent::resolve_queue_intent(c, id, call_purpose.as_deref(), call_expect);
-            if c.input_queue
-                .set_intent(&owner, request, purpose.as_deref(), expect_secs)
-            {
-                cx.notify();
-            }
+        if intent != (None, None) {
+            super::agent::set_intent(c, &owner, request, intent);
+            cx.notify();
         }
         seat
     });

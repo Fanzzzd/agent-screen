@@ -392,6 +392,8 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         &[Viewer, Peek, Recording, InputQueue],
     ),
     ("crates/model/src/cursor_guard.rs", &[Displays, InputQueue]),
+    // Every control method: every script drives them.
+    ("crates/model/src/control_method.rs", &[]),
     // Which debug methods each build answers: every script drives them.
     ("crates/model/src/debug_gate.rs", &[]),
     ("crates/model/src/devtools.rs", &[Browser]),

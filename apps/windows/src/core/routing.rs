@@ -40,6 +40,44 @@ impl InputRoute {
     }
 }
 
+/// The tiers one input may take.
+#[derive(Clone, Copy)]
+struct Tiers {
+    cdp: bool,
+    real_input: bool,
+    /// Without CDP, only the foreground can carry it.
+    foreground: bool,
+}
+
+impl Tiers {
+    fn background(foreground: bool) -> Self {
+        Self {
+            cdp: true,
+            real_input: false,
+            foreground,
+        }
+    }
+}
+
+fn input_reply(route: InputRoute, hwnd: u64) -> Map<String, Value> {
+    let mut out = Map::new();
+    out.insert("ok".into(), json!(true));
+    out.insert("route".into(), json!(route.as_str()));
+    out.insert("windowId".into(), json!(hwnd));
+    out
+}
+
+fn refuse_input_method(via: bool, source: bool) -> Result<(), CoreError> {
+    let what = match (via, source) {
+        (true, _) => "viaInputMethod",
+        (_, true) => "inputSource selection",
+        _ => return Ok(()),
+    };
+    Err(CoreError::invalid(format!(
+        "{what} is not yet supported on Windows"
+    )))
+}
+
 /// Pure tier selection for non-UIA pointer and keyboard operations.
 pub fn choose_input_route(
     has_cdp: bool,
@@ -88,25 +126,75 @@ fn modifier_vks_key(vks: &[u16]) -> String {
 }
 
 impl WindowsCore {
-    fn try_dispatch_cdp(
+    /// Send one input over the first tier that takes it. Each attempt takes its own `going`,
+    /// so one that sent nothing leaves the element numbers alone.
+    fn send_routed(
         &self,
-        port: u16,
-        title: &str,
-        action: &CdpAction,
-        going: Option<Outgoing>,
-    ) -> Result<bool, CoreError> {
-        match self.backend.dispatch_cdp(port, Some(title), action) {
-            Ok(()) => Ok(true),
-            Err(err) if err.is_pre_dispatch() => {
-                if let Some(going) = going {
-                    going.withdraw();
+        target: &WindowInfo,
+        tiers: Tiers,
+        cdp: &CdpAction,
+        going: impl Fn() -> Result<Option<Outgoing>, CoreError>,
+        post: impl FnOnce() -> Result<(), WindowError>,
+        foreground: impl FnOnce() -> Result<(), CoreError>,
+    ) -> Result<InputRoute, CoreError> {
+        let port = self
+            .lookup_cdp_port(target.hwnd, target.pid)
+            .filter(|_| tiers.cdp);
+        let choose = |cdp| choose_input_route(cdp, tiers.real_input, tiers.foreground);
+        if choose(port.is_some()) == InputRoute::Cdp
+            && let Some(port) = port
+        {
+            let going = going()?;
+            match self.backend.dispatch_cdp(port, Some(&target.title), cdp) {
+                Ok(()) => return Ok(InputRoute::Cdp),
+                Err(err) if err.is_pre_dispatch() => {
+                    if let Some(going) = going {
+                        going.withdraw();
+                    }
                 }
-                Ok(false)
+                Err(err) => {
+                    return Err(CoreError::failed(format!(
+                        "CDP dispatch failed after delivery started: {err}"
+                    )));
+                }
             }
-            Err(err) => Err(CoreError::failed(format!(
-                "CDP dispatch failed after delivery started: {err}"
-            ))),
         }
+        let route = choose(false);
+        if route == InputRoute::SendInput {
+            foreground()?;
+        } else {
+            let going = going()?;
+            delivered(going, post())?;
+        }
+        Ok(route)
+    }
+
+    /// Keyboard input, which always goes in the background.
+    fn send_keys(
+        &self,
+        managed: &ManagedDisplay,
+        target: &WindowInfo,
+        cdp: &CdpAction,
+        what: Option<Sent>,
+        post: impl FnOnce() -> Result<(), WindowError>,
+    ) -> Result<InputRoute, CoreError> {
+        self.send_routed(
+            target,
+            Tiers::background(false),
+            cdp,
+            || Ok(what.map(|what| self.outgoing(managed.display_id, what, None))),
+            post,
+            || unreachable!("keyboard input asks for no foreground tier"),
+        )
+    }
+
+    fn allow_background(&self, pid: u32, to: &str) -> Result<(), CoreError> {
+        if self.check_target_policy(pid)?.blocks_background() {
+            return Err(CoreError::forbidden(format!(
+                "target belongs to a Protected App; enable unrestricted mode to {to} without approval"
+            )));
+        }
+        Ok(())
     }
 
     fn find_any_window_at(
@@ -203,11 +291,7 @@ impl WindowsCore {
             req.purpose.as_deref(),
             req.expect_seconds,
         )?;
-        let mut out = Map::new();
-        out.insert("ok".into(), json!(true));
-        out.insert("route".into(), json!(route.as_str()));
-        out.insert("windowId".into(), json!(target.hwnd));
-        Ok(out)
+        Ok(input_reply(route, target.hwnd))
     }
 
     pub(super) fn handle_move(
@@ -220,43 +304,29 @@ impl WindowsCore {
         let modifier_vks = parse_modifiers(&req.modifiers)?;
         let (screen_x, screen_y) = display_point_to_screen(managed.bounds, req.x, req.y)?;
         let target = self.resolve_window_at(&managed, screen_x, screen_y, req.x, req.y)?;
-        let policy = self.check_target_policy(target.pid)?;
-        if policy.blocks_background() {
-            return Err(CoreError::forbidden(
-                "target belongs to a Protected App; enable unrestricted mode to hover without approval",
-            ));
-        }
-        let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
-        let cdp_sent = if let Some(port) = cdp_port {
-            let (lx, ly) = screen_to_window_local_f64(&target, screen_x, screen_y);
-            let action = CdpAction::Move {
-                x: lx,
-                y: ly,
+        self.allow_background(target.pid, "hover")?;
+        let (x, y) = screen_to_window_local_f64(&target, screen_x, screen_y);
+        let route = self.send_routed(
+            &target,
+            Tiers::background(!modifier_vks.is_empty()),
+            &CdpAction::Move {
+                x,
+                y,
                 modifiers: cdp_modifiers_mask(&req.modifiers),
-            };
-            self.try_dispatch_cdp(port, &target.title, &action, None)?
-        } else {
-            false
-        };
-        let route = if cdp_sent {
-            InputRoute::Cdp
-        } else if !modifier_vks.is_empty() {
-            return Err(CoreError::invalid(
-                "move with modifiers requires a CDP-enabled window on Windows",
-            ));
-        } else {
-            self.backend
-                .post_move_screen(target.hwnd, screen_x, screen_y)
-                .map_err(|e| CoreError::failed(e.to_string()))?;
-            InputRoute::PostMessage
-        };
+            },
+            || Ok(None),
+            || {
+                self.backend
+                    .post_move_screen(target.hwnd, screen_x, screen_y)
+            },
+            || {
+                Err(CoreError::invalid(
+                    "move with modifiers requires a CDP-enabled window on Windows",
+                ))
+            },
+        )?;
         self.record_pointer_and_focus(managed.display_id, req.x, req.y, None);
-
-        let mut out = Map::new();
-        out.insert("ok".into(), json!(true));
-        out.insert("route".into(), json!(route.as_str()));
-        out.insert("windowId".into(), json!(target.hwnd));
-        Ok(out)
+        Ok(input_reply(route, target.hwnd))
     }
 
     pub(super) fn handle_drag(
@@ -297,87 +367,61 @@ impl WindowsCore {
         let cross_window = !target.bounds.contains_point(to_sx, to_sy)
             || dest_window.as_ref().is_some_and(|w| w.hwnd != target.hwnd);
         let going = || self.outgoing(managed.display_id, Sent::Navigate, None);
-        let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
-        let route = choose_input_route(
-            cdp_port.is_some() && !cross_window,
-            req.real_input,
-            !modifier_vks.is_empty() || cross_window,
-        );
-        let cdp_sent = if route == InputRoute::Cdp
-            && let Some(port) = cdp_port
-        {
-            let (fx, fy) = screen_to_window_local_f64(&target, from_sx, from_sy);
-            let (tx, ty) = screen_to_window_local_f64(&target, to_sx, to_sy);
-            let action = CdpAction::Drag {
-                from_x: fx,
-                from_y: fy,
-                to_x: tx,
-                to_y: ty,
+        let (from_x, from_y) = screen_to_window_local_f64(&target, from_sx, from_sy);
+        let (to_x, to_y) = screen_to_window_local_f64(&target, to_sx, to_sy);
+        let route = self.send_routed(
+            &target,
+            Tiers {
+                cdp: !cross_window,
+                real_input: req.real_input,
+                foreground: !modifier_vks.is_empty() || cross_window,
+            },
+            &CdpAction::Drag {
+                from_x,
+                from_y,
+                to_x,
+                to_y,
                 modifiers: cdp_modifiers_mask(&req.modifiers),
-            };
-            self.try_dispatch_cdp(port, &target.title, &action, Some(going()))?
-        } else {
-            false
-        };
-        let actual_route = if cdp_sent {
-            InputRoute::Cdp
-        } else {
-            match choose_input_route(
-                false,
-                req.real_input,
-                !modifier_vks.is_empty() || cross_window,
-            ) {
-                InputRoute::PostMessage => {
-                    let going = Some(going());
-                    delivered(
-                        going,
-                        self.backend
-                            .post_drag_screen(target.hwnd, from_sx, from_sy, to_sx, to_sy),
-                    )?;
-                    InputRoute::PostMessage
-                }
-                InputRoute::SendInput => {
-                    let mods_key = modifier_vks_key(&modifier_vks);
-                    let dest_hwnd = dest_window.as_ref().map_or(0, |w| w.hwnd);
-                    self.with_foreground_loan(
-                        &managed,
-                        target.pid,
-                        dest_pid,
-                        &format!(
-                            "drag:{}->{}:{mods_key}:{from_sx},{from_sy}->{to_sx},{to_sy}",
-                            target.hwnd, dest_hwnd
-                        ),
-                        format!("foreground drag on {}", target.title),
-                        req.purpose.as_deref(),
-                        req.expect_seconds,
-                        |permit| {
-                            let going = Some(going());
-                            delivered(
-                                going,
-                                self.backend.send_input_drag(
-                                    permit,
-                                    target.hwnd,
-                                    from_sx,
-                                    from_sy,
-                                    to_sx,
-                                    to_sy,
-                                    &modifier_vks,
-                                ),
-                            )
-                        },
-                    )?;
-                    InputRoute::SendInput
-                }
-                InputRoute::Cdp => unreachable!("CDP disabled in fallback route"),
-            }
-        };
-
+            },
+            || Ok(Some(going())),
+            || {
+                self.backend
+                    .post_drag_screen(target.hwnd, from_sx, from_sy, to_sx, to_sy)
+            },
+            || {
+                let mods_key = modifier_vks_key(&modifier_vks);
+                let dest_hwnd = dest_window.as_ref().map_or(0, |w| w.hwnd);
+                self.with_foreground_loan(
+                    &managed,
+                    target.pid,
+                    dest_pid,
+                    &format!(
+                        "drag:{}->{}:{mods_key}:{from_sx},{from_sy}->{to_sx},{to_sy}",
+                        target.hwnd, dest_hwnd
+                    ),
+                    format!("foreground drag on {}", target.title),
+                    req.purpose.as_deref(),
+                    req.expect_seconds,
+                    |permit| {
+                        let going = Some(going());
+                        delivered(
+                            going,
+                            self.backend.send_input_drag(
+                                permit,
+                                target.hwnd,
+                                from_sx,
+                                from_sy,
+                                to_sx,
+                                to_sy,
+                                &modifier_vks,
+                            ),
+                        )
+                    },
+                )
+            },
+        )?;
         self.record_pointer_and_focus(managed.display_id, req.to_x, req.to_y, Some(target.hwnd));
-        let mut out = Map::new();
-        out.insert("ok".into(), json!(true));
-        out.insert("route".into(), json!(actual_route.as_str()));
-        out.insert("windowId".into(), json!(target.hwnd));
-        Ok(out)
+        Ok(input_reply(route, target.hwnd))
     }
 
     pub(super) fn handle_mouse_button(
@@ -407,58 +451,39 @@ impl WindowsCore {
             ));
         }
         let what = Sent::Click((screen_x.into(), screen_y.into()));
-        let going = || self.outgoing(managed.display_id, what, Some(target.hwnd));
-        let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
-        let route =
-            choose_input_route(cdp_port.is_some(), req.real_input, !modifier_vks.is_empty());
-        let cdp_sent = if route == InputRoute::Cdp
-            && let Some(port) = cdp_port
-        {
-            let (lx, ly) = screen_to_window_local_f64(&target, screen_x, screen_y);
-            let action = CdpAction::MouseButton {
-                x: lx,
-                y: ly,
+        let (local_x, local_y) = screen_to_window_local_f64(&target, screen_x, screen_y);
+        let route = self.send_routed(
+            &target,
+            Tiers {
+                cdp: true,
+                real_input: req.real_input,
+                foreground: !modifier_vks.is_empty(),
+            },
+            &CdpAction::MouseButton {
+                x: local_x,
+                y: local_y,
                 button: MouseButton::Left,
                 down,
                 modifiers: cdp_modifiers_mask(&req.modifiers),
-            };
-            self.try_dispatch_cdp(port, &target.title, &action, Some(going()))?
-        } else {
-            false
-        };
-        let actual_route = if cdp_sent {
-            InputRoute::Cdp
-        } else {
-            match choose_input_route(false, req.real_input, !modifier_vks.is_empty()) {
-                InputRoute::PostMessage => {
-                    let going = Some(going());
-                    delivered(
-                        going,
-                        self.backend.post_mouse_button_screen(
-                            target.hwnd,
-                            screen_x,
-                            screen_y,
-                            MouseButton::Left,
-                            down,
-                        ),
-                    )?;
-                    InputRoute::PostMessage
-                }
-                InputRoute::SendInput => {
-                    return Err(CoreError::invalid(
-                        "split mouseDown/mouseUp is not supported over foreground SendInput; use click or drag instead",
-                    ));
-                }
-                InputRoute::Cdp => unreachable!("CDP disabled in fallback route"),
-            }
-        };
-
+            },
+            || Ok(Some(self.outgoing(managed.display_id, what, Some(target.hwnd)))),
+            || {
+                self.backend.post_mouse_button_screen(
+                    target.hwnd,
+                    screen_x,
+                    screen_y,
+                    MouseButton::Left,
+                    down,
+                )
+            },
+            || {
+                Err(CoreError::invalid(
+                    "split mouseDown/mouseUp is not supported over foreground SendInput; use click or drag instead",
+                ))
+            },
+        )?;
         self.record_pointer_and_focus(managed.display_id, x, y, Some(target.hwnd));
-        let mut out = Map::new();
-        out.insert("ok".into(), json!(true));
-        out.insert("route".into(), json!(actual_route.as_str()));
-        out.insert("windowId".into(), json!(target.hwnd));
-        Ok(out)
+        Ok(input_reply(route, target.hwnd))
     }
 
     pub(super) fn handle_scroll(
@@ -474,91 +499,64 @@ impl WindowsCore {
         }
         let (screen_x, screen_y) = display_point_to_screen(managed.bounds, req.x, req.y)?;
         let target = self.resolve_window_at(&managed, screen_x, screen_y, req.x, req.y)?;
-        let policy = self.check_target_policy(target.pid)?;
-        if policy.blocks_background() {
-            return Err(CoreError::forbidden(
-                "target belongs to a Protected App; enable unrestricted mode to scroll without approval",
-            ));
-        }
+        self.allow_background(target.pid, "scroll")?;
         let going = || self.outgoing(managed.display_id, Sent::Scroll, None);
-        let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
-        let route = choose_input_route(cdp_port.is_some(), false, !modifier_vks.is_empty());
-        let cdp_sent = if route == InputRoute::Cdp
-            && let Some(port) = cdp_port
-        {
-            let (lx, ly) = screen_to_window_local_f64(&target, screen_x, screen_y);
-            let action = CdpAction::Scroll {
-                x: lx,
-                y: ly,
+        let (x, y) = screen_to_window_local_f64(&target, screen_x, screen_y);
+        let route = self.send_routed(
+            &target,
+            Tiers::background(!modifier_vks.is_empty()),
+            &CdpAction::Scroll {
+                x,
+                y,
                 delta_x: req.delta_x,
                 delta_y: req.delta_y,
                 modifiers: cdp_modifiers_mask(&req.modifiers),
-            };
-            self.try_dispatch_cdp(port, &target.title, &action, Some(going()))?
-        } else {
-            false
-        };
-        let actual_route = if cdp_sent {
-            InputRoute::Cdp
-        } else {
-            match choose_input_route(false, false, !modifier_vks.is_empty()) {
-                InputRoute::PostMessage => {
-                    let going = Some(going());
-                    delivered(
-                        going,
-                        self.backend.post_scroll_screen(
-                            target.hwnd,
-                            screen_x,
-                            screen_y,
-                            req.delta_x,
-                            req.delta_y,
-                        ),
-                    )?;
-                    InputRoute::PostMessage
-                }
-                InputRoute::SendInput => {
-                    let mods_key = modifier_vks_key(&modifier_vks);
-                    let dx_units = wheel_delta_units(req.delta_x);
-                    let dy_units = wheel_delta_units(req.delta_y);
-                    self.with_foreground_loan(
-                        &managed,
-                        target.pid,
-                        None,
-                        &format!(
-                            "scroll:{}:{mods_key}:{screen_x},{screen_y}:{dx_units},{dy_units}",
-                            target.hwnd
-                        ),
-                        format!("modified scroll on {}", target.title),
-                        req.purpose.as_deref(),
-                        req.expect_seconds,
-                        |permit| {
-                            let going = Some(going());
-                            delivered(
-                                going,
-                                self.backend.send_input_scroll(
-                                    permit,
-                                    target.hwnd,
-                                    screen_x,
-                                    screen_y,
-                                    req.delta_x,
-                                    req.delta_y,
-                                    &modifier_vks,
-                                ),
-                            )
-                        },
-                    )?;
-                    InputRoute::SendInput
-                }
-                InputRoute::Cdp => unreachable!("CDP disabled in fallback route"),
-            }
-        };
-
+            },
+            || Ok(Some(going())),
+            || {
+                self.backend.post_scroll_screen(
+                    target.hwnd,
+                    screen_x,
+                    screen_y,
+                    req.delta_x,
+                    req.delta_y,
+                )
+            },
+            || {
+                let mods_key = modifier_vks_key(&modifier_vks);
+                let dx_units = wheel_delta_units(req.delta_x);
+                let dy_units = wheel_delta_units(req.delta_y);
+                self.with_foreground_loan(
+                    &managed,
+                    target.pid,
+                    None,
+                    &format!(
+                        "scroll:{}:{mods_key}:{screen_x},{screen_y}:{dx_units},{dy_units}",
+                        target.hwnd
+                    ),
+                    format!("modified scroll on {}", target.title),
+                    req.purpose.as_deref(),
+                    req.expect_seconds,
+                    |permit| {
+                        let going = Some(going());
+                        delivered(
+                            going,
+                            self.backend.send_input_scroll(
+                                permit,
+                                target.hwnd,
+                                screen_x,
+                                screen_y,
+                                req.delta_x,
+                                req.delta_y,
+                                &modifier_vks,
+                            ),
+                        )
+                    },
+                )
+            },
+        )?;
         self.record_pointer_and_focus(managed.display_id, req.x, req.y, None);
-        let mut out = Map::new();
-        out.insert("ok".into(), json!(true));
-        out.insert("route".into(), json!(actual_route.as_str()));
-        out.insert("windowId".into(), json!(target.hwnd));
-        Ok(out)
+        Ok(input_reply(route, target.hwnd))
     }
 
     pub(super) fn handle_type(
@@ -568,47 +566,20 @@ impl WindowsCore {
     ) -> Result<Map<String, Value>, CoreError> {
         let req: TypeRequest = parse_request(params)?;
         let managed = self.live_owned_display_for_action(connection, req.display_id)?;
-        if req.via_input_method {
-            return Err(CoreError::invalid(
-                "viaInputMethod is not yet supported on Windows",
-            ));
-        }
-        if req.input_source.is_some() {
-            return Err(CoreError::invalid(
-                "inputSource selection is not yet supported on Windows",
-            ));
-        }
+        refuse_input_method(req.via_input_method, req.input_source.is_some())?;
         let target = self.resolve_keyboard_target(&managed)?;
-        let policy = self.check_target_policy(target.pid)?;
-        if policy.blocks_background() {
-            return Err(CoreError::forbidden(
-                "target belongs to a Protected App; enable unrestricted mode to type without approval",
-            ));
-        }
+        self.allow_background(target.pid, "type")?;
         let navigates = keychord::text_navigates(&req.text);
-        let going = || navigates.then(|| self.outgoing(managed.display_id, Sent::Navigate, None));
-        let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
-        let cdp_sent = if let Some(port) = cdp_port {
-            let action = CdpAction::InsertText {
+        let route = self.send_keys(
+            &managed,
+            &target,
+            &CdpAction::InsertText {
                 text: req.text.clone(),
-            };
-            self.try_dispatch_cdp(port, &target.title, &action, going())?
-        } else {
-            false
-        };
-        let actual_route = if cdp_sent {
-            InputRoute::Cdp
-        } else {
-            let going = going();
-            delivered(going, self.backend.post_text(target.hwnd, &req.text))?;
-            InputRoute::PostMessage
-        };
-
-        let mut out = Map::new();
-        out.insert("ok".into(), json!(true));
-        out.insert("route".into(), json!(actual_route.as_str()));
-        out.insert("windowId".into(), json!(target.hwnd));
-        Ok(out)
+            },
+            navigates.then_some(Sent::Navigate),
+            || self.backend.post_text(target.hwnd, &req.text),
+        )?;
+        Ok(input_reply(route, target.hwnd))
     }
 
     pub(super) fn handle_key(
@@ -618,47 +589,20 @@ impl WindowsCore {
     ) -> Result<Map<String, Value>, CoreError> {
         let req: KeyRequest = parse_request(params)?;
         let managed = self.live_owned_display_for_action(connection, req.display_id)?;
-        if req.via_input_method {
-            return Err(CoreError::invalid(
-                "viaInputMethod is not yet supported on Windows",
-            ));
-        }
-        if req.input_source.is_some() {
-            return Err(CoreError::invalid(
-                "inputSource selection is not yet supported on Windows",
-            ));
-        }
+        refuse_input_method(req.via_input_method, req.input_source.is_some())?;
         let chord = parse_key_chord(&req.keys).map_err(CoreError::invalid)?;
         let target = self.resolve_keyboard_target(&managed)?;
-        let policy = self.check_target_policy(target.pid)?;
-        if policy.blocks_background() {
-            return Err(CoreError::forbidden(
-                "target belongs to a Protected App; enable unrestricted mode to send keys without approval",
-            ));
-        }
-        let going = || key_sent(&chord).map(|what| self.outgoing(managed.display_id, what, None));
-        let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
-        let cdp_sent = if let Some(port) = cdp_port {
-            let action = CdpAction::KeyChord {
+        self.allow_background(target.pid, "send keys")?;
+        let route = self.send_keys(
+            &managed,
+            &target,
+            &CdpAction::KeyChord {
                 chord: chord.clone(),
-            };
-            self.try_dispatch_cdp(port, &target.title, &action, going())?
-        } else {
-            false
-        };
-        let actual_route = if cdp_sent {
-            InputRoute::Cdp
-        } else {
-            let going = going();
-            delivered(going, self.backend.post_key_chord(target.hwnd, &chord))?;
-            InputRoute::PostMessage
-        };
-
-        let mut out = Map::new();
-        out.insert("ok".into(), json!(true));
-        out.insert("route".into(), json!(actual_route.as_str()));
-        out.insert("windowId".into(), json!(target.hwnd));
-        Ok(out)
+            },
+            key_sent(&chord),
+            || self.backend.post_key_chord(target.hwnd, &chord),
+        )?;
+        Ok(input_reply(route, target.hwnd))
     }
 
     pub(super) fn handle_hold_key(
@@ -699,11 +643,7 @@ impl WindowsCore {
             },
         )?;
 
-        let mut out = Map::new();
-        out.insert("ok".into(), json!(true));
-        out.insert("route".into(), json!(InputRoute::SendInput.as_str()));
-        out.insert("windowId".into(), json!(target.hwnd));
-        Ok(out)
+        Ok(input_reply(InputRoute::SendInput, target.hwnd))
     }
 
     pub(super) fn handle_cursor_position(

@@ -12,10 +12,11 @@ use super::drag_route::modifier_bits;
 use super::keyboard::app_busy;
 use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, popup_closed};
 use super::{
-    Arm, RunStop, check_pointer_bounds, foreign_point_error, going_out, guard_prompt_point,
-    note_sent, outside_menu_bar, show_pointer, stopped_input, target_with_bounds,
+    Acted, RunStop, check_pointer_bounds, finished, foreign_point_error, going_out,
+    guard_prompt_point, note_sent, outside_menu_bar, show_pointer, stopped_input,
+    target_with_bounds,
 };
-use crate::control::server::ControlError;
+use crate::control::server::{ControlError, Reply};
 use crate::control::shared_app::Beside;
 use crate::control::{off, shared_app};
 use crate::core::Core;
@@ -34,7 +35,7 @@ pub(in crate::control::agent) async fn click_action(
     named: Option<ax::Named>,
     stop: Option<&RunStop>,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let (id, point, bounds) = target_with_bounds(core, p, cx).await?;
     let super::super::wire::ClickParams {
         button,
@@ -83,21 +84,19 @@ pub(in crate::control::agent) async fn click_action(
                 "a click with the user's pointer presses its button one to three times",
             )
         })?;
-        return Ok(Arm::Early(
-            queued_click(
-                core,
-                connection,
-                id,
-                call.initial,
-                point,
-                click,
-                modifiers,
-                None,
-                p,
-                cx,
-            )
-            .await,
-        ));
+        return Ok(queued_click(
+            core,
+            connection,
+            id,
+            call.initial,
+            point,
+            click,
+            modifiers,
+            None,
+            p,
+            cx,
+        )
+        .await);
     }
     let aim = aimed_popup(p);
     // Check foreign-display ownership and find the top window in one
@@ -151,9 +150,9 @@ pub(in crate::control::agent) async fn click_action(
         None => hit_window.map(|(t, _)| t),
     };
     if let Some(target) = front_target
-        && let Some(arm) = call.beside_user_window(target, cx).await?
+        && let Some(answer) = call.beside_user_window(target, cx).await?
     {
-        return Ok(arm);
+        return Ok(answer);
     }
     call.post(hit_window, own, bound_to, aim, cx).await
 }
@@ -211,11 +210,7 @@ impl ClickCall<'_> {
         Ok(())
     }
 
-    async fn on_user_display(
-        &self,
-        binding: &DisplayBinding,
-        cx: &mut AsyncApp,
-    ) -> Result<Arm, ControlError> {
+    async fn on_user_display(&self, binding: &DisplayBinding, cx: &mut AsyncApp) -> Acted {
         let (core, id, p, point, count, modifiers) = (
             self.core,
             self.id,
@@ -232,28 +227,26 @@ impl ClickCall<'_> {
             })?;
         let (target_pid, (x, y)) = direct_point(core, binding, point, cx).await?;
         let verb = super::super::queue::gestures::click_verb_label(click.verb());
-        Ok(Arm::Early(
-            queued_direct_input(
-                core,
-                self.connection,
-                binding,
-                p,
-                format!(
-                    "direct-click:{id}:{x}:{y}:{:?}:{count}:{}",
-                    click.button,
-                    modifier_bits(modifiers)
-                ),
-                format!("{verb} at ({x}, {y}) on the user's screen"),
-                target_pid,
-                agent_screen_model::input_queue::DirectAction::Click {
-                    at: point,
-                    click,
-                    flags: crate::mac::input::flags(modifiers).0,
-                },
-                cx,
-            )
-            .await,
-        ))
+        Ok(queued_direct_input(
+            core,
+            self.connection,
+            binding,
+            p,
+            format!(
+                "direct-click:{id}:{x}:{y}:{:?}:{count}:{}",
+                click.button,
+                modifier_bits(modifiers)
+            ),
+            format!("{verb} at ({x}, {y}) on the user's screen"),
+            target_pid,
+            agent_screen_model::input_queue::DirectAction::Click {
+                at: point,
+                click,
+                flags: crate::mac::input::flags(modifiers).0,
+            },
+            cx,
+        )
+        .await)
     }
 
     fn landed_in<T>(
@@ -270,7 +263,7 @@ impl ClickCall<'_> {
         &self,
         target: crate::model::WindowTarget,
         cx: &mut AsyncApp,
-    ) -> Result<Option<Arm>, ControlError> {
+    ) -> Result<Option<Reply>, ControlError> {
         let (core, id, point, count) = (self.core, self.id, self.point, self.count);
         let plain = self.modifiers == crate::keychord::Modifiers::default();
         let left = self.button == Button::Left;
@@ -306,7 +299,7 @@ impl ClickCall<'_> {
                 .await;
                 self.admitted()?;
                 self.landed_in(target, &clicked, cx);
-                Ok(Some(Arm::Early(clicked.and_then(reply))))
+                Ok(Some(clicked.and_then(reply)))
             }
             // The user's window may have focus: no focus record,
             // and nothing posted (#110).
@@ -329,7 +322,7 @@ impl ClickCall<'_> {
                 .await;
                 self.admitted()?;
                 self.landed_in(target, &clicked, cx);
-                Ok(Some(Arm::Early(clicked.and_then(reply))))
+                Ok(Some(clicked.and_then(reply)))
             }
             _ => Ok(None),
         }
@@ -342,7 +335,7 @@ impl ClickCall<'_> {
         bound_to: Option<crate::model::WindowTarget>,
         aim: Option<Aimed>,
         cx: &mut AsyncApp,
-    ) -> Result<Arm, ControlError> {
+    ) -> Acted {
         let (core, id, point, count, p) = (self.core, self.id, self.point, self.count, self.p);
         let forwarder = self.forwarder()?;
         self.still_acting(cx)?;
@@ -430,16 +423,19 @@ impl ClickCall<'_> {
         if stopped {
             return Err(stopped_input(id, "the click", hit.is_some()));
         }
-        Ok(Arm::Finish(if let Some(window) = hit {
-            Ok(json!({ "windowId": window.window_id }))
-        } else {
-            let (x, y) = super::super::wire::point_hint(p);
-            Err(ControlError::not_found(format!(
-                "nothing at ({}, {}): no window there to click",
-                crate::num::round_i64(x),
-                crate::num::round_i64(y)
-            ))
-            .with_sent(false))
-        }))
+        Ok(finished(
+            id,
+            if let Some(window) = hit {
+                Ok(json!({ "windowId": window.window_id }))
+            } else {
+                let (x, y) = super::super::wire::point_hint(p);
+                Err(ControlError::not_found(format!(
+                    "nothing at ({}, {}): no window there to click",
+                    crate::num::round_i64(x),
+                    crate::num::round_i64(y)
+                ))
+                .with_sent(false))
+            },
+        ))
     }
 }

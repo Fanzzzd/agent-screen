@@ -5,22 +5,16 @@ use super::wire::Args;
 use super::{ControlError, Reply};
 use crate::core::Core;
 use crate::core::display::LinuxDisplay;
-#[cfg(target_os = "linux")]
 use crate::core::windows;
-#[cfg(target_os = "linux")]
 use crate::linux::capture;
-#[cfg(target_os = "linux")]
 use crate::linux::input::{InputCommand, MouseButton};
 use agent_screen_mcp::ledger::Ledger;
 use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::app_notes as notes;
-#[cfg(target_os = "linux")]
 use agent_screen_model::keychord::KeyChord;
 use agent_screen_model::model::{DisplayId, EndReason};
-#[cfg(target_os = "linux")]
 use agent_screen_model::{tree::Completeness, watch::Conditions};
 use serde_json::{Map, Value, json};
-#[cfg(target_os = "linux")]
 use std::collections::BTreeMap;
 use std::sync::Arc;
 
@@ -131,7 +125,6 @@ fn handle_agent_ready(args: &Args<'_>) -> Map<String, Value> {
     }))
 }
 
-#[cfg(target_os = "linux")]
 async fn handle_create_display(
     core: &Arc<Core>,
     ledger: &Arc<Ledger>,
@@ -188,18 +181,6 @@ async fn handle_create_display(
     Ok(out)
 }
 
-#[cfg(not(target_os = "linux"))]
-async fn handle_create_display(
-    _core: &Arc<Core>,
-    _ledger: &Arc<Ledger>,
-    _connection: u64,
-    _args: &Args<'_>,
-) -> Reply {
-    Err(ControlError::failed(
-        "agent-screen-linux runs only on Linux",
-    ))
-}
-
 fn handle_end_display(
     core: &Arc<Core>,
     ledger: &Arc<Ledger>,
@@ -254,7 +235,6 @@ pub(super) fn require_display(
     Err(ControlError::not_found(format!("display {id} not found")))
 }
 
-#[cfg(target_os = "linux")]
 async fn handle_screenshot(core: &Arc<Core>, connection: u64, args: &Args<'_>) -> Reply {
     let id = args.req_display_id()?;
     let display = require_display(core, connection, args, id, false)?;
@@ -290,6 +270,9 @@ async fn handle_screenshot(core: &Arc<Core>, connection: u64, args: &Args<'_>) -
     .await
     .map_err(|e| ControlError::failed(e.to_string()))?
     .map_err(|e| ControlError::failed(e.to_string()))?;
+    if settle {
+        require_display(core, connection, args, id, true)?;
+    }
 
     Ok(obj(json!({
         "width": img.width,
@@ -299,12 +282,6 @@ async fn handle_screenshot(core: &Arc<Core>, connection: u64, args: &Args<'_>) -
     })))
 }
 
-#[cfg(not(target_os = "linux"))]
-async fn handle_screenshot(_core: &Arc<Core>, _connection: u64, _args: &Args<'_>) -> Reply {
-    Err(ControlError::failed("Linux only"))
-}
-
-#[cfg(target_os = "linux")]
 async fn handle_settle(core: &Arc<Core>, connection: u64, args: &Args<'_>) -> Reply {
     let id = args.req_display_id()?;
     let display = require_display(core, connection, args, id, false)?;
@@ -313,15 +290,10 @@ async fn handle_settle(core: &Arc<Core>, connection: u64, args: &Args<'_>) -> Re
         .await
         .map_err(|e| ControlError::failed(e.to_string()))?
         .map_err(|e| ControlError::failed(e.to_string()))?;
+    require_display(core, connection, args, id, true)?;
     Ok(obj(json!({ "settled": true })))
 }
 
-#[cfg(not(target_os = "linux"))]
-async fn handle_settle(_core: &Arc<Core>, _connection: u64, _args: &Args<'_>) -> Reply {
-    Err(ControlError::failed("Linux only"))
-}
-
-#[cfg(target_os = "linux")]
 async fn handle_input(
     core: &Arc<Core>,
     connection: u64,
@@ -352,17 +324,6 @@ async fn handle_input(
     Ok(obj(json!({ "ok": true })))
 }
 
-#[cfg(not(target_os = "linux"))]
-async fn handle_input(
-    _core: &Arc<Core>,
-    _connection: u64,
-    _method: ControlMethod,
-    _args: &Args<'_>,
-) -> Reply {
-    Err(ControlError::failed("Linux only"))
-}
-
-#[cfg(target_os = "linux")]
 fn parse_input_command(
     method: ControlMethod,
     args: &Args<'_>,
@@ -438,7 +399,6 @@ fn parse_input_command(
     }
 }
 
-#[cfg(target_os = "linux")]
 async fn handle_window_and_element(
     core: &Arc<Core>,
     _ledger: &Arc<Ledger>,
@@ -513,7 +473,7 @@ async fn handle_window_and_element(
             .map_err(|e| {
                 let msg = e.to_string();
                 if e.is::<windows::StaleElement>() {
-                    ControlError::with_code("stale_element", msg)
+                    ControlError::with_code("tree_unavailable", msg)
                 } else if msg.contains("not found") {
                     ControlError::not_found(msg)
                 } else {
@@ -544,7 +504,6 @@ async fn handle_window_and_element(
     }
 }
 
-#[cfg(target_os = "linux")]
 async fn handle_wait_for_change(
     core: &Arc<Core>,
     connection: u64,
@@ -577,17 +536,6 @@ async fn handle_wait_for_change(
     .map_err(|e| ControlError::failed(e.to_string()));
     core.finish_wait(connection, wait_id, wait_seq);
     result
-}
-
-#[cfg(not(target_os = "linux"))]
-async fn handle_window_and_element(
-    _core: &Arc<Core>,
-    _ledger: &Arc<Ledger>,
-    _connection: u64,
-    _method: ControlMethod,
-    _args: &Args<'_>,
-) -> Reply {
-    Err(ControlError::failed("Linux only"))
 }
 
 fn handle_app_notes(method: ControlMethod, args: &Args<'_>) -> Reply {

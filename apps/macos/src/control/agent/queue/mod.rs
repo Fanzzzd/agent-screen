@@ -14,48 +14,49 @@ use gpui::{AsyncApp, Context, Entity, WeakEntity};
 use serde_json::Value;
 use std::time::{Duration, Instant};
 
-/// Resolve queue intent for an action on display `id`: per-call `purpose` /
-/// `expect_secs` win, falling back to the intent declared on `use_display` (#412).
-pub(in crate::control) fn resolve_queue_intent(
-    c: &Core,
-    id: DisplayId,
-    purpose: Option<&str>,
-    expect_secs: Option<u64>,
-) -> (Option<String>, Option<u64>) {
-    let display = c.displays.get(id);
-    let resolved_purpose = purpose
-        .map(String::from)
-        .or_else(|| display.and_then(|d| d.purpose.clone()));
-    let resolved_expect = expect_secs.or_else(|| display.and_then(|d| d.expect_secs));
-    (resolved_purpose, resolved_expect)
+/// Attach the call's `purpose` / `expect_secs` to a request, falling back to
+/// the intent declared on `use_display` (#412).
+pub(in crate::control) fn set_intent(
+    c: &mut Core,
+    owner: &Owner,
+    request: RequestId,
+    (purpose, expect_secs): Intent,
+) {
+    let display = c.displays.get(owner.display);
+    let purpose = purpose.or_else(|| display.and_then(|d| d.purpose.clone()));
+    let expect_secs = expect_secs.or_else(|| display.and_then(|d| d.expect_secs));
+    if purpose.is_some() || expect_secs.is_some() {
+        c.input_queue
+            .set_intent(owner, request, purpose.as_deref(), expect_secs);
+    }
 }
 
-/// Submit a real-input plan and attach any per-call or display-level intent.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "submits an Input Queue request with explicit owner, plan, and optional intent"
-)]
-pub(super) fn submit_with_intent(
+/// A call's `purpose` and `expect_secs`.
+pub(in crate::control) type Intent = (Option<String>, Option<u64>);
+
+/// A real-input request: its operation, its reason and what it does.
+pub(super) type Ask = (String, String, Option<Plan>);
+
+/// Submit a request for the display's owner on this connection.
+pub(super) fn submit(
     c: &mut Core,
     id: DisplayId,
-    owner: &Owner,
-    operation: String,
-    reason: String,
-    plan: Option<Plan>,
-    purpose: Option<&str>,
-    expect_secs: Option<u64>,
+    connection: u64,
+    (operation, reason, plan): Ask,
+    intent: Intent,
     cx: &mut Context<Core>,
-) -> Result<RequestId, String> {
-    let req = c
+) -> Result<(Owner, RequestId), ControlError> {
+    let owner = c
         .input_queue
-        .submit(owner.clone(), operation, reason, plan)?;
-    let (eff_purpose, eff_expect) = resolve_queue_intent(c, id, purpose, expect_secs);
-    if eff_purpose.is_some() || eff_expect.is_some() {
-        c.input_queue
-            .set_intent(owner, req, eff_purpose.as_deref(), eff_expect);
-    }
+        .owner(id, connection)
+        .map_err(ControlError::invalid)?;
+    let request = c
+        .input_queue
+        .submit(owner.clone(), operation, reason, plan)
+        .map_err(ControlError::invalid)?;
+    set_intent(c, &owner, request, intent);
     cx.notify();
-    Ok(req)
+    Ok((owner, request))
 }
 
 /// Submit a plan for the call's session and wait for the user's answer.
@@ -64,29 +65,11 @@ pub(super) async fn submit_and_wait(
     connection: u64,
     id: DisplayId,
     p: &Args<'_>,
-    (operation, reason): (String, String),
-    plan: Option<Plan>,
+    ask: Ask,
     cx: &mut AsyncApp,
 ) -> Result<(RequestId, Value), ControlError> {
-    let (purpose, expect_secs) = super::wire::turn_intent_arg(p)?;
-    let (owner, request) = core
-        .update(cx, |c, cx| {
-            let owner = c.input_queue.owner(id, connection)?;
-            let purpose = purpose.as_deref();
-            submit_with_intent(
-                c,
-                id,
-                &owner,
-                operation,
-                reason,
-                plan,
-                purpose,
-                expect_secs,
-                cx,
-            )
-            .map(|request| (owner, request))
-        })
-        .map_err(ControlError::invalid)?;
+    let intent = super::wire::turn_intent_arg(p)?;
+    let (owner, request) = core.update(cx, |c, cx| submit(c, id, connection, ask, intent, cx))?;
     let submission = wait_submitted_request(core, connection, id, &owner, request, cx).await?;
     Ok((request, submission.state))
 }
@@ -217,7 +200,6 @@ fn apply_action(
     params: &super::wire::InputQueueParams,
     cx: &mut AsyncApp,
 ) -> Result<Option<u64>, ControlError> {
-    let (purpose, expect_secs) = (params.purpose.as_deref(), params.expect_secs);
     Ok(match params.action {
         Action::Request => {
             let operation = params
@@ -228,22 +210,11 @@ fn apply_action(
                 .reason
                 .clone()
                 .ok_or_else(|| ControlError::invalid("reason is required"))?;
-            Some(
-                core.update(cx, |c, cx| {
-                    let req = c
-                        .input_queue
-                        .submit(owner.clone(), operation, reason, None)?;
-                    let (eff_purpose, eff_expect) =
-                        resolve_queue_intent(c, id, purpose, expect_secs);
-                    if eff_purpose.is_some() || eff_expect.is_some() {
-                        c.input_queue
-                            .set_intent(owner, req, eff_purpose.as_deref(), eff_expect);
-                    }
-                    cx.notify();
-                    Ok::<_, String>(req)
-                })
-                .map_err(ControlError::invalid)?,
-            )
+            let intent = (params.purpose.clone(), params.expect_secs);
+            let ask = (operation, reason, None);
+            let (_, request) =
+                core.update(cx, |c, cx| submit(c, id, owner.connection, ask, intent, cx))?;
+            Some(request)
         }
         Action::Withdraw(request) => {
             core.update(cx, |c, cx| {
@@ -445,19 +416,46 @@ impl Drop for Waiter {
     }
 }
 
-/// In Auto or YOLO, what an `input_pending` adds: the request asks no
-/// card and runs once the user's hands rest, while a call waits on it.
+/// Whether a request ran to its end or stopped partway, as `stopped_why`
+/// says. The error while it waits, with the text for whether the user
+/// declined it, or when it never had its turn.
+pub(super) fn ran(
+    state: &Value,
+    what: &str,
+    nothing_sent: &str,
+    waiting: impl FnOnce(bool) -> String,
+) -> Result<bool, ControlError> {
+    let r = &state["requests"][0];
+    match r["state"].as_str() {
+        Some("completed") => Ok(true),
+        _ if stopped_midway(r) => Ok(false),
+        Some("stopped") => Err(ended_unrun(r, what, nothing_sent)),
+        now => Err(ControlError::input_pending(
+            waiting(now == Some("declined")),
+            state.get("queue").and_then(Value::as_array).cloned(),
+        )),
+    }
+}
+
+pub(super) fn stopped_why(r: &Value) -> String {
+    let reason = r["stopReason"].as_str().unwrap_or("stopped");
+    match r["failure"].as_str() {
+        Some(failure) => format!("{reason}: {failure}"),
+        None => reason.into(),
+    }
+}
+
 /// Whether a request ended after its turn came: it failed, or it was
 /// stopped once input had gone out. One replaced or withdrawn before that
 /// sent nothing.
-pub(super) fn stopped_midway(r: &Value) -> bool {
+fn stopped_midway(r: &Value) -> bool {
     r["state"] == "stopped"
         && (r["sent"] == true || (r["stopReason"] != "Replaced" && r["stopReason"] != "Withdrawn"))
 }
 
 /// The error for a request that was replaced or withdrawn before its turn
 /// came. It is over, so the reply never says that it waits.
-pub(super) fn ended_unrun(r: &Value, what: &str, nothing_sent: &str) -> ControlError {
+fn ended_unrun(r: &Value, what: &str, nothing_sent: &str) -> ControlError {
     let how = match r["stopReason"].as_str() {
         Some("Withdrawn") => "was withdrawn",
         Some("Replaced") => "was replaced by a newer one",
@@ -483,6 +481,8 @@ pub(super) fn sent_note<'a>(r: &Value, nothing_sent: &'a str) -> &'a str {
     }
 }
 
+/// In Auto or YOLO, what an `input_pending` adds: the request asks no
+/// card and runs once the user's hands rest, while a call waits on it.
 pub(super) fn mode_note(state: &Value) -> String {
     let mode = crate::autonomy::mode();
     let waiting = state["requests"][0]["waitingOn"].as_str();

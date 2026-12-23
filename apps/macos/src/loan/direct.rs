@@ -1,8 +1,7 @@
 mod element;
 
 use super::{
-    EXPIRED_ELEMENT, LoanAuth, Reporting, check_containment, resolve_user_display_target,
-    take_direct_element, unfit,
+    LoanAuth, Reporting, check_containment, held_element, resolve_user_display_target, unfit,
 };
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, windows};
@@ -10,7 +9,7 @@ use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::direct_input::{
     EndpointPids, Lift, LiveObservation, TargetExpectation, verify_execution,
 };
-use agent_screen_model::input_queue::{Direct, DirectAction};
+use agent_screen_model::input_queue::{Direct, DirectAction, HeldElement};
 use agent_screen_model::{real_click, real_drag};
 use element::execute_direct_element;
 
@@ -503,14 +502,12 @@ impl Run<'_> {
 
     fn element(
         &self,
-        token: u64,
+        held: &HeldElement,
         window: WindowTarget,
         action: &str,
         value: Option<&str>,
     ) -> Outcome {
-        let Some(named) = take_direct_element(token) else {
-            return Outcome::Refused(EXPIRED_ELEMENT);
-        };
+        let named = held_element(held).delivering();
         let secure_field = ax::is_secure_field(named.element());
         let expectation = || TargetExpectation::Element {
             expect_pid: window.pid,
@@ -612,11 +609,11 @@ pub(super) fn execute_direct(
             chord, duration_ms, ..
         } => run.keyboard(|step| real_input::direct_hold_key(chord, duration_ms, auth, step)),
         DirectAction::Element {
-            token,
+            held,
             window,
             action,
             value,
             ..
-        } => run.element(token, window, &action, value.as_deref()),
+        } => run.element(&held, window, &action, value.as_deref()),
     }
 }

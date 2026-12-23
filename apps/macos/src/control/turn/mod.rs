@@ -3,7 +3,7 @@
 //! reply carries, and the moves `window_turn` decides.
 //!
 //! The model decides; this side counts calls, moves windows one at a time
-//! with `agent::transfer_window`, and answers `place_window` for a window
+//! with `agent::Transfer`, and answers `place_window` for a window
 //! another live session has.
 
 use super::off;

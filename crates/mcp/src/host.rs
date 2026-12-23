@@ -8,7 +8,7 @@ use crate::ledger::Ledger;
 use crate::pipe::Hello;
 use crate::protocol::{AgentReadyRequest, ControlMethod};
 use crate::session::{self, ClientEnv};
-use crate::tools::{self, Output, text};
+use crate::tools::{self, Output, text, whole_i64};
 use rmcp::model::{
     CacheScope, CallToolRequestParams, CallToolResponse, CallToolResult, InitializeResult,
     ListToolsResult, PaginatedRequestParams, ProtocolVersion, ResultType, ServerCapabilities,
@@ -184,8 +184,8 @@ impl ServerHandler for Host {
             return Ok(result.into());
         }
         let ct = context.ct.clone();
-        let display_id = args.get("display_id").and_then(Value::as_i64);
-        let window_id = args.get("window_id").and_then(Value::as_i64);
+        let whole = |name| args.get(name).and_then(|v| whole_i64(v).ok());
+        let (display_id, window_id) = (whole("display_id"), whole("window_id"));
         let tool = tools::log_label(&request.name);
         let span = tracing::info_span!(
             "mcp.tool",

@@ -26,14 +26,12 @@ pub(super) async fn handle_takeover(
                 write!(reason, "\n{}. {step}", index + 1).expect("writing a String cannot fail");
             }
             display.request_help(reason);
-            #[cfg(target_os = "linux")]
             core.persist_display_ownership();
             Ok(obj(json!({ "ok": true })))
         }
         ControlMethod::WithdrawHelp => {
             let had = display.withdraw_help();
             if had {
-                #[cfg(target_os = "linux")]
                 core.persist_display_ownership();
             }
             Ok(obj(json!({ "withdrawn": had })))
@@ -43,7 +41,6 @@ pub(super) async fn handle_takeover(
             agent_screen_model::access::user_instruction(instruction)
                 .map_err(ControlError::invalid)?;
             display.answer_help().map_err(ControlError::invalid)?;
-            #[cfg(target_os = "linux")]
             core.persist_display_ownership();
             Ok(obj(json!({ "ok": true })))
         }
@@ -76,7 +73,6 @@ pub(super) async fn handle_takeover(
                     },
                 };
                 display.set_user_control(to_user);
-                #[cfg(target_os = "linux")]
                 core.persist_display_ownership();
                 return Ok(obj(json!({
                     "control": if to_user { "user" } else { "agent" },

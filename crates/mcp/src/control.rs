@@ -645,9 +645,7 @@ impl Control {
             return Ok(connection.clone());
         }
         let (reader, writer) = self.link.connect(start).await?;
-        if slot.is_some() {
-            self.trees.lock().clear();
-        }
+        self.trees.lock().clear();
         self.ledger.connected();
         let connection = attach(reader, writer);
         self.send_greeting(&connection).await;

@@ -396,7 +396,7 @@ async fn window_state_for_window(
             .get(&window_id)
             .and_then(|nums| nums.get(n))
             .cloned()
-            .with_context(|| format!("element [{n}] is no longer present in window {window_id}"))?;
+            .ok_or(StaleElement)?;
         Some(found)
     } else {
         None

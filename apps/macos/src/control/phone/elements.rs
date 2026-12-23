@@ -76,7 +76,7 @@ pub(super) async fn window_state(
     let tree = tree.map_err(ControlError::failed)?;
     let formatted = tree
         .format_snapshot(scope.root, scope.max_depth, 400)
-        .map_err(ControlError::invalid)?;
+        .map_err(|gone| ControlError::with_code("tree_unavailable", gone))?;
     let total = tree.total_numbered;
     let mut out = json!({
         "window": format!("{} \"{}\"", info.platform.display_name_en(), info.name),

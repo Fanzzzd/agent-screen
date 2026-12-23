@@ -12,7 +12,7 @@ use self::join::{Asked, RIGHT_CLICK};
 use self::stale::{Gate, numbered_element, read_root};
 use super::displays::lifetime::{display, input_display};
 use super::input::keyboard::app_turn;
-use super::input::{Arm, guard_prompt_window};
+use super::input::{Acted, finished, guard_prompt_window};
 use super::queue::gestures::{menu_operation, queued_menu_press};
 use super::screenshot::{display_scale, encode_shot, in_shot};
 use super::user_display::{
@@ -191,7 +191,7 @@ pub(super) async fn element_action(
     connection: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let scope = super::wire::read_scope(p)?;
     let id = if super::wire::reads_element(p) {
         super::displays::lifetime::acting_display(core, p, cx)?
@@ -229,33 +229,31 @@ pub(super) async fn element_action(
         real_input: matches!(super::wire::real_input_param(p, &action), Ok(Some(true))),
     };
     if let Some(reply) = asked.rejoin(core, connection, &binding, p, cx).await {
-        return Ok(Arm::Early(reply));
+        return Ok(reply);
     }
     let named = numbered_element(core, id, window.target, index, cx).await?;
     let element = named.element();
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
-        return Ok(Arm::Early(
-            user_element_action(
-                core,
-                connection,
-                &binding,
-                p,
-                window.target,
-                &action,
-                &named,
-                body_value,
-                cx,
-            )
-            .await,
-        ));
+        return Ok(user_element_action(
+            core,
+            connection,
+            &binding,
+            p,
+            window.target,
+            &action,
+            &named,
+            body_value,
+            cx,
+        )
+        .await);
     }
     // A menu bar title lists its items rather than opening a menu
     // on the user's own menu bar.
     if matches!(action.as_str(), "press" | "click" | "show_menu")
         && let Some(out) = menu_bar_items(core, id, window.target, element, cx).await
     {
-        return Ok(Arm::Early(reply(out)));
+        return Ok(reply(out));
     }
     // Beside the user's window of the same app, a menu would open
     // in their front app and take their keyboard (#110).
@@ -264,7 +262,7 @@ pub(super) async fn element_action(
         return Err(refusal);
     }
     if action == "read_text" {
-        return Ok(Arm::Early(read_text(element, cx).await));
+        return Ok(read_text(element, cx).await);
     }
     // Electron takes a menu item pressed through accessibility for
     // its shortcut: AppKit runs the press with no current event, and
@@ -284,7 +282,7 @@ pub(super) async fn element_action(
         real_input,
     };
     let menu_press = match menu.route(&action, &binding, cx).await? {
-        ControlFlow::Break(arm) => return Ok(arm),
+        ControlFlow::Break(answer) => return Ok(answer),
         ControlFlow::Continue(press) => press,
     };
     // A menu bar command acts on the app's key window, the user's
@@ -387,7 +385,7 @@ impl MenuAsk<'_> {
         press: MenuPress,
         (forwarder, epoch): (&crate::mac::input::Forwarder, u64),
         cx: &mut AsyncApp,
-    ) -> Result<Arm, ControlError> {
+    ) -> Acted {
         let Self {
             core,
             id,
@@ -428,9 +426,9 @@ impl MenuAsk<'_> {
             )));
         }
         if let Some(note) = press.note.map(String::from).or(action_note) {
-            return Ok(Arm::Early(reply(json!({ "note": note }))));
+            return Ok(reply(json!({ "note": note })));
         }
-        Ok(Arm::Finish(Ok(json!({}))))
+        Ok(finished(id, Ok(json!({}))))
     }
 }
 
@@ -440,7 +438,7 @@ impl MenuAsk<'_> {
         action: &str,
         binding: &super::user_display::DisplayBinding,
         cx: &mut AsyncApp,
-    ) -> Result<ControlFlow<Arm, MenuPress>, ControlError> {
+    ) -> Result<ControlFlow<Reply, MenuPress>, ControlError> {
         match action {
             "press" => self.press(cx).await,
             "right_click" if self.real_input == Some(true) => {
@@ -454,7 +452,10 @@ impl MenuAsk<'_> {
         }
     }
 
-    async fn press(&self, cx: &mut AsyncApp) -> Result<ControlFlow<Arm, MenuPress>, ControlError> {
+    async fn press(
+        &self,
+        cx: &mut AsyncApp,
+    ) -> Result<ControlFlow<Reply, MenuPress>, ControlError> {
         let Self {
             core,
             connection,
@@ -513,9 +514,9 @@ impl MenuAsk<'_> {
             && press.route() == agent_screen_model::menu_press::Route::RealClick
         {
             let path = path.clone();
-            return Ok(ControlFlow::Break(Arm::Early(
+            return Ok(ControlFlow::Break(
                 queued_menu_press(core, connection, id, p, target, path, cx).await,
-            )));
+            ));
         }
         // While a real click on the item waits or runs, a press
         // through accessibility would choose it a second time.
@@ -581,7 +582,7 @@ impl MenuAsk<'_> {
         &self,
         binding: &super::user_display::DisplayBinding,
         cx: &mut AsyncApp,
-    ) -> Result<Arm, ControlError> {
+    ) -> Acted {
         let (point, own) = self.click_center(cx).await.map_err(ControlError::failed)?;
         let id = self.id;
         super::input::ensure_still_acting(
@@ -592,21 +593,19 @@ impl MenuAsk<'_> {
             cx,
         )?;
         super::input::outside_menu_bar(id, point)?;
-        Ok(Arm::Early(
-            super::queue::gestures::queued_click(
-                self.core,
-                self.connection,
-                id,
-                Some((binding.kind, binding.lifetime)),
-                point,
-                RIGHT_CLICK,
-                crate::keychord::Modifiers::default(),
-                Some((self.named.clone(), own)),
-                self.p,
-                cx,
-            )
-            .await,
-        ))
+        Ok(super::queue::gestures::queued_click(
+            self.core,
+            self.connection,
+            id,
+            Some((binding.kind, binding.lifetime)),
+            point,
+            RIGHT_CLICK,
+            crate::keychord::Modifiers::default(),
+            Some((self.named.clone(), own)),
+            self.p,
+            cx,
+        )
+        .await)
     }
 
     /// Only the user's front app refused the action, before anything was
@@ -617,7 +616,7 @@ impl MenuAsk<'_> {
         action: &str,
         refused: ControlError,
         cx: &mut AsyncApp,
-    ) -> Result<Arm, ControlError> {
+    ) -> Acted {
         let (button, count) = match action {
             "press" | "click" => ("left", 1),
             "double_click" => ("left", 2),
@@ -642,18 +641,16 @@ impl MenuAsk<'_> {
             ("ownWindows".into(), json!(own)),
         ]);
         super::wire::copy_element_click_context(p, &mut params);
-        Ok(Arm::Early(
-            crate::control::front_queue::queue_if_blocked(
-                core,
-                self.connection,
-                agent_screen_model::input_queue::FrontMethod::Click,
-                &Args::new(&params),
-                Err(refused),
-                Some((super::wire::element_operation(p), self.named.clone())),
-                cx,
-            )
-            .await,
-        ))
+        Ok(crate::control::front_queue::queue_if_blocked(
+            core,
+            self.connection,
+            agent_screen_model::input_queue::FrontMethod::Click,
+            &Args::new(&params),
+            Err(refused),
+            Some((super::wire::element_operation(p), self.named.clone())),
+            cx,
+        )
+        .await)
     }
 }
 

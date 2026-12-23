@@ -218,9 +218,12 @@ fn map_uia_error(err: UiaError) -> CoreError {
         UiaError::WindowUnavailable(w) => {
             CoreError::failed(format!("window {w} is unavailable to UI Automation"))
         }
-        UiaError::RootUnavailable => CoreError::invalid(
-            "requested root element no longer belongs to this window; call get_window_state without root",
-        ),
+        UiaError::RootUnavailable => CoreError {
+            code: "tree_unavailable",
+            ..CoreError::failed(
+                "requested root element no longer belongs to this window; call get_window_state without root",
+            )
+        },
         UiaError::ElementStale(_) => CoreError {
             code: "stale_element",
             message: "The element may have changed. Call get_window_state again.".into(),

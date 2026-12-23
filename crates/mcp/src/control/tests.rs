@@ -70,6 +70,30 @@ fn one_pipe_never_diffs_against_another_sessions_read() {
     assert_eq!(read("other-99"), None);
 }
 
+#[tokio::test]
+async fn a_new_connection_forgets_the_trees_of_one_that_closed_during_a_call() {
+    let app = Arc::new(parking_lot::Mutex::new(None));
+    let end = app.clone();
+    let mut control = Control::default();
+    control.link = AppLink::InProcess(Arc::new(move || {
+        let (host, app) = tokio::io::duplex(4096);
+        *end.lock() = Some(app);
+        let (reader, writer) = tokio::io::split(host);
+        (Box::new(reader), Box::new(writer))
+    }));
+    control.open().await.unwrap();
+    let (scope, tree) = (Scope::default(), TreeSnapshot::complete("before"));
+    control.record_tree(7, 8, scope, tree);
+    app.lock().take();
+    let target = crate::protocol::DisplayOnlyRequest { display_id: 7 };
+    control
+        .call(ControlMethod::Settle, &target)
+        .await
+        .unwrap_err();
+    control.open().await.unwrap();
+    assert_eq!(control.last_tree(7, 8, scope), None);
+}
+
 #[test]
 fn change_baselines_are_separate_for_roots_and_traversal_depths() {
     use agent_screen_model::tree::{Scope, TreeSnapshot, TruncationReasons};

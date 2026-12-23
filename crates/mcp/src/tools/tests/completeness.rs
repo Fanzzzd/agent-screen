@@ -2,6 +2,7 @@ use super::super::args::decode;
 use super::super::elements::{WindowState, act_on_element, get_window_state, wait_for_change};
 use super::{ScriptStep, args, first_text, methods, scripted, shot, wait_output};
 use crate::control::Control;
+use crate::protocol::{ControlMethod, DisplayOnlyRequest};
 use crate::session::Session;
 use crate::tools::Output;
 use agent_screen_model::tree::{Scope, TreeSnapshot, TruncationReasons};
@@ -309,17 +310,21 @@ async fn image_survives_a_tree_timeout_without_repeating_input_or_replacing_the_
     let mut image = shot();
     image["treeError"] = json!("window unavailable to Accessibility");
     let (control, calls) = scripted(vec![
+        ("settle", Ok(json!({}))),
         ("elementAction", Ok(json!({}))),
         ("settle", Ok(json!({}))),
         ("windowState", Ok(image)),
     ]);
+    // The tree has to come from the connection the action uses.
+    let target = DisplayOnlyRequest { display_id: 7 };
+    control.call(ControlMethod::Settle, &target).await.unwrap();
     let baseline = TreeSnapshot::complete("[1] button Open");
     control.record_tree(7, 8, Scope::default(), baseline.clone());
     let content = action(&control, json!({})).await;
     assert_eq!(content.last().unwrap()["type"], "image");
     assert!(first_text(&content).contains("unavailable"));
     assert_eq!(control.last_tree(7, 8, Scope::default()), Some(baseline));
-    assert_eq!(calls.lock().len(), 3);
+    assert_eq!(calls.lock().len(), 4);
 }
 
 #[tokio::test]
@@ -437,43 +442,34 @@ async fn act_on_element_none_skips_tree_read_and_preserves_baselines() {
 }
 
 #[tokio::test]
-async fn act_on_element_changes_skips_screenshots_while_state_keeps_them() {
+async fn changes_after_the_window_closed_lists_the_others_without_a_picture() {
     let (control, calls) = scripted(vec![
-        ("elementAction", Ok(json!({}))),
-        ("settle", Ok(json!({}))),
-        window("[1] button \"OK\""),
-    ]);
-    let content = action(&control, json!({"result":"changes"})).await;
-    assert_eq!(content.len(), 1);
-    assert!(first_text(&content).contains("[1] button \"OK\""));
-    assert!(!first_text(&content).contains("image shows"));
-    assert_eq!(calls.lock()[2].1["image"], json!(false));
-
-    // 2. result: "changes" when the action closes the window lists remaining windows without screenshot.
-    let (control, closed_calls) = scripted(vec![
         ("elementAction", Ok(json!({}))),
         ("settle", Ok(json!({}))),
         ("windowState", Err("not_found|window 8 is gone")),
         ("listWindows", Ok(json!({ "windows": [] }))),
     ]);
-    let closed_content = action(&control, json!({"result":"changes"})).await;
-    assert_eq!(closed_content.len(), 1);
-    assert!(first_text(&closed_content).contains("Window 8 is no longer listed"));
-    let closed_methods: Vec<String> = methods(&closed_calls);
-    assert_eq!(
-        closed_methods,
-        ["elementAction", "settle", "windowState", "listWindows"]
-    );
+    let content = action(&control, json!({"result":"changes"})).await;
+    assert_eq!(content.len(), 1);
+    assert!(first_text(&content).contains("Window 8 is no longer listed"));
+    assert_eq!(calls.lock().len(), 4);
+}
 
+#[tokio::test]
+async fn a_picture_outlasts_the_subtree_its_action_removed() {
     let (control, calls) = scripted(vec![
         ("elementAction", Ok(json!({}))),
         ("settle", Ok(json!({}))),
-        window("[1] button \"OK\""),
+        (
+            "windowState",
+            Err("tree_unavailable|the root element is gone"),
+        ),
+        ("screenshot", Ok(shot())),
     ]);
-    let state_content = action(&control, json!({"result":"state"})).await;
-    assert_eq!(state_content.len(), 2);
-    assert_eq!(state_content[1]["type"], "image");
-    assert!(calls.lock()[2].1.get("image").is_none());
+    let content = action(&control, json!({"root":1})).await;
+    assert!(first_text(&content).contains("the root element is gone"));
+    assert_eq!(content.last().unwrap()["type"], "image");
+    assert_eq!(calls.lock().len(), 4);
 }
 
 #[tokio::test]
@@ -524,8 +520,8 @@ async fn scripted_app_logs_and_rejects_unexpected_calls() {
     let (control, calls) = scripted(vec![("settle", Ok(json!({})))]);
     let err = control
         .call_cancellable(
-            crate::protocol::ControlMethod::Screenshot,
-            &crate::protocol::DisplayOnlyRequest { display_id: 7 },
+            ControlMethod::Screenshot,
+            &DisplayOnlyRequest { display_id: 7 },
             &CancellationToken::new(),
         )
         .await

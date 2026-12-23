@@ -24,6 +24,7 @@ use crate::popup_hold::Transient;
 use crate::sync::LockExt as _;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::sync::Arc;
+use core::any::Any;
 use core::sync::atomic::AtomicBool;
 use serde_json::Value;
 
@@ -145,10 +146,6 @@ pub struct InputQueue {
     /// Whether the most recently ended grant ran only `Plan::Direct` loans
     /// (User Display input, ADR 0032). Read once by `take_ended_only_direct`.
     ended_only_direct: bool,
-    /// Stashed `DirectAction::Element` tokens whose plans were dropped
-    /// (deduplicated, withdrawn, declined, disconnected, or ended), drained
-    /// by the macOS shell/core to release their `AXUIElement` handles.
-    retired_element_tokens: Vec<u64>,
     /// How many displays' cards said a front request waits, when last
     /// asked (`waiting_changed`).
     waiting_shown: usize,
@@ -198,9 +195,9 @@ pub struct Front {
     pub app: String,
     /// For a click, what was under its point as it was queued.
     pub look: Option<Look>,
-    /// For an element's click: the token of the stashed element, which is
-    /// checked again as the click goes out.
-    pub element: Option<u64>,
+    /// For an element's click: the element, which is checked again as the
+    /// click goes out.
+    pub element: Option<HeldElement>,
 }
 
 /// What was under a queued click's point: the window there, and the
@@ -248,6 +245,33 @@ pub struct Direct {
     pub needs_allow: bool,
 }
 
+/// The platform's own reference to an element, which this crate only holds:
+/// it goes with the last request that names it.
+#[derive(Clone)]
+pub struct HeldElement(Arc<dyn Any + Send + Sync>);
+
+impl HeldElement {
+    pub fn new(element: impl Any + Send + Sync) -> Self {
+        Self(Arc::new(element))
+    }
+
+    pub fn get<T: Any>(&self) -> Option<&T> {
+        self.0.downcast_ref()
+    }
+}
+
+impl PartialEq for HeldElement {
+    fn eq(&self, other: &Self) -> bool {
+        Arc::ptr_eq(&self.0, &other.0)
+    }
+}
+
+impl core::fmt::Debug for HeldElement {
+    fn fmt(&self, f: &mut core::fmt::Formatter<'_>) -> core::fmt::Result {
+        f.write_str("HeldElement")
+    }
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum DirectAction {
     Click {
@@ -283,8 +307,7 @@ pub enum DirectAction {
         label: String,
     },
     Element {
-        /// Token referencing the stashed AX element in `loan.rs` (OS-free here).
-        token: u64,
+        held: HeldElement,
         window: WindowTarget,
         element: u64,
         action: String,
@@ -355,9 +378,9 @@ pub struct Click {
     pub region: Rect,
     pub look: Vec<u8>,
     pub element: Option<Box<crate::real_click::Identity>>,
-    /// For a click on a numbered element: the token of the stashed element
-    /// (`DirectAction::Element`), which the loan checks again.
-    pub named: Option<u64>,
+    /// For a click on a numbered element: the element, which the loan
+    /// checks again.
+    pub named: Option<HeldElement>,
     /// When the agent first asked, by the queue's clock.
     pub asked_ms: u64,
     /// The pop-up the agent's screenshot showed at `at`, when the click is
@@ -373,19 +396,6 @@ impl Plan {
             Self::Click(click) => click.named.is_some(),
             Self::Direct(direct) => matches!(direct.action, DirectAction::Element { .. }),
             Self::Drag(_) | Self::MenuItem(_) => false,
-        }
-    }
-
-    /// The token of the stashed element it acts on. Whoever takes it
-    /// releases the element.
-    pub(super) fn take_element(&mut self) -> Option<u64> {
-        match self {
-            Self::Click(click) => click.named.take(),
-            Self::Direct(Direct {
-                action: DirectAction::Element { token, .. },
-                ..
-            }) => Some(core::mem::take(token)).filter(|token| *token != 0),
-            Self::Direct(_) | Self::Drag(_) | Self::MenuItem(_) => None,
         }
     }
 
@@ -483,7 +493,6 @@ impl InputQueue {
             ran: Vec::new(),
             ran_grant: None,
             ended_only_direct: false,
-            retired_element_tokens: Vec::new(),
             waiting_shown: 0,
             previews: BTreeSet::new(),
             outcomes: BTreeMap::new(),

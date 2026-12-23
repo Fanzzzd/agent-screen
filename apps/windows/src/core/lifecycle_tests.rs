@@ -478,6 +478,21 @@ fn screenshot_zoom_and_settle_dispatch_respect_ownership_and_return_png() {
     assert_eq!(settled["settled"], true);
     assert_eq!(settled["stable"], true);
     assert_eq!(settled["displayId"], display_id);
+
+    // In a Takeover the agent may look, but its action gets no feedback.
+    let look = |settle| {
+        let news = true;
+        let request = FollowUpRequest {
+            display_id,
+            settle,
+            news,
+        };
+        core.dispatch(10, "screenshot", &to_params(&request))
+    };
+    core.set_takeover(u64::try_from(display_id).unwrap(), true)
+        .unwrap();
+    assert!(look(false).is_ok());
+    assert!(look(true).is_err());
 }
 
 #[test]

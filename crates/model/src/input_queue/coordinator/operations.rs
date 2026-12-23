@@ -54,12 +54,6 @@ impl InputQueue {
         ok
     }
 
-    /// Drain the stash tokens of elements whose requests were retired
-    /// so the macOS loan module can drop their `AXUIElement` references.
-    pub fn drain_retired_element_tokens(&mut self) -> Vec<u64> {
-        core::mem::take(&mut self.retired_element_tokens)
-    }
-
     /// The front request a retry of `operation` by `owner` joins
     /// (`Queue::retry_of`), using the same collision-free key as `submit_front`.
     pub fn retry_front(&self, owner: &Owner, operation: &str) -> Option<RequestId> {
@@ -143,14 +137,9 @@ impl InputQueue {
         // The caller waits for a request it can run. One without a plan
         // only asks, and must not hold a grant.
         match plan {
-            Some(mut plan) => match self.plans.entry(id) {
-                alloc::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert(plan);
-                }
-                alloc::collections::btree_map::Entry::Occupied(_) => {
-                    self.retired_element_tokens.extend(plan.take_element());
-                }
-            },
+            Some(plan) => {
+                self.plans.entry(id).or_insert(plan);
+            }
             None => {
                 if !self.plans.contains_key(&id)
                     && let Some(seat) = self.queue.seat(id)
@@ -173,7 +162,7 @@ impl InputQueue {
         owner: Owner,
         operation: String,
         reason: String,
-        mut front: Front,
+        front: Front,
     ) -> Result<RequestId, String> {
         let mut reason = trim_owned(reason);
         if let Some((end, _)) = reason.char_indices().nth(REASON_CHARS) {
@@ -193,14 +182,7 @@ impl InputQueue {
                 }
                 .to_string()
             })?;
-        match self.fronts.entry(id) {
-            alloc::collections::btree_map::Entry::Vacant(e) => {
-                e.insert(front);
-            }
-            alloc::collections::btree_map::Entry::Occupied(_) => {
-                self.retired_element_tokens.extend(front.element.take());
-            }
-        }
+        self.fronts.entry(id).or_insert(front);
         self.tick();
         Ok(id)
     }

@@ -7,8 +7,8 @@ use super::super::input::popups::{Aimed, aimed_at, forget_shown, popup_closed};
 use super::super::input::show_pointer;
 use super::super::{Args, reply};
 use super::{
-    ended_unrun, interrupted_note, mode_note, sent_note, stopped_midway, submit_and_wait,
-    submit_with_intent, wait_submitted_request,
+    interrupted_note, mode_note, ran, sent_note, stopped_why, submit, submit_and_wait,
+    wait_submitted_request,
 };
 
 pub(in crate::control::agent) fn click_verb_label(verb: real_click::Verb) -> &'static str {
@@ -99,57 +99,44 @@ pub(in crate::control::agent) async fn queued_drag(
         target.window_id,
         modifier_bits(modifiers)
     );
-    let queued = plan.map(Plan::Drag);
-    let (request, state) =
-        submit_and_wait(core, connection, id, p, (operation, reason), queued, cx).await?;
+    let ask = (operation, reason, plan.map(Plan::Drag));
+    let (request, state) = submit_and_wait(core, connection, id, p, ask, cx).await?;
     let r = &state["requests"][0];
-    match r["state"].as_str() {
-        Some("completed") => {
-            show_pointer(core, id, to.unwrap_or(from), false, cx);
-            reply(json!({
-                "route": "real_input",
-                "requestId": request,
-                "timing": r["timing"],
-                "note": "The drag ran with the user's pointer, which stays on this display until the approval ends. Call input_queue done when you need no more drags with it: the pointer and the user's front app then come back at once, instead of 30 s after your last drag.",
-            }))
-        }
-        // The pop-up at its start closed while the drag waited: nothing
-        // was pressed.
-        Some("stopped") if r["failure"].as_str() == Some(AIM_GONE) => {
-            forget_shown(id);
-            Err(popup_closed(id, p))
-        }
-        _ if stopped_midway(r) => {
-            if r["failure"].as_str() == Some(AIM_GONE_AFTER_PRESS) {
-                forget_shown(id);
-            }
-            Err(ControlError::failed(format!(
-                "The drag with the user's pointer stopped partway ({}{}); the button was let go. Take a screenshot before retrying.{} Input queue status: {state}",
-                r["stopReason"].as_str().unwrap_or("stopped"),
-                r["failure"]
-                    .as_str()
-                    .map(|f| format!(": {f}"))
-                    .unwrap_or_default(),
-                interrupted_note(&state),
-            )))
-        }
-        _ if r["state"] == "stopped" => {
-            Err(ended_unrun(r, "The drag", "No drag or press was sent."))
-        }
-        _ => Err(ControlError::input_pending(
-            format!(
-                "{why} {} Input queue status: {state}. {}{}",
-                sent_note(r, "No drag or press was sent."),
-                mode_note(&state),
-                if plan.is_some() {
-                    "The drag runs with the user's pointer once they allow it and while your call waits: retry the same drag with real_input to wait again, or use input_queue to inspect or withdraw it."
-                } else {
-                    "A press held across calls can't use the user's pointer. Once they allow it, use left_click_drag with real_input for the whole drag."
-                }
-            ),
-            state.get("queue").and_then(Value::as_array).cloned(),
-        )),
+    // The pop-up at its start closed while the drag waited: nothing
+    // was pressed.
+    if r["state"] == "stopped" && r["failure"].as_str() == Some(AIM_GONE) {
+        forget_shown(id);
+        return Err(popup_closed(id, p));
     }
+    let finished = ran(&state, "The drag", "No drag or press was sent.", |_| {
+        format!(
+            "{why} {} Input queue status: {state}. {}{}",
+            sent_note(r, "No drag or press was sent."),
+            mode_note(&state),
+            if plan.is_some() {
+                "The drag runs with the user's pointer once they allow it and while your call waits: retry the same drag with real_input to wait again, or use input_queue to inspect or withdraw it."
+            } else {
+                "A press held across calls can't use the user's pointer. Once they allow it, use left_click_drag with real_input for the whole drag."
+            }
+        )
+    })?;
+    if finished {
+        show_pointer(core, id, to.unwrap_or(from), false, cx);
+        return reply(json!({
+            "route": "real_input",
+            "requestId": request,
+            "timing": r["timing"],
+            "note": "The drag ran with the user's pointer, which stays on this display until the approval ends. Call input_queue done when you need no more drags with it: the pointer and the user's front app then come back at once, instead of 30 s after your last drag.",
+        }));
+    }
+    if r["failure"].as_str() == Some(AIM_GONE_AFTER_PRESS) {
+        forget_shown(id);
+    }
+    Err(ControlError::failed(format!(
+        "The drag with the user's pointer stopped partway ({}); the button was let go. Take a screenshot before retrying.{} Input queue status: {state}",
+        stopped_why(r),
+        interrupted_note(&state),
+    )))
 }
 
 pub(in crate::control::agent) fn real_click_button(button: Button) -> real_click::Button {
@@ -227,46 +214,22 @@ pub(in crate::control::agent) async fn queued_click(
         }
         None => real_click::operation(plan.target.window_id, at, click, modifier_bits(modifiers)),
     };
-    let (purpose, expect_secs) = super::super::wire::turn_intent_arg(p)?;
+    let intent = super::super::wire::turn_intent_arg(p)?;
     let (owner, request) = core.update(cx, |c, cx| {
         if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
             return Err(ended_during_lifetime_in(c, id, initial));
         }
-        let owner = c
-            .input_queue
-            .owner(id, connection)
-            .map_err(ControlError::invalid)?;
         if let Some(named) = &named {
             let still = named.stamp().still();
             still.map_err(|why| stale(named.number(), why))?;
         }
-        let token = named.map(crate::loan::stash_direct_element);
         let plan = agent_screen_model::input_queue::Click {
             asked_ms: c.input_queue.now(),
-            named: token,
+            named: named.map(crate::loan::hold_element),
             ..plan
         };
-        let request = submit_with_intent(
-            c,
-            id,
-            &owner,
-            operation,
-            reason,
-            Some(Plan::Click(plan)),
-            purpose.as_deref(),
-            expect_secs,
-            cx,
-        )
-        .inspect_err(|_| {
-            if let Some(token) = token {
-                crate::loan::release_direct_element(token);
-            }
-        })
-        .map_err(ControlError::invalid)?;
-        for retired in c.input_queue.drain_retired_element_tokens() {
-            crate::loan::release_direct_element(retired);
-        }
-        Ok((owner, request))
+        let ask = (operation, reason, Some(Plan::Click(plan)));
+        submit(c, id, connection, ask, intent, cx)
     })?;
     submitted_click(core, connection, id, (&owner, request), aim, p, cx).await
 }
@@ -299,7 +262,7 @@ pub(in crate::control::agent) async fn submitted_click(
     let super::Submission { state, popup } =
         wait_submitted_request(core, connection, id, owner, request, cx).await?;
     let r = &state["requests"][0];
-    let ran = click_ran(r, &state, verb, (x, y))?;
+    let finished = click_ran(&state, verb, (x, y))?;
     let changed = r["failure"].as_str() == Some(real_click::CONTENT_CHANGED);
     let (waited, refusals) = core.update(cx, |c, cx| {
         let waited = real_click::waited_seconds(asked.asked_ms, c.input_queue.now());
@@ -309,7 +272,7 @@ pub(in crate::control::agent) async fn submitted_click(
         cx.notify();
         (waited, refusals)
     });
-    if ran {
+    if finished {
         show_pointer(core, id, at, true, cx);
         let mut out = json!({
             "windowId": target.window_id,
@@ -347,48 +310,32 @@ pub(in crate::control::agent) async fn submitted_click(
         )));
     }
     Err(ControlError::failed(format!(
-        "The {} with the user's pointer stopped ({}{}); every button it pressed was let go. Take a screenshot before retrying. Input queue status: {state}",
+        "The {} with the user's pointer stopped ({}); every button it pressed was let go. Take a screenshot before retrying. Input queue status: {state}",
         verb.to_lowercase(),
-        r["stopReason"].as_str().unwrap_or("stopped"),
-        r["failure"]
-            .as_str()
-            .map(|f| format!(": {f}"))
-            .unwrap_or_default(),
+        stopped_why(r),
     )))
 }
 
 fn click_ran(
-    r: &Value,
     state: &Value,
     verb: &str,
     (x, y): (impl std::fmt::Display, impl std::fmt::Display),
 ) -> Result<bool, ControlError> {
-    Ok(match r["state"].as_str() {
-        Some("completed") => true,
-        _ if stopped_midway(r) => false,
-        Some("stopped") => {
-            return Err(ended_unrun(
-                r,
-                &format!("The {} at ({x}, {y})", verb.to_lowercase()),
-                "No click was sent.",
-            ));
-        }
-        state_now => {
-            let next = if state_now == Some("declined") {
-                "The user declined: the same click again returns this answer. Use another way, such as act_on_element, or call request_help."
-            } else {
-                "The click runs with the user's pointer once they allow it and while your call waits: make the same click with real_input again to wait again, or use input_queue to inspect or withdraw it."
-            };
-            return Err(ControlError::input_pending(
-                format!(
-                    "The {} at ({x}, {y}) waits for the user to allow their pointer. {} Input queue status: {state}. {}{next}",
-                    verb.to_lowercase(),
-                    sent_note(r, "No click was sent, not on the background route either."),
-                    mode_note(state),
-                ),
-                state.get("queue").and_then(Value::as_array).cloned(),
-            ));
-        }
+    let what = format!("The {} at ({x}, {y})", verb.to_lowercase());
+    ran(state, &what, "No click was sent.", |declined| {
+        let next = if declined {
+            "The user declined: the same click again returns this answer. Use another way, such as act_on_element, or call request_help."
+        } else {
+            "The click runs with the user's pointer once they allow it and while your call waits: make the same click with real_input again to wait again, or use input_queue to inspect or withdraw it."
+        };
+        format!(
+            "{what} waits for the user to allow their pointer. {} Input queue status: {state}. {}{next}",
+            sent_note(
+                &state["requests"][0],
+                "No click was sent, not on the background route either."
+            ),
+            mode_note(state),
+        )
     })
 }
 
@@ -562,12 +509,10 @@ pub(in crate::control::agent) async fn queued_menu_press(
         app,
         path,
     };
-    let plan = Some(Plan::MenuItem(item));
-    let (request, state) =
-        submit_and_wait(core, connection, id, p, (operation, reason), plan, cx).await?;
+    let ask = (operation, reason, Some(Plan::MenuItem(item)));
+    let (request, state) = submit_and_wait(core, connection, id, p, ask, cx).await?;
     let r = &state["requests"][0];
-    let ran = menu_press_ran(r, &state, &label)?;
-    if ran {
+    if menu_press_ran(&state, &label)? {
         return reply(json!({
             "route": "real_input",
             "requestId": request,
@@ -579,35 +524,22 @@ pub(in crate::control::agent) async fn queued_menu_press(
 
 /// Whether the click on a menu item ran to its end; the error while it
 /// waits or when it never had its turn.
-fn menu_press_ran(r: &Value, state: &Value, label: &str) -> Result<bool, ControlError> {
-    Ok(match r["state"].as_str() {
-        Some("completed") => true,
-        _ if stopped_midway(r) => false,
-        Some("stopped") => {
-            return Err(ended_unrun(
-                r,
-                &format!("The click on {label}"),
-                "No click was sent.",
-            ));
-        }
-        state_now => {
-            let next = if state_now == Some("declined") {
-                "The user declined: pressing the same item again returns this answer. Press it with real_input: false to send it as the shortcut, or call request_help."
-            } else {
-                "The click runs with the user's pointer once they allow it and while your call waits: press the same item again to wait again, or use input_queue to inspect or withdraw it. To send it as the shortcut instead, withdraw the request and press the item with real_input: false."
-            };
-            return Err(ControlError::input_pending(
-                format!(
-                    "{label} needs a real click, as Electron takes an item pressed through accessibility for its shortcut. {} Input queue status: {state}. {}{next}",
-                    sent_note(
-                        r,
-                        "No click was sent, and the item was not pressed through accessibility either."
-                    ),
-                    mode_note(state),
-                ),
-                state.get("queue").and_then(Value::as_array).cloned(),
-            ));
-        }
+fn menu_press_ran(state: &Value, label: &str) -> Result<bool, ControlError> {
+    let what = format!("The click on {label}");
+    ran(state, &what, "No click was sent.", |declined| {
+        let next = if declined {
+            "The user declined: pressing the same item again returns this answer. Press it with real_input: false to send it as the shortcut, or call request_help."
+        } else {
+            "The click runs with the user's pointer once they allow it and while your call waits: press the same item again to wait again, or use input_queue to inspect or withdraw it. To send it as the shortcut instead, withdraw the request and press the item with real_input: false."
+        };
+        format!(
+            "{label} needs a real click, as Electron takes an item pressed through accessibility for its shortcut. {} Input queue status: {state}. {}{next}",
+            sent_note(
+                &state["requests"][0],
+                "No click was sent, and the item was not pressed through accessibility either."
+            ),
+            mode_note(state),
+        )
     })
 }
 
@@ -620,12 +552,8 @@ fn menu_press_stopped(r: &Value, state: &Value, label: &str) -> String {
         None => "Whether it had clicked by then is not known. No key was sent.",
     };
     format!(
-        "Choosing {label} with the user's pointer stopped ({}{}). {sent} Take a screenshot before retrying. Input queue status: {state}",
-        r["stopReason"].as_str().unwrap_or("stopped"),
-        r["failure"]
-            .as_str()
-            .map(|f| format!(": {f}"))
-            .unwrap_or_default(),
+        "Choosing {label} with the user's pointer stopped ({}). {sent} Take a screenshot before retrying. Input queue status: {state}",
+        stopped_why(r),
     )
 }
 
@@ -648,8 +576,8 @@ fn popup_hold_copy_names_both_deadlines_and_a_new_hold() {
 #[test]
 fn a_withdrawn_click_that_went_out_is_never_reported_as_unsent() {
     let ended = |state: &str, why: &str, sent: Value| json!({ "state": state, "stopReason": why, "sent": sent });
-    let menu = |r: &Value| menu_press_ran(r, &json!({}), "Edit > Paste");
-    let click = |r: &Value| click_ran(r, &json!({}), "Click", (10, 20));
+    let menu = |r: &Value| menu_press_ran(&json!({ "requests": [r] }), "Edit > Paste");
+    let click = |r: &Value| click_ran(&json!({ "requests": [r] }), "Click", (10, 20));
     for why in ["Withdrawn", "Replaced"] {
         let sent = ended("stopped", why, json!(true));
         assert!(matches!(menu(&sent), Ok(false)), "{why}");

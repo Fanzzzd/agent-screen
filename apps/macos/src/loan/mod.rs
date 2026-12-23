@@ -21,20 +21,12 @@ use crate::model::{DisplayId, Rect, WindowTarget};
 use actions::{execute_click, execute_drag, execute_menu_item};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::direct_input::EndpointPids;
-use agent_screen_model::input_queue::Plan;
+use agent_screen_model::input_queue::{HeldElement, Plan};
 use direct::execute_direct;
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
-
-static DIRECT_ELEMENTS: Mutex<BTreeMap<u64, ax::Named>> = Mutex::new(BTreeMap::new());
-static NEXT_DIRECT_ELEMENT: AtomicU64 = AtomicU64::new(1);
 
 /// Why a loan leaves an element alone that no longer is what the agent saw.
 pub(crate) const STALE_ELEMENT: &str = "the element or its window changed while the action waited, so it may belong to another view; call get_window_state again";
-
-pub(crate) const EXPIRED_ELEMENT: &str =
-    "the element reference expired while waiting; call get_window_state again";
 
 /// Why a loan leaves an element alone, for its receipt.
 fn unfit(why: ax::Unfit) -> &'static str {
@@ -47,28 +39,16 @@ fn unfit(why: ax::Unfit) -> &'static str {
     }
 }
 
-/// Stash the element an agent named, so an OS-free request in the
-/// `InputQueue` can carry its numeric token.
-pub(crate) fn stash_direct_element(element: ax::Named) -> u64 {
-    let token = NEXT_DIRECT_ELEMENT.fetch_add(1, Ordering::Relaxed);
-    DIRECT_ELEMENTS.lock().insert(token, element);
-    token
+/// The element an agent named, for a request to hold.
+pub(crate) fn hold_element(named: ax::Named) -> HeldElement {
+    HeldElement::new(Mutex::new(named))
 }
 
-/// The element of a request that may still wait after it.
-pub(crate) fn stashed_element(token: u64) -> Option<ax::Named> {
-    DIRECT_ELEMENTS.lock().get(&token).cloned()
-}
-
-/// Drop a stashed AX element when its queued request is retired or fails to
-/// enqueue.
-pub(crate) fn release_direct_element(token: u64) {
-    DIRECT_ELEMENTS.lock().remove(&token);
-}
-
-fn take_direct_element(token: u64) -> Option<ax::Named> {
-    let named = DIRECT_ELEMENTS.lock().remove(&token);
-    named.map(ax::Named::delivering)
+pub(crate) fn held_element(held: &HeldElement) -> ax::Named {
+    let Some(named) = held.get::<Mutex<ax::Named>>() else {
+        unreachable!("hold_element makes every held element")
+    };
+    named.lock().clone()
 }
 
 /// Resolve both process IDs (window host + optional hosted remote view panel)
@@ -224,6 +204,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn run_gated_blocks_detach_and_work_after_cancellation() {
