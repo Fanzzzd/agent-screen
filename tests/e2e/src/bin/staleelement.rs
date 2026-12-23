@@ -12,8 +12,8 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     McpClient, ToolResult, allow_on_your_screen, check, e2e_main, e2e_println, fixture, json,
-    kill_ours, listening, out, quit_app, quit_discarding, run, running, sh_lenient, skip, sleep_ms,
-    start_test_app, stop_test_app, wait_gone,
+    kill_ours, listening, out, pid_of, run, running, sh, skip, sleep_ms, start_test_app,
+    stop_test_app,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -133,49 +133,127 @@ fn test(electron: &std::path::Path) -> Result<()> {
         .display_id()
         .context("display id")?;
     chats(&client, id, electron)?;
-    unless_yours("TextEdit", || text_edit(&client, id))?;
-    unless_yours("Calculator", || calculator(&client, id))?;
+    unless_yours(&client, id, "TextEdit", text_edit)?;
+    unless_yours(&client, id, "Calculator", calculator)?;
     client.call("end_display", json!({ "display_id": id }))?;
     client.close();
     Ok(())
 }
 
-/// Runs `body`, which opens `app`, and quits it after.
-fn unless_yours(app: &str, body: impl FnOnce() -> Result<()>) -> Result<()> {
+/// Only the instance started with this run's marker belongs to us.
+fn unless_yours(
+    client: &McpClient,
+    id: u64,
+    app: &str,
+    body: fn(&View<'_>) -> Result<()>,
+) -> Result<()> {
     if running(app) {
         e2e_println!("  left out: {app} is already running and may be yours");
         return Ok(());
     }
     allow_on_your_screen(app, 800, "its first window opens on your screen and moves");
-    let result = body();
+    let marker = format!("StaleElement{app}{}", std::process::id());
+    let mut arguments = vec![
+        "-AppleLanguages",
+        "(en)",
+        "-ApplePersistenceIgnoreState",
+        "YES",
+    ];
     if app == "TextEdit" {
-        quit_discarding(app);
-    } else {
-        quit_app(app);
+        arguments.extend(["-NSShowAppCentricOpenPanelInsteadOfUntitledFile", "NO"]);
     }
-    if !wait_gone(app, 5000) {
-        sh_lenient("/usr/bin/pkill", &["-x", app]);
-        check(&format!("{app} quits"), wait_gone(app, 5000), "");
+    arguments.extend(["-AgentScreenTest", &marker]);
+    let launched = client.call(
+        "launch_app",
+        json!({ "display_id": id, "app": app, "arguments": arguments }),
+    )?;
+    anyhow::ensure!(
+        !launched.is_error && launched.get("wasRunning") == false,
+        "expected a fresh {app}: {}",
+        launched.first_text()
+    );
+    let window = if let Some(window) = launched.window() {
+        window.window_id
+    } else {
+        anyhow::ensure!(
+            launched.get("pending_late_window") == true,
+            "{}",
+            launched.first_text()
+        );
+        let start = std::time::Instant::now();
+        loop {
+            if let Ok(view) = View::of(client, id, app) {
+                break view.window;
+            }
+            anyhow::ensure!(start.elapsed().as_secs() < 30, "no {app} window");
+            sleep_ms(250);
+        }
+    };
+    let pattern = format!("/MacOS/{app} .* -AgentScreenTest {marker}$");
+    let pid = pid_of(&pattern).context("no marked test process")?;
+    anyhow::ensure!(
+        agent_screen_tests::windows_of(pid)
+            .iter()
+            .any(|w| w.id == window),
+        "the marked {app} process does not own window {window}"
+    );
+    let view = View { client, id, window };
+    let result = body(&view);
+    if pid_of(&pattern) == Some(pid) && app == "TextEdit" {
+        close_document(&view)?;
+    }
+    if pid_of(&pattern) == Some(pid) {
+        if agent_screen_tests::windows_of(pid)
+            .iter()
+            .any(|w| w.layer == 0 && w.id != window)
+        {
+            anyhow::bail!("leaving {app} running because it has another window");
+        }
+        let quit = format!(
+            "ObjC.import('AppKit'); $.NSRunningApplication.runningApplicationWithProcessIdentifier({pid}).terminate"
+        );
+        sh("/usr/bin/osascript", &["-l", "JavaScript", "-e", &quit])?;
+        for _ in 0..50 {
+            if pid_of(&pattern) != Some(pid) {
+                return result;
+            }
+            sleep_ms(100);
+        }
+        anyhow::bail!("{app} test process did not quit");
     }
     result
 }
 
+/// Close only the test window. Its save sheet belongs to that same window.
+fn close_document(view: &View<'_>) -> Result<()> {
+    let state = view.read()?;
+    let close = Regex::new(r"(?m)^\s*\[(\d+)\] button\(closebutton\)")?;
+    let button = close
+        .captures(state.first_text())
+        .context("no document close button")?[1]
+        .parse()?;
+    let pressed = view.act(button, "press", None)?;
+    anyhow::ensure!(!pressed.is_error, "{}", pressed.first_text());
+    for _ in 0..30 {
+        sleep_ms(100);
+        let sheet = view.read()?;
+        if sheet.is_error {
+            break;
+        }
+        if let Ok(delete) = number(&sheet, "Delete") {
+            let pressed = view.act(delete, "press", None)?;
+            anyhow::ensure!(!pressed.is_error, "{}", pressed.first_text());
+            break;
+        }
+    }
+    Ok(())
+}
+
 /// `AppKit` fails to give the description of an unlabelled text view, every
 /// time it is read.
-fn text_edit(client: &McpClient, id: u64) -> Result<()> {
-    client.call(
-        "launch_app",
-        json!({
-            "display_id": id,
-            "app": "TextEdit",
-            "arguments": [
-                "-ApplePersistenceIgnoreState", "YES",
-                "-NSShowAppCentricOpenPanelInsteadOfUntitledFile", "NO"
-            ]
-        }),
-    )?;
+fn text_edit(document: &View<'_>) -> Result<()> {
+    let View { client, id, .. } = document;
     sleep_ms(700);
-    let document = View::of(client, id, "TextEdit")?;
     let state = document.read()?;
     let line = Regex::new(r"(?m)^\s*\[(\d+)\] textarea\b")?;
     let text: u64 = line
@@ -238,24 +316,38 @@ fn text_edit(client: &McpClient, id: u64) -> Result<()> {
 
 /// `AppKit` fails to give the subrole of these toolbar buttons, every time it
 /// is read.
-fn calculator(client: &McpClient, id: u64) -> Result<()> {
-    client.call(
-        "launch_app",
-        json!({
-            "display_id": id,
-            "app": "Calculator",
-            "arguments": ["-AppleLanguages", "(en)", "-ApplePersistenceIgnoreState", "YES"]
-        }),
-    )?;
-    sleep_ms(700);
-    let window = View::of(client, id, "Calculator")?;
-    let state = window.read()?;
-    check(
-        "buttons with no subrole read whole",
-        !state.first_text().contains("partial read error"),
-        state.first_text(),
-    );
-    for name in ["Show Sidebar", "Mode"] {
+fn calculator(window: &View<'_>) -> Result<()> {
+    let mut expected = None;
+    for step in 0..3 {
+        let start = std::time::Instant::now();
+        let (state, sidebar) = loop {
+            let state = window.read()?;
+            if let Some(label) = ["Show Sidebar", "Hide Sidebar"]
+                .into_iter()
+                .find(|label| number(&state, label).is_ok() && expected.is_none_or(|s| s == *label))
+                && number(&state, "Mode").is_ok()
+            {
+                break (state, label);
+            }
+            anyhow::ensure!(
+                start.elapsed().as_secs() < 5,
+                "toolbar not ready: {}",
+                state.first_text()
+            );
+            sleep_ms(100);
+        };
+        check(
+            "buttons with no subrole read whole",
+            !state.first_text().contains("partial read error"),
+            state.first_text(),
+        );
+        // Toggle twice, waiting for the new label before each press.
+        let name = if step == 2 { "Mode" } else { sidebar };
+        expected = Some(if sidebar == "Show Sidebar" {
+            "Hide Sidebar"
+        } else {
+            "Show Sidebar"
+        });
         let button = number(&state, name)?;
         let below = window.read_below(button)?;
         check(
