@@ -508,5 +508,12 @@ fn only_rows_the_agent_could_rebuild_become_a_baseline() {
     // A wait names the changes only, so its tree is no baseline for a compact answer.
     assert_eq!(trees.update(key, b.clone(), Delivery::WaitOnly), Some(a));
     assert_eq!(trees.update(key, b.clone(), Delivery::Changes), None);
-    assert_eq!(trees.update(key, b.clone(), Delivery::State), Some(b));
+    assert_eq!(
+        trees.update(key, b.clone(), Delivery::State),
+        Some(b.clone())
+    );
+    // A diff leaves out where a row moved to.
+    let moved = TreeSnapshot::complete("  [1] button C");
+    assert_eq!(trees.update(key, moved.clone(), Delivery::Changes), Some(b));
+    assert_eq!(trees.update(key, moved, Delivery::State), None);
 }

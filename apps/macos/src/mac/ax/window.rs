@@ -6,7 +6,7 @@ use super::ffi::{
     try_element_attribute, try_elements_attribute, try_string_attribute, window_id,
 };
 use super::placement::MoveError;
-use super::{Element, file_url_path};
+use super::{Element, SnapshotError, file_url_path};
 use crate::model::{Rect, WindowTarget};
 use crate::numbers::{Face, Live};
 use agent_screen_model::hosted_panel::Sheet;
@@ -354,6 +354,18 @@ pub(crate) enum Belongs {
     /// The app didn't answer within the messaging timeout, as a busy app
     /// doesn't, or failed to say how the element looks.
     Unanswered,
+}
+
+impl Belongs {
+    /// Whether a tree can start here. An app that doesn't answer may still
+    /// have the element.
+    pub(crate) fn as_root(&self) -> Result<(), SnapshotError> {
+        match self {
+            Self::Here(_) => Ok(()),
+            Self::Gone => Err(SnapshotError::RootUnavailable),
+            Self::Unanswered => Err(SnapshotError::WindowUnavailable),
+        }
+    }
 }
 
 /// Validate a retained number before a scoped read or action. Partial

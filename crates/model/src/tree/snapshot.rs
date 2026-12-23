@@ -421,16 +421,21 @@ impl TreeBaselines {
             .as_ref()
             .filter(|(_, _, shown)| *shown)
             .map(|(_, tree, _)| tree);
-        let shown = match delivery {
-            Delivery::State => true,
-            Delivery::Changes => before.is_none_or(TreeSnapshot::is_complete),
-            Delivery::WaitOnly => before == Some(&snapshot),
-        };
+        let unchanged = before == Some(&snapshot);
         let next = match (&previous, snapshot.is_truncated()) {
-            (Some((_, existing, visible)), true) if *visible || !shown => {
+            (Some((_, existing, visible)), true)
+                if *visible || matches!(delivery, Delivery::WaitOnly) =>
+            {
                 existing.merge_partial(&snapshot)
             }
             _ => snapshot,
+        };
+        let shown = match delivery {
+            Delivery::State => true,
+            Delivery::Changes => {
+                before.is_none_or(|before| before.is_complete() && before.same_layout(&next))
+            }
+            Delivery::WaitOnly => unchanged,
         };
         let before = previous.and_then(|(_, tree, visible)| visible.then_some(tree));
         let mut bytes = next.tree.capacity();

@@ -63,11 +63,9 @@ pub(super) async fn window_state_action(
     let epoch = core.update(cx, |c, _| c.numbers(id, target.window_id).epoch());
     let capture_window = want_image && root.is_ok();
     let walk_task = cx.background_executor().spawn(async move {
-        let res = root
-            .map_err(|_| ax::SnapshotError::RootUnavailable)
-            .and_then(|root| {
-                ax::snapshot(target, origin, scale, root.map(|r| r.0), scope.max_depth)
-            });
+        let res = root.and_then(|root| {
+            ax::snapshot(target, origin, scale, root.map(|r| r.0), scope.max_depth)
+        });
         (res, started.elapsed(), app::bundle_id(target.pid))
     });
     let shot = async {
@@ -121,18 +119,7 @@ pub(super) async fn window_state_action(
             add_strayed(core, id, &mut result, cx);
             return Ok(result);
         }
-        Err(ax::SnapshotError::WindowUnavailable) => {
-            return Err(ControlError::with_code(
-                "tree_unavailable",
-                "the app did not answer Accessibility in time",
-            ));
-        }
-        Err(ax::SnapshotError::RootUnavailable) => {
-            return Err(ControlError::with_code(
-                "tree_unavailable",
-                "the root element no longer belongs to this window; call get_window_state without root to find it again",
-            ));
-        }
+        Err(error) => return Err(error.into()),
     };
     let count = snapshot.elements.len();
     let complete =
@@ -215,7 +202,9 @@ pub(super) async fn element_action(
         verify_user_display_window_read(core, &binding, window.target, cx).await?;
     }
     // Validate the requested result root before any action occurs.
-    read_root(core, id, window.target, scope.root, cx).await?;
+    read_root(core, id, window.target, scope.root, cx)
+        .await
+        .map_err(|error| ControlError::from(error).with_sent(false))?;
     let super::wire::ElementActionBody {
         element: index,
         action,

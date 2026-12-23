@@ -6,7 +6,7 @@ use super::ffi::{
     try_element_attribute, try_elements_attribute,
 };
 use super::window::{frame, frame_from, window_element};
-use super::{Element, in_window, window_or_sheet};
+use super::{Element, belongs, window_or_sheet};
 use crate::model::{Rect, WindowTarget};
 use crate::numbers::Face;
 use agent_screen_model::tree::{Completeness, TruncationReasons};
@@ -205,11 +205,8 @@ pub(crate) fn snapshot(
     max_depth: Option<usize>,
 ) -> Result<Snapshot, SnapshotError> {
     let window = window_or_sheet(target).ok_or(SnapshotError::WindowUnavailable)?;
-    if root
-        .as_ref()
-        .is_some_and(|element| !in_window(element, target, false))
-    {
-        return Err(SnapshotError::RootUnavailable);
+    if let Some(root) = &root {
+        belongs(root, target, false).as_root()?;
     }
     ask_for_web_tree(target.pid, &window);
     let title = string_attribute(&window, "AXTitle");
