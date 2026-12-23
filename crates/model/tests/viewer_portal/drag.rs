@@ -1,5 +1,5 @@
 use super::*;
-use alloc::collections::VecDeque;
+use std::collections::VecDeque;
 
 #[test]
 fn every_drag_sample_matches_physical_travel_across_scale_latency_and_source_changes() {

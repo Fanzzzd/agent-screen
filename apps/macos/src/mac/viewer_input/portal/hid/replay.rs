@@ -54,11 +54,11 @@ fn mouse(kind: CGEventType, raw: Point) -> CFRetained<CGEvent> {
     CGEvent::new_mouse_event(None, kind, CGPoint::new(raw.0, raw.1), CGMouseButton::Left).unwrap()
 }
 
-fn decode(cg: &CGEvent, ms: u64) -> PointerEvent<'_> {
+fn begin<'a>(rt: &mut PortalRuntime, cg: &'a CGEvent, ms: u64) -> PointerEvent<'a> {
     let capture = Capture {
         decoded: Ok(Stamp(Duration::from_millis(ms))),
     };
-    PointerEvent::decode(CGEvent::r#type(Some(cg)), cg, capture).unwrap()
+    PointerEvent::begin(rt, CGEvent::r#type(Some(cg)), cg, capture).unwrap()
 }
 
 struct Replay<'a> {
@@ -95,7 +95,7 @@ impl<'a> Replay<'a> {
         let mut rt = PortalRuntime::new();
         rt.model.set_geometry(Some(g), users);
         CGEvent::set_location(Some(cg), CGPoint::new(at.0, at.1));
-        let event = decode(cg, 0);
+        let event = begin(&mut rt, cg, 0);
         let target = rt
             .model
             .activate(g, event.kind, at, event.timestamp(), users, vec![])
@@ -124,7 +124,7 @@ impl<'a> Replay<'a> {
     fn send(&mut self, event: &CGEvent, ms: u64, completed: Option<u64>) -> PortalStep {
         self.pointer.warp.set(None);
         self.pointer.completion = completed.map(|t| Stamp(Duration::from_millis(t)));
-        decode(event, ms).step(&mut self.rt, false, &self.pointer)
+        begin(&mut self.rt, event, ms).step(&mut self.rt, false, &self.pointer)
     }
 
     fn title(&mut self, frame: Rect) {

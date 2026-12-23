@@ -80,7 +80,7 @@ Debug lines name apps, windows and element roles the agents worked with. Read th
 Run the model and macOS event replays without moving the pointer:
 
 ```sh
-cargo test -p agent-screen-model --lib viewer_portal
+cargo test -p agent-screen-model --test viewer_portal
 cargo test -p agent-screen --bin AgentScreen portal::hid::replay
 ```
 

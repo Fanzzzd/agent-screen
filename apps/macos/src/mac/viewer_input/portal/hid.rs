@@ -90,8 +90,21 @@ impl PointerIo for SystemPointer {
 }
 
 impl<'a> PointerEvent<'a> {
-    fn decode(native: CGEventType, cg: &'a CGEvent, capture: Capture) -> Option<Self> {
+    fn begin(
+        rt: &mut PortalRuntime,
+        native: CGEventType,
+        cg: &'a CGEvent,
+        capture: Capture,
+    ) -> Option<Self> {
         let kind = portal_event_kind(native, cg)?;
+        if matches!(kind, PortalEventKind::Down(_))
+            && rt
+                .model
+                .window_press()
+                .is_some_and(|press| press.released(&rt.model))
+        {
+            rt.end_window_tracking(true);
+        }
         let loc = CGEvent::location(Some(cg));
         Some(Self {
             cg,
@@ -193,10 +206,11 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
     if super::reconcile_after_panic() {
         return Some(true);
     }
-    let event = PointerEvent::decode(kind, cg, capture)?;
+    let mut rt = PORTAL.lock();
+    let event = PointerEvent::begin(&mut rt, kind, cg, capture)?;
     let event_kind = event.kind;
     let rejected = super::desktop::rejected_tail(event_kind);
-    let routed = route_event(event, probe, rejected);
+    let routed = route_event(rt, event, probe, rejected);
     if matches!(event_kind, PortalEventKind::Down(_)) && !is_active() {
         portal_focus::revoke_activation(None);
     }
@@ -209,10 +223,14 @@ pub(in crate::mac::viewer_input) fn handle_hid_event(
     routed
 }
 
-fn route_event(mut event: PointerEvent<'_>, probe: &mut HitTest, discarded: bool) -> Option<bool> {
+fn route_event(
+    mut rt: parking_lot::MutexGuard<'_, PortalRuntime>,
+    mut event: PointerEvent<'_>,
+    probe: &mut HitTest,
+    discarded: bool,
+) -> Option<bool> {
     let PointerEvent { cg, kind, .. } = event;
 
-    let mut rt = PORTAL.lock();
     if rt.pointer.deferred().is_some() {
         let visit = rt.visit;
         drop(rt);

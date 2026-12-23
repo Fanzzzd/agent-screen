@@ -35,6 +35,29 @@ fn after_hid_drag(dx: i32) -> (Replay<'static>, Point) {
 }
 
 #[test]
+fn an_outside_click_retires_the_previous_window_repair() {
+    let outside = (40., 40.);
+    for button in [CGEventType::LeftMouseDown, CGEventType::RightMouseDown] {
+        let (mut portal, to) = after_hid_drag(5);
+        let press = portal.rt.model.window_press().unwrap();
+        portal.send(&mouse(CGEventType::LeftMouseUp, to), 40, None);
+        portal.rt.model.force_exit(USERS);
+        let moved = Rect::new(DISPLAY.max_x() - 10., to.1 - 20., 360., 240.);
+        let repair = |r: &Replay<'_>| press.repair(&r.rt.model, moved, DISPLAY, to);
+        assert_eq!(
+            portal.send(&mouse(CGEventType::MouseMoved, outside), 45, None),
+            PortalStep::PassThrough
+        );
+        assert!(repair(&portal).is_some());
+        assert_eq!(
+            portal.send(&mouse(button, outside), 50, None),
+            PortalStep::PassThrough
+        );
+        assert_eq!(repair(&portal), None, "{button:?}");
+    }
+}
+
+#[test]
 fn first_stationary_packet_after_hid_does_not_replay_a_correction() {
     for flags in [CGEventFlags::empty(), CGEventFlags::MaskNonCoalesced] {
         let (mut portal, to) = after_hid_drag(27);

@@ -1,10 +1,12 @@
+#![cfg(test)]
+
 mod drag;
 mod presses;
 mod window;
 
-use crate::{model::Rect, pointer_turn::Stamp, viewer_portal::*};
 use PortalEventKind::{Down, Drag, Move, Scroll, Up};
 use PortalStep::{DeliverThenExit, Exit, Hold, PassThrough, ProbeEntry, Route};
+use agent_screen_model::{model::Rect, pointer_turn::Stamp, viewer_portal::*};
 use core::time::Duration;
 
 const USER_SCREEN: Rect = Rect::new(0., 0., 1280., 720.);
@@ -55,7 +57,16 @@ fn device(kind: PortalEventKind, raw: Point, delta: Point, ms: u64) -> PortalInp
     }
 }
 
-impl ViewerPortal {
+trait Gesture {
+    fn send(&mut self, input: PortalInput) -> PortalStep;
+    fn send_in(&mut self, input: PortalInput, users: &[Rect]) -> PortalStep;
+    #[track_caller]
+    fn corrected(&mut self, input: PortalInput, ms: u64) -> Point;
+    #[track_caller]
+    fn title(&mut self, frame: Rect) -> WindowPress;
+}
+
+impl Gesture for ViewerPortal {
     fn send(&mut self, input: PortalInput) -> PortalStep {
         self.send_in(input, USERS)
     }
@@ -65,7 +76,6 @@ impl ViewerPortal {
             .deliver(|| None, |_| Some(input.timestamp))
     }
 
-    #[track_caller]
     fn corrected(&mut self, input: PortalInput, ms: u64) -> Point {
         let mut correction = None;
         self.prepare(input, USERS).deliver(
@@ -78,7 +88,6 @@ impl ViewerPortal {
         correction.expect("expected a hardware correction")
     }
 
-    #[track_caller]
     fn title(&mut self, frame: Rect) -> WindowPress {
         self.press_window(frame, WindowHit::Title)
             .expect("title press")
