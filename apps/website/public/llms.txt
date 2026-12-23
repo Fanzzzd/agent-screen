@@ -1,6 +1,6 @@
 # Agent Screen
 
-> Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. Current release: 0.1.62 (2026-12-22).
+> Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. Current release: 0.1.63 (2026-12-23).
 
 - Website: https://agentscreen.app/
 - Full reference for agents and AI search: https://agentscreen.app/llms-full.txt
