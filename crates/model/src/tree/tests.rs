@@ -319,11 +319,13 @@ fn baselines_merge_partial_edits_idempotently_while_retaining_unseen_complete_no
     assert!(stored.tree.contains("[8] button \"Drafts\""));
 
     // Repeating the identical partial read must be idempotent (no repeated diff firing).
-    let before_repeat = baselines.record(1, 10, scope, p1.clone()).unwrap();
+    let before_repeat = baselines.peek(1, 10, scope).cloned().unwrap();
+    baselines.record(1, 10, scope, p1.clone());
     assert_eq!(before_repeat.diff(&p1), None);
 
     // Reverting an edit in a subsequent partial read is detected cleanly.
-    let before_revert = baselines.record(1, 10, scope, p1_reverted.clone()).unwrap();
+    let before_revert = baselines.peek(1, 10, scope).cloned().unwrap();
+    baselines.record(1, 10, scope, p1_reverted.clone());
     assert_eq!(
         before_revert.diff(&p1_reverted).as_deref(),
         Some("~ [1] button \"Reply\" at (40,20) 30×30")
@@ -335,7 +337,8 @@ fn baselines_merge_partial_edits_idempotently_while_retaining_unseen_complete_no
         TREE.replace("row \"Inbox\"", "row \"Inbox (1)\"")
             .replace("    [4] row \"Sent\" at (60,120) 200×20\n", "")
     ));
-    let before_complete = baselines.record(1, 10, scope, c_recovered.clone()).unwrap();
+    let before_complete = baselines.peek(1, 10, scope).cloned().unwrap();
+    baselines.record(1, 10, scope, c_recovered.clone());
     let diff = before_complete.diff(&c_recovered).unwrap();
     assert_eq!(
         diff,
@@ -517,17 +520,22 @@ fn only_rows_the_agent_could_rebuild_become_a_baseline() {
     assert_eq!(trees.update(key, moved.clone(), Delivery::Changes), Some(b));
     assert_eq!(trees.update(key, moved, Delivery::State), None);
 
-    // Merging keeps the old order, which a shown partial tree contradicts.
+    // A cut read keeps the rows it missed, for waits only.
     let whole = TreeSnapshot::complete("[1] button A\n[2] button B");
-    let partial = |tree| TreeSnapshot::truncated(tree, TruncationReasons::NODE_CAP);
-    for (cut, usable) in [
-        ("[2] button B\n[1] button A", false),
-        ("[2] button B", true),
-    ] {
-        let mut trees = TreeBaselines::new();
-        trees.update(key, whole.clone(), Delivery::State);
-        trees.update(key, partial(cut), Delivery::State);
-        let before = trees.update(key, whole.clone(), Delivery::State);
-        assert_eq!(before.is_some(), usable, "{cut}");
+    for hidden in [false, true] {
+        for delivery in [Delivery::State, Delivery::Changes] {
+            let mut trees = TreeBaselines::new();
+            if hidden {
+                trees.update(key, whole.clone(), Delivery::WaitOnly);
+            } else {
+                trees.update(key, whole.clone(), Delivery::State);
+            }
+            let cut = TreeSnapshot::truncated("[2] button B", TruncationReasons::NODE_CAP);
+            trees.update(key, cut, delivery);
+            assert_eq!(trees.get(7, 8, Scope::default()), Some(&whole));
+            let usable = !hidden && matches!(delivery, Delivery::Changes);
+            let before = trees.update(key, whole.clone(), Delivery::State);
+            assert_eq!(before.is_some(), usable);
+        }
     }
 }

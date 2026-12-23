@@ -232,22 +232,13 @@ impl TreeSnapshot {
     /// A row edit can describe an update only if order, nesting and
     /// unnumbered lines (such as depth limits) still match.
     pub fn same_layout(&self, after: &Self) -> bool {
-        self.layout().eq(after.layout())
-    }
-
-    fn layout(&self) -> impl Iterator<Item = &str> {
-        self.tree
-            .lines()
-            .map(|line| match (number(line), line.split_once(']')) {
+        fn key(line: &str) -> &str {
+            match (number(line), line.split_once(']')) {
                 (Some(_), Some((prefix, _))) => prefix,
                 _ => line,
-            })
-    }
-
-    /// Whether `whole` has every row of this tree, in the same order.
-    fn is_part_of(&self, whole: &Self) -> bool {
-        let mut rows = whole.layout();
-        self.layout().all(|row| rows.any(|other| other == row))
+            }
+        }
+        self.tree.lines().map(key).eq(after.tree.lines().map(key))
     }
 
     /// What changed from `self` (before) to `after`, by element number.
@@ -430,19 +421,16 @@ impl TreeBaselines {
             .as_ref()
             .filter(|(_, _, shown)| *shown)
             .map(|(_, tree, _)| tree);
-        let unchanged = before == Some(&snapshot);
         let merged = previous
             .as_ref()
-            .filter(|(_, _, shown)| *shown || matches!(delivery, Delivery::WaitOnly))
             .filter(|_| snapshot.is_truncated())
             .map(|(_, tree, _)| tree.merge_partial(&snapshot));
         let next = merged.as_ref().unwrap_or(&snapshot);
-        let shown = match delivery {
-            Delivery::State => snapshot.is_part_of(next),
-            Delivery::Changes => {
-                before.is_none_or(|before| before.is_complete() && before.same_layout(next))
-            }
-            Delivery::WaitOnly => unchanged,
+        let shown = match (delivery, before) {
+            (Delivery::WaitOnly, _) => before == Some(&snapshot),
+            (Delivery::Changes, Some(before)) => before.is_complete() && before.same_layout(next),
+            // A cut tree can contradict the complete one it merges into.
+            _ => merged.is_none() || (before.is_some() && next.is_truncated()),
         };
         let next = merged.unwrap_or(snapshot);
         let before = previous.and_then(|(_, tree, visible)| visible.then_some(tree));
