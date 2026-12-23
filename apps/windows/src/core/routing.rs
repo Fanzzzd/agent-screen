@@ -7,12 +7,15 @@ use super::input::display_point_to_screen;
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
 use crate::win::cdp::cdp_modifiers_mask;
 use crate::win::input::{parse_modifier_vk, wheel_delta_units};
-use crate::win::windows::{MouseButton, WindowInfo, parse_key_chord, window_belongs_to_display};
+use crate::win::windows::{
+    MouseButton, WindowError, WindowInfo, parse_key_chord, window_belongs_to_display,
+};
 use agent_screen_mcp::protocol::{
     ClickRequest, DisplayOnlyRequest, DragRequest, HoldKeyRequest, KeyRequest, MouseButtonRequest,
     MoveRequest, ScrollRequest, TypeRequest,
 };
-use agent_screen_model::{keychord, numbers::Sent};
+use agent_screen_model::keychord::{self, Keymap, navigates_on};
+use agent_screen_model::numbers::Sent;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
@@ -325,10 +328,12 @@ impl WindowsCore {
                 !modifier_vks.is_empty() || cross_window,
             ) {
                 InputRoute::PostMessage => {
-                    let _going = going();
-                    self.backend
-                        .post_drag_screen(target.hwnd, from_sx, from_sy, to_sx, to_sy)
-                        .map_err(|e| CoreError::failed(e.to_string()))?;
+                    let going = Some(going());
+                    delivered(
+                        going,
+                        self.backend
+                            .post_drag_screen(target.hwnd, from_sx, from_sy, to_sx, to_sy),
+                    )?;
                     InputRoute::PostMessage
                 }
                 InputRoute::SendInput => {
@@ -346,9 +351,10 @@ impl WindowsCore {
                         req.purpose.as_deref(),
                         req.expect_seconds,
                         |permit| {
-                            let _going = going();
-                            self.backend
-                                .send_input_drag(
+                            let going = Some(going());
+                            delivered(
+                                going,
+                                self.backend.send_input_drag(
                                     permit,
                                     target.hwnd,
                                     from_sx,
@@ -356,8 +362,8 @@ impl WindowsCore {
                                     to_sx,
                                     to_sy,
                                     &modifier_vks,
-                                )
-                                .map_err(|e| CoreError::failed(e.to_string()))
+                                ),
+                            )
                         },
                     )?;
                     InputRoute::SendInput
@@ -425,16 +431,17 @@ impl WindowsCore {
         } else {
             match choose_input_route(false, req.real_input, !modifier_vks.is_empty()) {
                 InputRoute::PostMessage => {
-                    let _going = going();
-                    self.backend
-                        .post_mouse_button_screen(
+                    let going = Some(going());
+                    delivered(
+                        going,
+                        self.backend.post_mouse_button_screen(
                             target.hwnd,
                             screen_x,
                             screen_y,
                             MouseButton::Left,
                             down,
-                        )
-                        .map_err(|e| CoreError::failed(e.to_string()))?;
+                        ),
+                    )?;
                     InputRoute::PostMessage
                 }
                 InputRoute::SendInput => {
@@ -496,16 +503,17 @@ impl WindowsCore {
         } else {
             match choose_input_route(false, false, !modifier_vks.is_empty()) {
                 InputRoute::PostMessage => {
-                    let _going = going();
-                    self.backend
-                        .post_scroll_screen(
+                    let going = Some(going());
+                    delivered(
+                        going,
+                        self.backend.post_scroll_screen(
                             target.hwnd,
                             screen_x,
                             screen_y,
                             req.delta_x,
                             req.delta_y,
-                        )
-                        .map_err(|e| CoreError::failed(e.to_string()))?;
+                        ),
+                    )?;
                     InputRoute::PostMessage
                 }
                 InputRoute::SendInput => {
@@ -524,9 +532,10 @@ impl WindowsCore {
                         req.purpose.as_deref(),
                         req.expect_seconds,
                         |permit| {
-                            let _going = going();
-                            self.backend
-                                .send_input_scroll(
+                            let going = Some(going());
+                            delivered(
+                                going,
+                                self.backend.send_input_scroll(
                                     permit,
                                     target.hwnd,
                                     screen_x,
@@ -534,8 +543,8 @@ impl WindowsCore {
                                     req.delta_x,
                                     req.delta_y,
                                     &modifier_vks,
-                                )
-                                .map_err(|e| CoreError::failed(e.to_string()))
+                                ),
+                            )
                         },
                     )?;
                     InputRoute::SendInput
@@ -590,10 +599,8 @@ impl WindowsCore {
         let actual_route = if cdp_sent {
             InputRoute::Cdp
         } else {
-            let _going = going();
-            self.backend
-                .post_text(target.hwnd, &req.text)
-                .map_err(|e| CoreError::failed(e.to_string()))?;
+            let going = going();
+            delivered(going, self.backend.post_text(target.hwnd, &req.text))?;
             InputRoute::PostMessage
         };
 
@@ -643,10 +650,8 @@ impl WindowsCore {
         let actual_route = if cdp_sent {
             InputRoute::Cdp
         } else {
-            let _going = going();
-            self.backend
-                .post_key_chord(target.hwnd, &chord)
-                .map_err(|e| CoreError::failed(e.to_string()))?;
+            let going = going();
+            delivered(going, self.backend.post_key_chord(target.hwnd, &chord))?;
             InputRoute::PostMessage
         };
 
@@ -687,10 +692,12 @@ impl WindowsCore {
             req.purpose.as_deref(),
             req.expect_seconds,
             |permit| {
-                let _going = going();
-                self.backend
-                    .send_input_hold_key(permit, target.hwnd, &chord, dur)
-                    .map_err(|e| CoreError::failed(e.to_string()))
+                let going = going();
+                delivered(
+                    going,
+                    self.backend
+                        .send_input_hold_key(permit, target.hwnd, &chord, dur),
+                )
             },
         )?;
 
@@ -725,9 +732,23 @@ impl WindowsCore {
     }
 }
 
+/// Settle `going` with how its input ended: a failure before the first
+/// event left the view alone, and any other may have changed it.
+fn delivered(going: Option<Outgoing>, sent: Result<(), WindowError>) -> Result<(), CoreError> {
+    sent.map_err(|why| {
+        if why.is_not_sent()
+            && let Some(going) = going
+        {
+            going.withdraw();
+        }
+        CoreError::failed(why.to_string())
+    })
+}
+
 fn key_sent(keys: &str) -> Option<Sent> {
-    keychord::KeyChord::parse(keys)
-        .map_or(true, keychord::navigates)
+    // The keys are read without regard to case, so "ctrl+C" holds no Shift.
+    keychord::KeyChord::parse(&keys.to_lowercase())
+        .map_or(true, |chord| navigates_on(chord, Keymap::Pc))
         .then_some(Sent::Navigate)
 }
 

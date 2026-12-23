@@ -37,6 +37,10 @@ pub(super) struct World {
     /// A press arrived, and may go on.
     pub press_began: Semaphore,
     pub press_may_end: Semaphore,
+    /// The element that no longer says where it is, and each time it was
+    /// asked since.
+    pub silent: Mutex<Option<&'static str>>,
+    pub asked: Semaphore,
 }
 
 impl World {
@@ -46,6 +50,8 @@ impl World {
             pressed: Mutex::default(),
             press_began: Semaphore::new(0),
             press_may_end: Semaphore::new(0),
+            silent: Mutex::default(),
+            asked: Semaphore::new(0),
         })
     }
 
@@ -121,7 +127,12 @@ struct Component(Element);
 
 #[zbus::interface(name = "org.a11y.atspi.Component")]
 impl Component {
-    fn get_extents(&self, _coord_type: u32) -> (i32, i32, i32, i32) {
+    async fn get_extents(&self, _coord_type: u32) -> (i32, i32, i32, i32) {
+        let silent = *self.0.world.silent.lock();
+        if silent == Some(self.0.path) {
+            self.0.world.asked.add_permits(1);
+            std::future::pending::<()>().await;
+        }
         self.0.node().extents
     }
 }

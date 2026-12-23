@@ -1,9 +1,11 @@
 //! What input to a display does to the element numbers read there.
 
-use super::semantic_mock::SemanticMockBackend;
+use super::semantic_mock::{Failure, SemanticMockBackend};
 use super::tests::{create_default_display, to_params};
 use super::{CoreError, WindowsCore};
 use crate::win::ccd::ScreenRect;
+use agent_screen_model::autonomy::{Mode, Setting};
+use agent_screen_model::user_activity::Hands;
 use serde_json::{Map, Value, json};
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
@@ -93,6 +95,19 @@ impl Desk {
             }
         }));
         (began, go)
+    }
+
+    fn fail(&self, when: Option<Failure>) {
+        self.backend.state.lock().fail_delivery = when;
+    }
+
+    /// Let foreground input run without anyone to approve it.
+    fn yolo(&self) {
+        let setting = Setting {
+            mode: Mode::Yolo,
+            ..Setting::default()
+        };
+        self.core.set_autonomy_for_test(setting, Hands::default());
     }
 
     fn actions(&self) -> usize {
@@ -188,4 +203,113 @@ fn no_edit_passes_until_the_app_is_done_with_a_press_nobody_waits_for() {
     desk.read(BEHIND);
     desk.type_in(BEHIND).unwrap();
     assert_eq!(desk.actions(), 2);
+}
+
+/// Every input that can leave a view, by each route it can take.
+fn navigating(desk: &Desk) -> Vec<(&'static str, Value)> {
+    let field = desk.field();
+    let with = |changes: Value| {
+        let mut params = field.clone();
+        for (key, value) in changes.as_object().unwrap() {
+            params[key] = value.clone();
+        }
+        params
+    };
+    let drag = |real: bool| {
+        let (x, y) = (field["x"].as_f64().unwrap(), field["y"].as_f64().unwrap());
+        json!({
+            "fromX": x, "fromY": y, "toX": x + 40.0, "toY": y,
+            "modifiers": [], "realInput": real,
+        })
+    };
+    vec![
+        ("click", field.clone()),
+        ("click", with(json!({ "realInput": true }))),
+        ("click", with(json!({ "modifiers": ["ctrl"] }))),
+        ("mouseDown", field.clone()),
+        ("mouseUp", field.clone()),
+        ("drag", drag(false)),
+        ("drag", drag(true)),
+        ("type", json!({ "text": "sent\n", "viaInputMethod": false })),
+        ("key", json!({ "keys": "Return", "viaInputMethod": false })),
+        ("holdKey", json!({ "keys": "Down", "seconds": 0.1 })),
+        (
+            "elementAction",
+            json!({ "windowId": FRONT, "element": FIELD, "action": "click" }),
+        ),
+    ]
+}
+
+#[test]
+fn input_that_failed_before_its_first_event_keeps_the_numbers() {
+    let desk = Desk::open();
+    desk.yolo();
+    for (method, params) in navigating(&desk) {
+        desk.read(FRONT);
+        desk.read(BEHIND);
+        desk.fail(Some(Failure::BeforeFirstEvent));
+        let why = desk.call(method, params.clone()).unwrap_err();
+        assert_eq!(why.code, "failed", "{method} {params}: {why}");
+        desk.fail(None);
+        let edit = desk.type_in(BEHIND);
+        assert!(edit.is_ok(), "{method} {params}: {edit:?}");
+        desk.type_in(FRONT).unwrap();
+    }
+}
+
+#[test]
+fn input_that_failed_part_way_retires_the_numbers() {
+    let desk = Desk::open();
+    desk.yolo();
+    for (method, params) in navigating(&desk) {
+        desk.read(BEHIND);
+        desk.read(FRONT);
+        desk.fail(Some(Failure::PartWay));
+        let why = desk.call(method, params.clone()).unwrap_err();
+        assert_eq!(why.code, "failed", "{method} {params}: {why}");
+        desk.fail(None);
+        let edit = desk.type_in(BEHIND).map_err(|e| e.code);
+        assert_eq!(edit, Err("stale_element"), "{method} {params}");
+    }
+}
+
+#[test]
+fn a_scroll_retires_rows_only_if_it_went_out() {
+    let desk = Desk::open();
+    for tree in desk.backend.state.lock().uia_trees.values_mut() {
+        tree.children[FIELD - 1].control_type = 50007;
+    }
+    let mut scroll = desk.field();
+    scroll["deltaX"] = json!(0.0);
+    scroll["deltaY"] = json!(-3.0);
+    for (failure, holds) in [(Failure::BeforeFirstEvent, true), (Failure::PartWay, false)] {
+        desk.read(FRONT);
+        desk.fail(Some(failure));
+        desk.call("scroll", scroll.clone()).unwrap_err();
+        desk.fail(None);
+        assert_eq!(desk.type_in(FRONT).is_ok(), holds, "{failure:?}");
+    }
+}
+
+#[test]
+fn the_pc_clipboard_keeps_a_field_and_going_back_does_not() {
+    let desk = Desk::open();
+    for (keys, holds) in [
+        ("ctrl+a", true),
+        ("ctrl+c", true),
+        ("ctrl+C", true),
+        ("ctrl+x", true),
+        ("ctrl+v", true),
+        ("ctrl+shift+v", true),
+        ("ctrl+shift+c", false),
+        ("ctrl+alt+v", false),
+        ("alt+Left", false),
+        ("alt+Right", false),
+        ("win+v", false),
+    ] {
+        desk.read(FRONT);
+        desk.call("key", json!({ "keys": keys, "viaInputMethod": false }))
+            .unwrap();
+        assert_eq!(desk.type_in(FRONT).is_ok(), holds, "{keys}");
+    }
 }

@@ -1,7 +1,7 @@
 //! Input command definitions, cancellation guards, and reply timeout sizing.
 
 use crate::linux::elements::{Elements, Outgoing};
-use agent_screen_model::keychord::{KeyChord, Modifiers, navigates};
+use agent_screen_model::keychord::{KeyChord, Keymap, Modifiers, navigates_on};
 use agent_screen_model::numbers::Sent;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
@@ -13,6 +13,9 @@ const BTN_RIGHT: u32 = 0x111;
 const BTN_MIDDLE: u32 = 0x112;
 
 const INPUT_REPLY_BASE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// How often a wait on the input thread looks for its cancellation.
+const CANCEL_SLICE: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InputOrigin {
@@ -42,11 +45,18 @@ impl TaskCancel<'_> {
             || self.generation.load(Ordering::Acquire) != self.expected_gen
     }
 
-    pub(super) fn check(&self) -> anyhow::Result<()> {
+    pub(crate) fn check(&self) -> anyhow::Result<()> {
         if self.is_cancelled() {
             anyhow::bail!("input command cancelled");
         }
         Ok(())
+    }
+
+    /// Ends once the command is cancelled.
+    pub(crate) async fn cancelled(&self) {
+        while !self.is_cancelled() {
+            tokio::time::sleep(CANCEL_SLICE).await;
+        }
     }
 }
 
@@ -64,14 +74,13 @@ impl Drop for CancelGuard {
 }
 
 pub(super) fn sleep_cancellable(duration: Duration, cancel: &TaskCancel<'_>) -> bool {
-    const SLICE: Duration = Duration::from_millis(10);
     let deadline = Instant::now() + duration;
     while !cancel.is_cancelled() {
         let now = Instant::now();
         if now >= deadline {
             return false;
         }
-        std::thread::sleep((deadline - now).min(SLICE));
+        std::thread::sleep((deadline - now).min(CANCEL_SLICE));
     }
     true
 }
@@ -90,20 +99,23 @@ pub(crate) struct Aimed {
     pub(crate) out: Outgoing,
 }
 
+type Look = dyn FnOnce(&TaskCancel<'_>) -> anyhow::Result<Aimed> + Send;
+
 /// The last look at an element, taken when its click's turn comes: where it
-/// is by then, or why it must not be clicked.
-pub(crate) struct Aim(Box<dyn FnOnce() -> anyhow::Result<Aimed> + Send>);
+/// is by then, or why it must not be clicked. It holds up the input thread,
+/// so it must end by itself soon, and at once when cancelled.
+pub(crate) struct Aim(Box<Look>);
 
 impl Aim {
     pub(crate) fn new<F>(f: F) -> Self
     where
-        F: FnOnce() -> anyhow::Result<Aimed> + Send + 'static,
+        F: FnOnce(&TaskCancel<'_>) -> anyhow::Result<Aimed> + Send + 'static,
     {
         Self(Box::new(f))
     }
 
-    pub(super) fn take(self) -> anyhow::Result<Aimed> {
-        (self.0)()
+    fn take(self, cancel: &TaskCancel<'_>) -> anyhow::Result<Aimed> {
+        (self.0)(cancel)
     }
 }
 
@@ -117,13 +129,18 @@ impl std::fmt::Debug for Aim {
 pub(crate) trait Device {
     fn execute(&mut self, cmd: InputCommand, cancel: &TaskCancel<'_>) -> anyhow::Result<()>;
 
+    /// Whether any event went out since the last command began: a motion, a
+    /// key, a button, a held modifier or the wheel.
+    fn sent_any(&self) -> bool;
+
     /// Release any key, mouse button, or modifier left held after
     /// `MouseDown`, Takeover cancellation, or a partial flush failure.
     fn release_held_state(&mut self);
 }
 
 /// Send one command. While it goes out, no element number vouches for the
-/// view it may leave; its `Outgoing` counts it before the caller hears back.
+/// view it may leave; its `Outgoing` counts it before the caller hears back,
+/// unless it failed with nothing sent.
 pub(super) fn deliver(
     device: &mut impl Device,
     cmd: InputCommand,
@@ -132,8 +149,8 @@ pub(super) fn deliver(
     elements: &Elements,
     lands: impl Fn((f64, f64)) -> Option<i64>,
 ) -> anyhow::Result<()> {
-    let (cmd, _out) = if let InputCommand::GuardedClick { button, aim } = cmd {
-        let Aimed { at: (x, y), out } = aim.take()?;
+    let (cmd, out) = if let InputCommand::GuardedClick { button, aim } = cmd {
+        let Aimed { at: (x, y), out } = aim.take(cancel)?;
         if let Err(why) = cancel.check() {
             out.withdraw();
             return Err(why);
@@ -156,7 +173,18 @@ pub(super) fn deliver(
         });
         (cmd, out)
     };
-    device.execute(cmd, cancel)
+    let result = device.execute(cmd, cancel);
+    if cancel.is_cancelled() {
+        // The app also sees an earlier command's button or key come up.
+        device.release_held_state();
+    }
+    if result.is_err()
+        && !device.sent_any()
+        && let Some(out) = out
+    {
+        out.withdraw();
+    }
+    result
 }
 
 pub(super) enum InputMessage {
@@ -317,6 +345,6 @@ impl MouseButton {
 }
 
 fn key_sent(chords: &[KeyChord]) -> Option<Sent> {
-    let shown = chords.iter().copied().any(navigates);
+    let shown = chords.iter().any(|c| navigates_on(*c, Keymap::Pc));
     shown.then_some(Sent::Navigate)
 }

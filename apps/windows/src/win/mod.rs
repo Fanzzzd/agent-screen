@@ -7,6 +7,8 @@ pub mod capture;
 pub mod ccd;
 pub mod cdp;
 pub mod cursor_guard;
+#[cfg(any(windows, test))]
+mod delivery;
 pub mod dpapi;
 pub mod input;
 pub mod pipe_security;

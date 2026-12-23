@@ -2,6 +2,7 @@
 //! AT-SPI2 bus. Only the app, Sway and the virtual pointer are stand-ins.
 
 mod app;
+mod delivery;
 
 use self::app::{APP, ENTRY, FRAME, LINK, Node, PANEL, World};
 use crate::control::{Reply, dispatch::handle_request};
@@ -24,6 +25,7 @@ use std::path::Path;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 use std::time::Duration;
+use tokio::sync::Semaphore;
 use tokio::sync::mpsc::{UnboundedReceiver, UnboundedSender, unbounded_channel};
 use tokio::task::JoinHandle;
 
@@ -38,22 +40,50 @@ struct Recorder {
     began: UnboundedSender<()>,
     /// Ends the next command, when a test holds one up.
     hold: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    /// Fails the next command, before its first event or part way.
+    fail: Arc<Mutex<Option<Failure>>>,
+    releases: Arc<Semaphore>,
+    sent_any: bool,
+    button_down: bool,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Failure {
+    BeforeFirstEvent,
+    PartWay,
 }
 
 impl Device for Recorder {
-    fn execute(&mut self, cmd: InputCommand, _: &TaskCancel<'_>) -> anyhow::Result<()> {
+    fn execute(&mut self, cmd: InputCommand, cancel: &TaskCancel<'_>) -> anyhow::Result<()> {
+        self.sent_any = false;
         let hold = self.hold.lock().take();
         if let Some(until) = hold {
             self.began.send(())?;
             until.recv_timeout(Duration::from_secs(20))?;
         }
-        if let InputCommand::Click { x, y, .. } = cmd {
-            self.clicks.lock().push((x, y));
+        cancel.check()?;
+        let fail = self.fail.lock().take();
+        self.sent_any = fail != Some(Failure::BeforeFirstEvent);
+        if let Some(when) = fail {
+            anyhow::bail!("the device failed: {when:?}");
+        }
+        match cmd {
+            InputCommand::Click { x, y, .. } => self.clicks.lock().push((x, y)),
+            InputCommand::MouseDown { .. } => self.button_down = true,
+            InputCommand::MouseUp { .. } => self.button_down = false,
+            _ => {}
         }
         Ok(())
     }
 
-    fn release_held_state(&mut self) {}
+    fn sent_any(&self) -> bool {
+        self.sent_any
+    }
+
+    fn release_held_state(&mut self) {
+        self.sent_any |= std::mem::take(&mut self.button_down);
+        self.releases.add_permits(1);
+    }
 }
 
 /// Answer Sway IPC on `socket` with `tree` as it is at each request.
@@ -131,6 +161,9 @@ struct Desk {
     clicks: Arc<Mutex<Vec<(f64, f64)>>>,
     began: tokio::sync::Mutex<UnboundedReceiver<()>>,
     hold: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
+    fail: Arc<Mutex<Option<Failure>>>,
+    /// Each time the device was told to let go of what it holds.
+    releases: Arc<Semaphore>,
     _app: zbus::Connection,
 }
 
@@ -159,11 +192,17 @@ impl Desk {
 
         let clicks = Arc::<Mutex<_>>::default();
         let hold = Arc::<Mutex<_>>::default();
+        let fail = Arc::<Mutex<_>>::default();
+        let releases = Arc::new(Semaphore::new(0));
         let (began_tx, began) = unbounded_channel();
         let recorder = Recorder {
             clicks: clicks.clone(),
             began: began_tx,
             hold: hold.clone(),
+            fail: fail.clone(),
+            releases: releases.clone(),
+            sent_any: false,
+            button_down: false,
         };
         let elements = Elements::default();
         let in_takeover = Arc::new(AtomicBool::new(false));
@@ -216,6 +255,8 @@ impl Desk {
             clicks,
             began: tokio::sync::Mutex::new(began),
             hold,
+            fail,
+            releases,
             _app: app,
         })
     }

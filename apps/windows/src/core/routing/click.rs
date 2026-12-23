@@ -1,6 +1,6 @@
 use super::{
     CdpAction, CoreError, InputRoute, ManagedDisplay, MouseButton, Sent, WindowInfo, WindowsCore,
-    cdp_modifiers_mask, choose_input_route, display_point_to_screen, modifier_vks_key,
+    cdp_modifiers_mask, choose_input_route, delivered, display_point_to_screen, modifier_vks_key,
     parse_modifiers, screen_to_window_local_f64,
 };
 use crate::core::elements;
@@ -60,10 +60,17 @@ impl WindowsCore {
         } else {
             match choose_input_route(false, real_input, !modifier_vks.is_empty()) {
                 InputRoute::PostMessage => {
-                    let _going = going()?;
-                    self.backend
-                        .post_click_screen(target.hwnd, screen_x, screen_y, button, count.max(1))
-                        .map_err(|e| CoreError::failed(e.to_string()))?;
+                    let going = Some(going()?);
+                    delivered(
+                        going,
+                        self.backend.post_click_screen(
+                            target.hwnd,
+                            screen_x,
+                            screen_y,
+                            button,
+                            count.max(1),
+                        ),
+                    )?;
                     InputRoute::PostMessage
                 }
                 InputRoute::SendInput => {
@@ -81,9 +88,10 @@ impl WindowsCore {
                         purpose,
                         expect_seconds,
                         |permit| {
-                            let _going = going()?;
-                            self.backend
-                                .send_input_click(
+                            let going = Some(going()?);
+                            delivered(
+                                going,
+                                self.backend.send_input_click(
                                     permit,
                                     target.hwnd,
                                     screen_x,
@@ -91,8 +99,8 @@ impl WindowsCore {
                                     button,
                                     count.max(1),
                                     &modifier_vks,
-                                )
-                                .map_err(|e| CoreError::failed(e.to_string()))
+                                ),
+                            )
                         },
                     )?;
                     InputRoute::SendInput

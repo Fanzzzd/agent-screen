@@ -114,10 +114,39 @@ const FUNCTION_KEYS: [u16; 20] = [
     122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
 ];
 
+/// Whose shortcuts the app under a chord follows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Keymap {
+    /// macOS: shortcuts on Command, the text system's caret keys on Control.
+    Mac,
+    /// Linux and Windows: shortcuts on Control, menus and history on Alt,
+    /// the desktop's own on Super.
+    Pc,
+}
+
 /// Whether a chord may show another view: Return, Escape, Tab, a vertical
 /// arrow or page key, a function key, or a shortcut. Typing, deleting,
 /// moving the caret along its line and the clipboard keep the view.
 pub fn navigates(chord: KeyChord) -> bool {
+    navigates_on(chord, Keymap::Mac)
+}
+
+/// As [`navigates`], in an app that follows `keymap`.
+pub fn navigates_on(chord: KeyChord, keymap: Keymap) -> bool {
+    match chord.code {
+        // Return, Tab, Escape, keypad Enter, the page keys, Down, Up
+        36 | 48 | 53 | 76 | 116 | 121 | 125 | 126 => true,
+        // A modifier or Caps Lock by itself
+        55..=59 | 63 => false,
+        code if FUNCTION_KEYS.contains(&code) => true,
+        _ => match keymap {
+            Keymap::Mac => mac_shortcut(chord),
+            Keymap::Pc => pc_shortcut(chord),
+        },
+    }
+}
+
+fn mac_shortcut(chord: KeyChord) -> bool {
     let Modifiers {
         control,
         shift,
@@ -126,17 +155,34 @@ pub fn navigates(chord: KeyChord) -> bool {
         ..
     } = chord.modifiers;
     match chord.code {
-        // Return, Tab, Escape, keypad Enter, Help, the page keys, Down, Up
-        36 | 48 | 53 | 76 | 114 | 116 | 121 | 125 | 126 => true,
-        // A modifier or Caps Lock by itself
-        55..=59 | 63 => false,
-        code if FUNCTION_KEYS.contains(&code) => true,
+        // Help
+        114 => true,
         // Select All, Cut, Copy; Paste, also as plain text
         0 | 7 | 8 if command => control || shift || alt,
         9 if command => control,
         _ if command => true,
         // The text system's caret and delete keys: a, d, f, h, b, e, y, t, k
         0 | 2 | 3 | 4 | 11 | 14 | 16 | 17 | 40 if control => false,
+        _ => control,
+    }
+}
+
+fn pc_shortcut(chord: KeyChord) -> bool {
+    let Modifiers {
+        control,
+        shift,
+        alt,
+        command,
+        ..
+    } = chord.modifiers;
+    match chord.code {
+        _ if command || alt => true,
+        // BackSpace, Delete, Left and Right, by word with Control; Insert,
+        // which copies with Control and pastes with Shift
+        51 | 114 | 117 | 123 | 124 => false,
+        // Select All, Cut, Copy; Paste, also as plain text
+        0 | 7 | 8 if control => shift,
+        9 if control => false,
         _ => control,
     }
 }
@@ -400,6 +446,124 @@ mod tests {
             "fn",
         ] {
             assert!(!navigates(KeyChord::parse(keys).unwrap()), "{keys}");
+        }
+    }
+
+    #[test]
+    fn on_a_pc_shortcuts_menus_and_history_may_show_another_view() {
+        for keys in [
+            "Return",
+            "KP_Enter",
+            "Escape",
+            "Tab",
+            "shift+Tab",
+            "ctrl+Tab",
+            "alt+Tab",
+            "Up",
+            "shift+Down",
+            "ctrl+Up",
+            "Page_Down",
+            "F5",
+            "alt+F4",
+            "alt+Left",
+            "alt+Right",
+            "alt+shift+Left",
+            "alt+Home",
+            "alt+e",
+            "alt+1",
+            "alt+v",
+            "ctrl+f",
+            "ctrl+k",
+            "ctrl+n",
+            "ctrl+t",
+            "ctrl+w",
+            "ctrl+z",
+            "ctrl+1",
+            "ctrl+space",
+            "ctrl+Home",
+            "ctrl+bracketleft",
+            "ctrl+shift+a",
+            "ctrl+shift+c",
+            "ctrl+shift+x",
+            "ctrl+shift+t",
+            "ctrl+alt+a",
+            "ctrl+alt+c",
+            "ctrl+alt+v",
+            "ctrl+alt+Left",
+            "ctrl+shift+alt+v",
+            "super+a",
+            "super+c",
+            "super+v",
+            "meta+x",
+            "super+Left",
+            "super+space",
+            "super+shift+v",
+            "ctrl+super+v",
+            "alt+Insert",
+            "super+Insert",
+        ] {
+            let chord = KeyChord::parse(keys).unwrap();
+            assert!(navigates_on(chord, Keymap::Pc), "{keys}");
+        }
+    }
+
+    #[test]
+    fn on_a_pc_typing_the_caret_and_the_clipboard_keep_the_view() {
+        for keys in [
+            "a",
+            "A",
+            "5",
+            "space",
+            "plus",
+            "BackSpace",
+            "Delete",
+            "ctrl+BackSpace",
+            "ctrl+Delete",
+            "Left",
+            "Right",
+            "shift+Right",
+            "ctrl+Left",
+            "ctrl+Right",
+            "ctrl+shift+Left",
+            "Home",
+            "shift+End",
+            "ctrl+a",
+            "ctrl+c",
+            "ctrl+x",
+            "ctrl+v",
+            "ctrl+shift+v",
+            "Insert",
+            "ctrl+Insert",
+            "shift+Insert",
+            "shift+Delete",
+            "ctrl",
+            "shift",
+            "alt",
+            "super",
+            "ctrl+shift",
+            "caps_lock",
+        ] {
+            let chord = KeyChord::parse(keys).unwrap();
+            assert!(!navigates_on(chord, Keymap::Pc), "{keys}");
+        }
+    }
+
+    #[test]
+    fn the_same_chord_means_what_its_keymap_says() {
+        for (keys, mac, pc) in [
+            ("ctrl+a", false, false),
+            ("ctrl+c", true, false),
+            ("ctrl+v", true, false),
+            ("ctrl+k", false, true),
+            ("cmd+c", false, true),
+            ("cmd+v", false, true),
+            ("alt+Left", false, true),
+            ("ctrl+Left", true, false),
+        ] {
+            let chord = KeyChord::parse(keys).unwrap();
+            assert_eq!(navigates(chord), mac, "{keys} on a Mac");
+            assert_eq!(navigates_on(chord, Keymap::Mac), mac, "{keys} on a Mac");
+            assert_eq!(navigates_on(chord, Keymap::Pc), pc, "{keys} on a PC");
         }
     }
 

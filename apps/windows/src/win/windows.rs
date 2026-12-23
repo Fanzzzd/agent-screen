@@ -270,8 +270,18 @@ pub enum WindowError {
     ForegroundDenied(u64),
     #[error("window {0} is not responding")]
     Unresponsive(u64),
+    /// An input action failed before its first event went out.
+    #[error("{0}")]
+    NotSent(Box<Self>),
     #[error("Win32 window APIs are only available on Windows")]
     UnsupportedPlatform,
+}
+
+impl WindowError {
+    /// Whether it is certain that none of an action's input went out.
+    pub(crate) fn is_not_sent(&self) -> bool {
+        matches!(self, Self::NotSent(_))
+    }
 }
 
 /// Windows Explorer shell chrome classes (desktop background and primary or

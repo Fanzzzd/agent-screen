@@ -4,8 +4,9 @@ use super::{
 };
 use crate::linux::atspi::{ElementOutcome, LiveElement};
 use crate::linux::elements::Outgoing;
-use crate::linux::input::{Aim, Aimed, InputCommand, MouseButton};
+use crate::linux::input::{Aim, Aimed, InputCommand, MouseButton, TaskCancel};
 use agent_screen_model::numbers::{Face, Live, Numbers, Sent, Stale, Stamp, edits};
+use std::time::Duration;
 use tokio::runtime::Handle;
 
 pub(crate) use atspi::StaleElement;
@@ -19,6 +20,10 @@ fn check_target<E: Clone + Eq + std::hash::Hash>(
     nums.check(n, &now.face, now.title.as_deref())?;
     stamp.check(now)
 }
+
+/// How long the app and the compositor have to say where an element is. All
+/// other input to the display waits meanwhile.
+const AIM_PATIENCE: Duration = Duration::from_secs(2);
 
 /// The last look at a numbered element, taken where its action goes out:
 /// after every wait for the app or for other input.
@@ -57,23 +62,51 @@ impl Gate {
         Ok(what.map(|what| self.display.elements.outgoing(what, Some(self.window))))
     }
 
+    /// Where the app puts the element by now, its face, and the windows
+    /// around it.
+    async fn look(
+        &self,
+        live: &LiveElement,
+        was: &SwayWindow,
+    ) -> Result<((f64, f64), Face, Vec<SwayWindow>)> {
+        let before = live.center(was.content_origin).await;
+        let face = live.face().await?;
+        let at = live.center(was.content_origin).await?;
+        if before? != at {
+            anyhow::bail!("the element is moving; read the window again once it stops");
+        }
+        let display = self.display.clone();
+        let windows = tokio::task::spawn_blocking(move || display.windows()).await??;
+        Ok((at, face, windows))
+    }
+
     /// Where the element is by now, if a click there reaches it. `was` is its
-    /// window as the action began. Runs on the input thread.
-    fn aim(&self, live: &LiveElement, was: &SwayWindow, app: &Handle) -> Result<Aimed> {
-        let (at, face) = app.block_on(async {
-            let before = live.center(was.content_origin).await;
-            let face = live.face().await?;
-            let at = live.center(was.content_origin).await?;
-            if before? != at {
-                anyhow::bail!("the element is moving; read the window again once it stops");
+    /// window as the action began. Runs on the input thread, so it waits for
+    /// no app longer than `AIM_PATIENCE`, nor once `cancel` is set.
+    fn aim(
+        &self,
+        live: &LiveElement,
+        was: &SwayWindow,
+        app: &Handle,
+        cancel: &TaskCancel<'_>,
+    ) -> Result<Aimed> {
+        let (at, face, windows) = app.block_on(async {
+            tokio::select! {
+                biased;
+                () = cancel.cancelled() => anyhow::bail!("input command cancelled"),
+                seen = tokio::time::timeout(AIM_PATIENCE, self.look(live, was)) => {
+                    seen.unwrap_or_else(|_| {
+                        Err(anyhow::anyhow!(
+                            "the app did not say in time where the element is; nothing was clicked"
+                        ))
+                    })
+                }
             }
-            Ok((at, face))
         })?;
         let (width, height) = (self.display.width, self.display.height);
         if !(0.0..f64::from(width)).contains(&at.0) || !(0.0..f64::from(height)).contains(&at.1) {
             anyhow::bail!("the element is off the display");
         }
-        let windows = self.display.windows()?;
         verify_click_target_unobstructed(
             &windows,
             self.window,
@@ -160,7 +193,7 @@ pub(crate) async fn element_action(
                 MouseButton::Left
             };
             let app = Handle::current();
-            let aim = Aim::new(move || gate.aim(&live, &window, &app));
+            let aim = Aim::new(move |cancel| gate.aim(&live, &window, &app, cancel));
             display
                 .input
                 .send(InputCommand::GuardedClick { button, aim })

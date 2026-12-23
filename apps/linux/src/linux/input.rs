@@ -218,6 +218,8 @@ struct WaylandInputWorker {
     held_buttons: u8,
     held_key: Option<u32>,
     mods_held: bool,
+    /// Whether the command now running put any event out.
+    sent_any: bool,
 }
 
 fn input_roundtrip_until(
@@ -240,9 +242,8 @@ fn input_roundtrip_until(
 
 impl Device for WaylandInputWorker {
     fn execute(&mut self, cmd: InputCommand, cancel: &TaskCancel<'_>) -> Result<()> {
-        if cancel.is_cancelled() {
-            anyhow::bail!("input command cancelled");
-        }
+        self.sent_any = false;
+        cancel.check()?;
         match cmd {
             InputCommand::Click {
                 x,
@@ -304,8 +305,13 @@ impl Device for WaylandInputWorker {
         }
     }
 
+    fn sent_any(&self) -> bool {
+        self.sent_any
+    }
+
     fn release_held_state(&mut self) {
         if let Some(evdev) = self.held_key {
+            self.sent_any = true;
             self.keyboard.key(self.time_ms(), evdev, 0);
             if self.flush().is_ok() {
                 self.held_key = None;
@@ -370,6 +376,7 @@ impl WaylandInputWorker {
             held_buttons: 0,
             held_key: None,
             mods_held: false,
+            sent_any: false,
         };
         worker.ensure_us_keymap()?;
         Ok(worker)
@@ -425,6 +432,7 @@ impl WaylandInputWorker {
             reason = "clamped coordinates fit non-negative u32 display dimensions"
         )]
         let py = cy.round() as u32;
+        self.sent_any = true;
         self.pointer
             .motion_absolute(self.time_ms(), px, py, self.width, self.height);
         self.pointer.frame();
@@ -434,6 +442,7 @@ impl WaylandInputWorker {
 
     fn set_mods(&mut self, mods: Modifiers) -> Result<()> {
         self.ensure_us_keymap()?;
+        self.sent_any = true;
         self.keyboard.modifiers(xkb_mod_mask(mods), 0, 0, 0);
         self.mods_held = xkb_mod_mask(mods) != 0;
         self.flush()
@@ -454,6 +463,7 @@ impl WaylandInputWorker {
         } else {
             wl_pointer::ButtonState::Released
         };
+        self.sent_any = true;
         self.pointer.button(self.time_ms(), button.evdev(), state);
         self.pointer.frame();
         if pressed {
@@ -467,6 +477,7 @@ impl WaylandInputWorker {
     }
 
     fn press_key(&mut self, evdev: u32, mask: Option<u32>, pressed: bool) -> Result<()> {
+        self.sent_any = true;
         if pressed {
             if let Some(m) = mask {
                 self.keyboard.modifiers(m, 0, 0, 0);
@@ -638,6 +649,7 @@ impl WaylandInputWorker {
             self.move_to(x, y)?;
             cancel.check()?;
             let t = self.time_ms();
+            self.sent_any = true;
             self.pointer.axis_source(wl_pointer::AxisSource::Wheel);
             // MCP uses positive delta_y for up and positive delta_x for left;
             // Wayland uses positive vertical for down and positive horizontal for right.

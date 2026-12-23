@@ -5,6 +5,7 @@ use super::{
     pack_point_lparam,
 };
 use crate::win::ccd::ScreenRect;
+use crate::win::delivery::{Began, deliver};
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, VecDeque};
 use std::io;
@@ -374,24 +375,36 @@ pub(super) fn post_click_screen(
     button: MouseButton,
     count: u8,
 ) -> Result<(), WindowError> {
-    let hwnd = decode_hwnd(raw_hwnd)?;
-    let mut pt = POINT {
-        x: screen_x,
-        y: screen_y,
-    };
-    // SAFETY: `hwnd` was validated by `IsWindow`; `ScreenToClient` maps desktop pixels
-    // to the window's client coordinate origin (excluding titlebar and borders).
-    if unsafe { ScreenToClient(hwnd, &raw mut pt) } == 0 {
-        return Err(WindowError::Io(io::Error::last_os_error()));
-    }
-    let clicks = count.max(1);
-    for _ in 0..clicks {
-        post_click(raw_hwnd, pt.x, pt.y, button)?;
-    }
-    Ok(())
+    deliver(|began| {
+        let hwnd = decode_hwnd(raw_hwnd)?;
+        let mut pt = POINT {
+            x: screen_x,
+            y: screen_y,
+        };
+        // SAFETY: `hwnd` was validated by `IsWindow`; `ScreenToClient` maps desktop pixels
+        // to the window's client coordinate origin (excluding titlebar and borders).
+        if unsafe { ScreenToClient(hwnd, &raw mut pt) } == 0 {
+            return Err(WindowError::Io(io::Error::last_os_error()));
+        }
+        let clicks = count.max(1);
+        for _ in 0..clicks {
+            click_at(began, raw_hwnd, pt.x, pt.y, button)?;
+        }
+        Ok(())
+    })
 }
 
 pub(super) fn post_click(
+    raw_hwnd: u64,
+    x: i32,
+    y: i32,
+    button: MouseButton,
+) -> Result<(), WindowError> {
+    deliver(|began| click_at(began, raw_hwnd, x, y, button))
+}
+
+fn click_at(
+    began: &Began,
     raw_hwnd: u64,
     x: i32,
     y: i32,
@@ -411,23 +424,27 @@ pub(super) fn post_click(
         if ok == 0 {
             return Err(WindowError::Io(io::Error::last_os_error()));
         }
+        began.set();
     }
     Ok(())
 }
 
 pub(super) fn post_text(raw_hwnd: u64, text: &str) -> Result<(), WindowError> {
-    let hwnd = decode_hwnd(raw_hwnd)?;
-    for code_unit in text.encode_utf16() {
-        // SAFETY: `hwnd` is a validated window handle; `WM_CHAR` delivers UTF-16 units directly.
-        let ok = unsafe { PostMessageW(hwnd, WM_CHAR, usize::from(code_unit), 1) };
-        if ok == 0 {
-            return Err(WindowError::Io(io::Error::last_os_error()));
+    deliver(|began| {
+        let hwnd = decode_hwnd(raw_hwnd)?;
+        for code_unit in text.encode_utf16() {
+            // SAFETY: `hwnd` is a validated window handle; `WM_CHAR` delivers UTF-16 units directly.
+            let ok = unsafe { PostMessageW(hwnd, WM_CHAR, usize::from(code_unit), 1) };
+            if ok == 0 {
+                return Err(WindowError::Io(io::Error::last_os_error()));
+            }
+            began.set();
         }
-    }
-    Ok(())
+        Ok(())
+    })
 }
 
-fn post_vk_event(hwnd: HWND, vk: u16, is_up: bool) -> Result<(), WindowError> {
+fn post_vk_event(began: &Began, hwnd: HWND, vk: u16, is_up: bool) -> Result<(), WindowError> {
     // SAFETY: `MapVirtualKeyW(MAPVK_VK_TO_VSC_EX)` returns scan code in low byte
     // and 0xE0/0xE1 prefix in high byte for extended keys.
     let raw_scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
@@ -440,24 +457,29 @@ fn post_vk_event(hwnd: HWND, vk: u16, is_up: bool) -> Result<(), WindowError> {
     if ok == 0 {
         return Err(WindowError::Io(io::Error::last_os_error()));
     }
+    began.set();
     Ok(())
 }
 
 pub(super) fn post_virtual_key(raw_hwnd: u64, vk: u16) -> Result<(), WindowError> {
-    let hwnd = decode_hwnd(raw_hwnd)?;
-    post_vk_event(hwnd, vk, false)?;
-    post_vk_event(hwnd, vk, true)
+    deliver(|began| {
+        let hwnd = decode_hwnd(raw_hwnd)?;
+        post_vk_event(began, hwnd, vk, false)?;
+        post_vk_event(began, hwnd, vk, true)
+    })
 }
 
 pub(super) fn post_key_chord(raw_hwnd: u64, chord: &KeyChord) -> Result<(), WindowError> {
-    let hwnd = decode_hwnd(raw_hwnd)?;
-    for &m in &chord.modifiers {
-        post_vk_event(hwnd, m, false)?;
-    }
-    post_vk_event(hwnd, chord.key, false)?;
-    post_vk_event(hwnd, chord.key, true)?;
-    for &m in chord.modifiers.iter().rev() {
-        post_vk_event(hwnd, m, true)?;
-    }
-    Ok(())
+    deliver(|began| {
+        let hwnd = decode_hwnd(raw_hwnd)?;
+        for &m in &chord.modifiers {
+            post_vk_event(began, hwnd, m, false)?;
+        }
+        post_vk_event(began, hwnd, chord.key, false)?;
+        post_vk_event(began, hwnd, chord.key, true)?;
+        for &m in chord.modifiers.iter().rev() {
+            post_vk_event(began, hwnd, m, true)?;
+        }
+        Ok(())
+    })
 }
