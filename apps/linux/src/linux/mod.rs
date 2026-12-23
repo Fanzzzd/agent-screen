@@ -35,6 +35,8 @@ pub(crate) mod tray;
 #[cfg(target_os = "linux")]
 pub(crate) mod input;
 #[cfg(target_os = "linux")]
+pub(crate) mod sway_query;
+#[cfg(target_os = "linux")]
 pub(crate) mod wayland_io;
 
 #[cfg(target_os = "linux")]

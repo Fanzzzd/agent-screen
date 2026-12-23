@@ -6,6 +6,7 @@
 //! input posts messages directly to the target `HWND` via `PostMessageW`.
 
 use crate::win::ccd::ScreenRect;
+use agent_screen_model::keychord::{self, Keymap, navigates_on};
 use serde::{Deserialize, Serialize};
 use std::io;
 use thiserror::Error;
@@ -38,6 +39,67 @@ pub enum MouseButton {
 pub struct KeyChord {
     pub modifiers: Vec<u16>,
     pub key: u16,
+}
+
+impl KeyChord {
+    /// Whether it may show another view in the app it goes to. A key the
+    /// model has no name for may.
+    pub fn navigates(&self) -> bool {
+        let held = |keys: &[u16]| self.modifiers.iter().any(|vk| keys.contains(vk));
+        model_key(self.key).is_none_or(|key| {
+            let modifiers = keychord::Modifiers {
+                control: held(&[VK_CONTROL, VK_RCONTROL]),
+                shift: held(&[VK_SHIFT]),
+                alt: held(&[VK_MENU, VK_RMENU]),
+                command: held(&[VK_LWIN, VK_RWIN]),
+                function: false,
+            };
+            navigates_on(keychord::KeyChord { modifiers, ..key }, Keymap::Pc)
+        })
+    }
+}
+
+/// The key `vk` presses, as the model has it.
+fn model_key(vk: u16) -> Option<keychord::KeyChord> {
+    let name = match vk {
+        VK_BACK => "backspace",
+        VK_TAB => "tab",
+        VK_RETURN => "return",
+        VK_SHIFT => "shift",
+        VK_CONTROL | VK_RCONTROL => "ctrl",
+        VK_MENU | VK_RMENU => "alt",
+        VK_ESCAPE => "escape",
+        VK_SPACE => "space",
+        VK_PRIOR => "page_up",
+        VK_NEXT => "page_down",
+        VK_END => "end",
+        VK_HOME => "home",
+        VK_LEFT => "left",
+        VK_UP => "up",
+        VK_RIGHT => "right",
+        VK_DOWN => "down",
+        VK_INSERT => "insert",
+        VK_DELETE => "delete",
+        0xBD => "minus",
+        0xBB => "equal",
+        0xDB => "bracketleft",
+        0xDD => "bracketright",
+        0xDC => "backslash",
+        0xBA => "semicolon",
+        0xDE => "apostrophe",
+        0xBC => "comma",
+        0xBE => "period",
+        0xBF => "slash",
+        0xC0 => "grave",
+        _ => {
+            // The code of a digit or letter key is its character, in upper case.
+            let key = u8::try_from(vk).ok().map(char::from)?;
+            let named = key.is_ascii_digit() || key.is_ascii_uppercase();
+            let name = named.then(|| key.to_ascii_lowercase().to_string())?;
+            return keychord::KeyChord::parse(&name).ok();
+        }
+    };
+    keychord::KeyChord::parse(name).ok()
 }
 
 const VK_BACK: u16 = 0x08;
@@ -493,6 +555,49 @@ mod tests {
         assert_eq!(parse_key_chord("F12").unwrap().key, 0x7B);
         assert!(parse_key_chord("").is_err());
         assert!(parse_key_chord("bogus_key").is_err());
+    }
+
+    #[test]
+    fn every_name_of_a_key_navigates_alike() {
+        for keys in [
+            "ctrl+ins",
+            "shift+ins",
+            "ctrl+del",
+            "ctrl+back",
+            "ctrl+arrowleft",
+            "ctrl+arrowright",
+            "rctrl+c",
+            "lctrl+V",
+            "rshift+arrowleft",
+            "Home",
+            "a",
+            "7",
+            "-",
+            "`",
+            "shift",
+        ] {
+            assert!(!parse_key_chord(keys).unwrap().navigates(), "{keys}");
+        }
+        for keys in [
+            "alt+arrowleft",
+            "alt+arrowright",
+            "ralt+ins",
+            "altgr+v",
+            "rwin+v",
+            "win",
+            "arrowup",
+            "arrowdown",
+            "esc",
+            "enter",
+            "prior",
+            "F1",
+            "F11",
+            "F24",
+            "ctrl+w",
+            "ctrl+=",
+        ] {
+            assert!(parse_key_chord(keys).unwrap().navigates(), "{keys}");
+        }
     }
 
     #[test]

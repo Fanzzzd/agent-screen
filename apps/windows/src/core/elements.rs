@@ -18,7 +18,7 @@ use agent_screen_model::{
 use base64::Engine as _;
 use parking_lot::{Mutex, RwLockReadGuard};
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Weak};
@@ -83,6 +83,26 @@ impl Target {
         self.stamp.check(live).map_err(|_| self.stale())
     }
 
+    /// Let input to it start with `go` if it still is what the agent saw and
+    /// the user has not taken over. A Takeover waits for this, so it either
+    /// stops the input or comes after its start.
+    fn admit<R>(
+        &self,
+        takeovers: &Mutex<HashSet<u64>>,
+        tables: &Mutex<ElementTable>,
+        live: &Live,
+        go: impl FnOnce(&mut ElementTable) -> Result<R, UiaError>,
+    ) -> Result<R, UiaError> {
+        // Locked in the order `set_takeover` does.
+        let takeovers = takeovers.lock();
+        if takeovers.contains(&self.display) {
+            return Err(self.stale());
+        }
+        let mut tables = tables.lock();
+        self.check(&mut tables, live)?;
+        go(&mut tables)
+    }
+
     /// The last look before a click on it that does `what` goes out to
     /// `hwnd`. The click is on its way before any other action can pass.
     pub(super) fn pointer(
@@ -91,7 +111,7 @@ impl Target {
         hwnd: u64,
         what: Sent,
     ) -> Result<Outgoing, CoreError> {
-        if hwnd != self.hwnd || core.is_takeover_active(self.display) {
+        if hwnd != self.hwnd {
             return Err(map_uia_error(self.stale()));
         }
         let read = core
@@ -104,9 +124,10 @@ impl Target {
         let live = self
             .live(core.backend.as_ref(), node.control_type, &node.name)
             .map_err(map_uia_error)?;
-        let mut tables = core.elements.lock();
-        self.check(&mut tables, &live).map_err(map_uia_error)?;
-        Ok(tables.outgoing(&core.elements, self.display, what, Some(hwnd)))
+        self.admit(&core.takeover_displays, &core.elements, &live, |tables| {
+            Ok(tables.outgoing(&core.elements, self.display, what, Some(hwnd)))
+        })
+        .map_err(map_uia_error)
     }
 }
 
@@ -444,17 +465,14 @@ impl WindowsCore {
                 };
                 let start = |role, name: &str| {
                     let live = target.live(backend.as_ref(), role, name)?;
-                    if takeovers.lock().contains(&target.display) {
-                        return Err(target.stale());
-                    }
-                    let mut locked = tables.lock();
-                    target.check(&mut locked, &live)?;
-                    if claimed.swap(true, Ordering::SeqCst) {
-                        return Err(UiaError::Unresponsive);
-                    }
-                    *going.lock() =
-                        what.map(|what| locked.outgoing(&tables, target.display, what, Some(hwnd)));
-                    Ok(())
+                    target.admit(&takeovers, &tables, &live, |locked| {
+                        if claimed.swap(true, Ordering::SeqCst) {
+                            return Err(UiaError::Unresponsive);
+                        }
+                        *going.lock() = what
+                            .map(|what| locked.outgoing(&tables, target.display, what, Some(hwnd)));
+                        Ok(())
+                    })
                 };
                 let done = backend.perform_uia_action(
                     hwnd,

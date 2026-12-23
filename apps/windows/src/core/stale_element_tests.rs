@@ -84,17 +84,21 @@ impl Desk {
     /// Hold the app up at its next element action: when it got there, and
     /// what lets it go on.
     fn hold_action(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
-        let (began_tx, began) = mpsc::channel();
-        let (go, until) = mpsc::channel();
-        let held = parking_lot::Mutex::new(Some(until));
-        self.backend.state.lock().uia_act_hook = Some(Arc::new(move || {
-            let until = held.lock().take();
-            if let Some(until) = until {
-                began_tx.send(()).unwrap();
-                until.recv_timeout(WAIT).unwrap();
-            }
-        }));
+        let (hook, began, go) = hold_up_once();
+        self.backend.state.lock().uia_act_hook = Some(hook);
         (began, go)
+    }
+
+    /// Hold the app up at its next read, as [`Self::hold_action`] does.
+    fn hold_read(&self) -> (mpsc::Receiver<()>, mpsc::Sender<()>) {
+        let (hook, began, go) = hold_up_once();
+        self.backend.state.lock().read_tree_hook = Some(hook);
+        (began, go)
+    }
+
+    fn clicks(&self) -> usize {
+        let state = self.backend.state.lock();
+        state.post_clicks.len() + state.send_clicks.len()
     }
 
     fn fail(&self, when: Option<Failure>) {
@@ -113,6 +117,24 @@ impl Desk {
     fn actions(&self) -> usize {
         self.backend.state.lock().uia_actions.len()
     }
+}
+
+type Hook = Arc<dyn Fn() + Send + Sync>;
+
+/// A hook that waits the first time it runs: when it got there, and what
+/// lets it go on.
+fn hold_up_once() -> (Hook, mpsc::Receiver<()>, mpsc::Sender<()>) {
+    let (began_tx, began) = mpsc::channel();
+    let (go, until) = mpsc::channel();
+    let held = parking_lot::Mutex::new(Some(until));
+    let hook = Arc::new(move || {
+        let until = held.lock().take();
+        if let Some(until) = until {
+            began_tx.send(()).unwrap();
+            until.recv_timeout(WAIT).unwrap();
+        }
+    });
+    (hook, began, go)
 }
 
 #[track_caller]
@@ -142,6 +164,36 @@ fn a_click_keeps_only_the_field_it_landed_in() {
     assert_eq!(desk.actions(), 6);
     let state = desk.backend.state.lock();
     assert!(state.post_clicks.iter().all(|click| click.0 == FRONT));
+}
+
+#[test]
+fn a_takeover_during_the_last_look_stops_the_click() {
+    let desk = Desk::open();
+    desk.yolo();
+    let id = u64::try_from(desk.display).unwrap();
+    for real in [false, true] {
+        desk.read(FRONT);
+        let (began, go) = desk.hold_read();
+        let click = {
+            let desk = desk.clone();
+            let params = json!({
+                "windowId": FRONT, "element": FIELD, "action": "click", "realInput": real,
+            });
+            std::thread::spawn(move || desk.call("elementAction", params))
+        };
+        began.recv_timeout(WAIT).unwrap();
+        // The user does not wait for the app that hangs.
+        desk.core.set_takeover(id, true).unwrap();
+        go.send(()).unwrap();
+        click.join().unwrap().unwrap_err();
+        assert_eq!(desk.clicks(), 0, "real input: {real}");
+
+        desk.core.set_takeover(id, false).unwrap();
+        refused(desk.act(FRONT, FIELD, "click"));
+    }
+    desk.read(FRONT);
+    desk.act(FRONT, FIELD, "click").unwrap();
+    assert_eq!(desk.clicks(), 1);
 }
 
 #[test]
@@ -301,10 +353,23 @@ fn the_pc_clipboard_keeps_a_field_and_going_back_does_not() {
         ("ctrl+x", true),
         ("ctrl+v", true),
         ("ctrl+shift+v", true),
+        ("ctrl+ins", true),
+        ("shift+ins", true),
+        ("ctrl+del", true),
+        ("ctrl+back", true),
+        ("ctrl+arrowleft", true),
+        ("ctrl+arrowright", true),
+        ("rctrl+c", true),
         ("ctrl+shift+c", false),
         ("ctrl+alt+v", false),
         ("alt+Left", false),
         ("alt+Right", false),
+        ("alt+arrowleft", false),
+        ("alt+arrowright", false),
+        ("altgr+v", false),
+        ("arrowdown", false),
+        ("F24", false),
+        ("win", false),
         ("win+v", false),
     ] {
         desk.read(FRONT);

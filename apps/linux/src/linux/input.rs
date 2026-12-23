@@ -31,10 +31,11 @@ mod cmd;
 #[path = "input_proto.rs"]
 mod proto;
 
-pub(crate) use self::cmd::{Aim, Aimed, Device, InputCommand, MouseButton, TaskCancel};
+pub(crate) use self::cmd::{
+    Aim, Aimed, CANCEL_SLICE, Device, InputCommand, InputOrigin, MouseButton, TaskCancel,
+};
 use self::cmd::{
-    CancelGuard, InputMessage, InputOrigin, InputTask, clamped_hold_seconds, deliver,
-    sleep_cancellable,
+    CancelGuard, InputMessage, InputTask, clamped_hold_seconds, deliver, sleep_cancellable,
 };
 use self::proto::InputRegistryState;
 
@@ -60,7 +61,7 @@ impl InputHandle {
         height: u32,
         paused: Arc<AtomicBool>,
         elements: Elements,
-        lands: impl Fn((f64, f64)) -> Option<i64> + Send + 'static,
+        lands: impl Fn((f64, f64), &TaskCancel<'_>) -> Option<i64> + Send + 'static,
     ) -> Result<Self> {
         Self::start_on(
             move |cursor| WaylandInputWorker::connect(&wayland_socket, width, height, cursor),
@@ -75,7 +76,7 @@ impl InputHandle {
         connect: impl FnOnce(Arc<Mutex<Option<(f64, f64)>>>) -> Result<D> + Send + 'static,
         paused: Arc<AtomicBool>,
         elements: Elements,
-        lands: impl Fn((f64, f64)) -> Option<i64> + Send + 'static,
+        lands: impl Fn((f64, f64), &TaskCancel<'_>) -> Option<i64> + Send + 'static,
     ) -> Result<Self> {
         let (tx, rx) = mpsc::channel::<InputMessage>();
         let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<()>>(1);

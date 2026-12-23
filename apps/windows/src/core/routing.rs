@@ -8,13 +8,13 @@ use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
 use crate::win::cdp::cdp_modifiers_mask;
 use crate::win::input::{parse_modifier_vk, wheel_delta_units};
 use crate::win::windows::{
-    MouseButton, WindowError, WindowInfo, parse_key_chord, window_belongs_to_display,
+    KeyChord, MouseButton, WindowError, WindowInfo, parse_key_chord, window_belongs_to_display,
 };
 use agent_screen_mcp::protocol::{
     ClickRequest, DisplayOnlyRequest, DragRequest, HoldKeyRequest, KeyRequest, MouseButtonRequest,
     MoveRequest, ScrollRequest, TypeRequest,
 };
-use agent_screen_model::keychord::{self, Keymap, navigates_on};
+use agent_screen_model::keychord;
 use agent_screen_model::numbers::Sent;
 use serde_json::{Map, Value, json};
 use std::time::Duration;
@@ -636,8 +636,7 @@ impl WindowsCore {
                 "target belongs to a Protected App; enable unrestricted mode to send keys without approval",
             ));
         }
-        let going =
-            || key_sent(&req.keys).map(|what| self.outgoing(managed.display_id, what, None));
+        let going = || key_sent(&chord).map(|what| self.outgoing(managed.display_id, what, None));
         let cdp_port = self.lookup_cdp_port(target.hwnd, target.pid);
         let cdp_sent = if let Some(port) = cdp_port {
             let action = CdpAction::KeyChord {
@@ -681,8 +680,7 @@ impl WindowsCore {
             reason = "clamped finite duration in [0, 10000] fits in u64"
         )]
         let dur = Duration::from_millis(sleep_ms as u64);
-        let going =
-            || key_sent(&req.keys).map(|what| self.outgoing(managed.display_id, what, None));
+        let going = || key_sent(&chord).map(|what| self.outgoing(managed.display_id, what, None));
         self.with_foreground_loan(
             &managed,
             target.pid,
@@ -745,11 +743,8 @@ fn delivered(going: Option<Outgoing>, sent: Result<(), WindowError>) -> Result<(
     })
 }
 
-fn key_sent(keys: &str) -> Option<Sent> {
-    // The keys are read without regard to case, so "ctrl+C" holds no Shift.
-    keychord::KeyChord::parse(&keys.to_lowercase())
-        .map_or(true, |chord| navigates_on(chord, Keymap::Pc))
-        .then_some(Sent::Navigate)
+fn key_sent(chord: &KeyChord) -> Option<Sent> {
+    chord.navigates().then_some(Sent::Navigate)
 }
 
 mod click;

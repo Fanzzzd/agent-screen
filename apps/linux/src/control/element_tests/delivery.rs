@@ -19,6 +19,20 @@ impl Desk {
         self.core.get_display(1).unwrap().input.cancel_all();
     }
 
+    /// Sway answers nobody until what this gives is dropped.
+    async fn stall_sway(&self) -> mpsc::Sender<()> {
+        let (answer, until) = mpsc::channel();
+        let tree = self.tree.clone();
+        let (stopped, stops) = tokio::sync::oneshot::channel();
+        std::thread::spawn(move || {
+            let _tree = tree.lock();
+            stopped.send(()).unwrap();
+            until.recv().ok();
+        });
+        stops.await.unwrap();
+        answer
+    }
+
     /// Start a click on the second window's tile, which no longer says
     /// where it is, and wait until the click asks.
     async fn stalled_click(self: &Arc<Self>) -> JoinHandle<Reply> {
@@ -68,36 +82,89 @@ async fn a_stalled_click_never_holds_up_a_release() {
     assert_eq!(*desk.clicks.lock(), [FIELDS]);
 }
 
-#[tokio::test(flavor = "multi_thread")]
-async fn a_click_makes_way_while_the_compositor_does_not_answer() {
+/// A click on an element whose look at the windows Sway does not answer
+/// leaves nothing behind, whether `cancel` ends it or it gives up.
+async fn look_at_a_stalled_compositor(cancel: bool) {
     let desk = Desk::open().await;
     let tile = desk.number(SECOND, "Tile").await;
+    let display = desk.core.get_display(1).unwrap();
+    let holders = Arc::strong_count(&display);
     let go = desk.hold_input();
     let before = desk.start("type", json!({ "text": "draft" }));
     desk.input_began().await;
     let press = desk.start("elementAction", act(SECOND, tile, "press"));
     // Long enough for the press to wait behind the text.
     tokio::time::sleep(Duration::from_millis(400)).await;
-    let (answer, until) = mpsc::channel::<()>();
-    let tree = desk.tree.clone();
-    let (stopped, stops) = tokio::sync::oneshot::channel();
-    let compositor = std::thread::spawn(move || {
-        let _tree = tree.lock();
-        stopped.send(()).unwrap();
-        until.recv().ok();
-    });
-    stops.await.unwrap();
+    let stalled = desk.stall_sway().await;
     go.send(()).unwrap();
+    before.await.unwrap().unwrap();
     // Long enough for the press to ask the compositor.
     tokio::time::sleep(Duration::from_millis(400)).await;
     assert!(!press.is_finished());
-    desk.cancel_input();
-    soon(desk.releases.acquire_many(2)).await.unwrap().forget();
-    drop(answer);
-    compositor.join().unwrap();
-    before.await.unwrap().unwrap();
-    press.await.unwrap().unwrap_err();
+    if cancel {
+        desk.cancel_input();
+        soon(desk.releases.acquire_many(2)).await.unwrap().forget();
+        soon(press).await.unwrap().unwrap_err();
+    } else {
+        let why = press.await.unwrap().unwrap_err();
+        assert_eq!(why.code, "failed", "{why}");
+    }
+    assert!(display.compositor.try_lock().is_some());
+    assert_eq!(Arc::strong_count(&display), holders);
     assert!(desk.clicks.lock().is_empty());
+    soon(desk.call("type", json!({ "text": "draft" })))
+        .await
+        .unwrap();
+    drop(stalled);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_cancelled_look_at_the_windows_leaves_nothing_behind() {
+    look_at_a_stalled_compositor(true).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_look_at_the_windows_that_gives_up_leaves_nothing_behind() {
+    look_at_a_stalled_compositor(false).await;
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_stalled_compositor_never_holds_up_a_release() {
+    for method in ["click", "mouseDown", "mouseUp"] {
+        let desk = Desk::open().await;
+        let field = desk.number(FIRST, "Message").await;
+        let stalled = desk.stall_sway().await;
+        let input = desk.start(method, at_fields());
+        // Long enough for the input to ask the compositor.
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        assert!(!input.is_finished(), "{method}");
+        desk.cancel_input();
+        soon(desk.releases.acquire_many(2)).await.unwrap().forget();
+        soon(input).await.unwrap().unwrap_err();
+        assert!(desk.clicks.lock().is_empty());
+        soon(desk.call("type", json!({ "text": "draft" })))
+            .await
+            .unwrap();
+        // It sent nothing, so the numbers still hold.
+        drop(stalled);
+        desk.type_in(FIRST, field).await.unwrap();
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_click_goes_out_though_the_compositor_does_not_answer() {
+    let desk = Desk::open().await;
+    let behind = desk.number(FIRST, "Message").await;
+    let front = desk.number(SECOND, "Message").await;
+    let stalled = desk.stall_sway().await;
+    let began = Instant::now();
+    desk.call("click", at_fields()).await.unwrap();
+    assert!(began.elapsed() < Duration::from_secs(2));
+    drop(stalled);
+    assert_eq!(*desk.clicks.lock(), [FIELDS]);
+    // Nobody knows which window it landed in.
+    refused(desk.type_in(FIRST, behind).await);
+    refused(desk.type_in(SECOND, front).await);
 }
 
 #[tokio::test(flavor = "multi_thread")]

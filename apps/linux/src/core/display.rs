@@ -8,9 +8,11 @@ use crate::linux::compositor::{HeadlessCompositor, read_windows};
 #[cfg(target_os = "linux")]
 use crate::linux::elements::Elements;
 #[cfg(target_os = "linux")]
-use crate::linux::input::InputHandle;
+use crate::linux::input::{InputHandle, TaskCancel};
 #[cfg(target_os = "linux")]
 use crate::linux::sway_ipc::{SwayWindow, window_at};
+#[cfg(target_os = "linux")]
+use crate::linux::sway_query::read_windows_until;
 use agent_screen_model::model::DisplayId;
 use agent_screen_model::numbers::Sent;
 #[cfg(target_os = "linux")]
@@ -21,6 +23,8 @@ use std::collections::HashMap;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(target_os = "linux")]
+use std::time::{Duration, Instant};
 
 /// Coordinated registry of launched app PIDs and shutdown state so concurrent
 /// `launch_app` and `end_display`/`shutdown` calls can never orphan a child.
@@ -74,13 +78,24 @@ pub(crate) struct LinuxDisplay {
     pub input: Arc<InputHandle>,
 }
 
+/// How long a click waits for Sway to say where it lands. All other input to
+/// the display waits meanwhile.
+#[cfg(target_os = "linux")]
+const LANDS_PATIENCE: Duration = Duration::from_millis(500);
+
 /// Which window a click at a point lands in, asked right before it goes out.
-/// None where Sway can't tell.
+/// None where Sway can't tell in time, or the click is cancelled.
 #[cfg(target_os = "linux")]
 pub(crate) fn click_lands(
     sway_socket: PathBuf,
-) -> impl Fn((f64, f64)) -> Option<i64> + Send + 'static {
-    move |at| window_at(&read_windows(&sway_socket).ok()?, at)
+) -> impl Fn((f64, f64), &TaskCancel<'_>) -> Option<i64> + Send + 'static {
+    move |at, cancel| {
+        let deadline = Instant::now() + LANDS_PATIENCE;
+        window_at(
+            &read_windows_until(&sway_socket, deadline, cancel).ok()?,
+            at,
+        )
+    }
 }
 
 impl LinuxDisplay {
@@ -509,13 +524,21 @@ impl LinuxDisplay {
 
     #[cfg(target_os = "linux")]
     pub(crate) fn windows(&self) -> Result<Vec<SwayWindow>> {
-        let windows = self.compositor.lock().windows()?;
+        // Sway may take seconds, so nobody waits for the compositor meanwhile.
+        let sway_socket = self.display_env().sway_socket;
+        let windows = read_windows(&sway_socket)?;
+        self.saw_windows(&windows);
+        Ok(windows)
+    }
+
+    /// Retire the numbers of windows that are not among `windows`, all there are.
+    #[cfg(target_os = "linux")]
+    pub(crate) fn saw_windows(&self, windows: &[SwayWindow]) {
         for (id, nums) in self.elements.lock().iter_mut() {
             if !windows.iter().any(|w| w.id == *id) {
                 nums.left();
             }
         }
-        Ok(windows)
     }
 
     #[cfg(target_os = "linux")]

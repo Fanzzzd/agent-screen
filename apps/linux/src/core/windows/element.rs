@@ -5,8 +5,10 @@ use super::{
 use crate::linux::atspi::{ElementOutcome, LiveElement};
 use crate::linux::elements::Outgoing;
 use crate::linux::input::{Aim, Aimed, InputCommand, MouseButton, TaskCancel};
+use crate::linux::sway_query::read_windows_until;
 use agent_screen_model::numbers::{Face, Live, Numbers, Sent, Stale, Stamp, edits};
-use std::time::Duration;
+use std::path::PathBuf;
+use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
 pub(crate) use atspi::StaleElement;
@@ -30,6 +32,9 @@ const AIM_PATIENCE: Duration = Duration::from_secs(2);
 #[derive(Clone)]
 struct Gate {
     display: Arc<LinuxDisplay>,
+    /// Kept here because others hold the compositor's lock while they wait
+    /// for Sway.
+    sway_socket: PathBuf,
     window: i64,
     element: usize,
     /// As the agent saw it when it asked.
@@ -62,27 +67,20 @@ impl Gate {
         Ok(what.map(|what| self.display.elements.outgoing(what, Some(self.window))))
     }
 
-    /// Where the app puts the element by now, its face, and the windows
-    /// around it.
-    async fn look(
-        &self,
-        live: &LiveElement,
-        was: &SwayWindow,
-    ) -> Result<((f64, f64), Face, Vec<SwayWindow>)> {
+    /// Where the app puts the element by now, and its face.
+    async fn look(live: &LiveElement, was: &SwayWindow) -> Result<((f64, f64), Face)> {
         let before = live.center(was.content_origin).await;
         let face = live.face().await?;
         let at = live.center(was.content_origin).await?;
         if before? != at {
             anyhow::bail!("the element is moving; read the window again once it stops");
         }
-        let display = self.display.clone();
-        let windows = tokio::task::spawn_blocking(move || display.windows()).await??;
-        Ok((at, face, windows))
+        Ok((at, face))
     }
 
     /// Where the element is by now, if a click there reaches it. `was` is its
     /// window as the action began. Runs on the input thread, so it waits for
-    /// no app longer than `AIM_PATIENCE`, nor once `cancel` is set.
+    /// the app and Sway no longer than `AIM_PATIENCE`, nor once `cancel` is set.
     fn aim(
         &self,
         live: &LiveElement,
@@ -90,11 +88,12 @@ impl Gate {
         app: &Handle,
         cancel: &TaskCancel<'_>,
     ) -> Result<Aimed> {
-        let (at, face, windows) = app.block_on(async {
+        let deadline = Instant::now() + AIM_PATIENCE;
+        let (at, face) = app.block_on(async {
             tokio::select! {
                 biased;
                 () = cancel.cancelled() => anyhow::bail!("input command cancelled"),
-                seen = tokio::time::timeout(AIM_PATIENCE, self.look(live, was)) => {
+                seen = tokio::time::timeout_at(deadline.into(), Self::look(live, was)) => {
                     seen.unwrap_or_else(|_| {
                         Err(anyhow::anyhow!(
                             "the app did not say in time where the element is; nothing was clicked"
@@ -103,6 +102,8 @@ impl Gate {
                 }
             }
         })?;
+        let windows = read_windows_until(&self.sway_socket, deadline, cancel)?;
+        self.display.saw_windows(&windows);
         let (width, height) = (self.display.width, self.display.height);
         if !(0.0..f64::from(width)).contains(&at.0) || !(0.0..f64::from(height)).contains(&at.1) {
             anyhow::bail!("the element is off the display");
@@ -144,8 +145,10 @@ pub(crate) async fn element_action(
             nums.stamp(element).cloned().ok_or(StaleElement)?,
         )
     };
+    let env = display.display_env();
     let gate = Gate {
         display: display.clone(),
+        sway_socket: env.sway_socket,
         window: window_id,
         element,
         stamp,
@@ -154,8 +157,7 @@ pub(crate) async fn element_action(
     let window = tokio::task::spawn_blocking(move || asked.window()).await??;
     gate.taken()?;
 
-    let atspi_address = display.compositor.lock().env.atspi_address.clone();
-    let live = LiveElement::find(&atspi_address, &window, target).await?;
+    let live = LiveElement::find(&env.atspi_address, &window, target).await?;
     let now = |face: Face| {
         let title = Some(gate.window()?.title);
         Ok::<_, anyhow::Error>(Live { face, title })

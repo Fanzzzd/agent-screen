@@ -15,7 +15,7 @@ const BTN_MIDDLE: u32 = 0x112;
 const INPUT_REPLY_BASE_TIMEOUT: Duration = Duration::from_secs(10);
 
 /// How often a wait on the input thread looks for its cancellation.
-const CANCEL_SLICE: Duration = Duration::from_millis(10);
+pub(crate) const CANCEL_SLICE: Duration = Duration::from_millis(10);
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum InputOrigin {
@@ -26,15 +26,15 @@ pub(crate) enum InputOrigin {
 }
 
 pub(crate) struct TaskCancel<'a> {
-    pub(super) task: &'a AtomicBool,
-    pub(super) paused: &'a AtomicBool,
-    pub(super) generation: &'a AtomicU64,
-    pub(super) expected_gen: u64,
-    pub(super) origin: InputOrigin,
+    pub(crate) task: &'a AtomicBool,
+    pub(crate) paused: &'a AtomicBool,
+    pub(crate) generation: &'a AtomicU64,
+    pub(crate) expected_gen: u64,
+    pub(crate) origin: InputOrigin,
 }
 
 impl TaskCancel<'_> {
-    pub(super) fn is_cancelled(&self) -> bool {
+    pub(crate) fn is_cancelled(&self) -> bool {
         let paused = self.paused.load(Ordering::Acquire);
         let control_mismatch = match self.origin {
             InputOrigin::Agent => paused,
@@ -127,6 +127,7 @@ impl std::fmt::Debug for Aim {
 
 /// What carries input to the compositor.
 pub(crate) trait Device {
+    /// Send `cmd`, or nothing if it is cancelled by now.
     fn execute(&mut self, cmd: InputCommand, cancel: &TaskCancel<'_>) -> anyhow::Result<()>;
 
     /// Whether any event went out since the last command began: a motion, a
@@ -140,14 +141,15 @@ pub(crate) trait Device {
 
 /// Send one command. While it goes out, no element number vouches for the
 /// view it may leave; its `Outgoing` counts it before the caller hears back,
-/// unless it failed with nothing sent.
+/// unless it failed with nothing sent. `lands` says which window a click at a
+/// point goes to. Like an [`Aim`], it must end soon, and at once when cancelled.
 pub(super) fn deliver(
     device: &mut impl Device,
     cmd: InputCommand,
     cancel: &TaskCancel<'_>,
     pointer: Option<(f64, f64)>,
     elements: &Elements,
-    lands: impl Fn((f64, f64)) -> Option<i64>,
+    lands: impl Fn((f64, f64), &TaskCancel<'_>) -> Option<i64>,
 ) -> anyhow::Result<()> {
     let (cmd, out) = if let InputCommand::GuardedClick { button, aim } = cmd {
         let Aimed { at: (x, y), out } = aim.take(cancel)?;
@@ -166,7 +168,7 @@ pub(super) fn deliver(
     } else {
         let out = cmd.effect(pointer).map(|what| {
             let hit = match what {
-                Sent::Click(at) => lands(at),
+                Sent::Click(at) => lands(at, cancel),
                 _ => None,
             };
             elements.outgoing(what, hit)
