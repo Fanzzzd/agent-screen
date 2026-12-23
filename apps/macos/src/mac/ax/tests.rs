@@ -301,16 +301,9 @@ fn a_slider_step_below_epsilon_counts_as_moved() {
 
 #[test]
 fn children_and_string_slots_distinguish_leaves_and_cfnull_from_ax_errors() {
-    use objc2_application_services::{AXError, AXValue, AXValueType};
+    use super::ffi::error_slot as ax_err;
     use objc2_core_foundation::{CFArray, CFBoolean, CFString, kCFNull};
-    use std::ffi::c_void;
-    use std::ptr::NonNull;
 
-    let ax_err = |err: AXError| {
-        // SAFETY: `err` is a live local `AXError` matching `AXValueType::AXError`.
-        unsafe { AXValue::new(AXValueType::AXError, NonNull::from(&err).cast::<c_void>()) }
-            .expect("AXValue::new(AXError)")
-    };
     // SAFETY: `kCFNull` is CoreFoundation's process-lifetime singleton.
     let cf_null = unsafe { kCFNull }.expect("kCFNull singleton");
 

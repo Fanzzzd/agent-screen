@@ -172,43 +172,81 @@ pub(super) fn string_from_slot(value: &CFType) -> Result<Option<String>, AXError
         .ok_or(AXError::Failure)
 }
 
-/// An element's face from its `FACE_NAMES` values, in that order: None where
-/// the app gives no role. An attribute the app has not, or has as another
-/// type, leaves its part out; one the app failed to answer is the error, as
-/// the face without it could be another element's.
-pub(super) fn face_from(values: [&CFType; 4]) -> Result<Option<Face>, AXError> {
-    let text = |value: &CFType| match ax_value_error(value) {
+/// An element's face from its `FACE_NAMES` values, in that order. A part the
+/// app has not, or has as another type, is left out. `AppKit` answers
+/// `Failure` on every read for the description of an unlabelled text view and
+/// the subrole of some toolbar buttons: such a title or description is left
+/// out too, and such a subrole is [`Face::UNKNOWN`]. Any other error, such as
+/// a timeout, is returned, as the face without that part could be another
+/// element's.
+pub(super) fn face_from(values: [&CFType; 4]) -> Result<Face, AXError> {
+    let [role, subrole, title, description] = values;
+    let role = string_from_slot(role)?.unwrap_or_else(|| Face::UNKNOWN.into());
+    let part = |value: &CFType, failed: Option<&str>| match ax_value_error(value) {
         None | Some(AXError::AttributeUnsupported | AXError::NoValue) => {
             Ok(value.downcast_ref::<CFString>().map(ToString::to_string))
         }
+        Some(AXError::Failure) => Ok(failed.map(Into::into)),
         Some(why) => Err(why),
     };
-    let [role, subrole, title, description] = values.map(text);
-    let (subrole, title, description) = (subrole?, title?, description?);
-    Ok(role?.map(|role| Face::new(role, subrole, title.as_deref(), description.as_deref())))
+    let subrole = part(subrole, Some(Face::UNKNOWN))?;
+    let (title, description) = (part(title, None)?, part(description, None)?);
+    Ok(Face::new(
+        role,
+        subrole,
+        title.as_deref(),
+        description.as_deref(),
+    ))
+}
+
+/// A slot of `copy_multiple_attribute_values` that holds an error.
+#[cfg(test)]
+pub(super) fn error_slot(mut why: AXError) -> CFRetained<CFType> {
+    // SAFETY: `why` is a live `AXError`, the type `AXValueType::AXError` names.
+    let value = unsafe {
+        AXValue::new(
+            AXValueType::AXError,
+            NonNull::from(&mut why).cast::<c_void>(),
+        )
+    };
+    value.expect("an AXValue of an error").into()
+}
+
+/// A slot of `copy_multiple_attribute_values` that holds a text.
+#[cfg(test)]
+pub(super) fn text_slot(text: &'static str) -> CFRetained<CFType> {
+    CFString::from_static_str(text).into()
 }
 
 #[test]
 fn a_failed_read_gives_no_face_and_a_missing_attribute_a_smaller_one() {
-    let error = |mut why: AXError| {
-        // SAFETY: `why` is a live `AXError`, the type `AXValueType::AXError` names.
-        unsafe {
-            AXValue::new(
-                AXValueType::AXError,
-                NonNull::from(&mut why).cast::<c_void>(),
-            )
-        }
-        .expect("an AXValue of an error")
-    };
+    let error = error_slot;
     let (role, title) = (CFString::from_str("AXButton"), CFString::from_str("Send"));
     let absent = error(AXError::NoValue);
     let unsupported = error(AXError::AttributeUnsupported);
     let failed = error(AXError::CannotComplete);
     assert_eq!(
         face_from([&role, &unsupported, &title, &absent]),
-        Ok(Some(Face::new("AXButton", None, Some("Send"), None)))
+        Ok(Face::new("AXButton", None, Some("Send"), None))
     );
-    assert_eq!(face_from([&absent, &absent, &title, &absent]), Ok(None));
+    assert_eq!(
+        face_from([&absent, &absent, &title, &absent]),
+        Ok(Face::new(Face::UNKNOWN, None, Some("Send"), None))
+    );
+    let broken = error(AXError::Failure);
+    assert_eq!(
+        face_from([&role, &broken, &title, &broken]),
+        Ok(Face::new(
+            "AXButton",
+            Some(Face::UNKNOWN.into()),
+            Some("Send"),
+            None
+        ))
+    );
+    assert_eq!(
+        face_from([&broken, &absent, &title, &absent]),
+        Err(AXError::Failure)
+    );
     for values in [
         [&*role as &CFType, &absent, &failed, &absent],
         [&role, &failed, &title, &absent],

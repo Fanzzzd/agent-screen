@@ -425,6 +425,20 @@ fn a_press_navigates_unless_its_control_stays_in_the_view() {
     }
     let tab = Face::new("AXRadioButton", Some("AXTabButton".into()), Some("x"), None);
     assert_eq!(tab.press(), Some(Sent::Navigate));
+    let maybe_tab = Face::new("AXRadioButton", Some(Face::UNKNOWN.into()), Some("x"), None);
+    assert_eq!(maybe_tab.press(), Some(Sent::Navigate));
+}
+
+#[test]
+fn scrolling_makes_an_element_without_a_role_stale() {
+    let mut numbers = Numbers::default();
+    numbers.refresh(vec!["row"], true);
+    let shown = [(0, face(Face::UNKNOWN, "x"), None)];
+    numbers.saw(&shown, None, numbers.epoch());
+    let seen = numbers.stamp(0).expect("seen").clone();
+    assert_eq!(seen.still(), Ok(()));
+    numbers.sent(Sent::Scroll);
+    assert_eq!(seen.still(), Err(Stale::Input));
 }
 
 fn stamp(numbers: &Numbers<usize>, n: usize) -> Stamp {
