@@ -45,6 +45,8 @@ If you already installed `v0.9.6-agent-screen-preview.1` and want to return to o
 
 Agent Screen currently checks for the [`omniwm.external-claims` protocol](https://github.com/Fanzzzd/OmniWM/blob/feat/agent-screen-external-claims/docs/external-claims.md)
 at `~/Library/Application Support/com.barut.OmniWM/external-claims/capability.json`.
+After a rollback or restart, Agent Screen ignores this file if it predates
+every running OmniWM instance.
 If OmniWM is running and External Claims is enabled, Agent Screen waits for
 OmniWM to acknowledge each display reservation before creation and each window
 claim before moving the window. It confirms each display by ID and UUID.
@@ -52,4 +54,5 @@ claim before moving the window. It confirms each display by ID and UUID.
 OmniWM briefly holds new windows centered on a claimed display while it waits
 for an owner reservation or window claim. It resumes normal management when
 the hold expires without a claim or reservation, or when Agent Screen releases
-a claim. If OmniWM quits mid-action, Agent Screen still waits for acknowledgement.
+a claim. If OmniWM quits or restarts without External Claims while Agent Screen
+is waiting for an acknowledgement, the pending action fails. Retry the action.

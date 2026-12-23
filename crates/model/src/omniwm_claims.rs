@@ -4,6 +4,7 @@
 use alloc::format;
 use alloc::string::String;
 use alloc::vec::Vec;
+use core::time::Duration;
 use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL: &str = "omniwm.external-claims";
@@ -13,6 +14,22 @@ pub const VERSION: u32 = 1;
 pub struct StartTime {
     pub seconds: u64,
     pub microseconds: u64,
+}
+
+/// Could any running instance have written the capability file?
+/// Unknown timestamps cannot rule out a live writer.
+pub fn capability_is_current(modified: Option<Duration>, starts: &[Option<StartTime>]) -> bool {
+    starts.iter().any(|start| {
+        let (Some(time), Some(start)) = (modified, start) else {
+            return true;
+        };
+        // HFS+ truncates modification times to whole seconds.
+        if time.subsec_nanos() == 0 {
+            time.as_secs() >= start.seconds
+        } else {
+            (time.as_secs(), u64::from(time.subsec_micros())) >= (start.seconds, start.microseconds)
+        }
+    })
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]

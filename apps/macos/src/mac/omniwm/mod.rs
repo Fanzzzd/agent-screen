@@ -14,12 +14,15 @@ pub(crate) use provider::PROVIDER;
 pub(crate) use publisher::{Reservation, WindowOwnerReservationGuard};
 
 use self::fs::{
-    ProducerLiveness, read_capability, read_capability_raw, remove_claim_file, sweep_dead_in,
+    CapabilityFile, ProducerLiveness, read_capability, read_capability_raw, remove_claim_file,
+    sweep_dead_in,
 };
 use self::publisher::{Desired, Publisher};
 use crate::mac::claims::OwnerReservationError;
 use agent_screen_model::claims::Claims;
-use agent_screen_model::omniwm_claims::{Capability, DisplayClaim, StartTime, WindowClaim};
+use agent_screen_model::omniwm_claims::{
+    DisplayClaim, StartTime, WindowClaim, capability_is_current,
+};
 use std::collections::BTreeSet;
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
@@ -90,14 +93,18 @@ fn classify_liveness(
     }
 }
 
+fn process_start(pid: i32) -> Option<StartTime> {
+    agent_screen_mcp::process::identity(i64::from(pid)).map(|identity| StartTime {
+        seconds: identity.start_us / 1_000_000,
+        microseconds: identity.start_us % 1_000_000,
+    })
+}
+
 fn producer_liveness(pid: i32, start_time: StartTime) -> ProducerLiveness {
     if pid <= 0 {
         return ProducerLiveness::Unknown;
     }
-    let observed = agent_screen_mcp::process::identity(i64::from(pid)).map(|identity| StartTime {
-        seconds: identity.start_us / 1_000_000,
-        microseconds: identity.start_us % 1_000_000,
-    });
+    let observed = process_start(pid);
     if observed.is_some() {
         return classify_liveness(observed, start_time, None);
     }
@@ -114,33 +121,54 @@ pub(crate) fn available() -> bool {
     provider_available_with(read_capability(&root()).as_ref(), omniwm_running)
 }
 
-pub(super) fn omniwm_running() -> bool {
-    super::app::is_running("com.barut.OmniWM") || super::app::is_running("com.barut.OmniWM.dev")
+fn omniwm_running() -> Vec<Option<StartTime>> {
+    use objc2_app_kit::NSRunningApplication;
+    use objc2_foundation::NSString;
+
+    let mut starts = Vec::new();
+    for bundle in ["com.barut.OmniWM", "com.barut.OmniWM.dev"] {
+        for app in &NSRunningApplication::runningApplicationsWithBundleIdentifier(
+            &NSString::from_str(bundle),
+        ) {
+            let start = process_start(app.processIdentifier()).or_else(|| {
+                let date = app.launchDate()?;
+                let time = Duration::try_from_secs_f64(date.timeIntervalSince1970()).ok()?;
+                Some(StartTime {
+                    seconds: time.as_secs(),
+                    microseconds: u64::from(time.subsec_micros()),
+                })
+            });
+            starts.push(start);
+        }
+    }
+    starts
 }
 
 fn provider_available_with(
-    capability: Option<&Capability>,
-    running: impl FnOnce() -> bool,
+    file: Option<&CapabilityFile>,
+    running: impl FnOnce() -> Vec<Option<StartTime>>,
 ) -> bool {
-    capability.is_some() && running()
+    file.is_some_and(|file| capability_is_current(file.modified, &running()))
 }
 
-fn provider_status(capability: Option<Capability>, running: bool) -> Option<Status> {
-    if !running {
+fn provider_status(file: Option<CapabilityFile>, starts: &[Option<StartTime>]) -> Option<Status> {
+    if starts.is_empty() {
         return None;
     }
-    if let Some(capability) = capability {
-        return Some(if capability.supports_version() {
-            Status::Ready
-        } else {
-            Status::Unsupported
-        });
-    }
-    Some(Status::Off)
+    Some(match file {
+        Some(file) if capability_is_current(file.modified, starts) => {
+            if file.capability.supports_version() {
+                Status::Ready
+            } else {
+                Status::Unsupported
+            }
+        }
+        _ => Status::Off,
+    })
 }
 
 pub(crate) fn status() -> Option<Status> {
-    provider_status(read_capability_raw(&root()), omniwm_running())
+    provider_status(read_capability_raw(&root()), &omniwm_running())
 }
 
 /// Remove `OmniWM` claim files left behind by dead Agent Screen processes
@@ -170,8 +198,7 @@ pub(crate) fn start() {
 }
 
 fn watch_tick(root: &Path, publisher: &Publisher, sync: impl FnOnce() -> Result<(), String>) {
-    if read_capability(root).is_some()
-        && publisher.still_running()
+    if publisher.capability(root).is_some()
         && let Err(error) = sync()
     {
         tracing::warn!("omniwm: {error}");
@@ -196,12 +223,18 @@ fn sync_from_claims_with(
     if publisher.is_stopped() {
         return Ok(());
     }
-    let has_capability = {
-        let client = publisher.state.lock();
-        read_capability(&client.root).is_some()
-    };
-    if !has_capability {
-        return Ok(());
+    {
+        let mut client = publisher.state.lock();
+        if publisher.capability(&client.root).is_none() {
+            // A reservation can publish before the first watch tick after recovery.
+            // The same session may return, so keep owner pins until withdrawal is acknowledged.
+            let displays: BTreeSet<u32> = claims.displays().collect();
+            let windows: BTreeSet<u32> = claims.windows().map(|(id, _)| id).collect();
+            client.display_uuids.retain(|id, _| displays.contains(id));
+            client.desired.displays.retain(|d| displays.contains(&d.id));
+            client.desired.windows.retain(|w| windows.contains(&w.id));
+            return Ok(());
+        }
     }
     sync_with_inventory_and_uuids(publisher, claims, owners(), display_uuid)
 }
@@ -225,7 +258,7 @@ fn sync_with_inventory_and_uuids(
         return Ok(());
     };
     let mut client = publisher.state.lock();
-    client.clear_acknowledged_withdrawals();
+    publisher.clear_acknowledged_withdrawals(&mut client);
 
     let ids: BTreeSet<u32> = claims.displays().collect();
     client.display_uuids.retain(|id, _| ids.contains(id));
@@ -274,7 +307,7 @@ fn sync_with_inventory_and_uuids(
         client.desired = desired;
     }
     let written = publisher.write_locked(&mut client).map(|_| ());
-    client.clear_acknowledged_withdrawals();
+    publisher.clear_acknowledged_withdrawals(&mut client);
     written
 }
 
