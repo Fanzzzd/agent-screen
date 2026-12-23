@@ -80,10 +80,12 @@ pub(super) struct Client {
     pub(super) retired_windows: BTreeSet<u32>,
 }
 
+type RunningInstances = Arc<dyn Fn() -> Vec<Option<StartTime>> + Send + Sync>;
+
 pub(super) struct Publisher {
     pub(super) state: Mutex<Client>,
     stopped: AtomicBool,
-    running: Arc<dyn Fn() -> bool + Send + Sync>,
+    running: RunningInstances,
 }
 
 impl Client {
@@ -112,10 +114,21 @@ impl Client {
         }
     }
 
-    pub(super) fn write_if_changed(&mut self) -> Result<Option<(String, u64)>, String> {
-        let Some(capability) = read_capability(&self.root) else {
-            return Ok(None);
-        };
+    fn clear_old_session_pins(&mut self, capability: &Capability) {
+        if self
+            .last
+            .as_ref()
+            .is_some_and(|last| last.session != capability.session)
+        {
+            self.active_window_owners.clear();
+            self.retired_windows.clear();
+        }
+    }
+
+    pub(super) fn write_if_changed(
+        &mut self,
+        capability: Capability,
+    ) -> Result<Option<(String, u64)>, String> {
         if let Some(last) = &self.last
             && last.session == capability.session
             && last.desired == self.desired
@@ -141,6 +154,8 @@ impl Client {
             document.json().as_bytes(),
         )?;
         self.generation = generation;
+        // A reservation may be the first write in a new session, before inventory sync.
+        self.clear_old_session_pins(&capability);
         for claim in &self.desired.windows {
             self.active_window_owners.insert(claim.id, claim.owner_pid);
         }
@@ -161,37 +176,32 @@ impl Client {
         ack.is_applied(&capability.session, &self.id, last.generation)
             .then_some(ack)
     }
-
-    pub(super) fn clear_acknowledged_withdrawals(&mut self) {
-        let Some(capability) = read_capability(&self.root) else {
-            return;
-        };
-        let Some(last) = self
-            .last
-            .as_ref()
-            .filter(|last| last.session == capability.session && last.generation > 0)
-        else {
-            return;
-        };
-        if self.matching_ack(&capability).is_none() {
-            return;
-        }
-        let published: BTreeSet<u32> = last.desired.windows.iter().map(|claim| claim.id).collect();
-        self.retired_windows.retain(|id| published.contains(id));
-        self.active_window_owners
-            .retain(|id, _| published.contains(id));
-    }
 }
 
 impl Publisher {
+    pub(super) fn clear_acknowledged_withdrawals(&self, client: &mut Client) {
+        let Some(capability) = self.capability(&client.root) else {
+            return;
+        };
+        client.clear_old_session_pins(&capability);
+        let Some(last) = client.last.as_ref() else {
+            return;
+        };
+        if client.matching_ack(&capability).is_none() {
+            return;
+        }
+        let published: BTreeSet<u32> = last.desired.windows.iter().map(|claim| claim.id).collect();
+        client.retired_windows.retain(|id| published.contains(id));
+        client
+            .active_window_owners
+            .retain(|id, _| published.contains(id));
+    }
+
     pub(super) fn new(root: PathBuf) -> Self {
         Self::with_running(root, Arc::new(omniwm_running))
     }
 
-    pub(super) fn with_running(
-        root: PathBuf,
-        running: Arc<dyn Fn() -> bool + Send + Sync>,
-    ) -> Self {
+    pub(super) fn with_running(root: PathBuf, running: RunningInstances) -> Self {
         Self {
             state: Mutex::new(Client::new(root)),
             stopped: AtomicBool::new(false),
@@ -199,8 +209,10 @@ impl Publisher {
         }
     }
 
-    pub(super) fn still_running(&self) -> bool {
-        (self.running)()
+    pub(super) fn capability(&self, root: &std::path::Path) -> Option<Capability> {
+        read_capability(root)
+            .filter(|file| super::provider_available_with(Some(file), self.running.as_ref()))
+            .map(|file| file.capability)
     }
 
     pub(super) fn is_stopped(&self) -> bool {
@@ -218,7 +230,10 @@ impl Publisher {
         if self.is_stopped() {
             return Ok(None);
         }
-        client.write_if_changed()
+        let Some(capability) = self.capability(&client.root) else {
+            return Ok(None);
+        };
+        client.write_if_changed(capability)
     }
 
     #[cfg(test)]
@@ -231,7 +246,7 @@ impl Publisher {
         &self,
         what: &str,
         refresh: impl Fn(),
-        mut inspect: impl FnMut(&mut Client) -> Result<Option<()>, WaitError>,
+        mut inspect: impl FnMut(&Client, &Capability) -> Result<Option<()>, WaitError>,
     ) -> Result<(), WaitError> {
         if objc2::MainThreadMarker::new().is_some() {
             return Err(WaitError::Unavailable(
@@ -245,27 +260,33 @@ impl Publisher {
             .map_or(default_deadline, |cap| cap.min(default_deadline));
         let budget = deadline.saturating_duration_since(started);
         loop {
-            if !self.still_running() {
+            if (self.running)().is_empty() {
                 return Err(WaitError::Unavailable(
                     "OmniWM stopped running; the action needs its acknowledgement and did not run"
                         .into(),
                 ));
             }
             refresh();
-            let outcome = {
+            let (outcome, session) = {
                 let mut client = self.state.lock();
                 self.write_locked(&mut client)
                     .map_err(WaitError::Unavailable)?;
-                if read_capability(&client.root).is_none() {
+                let Some(capability) = self.capability(&client.root) else {
                     return Err(WaitError::Unavailable(
                         "OmniWM external claims became unavailable; the action needs its acknowledgement and did not run"
                             .into(),
                     ));
-                }
-                inspect(&mut client)
+                };
+                (inspect(&client, &capability), capability.session)
             };
             match outcome {
-                Ok(Some(())) if self.still_running() => return Ok(()),
+                Ok(Some(()))
+                    if self
+                        .capability(&self.state.lock().root)
+                        .is_some_and(|current| current.session == session) =>
+                {
+                    return Ok(());
+                }
                 Ok(Some(()) | None) => {}
                 Err(error) => return Err(error),
             }
@@ -280,30 +301,32 @@ impl Publisher {
     }
 
     pub(super) fn wait_window(&self, window: u32, refresh: impl Fn()) -> Result<(), String> {
-        self.wait_loop(&format!("window {window}"), refresh, |client| {
-            let Some(capability) = read_capability(&client.root) else {
-                return Ok(None);
-            };
-            let Some(last) = client
-                .last
-                .as_ref()
-                .filter(|last| last.session == capability.session)
-            else {
-                return Ok(None);
-            };
-            let Some(claim) = last.desired.windows.iter().find(|claim| claim.id == window) else {
-                return Ok(None);
-            };
-            let Some(ack) = client.matching_ack(&capability) else {
-                return Ok(None);
-            };
-            match ack.window_skip(window, claim.owner_pid) {
-                Some(reason) => Err(WaitError::Refused(format!(
-                    "OmniWM refused the claim for window {window}: {reason}"
-                ))),
-                None => Ok(Some(())),
-            }
-        })
+        self.wait_loop(
+            &format!("window {window}"),
+            refresh,
+            |client, capability| {
+                let Some(last) = client
+                    .last
+                    .as_ref()
+                    .filter(|last| last.session == capability.session)
+                else {
+                    return Ok(None);
+                };
+                let Some(claim) = last.desired.windows.iter().find(|claim| claim.id == window)
+                else {
+                    return Ok(None);
+                };
+                let Some(ack) = client.matching_ack(capability) else {
+                    return Ok(None);
+                };
+                match ack.window_skip(window, claim.owner_pid) {
+                    Some(reason) => Err(WaitError::Refused(format!(
+                        "OmniWM refused the claim for window {window}: {reason}"
+                    ))),
+                    None => Ok(Some(())),
+                }
+            },
+        )
         .map_err(WaitError::into_message)
     }
 
@@ -311,10 +334,7 @@ impl Publisher {
         self.wait_loop(
             &format!("display reservation {token}"),
             || {},
-            |client| {
-                let Some(capability) = read_capability(&client.root) else {
-                    return Ok(None);
-                };
+            |client, capability| {
                 let Some(last) = client
                     .last
                     .as_ref()
@@ -325,7 +345,7 @@ impl Publisher {
                 if !last.desired.reservations.iter().any(|r| r.token == token) {
                     return Ok(None);
                 }
-                let Some(ack) = client.matching_ack(&capability) else {
+                let Some(ack) = client.matching_ack(capability) else {
                     return Ok(None);
                 };
                 match ack.reservation_skip(token) {
@@ -343,10 +363,7 @@ impl Publisher {
         self.wait_loop(
             &format!("display {id}"),
             || {},
-            |client| {
-                let Some(capability) = read_capability(&client.root) else {
-                    return Ok(None);
-                };
+            |client, capability| {
                 let Some(last) = client
                     .last
                     .as_ref()
@@ -359,7 +376,7 @@ impl Publisher {
                 {
                     return Ok(None);
                 }
-                let Some(ack) = client.matching_ack(&capability) else {
+                let Some(ack) = client.matching_ack(capability) else {
                     return Ok(None);
                 };
                 if let Some(reason) = ack.display_skip(id) {
@@ -382,10 +399,7 @@ impl Publisher {
         self.wait_loop(
             &format!("window owner reservation {token}"),
             || {},
-            |client| {
-                let Some(capability) = read_capability(&client.root) else {
-                    return Ok(None);
-                };
+            |client, capability| {
                 if !capability.window_owner_reservations {
                     return Err(WaitError::Unavailable(
                         "OmniWM does not advertise window owner reservations; the launch was not started"
@@ -407,7 +421,7 @@ impl Publisher {
                 {
                     return Ok(None);
                 }
-                let Some(ack) = client.matching_ack(&capability) else {
+                let Some(ack) = client.matching_ack(capability) else {
                     return Ok(None);
                 };
                 if let Some(reason) = ack.reservation_skip(token) {
@@ -426,7 +440,7 @@ impl Publisher {
     ) -> Result<Option<WindowOwnerReservationGuard>, OwnerReservationError> {
         let supported = {
             let client = self.state.lock();
-            read_capability(&client.root)
+            self.capability(&client.root)
                 .is_some_and(|capability| capability.window_owner_reservations)
         };
         if self.is_stopped() || !supported {
@@ -490,7 +504,7 @@ impl Publisher {
         name: &str,
         serial: u32,
     ) -> Result<Option<Reservation>, String> {
-        if self.is_stopped() || read_capability(&self.state.lock().root).is_none() {
+        if self.is_stopped() || self.capability(&self.state.lock().root).is_none() {
             return Ok(None);
         }
         let token = new_id();

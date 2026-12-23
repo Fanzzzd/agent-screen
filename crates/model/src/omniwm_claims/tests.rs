@@ -119,3 +119,39 @@ fn generated_identities_use_the_protocol_spellings() {
     );
     assert_eq!(short_nonce([0x7c, 0x4b, 0xe1, 0x9a]), "7C4BE19A");
 }
+
+#[test]
+fn stale_capability_requires_all_instances_to_be_newer() {
+    let start = Some(StartTime {
+        seconds: 10,
+        microseconds: 123_456,
+    });
+    let older = Some(StartTime {
+        seconds: 8,
+        microseconds: 0,
+    });
+    let file = Some(Duration::from_secs(9));
+    assert!(!capability_is_current(file, &[]));
+    assert!(!capability_is_current(file, &[start]));
+    assert!(!capability_is_current(file, &[start, start]));
+    assert!(capability_is_current(file, &[start, older]));
+    assert!(capability_is_current(file, &[start, None]));
+    assert!(capability_is_current(None, &[start]));
+}
+
+#[test]
+fn stale_capability_respects_timestamp_precision() {
+    let current = |ns| {
+        capability_is_current(
+            Some(Duration::new(10, ns)),
+            &[Some(StartTime {
+                seconds: 10,
+                microseconds: 123_456,
+            })],
+        )
+    };
+    assert!(current(0));
+    assert!(!current(123_455_999));
+    assert!(current(123_456_000));
+    assert!(current(123_456_001));
+}

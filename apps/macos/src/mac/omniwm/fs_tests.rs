@@ -143,7 +143,7 @@ fn capability_and_ack_reads_reject_symlinks_and_loose_directories() {
 #[test]
 fn reused_window_id_with_different_pid_requires_acked_withdrawal_first() {
     let temp = secure_root();
-    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| true));
+    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| vec![None]));
     let id = publisher.state.lock().id.clone();
 
     let mut claims = Claims::new();
@@ -196,7 +196,7 @@ fn reused_window_id_with_different_pid_requires_acked_withdrawal_first() {
 fn sync_from_claims_skips_window_scan_without_capability() {
     let temp = secure_root();
     fs_err::remove_file(temp.path().join("capability.json")).unwrap();
-    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| true));
+    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| vec![None]));
     let mut claims = Claims::new();
     claims.add_display(5);
     claims.claim(7, 5);
@@ -220,7 +220,7 @@ fn sync_from_claims_skips_window_scan_without_capability() {
 #[test]
 fn display_uuid_cache_does_not_pin_none_permanently() {
     let temp = secure_root();
-    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| true));
+    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| vec![None]));
     let mut claims = Claims::new();
     claims.add_display(42);
     let calls = Cell::new(0usize);
@@ -357,7 +357,7 @@ fn sweep_dead_removes_only_definitely_dead_agent_screen_claim_files() {
 #[test]
 fn confirm_before_caps_wait_window_deadline_and_reports_actual_budget() {
     let temp = secure_root();
-    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| true));
+    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| vec![None]));
     publisher.state.lock().desired.windows.push(WindowClaim {
         id: 7,
         owner_pid: 99,
@@ -392,7 +392,16 @@ fn reserve_window_owner_distinguishes_transient_unavailability_from_refusal() {
     let temp = secure_root();
     let publisher = Arc::new(Publisher::with_running(
         temp.path().to_path_buf(),
-        Arc::new(|| false),
+        Arc::new({
+            let claims = temp.path().join("v1/claims");
+            move || {
+                if fs_err::read_dir(&claims).unwrap().next().is_none() {
+                    vec![None]
+                } else {
+                    vec![]
+                }
+            }
+        }),
     ));
     let Err(err) = publisher.reserve_window_owner(4242) else {
         panic!("stopped OmniWM must fail reservation wait");

@@ -82,7 +82,11 @@ pub(super) fn validate_subdir(root: &Path, relative: &str) -> Result<PathBuf, St
     Ok(current)
 }
 
-pub(super) fn read_secure_file(root: &Path, subdir: Option<&str>, name: &str) -> Option<Vec<u8>> {
+fn read_secure_file(
+    root: &Path,
+    subdir: Option<&str>,
+    name: &str,
+) -> Option<(Vec<u8>, std::fs::Metadata)> {
     if !is_single_name(name) {
         return None;
     }
@@ -107,20 +111,31 @@ pub(super) fn read_secure_file(root: &Path, subdir: Option<&str>, name: &str) ->
     if u64::try_from(bytes.len()).ok()? > MAX_JSON_BYTES {
         return None;
     }
-    Some(bytes)
+    Some((bytes, meta))
 }
 
-pub(super) fn read_capability_raw(root: &Path) -> Option<Capability> {
-    let bytes = read_secure_file(root, None, "capability.json")?;
-    serde_json::from_slice(&bytes).ok()
+pub(super) struct CapabilityFile {
+    pub capability: Capability,
+    pub modified: Option<std::time::Duration>,
 }
 
-pub(super) fn read_capability(root: &Path) -> Option<Capability> {
-    read_capability_raw(root).filter(Capability::supports_version)
+pub(super) fn read_capability_raw(root: &Path) -> Option<CapabilityFile> {
+    let (bytes, meta) = read_secure_file(root, None, "capability.json")?;
+    Some(CapabilityFile {
+        capability: serde_json::from_slice(&bytes).ok()?,
+        modified: meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()),
+    })
+}
+
+pub(super) fn read_capability(root: &Path) -> Option<CapabilityFile> {
+    read_capability_raw(root).filter(|file| file.capability.supports_version())
 }
 
 pub(super) fn read_ack(root: &Path, producer: &str) -> Option<Acknowledgement> {
-    let bytes = read_secure_file(root, Some(ACKS_SUBDIR), &format!("{producer}.json"))?;
+    let (bytes, _) = read_secure_file(root, Some(ACKS_SUBDIR), &format!("{producer}.json"))?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -265,7 +280,7 @@ pub(super) fn sweep_dead_in(
         {
             continue;
         }
-        let Some(bytes) = read_secure_file(root, Some(CLAIMS_SUBDIR), &name) else {
+        let Some((bytes, _)) = read_secure_file(root, Some(CLAIMS_SUBDIR), &name) else {
             continue;
         };
         let Ok(document) = serde_json::from_slice::<ClaimDocument>(&bytes) else {
