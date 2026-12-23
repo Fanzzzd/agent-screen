@@ -399,6 +399,35 @@ def check_model_no_std(root: Path) -> List[str]:
     return errors
 
 
+def check_viewer_motion(root: Path) -> List[str]:
+    """Only the motion adapter and its native replay read or write pointer fields."""
+    portal = root / APP_SRC / "mac/viewer_input/portal"
+    bypass = re.compile(r"\b(?:PortalInput|MotionDeltas|read_motion|entry_motion)\b")
+    fields = re.compile(
+        r"\b(?:MouseEventDelta[XY]|EventUnacceleratedPointerMovement[XY]|"
+        r"CGEventCopyIOHIDEvent|IOHIDEventGetFloatValue)\b"
+    )
+    errors = []
+    for path in sorted(portal.rglob("*.rs")):
+        rel = path.relative_to(portal).as_posix()
+        if rel == "motion.rs":
+            continue
+        replay = rel == "hid/replay.rs" or rel.startswith("hid/replay/")
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            code = strip_comment(line)
+            if replay and (hit := bypass.search(code)):
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: {hit[0]} bypasses native pointer delivery. "
+                    "Pass a CGEvent through Replay::send."
+                )
+            elif not replay and (hit := fields.search(code)):
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: {hit[0]} belongs in portal/motion.rs. "
+                    "Use read_motion for input or MotionDeltas::write for delivery."
+                )
+    return errors
+
+
 def check_crates(root: Path, metadata: Optional[Path]) -> List[str]:
     if metadata is not None:
         raw = metadata.read_text()
@@ -465,7 +494,7 @@ def main() -> int:
     root = args.root.resolve()
     ratchet_path = args.ratchet or (root / ".config/architecture-ratchet.txt")
     ratchet, parse_errors = load_ratchet(ratchet_path)
-    crate_errors = check_crates(root, args.metadata) + check_model_no_std(root)
+    crate_errors = check_crates(root, args.metadata) + check_model_no_std(root) + check_viewer_motion(root)
     if args.base_ratchet is not None:
         base, base_errors = load_ratchet(args.base_ratchet)
         parse_errors += base_errors + check_base(ratchet, base)

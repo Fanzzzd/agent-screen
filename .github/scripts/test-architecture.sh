@@ -53,6 +53,25 @@ run() { "$check" --root "$tmp" --ratchet "$tmp/r.txt" --metadata "$tmp/meta.json
 good_crates
 expect "allowed crate and module edges pass; comments ignored" pass run
 
+portal="$src/mac/viewer_input/portal"
+mkdir -p "$portal/hid/replay"
+printf 'CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaX);\n' > "$portal/hid.rs"
+expect "Viewer routing cannot read the Quartz delta directly" fail run
+printf 'use objc2_core_graphics::CGEventField::EventUnacceleratedPointerMovementY as dy;\n' > "$portal/hid.rs"
+expect "Viewer routing cannot alias unaccelerated counts" fail run
+printf 'unsafe { CGEventCopyIOHIDEvent(event) };\n' > "$portal/hid.rs"
+expect "Viewer routing cannot decode HID twice" fail run
+printf '// MouseEventDeltaX belongs to the motion adapter.\n' > "$portal/hid.rs"
+printf 'let dx = F::MouseEventDeltaX;\n' > "$portal/motion.rs"
+printf 'let flags = F::EventUnacceleratedPointerMovementX;\n' > "$portal/hid/replay/drag.rs"
+expect "Viewer motion adapter and native replay can access pointer fields" pass run
+for bypass in 'let input = PortalInput {};' 'let out = MotionDeltas::new(p);' 'read_motion(kind, cg, true);' 'entry_motion(cg);'; do
+  printf '%s\n' "$bypass" > "$portal/hid/replay/drag.rs"
+  expect "Viewer replay must use the native delivery path ($bypass)" fail run
+done
+printf 'replay.send(&event, 20, Some(35));\n' > "$portal/hid/replay/drag.rs"
+expect "Viewer replay can submit a native event" pass run
+
 for feature in core_device xctest wda; do
   cat > "$tmp/meta.json" <<JSON
 {

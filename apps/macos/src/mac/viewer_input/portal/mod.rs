@@ -10,6 +10,8 @@ mod desktop;
 mod events;
 mod hid;
 mod motion;
+mod returning;
+use returning::{Outcome, Pointer, Retry, Return};
 
 pub(super) use desktop::sample_hit;
 pub(super) use hid::{handle_hid_event, on_hid_key_down};
@@ -37,20 +39,11 @@ const DELIVER_EXIT_DELAY: Duration = Duration::from_millis(16);
 const RETURN_RETRY_DELAY: Duration = Duration::from_millis(50);
 const MAX_RETURN_RETRIES: u8 = 20;
 
-#[derive(Clone, Copy)]
-pub(super) struct RetryExit {
-    pub(super) serial: Option<PortalToken>,
-    pub(super) target: Point,
-    pub(super) attempt: u8,
-}
-
 pub(super) struct PortalRuntime {
     pub(super) model: ViewerPortal,
-    deltas: events::MotionDeltas,
+    deltas: motion::MotionDeltas,
     pub(super) visit: u64,
-    pub(super) serial: Option<PortalToken>,
-    pub(super) pending_exit: Option<(PortalToken, Point)>,
-    pub(super) retry_exit: Option<RetryExit>,
+    pointer: Pointer,
     pub(super) last_occluder_refresh: Option<Instant>,
     held_display: Option<u32>,
     hit: Option<desktop::HitSample>,
@@ -62,11 +55,9 @@ impl PortalRuntime {
     const fn new() -> Self {
         Self {
             model: ViewerPortal::new(),
-            deltas: events::MotionDeltas::new((0., 0.)),
+            deltas: motion::MotionDeltas::new((0., 0.)),
             visit: 0,
-            serial: None,
-            pending_exit: None,
-            retry_exit: None,
+            pointer: Pointer::Idle,
             last_occluder_refresh: None,
             held_display: None,
             hit: None,
@@ -82,16 +73,11 @@ impl PortalRuntime {
     }
 
     fn has_pointer(&self) -> bool {
-        self.serial.is_some()
-            || self.pending_exit.is_some()
-            || self.retry_exit.is_some()
-            || self.model.is_active()
+        self.pointer != Pointer::Idle || self.model.is_active()
     }
 
     fn pending_for(&self, visit: u64) -> Option<Point> {
-        self.pending_exit
-            .filter(|_| self.visit == visit)
-            .map(|(_, to)| to)
+        self.pointer.deferred().filter(|_| self.visit == visit)
     }
 }
 
@@ -194,88 +180,67 @@ pub(super) fn current_user_displays() -> Vec<Rect> {
         .collect()
 }
 
-pub(super) fn finish_exit_after_locks(exit_to: Point, needs_retry: bool) {
-    if needs_retry && !SHUTTING_DOWN.load(Ordering::Acquire) {
-        schedule_exit_retry();
+fn finish_exit_after_locks(exit_to: Point, retry: Option<Retry>) {
+    if let Some(ticket) = retry
+        && !SHUTTING_DOWN.load(Ordering::Acquire)
+    {
+        after(RETURN_RETRY_DELAY, move || retry_pending_exit(ticket));
     }
     native::main_async(move || {
         super::ensure_viewer_mouse_at(exit_to);
     });
 }
 
-pub(super) fn complete_exit_locked(
+fn complete_exit_locked(
     rt: &mut PortalRuntime,
     turn: &mut PointerTurn,
     exit_to: Point,
-    warp_now: bool,
-    preempted: bool,
+    cause: Return,
     reason: &str,
-) -> (Point, bool) {
+) -> (Point, Option<Retry>) {
     let users = current_user_displays();
     let target = visible(exit_to, &users).unwrap_or(exit_to);
     // Publish return coordinates BEFORE releasing `ACTIVE_VISIT` so any
     // concurrent `reconcile_preempted_event` observing `ACTIVE_VISIT == 0`
     // via `Acquire` is guaranteed to read the fresh `target`.
     record_last_exit(target);
-    publish_panic_home(warp_now, target);
+    publish_panic_home(!matches!(cause, Return::Home), target);
 
     if let Some(display) = rt.held_display.take() {
         events::notify_main_input(display, false, false, None);
     }
     rt.hit = None;
-    rt.end_window_tracking(preempted);
+    rt.end_window_tracking(matches!(cause, Return::Preempt));
     let visit = std::mem::take(&mut rt.visit);
     ACTIVE_VISIT.store(0, Ordering::Release);
     ACTIVE.store(false, Ordering::Release);
     ACTIVE_DISPLAY.store(0, Ordering::Release);
     native::set_portal_mouse_window(None);
 
-    let serial = rt
-        .serial
-        .take()
-        .or_else(|| rt.pending_exit.take().map(|(s, _)| s))
-        .or_else(|| rt.retry_exit.take().and_then(|r| r.serial));
-    rt.pending_exit = None;
-    rt.retry_exit = None;
     rt.last_occluder_refresh = None;
-
-    let mut needs_retry = false;
-    if warp_now {
-        if real_input::warp_cursor_raw(target) {
-            publish_panic_home(false, (0.0, 0.0));
-            if let Some(serial) = serial {
-                turn.update_portal_return(serial, target);
-                turn.released(serial, Some(now()));
-            }
-        } else if preempted {
-            publish_panic_home(false, (0.0, 0.0));
-            if let Some(serial) = serial {
-                turn.released(serial, None);
-            }
-            tracing::warn!("viewer portal: return warp failed on preemption ({reason})");
-        } else {
-            if let Some(serial) = serial {
-                turn.update_portal_return(serial, target);
-            }
-            rt.retry_exit = Some(RetryExit {
-                serial,
-                target,
-                attempt: 1,
-            });
-            needs_retry = true;
+    let retry = match rt
+        .pointer
+        .finish(turn, target, cause, real_input::warp_cursor_raw)
+    {
+        Outcome::Schedule(ticket) => {
             tracing::warn!("viewer portal: return warp failed ({reason}); retrying");
+            Some(ticket)
         }
-    } else if let Some(serial) = serial {
-        turn.update_portal_return(serial, target);
-        turn.released(serial, Some(now()));
-    }
+        outcome => {
+            publish_panic_home(false, target);
+            if outcome == Outcome::Stop {
+                tracing::warn!("viewer portal: return stopped ({reason})");
+            }
+            None
+        }
+    };
     portal_cursor::end_visit(visit);
     tracing::debug!(
         "viewer portal: exit ({reason}) -> ({:.1}, {:.1})",
         target.0,
         target.1
     );
-    (target, needs_retry)
+    (target, retry)
 }
 
 fn drain_any_exit_locked(
@@ -283,19 +248,25 @@ fn drain_any_exit_locked(
     turn: &mut PointerTurn,
     preempted: bool,
     reason: &str,
-) -> Option<(Point, bool)> {
-    if !preempted && rt.retry_exit.is_some() {
+) -> Option<(Point, Option<Retry>)> {
+    if !preempted && rt.pointer.retry().is_some() {
         return None;
     }
     let exit_to = rt
         .model
         .force_exit(&current_user_displays())
-        .or_else(|| rt.pending_exit.map(|(_, to)| to))
-        .or_else(|| rt.retry_exit.map(|r| r.target))
-        .or_else(|| rt.serial.map(|_| last_exit_point()))?;
-    Some(complete_exit_locked(
-        rt, turn, exit_to, true, preempted, reason,
-    ))
+        .or_else(|| match rt.pointer {
+            Pointer::Idle => None,
+            Pointer::Active(_) => Some(last_exit_point()),
+            Pointer::AfterUp(_, to) => Some(to),
+            Pointer::Retrying(r) => Some(r.target),
+        })?;
+    let cause = if preempted {
+        Return::Preempt
+    } else {
+        Return::Exit
+    };
+    Some(complete_exit_locked(rt, turn, exit_to, cause, reason))
 }
 
 /// Update live Viewer screen-space geometry. Must be called outside `STATE`.
@@ -314,8 +285,7 @@ pub(crate) fn publish_geometry(next: Option<PortalGeometry>) {
                 &mut rt,
                 &mut turn,
                 exit_to,
-                true,
-                false,
+                Return::Exit,
                 "geometry_changed",
             ))
         } else {
@@ -399,128 +369,98 @@ pub(crate) fn shutdown() {
     SHUTTING_DOWN.store(true, Ordering::Release);
     force_exit("quit");
     for _ in 0..MAX_RETURN_RETRIES {
-        if PORTAL.lock().retry_exit.is_none() {
+        let Some(ticket) = PORTAL.lock().pointer.retry() else {
             return;
-        }
+        };
         std::thread::sleep(RETURN_RETRY_DELAY);
-        retry_pending_exit();
+        retry_pending_exit(ticket);
     }
 }
 
-pub(super) fn schedule_deferred_exit(visit: u64) {
+fn after(delay: Duration, work: impl FnOnce() + Copy + Send + 'static) {
     let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
         DispatchQueueGlobalPriority::High,
     ));
-    let when = DispatchTime::try_from(DELIVER_EXIT_DELAY).unwrap_or(DispatchTime::NOW);
-    if queue
-        .after(when, move || {
-            let _ = flush_pending_exit(visit);
-        })
-        .is_err()
-    {
-        let _ = flush_pending_exit(visit);
+    let when = DispatchTime::try_from(delay).unwrap_or(DispatchTime::NOW);
+    if queue.after(when, work).is_err() {
+        work();
     }
 }
 
-pub(super) fn flush_pending_exit(visit: u64) -> Option<Point> {
+fn schedule_deferred_exit(visit: u64) {
+    after(DELIVER_EXIT_DELAY, move || {
+        let _ = flush_pending_exit(visit);
+    });
+}
+
+fn flush_pending_exit(visit: u64) -> Option<Point> {
     let (exited, retry) = {
         let mut rt = PORTAL.lock();
         let exit_to = rt.pending_for(visit)?;
         let mut turn = real_input::lock_turn_for_portal();
-        complete_exit_locked(&mut rt, &mut turn, exit_to, true, false, "post_up_exit")
+        complete_exit_locked(&mut rt, &mut turn, exit_to, Return::Exit, "post_up_exit")
     };
     finish_exit_after_locks(exited, retry);
     // Only report the return point when the warp succeeded; on failure keep
     // raw HID coordinates intact so `recover_retry_on_hid_locked` sees the real
     // pointer display instead of treating `exit_to` as already returned.
-    (!retry).then_some(exited)
+    retry.is_none().then_some(exited)
 }
 
-fn schedule_exit_retry() {
-    let queue = DispatchQueue::global_queue(GlobalQueueIdentifier::Priority(
-        DispatchQueueGlobalPriority::High,
-    ));
-    let when = DispatchTime::try_from(RETURN_RETRY_DELAY).unwrap_or(DispatchTime::NOW);
-    if queue.after(when, retry_pending_exit).is_err() {
-        retry_pending_exit();
+fn retry_pending_exit(ticket: Retry) {
+    let mut rt = PORTAL.lock();
+    if rt.pointer.retry() != Some(ticket) {
+        return;
+    }
+    let mut turn = real_input::lock_turn_for_portal();
+    let target = visible(ticket.target, &current_user_displays()).unwrap_or(ticket.target);
+    publish_panic_home(true, target);
+    let outcome = rt.pointer.finish(
+        &mut turn,
+        target,
+        Return::Timer(ticket),
+        real_input::warp_cursor_raw,
+    );
+    if !matches!(outcome, Outcome::Schedule(_)) {
+        publish_panic_home(false, target);
+    }
+    drop(turn);
+    drop(rt);
+    match outcome {
+        Outcome::Returned => finish_exit_after_locks(target, None),
+        Outcome::Schedule(next) => finish_exit_after_locks(target, Some(next)),
+        Outcome::Stop => tracing::error!("viewer portal: could not return pointer after retries"),
     }
 }
 
-fn retry_pending_exit() {
-    let next = {
-        let mut rt = PORTAL.lock();
-        let Some(retry) = rt.retry_exit.take() else {
-            return;
-        };
-        let mut turn = real_input::lock_turn_for_portal();
-        let users = current_user_displays();
-        let target = visible(retry.target, &users).unwrap_or(retry.target);
-        publish_panic_home(true, target);
-        if real_input::warp_cursor_raw(target) {
-            publish_panic_home(false, (0.0, 0.0));
-            if let Some(serial) = retry.serial {
-                turn.update_portal_return(serial, target);
-                turn.released(serial, Some(now()));
-            }
-            Some((target, false))
-        } else if retry.attempt < MAX_RETURN_RETRIES {
-            rt.retry_exit = Some(RetryExit {
-                serial: retry.serial,
-                target,
-                attempt: retry.attempt + 1,
-            });
-            Some((target, true))
-        } else {
-            publish_panic_home(false, (0.0, 0.0));
-            if let Some(serial) = retry.serial {
-                turn.released(serial, None);
-            }
-            tracing::error!(
-                "viewer portal: could not return pointer after {} retries",
-                retry.attempt
-            );
-            None
-        }
-    };
-    if let Some((to, retry)) = next {
-        finish_exit_after_locks(to, retry);
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
+#[test]
+fn cleanup_preserves_retry_and_late_release_cannot_consume_another_visit() {
     use agent_screen_model::pointer_turn::PointerLayout;
-
-    #[test]
-    fn cleanup_preserves_retry_and_late_release_cannot_consume_another_visit() {
-        let mut rt = PortalRuntime::new();
-        let mut turn = PointerTurn::default();
-        let home = (25., 35.);
-        let user = Rect::new(0., 0., 500., 500.);
-        let layout = PointerLayout {
-            generation: 1,
-            users: &[user],
-        };
-        let serial = turn
-            .enter_portal(user.offset(500., 0.), home, now(), layout)
-            .unwrap();
-        rt.visit = 2;
-        rt.pending_exit = Some((serial, home));
-        assert_eq!(rt.pending_for(1), None);
-        assert_eq!(rt.pending_for(2), Some(home));
-        rt.pending_exit = None;
-        rt.retry_exit = Some(RetryExit {
-            serial: Some(serial),
-            target: home,
-            attempt: 4,
-        });
-        assert_eq!(
-            drain_any_exit_locked(&mut rt, &mut turn, false, "cancel"),
-            None
-        );
-        assert!(rt.has_pointer());
-        assert_eq!(rt.retry_exit.unwrap().attempt, 4);
-        assert_eq!(turn.portal_serial(), Some(serial));
-    }
+    let mut rt = PortalRuntime::new();
+    let mut turn = PointerTurn::default();
+    let home = (25., 35.);
+    let user = Rect::new(0., 0., 500., 500.);
+    let layout = PointerLayout {
+        generation: 1,
+        users: &[user],
+    };
+    let serial = turn
+        .enter_portal(user.offset(500., 0.), home, now(), layout)
+        .unwrap();
+    rt.visit = 2;
+    rt.pointer = Pointer::Active(serial);
+    rt.pointer.defer(&mut turn, home);
+    assert_eq!(rt.pending_for(1), None);
+    assert_eq!(rt.pending_for(2), Some(home));
+    let Outcome::Schedule(ticket) = rt.pointer.finish(&mut turn, home, Return::Exit, |_| false)
+    else {
+        panic!("expected retry")
+    };
+    assert_eq!(
+        drain_any_exit_locked(&mut rt, &mut turn, false, "cancel"),
+        None
+    );
+    assert!(rt.has_pointer());
+    assert_eq!(rt.pointer.retry(), Some(ticket));
+    assert_eq!(turn.portal_serial(), Some(serial));
 }

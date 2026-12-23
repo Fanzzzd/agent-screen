@@ -77,6 +77,15 @@ Debug lines name apps, windows and element roles the agents worked with. Read th
 
 ## Viewer pointer tests
 
+Run the model and macOS event replays without moving the pointer:
+
+```sh
+cargo test -p agent-screen-model --test viewer_portal
+cargo test -p agent-screen --bin AgentScreen portal::hid::replay
+```
+
+The model compares every drag step with hover at several Viewer scales. The macOS replay feeds native events through the same input decoding, click handling, pointer correction and event rewriting as the tap. The replay supplies screen bounds, button state and pointer I/O. It checks the event delivered after each step, including drags that lose the HID payload. An absolute VM pointer exercises a different path from a Mac mouse or trackpad. Check which path ran before interpreting the result.
+
 The HID tap routes pointer input through the Viewer Pointer Portal. Check `portalTap`, `portalActive`, `portalDisplay`, `portalMode` and `portalSurrogate` in `debugViewer`. A disabled tap cannot route a click into the display.
 
 Run `viewerchatlist` and `viewerdrag` on an idle local Mac. In a VM use only the virtual hardware mouse. Sample the window frame throughout the drag, including corners and reversals. Checking only the final frame misses temporary escapes. Staged keyboard tests provide no evidence of mouse delivery.
