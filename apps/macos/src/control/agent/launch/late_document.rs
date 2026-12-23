@@ -31,7 +31,6 @@ pub(super) async fn document_catch(
         a.id,
         a.display_lifetime,
         Some((a.pid, a.requested_at)),
-        true,
         cx,
     );
     crate::mac::catch::Catch::for_document(
@@ -85,22 +84,21 @@ pub(in crate::control::agent) async fn watch_late_document(
         let doc_key = d.to_string_lossy().into_owned();
         core.update(cx, |c, _| {
             let now_ms = c.elapsed_ms();
-            if c.launches.is_watching_document(pid, &doc_key, now_ms) {
+            if c.launches().is_watching_document(pid, &doc_key, now_ms) {
                 return false;
             }
             let deadline = deadline_from_now(c, agent_screen_model::new_window::LAUNCH_MARK_MAX);
-            let _ = c.launches.bind_document(launch_id, Some(doc_key)).ok();
-            let ok = c
-                .launches
-                .finish_pending(
-                    launch_id,
-                    PendingReason::StillOpening,
-                    Some(deadline),
-                    Some(1),
-                )
-                .is_ok();
-            c.sync_launch_auth(launch_id);
-            ok
+            c.update_launches(|launches, _| {
+                launches.bind_document(launch_id, Some(doc_key)).is_ok()
+                    && launches
+                        .finish_pending(
+                            launch_id,
+                            PendingReason::StillOpening,
+                            Some(deadline),
+                            Some(1),
+                        )
+                        .is_ok()
+            })
         })
     });
     let Some(document) = watching else {
@@ -192,12 +190,11 @@ fn spawn_late_document_watcher(w: LateDocumentWatch, cx: &mut AsyncApp) {
         if !placed {
             if tab_blocked {
                 w.core.update(cx, |c, _| {
-                    let now_ms = c.elapsed_ms();
-                    let _ = c
-                        .launches
-                        .finish_unsupported(w.launch_id, UnsupportedReason::OpenedAsTab, now_ms)
-                        .ok();
-                    c.sync_launch_auth(w.launch_id);
+                    c.update_launches(|launches, now_ms| {
+                        let _ = launches
+                            .finish_unsupported(w.launch_id, UnsupportedReason::OpenedAsTab, now_ms)
+                            .ok();
+                    });
                 });
             } else {
                 expire_pending_on_core(&w.core, w.launch_id, cx);
@@ -260,7 +257,6 @@ async fn try_adopt_late_document(
         w.id,
         w.display_lifetime,
         Some((w.pid, w.requested_at)),
-        true,
         cx,
     );
     if matches!(verdict, LateWindowVerdict::Accept { .. })

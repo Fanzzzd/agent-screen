@@ -1,6 +1,8 @@
 //! Makes a Window Request and interprets its answer.
 
-use super::super::displays::lifetime::{ended_during_lifetime, ended_during_lifetime_in};
+use super::super::displays::lifetime::{
+    ended_during_lifetime, ended_during_lifetime_in, still_live_in,
+};
 use super::current_window::{
     Now, WindowReading, read_window_activity, where_now, window_subject, window_timed_out,
 };
@@ -59,7 +61,7 @@ pub(in crate::control::agent) enum Asked {
 async fn after_hand_over(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     app: &str,
     named: Option<&Held>,
@@ -134,12 +136,10 @@ async fn after_hand_over(
     result
 }
 
-type Initial = Option<(crate::model::DisplayKind, u64)>;
-
 struct Ask<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    initial: Initial,
+    initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     app: String,
     held: Option<Held>,
@@ -250,9 +250,7 @@ impl Ask<'_> {
         named: NamedWindow,
     ) -> Result<Open, ControlError> {
         let (id, initial, app) = (self.id, self.initial, &self.app);
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
+        still_live_in(c, id, initial)?;
         if !c.is_current_window_request(id, self.seq) {
             return Err(self.withdrawn());
         }
@@ -569,7 +567,7 @@ impl Ask<'_> {
 pub(in crate::control::agent) async fn ask_window(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Initial,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     held: Option<Held>,
     seq: u64,

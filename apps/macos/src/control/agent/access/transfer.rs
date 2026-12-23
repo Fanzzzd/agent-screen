@@ -1,6 +1,6 @@
 //! Moves a window and its record between Agent Displays.
 
-use super::super::displays::lifetime::ended_during_lifetime_in;
+use super::super::displays::lifetime::{ended_during_lifetime_in, still_live_in};
 use super::super::input::release_hold_on;
 use super::super::windows::place_lifecycle::{
     MoveAuth, ReopenCheck, guard_placed_with, held, place_and_hold_for_lifetime_with,
@@ -27,7 +27,7 @@ pub(in crate::control) struct Transfer<'a> {
     pub(in crate::control) from: DisplayId,
     pub(in crate::control) label: &'a str,
     pub(in crate::control) to: DisplayId,
-    pub(in crate::control) to_initial: Option<(crate::model::DisplayKind, u64)>,
+    pub(in crate::control) to_initial: Option<crate::model::Lifetime>,
     pub(in crate::control) target: WindowTarget,
     pub(in crate::control) app: &'a str,
     pub(in crate::control) why: window_turn::Why,
@@ -297,9 +297,7 @@ impl Transfer<'_> {
         let stranded_review = prep.stranded_review;
         let auto_check = &prep.auto_check;
         let turn_bundle = &prep.turn_bundle;
-        if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)) {
-            return Err(ended_during_lifetime_in(c, to, to_initial));
-        }
+        still_live_in(c, to, to_initial)?;
         if request_seq.is_some_and(|seq| !c.is_current_window_request(to, seq)) {
             return Err(super::withdrawn_error(app));
         }

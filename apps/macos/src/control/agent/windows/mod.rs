@@ -14,7 +14,7 @@ use self::reopen::reopened_token;
 use self::strays::{app_followed, strays};
 use super::Args;
 use super::access::request::same_lifetime_in;
-use super::displays::lifetime::{display, ended_during_lifetime_in};
+use super::displays::lifetime::{display, ended_during_lifetime_in, still_live_in};
 use super::screenshot::display_scale;
 use super::user_display::{DisplayBinding, display_binding, live_user_display_guard};
 use crate::control::off;
@@ -119,7 +119,7 @@ fn check_refused_write(
 pub(super) async fn frame_window(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     asked: FrameRequest,
     cx: &mut AsyncApp,
@@ -198,12 +198,7 @@ pub(super) async fn frame_window(
     })
     .await;
     let (frame, constrained) = frame.map_err(ControlError::failed)?;
-    core.read_with(cx, |c, _| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
-        Ok(())
-    })?;
+    core.read_with(cx, |c, _| still_live_in(c, id, initial))?;
     core.update(cx, |c, _| {
         if let Some(d) = c.displays.get_mut(id) {
             _ = d.set_pending_recovery(target.window_id, false);
@@ -257,7 +252,7 @@ pub(super) async fn move_between_own(
     core: &Entity<Core>,
     from: DisplayId,
     to: DisplayId,
-    to_initial: Option<(crate::model::DisplayKind, u64)>,
+    to_initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     asked: FrameRequest,
     cx: &mut AsyncApp,
@@ -269,9 +264,7 @@ pub(super) async fn move_between_own(
         )));
     }
     let moved = core.update(cx, |c, cx| {
-        if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)) {
-            return Err(ended_during_lifetime_in(c, to, to_initial));
-        }
+        still_live_in(c, to, to_initial)?;
         cx.notify();
         c.window_left(from, target.window_id);
         c.displays
@@ -328,12 +321,7 @@ pub(super) async fn move_between_own(
     }
     core.update(cx, |c, _| c.displays.placed(&moved));
     app_followed(core, to, target, true, cx).await;
-    core.read_with(cx, |c, _| {
-        if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)) {
-            return Err(ended_during_lifetime_in(c, to, to_initial));
-        }
-        Ok(())
-    })?;
+    core.read_with(cx, |c, _| still_live_in(c, to, to_initial))?;
     tracing::info!(
         "window {} moved from display {from} to display {to}, both of one session",
         target.window_id

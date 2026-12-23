@@ -1,6 +1,6 @@
 //! Chooses how to request a window under the active Autonomy Mode.
 
-use super::super::displays::lifetime::ended_during_lifetime_in;
+use super::super::displays::lifetime::still_live_in;
 use super::ask::Asked;
 use super::current_window::{Now, window_autonomy_state};
 use super::handover::hand_over;
@@ -93,7 +93,7 @@ pub(in crate::control::agent) fn transit_in_use(c: &Core, window: u32) -> Option
 pub(in crate::control::agent) fn same_lifetime_in(
     c: &Core,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
 ) -> bool {
     initial.is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt))
 }
@@ -122,7 +122,7 @@ pub(in crate::control::agent) fn map_mode_take(
 pub(in crate::control::agent) async fn by_mode(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     candidates: &[(windows::Window, Option<String>)],
     timeout: Option<f64>,
     intent: window_turn::Intent,
@@ -136,13 +136,13 @@ pub(in crate::control::agent) async fn by_mode(
     // Window Turn, or on the card for a Protected App, never by the mode
     // (ADR 0030).
     let held: Vec<bool> = core.read_with(cx, |c, _| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
-        Ok(candidates
-            .iter()
-            .map(|(w, _)| c.displays.owned_elsewhere(id, w.target))
-            .collect())
+        still_live_in(c, id, initial)?;
+        Ok::<_, ControlError>(
+            candidates
+                .iter()
+                .map(|(w, _)| c.displays.owned_elsewhere(id, w.target))
+                .collect(),
+        )
     })?;
     let decisions: Vec<autonomy::Decision> = subjects
         .iter()
@@ -210,7 +210,7 @@ pub(in crate::control::agent) const NOW_ON_SCREEN: &str = "now_on_screen";
 pub(in crate::control::agent) async fn take_by_mode(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     mode: autonomy::Mode,
     request_seq: Option<u64>,
@@ -258,7 +258,7 @@ pub(in crate::control::agent) async fn ask_from_now(
     now: Now,
     window: &windows::Window,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     index: usize,
     seq: u64,
     core: &Entity<Core>,
@@ -343,7 +343,7 @@ pub(in crate::control::agent) async fn ask_from_now(
 pub(in crate::control::agent) async fn request_window(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     held: Option<Held>,
     initial_note: Option<crate::autonomy::CardNote>,
@@ -375,7 +375,7 @@ pub(in crate::control::agent) async fn request_window(
 pub(in crate::control::agent) async fn request_window_with(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     held: Option<Held>,
     initial_note: Option<crate::autonomy::CardNote>,
@@ -391,9 +391,7 @@ pub(in crate::control::agent) async fn request_window_with(
     let deadline = Instant::now() + Duration::from_secs_f64(total_seconds);
     let mut moved_holders = 0usize;
     let seq = core.update(cx, |c, cx| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
+        still_live_in(c, id, initial)?;
         let seq = match existing_seq {
             Some(seq) if !c.is_current_window_request(id, seq) => {
                 return Err(super::withdrawn_error(&app));

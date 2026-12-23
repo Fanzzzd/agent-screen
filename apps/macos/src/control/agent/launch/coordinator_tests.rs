@@ -139,12 +139,17 @@ fn dropped_launch_ticket_queues_cleanup_and_reclaims_bundle_slot_only_after_rele
     let spec = safari_spec(7, 1);
     let id = coord.try_begin(spec.clone(), 100).unwrap();
     let dropped: Arc<Mutex<Vec<DroppedLaunch>>> = Arc::default();
+    let auth = Arc::new(LaunchAuth::new(
+        Instant::now(),
+        Arc::new(AtomicBool::new(true)),
+    ));
     {
-        let mut ticket = LaunchTicket::for_test(id, 7, 1, Arc::clone(&dropped));
+        let mut ticket = LaunchTicket::new(id, 7, 1, Arc::clone(&dropped), auth.clone());
         ticket.set_paused_pids(vec![444]);
         // Drop without disarming (simulating mid-await cancellation).
     }
 
+    assert!(!auth.is_valid());
     let queued: Vec<DroppedLaunch> = dropped.lock().drain(..).collect();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].id, id);
@@ -161,6 +166,13 @@ fn dropped_launch_ticket_queues_cleanup_and_reclaims_bundle_slot_only_after_rele
     assert!(!coord.has_in_flight());
     let next_id = coord.try_begin(spec, 210).unwrap();
     assert_ne!(next_id, id);
+    let next = Arc::new(LaunchAuth::new(
+        Instant::now(),
+        Arc::new(AtomicBool::new(true)),
+    ));
+    LaunchTicket::new(next_id, 7, 1, dropped.clone(), next.clone()).disarm();
+    assert!(next.is_valid());
+    assert!(dropped.lock().is_empty());
 }
 
 #[test]
@@ -307,7 +319,7 @@ fn launch_auth_revokes_on_display_end_revocation_deadline_and_pid_reuse() {
     assert!(!auth.matches_live_process(Some(&bound)));
     assert!(!auth.matches_live_process(None));
 
-    auth.set_process_identity(Some(bound.clone()));
+    auth.set_process_identity(Some(&bound));
     assert!(auth.matches_live_process(Some(&bound)));
     assert!(!auth.matches_live_process(None));
     assert!(!auth.matches_live_process(Some(&ProcessIdentity {
@@ -362,32 +374,36 @@ fn fallback_and_initial_placement_guard_rejects_missing_or_recycled_process_iden
     };
 
     // Without a captured ProcessIdentity, live-process-checked move guards fail closed.
-    assert!(!auth.check_move_guard(false, false, true, |_| Some(bound.clone())));
-    assert!(!auth.check_move_guard(false, false, true, |_| None));
+    assert!(!auth.check_move_guard(false, false, |_| Some(bound.clone())));
+    assert!(!auth.check_move_guard(false, false, |_| None));
 
     // Once bound, matching live incarnation passes while exited or recycled PIDs fail closed.
-    auth.set_process_identity(Some(bound.clone()));
-    assert!(auth.check_move_guard(false, false, true, |_| Some(bound.clone())));
-    assert!(!auth.check_move_guard(false, false, true, |_| None));
-    assert!(!auth.check_move_guard(false, false, true, |_| {
+    auth.set_process_identity(Some(&bound));
+    assert!(auth.check_move_guard(false, false, |_| Some(bound.clone())));
+    assert!(!auth.check_move_guard(false, false, |_| None));
+    assert!(!auth.check_move_guard(false, false, |_| {
         Some(ProcessIdentity {
             start_time_us: Some(999_999),
             ..bound.clone()
         })
     }));
-    assert!(!auth.check_move_guard(false, false, true, |_| {
+    assert!(!auth.check_move_guard(false, false, |_| {
         Some(ProcessIdentity {
             pid_version: Some(12),
             ..bound.clone()
         })
     }));
-    assert!(!auth.check_move_guard(false, false, true, |_| {
+    assert!(!auth.check_move_guard(false, false, |_| {
         Some(ProcessIdentity {
             bundle_id: Some("com.apple.Terminal".into()),
             ..bound.clone()
         })
     }));
     // User activity or forwarder stop also blocks even when live identity matches.
-    assert!(!auth.check_move_guard(true, false, true, |_| Some(bound.clone())));
-    assert!(!auth.check_move_guard(false, true, true, |_| Some(bound)));
+    assert!(!auth.check_move_guard(true, false, |_| Some(bound.clone())));
+    assert!(!auth.check_move_guard(false, true, |_| Some(bound.clone())));
+    assert!(!auth.check_move_guard(false, false, |_| {
+        auth.revoke();
+        Some(bound)
+    }));
 }

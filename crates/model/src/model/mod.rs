@@ -29,8 +29,8 @@ pub use serials::{
     lowest_free_serial,
 };
 pub use types::{
-    AgentPointer, DisplayKind, DisplayRole, Disposition, EndReason, Fate, GivenBack, Home, Moved,
-    Origin, Owner, Record, Ticket, WindowTarget, default_fate,
+    AgentPointer, DisplayKind, DisplayRole, Disposition, EndReason, Fate, GivenBack, Home,
+    Lifetime, Moved, Origin, Owner, Record, Ticket, WindowTarget, default_fate,
 };
 
 pub type DisplayId = u32;

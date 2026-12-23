@@ -2,9 +2,7 @@
 
 use super::{LaunchAttempt, PendingWindow, Start};
 
-use super::super::windows::follow::{
-    settle_exact_for_lifetime, settle_following, settle_for_lifetime,
-};
+use super::super::windows::follow::{Placing, settle_launched};
 use super::super::windows::place_lifecycle::REOPEN_USER_TAKEN_MSG;
 use super::super::windows::reopen::{
     ReopenCascade, ReopenStep, promote_reopen_watch, reopen_watch_user_took,
@@ -395,23 +393,22 @@ async fn place_found(
     // loading one, may come while it is too busy for the catch.
     let cold_watch = !a.was_running && !a.start.shared_instance;
     let should_cold_watch = core.update(cx, |c, _| {
-        let now_ms = c.elapsed_ms();
         let cold_deadline =
             cold_watch.then(|| deadline_from_instant(c, a.launched_at, LATE_WINDOW_WAIT));
-        let _ = c
-            .launches
-            .finish_launched(
-                a.launch_id,
-                LaunchedKind::NewWindow,
-                Some(placed.target.window_id),
-                Some(pid),
-                cold_deadline,
-                now_ms,
-            )
-            .ok();
-        c.sync_launch_auth(a.launch_id);
+        c.update_launches(|launches, now_ms| {
+            let _ = launches
+                .finish_launched(
+                    a.launch_id,
+                    LaunchedKind::NewWindow,
+                    Some(placed.target.window_id),
+                    Some(pid),
+                    cold_deadline,
+                    now_ms,
+                )
+                .ok();
+        });
         cold_watch
-            && c.launches
+            && c.launches()
                 .get(a.launch_id)
                 .is_some_and(|r| !r.is_late_window_revoked())
     });
@@ -465,27 +462,17 @@ async fn place_on_display(
     }
     let Some(watch) = pending.reopen_watch.take() else {
         let user_since = (!a.was_running || a.document.is_some()).then_some((pid, a.requested_at));
-        let guard = launch_move_guard(
-            core,
-            a.launch_id,
-            id,
-            a.display_lifetime,
-            user_since,
-            true,
-            cx,
-        );
-        if a.document.is_some() {
-            return settle_exact_for_lifetime(
-                core,
-                target,
-                id,
-                a.display_lifetime,
-                Some(guard),
-                cx,
-            )
-            .await;
-        }
-        return settle_for_lifetime(core, target, id, a.display_lifetime, Some(guard), cx).await;
+        let guard = launch_move_guard(core, a.launch_id, id, a.display_lifetime, user_since, cx);
+        let placing = Placing {
+            follow: if a.document.is_some() {
+                Follow::Exact
+            } else {
+                Follow::App
+            },
+            launch: (a.display_lifetime, guard),
+            reopen: None,
+        };
+        return settle_launched(core, target, id, placing, cx).await;
     };
     let watch_id = watch.id;
     let promoted = off(cx, move || promote_reopen_watch(watch_id, target)).await;
@@ -496,17 +483,13 @@ async fn place_on_display(
             "the user used the app before its window reached the display; it stays with them",
         ));
     };
-    let placed = settle_following(
-        core,
-        target,
-        id,
-        Follow::Exact,
-        None,
-        Some(token),
-        &pending.stale_reopen,
-        cx,
-    )
-    .await;
+    let guard = launch_move_guard(core, a.launch_id, id, a.display_lifetime, None, cx);
+    let placing = Placing {
+        follow: Follow::Exact,
+        launch: (a.display_lifetime, guard),
+        reopen: Some((token, &pending.stale_reopen)),
+    };
+    let placed = settle_launched(core, target, id, placing, cx).await;
     // Whether the user stepped in, by the promoted token while it
     // is still tracked, or by what settling found before it let
     // the token go: a user-taken answer, or a Kept Window.
@@ -675,16 +658,16 @@ async fn no_window(
     if cold_watching {
         core.update(cx, |c, _| {
             let deadline = deadline_from_instant(c, launched_at, LATE_WINDOW_WAIT);
-            let _ = c
-                .launches
-                .finish_pending(
-                    launch_id,
-                    PendingReason::StillStarting,
-                    Some(deadline),
-                    None,
-                )
-                .ok();
-            c.sync_launch_auth(launch_id);
+            c.update_launches(|launches, _| {
+                let _ = launches
+                    .finish_pending(
+                        launch_id,
+                        PendingReason::StillStarting,
+                        Some(deadline),
+                        None,
+                    )
+                    .ok();
+            });
         });
         watch_cold_start(core, launch_id, id, pid, before, false, launched_at, cx);
     }
@@ -700,12 +683,11 @@ async fn no_window(
     };
     if was_running && is_url {
         core.update(cx, |c, _| {
-            let now_ms = c.elapsed_ms();
-            let _ = c
-                .launches
-                .finish_timed_out(launch_id, TimeoutStage::SettleWindow, None, now_ms)
-                .ok();
-            c.sync_launch_auth(launch_id);
+            c.update_launches(|launches, now_ms| {
+                let _ = launches
+                    .finish_timed_out(launch_id, TimeoutStage::SettleWindow, None, now_ms)
+                    .ok();
+            });
         });
         return Err(url_not_opened(name, turns));
     }
@@ -742,22 +724,20 @@ async fn finish_undescribed(
     .await;
     a.core.update(cx, |c, _| {
         let deadline = deadline_from_now(c, UNDESCRIBED_ADOPT);
-        let _ = c
-            .launches
-            .finish_pending(
-                a.launch_id,
-                PendingReason::UndescribedWindow,
-                Some(deadline),
-                Some(1),
-            )
-            .ok();
-        c.sync_launch_auth(a.launch_id);
+        c.update_launches(|launches, _| {
+            let _ = launches
+                .finish_pending(
+                    a.launch_id,
+                    PendingReason::UndescribedWindow,
+                    Some(deadline),
+                    Some(1),
+                )
+                .ok();
+        });
     });
     adopt_undescribed(
         a.core.clone(),
         a.launch_id,
-        a.display_lifetime,
-        a.id,
         a.pid,
         &a.path,
         a.document.clone(),

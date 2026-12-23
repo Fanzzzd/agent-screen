@@ -40,7 +40,9 @@ use std::time::Instant;
 pub(super) use access::transfer::Transfer;
 pub(super) use access::withdrawn_error;
 pub(super) use displays::changes::{ChangeCountHold, hold_change_counting};
-pub(super) use displays::lifetime::{display, ended_during_lifetime, ended_during_lifetime_in};
+pub(super) use displays::lifetime::{
+    display, ended_during_lifetime, ended_during_lifetime_in, still_live_in,
+};
 pub(super) use input::popups::AIMED_POPUP;
 pub(crate) use input::release_hold;
 pub(super) use input::{RunStop, replay, target};

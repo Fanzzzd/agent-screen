@@ -410,6 +410,25 @@ impl LaunchCoordinator {
         )
     }
 
+    /// Live cold starts eligible to follow their app when this display ends.
+    pub fn watches_on(
+        &self,
+        from: (DisplayId, u64),
+        now_ms: u64,
+    ) -> impl Iterator<Item = &LaunchRequest> {
+        self.active
+            .values()
+            .chain(self.settled.values())
+            .filter(move |req| {
+                (req.display_id, req.display_lifetime) == from
+                    && req
+                        .app
+                        .pid
+                        .is_some_and(|pid| req.watches_cold_start_of(pid))
+                    && req.has_live_late_watch(now_ms)
+            })
+    }
+
     /// App `pid`, which display `from` started cold, is display `to`'s now
     /// (#702): the watches for its late windows go on there until the same
     /// deadline, and end when `to` does. Each display comes with its
@@ -441,66 +460,6 @@ impl LaunchCoordinator {
             None => LateWindowVerdict::Reject(LateWindowRejection::NoMatchingRequest),
         }
     }
-
-    /// Query active and bounded settled requests for `(probe.display_id,
-    /// probe.pid)` newest-first and decide whether `probe` may be adopted under
-    /// ADR 0007 rules.
-    ///
-    /// A newer `UserIntervened` request on the same display lifetime blocks
-    /// falling back to any older request for the same app on that display.
-    pub fn correlate_late_window(&self, probe: &LateWindowProbe) -> LateWindowVerdict {
-        let mut candidates: Vec<&LaunchRequest> = self
-            .active
-            .values()
-            .chain(self.settled.values())
-            .filter(|req| req.display_id == probe.display_id && req.app.pid == Some(probe.pid))
-            .collect();
-        if candidates.is_empty() {
-            return LateWindowVerdict::Reject(LateWindowRejection::NoMatchingRequest);
-        }
-        candidates.sort_by_key(|a| core::cmp::Reverse(a.id));
-
-        let mut best_rejection: Option<LateWindowRejection> = None;
-        let mut same_lifetime_rejection: Option<LateWindowRejection> = None;
-        for req in candidates {
-            let verdict = req.evaluate_late_window(probe);
-            match verdict {
-                LateWindowVerdict::Accept { .. } => return verdict,
-                LateWindowVerdict::Reject(reason) => {
-                    if req.display_lifetime == probe.display_lifetime {
-                        if matches!(reason, LateWindowRejection::UserIntervened(_)) {
-                            return LateWindowVerdict::Reject(reason);
-                        }
-                        if same_lifetime_rejection.is_none() {
-                            same_lifetime_rejection = Some(reason);
-                        }
-                    } else if best_rejection.is_none() {
-                        best_rejection = Some(reason);
-                    }
-                }
-            }
-        }
-        LateWindowVerdict::Reject(
-            same_lifetime_rejection
-                .or(best_rejection)
-                .unwrap_or(LateWindowRejection::NoMatchingRequest),
-        )
-    }
-
-    /// Snapshot the most recent launch requests (active and settled) for
-    /// `display_id` in newest-first order.
-    pub fn recent_for_display(&self, display_id: DisplayId, limit: usize) -> Vec<&LaunchRequest> {
-        let mut list: Vec<&LaunchRequest> = self
-            .active
-            .values()
-            .chain(self.settled.values())
-            .filter(|req| req.display_id == display_id)
-            .collect();
-        list.sort_by_key(|a| core::cmp::Reverse(a.id));
-        list.truncate(limit);
-        list
-    }
-
     fn active_mut(&mut self, id: LaunchId) -> Result<&mut LaunchRequest, LaunchTransitionError> {
         if let Some(req) = self.active.get_mut(&id) {
             return Ok(req);

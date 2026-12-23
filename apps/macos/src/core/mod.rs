@@ -32,7 +32,6 @@ use crate::numbers::{Numbers, Traffic};
 use agent_screen_model::arrangement::OldSide;
 use agent_screen_model::budget::{ColorState, Holds, Keeper, Keeps, MadeLimit, Making, Room};
 use agent_screen_model::phone::{PhoneId, PhoneInfo, Phones};
-use agent_screen_model::phone_tree::PhoneTree;
 use agent_screen_model::retry::Backoff;
 use gpui::{App, AppContext, AsyncApp, Context, Entity};
 use phones::{load_dismissed_phones_into, save_dismissed_phones};
@@ -80,8 +79,6 @@ pub(crate) struct Core {
     /// iPhone Mirroring, iOS Simulator).
     pub phones: Phones,
     pub phone_streams: Entity<crate::phone::stream::PhoneStreams>,
-    /// Last UI accessibility tree read per phone, used by `elementAction` on a phone handle.
-    pub phone_trees: HashMap<PhoneId, PhoneTree>,
     /// Pending user approval cards for `useDisplay` with `phone`, keyed by request id.
     phone_access_waiters: FxHashMap<u64, futures::channel::oneshot::Sender<bool>>,
     /// Agent calls waiting in `waitForControl` on a phone handle.
@@ -167,12 +164,11 @@ pub(crate) struct Core {
     retry_set: (bool, bool),
     /// Unified launch coordinator tracking active launch tickets, bundle
     /// serialization slots, document watches, and bounded settled history.
-    pub(crate) launches: agent_screen_model::launch::LaunchCoordinator,
+    launches: agent_screen_model::launch::LaunchCoordinator,
     /// Thread-safe revocable authorization handles synced with `launches` so
     /// off-thread catches, hidden recovery, and placement guards observe
     /// Takeover, expiry, display end, and process identity synchronously.
-    pub(crate) launch_auths:
-        FxHashMap<agent_screen_model::launch::LaunchId, std::sync::Arc<LaunchAuth>>,
+    launch_auths: FxHashMap<agent_screen_model::launch::LaunchId, std::sync::Arc<LaunchAuth>>,
     /// Launch tickets whose async future dropped mid-await before settlement.
     pub(crate) dropped_launches: std::sync::Arc<parking_lot::Mutex<Vec<DroppedLaunch>>>,
     /// Catches on apps `launch_app` started, kept while their display lives:
@@ -260,7 +256,6 @@ impl Core {
             displays,
             phones,
             phone_streams: cx.new(|_| crate::phone::stream::PhoneStreams::new()),
-            phone_trees: HashMap::new(),
             phone_access_waiters: FxHashMap::default(),
             phone_control_waiters: HashMap::new(),
             input_queue: agent_screen_model::input_queue::InputQueue::new(crate::autonomy::gate()),
@@ -555,7 +550,6 @@ impl Core {
         }
         for id in gone.iter().chain(newly_dismissed.iter()) {
             crate::phone::disconnected(id);
-            self.phone_trees.remove(id);
             self.wake_phone_control(id, &serde_json::json!({ "event": "disconnected" }));
         }
         // Fail any access waiters whose requests were removed when the phone disappeared.

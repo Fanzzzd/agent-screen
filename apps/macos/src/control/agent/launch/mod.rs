@@ -17,7 +17,7 @@ pub(super) mod watch;
 #[cfg(test)]
 mod coordinator_tests;
 
-use self::coordinator::{claim_launch_ticket, settle_launch_ticket};
+use self::coordinator::{claim_launch_ticket, launch_move_guard, settle_launch_ticket};
 use self::execute::launch_now;
 pub(super) use self::plan::file_target;
 use self::plan::{
@@ -533,9 +533,11 @@ impl Launched {
     }
 }
 
+/// `lifetime` is the display's as the call began: finding the app takes a
+/// while, and the display may end and come back as another one meanwhile.
 pub(super) async fn launch(
     core: &Entity<Core>,
-    id: DisplayId,
+    (id, lifetime): (DisplayId, Option<u64>),
     name: &str,
     target: Option<&str>,
     start: &Start,
@@ -576,7 +578,7 @@ pub(super) async fn launch(
     .await;
     let mut ticket = claim_launch_ticket(
         core,
-        id,
+        (id, lifetime),
         name,
         &path,
         bundle_id,
@@ -621,7 +623,7 @@ pub(super) async fn launch(
     // starts.
     let plan = match replace_pipeless(plan, profile.as_deref(), name, cx).await {
         Ok(plan) => plan,
-        Err(err) => return settle_launch_ticket(core, &mut ticket, Err(err), cx),
+        Err(err) => return settle_launch_ticket(core, ticket, Err(err), cx),
     };
     let result = run_planned_launch(
         PlannedLaunch {
@@ -639,7 +641,7 @@ pub(super) async fn launch(
         cx,
     )
     .await;
-    settle_launch_ticket(core, &mut ticket, result, cx)
+    settle_launch_ticket(core, ticket, result, cx)
 }
 
 struct PlannedLaunch<'a> {
@@ -666,12 +668,11 @@ async fn run_planned_launch(
             p.name
         );
         p.core.update(cx, |c, _| {
-            let now_ms = c.elapsed_ms();
-            let _ = c
-                .launches
-                .finish_unsupported(p.launch_id, UnsupportedReason::Other(msg.clone()), now_ms)
-                .ok();
-            c.sync_launch_auth(p.launch_id);
+            c.update_launches(|launches, now_ms| {
+                let _ = launches
+                    .finish_unsupported(p.launch_id, UnsupportedReason::Other(msg.clone()), now_ms)
+                    .ok();
+            });
         });
         return Err(ControlError::failed(msg));
     }
@@ -682,16 +683,15 @@ async fn run_planned_launch(
     let result = match &start.agents {
         Some(agents) if start.new_instance() => {
             p.core.update(cx, |c, _| {
-                let now_ms = c.elapsed_ms();
-                let _ = c
-                    .launches
-                    .finish_unsupported(
-                        p.launch_id,
-                        UnsupportedReason::AgentsInstanceWithArgs,
-                        now_ms,
-                    )
-                    .ok();
-                c.sync_launch_auth(p.launch_id);
+                c.update_launches(|launches, now_ms| {
+                    let _ = launches
+                        .finish_unsupported(
+                            p.launch_id,
+                            UnsupportedReason::AgentsInstanceWithArgs,
+                            now_ms,
+                        )
+                        .ok();
+                });
             });
             Err(ControlError::failed(format!(
                 "the agents' own {} already runs (pid {}), separate from the user's, and arguments and environment apply only when it starts. Call launch_app without them for a new window in it, or pass --user-data-dir with another folder for a separate instance",
@@ -731,7 +731,11 @@ async fn run_planned_launch(
     let result = result.map(|l| Launched { shared, ..l });
     let agents_window = starting || start.agents.is_some();
     match result {
-        Ok(l) if agents_window && !shared => Ok(fit_agents_window(l, p.id, cx).await),
+        Ok(l) if agents_window && !shared => {
+            let allowed =
+                launch_move_guard(p.core, p.launch_id, p.id, p.display_lifetime, None, cx);
+            Ok(fit_agents_window(l, p.id, allowed, cx).await)
+        }
         other => other,
     }
 }
@@ -742,12 +746,13 @@ pub(super) async fn launch_app(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let id = input_display(core, p, cx).await?;
+    let lifetime = core.read_with(cx, |c, _| c.displays.live_generation(id));
     let super::wire::LaunchTargetParams {
         app: name,
         open: target,
     } = super::wire::launch_target_params(p)?;
     let start = Start::parse(p)?;
-    let launched = launch(core, id, &name, target.as_deref(), &start, cx).await?;
+    let launched = launch(core, (id, lifetime), &name, target.as_deref(), &start, cx).await?;
     // The window's App Note (ADR 0037), shown once per session.
     let window_pid = launched.window.as_ref().map(|w| w.target.pid);
     let bundle = match window_pid {

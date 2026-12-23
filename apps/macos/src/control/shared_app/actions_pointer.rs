@@ -3,7 +3,7 @@ use super::{Beside, ControlError, PICKED, Picked, ax, beside, blocked, names, of
 use crate::core::Core;
 use crate::mac::input::Admit;
 use crate::mac::shared_app::Hit;
-use crate::model::{DisplayId, DisplayKind, WindowTarget};
+use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::shared_app::{
     ClickRoute, Effect, Front, Watch, click_route, effect, press_goes_in,
 };
@@ -22,7 +22,7 @@ use std::time::{Duration, Instant};
 pub(crate) async fn click(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     point: (f64, f64),
     b: Beside,
     left: bool,
@@ -73,7 +73,7 @@ pub(crate) async fn click(
 pub(crate) async fn click_unverified(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     point: (f64, f64),
     target: WindowTarget,
     left: bool,
@@ -109,7 +109,7 @@ pub(crate) async fn click_unverified(
 async fn press_at(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     point: (f64, f64),
     target: WindowTarget,
     why: String,
@@ -163,7 +163,7 @@ enum Picked1 {
 struct PointerClick<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    initial: Option<(DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     why: &'a str,
     forwarder: &'a crate::mac::input::Forwarder,
@@ -186,11 +186,7 @@ impl PointerClick<'_> {
     fn ensure_live(&self, cx: &AsyncApp) -> Result<(), ControlError> {
         let (id, initial) = (self.id, self.initial);
         self.core.read_with(cx, |c, _| {
-            if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-                return Err(crate::control::agent::ended_during_lifetime_in(
-                    c, id, initial,
-                ));
-            }
+            crate::control::agent::still_live_in(c, id, initial)?;
             if c.displays.get(id).is_some_and(|d| d.takeover) {
                 return Err(self.stopped_before());
             }

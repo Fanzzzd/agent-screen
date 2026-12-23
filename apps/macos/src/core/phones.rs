@@ -118,7 +118,6 @@ impl Core {
         cx: &mut Context<Self>,
     ) -> bool {
         let had = self.phones.detach(phone_id, by_user);
-        self.phone_trees.remove(phone_id);
         // The user may still watch it in the Viewer or Peek: their
         // tunnel stays until those close (`Shell::stop_phone_subscriber`).
         if !self.phone_streams.read(cx).wanted(phone_id) {
@@ -155,7 +154,6 @@ impl Core {
         }
         for id in &affected {
             crate::phone::disconnected(id);
-            self.phone_trees.remove(id);
             self.wake_phone_control(id, &serde_json::json!({ "event": "disconnectedByUser" }));
         }
         save_dismissed_phones(&self.phones);
@@ -222,7 +220,6 @@ impl Core {
             if !self.phone_streams.read(cx).wanted(id) {
                 crate::phone::released(id);
             }
-            self.phone_trees.remove(id);
             self.wake_phone_control(id, &serde_json::json!({ "event": "disconnected" }));
         }
         if !released.is_empty() || !cancelled_reqs.is_empty() {

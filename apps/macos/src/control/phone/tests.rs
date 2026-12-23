@@ -1,24 +1,20 @@
-use super::elements::{apply_optional_screenshot, resolve_phone_element};
+use super::elements::{apply_optional_screenshot, element_error, interrupted};
 use crate::control::server::ControlError;
-use agent_screen_model::phone_tree::parse_android_xml;
+use agent_screen_model::phone::ElementError;
 use serde_json::json;
 
 #[test]
-fn phone_element_action_rejects_missing_root_before_acting() {
-    let xml = r#"<hierarchy><node class="android.widget.Button" text="OK" clickable="true" enabled="true" bounds="[0,0][100,40]" /></hierarchy>"#;
-    let tree = parse_android_xml(xml).unwrap();
-    let err = resolve_phone_element(&tree, Some(999), 1).unwrap_err();
+fn phone_element_errors_distinguish_refusal_from_interrupted_typing() {
+    let err = element_error(ElementError::InvalidRoot(999));
     assert_eq!(err.code, "invalid");
     assert!(err.message.contains("999"), "{}", err.message);
 
-    let node = resolve_phone_element(&tree, Some(1), 1).unwrap();
-    assert_eq!(node.center(), (50.0, 20.0));
-    assert_eq!(node.label.as_deref(), Some("OK"));
-    assert!(resolve_phone_element(&tree, None, 1).is_ok());
-    assert_eq!(
-        resolve_phone_element(&tree, None, 999).unwrap_err().code,
-        "not_found"
-    );
+    assert_eq!(element_error(ElementError::Missing(999)).code, "not_found");
+    let stale = element_error(ElementError::Stale(1));
+    assert_eq!((stale.code, stale.sent), ("stale_element", Some(false)));
+    let interrupted = interrupted();
+    assert_eq!((interrupted.code, interrupted.sent), ("failed", Some(true)));
+    assert!(interrupted.message.contains("Tapped"));
 }
 
 #[test]

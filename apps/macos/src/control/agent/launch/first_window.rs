@@ -32,36 +32,6 @@ pub(super) fn build_validity_guard(
     Arc::new(move || live_flag.load(Ordering::Acquire) && !stopped() && !user_acted())
 }
 
-pub(super) fn launch_validity_guard(
-    core: &Entity<Core>,
-    launch_id: LaunchId,
-    id: DisplayId,
-    expected_lifetime: u64,
-    pid: i32,
-    since: Instant,
-    cx: &mut AsyncApp,
-) -> ValidityCheck {
-    let guards = core.update(cx, |c, _| {
-        let d = c.displays.get(id)?;
-        if d.takeover || !c.displays.is_same_live_display(id, expected_lifetime) {
-            return None;
-        }
-        let req = c.launches.get(launch_id)?;
-        if req.display_id != id
-            || req.display_lifetime != expected_lifetime
-            || req.app.pid != Some(pid)
-            || req.is_late_window_revoked()
-        {
-            return None;
-        }
-        Some((c.launch_auth(launch_id)?, c.forwarder(id)))
-    });
-    match guards {
-        Some((auth, forwarder)) => auth.move_guard(forwarder, Some((pid, since)), true),
-        None => Arc::new(|| false),
-    }
-}
-
 pub(super) enum LaunchReservation {
     /// Active claim provider(s) accepted the window-owner reservation.
     Reserved(WindowOwnerClaims),
