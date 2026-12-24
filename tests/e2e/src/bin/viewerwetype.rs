@@ -6,8 +6,8 @@ use std::process::{ExitCode, Stdio};
 
 use agent_screen_tests::{
     Control, check, command, e2e_main, e2e_println, field_app, hid, json, kill_ours, locked,
-    now_ms, our_binary, out, own_input_now, probe, run, sign_step, skip, sleep_ms, start_test_app,
-    stop_test_app, tool, wait_for_idle,
+    now_ms, our_binary, out, probe, run, sign_step, skip, sleep_ms, start_test_app, stop_test_app,
+    tool, wait_for_idle,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -294,7 +294,6 @@ fn type_case(
     let mut held: Vec<(u128, String, String)> = Vec::new();
 
     let status = loop {
-        own_input_now();
         let now = b.read();
         if held
             .last()
@@ -307,7 +306,6 @@ fn type_case(
         }
         sleep_ms(40);
     };
-    own_input_now();
     sleep_ms(400);
     let (text, marked) = b.read();
     let after = b.viewer();

@@ -23,14 +23,13 @@
 use parking_lot::Mutex;
 use std::process::ExitCode;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
     Control, Value, aerospace_visible, check, cut, e2e_eprintln, e2e_main, e2e_println,
-    focused_window, front_pid, fronts_during, json, locked, mark_log as mark, own_input_now, probe,
-    run, said_reply as said, seen_event as seen, serve_agent_page, sh_lenient,
-    since_events as since, skip, sleep_ms, start_test_app, stop_test_app,
+    focused_window, front_pid, fronts_during, json, locked, mark_log as mark, probe, run,
+    said_reply as said, seen_event as seen, serve_agent_page, sh_lenient, since_events as since,
+    skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, bail};
 
@@ -196,28 +195,17 @@ fn test(
                     "button": "left", "count": 1, "realInput": true }),
         )?;
         sleep_ms(800);
-        let (reply, fronts) = fronts_during(6, None, || {
-            // The loan moves and clicks your pointer: that's the script's
-            // input, not yours.
-            let loaning = AtomicBool::new(true);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    while loaning.load(Ordering::Relaxed) {
-                        own_input_now();
-                        sleep_ms(100);
-                    }
-                });
+        let (reply, fronts) =
+            fronts_during(6, None, || {
                 control.call(
-                    "debugShow",
-                    json!({ "sessionKey": KEY, "surface": "input-queue-allow", "displayId": id }),
-                ).ok();
+                "debugShow",
+                json!({ "sessionKey": KEY, "surface": "input-queue-allow", "displayId": id }),
+            ).ok();
                 let reply = call.wait();
                 // The pointer and front app come back after the reply.
                 sleep_ms(1500);
-                loaning.store(false, Ordering::Relaxed);
                 reply
-            })
-        })?;
+            })?;
         let page = since(log, from);
         check(
             &format!("{round}: the real click reaches the agent's Dia page with route real_input"),

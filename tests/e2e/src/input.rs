@@ -1,10 +1,8 @@
 use crate::runner::{FIRST_FAILURE, PASSES};
-use crate::{
-    Control, card_of, command, env_is, json, locked, manifest, now_millis, now_ms, probe, sh,
-    sleep_ms, tool,
-};
+use crate::{Control, card_of, command, env_is, json, locked, manifest, probe, sh, sleep_ms, tool};
 use agent_screen_model::i18n::{Lang, choose, parse};
 use anyhow::{Context, Result};
+use std::io::Read as _;
 use std::process::Stdio;
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
@@ -213,9 +211,6 @@ pub(crate) fn open_sign() -> bool {
     true
 }
 
-/// When the script last sent real pointer or key input itself, in ms since
-/// 1970: the watch for the user's input leaves it out.
-static OWN_INPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
 /// When the user first used the Mac during the run, in seconds into it.
 pub(super) static YOU_ACTED: parking_lot::Mutex<Option<u64>> = parking_lot::Mutex::new(None);
 
@@ -257,26 +252,39 @@ pub fn stop_if_you_acted(what: &str) -> Result<()> {
 
 /// Watch for the user's mouse and keyboard while the script runs. A run
 /// they touched may fail for that alone: the sign and the result say so.
+/// The watcher ends with this process, whose end of its stdin closes.
 fn watch_for_you() {
     let started = Instant::now();
+    let watcher = tool("probe").and_then(|probe| {
+        Ok(command(probe)
+            .arg("touched")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?)
+    });
+    let Ok(mut watcher) = watcher else {
+        crate::e2e_println!("     your input isn't watched: probe didn't start");
+        return;
+    };
     std::thread::spawn(move || {
-        loop {
-            sleep_ms(500);
-            let own = u128::from(OWN_INPUT.load(Ordering::SeqCst));
-            let ours = own > 0 && now_ms().saturating_sub(own) < 1500;
-            if idle_seconds() == 0 && !ours && started.elapsed() > Duration::from_secs(1) {
-                let at = started.elapsed().as_secs();
-                *YOU_ACTED.lock() = Some(at);
-                crate::e2e_println!(
-                    "     you used the mouse or keyboard {at} s into the run; results may be off"
-                );
-                sign_step(
-                    "Mac in use. Results may be affected.",
-                    "检测到操作，结果可能受影响。",
-                );
-                return;
-            }
+        let mut said = String::new();
+        if let Some(mut out) = watcher.stdout.take() {
+            out.read_to_string(&mut said).ok();
         }
+        if watcher.wait().is_ok_and(|status| !status.success()) {
+            crate::e2e_println!("     your input isn't watched: no event tap");
+            return;
+        }
+        let at = started.elapsed().as_secs();
+        *YOU_ACTED.lock() = Some(at);
+        crate::e2e_println!(
+            "     you used the mouse or keyboard {at} s into the run ({}); results may be off",
+            said.trim()
+        );
+        sign_step(
+            "Mac in use. Results may be affected.",
+            "检测到操作，结果可能受影响。",
+        );
     });
 }
 
@@ -387,17 +395,7 @@ pub fn hid(args: &[&str]) -> Result<String> {
     countdown();
     stop_if_you_acted("hid")?;
     let _hidden = (args.first() == Some(&"hover") && args.len() > 3).then(hide_sign);
-    OWN_INPUT.store(now_millis(), Ordering::SeqCst);
-    let result = sh(tool("hid")?, args);
-    OWN_INPUT.store(now_millis(), Ordering::SeqCst);
-    result
-}
-
-/// A script posts real input of its own now, through another tool than
-/// `hid`: the watch for the user's input leaves it out.
-pub fn own_input_now() {
-    countdown();
-    OWN_INPUT.store(now_millis(), Ordering::SeqCst);
+    sh(tool("hid")?, args)
 }
 
 /// Click a painted Help Card button in the test app through real HID input.
