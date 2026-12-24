@@ -117,6 +117,8 @@ pub(super) use frame::{bounds_of, display_of};
 pub(super) use front::{FrontLoan, HeldInFront, UserFront};
 #[cfg(windows)]
 mod win_impl;
+#[cfg(windows)]
+pub(crate) use super::windows::stop_moves;
 #[cfg(all(windows, test))]
 pub(super) use attach::tests::front_window;
 #[cfg(windows)]
@@ -139,4 +141,4 @@ pub use win_impl::post_input;
 #[cfg(not(windows))]
 mod unsupported;
 #[cfg(not(windows))]
-pub use unsupported::{cancel_press, held_in, post_input};
+pub use unsupported::{cancel_press, held_in, post_input, stop_moves};

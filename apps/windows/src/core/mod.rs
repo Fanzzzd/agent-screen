@@ -70,6 +70,8 @@ pub(super) struct DisplayRegistry {
     /// Windows on their way back to the user, which move once their app responds.
     pub(super) returning: HashMap<u64, Home>,
     pub(super) releases: Arc<Releases>,
+    /// The displays and windows that get posted input right now.
+    pub(super) posting: Vec<(u64, u64)>,
 }
 
 /// Shared state for the Windows Agent Screen daemon.

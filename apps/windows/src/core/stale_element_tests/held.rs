@@ -81,6 +81,28 @@ fn a_takeover_during_a_held_press_lets_go_and_retires_the_numbers() {
     assert!(state.post_buttons.iter().all(|button| button.4));
 }
 
+/// The gate may have let a window move start whose thread has yet to run.
+#[test]
+fn a_takeover_stops_the_moves_of_input_that_is_under_way() {
+    let desk = Desk::open();
+    desk.read(FRONT);
+    let stopped = || desk.backend.state.lock().stopped_moves.clone();
+    let (hook, began, go) = hold_up_once();
+    desk.backend.state.lock().post_hook = Some(hook);
+    let input = {
+        let desk = desk.clone();
+        std::thread::spawn(move || desk.call("move", desk.field()))
+    };
+    began.recv_timeout(WAIT).unwrap();
+    desk.core.set_takeover(desk.id(), true).unwrap();
+    assert_eq!(stopped(), [FRONT]);
+    go.send(()).unwrap();
+    input.join().unwrap().unwrap_err();
+    // Nothing is under way any more.
+    desk.brief_takeover();
+    assert_eq!(stopped(), [FRONT]);
+}
+
 /// The app takes its time over posted input, and a user who came and left in that time may have
 /// changed what is there.
 #[test]

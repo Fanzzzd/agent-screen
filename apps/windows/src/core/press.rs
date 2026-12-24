@@ -165,7 +165,22 @@ impl WindowsCore {
             }
             Ok(())
         };
+        // Before the gate is asked, so a Takeover after its answer finds the input here.
+        let _posting = Posting::new(&self.registry, (display_id, target.hwnd));
         self.backend.post_input(target.hwnd, input, &gate)
+    }
+
+    /// Stop the window moves that input on `display_id` was allowed to make but has yet to
+    /// start. The gate refuses new ones by now.
+    pub(super) fn stop_moves(&self, display_id: u64) {
+        let windows: Vec<_> = {
+            let reg = self.registry.lock();
+            let here = reg.posting.iter().filter(|(on, _)| *on == display_id);
+            here.map(|(_, window)| *window).collect()
+        };
+        for window in windows {
+            self.backend.stop_moves(window);
+        }
     }
 
     /// Record a press that went out. One that lost its display is let go instead, as is one
@@ -337,6 +352,28 @@ pub(super) fn release_displays<'a>(
         Releasing::new(&releases, pressed).start(backend, None);
     }
     releases.wait(|under_way| !under_way.is_empty());
+}
+
+/// Input on its way to a window of a display.
+struct Posting<'a> {
+    registry: &'a Mutex<DisplayRegistry>,
+    to: (u64, u64),
+}
+
+impl<'a> Posting<'a> {
+    fn new(registry: &'a Mutex<DisplayRegistry>, to: (u64, u64)) -> Self {
+        registry.lock().posting.push(to);
+        Self { registry, to }
+    }
+}
+
+impl Drop for Posting<'_> {
+    fn drop(&mut self) {
+        let posting = &mut self.registry.lock().posting;
+        if let Some(at) = posting.iter().position(|other| *other == self.to) {
+            posting.swap_remove(at);
+        }
+    }
 }
 
 /// The presses whose button is on its way up, by window. The next press there waits for it, or the

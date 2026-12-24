@@ -59,6 +59,8 @@ pub(crate) struct SemanticState {
     pub(crate) post_scrolls: Vec<(u64, i32, i32, f64, f64)>,
     pub(crate) scrolls_held: Vec<Option<u64>>,
     pub(crate) holding: BTreeMap<u64, Press>,
+    /// The windows whose waiting moves were stopped.
+    pub(crate) stopped_moves: Vec<u64>,
     pub(crate) post_drags: Vec<(u64, i32, i32, i32, i32)>,
     pub(crate) post_texts: Vec<(u64, String)>,
     pub(crate) post_keys: Vec<(u64, KeyChord)>,
@@ -434,6 +436,10 @@ impl HostBackend for SemanticMockBackend {
         let state = self.state.lock();
         let held = state.holding.get(&hwnd) == Some(&press);
         state.held_in.filter(|_| held)
+    }
+
+    fn stop_moves(&self, hwnd: u64) {
+        self.state.lock().stopped_moves.push(hwnd);
     }
 
     fn cancel_press(&self, hwnd: u64, press: Press) {

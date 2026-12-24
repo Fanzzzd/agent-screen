@@ -65,12 +65,11 @@ fn none_arrives_after(name: &str, input: Input, change: Change) {
 #[test]
 fn a_text_box_that_hides_while_the_gate_is_asked_gets_neither_text_nor_focus() {
     let inputs: [(&str, Input); 2] = [
-        ("text", |raw, gate| {
-            let to = itself(true);
-            write_text(raw, to, "a", true, &|_| gate(0).is_ok())
+        ("text", |to, gate| {
+            write_text(to.raw, itself(to, true), "a", true, &|_| gate(0).is_ok())
         }),
-        ("focus", |raw, gate| {
-            focus_control(raw, at_point(), &|_| gate(0).is_ok())
+        ("focus", |to, gate| {
+            focus_control(to.raw, to.field, &|_| gate(0).is_ok())
         }),
     ];
     let outer_hides: Change = |field| {
@@ -83,9 +82,8 @@ fn a_text_box_that_hides_while_the_gate_is_asked_gets_neither_text_nor_focus() {
     }
 }
 
-/// The box at the point, which an agent named itself.
-fn itself(unrestricted: bool) -> TextBox {
-    let field = at_point();
+/// The first field as a box that an agent named itself.
+fn itself(To { field, .. }: To, unrestricted: bool) -> TextBox {
     TextBox {
         named: field,
         field,
@@ -93,8 +91,7 @@ fn itself(unrestricted: bool) -> TextBox {
     }
 }
 
-fn write_in_outer(raw: u64, replace: bool, gate: Gate<'_>) -> Result<(), WindowError> {
-    let field = at_point();
+fn write_in_outer(To { raw, field }: To, replace: bool, gate: Gate<'_>) -> Result<(), WindowError> {
     // SAFETY: reads the relation of window handles.
     let named = unsafe { GetAncestor(field as HWND, GA_PARENT) } as u64;
     let to = TextBox {
@@ -108,8 +105,8 @@ fn write_in_outer(raw: u64, replace: bool, gate: Gate<'_>) -> Result<(), WindowE
 #[test]
 fn a_text_for_a_control_does_not_reach_a_box_that_left_it_or_hides_its_text() {
     let inputs: [(&str, Input); 2] = [
-        ("replace", |raw, gate| write_in_outer(raw, true, gate)),
-        ("insert", |raw, gate| write_in_outer(raw, false, gate)),
+        ("replace", |to, gate| write_in_outer(to, true, gate)),
+        ("insert", |to, gate| write_in_outer(to, false, gate)),
     ];
     // The field stays at the point.
     let parts: Change = |field| {
@@ -128,11 +125,11 @@ fn a_text_for_a_control_does_not_reach_a_box_that_left_it_or_hides_its_text() {
         none_arrives_after(&format!("{name} password"), input, hides_text);
     }
     let named: [(&str, Input); 2] = [
-        ("replace itself", |raw, gate| {
-            write_text(raw, itself(false), "a", true, &|_| gate(0).is_ok())
+        ("replace itself", |to, gate| {
+            write_text(to.raw, itself(to, false), "a", true, &|_| gate(0).is_ok())
         }),
-        ("insert itself", |raw, gate| {
-            write_text(raw, itself(false), "a", false, &|_| gate(0).is_ok())
+        ("insert itself", |to, gate| {
+            write_text(to.raw, itself(to, false), "a", false, &|_| gate(0).is_ok())
         }),
     ];
     for (name, input) in named {
@@ -220,14 +217,14 @@ unsafe extern "system" fn selects(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
 
 /// Writes three characters. Whether they replace what the box holds.
 const WRITES: [(bool, Input); 2] = [
-    (true, |raw, gate| write_abc(raw, true, gate)),
-    (false, |raw, gate| write_abc(raw, false, gate)),
+    (true, |to, gate| write_abc(to, true, gate)),
+    (false, |to, gate| write_abc(to, false, gate)),
 ];
 
-fn write_abc(raw: u64, replace: bool, gate: Gate<'_>) -> Result<(), WindowError> {
+fn write_abc(to: To, replace: bool, gate: Gate<'_>) -> Result<(), WindowError> {
     // What asks the app comes before the last step.
     let start = |step| (step == Step::Write || gate(0).is_ok()) && goes_on();
-    write_text(raw, itself(false), "abc", replace, &start)
+    write_text(to.raw, itself(to, false), "abc", replace, &start)
 }
 
 /// Whether nothing was written, or the text once and where it belongs.
@@ -261,7 +258,9 @@ fn a_text_replaces_nothing_else_when_the_box_changes_while_the_gate_is_asked() {
                     let outcome = input_to_app(input, starts, asked, |_| read_next());
                     right(&outcome, |o| {
                         let cut = LIMIT.load(Ordering::SeqCst) == 2 && o.sent.is_ok();
-                        !cut && right_place(replace, o)
+                        // Only the change may stop the text, and only after the gate was asked.
+                        let done = o.sent.is_ok() || o.gates >= changes_at;
+                        o.gates > 0 && done && !cut && right_place(replace, o)
                     })
                     .map_err(|o| format!("{replace} {how}, gate {changes_at}: {o}"))?;
                     over.set(outcome.gates < changes_at);

@@ -1,9 +1,14 @@
 //! Where a window is, and moving it without focus.
+use super::Gate;
 use super::attach::ACT_TIMEOUT;
+use super::hold::Hold;
+use super::owner::Owners;
+use super::parts::may_land;
+use super::reach::process_of;
 use super::win_impl::ask;
 use crate::win::ccd::ScreenRect;
 use crate::win::delivery::Began;
-use crate::win::windows::{WindowError, is_moving, move_if_allowed};
+use crate::win::windows::{Begin, WindowError, is_moving, move_if_allowed};
 use std::io;
 use std::mem::size_of;
 use std::ptr::null_mut;
@@ -133,30 +138,94 @@ pub(super) fn least_size(hwnd: HWND) -> (i32, i32) {
     (info.ptMinTrackSize.x, info.ptMinTrackSize.y)
 }
 
-/// Move or resize `hwnd` during a drag that began at `from`. An app may choose another place
-/// or size than `to`; the window goes back when that is not `allowed`. All of that is one of
-/// the window's moves, so when a busy app gets to it late, a placement or a return that was
-/// asked for since still comes after. `may_start` is asked when its turn comes. A move that an
-/// earlier one held up for too long never starts.
-pub(super) fn drag_to(
+/// Move what a press on a frame holds, as far as the pointer went to `to`. `gate` is asked with
+/// the app of the window when the turn of the move comes. `while_goes_on` runs the start of the
+/// move unless the press has ended or was cancelled by then, so a cancelled press or a Takeover
+/// either comes after its start or stops it.
+pub(super) fn drag_frame(
     began: &Began,
-    hwnd: HWND,
+    raw: u64,
+    (hold, owners): (Hold, Owners),
+    to: (i32, i32),
+    gate: Gate<'_>,
+    while_goes_on: impl Fn(Begin<'_>) -> Result<(), WindowError> + Copy + Send + 'static,
+) -> Result<(), WindowError> {
+    let Hold::Frame {
+        window,
+        edges,
+        from,
+        display,
+        area,
+        least,
+        at,
+        moved,
+    } = hold
+    else {
+        return Ok(());
+    };
+    // The app may have put its window elsewhere since the press, and a click leaves it there.
+    if !moved && to == at {
+        return Ok(());
+    }
+    let hwnd = window as HWND;
+    // The display may have changed its size or place during the drag.
+    if display_of(hwnd)? != display {
+        return Err(WindowError::MovedAway(window as u64));
+    }
+    let place = if to == at {
+        from
+    } else {
+        edges
+            .apply(from, (to.0 - at.0, to.1 - at.1), least, area, display)
+            .ok_or(WindowError::TooLarge(window as u64))?
+    };
+    let allowed = move |now| may_land(from, now, area, display);
+    let may_start = || {
+        gate(process_of(hwnd))?;
+        owners.may_move(raw)?;
+        while_goes_on(&mut || Ok(()))
+    };
+    drag_to(
+        began,
+        (raw, owners),
+        (from, place),
+        may_start,
+        while_goes_on,
+        allowed,
+    )
+}
+
+/// Move or resize the window that `owners` hold during a drag that began at `from`. An app may
+/// choose another place or size than `to`; the window goes back when that is not `allowed`. All
+/// of that is one of the window's moves, so when a busy app gets to it late, a placement or a
+/// return that was asked for since still comes after. `may_start` is asked when its turn comes,
+/// and `while_goes_on` by the thread that moves the window, right before it does. A move that an
+/// earlier one held up for too long never starts, nor does one of a window that has gone.
+fn drag_to(
+    began: &Began,
+    (raw, owners): (u64, Owners),
     (from, to): (ScreenRect, ScreenRect),
-    may_start: impl FnOnce() -> Result<(), WindowError>,
+    may_start: impl Fn() -> Result<(), WindowError>,
+    while_goes_on: impl FnOnce(Begin<'_>) -> Result<(), WindowError> + Send + 'static,
     allowed: impl Fn(ScreenRect) -> bool + Send + 'static,
 ) -> Result<(), WindowError> {
-    let window = hwnd as usize;
-    let raw = window as u64;
+    let window = owners.window() as usize;
     let step = move || {
         let hwnd = window as HWND;
         set_frame(hwnd, to)?;
         if allowed(bounds_of(hwnd)?) {
             return Ok(());
         }
+        owners.check(raw)?;
         set_frame(hwnd, from)?;
-        Err(WindowError::TooLarge(raw))
+        Err(WindowError::TooLarge(window as u64))
     };
-    move_if_allowed(began, raw, ACT_TIMEOUT, may_start, step)
+    let while_same = move |begin: Begin<'_>| {
+        owners.may_move(raw)?;
+        while_goes_on(begin)
+    };
+    let windows = (raw, window as u64);
+    move_if_allowed(began, windows, ACT_TIMEOUT, may_start, while_same, step)
 }
 
 /// Whether a double click on the title bar maximizes `hwnd`, or restores it.
@@ -177,6 +246,7 @@ pub(super) fn wait_for_moves(hwnd: HWND, within: Duration) {
 
 #[cfg(test)]
 mod tests {
+    use super::super::owner::tests::owners;
     use super::*;
     use crate::win::windows::{move_in_order, return_window};
     use std::ptr::null;
@@ -264,6 +334,17 @@ mod tests {
     const FROM: ScreenRect = ScreenRect::new(100, 50, 400, 300);
     const NARROW: ScreenRect = ScreenRect::new(468, 50, 32, 300);
 
+    /// Drag the window of such an app to `to`, if `may_start`.
+    fn drag(
+        began: &Began,
+        hwnd: HWND,
+        to: ScreenRect,
+        may_start: impl Fn() -> Result<(), WindowError>,
+    ) -> Result<(), WindowError> {
+        let held = (hwnd as usize as u64, owners(hwnd, hwnd));
+        drag_to(began, held, (FROM, to), may_start, |begin| begin(), inside)
+    }
+
     fn inside(now: ScreenRect) -> bool {
         ScreenRect::new(0, 0, 600, 600).contains(now)
     }
@@ -274,10 +355,10 @@ mod tests {
             assert_eq!(least_size(hwnd), (300, 200));
             let right = ScreenRect::new(120, 60, 420, 300);
             let [moved, went_back] = [Began::default(), Began::default()];
-            drag_to(&moved, hwnd, (FROM, right), || Ok(()), inside).unwrap();
+            drag(&moved, hwnd, right, || Ok(())).unwrap();
             assert!(moved.get());
             assert_eq!(bounds_of(hwnd).unwrap(), right);
-            assert!(drag_to(&went_back, hwnd, (FROM, NARROW), || Ok(()), inside).is_err());
+            assert!(drag(&went_back, hwnd, NARROW, || Ok(())).is_err());
             assert!(went_back.get());
             assert_eq!(bounds_of(hwnd).unwrap(), FROM);
         });
@@ -289,7 +370,7 @@ mod tests {
             let right = ScreenRect::new(120, 60, 420, 300);
             let began = Began::default();
             let ended = || Err(WindowError::MovedAway(1));
-            assert!(drag_to(&began, hwnd, (FROM, right), ended, inside).is_err());
+            assert!(drag(&began, hwnd, right, ended).is_err());
             assert!(!began.get());
             assert_eq!(bounds_of(hwnd).unwrap(), FROM);
         });
@@ -313,7 +394,7 @@ mod tests {
     fn a_busy_app_that_resizes_its_window_later_does_not_leave_it_outside() {
         with_wide_window(ACT_TIMEOUT * 2, |hwnd| {
             let began = Began::default();
-            let late = drag_to(&began, hwnd, (FROM, NARROW), || Ok(()), inside);
+            let late = drag(&began, hwnd, NARROW, || Ok(()));
             assert!(matches!(late, Err(WindowError::Unresponsive(_))));
             assert!(began.get(), "the app moves its window once it reads again");
             wait_for_moves(hwnd, ACT_TIMEOUT * 10);
@@ -332,7 +413,7 @@ mod tests {
             };
             move_in_order(raw, Duration::ZERO, earlier).unwrap();
             let (began, right) = (Began::default(), ScreenRect::new(120, 60, 420, 300));
-            let late = drag_to(&began, hwnd, (FROM, right), || Ok(()), inside);
+            let late = drag(&began, hwnd, right, || Ok(()));
             assert!(matches!(late, Err(WindowError::Unresponsive(_))));
             assert!(!began.get());
             drop(go);
@@ -344,7 +425,7 @@ mod tests {
     #[test]
     fn a_window_returned_during_a_late_drag_stays_where_it_was_returned_to() {
         with_wide_window(ACT_TIMEOUT * 2, |hwnd| {
-            drag_to(&Began::default(), hwnd, (FROM, NARROW), || Ok(()), inside).unwrap_err();
+            drag(&Began::default(), hwnd, NARROW, || Ok(())).unwrap_err();
             let home = ScreenRect::new(700, 60, 420, 310);
             return_window(hwnd as usize as u64, home).unwrap();
             wait_for_moves(hwnd, ACT_TIMEOUT * 10);

@@ -2,7 +2,9 @@
 //! and the `WH_MOUSE_LL` cursor guard so `WindowsCore` lifecycle, routing,
 //! accessibility, and queue logic can be exercised end-to-end in tests.
 
-use crate::win::background::{Began, Gate, PostedInput, Press, cancel_press, held_in, post_input};
+use crate::win::background::{
+    Began, Gate, PostedInput, Press, cancel_press, held_in, post_input, stop_moves,
+};
 use crate::win::capture::{
     CaptureCapabilities, CaptureError, CapturedFrame, capture_display_rect, probe_capabilities,
 };
@@ -87,6 +89,12 @@ pub trait HostBackend: Send + Sync {
     /// Let go of a button held on `hwnd` without a click.
     fn cancel_press(&self, hwnd: u64, press: Press) {
         let _ = (hwnd, press);
+    }
+
+    /// Stop the window moves that input to `hwnd` was allowed to make but has yet to start. Once
+    /// this returns, a move either counts as begun or never happens.
+    fn stop_moves(&self, hwnd: u64) {
+        let _ = hwnd;
     }
 
     #[expect(
@@ -414,6 +422,10 @@ impl HostBackend for LiveWindowsBackend {
 
     fn cancel_press(&self, hwnd: u64, press: Press) {
         cancel_press(hwnd, press);
+    }
+
+    fn stop_moves(&self, hwnd: u64) {
+        stop_moves(hwnd);
     }
 
     fn send_input_click(

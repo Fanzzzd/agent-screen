@@ -470,10 +470,14 @@ pub fn place_window_no_activate(hwnd: u64, target: ScreenRect) -> Result<Placeme
 
 #[cfg(any(windows, test))]
 mod moves;
-#[cfg(windows)]
-pub(super) use moves::move_if_allowed;
 #[cfg(all(windows, test))]
 pub(super) use moves::move_in_order;
+#[cfg(windows)]
+pub(crate) use moves::stop_moves;
+#[cfg(all(windows, test))]
+pub(super) use moves::tests::pause_next;
+#[cfg(windows)]
+pub(super) use moves::{Begin, move_if_allowed};
 #[cfg(windows)]
 mod win_impl;
 #[cfg(windows)]

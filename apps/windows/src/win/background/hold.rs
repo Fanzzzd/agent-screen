@@ -3,7 +3,7 @@ use super::Press;
 use super::frame::wait_for_moves;
 use super::front::UserFront;
 use super::held_button::HeldState;
-use super::held_in::{Ending, cancel_release, release_goes_on};
+use super::held_in::{Ending, cancel_release, while_releasing};
 use super::owner::Owners;
 use super::pace::{Read, let_it_read_by};
 use super::parts::{Edges, Part, Track};
@@ -231,10 +231,13 @@ impl Gesture {
         self.holds().map(|(_, owners)| owners)
     }
 
-    /// Whether what is still to come of the release may start. A cancelled press ends there,
+    /// Run `start`, which must not wait, during `end`. A cancelled press starts nothing more,
     /// also once `end` has taken what it held.
-    pub(super) fn release_goes_on(self) -> Result<(), WindowError> {
-        release_goes_on(self.raw, self.press)
+    pub(super) fn while_releasing(
+        self,
+        start: impl FnOnce() -> Result<(), WindowError>,
+    ) -> Result<(), WindowError> {
+        while_releasing(self.raw, self.press, start)
     }
 
     /// Show the button as up, which waits for the app. The press may be cancelled meanwhile.
@@ -262,12 +265,11 @@ impl Gesture {
     pub(super) fn end(
         self,
         began: &Began,
-        release: impl FnOnce(Option<Hold>) -> Result<(), WindowError>,
+        release: impl FnOnce(Option<(Hold, Owners)>) -> Result<(), WindowError>,
     ) -> Result<(), WindowError> {
         let (held, _ending) = self.take().ok_or(WindowError::MovedAway(self.raw))?;
-        let hold = held.hold.map(|(hold, _)| hold);
         held.check(self.raw)
-            .and_then(|()| release(hold))
+            .and_then(|()| release(held.hold))
             .inspect_err(|_| let_go(began, self.raw, &held))
     }
 
@@ -370,5 +372,7 @@ pub(super) const fn up_message(button: MouseButton) -> u32 {
     }
 }
 
+#[cfg(test)]
+mod frame_tests;
 #[cfg(test)]
 pub(super) mod tests;

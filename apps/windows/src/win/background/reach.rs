@@ -46,7 +46,7 @@ impl Spot {
 }
 
 /// The child of `top` under a screen point.
-fn window_at(top: HWND, x: i32, y: i32) -> HWND {
+pub(super) fn window_at(top: HWND, x: i32, y: i32) -> HWND {
     // SAFETY: these queries take any point and return a window handle or null.
     unsafe {
         let hit = WindowFromPoint(POINT { x, y });
@@ -72,6 +72,10 @@ fn window_at(top: HWND, x: i32, y: i32) -> HWND {
 
 /// The top-level window at a screen point.
 pub(super) fn window_over((x, y): (i32, i32)) -> HWND {
+    #[cfg(test)]
+    if let Some(cover) = tests::shown_over((x, y)) {
+        return cover;
+    }
     // SAFETY: takes any point, and reads the relation of a window handle.
     unsafe { GetAncestor(WindowFromPoint(POINT { x, y }), GA_ROOT) }
 }
@@ -272,4 +276,30 @@ fn within_window(control: HWND) -> impl Iterator<Item = HWND> {
     let root = up(control, GA_ROOT);
     std::iter::successors(Some(control), move |hwnd| Some(up(*hwnd, GA_PARENT)))
         .take_while(move |hwnd| !hwnd.is_null() && *hwnd != root)
+}
+
+#[cfg(test)]
+pub(super) mod tests {
+    use super::HWND;
+    use parking_lot::Mutex;
+
+    type At = (i32, i32);
+
+    /// The window that seems to be over a point.
+    static OVER: Mutex<Option<(At, usize)>> = Mutex::new(None);
+
+    pub(super) fn shown_over(at: At) -> Option<HWND> {
+        let over = *OVER.lock();
+        over.filter(|(point, _)| *point == at)
+            .map(|(_, hwnd)| hwnd as HWND)
+    }
+
+    /// From now on `hwnd` seems to be over `at`, where the desktop lets no test show a window.
+    pub(in super::super) fn show_over(at: At, hwnd: HWND) {
+        *OVER.lock() = Some((at, hwnd as usize));
+    }
+
+    pub(in super::super) fn show_real() {
+        *OVER.lock() = None;
+    }
 }

@@ -1,5 +1,6 @@
 //! Standard scroll bars, whose presses become the scroll commands they stand for.
 use super::hold::{Gesture, Hold};
+use super::owner::Owner;
 use super::parts::{Grab, Track, fits_a_message};
 use super::win_impl::{last_error, post_when_room, send};
 use crate::win::delivery::Began;
@@ -34,13 +35,15 @@ pub(super) fn scroll_bar_message(vertical: bool, code: i32, position: i32) -> (u
     (msg, low | (high << 16))
 }
 
+/// Press the bar of `on`, whose identity was read before anything was sent.
 pub(super) fn press_scroll_bar(
     began: &Began,
-    hwnd: HWND,
+    on: Owner,
     vertical: bool,
     x: i32,
     y: i32,
 ) -> Result<Hold, WindowError> {
+    let hwnd = on.window();
     // SAFETY: plain structs filled by the calls below, sized as the API requires.
     let (mut bar, mut info): (SCROLLBARINFO, SCROLLINFO) = unsafe { std::mem::zeroed() };
     bar.cbSize = u32::try_from(size_of::<SCROLLBARINFO>()).unwrap_or(0);
@@ -92,7 +95,7 @@ pub(super) fn press_scroll_bar(
             });
         }
     };
-    press_part(began, hwnd, vertical, code)?;
+    press_part(began, on, vertical, code)?;
     Ok(Hold::Done {
         window: hwnd as usize,
     })
@@ -100,13 +103,16 @@ pub(super) fn press_scroll_bar(
 
 pub(super) fn press_part(
     began: &Began,
-    hwnd: HWND,
+    on: Owner,
     vertical: bool,
     code: i32,
 ) -> Result<(), WindowError> {
-    scroll_message(began, hwnd, vertical, code, 0)?;
+    if !on.still() {
+        return Err(WindowError::MovedAway(on.window() as usize as u64));
+    }
+    scroll_message(began, on.window(), vertical, code, 0)?;
     let (msg, wparam) = scroll_bar_message(vertical, SB_ENDSCROLL, 0);
-    post_when_room(hwnd, (msg, wparam, 0))
+    post_when_room(on, (msg, wparam, 0)).map(drop)
 }
 
 pub(super) fn drag_thumb(

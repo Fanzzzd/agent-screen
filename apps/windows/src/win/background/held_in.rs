@@ -48,13 +48,20 @@ pub(super) fn cancel_release(raw: u64, press: Press) {
     }
 }
 
-/// Whether the release of `press` on `raw` may still start something.
-pub(super) fn release_goes_on(raw: u64, press: Press) -> Result<(), WindowError> {
+/// Run `start`, which must not wait, if the release of `press` on `raw` may still start
+/// something and both its windows are the same. A cancellation comes after it.
+pub(super) fn while_releasing(
+    raw: u64,
+    press: Press,
+    start: impl FnOnce() -> Result<(), WindowError>,
+) -> Result<(), WindowError> {
     let all = ENDING.lock();
-    let goes_on = all
-        .iter()
-        .any(|end| end.press == (raw, press) && !end.cancelled);
-    goes_on.then_some(()).ok_or(WindowError::MovedAway(raw))
+    all.iter()
+        .find(|end| end.press == (raw, press) && !end.cancelled)
+        .ok_or(WindowError::MovedAway(raw))?
+        .owners
+        .check(raw)?;
+    start()
 }
 
 /// The window that now has the control `press` on `raw` holds, until its button is up.

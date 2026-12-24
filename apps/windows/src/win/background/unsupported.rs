@@ -10,3 +10,5 @@ pub fn cancel_press(_: u64, _: Press) {}
 pub const fn held_in(_: u64, _: Press) -> Option<u64> {
     None
 }
+
+pub fn stop_moves(_: u64) {}

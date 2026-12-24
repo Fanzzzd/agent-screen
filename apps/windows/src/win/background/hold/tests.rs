@@ -2,7 +2,8 @@
 use super::super::attach::ACT_TIMEOUT;
 use super::super::attach::tests::show;
 use super::super::frame::{bounds_of, display_of};
-use super::super::owner::tests::{owners, reused};
+use super::super::owner::Owner;
+use super::super::owner::tests::{Replaced, owners, reused};
 use super::super::scroll_bar::{post_wheel, press_part};
 use super::super::win_impl::{let_up, move_to, post, release};
 use super::*;
@@ -395,7 +396,8 @@ fn a_window_command_and_a_thumb_are_up_only_when_a_busy_app_has_read_them() {
         };
         let (raw, began) = (window as u64, Began::default());
         let end = ((0, 0), MouseButton::Left, true);
-        let_up(&began, raw, Some(hold), end, &|_| Ok(())).unwrap();
+        let held = Some((hold, owners(hwnd, hwnd)));
+        let_up(&began, (raw, Gesture::new(raw)), held, end, &|_| Ok(())).unwrap();
         assert!(began.get());
         assert_eq!(read.load(Ordering::SeqCst), 1 + usize::from(thumb));
     }
@@ -484,8 +486,8 @@ fn a_release_that_still_waits_for_its_turn_moves_nothing_once_the_press_is_cance
     std::thread::scope(|scope| {
         let released = scope.spawn(|| {
             let end = ((180, 310), MouseButton::Left, false);
-            let gate = |_| gesture.release_goes_on();
-            gesture.end(&began, |held| let_up(&began, raw, held, end, &gate))
+            let of = (raw, gesture);
+            gesture.end(&began, |held| let_up(&began, of, held, end, &|_| Ok(())))
         });
         // The release has taken the press, so the Takeover finds nothing to let go of.
         while gesture.held().is_some() {
@@ -552,7 +554,7 @@ fn a_cancelled_scroll_bar_press_is_over_only_when_a_busy_app_has_read_it() {
     let (windows, read, _stop) = slow_app(1, Duration::from_millis(900), WM_VSCROLL);
     let (window, hwnd) = (windows[0], windows[0] as HWND);
     let began = Began::default();
-    press_part(&began, hwnd, true, SB_LINEDOWN).unwrap();
+    press_part(&began, Owner::of(hwnd).unwrap(), true, SB_LINEDOWN).unwrap();
     assert!(began.get());
     holding(hwnd, Hold::Done { window }).cancel(&Began::default());
     assert_eq!(read.load(Ordering::SeqCst), 2);
@@ -567,6 +569,32 @@ fn a_release_waits_no_longer_than_its_limit() {
     let took = start.elapsed();
     assert!(took >= ROOM && took < ROOM + ROOM / 4, "{took:?}");
     assert_eq!(read.load(Ordering::SeqCst), 0);
+}
+
+#[test]
+fn the_window_that_got_the_number_of_a_scrolled_one_does_not_get_the_end_of_the_scroll() {
+    let hwnd = own_window();
+    let on = Owner::of(hwnd).unwrap();
+    while post(hwnd, WM_NULL, 0, 0).is_ok() {}
+    // Only the start of the scroll fits.
+    assert_eq!(read_next(), Some(WM_NULL));
+    let began = Began::default();
+    let starts = began.clone();
+    let press = std::thread::spawn(move || press_part(&starts, on, true, SB_LINEDOWN));
+    while !began.get() {
+        std::thread::yield_now();
+    }
+    let _other = Replaced::new(hwnd);
+    // There is no room before the press gives up on the end.
+    press.join().unwrap().unwrap();
+    let seen: Vec<_> = std::iter::from_fn(read_next)
+        .filter(|read| *read != WM_NULL)
+        .collect();
+    assert_eq!(seen, [WM_VSCROLL]);
+    // Nor does it get a press that was meant for the first one.
+    let late = press_part(&Began::default(), on, true, SB_LINEDOWN);
+    assert!(matches!(late, Err(WindowError::MovedAway(_))));
+    assert_eq!(read_next(), None);
 }
 
 fn drop_marks(hwnd: HWND) {
@@ -623,10 +651,8 @@ fn a_press_on_an_arrow_ends_its_scroll_when_only_the_start_fits() {
         let mut msg: MSG = std::mem::zeroed();
         PeekMessageW(&raw mut msg, hwnd, 0, 0, PM_REMOVE);
     }
-    let window = hwnd as usize;
-    let press = std::thread::spawn(move || {
-        press_part(&Began::default(), window as HWND, true, SB_LINEDOWN)
-    });
+    let on = Owner::of(hwnd).unwrap();
+    let press = std::thread::spawn(move || press_part(&Began::default(), on, true, SB_LINEDOWN));
     std::thread::sleep(ACT_TIMEOUT);
     let seen = read_until(hwnd, (WM_VSCROLL, 8));
     assert_eq!(seen, [(WM_VSCROLL, 1), (WM_VSCROLL, 8)]);

@@ -2,13 +2,14 @@
 //! before stay good only when it got none.
 use super::*;
 use crate::win::delivery::deliver;
+use std::sync::Arc;
 
 /// Send `input`, whose gate refuses the `refused_at`th time it is asked and from then on.
 fn refused_at(
     refused_at: usize,
     input: impl Fn(&Began, u64, Gate<'_>) -> Result<(), WindowError> + Send + Copy + 'static,
 ) -> Outcome {
-    let sends = move |raw: u64, gate: Gate<'_>| {
+    let sends = move |to: To, gate: Gate<'_>| {
         let asked = Cell::new(0);
         let gate = |app| {
             gate(app)?;
@@ -19,7 +20,7 @@ fn refused_at(
                 Err(WindowError::Refused("taken over".into()))
             }
         };
-        deliver(|began| input(began, raw, &gate))
+        deliver(|began| input(began, to.raw, &gate))
     };
     input_to_fields(sends, |_, _| {}, |_| read_next())
 }
@@ -68,32 +69,39 @@ fn a_refusal_counts_as_not_sent_only_until_the_app_got_something() {
 
 #[test]
 fn a_press_that_was_allowed_but_never_posted_is_not_out() {
-    let click = |raw, gate: Gate<'_>| {
-        let field = at_point();
-        let start = |step| {
-            if matches!(step, Step::Press(_)) {
-                is_disabled(field as HWND);
-            }
-            gate(0).is_ok()
-        };
-        deliver(|began| click_control(raw, (field, false), IN_FIRST, &start, began))
-    };
     in_some_try(|| {
+        let allowed = Arc::new(AtomicUsize::new(0));
+        let presses = Arc::clone(&allowed);
+        let click = move |to: To, gate: Gate<'_>| {
+            let start = |step| {
+                if matches!(step, Step::Press(_)) {
+                    is_disabled(to.field as HWND);
+                    presses.fetch_add(1, Ordering::SeqCst);
+                }
+                gate(0).is_ok()
+            };
+            deliver(|began| click_control(to.raw, (to.field, false), IN_FIRST, &start, began))
+        };
         let outcome = input_to_fields(click, |_, _| {}, |_| read_next());
         right(&outcome, |o| {
-            o.arrived == 0 && o.sent.as_ref().is_err_and(WindowError::is_not_sent)
+            // It got as far as the press, and stopped there because of the field.
+            let stopped = match &o.sent {
+                Err(WindowError::NotSent(why)) => matches!(**why, WindowError::Disabled(_)),
+                _ => false,
+            };
+            o.gates > 0 && allowed.load(Ordering::SeqCst) == 1 && stopped && o.arrived == 0
         })
     });
 }
 
 #[test]
 fn a_key_the_app_did_not_confirm_is_out() {
-    let shortcut = |raw: u64, gate: Gate<'_>| {
+    let shortcut = |to: To, gate: Gate<'_>| {
         let chord = KeyChord {
             modifiers: vec![VK_CONTROL],
             key: 0x5A,
         };
-        deliver(|began| post_key_chord(began, raw, &chord, gate))
+        deliver(|began| post_key_chord(began, to.raw, &chord, gate))
     };
     in_some_try(|| {
         let asked = |fields, nth| {

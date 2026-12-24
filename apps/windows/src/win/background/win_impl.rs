@@ -1,11 +1,11 @@
-use super::frame::{bounds_of, display_of, drag_to, framed, least_size, maximizes, room_for};
+use super::frame::{bounds_of, display_of, drag_frame, framed, least_size, maximizes, room_for};
 use super::front::UserFront;
 use super::held_button::HeldState;
 use super::hold::{Gesture, Hold, release_client, up_message, wait_until_read};
 use super::keys::{post_key_chord, post_text};
 use super::owner::{Owner, Owners};
 use super::pace::{Read, let_it_read};
-use super::parts::{Edges, Part, is_double, may_land, while_ready};
+use super::parts::{Edges, Part, is_double, while_ready};
 use super::reach::{
     Spot, contains, enabled, hit, is_hidden, leave_user_focus, on_display_of, own_control,
     process_of, shows, still_held, still_in, still_ready, window_over,
@@ -80,14 +80,13 @@ pub(super) fn send(
 pub(super) const ROOM: Duration = Duration::from_secs(2);
 
 /// For what ends a press, which must not get lost: post again while the app has too many
-/// messages to read. A window that has gone holds nothing, nor does one that got its number.
+/// messages to read. `to` is who got the press, read before it went out. A window that has gone
+/// holds nothing, nor does one that got its number. Whether it went out.
 pub(super) fn post_when_room(
-    hwnd: HWND,
-    (msg, wparam, lparam): (u32, WPARAM, LPARAM),
-) -> Result<(), WindowError> {
-    let owner = Owner::of(hwnd);
-    let still = || owner.is_some_and(Owner::still);
-    post_by(hwnd, (msg, wparam, lparam), Instant::now() + ROOM, still).map(drop)
+    to: Owner,
+    message: (u32, WPARAM, LPARAM),
+) -> Result<bool, WindowError> {
+    post_by(to.window(), message, Instant::now() + ROOM, || to.still())
 }
 
 /// As `post_when_room`, but try no later than `by`, and only while the handle is `still` the
@@ -358,7 +357,7 @@ fn begin_press(
         },
         (Part::ScrollBar { vertical }, MouseButton::Left) => {
             go()?;
-            press_scroll_bar(aim.began, hwnd, vertical, x, y)?
+            press_scroll_bar(aim.began, owners.held(), vertical, x, y)?
         }
         (Part::Outside, _) => return Err(WindowError::MovedAway(raw)),
         _ => return Err(WindowError::NeedsRealInput),
@@ -369,49 +368,6 @@ fn begin_press(
     pressed.retain(|window, _| live(*window).is_ok());
     pressed.insert(raw, (hwnd as usize, part));
     Ok(())
-}
-
-/// `gate` is asked with the app of the window when the turn of the move comes, so a cancelled
-/// press or a Takeover either comes after its start or stops it.
-fn drag_frame(
-    began: &Began,
-    hold: Hold,
-    x: i32,
-    y: i32,
-    gate: Gate<'_>,
-) -> Result<(), WindowError> {
-    let Hold::Frame {
-        window,
-        edges,
-        from,
-        display,
-        area,
-        least,
-        at,
-        moved,
-    } = hold
-    else {
-        return Ok(());
-    };
-    // The app may have put its window elsewhere since the press, and a click leaves it there.
-    if !moved && (x, y) == at {
-        return Ok(());
-    }
-    let hwnd = window as HWND;
-    // The display may have changed its size or place during the drag.
-    if display_of(hwnd)? != display {
-        return Err(WindowError::MovedAway(window as u64));
-    }
-    let to = if (x, y) == at {
-        from
-    } else {
-        edges
-            .apply(from, (x - at.0, y - at.1), least, area, display)
-            .ok_or(WindowError::TooLarge(window as u64))?
-    };
-    let allowed = move |now| may_land(from, now, area, display);
-    let may_start = || gate(process_of(hwnd));
-    drag_to(began, hwnd, (from, to), may_start, allowed)
 }
 
 /// What `gesture` holds on `raw`, if it may still take input. Otherwise the press ends here.
@@ -470,11 +426,11 @@ pub(super) fn move_to(
             })
         }
         Some(hold @ Hold::Frame { .. }) => {
-            let gate: Gate<'_> = &|app| {
-                gate(app)?;
-                gesture.while_held(|| Ok(()))
-            };
-            drag_frame(began, hold, x, y, gate)
+            let owners = gesture.owners().ok_or(WindowError::MovedAway(raw))?;
+            let held = (hold, owners);
+            drag_frame(began, raw, held, (x, y), gate, move |begin| {
+                gesture.while_held(begin)
+            })
         }
         Some(hold @ Hold::Thumb { .. }) => {
             gesture.while_held(|| drag_thumb(began, hold, (x, y), SB_THUMBTRACK))
@@ -568,55 +524,62 @@ pub(super) fn release(
         }
         _ => false,
     };
-    // Takeover may have ended the press since. What the press held goes with it. A release that
-    // has to wait asks again, since the press can no longer be ended then.
-    let gate: Gate<'_> = &|app| {
-        gate(app)?;
-        gesture.release_goes_on()
-    };
+    // Takeover may have ended the press since. What the press held goes with it.
     let released = gesture.end(began, |held| {
-        let_up(began, raw, held, ((x, y), button, still_on), gate)
+        let_up(
+            began,
+            (raw, gesture),
+            held,
+            ((x, y), button, still_on),
+            gate,
+        )
     });
     released.and(up)
 }
 
 /// Release what a press held, and wait until the app has read it. `gate` is asked before what
-/// may only start after a wait.
+/// may only start after a wait. The press can no longer be ended then, but still cancelled.
 pub(super) fn let_up(
     began: &Began,
-    raw: u64,
-    held: Option<Hold>,
+    (raw, gesture): (u64, Gesture),
+    held: Option<(Hold, Owners)>,
     ((x, y), button, still_on): ((i32, i32), MouseButton, bool),
     gate: Gate<'_>,
 ) -> Result<(), WindowError> {
-    match held {
-        Some(Hold::Client { window, .. }) => {
+    let Some((hold, owners)) = held else {
+        return Ok(());
+    };
+    match hold {
+        Hold::Client { window, .. } => {
             let hwnd = window as HWND;
             let at = client_lparam(hwnd, x, y)?;
             release_client(began, raw, hwnd, up_message(button), at)
         }
-        Some(Hold::Command { window, part, .. }) if still_on => {
+        Hold::Command { window, part, .. } if still_on => {
             command(began, window as HWND, part)?;
             wait_until_read(raw, window as HWND, Instant::now() + ROOM);
             Ok(())
         }
-        Some(
-            hold @ Hold::Thumb {
-                window, vertical, ..
-            },
-        ) => {
+        Hold::Thumb {
+            window, vertical, ..
+        } => {
             drag_thumb(began, hold, (x, y), SB_THUMBPOSITION)?;
+            if !owners.hold() {
+                return Err(WindowError::MovedAway(raw));
+            }
             scroll_message(began, window as HWND, vertical, SB_ENDSCROLL, 0)?;
             wait_until_read(raw, window as HWND, Instant::now() + ROOM);
             Ok(())
         }
-        Some(hold @ Hold::Frame { .. }) => drag_frame(began, hold, x, y, gate),
+        Hold::Frame { .. } => drag_frame(began, raw, (hold, owners), (x, y), gate, move |begin| {
+            gesture.while_releasing(begin)
+        }),
         // What the press did may still be unread.
-        Some(Hold::Done { window }) => {
+        Hold::Done { window } => {
             wait_until_read(raw, window as HWND, Instant::now() + ROOM);
             Ok(())
         }
-        Some(Hold::Command { .. }) | None => Ok(()),
+        Hold::Command { .. } => Ok(()),
     }
 }
 

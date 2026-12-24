@@ -1,32 +1,45 @@
 //! Keys and text for one of two fields of an app whose focus moves meanwhile.
 use super::super::Press;
 use super::super::attach::tests::{front_window, with_front};
+use super::super::frame::bounds_of;
 use super::super::held_in::held_in;
 use super::super::hold::{
     Gesture, Hold,
     tests::{holding, own_window_in, read_next},
 };
 use super::super::key_state_tests::in_some_try;
+use super::super::reach::{window_at, window_over};
 use super::super::win_impl::{FRESH, click_control, move_to, scroll};
 use super::*;
-use crate::win::windows::{MouseButton, pack_point_lparam};
+use crate::win::windows::{MouseButton, pack_point_lparam, read_class_name};
+use cover::{is_covered, uncover};
 use parking_lot::Mutex;
 use std::cell::Cell;
-use std::ptr::null_mut;
+use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicUsize, Ordering};
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, POINT, WPARAM};
 use windows_sys::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    DefWindowProcW, DestroyWindow, DispatchMessageW, GA_PARENT, GWL_STYLE, GWLP_HWNDPARENT,
-    GWLP_WNDPROC, HTCLOSE, HWND_MESSAGE, HWND_TOPMOST, ICON_BIG, InSendMessage, IsWindowVisible,
-    MSG, MoveWindow, PM_NOREMOVE, PM_REMOVE, PeekMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
-    SWP_NOACTIVATE, SendMessageW, SetParent, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
-    ShowWindow, WM_LBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
-    WM_SETFOCUS, WM_SETICON, WM_SYSCOMMAND, WS_CHILD, WS_POPUP, WS_VISIBLE, WindowFromPoint,
+    CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GA_PARENT, GWL_STYLE,
+    GWLP_HWNDPARENT, GWLP_WNDPROC, HTCLOSE, HWND_MESSAGE, HWND_TOPMOST, ICON_BIG, InSendMessage,
+    IsWindowVisible, MSG, MoveWindow, PM_NOREMOVE, PM_REMOVE, PeekMessageW, SW_HIDE,
+    SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOMOVE, SWP_NOSIZE, SWP_SHOWWINDOW, SendMessageW,
+    SetParent, SetWindowLongPtrW, SetWindowLongW, SetWindowPos, ShowWindow, WM_KEYDOWN,
+    WM_LBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST, WM_SETFOCUS,
+    WM_SETICON, WM_SYSCOMMAND, WS_CHILD, WS_POPUP, WS_VISIBLE, WindowFromPoint,
 };
 
 type Fields = [HWND; 2];
+
+/// The window of the app, and its first field, which the input is for. A test must not look for
+/// the field at its point: Windows keeps some windows above every other one, and a CI runner may
+/// show such a window there.
+#[derive(Clone, Copy)]
+struct To {
+    raw: u64,
+    field: u64,
+}
 
 const AT: (i32, i32) = (500, 300);
 /// A point in the first field.
@@ -42,13 +55,16 @@ struct Outcome {
     arrived: usize,
     /// How much of it arrived after the first field was disabled or left the window.
     late: usize,
+    /// What the desktop showed at first, to tell why a test failed.
+    #[expect(dead_code, reason = "read in the messages of failed tests")]
+    scene: String,
 }
 
 /// Input for the first of two fields of an app, which runs `asked` when the gate is asked for
 /// the time it tells, and `read` to read one message. The app has a thread of its own, since a
 /// thread that got the front from a window of another test would keep it for the next try.
 fn input_to_fields(
-    input: impl FnOnce(u64, Gate<'_>) -> Result<(), WindowError> + Send + 'static,
+    input: impl FnOnce(To, Gate<'_>) -> Result<(), WindowError> + Send + 'static,
     asked: impl Fn(Fields, usize) + Send,
     read: impl Fn(Fields) -> Option<u32> + Send,
 ) -> Outcome {
@@ -57,7 +73,7 @@ fn input_to_fields(
 
 /// The same for an app that first runs `starts`.
 fn input_to_app(
-    input: impl FnOnce(u64, Gate<'_>) -> Result<(), WindowError> + Send + 'static,
+    input: impl FnOnce(To, Gate<'_>) -> Result<(), WindowError> + Send + 'static,
     starts: impl Fn(Fields) + Send,
     asked: impl Fn(Fields, usize) + Send,
     read: impl Fn(Fields) -> Option<u32> + Send,
@@ -74,83 +90,133 @@ fn input_to_app(
     outcome.unwrap()
 }
 
-/// What the field names the part of it at `IN_FIRST`, and what it is in.
-fn place_of(field: HWND) -> (LRESULT, HWND) {
-    // SAFETY: the window belongs to this thread.
-    let part = unsafe {
-        SendMessageW(
-            field,
-            WM_NCHITTEST,
-            0,
-            pack_point_lparam(IN_FIRST.0, IN_FIRST.1),
-        )
-    };
-    // SAFETY: as above.
-    (part, unsafe { GetAncestor(field, GA_PARENT) })
+/// How the field takes the pointer at `IN_FIRST`: the part it names there, what it is in, and the
+/// top-level window over it.
+#[derive(Clone, Copy)]
+struct Place {
+    part: LRESULT,
+    parent: HWND,
+    over: HWND,
 }
 
-/// Whether the field still takes input at `IN_FIRST`, and as the same part of the same control.
-fn takes_input(field: HWND, place: (LRESULT, HWND)) -> bool {
-    let (x, y) = IN_FIRST;
-    // SAFETY: reads the state and place of window handles.
-    let there = unsafe { IsWindowEnabled(field) != 0 && WindowFromPoint(POINT { x, y }) == field };
-    there && place_of(field) == place
+impl Place {
+    fn of(field: HWND) -> Self {
+        let at = pack_point_lparam(IN_FIRST.0, IN_FIRST.1);
+        // SAFETY: the window belongs to this thread.
+        unsafe {
+            Self {
+                part: SendMessageW(field, WM_NCHITTEST, 0, at),
+                parent: GetAncestor(field, GA_PARENT),
+                over: window_over(IN_FIRST),
+            }
+        }
+    }
+
+    /// Whether the field still takes input there, as the same part of the same control, and
+    /// nothing has come over it.
+    fn still(self, top: HWND, field: HWND) -> bool {
+        // SAFETY: reads the state of window handles.
+        let shows = unsafe { IsWindowVisible(field) != 0 && IsWindowEnabled(field) != 0 };
+        let now = Self::of(field);
+        shows
+            && window_at(top, IN_FIRST.0, IN_FIRST.1) == field
+            && (now.part, now.parent) == (self.part, self.parent)
+            && (now.over == self.over || now.over == top)
+    }
 }
 
 type Procedure = unsafe extern "system" fn(HWND, u32, WPARAM, LPARAM) -> LRESULT;
 
-/// The field draws a close button.
-unsafe extern "system" fn close_button(
-    hwnd: HWND,
-    msg: u32,
-    wparam: WPARAM,
-    lparam: LPARAM,
-) -> LRESULT {
-    if msg == WM_NCHITTEST {
-        return isize::try_from(HTCLOSE).unwrap_or(0);
-    }
-    // SAFETY: passes on what Windows sent.
-    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+/// A control of the calling thread that takes the pointer, inside `parent` or on the desktop.
+fn control(style: u32, parent: HWND, (x, y): (i32, i32), (width, height): (i32, i32)) -> HWND {
+    let class: Vec<u16> = "STATIC\0".encode_utf16().collect();
+    let style = style | SS_NOTIFY;
+    // SAFETY: the class name is nul-terminated and outlives the call.
+    let hwnd = unsafe {
+        CreateWindowExW(
+            0,
+            class.as_ptr(),
+            null(),
+            style,
+            x,
+            y,
+            width,
+            height,
+            parent,
+            null_mut(),
+            null_mut(),
+            null(),
+        )
+    };
+    assert!(!hwnd.is_null());
+    hwnd
 }
 
-/// Put a window of the calling thread at `AT`, over whatever else the desktop shows there, as a
-/// console window may.
+/// A hidden window at `AT`.
+fn window_there() -> HWND {
+    control(WS_POPUP, null_mut(), AT, (50, 50))
+}
+
+/// Show a window of the calling thread over whatever else the desktop shows there, as a console
+/// window may.
 fn over_all(hwnd: HWND) {
-    // SAFETY: moves the window of a test.
-    unsafe { SetWindowPos(hwnd, HWND_TOPMOST, AT.0, AT.1, 50, 50, SWP_NOACTIVATE) };
+    let flags = SWP_NOACTIVATE | SWP_NOMOVE | SWP_NOSIZE | SWP_SHOWWINDOW;
+    // SAFETY: shows the window of a test.
+    unsafe { SetWindowPos(hwnd, HWND_TOPMOST, 0, 0, 0, 0, flags) };
+}
+
+/// What the desktop shows at `IN_FIRST`, and where the test has its windows.
+fn scene(windows: &[(&str, HWND)]) -> String {
+    // SAFETY: takes any point.
+    let at_point = unsafe {
+        WindowFromPoint(POINT {
+            x: IN_FIRST.0,
+            y: IN_FIRST.1,
+        })
+    };
+    let tell = |(name, hwnd): &(&str, HWND)| {
+        let (class, process) = (read_class_name(*hwnd), process_of(*hwnd));
+        format!(
+            "{name}: {hwnd:?} {class} of {process} at {:?}",
+            bounds_of(*hwnd)
+        )
+    };
+    let all = [
+        ("at the point", at_point),
+        ("over it", window_over(IN_FIRST)),
+    ];
+    let all: Vec<_> = all.iter().chain(windows).map(tell).collect();
+    all.join("; ")
 }
 
 fn run_app(
-    input: impl FnOnce(u64, Gate<'_>) -> Result<(), WindowError> + Send + 'static,
+    input: impl FnOnce(To, Gate<'_>) -> Result<(), WindowError> + Send + 'static,
     starts: impl Fn(Fields),
     asked: impl Fn(Fields, usize),
     read: impl Fn(Fields) -> Option<u32>,
 ) -> Outcome {
-    let top = front_window();
-    let fields = [front_window(), front_window()];
-    // SAFETY: the windows belong to this thread.
-    unsafe {
-        // One field beside the other.
-        over_all(top);
-        for (x, field) in [0, 25].into_iter().zip(fields) {
-            SetWindowLongW(field, GWL_STYLE, (WS_CHILD | SS_NOTIFY).cast_signed());
-            SetParent(field, top);
-            MoveWindow(field, x, 0, 25, 50, 0);
-            ShowWindow(field, SW_SHOWNOACTIVATE);
-        }
-        ShowWindow(top, SW_SHOWNOACTIVATE);
-        SetFocus(fields[0]);
-    }
+    let top = window_there();
+    // One field beside the other.
+    let field = |x| control(WS_CHILD | WS_VISIBLE, top, (x, 0), (25, 50));
+    let fields = [field(0), field(25)];
+    over_all(top);
+    // SAFETY: the window belongs to this thread.
+    unsafe { SetFocus(fields[0]) };
     starts(fields);
-    let part = place_of(fields[0]);
-    let (raw, (ask, asks), (answer, answered)) = (top as u64, channel(), channel());
+    let place = Place::of(fields[0]);
+    let scene = scene(&[("top", top), ("field", fields[0])]);
+    let to = To {
+        raw: top as u64,
+        field: fields[0] as u64,
+    };
+    let ((ask, asks), (answer, answered)) = (channel(), channel());
     let sending = std::thread::spawn(move || {
         let gate = |_| {
             ask.send(()).unwrap();
             answered.recv_timeout(ACT_TIMEOUT).unwrap();
             Ok(())
         };
-        input(raw, &gate)
+        input(to, &gate)
     });
     let (mut gates, mut arrived, mut changed_at) = (0, 0, None);
     let is_input = |message| {
@@ -168,7 +234,7 @@ fn run_app(
         if asks.try_recv().is_ok() {
             gates += 1;
             asked(fields, gates);
-            if !takes_input(fields[0], part) {
+            if !place.still(top, fields[0]) {
                 changed_at.get_or_insert(arrived);
             }
             answer.send(()).unwrap();
@@ -180,13 +246,15 @@ fn run_app(
     while let Some(message) = read_next() {
         arrived += usize::from(is_input(Some(message)));
     }
-    // SAFETY: as above.
+    uncover();
+    // SAFETY: the window belongs to this thread.
     unsafe { DestroyWindow(top) };
     Outcome {
         sent,
         gates,
         arrived,
         late: changed_at.map_or(0, |before| arrived - before),
+        scene,
     }
 }
 
@@ -202,8 +270,8 @@ const fn moved(outcome: &Outcome) -> bool {
     matches!(outcome.sent, Err(WindowError::FocusMoved(_)))
 }
 
-fn type_ab(raw: u64, gate: Gate<'_>) -> Result<(), WindowError> {
-    post_text(&Began::default(), raw, "ab", gate)
+fn type_ab(to: To, gate: Gate<'_>) -> Result<(), WindowError> {
+    post_text(&Began::default(), to.raw, "ab", gate)
 }
 
 /// Give the second field the focus.
@@ -278,7 +346,8 @@ fn both_halves_of_a_character_go_to_one_field() {
                 Some(msg.message)
             }
         };
-        let input = |raw, gate: Gate<'_>| post_text(&Began::default(), raw, "\u{1F600}b", gate);
+        let input =
+            |to: To, gate: Gate<'_>| post_text(&Began::default(), to.raw, "\u{1F600}b", gate);
         let outcome = input_to_fields(input, |_, _| (), read);
         let expected = [(true, 0xD83D), (true, 0xDE00), (false, 0x62)];
         let got = got.into_inner();
@@ -291,7 +360,8 @@ fn text_stops_when_its_field_goes_before_reading_it() {
     // Also when it goes with the last character.
     for text in ["ab", "a"] {
         in_some_try(|| {
-            let input = move |raw, gate: Gate<'_>| post_text(&Began::default(), raw, text, gate);
+            let input =
+                move |to: To, gate: Gate<'_>| post_text(&Began::default(), to.raw, text, gate);
             let read = |fields: Fields| {
                 // SAFETY: `msg` is valid writable memory, and the windows belong to this thread.
                 unsafe {
@@ -314,12 +384,12 @@ fn text_stops_when_its_field_goes_before_reading_it() {
 #[test]
 fn a_key_does_not_go_to_a_field_that_lost_the_focus() {
     const LAST: usize = 8;
-    let key = |raw, gate: Gate<'_>| {
+    let key = |to: To, gate: Gate<'_>| {
         let chord = KeyChord {
             modifiers: Vec::new(),
             key: 0x41,
         };
-        post_key_chord(&Began::default(), raw, &chord, gate)
+        post_key_chord(&Began::default(), to.raw, &chord, gate)
     };
     // The focus moves at each time the gate is asked. The last round has none left, so the key
     // arrives.
@@ -343,12 +413,12 @@ fn a_key_does_not_go_to_a_field_that_lost_the_focus() {
 
 #[test]
 fn a_shortcut_goes_no_further_in_an_app_that_may_not_have_read_it() {
-    let shortcut = |raw, gate: Gate<'_>| {
+    let shortcut = |to: To, gate: Gate<'_>| {
         let chord = KeyChord {
             modifiers: vec![VK_CONTROL],
             key: 0x5A,
         };
-        post_key_chord(&Began::default(), raw, &chord, gate)
+        post_key_chord(&Began::default(), to.raw, &chord, gate)
     };
     in_some_try(|| {
         // Whether the app takes marks is asked right after the first gate.
@@ -366,7 +436,7 @@ fn a_shortcut_goes_no_further_in_an_app_that_may_not_have_read_it() {
 
 /// What an app does to its field.
 type Change = fn(HWND);
-type Input = fn(u64, Gate<'_>) -> Result<(), WindowError>;
+type Input = fn(To, Gate<'_>) -> Result<(), WindowError>;
 
 /// Let `change` happen to the first field at each call of the gate in turn. Nothing may reach
 /// the app after it.
@@ -417,38 +487,13 @@ fn moves_aside(field: HWND) {
     unsafe { MoveWindow(field, 25, 0, 25, 50, 0) };
 }
 
-fn is_covered(_: HWND) {
-    let cover = front_window();
-    // SAFETY: the new window belongs to this thread.
-    unsafe {
-        over_all(cover);
-        ShowWindow(cover, SW_SHOWNOACTIVATE);
-    }
-}
-
-/// The control that shows at `IN_FIRST`.
-fn at_point() -> u64 {
-    let (x, y) = IN_FIRST;
-    // SAFETY: takes any point.
-    unsafe { WindowFromPoint(POINT { x, y }) as u64 }
-}
-
-fn click_first(raw: u64, gate: Gate<'_>) -> Result<(), WindowError> {
+fn click_first(to: To, gate: Gate<'_>) -> Result<(), WindowError> {
     let start = |_| gate(0).is_ok();
-    click_control(
-        raw,
-        (at_point(), false),
-        IN_FIRST,
-        &start,
-        &Began::default(),
-    )
+    let control = (to.field, false);
+    click_control(to.raw, control, IN_FIRST, &start, &Began::default())
 }
 
 fn no_start(_: Fields) {}
-
-fn draws_close_button(fields: Fields) {
-    runs(fields, close_button);
-}
 
 fn runs([field, _]: Fields, procedure: Procedure) {
     // SAFETY: the window belongs to this thread, and the procedure fits it.
@@ -459,12 +504,12 @@ fn runs([field, _]: Fields, procedure: Procedure) {
 fn nothing_reaches_a_control_that_stopped_taking_input_while_the_gate_was_asked() {
     let keys: [(&str, Input); 2] = [
         ("text", type_ab),
-        ("key", |raw, gate| {
+        ("key", |to, gate| {
             let chord = KeyChord {
                 modifiers: Vec::new(),
                 key: 0x41,
             };
-            post_key_chord(&Began::default(), raw, &chord, gate)
+            post_key_chord(&Began::default(), to.raw, &chord, gate)
         }),
     ];
     for (name, input) in keys {
@@ -479,11 +524,11 @@ fn nothing_reaches_a_control_that_left_the_point_while_the_gate_was_asked() {
     // The wheel and the pointer also pass over a control that is disabled.
     let pointer: [(&str, Input); 3] = [
         ("click", click_first),
-        ("hover", |raw, gate| {
-            move_to(&Began::default(), raw, None, IN_FIRST, gate)
+        ("hover", |to, gate| {
+            move_to(&Began::default(), to.raw, None, IN_FIRST, gate)
         }),
-        ("wheel", |raw, gate| {
-            scroll(&Began::default(), raw, IN_FIRST, (0.0, 1.0), None, gate)
+        ("wheel", |to, gate| {
+            scroll(&Began::default(), to.raw, IN_FIRST, (0.0, 1.0), None, gate)
         }),
     ];
     for (name, input) in pointer {
@@ -495,126 +540,6 @@ fn nothing_reaches_a_control_that_left_the_point_while_the_gate_was_asked() {
             nothing_arrives_after(&format!("{name} {how}"), input, no_start, change);
         }
     }
-}
-
-#[test]
-fn a_window_button_does_nothing_once_the_pointer_is_not_on_it() {
-    let changes: [(&str, Change); 4] = [
-        ("covered", is_covered),
-        ("leaves", leaves),
-        ("hides", hides),
-        ("moves", moves_aside),
-    ];
-    for (how, change) in changes {
-        nothing_arrives_after(how, click_first, draws_close_button, change);
-    }
-}
-
-#[test]
-fn a_window_button_that_became_something_else_does_nothing() {
-    // The first call comes before the press knows what it is on. The fifth is the last before
-    // the command, and takes too long for the answer before it to hold.
-    for changes_at in 2..=5 {
-        in_some_try(|| {
-            let asked = |[field, _]: Fields, nth| {
-                if nth == changes_at {
-                    if nth == 5 {
-                        std::thread::sleep(FRESH);
-                    }
-                    // SAFETY: the window belongs to this thread, and the procedure fits it.
-                    unsafe {
-                        let plain = DefWindowProcW as *const () as isize;
-                        SetWindowLongPtrW(field, GWLP_WNDPROC, plain)
-                    };
-                }
-            };
-            let outcome = input_to_app(click_first, draws_close_button, asked, |_| read_next());
-            right(&outcome, |o| {
-                o.gates >= changes_at && o.sent.is_err() && o.arrived == 0
-            })
-            .map_err(|o| format!("gate {changes_at}: {o}"))
-        });
-    }
-}
-
-#[test]
-fn a_window_button_does_nothing_once_the_user_took_over_during_an_answer() {
-    /// How often another thread asked what is under the pointer, and when the user takes over.
-    static ASKED: AtomicUsize = AtomicUsize::new(0);
-    static TAKEN_AT: AtomicUsize = AtomicUsize::new(0);
-    unsafe extern "system" fn counts(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        // SAFETY: argument-free query.
-        if msg == WM_NCHITTEST && unsafe { InSendMessage() } != 0 {
-            ASKED.fetch_add(1, Ordering::SeqCst);
-        }
-        // SAFETY: passes on what Windows sent.
-        unsafe { close_button(hwnd, msg, wparam, lparam) }
-    }
-    let click = |raw, gate: Gate<'_>| {
-        click_first(raw, &|app| {
-            gate(app)?;
-            if ASKED.load(Ordering::SeqCst) >= TAKEN_AT.load(Ordering::SeqCst) {
-                return Err(WindowError::Unresponsive(raw));
-            }
-            Ok(())
-        })
-    };
-    let run = |taken_at| {
-        ASKED.store(0, Ordering::SeqCst);
-        TAKEN_AT.store(taken_at, Ordering::SeqCst);
-        input_to_app(
-            click,
-            |fields| runs(fields, counts),
-            |_, _| (),
-            |_| read_next(),
-        )
-    };
-    in_some_try(|| {
-        let outcome = run(usize::MAX);
-        right(&outcome, |o| o.sent.is_ok() && o.arrived == 1)
-    });
-    let answers = ASKED.load(Ordering::SeqCst);
-    assert!(answers > 1);
-    for taken_at in 1..=answers {
-        in_some_try(|| {
-            right(&run(taken_at), |o| o.sent.is_err() && o.arrived == 0)
-                .map_err(|o| format!("answer {taken_at} of {answers}: {o}"))
-        });
-    }
-}
-
-#[test]
-fn a_window_button_that_moves_during_its_answer_is_not_pressed() {
-    unsafe extern "system" fn moves(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        // SAFETY: argument-free query.
-        if msg == WM_NCHITTEST && unsafe { InSendMessage() } != 0 {
-            // SAFETY: the window belongs to this thread. It still covers the point.
-            unsafe { MoveWindow(hwnd, 2, 0, 25, 50, 0) };
-        }
-        // SAFETY: passes on what Windows sent.
-        unsafe { close_button(hwnd, msg, wparam, lparam) }
-    }
-    in_some_try(|| {
-        let outcome = input_to_app(
-            click_first,
-            |fields| runs(fields, moves),
-            |_, _| (),
-            |_| read_next(),
-        );
-        right(&outcome, |o| {
-            matches!(o.sent, Err(WindowError::MovedAway(_))) && o.arrived == 0
-        })
-    });
 }
 
 #[test]
@@ -648,7 +573,7 @@ fn the_wheel_tells_of_no_button_held_on_a_window_that_left_the_display() {
     ] {
         in_some_try(|| {
             let outcome = input_to_app(
-                move |raw, gate| {
+                move |To { raw, .. }, gate| {
                     let other = front_window();
                     // SAFETY: the window belongs to this thread, below the point.
                     unsafe {
@@ -743,17 +668,12 @@ fn nests([field, outer]: Fields) {
 
 #[test]
 fn a_click_for_a_control_does_not_reach_one_that_left_it() {
-    let click_outer: Input = |raw, gate| {
+    let click_outer: Input = |to, gate| {
         // SAFETY: reads the relation of window handles.
-        let outer = unsafe { GetAncestor(at_point() as HWND, GA_PARENT) };
+        let outer = unsafe { GetAncestor(to.field as HWND, GA_PARENT) };
         let start = |_| gate(0).is_ok();
-        click_control(
-            raw,
-            (outer as u64, false),
-            IN_FIRST,
-            &start,
-            &Began::default(),
-        )
+        let control = (outer as u64, false);
+        click_control(to.raw, control, IN_FIRST, &start, &Began::default())
     };
     // The field stays at the point.
     let parts: Change = |field| {
@@ -782,5 +702,7 @@ fn a_click_that_closes_its_control_has_arrived() {
 }
 
 mod began_tests;
+mod button_tests;
+mod cover;
 mod held_tests;
 mod text_tests;

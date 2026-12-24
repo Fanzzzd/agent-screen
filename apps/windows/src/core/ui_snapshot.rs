@@ -150,6 +150,7 @@ impl WindowsCore {
         }
         self.apply_queue_takeover(display_id, active);
         if active {
+            self.stop_moves(display_id);
             self.drop_press(display_id);
         }
         Ok(active)
@@ -169,6 +170,7 @@ impl WindowsCore {
         let mut revision = self.placement.write();
         *revision = revision.wrapping_add(1);
         // Windows leave the display next.
+        self.stop_moves(display_id);
         self.drop_press(display_id);
         self.settle_releases();
         let managed = self.display_for_transfer(display_id)?;

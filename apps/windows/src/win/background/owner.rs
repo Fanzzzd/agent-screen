@@ -1,6 +1,6 @@
 //! Whose window a handle was when a press chose it. Windows may give the number of a window that
 //! went to a new one, of the same app or another, which must not get what ends the press.
-use super::reach::process_of;
+use super::reach::{process_of, still_in};
 use crate::win::windows::{WindowError, read_class_name};
 use windows_sys::Win32::Foundation::HWND;
 use windows_sys::Win32::UI::WindowsAndMessaging::{GA_ROOT, GetAncestor, GetWindowThreadProcessId};
@@ -19,6 +19,8 @@ impl Owner {
         let mut process = 0;
         // SAFETY: `process` is valid writable memory, and any handle may be asked about.
         let thread = unsafe { GetWindowThreadProcessId(hwnd, &raw mut process) };
+        #[cfg(test)]
+        let thread = tests::seen_thread(hwnd, thread);
         (thread != 0).then_some(Self {
             window: hwnd as usize,
             process,
@@ -29,6 +31,10 @@ impl Owner {
     /// Whether the handle still stands for this window.
     pub(super) fn still(self) -> bool {
         Self::of(self.window as HWND) == Some(self)
+    }
+
+    pub(super) const fn window(self) -> HWND {
+        self.window as HWND
     }
 }
 
@@ -73,8 +79,21 @@ impl Owners {
             || read_class_name(root) == "Message"
     }
 
+    /// Refuse to move the held window once either handle stands for another window, or once it
+    /// is in none that its app shows beside `raw`.
+    pub(super) fn may_move(self, raw: u64) -> Result<(), WindowError> {
+        self.check(raw)?;
+        // SAFETY: reads the relation of window handles.
+        let root = unsafe { GetAncestor(self.window(), GA_ROOT) };
+        still_in(raw, root, self.window())
+    }
+
     pub(super) const fn window(self) -> HWND {
-        self.held.window as HWND
+        self.held.window()
+    }
+
+    pub(super) const fn held(self) -> Owner {
+        self.held
     }
 }
 
@@ -82,6 +101,31 @@ impl Owners {
 pub(super) mod tests {
     use super::super::hold::tests::own_window;
     use super::*;
+    use parking_lot::Mutex;
+
+    /// The windows that went, whose handles Windows gave to others.
+    static REPLACED: Mutex<Vec<usize>> = Mutex::new(Vec::new());
+
+    /// The thread that `hwnd` seems to have.
+    pub(super) fn seen_thread(hwnd: HWND, thread: u32) -> u32 {
+        thread + u32::from(thread != 0 && REPLACED.lock().contains(&(hwnd as usize)))
+    }
+
+    /// While this lives, the handle stands for the window of another thread.
+    pub(in super::super) struct Replaced(usize);
+
+    impl Replaced {
+        pub(in super::super) fn new(hwnd: HWND) -> Self {
+            REPLACED.lock().push(hwnd as usize);
+            Self(hwnd as usize)
+        }
+    }
+
+    impl Drop for Replaced {
+        fn drop(&mut self) {
+            REPLACED.lock().retain(|window| *window != self.0);
+        }
+    }
 
     /// The owners of a press on `raw` that holds `hwnd`.
     pub(in super::super) fn owners(raw: HWND, hwnd: HWND) -> Owners {

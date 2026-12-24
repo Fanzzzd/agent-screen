@@ -10,7 +10,7 @@ use std::sync::mpsc::TryRecvError;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::{KEYEVENTF_KEYUP, keybd_event};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DestroyWindow, GWL_STYLE, MoveWindow, SW_SHOW, SetForegroundWindow, SetParent, SetWindowLongW,
-    ShowWindow, WS_CHILD,
+    ShowWindow, WM_KEYDOWN, WS_CHILD,
 };
 
 /// Go from `users`, a window of this thread, to `target` of another thread until `seen`.

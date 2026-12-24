@@ -5,6 +5,7 @@ use crate::win::delivery::Began;
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, VecDeque};
 use std::sync::mpsc::{Receiver, channel};
+use std::sync::{Arc, Weak};
 use std::time::Duration;
 
 type Move = Box<dyn FnOnce() + Send>;
@@ -51,33 +52,124 @@ pub(in crate::win) fn move_in_order(
     }
 }
 
-/// As [`move_in_order`], for a move that only its caller may let start. The caller runs
-/// `may_start` when the turn of the move has come, right before `step`. The move never starts
-/// when that refuses, or when the caller stopped waiting before the turn came. `began` tells
-/// whether it started, after which it may end late.
+/// Whether a move that waits may still start. Whoever stops it and the thread that runs it
+/// decide under one lock, so it has either started before that or never does.
+#[derive(Default)]
+struct Permit(Mutex<Stage>);
+
+#[derive(Clone, Copy, Default, PartialEq, Eq)]
+enum Stage {
+    #[default]
+    Waits,
+    Started,
+    Stopped,
+}
+
+/// The permits of the moves under way, by the window that their input goes to.
+static PERMITS: Mutex<Vec<(u64, Weak<Permit>)>> = Mutex::new(Vec::new());
+
+/// Tells that the move starts now. Whatever ends its permission must wait for this to return.
+pub(in crate::win) type Begin<'a> = &'a mut dyn FnMut() -> Result<(), WindowError>;
+
+impl Permit {
+    fn of(input_to: u64) -> Arc<Self> {
+        let permit = Arc::new(Self::default());
+        let mut permits = PERMITS.lock();
+        permits.retain(|(_, permit)| permit.strong_count() > 0);
+        permits.push((input_to, Arc::downgrade(&permit)));
+        permit
+    }
+
+    fn stop(&self) {
+        let mut stage = self.0.lock();
+        if *stage == Stage::Waits {
+            *stage = Stage::Stopped;
+        }
+    }
+
+    fn started(&self) -> bool {
+        *self.0.lock() == Stage::Started
+    }
+
+    /// Start the move of `raw_hwnd` for good, if `while_allowed` lets it.
+    fn start(
+        &self,
+        began: &Began,
+        raw_hwnd: u64,
+        while_allowed: impl FnOnce(Begin<'_>) -> Result<(), WindowError>,
+    ) -> Result<(), WindowError> {
+        let mut stage = self.0.lock();
+        if *stage == Stage::Waits {
+            while_allowed(&mut || {
+                began.post(raw_hwnd, || Ok(()))?;
+                *stage = Stage::Started;
+                Ok(())
+            })?;
+        }
+        (*stage == Stage::Started)
+            .then_some(())
+            .ok_or(WindowError::MovedAway(raw_hwnd))
+    }
+}
+
+/// Stop the moves for input to `raw_hwnd` that have yet to start. Once this returns, the others
+/// count as begun.
+pub(crate) fn stop_moves(raw_hwnd: u64) {
+    let permits: Vec<_> = PERMITS
+        .lock()
+        .iter()
+        .filter(|(window, _)| *window == raw_hwnd)
+        .filter_map(|(_, permit)| permit.upgrade())
+        .collect();
+    for permit in permits {
+        permit.stop();
+    }
+}
+
+/// As [`move_in_order`], for a move that has to be allowed until it starts. It is part of the
+/// input to the window `input_to`, and `raw_hwnd` is what it moves.
+///
+/// The caller runs `may_start` when the turn of the move has come. The thread that moves the
+/// window may get to run much later, so it runs `while_allowed` right before `step`. The move
+/// never starts when either refuses, after [`stop_moves`], or when the caller stopped waiting.
+/// `began` tells whether it started, after which it may end late.
 pub(in crate::win) fn move_if_allowed(
     began: &Began,
-    raw_hwnd: u64,
+    (input_to, raw_hwnd): (u64, u64),
     patience: Duration,
-    may_start: impl FnOnce() -> Result<(), WindowError>,
+    may_start: impl Fn() -> Result<(), WindowError>,
+    while_allowed: impl FnOnce(Begin<'_>) -> Result<(), WindowError> + Send + 'static,
     step: impl FnOnce() -> Result<(), WindowError> + Send + 'static,
 ) -> Result<(), WindowError> {
+    // There before `may_start` runs, so what ends the permission later finds it.
+    let permit = Permit::of(input_to);
     let (turn, comes) = channel();
     // Dropped when this returns, which takes the permission from a move that has yet to start.
     let (start, starts) = channel();
+    let (runs, begins) = (Arc::clone(&permit), began.clone());
     let done = queue(raw_hwnd, move || {
         if turn.send(()).is_err() || starts.recv().is_err() {
             return Err(WindowError::MovedAway(raw_hwnd));
         }
+        #[cfg(test)]
+        tests::wait_while_paused(raw_hwnd);
+        runs.start(&begins, raw_hwnd, while_allowed)?;
         step()
     });
     let late = |_| WindowError::Unresponsive(raw_hwnd);
     comes.recv_timeout(patience).map_err(late)?;
     may_start()?;
-    began.post(raw_hwnd, || {
-        start.send(()).map_err(|_| WindowError::MovedAway(raw_hwnd))
-    })?;
-    done.recv_timeout(patience).map_err(late)?
+    start
+        .send(())
+        .map_err(|_| WindowError::MovedAway(raw_hwnd))?;
+    let moved = done.recv_timeout(patience).map_err(late);
+    permit.stop();
+    let moved = moved.flatten();
+    if moved.is_err() && !permit.started() {
+        // Whoever stopped it says why.
+        may_start()?;
+    }
+    moved
 }
 
 fn run_moves(raw_hwnd: u64) {
@@ -95,14 +187,51 @@ fn run_moves(raw_hwnd: u64) {
 }
 
 #[cfg(test)]
-mod tests {
+pub(in crate::win) mod tests {
     use super::*;
-    use std::sync::Arc;
     use std::sync::atomic::{AtomicBool, Ordering};
     use std::sync::mpsc::Sender;
 
     const LONG: Duration = Duration::from_secs(10);
     const SHORT: Duration = Duration::from_millis(20);
+
+    /// The moves that wait between the word of their caller and their start, by window.
+    static PAUSED: Mutex<BTreeMap<u64, Pause>> = Mutex::new(BTreeMap::new());
+
+    /// Tells that the move waits, and when it goes on.
+    type Pause = (Sender<()>, Receiver<()>);
+
+    pub(super) fn wait_while_paused(window: u64) {
+        let paused = PAUSED.lock().remove(&window);
+        if let Some((there, goes_on)) = paused {
+            there.send(()).unwrap();
+            goes_on.recv().ok();
+        }
+    }
+
+    /// A move that Windows does not let run after its caller allowed it, until this drops.
+    pub(in crate::win) struct Paused {
+        there: Receiver<()>,
+        _go: Sender<()>,
+    }
+
+    impl Paused {
+        /// Wait until the caller of the move has allowed it.
+        pub(in crate::win) fn wait(&self) {
+            self.there.recv_timeout(LONG).unwrap();
+        }
+    }
+
+    /// Pause the next move of `window` that is allowed to start.
+    pub(in crate::win) fn pause_next(window: u64) -> Paused {
+        let ((at_it, there), (go, goes_on)) = (channel(), channel());
+        PAUSED.lock().insert(window, (at_it, goes_on));
+        Paused { there, _go: go }
+    }
+
+    fn anyway(begin: Begin<'_>) -> Result<(), WindowError> {
+        begin()
+    }
 
     /// A move that keeps the queue of `window` busy until the sender drops.
     fn occupy(window: u64) -> Sender<()> {
@@ -141,7 +270,7 @@ mod tests {
         let busy = occupy(window);
         let (began, (moved, step)) = (Began::default(), flag());
         let asks = || panic!("nobody waits for the turn any more");
-        let late = move_if_allowed(&began, window, SHORT, asks, step);
+        let late = move_if_allowed(&began, (window, window), SHORT, asks, anyway, step);
         assert!(matches!(late, Err(WindowError::Unresponsive(_))));
         assert!(!began.get(), "it never started");
         drop(busy);
@@ -163,7 +292,7 @@ mod tests {
                     }
                     Ok(())
                 };
-                move_if_allowed(&began, window, LONG, may_start, step)
+                move_if_allowed(&began, (window, window), LONG, may_start, anyway, step)
             });
             while MOVES.lock()[&window].is_empty() {
                 std::thread::yield_now();
@@ -186,9 +315,10 @@ mod tests {
         let (ended, ends) = channel();
         let late = move_if_allowed(
             &began,
-            window,
+            (window, window),
             Duration::from_millis(500),
             || Ok(()),
+            anyway,
             move || {
                 until.recv().ok();
                 ended.send(()).unwrap();
@@ -206,7 +336,103 @@ mod tests {
         let window = 0xA4;
         let (began, (moved, step)) = (Began::default(), flag());
         assert!(!is_moving(window));
-        move_if_allowed(&began, window, LONG, || Ok(()), step).unwrap();
+        move_if_allowed(&began, (window, window), LONG, || Ok(()), anyway, step).unwrap();
         assert!(began.get() && moved.load(Ordering::SeqCst));
+    }
+
+    /// Allow a move, run `meanwhile` before its thread gets to run again, and tell what came of
+    /// it: what its caller got, whether it began and whether anything moved.
+    fn paused(
+        window: u64,
+        patience: Duration,
+        may_start: impl Fn() -> Result<(), WindowError> + Sync,
+        while_allowed: impl FnOnce(Begin<'_>) -> Result<(), WindowError> + Send + 'static,
+        meanwhile: impl FnOnce(),
+    ) -> (Result<(), WindowError>, bool, bool) {
+        let (began, (moved, step)) = (Began::default(), flag());
+        let (input_to, pause) = (window + 0x100, pause_next(window));
+        let result = std::thread::scope(|scope| {
+            let moves = scope.spawn(|| {
+                let windows = (input_to, window);
+                move_if_allowed(&began, windows, patience, &may_start, while_allowed, step)
+            });
+            pause.wait();
+            assert!(!began.get(), "it was only allowed to start");
+            meanwhile();
+            if patience == SHORT {
+                while !moves.is_finished() {
+                    std::thread::yield_now();
+                }
+            }
+            drop(pause);
+            moves.join().unwrap()
+        });
+        all_done(window);
+        (result, began.get(), moved.load(Ordering::SeqCst))
+    }
+
+    #[test]
+    fn a_takeover_stops_a_move_that_was_allowed_but_has_yet_to_start() {
+        let window = 0xA5;
+        let taken_over = AtomicBool::new(false);
+        let may_start = || {
+            if taken_over.load(Ordering::SeqCst) {
+                return Err(WindowError::Refused("taken over".into()));
+            }
+            Ok(())
+        };
+        let takes_over = || {
+            taken_over.store(true, Ordering::SeqCst);
+            stop_moves(window + 0x100);
+        };
+        let (stopped, began, moved) = paused(window, LONG, may_start, anyway, takes_over);
+        assert!(matches!(stopped, Err(WindowError::Refused(_))));
+        assert!(!began && !moved);
+        // The user handed back at once, so the caller would allow it again.
+        let stops = || stop_moves(window + 0x100);
+        let (stopped, began, moved) = paused(window, LONG, || Ok(()), anyway, stops);
+        assert!(matches!(stopped, Err(WindowError::MovedAway(_))));
+        assert!(!began && !moved);
+        // Input to another window goes on.
+        let other = || stop_moves(window);
+        let (done, began, moved) = paused(window, LONG, || Ok(()), anyway, other);
+        assert!(done.is_ok() && began && moved);
+    }
+
+    #[test]
+    fn an_allowed_move_never_starts_once_its_caller_gave_up() {
+        let (late, began, moved) = paused(0xA6, SHORT, || Ok(()), anyway, || ());
+        assert!(matches!(late, Err(WindowError::Unresponsive(_))));
+        assert!(!began && !moved);
+    }
+
+    #[test]
+    fn what_ends_after_a_move_was_allowed_stops_it_right_before_its_start() {
+        let ended = Arc::new(AtomicBool::new(false));
+        let seen = Arc::clone(&ended);
+        let while_held = move |begin: Begin<'_>| {
+            if seen.load(Ordering::SeqCst) {
+                return Err(WindowError::MovedAway(1));
+            }
+            begin()
+        };
+        let ends = || ended.store(true, Ordering::SeqCst);
+        let (stopped, began, moved) = paused(0xA7, LONG, || Ok(()), while_held, ends);
+        assert!(matches!(stopped, Err(WindowError::MovedAway(1))));
+        assert!(!began && !moved);
+    }
+
+    #[test]
+    fn a_takeover_after_the_start_finds_the_move_begun() {
+        let window = 0xA8;
+        let began = Began::default();
+        let starts = began.clone();
+        let step = move || {
+            stop_moves(window);
+            assert!(starts.get());
+            Ok(())
+        };
+        move_if_allowed(&began, (window, window), LONG, || Ok(()), anyway, step).unwrap();
+        assert!(began.get());
     }
 }

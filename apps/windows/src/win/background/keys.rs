@@ -1,28 +1,27 @@
 //! Keys and text for the control with keyboard focus, and the focus itself.
 use super::attach::{ACT_TIMEOUT, Attached, act_attached, edit_key_state, is_down};
 use super::modifiers::{
-    Check, MODIFIERS, Modifiers, Said, Sent, Show, VK_CONTROL, VK_LMENU, VK_MENU, VK_RCONTROL,
-    VK_RMENU, show_held, while_in_background, with_modifiers, with_side,
+    MODIFIERS, Modifiers, Said, Sent, VK_CONTROL, VK_MENU, VK_RCONTROL, VK_RMENU, show_held,
+    while_in_background, with_modifiers,
 };
+use super::owner::Owner;
 use super::pace::{Read, let_it_read, marks_its_queue};
 use super::parts::{typed, while_ready};
 use super::reach::{
     in_front, input_of, leave_user_focus, own_control, process_of, still_beside, still_ready,
     thread_of,
 };
-use super::win_impl::{ask, live, post_when_room, send};
+use super::win_impl::{ask, send};
 use super::{Gate, Start, Step};
 use crate::win::delivery::Began;
-use crate::win::windows::{KeyChord, WindowError, is_extended_vk, key_lparam};
+use crate::win::windows::{KeyChord, WindowError};
 use std::sync::mpsc::{Sender, channel};
 use std::time::{Duration, Instant};
+use strokes::{Pacing, post_keys};
 use windows_sys::Win32::Foundation::HWND;
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::{
-    IsWindowEnabled, MapVirtualKeyW, SetActiveWindow, SetFocus,
-};
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{IsWindowEnabled, SetActiveWindow, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    GA_ROOT, GetAncestor, GetLastActivePopup, IsWindowVisible, WM_CHAR, WM_KEYDOWN, WM_KEYUP,
-    WM_NULL, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    GA_ROOT, GetAncestor, GetLastActivePopup, IsWindowVisible, WM_CHAR, WM_NULL,
 };
 
 /// How long an app gets to read the keys of one chord.
@@ -30,7 +29,6 @@ const READ_LIMIT: Duration = Duration::from_secs(3);
 /// How many characters wait until the app has read the one before, so text can follow the
 /// focus through short fields.
 const PACED: usize = 32;
-const MAPVK_VK_TO_VSC_EX: u32 = 4;
 
 /// The window with keyboard focus on the thread of `top`.
 fn thread_focus(top: HWND) -> Option<HWND> {
@@ -175,95 +173,6 @@ pub(super) fn post_text(
     Ok(())
 }
 
-fn post_key(began: &Began, hwnd: HWND, vk: u16, up: bool, alt: bool) -> Result<(), WindowError> {
-    // SAFETY: pure lookup in the active keyboard layout.
-    let raw_scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
-    let scan = u8::try_from(raw_scan & 0xFF).unwrap_or(0);
-    let extended = is_extended_vk(vk) || matches!((raw_scan >> 8) & 0xFF, 0xE0 | 0xE1);
-    let context = if alt { 1isize << 29 } else { 0 };
-    let msg = match (alt, up) {
-        (false, false) => WM_KEYDOWN,
-        (false, true) => WM_KEYUP,
-        (true, false) => WM_SYSKEYDOWN,
-        (true, true) => WM_SYSKEYUP,
-    };
-    let lparam = key_lparam(scan, extended, up) | context;
-    // Only the scan code and the extended bit tell the sides of the keyboard apart.
-    let vk = with_side(vk)[0];
-    if up {
-        post_when_room(hwnd, (msg, usize::from(vk), lparam))?;
-        began.set();
-        Ok(())
-    } else {
-        send(began, hwnd, msg, usize::from(vk), lparam)
-    }
-}
-
-/// What each key of a shortcut waits for.
-struct Pacing<'a> {
-    /// Asked before each press.
-    may_press: Check<'a>,
-    /// Shows these modifiers as the ones held.
-    show: Show<'a>,
-    /// Waits until the app has read the keys so far.
-    read: Check<'a>,
-}
-
-/// Post `chord` with the messages Windows sends for real keys, and wait until the app has read
-/// them. It sees each modifier as held from its press to its release. Every key that went down
-/// comes up again, also when a later one did not fit or was refused.
-fn post_keys(
-    began: &Began,
-    hwnd: HWND,
-    chord: &KeyChord,
-    alt: bool,
-    pacing: &Pacing<'_>,
-) -> Result<(), WindowError> {
-    let is_alt = |vk| matches!(vk, VK_MENU | VK_LMENU | VK_RMENU);
-    let mut held = false;
-    let mut down = Vec::new();
-    let mut press = || {
-        for &vk in &chord.modifiers {
-            (pacing.may_press)()?;
-            (pacing.show)(&[&down[..], &[vk]].concat())?;
-            (pacing.may_press)()?;
-            let holds = held || alt && is_alt(vk);
-            post_key(began, hwnd, vk, false, holds)?;
-            held = holds;
-            down.push(vk);
-            (pacing.read)()?;
-        }
-        (pacing.may_press)()?;
-        post_key(began, hwnd, chord.key, false, held)
-    };
-    let mut done = press();
-    let mut reads = !matches!(done, Err(WindowError::Unresponsive(_)));
-    if done.is_ok() {
-        done = post_key(began, hwnd, chord.key, true, held).and_then(|()| (pacing.read)());
-        reads = done.is_ok();
-    } else if !chord.modifiers.is_empty() {
-        // The refused modifier may show already.
-        (pacing.show)(&down).ok();
-    }
-    while let Some(vk) = down.pop() {
-        let cleared = match (pacing.show)(&down) {
-            // The user came to the app and has their own keys there, or the shortcut closed the
-            // window. Both end the modifiers as well.
-            Err(WindowError::AppInFront(_)) => Ok(()),
-            Err(_) if live(hwnd as u64).is_err() => Ok(()),
-            Err(WindowError::ModifiersRefused(raw)) => Err(WindowError::ModifiersStuck(raw)),
-            shown => shown,
-        };
-        // After another key, Windows announces the end of Alt itself as `WM_KEYUP`.
-        held &= !is_alt(vk);
-        let up = post_key(began, hwnd, vk, true, held);
-        let read = if reads { (pacing.read)() } else { Ok(()) };
-        reads = reads && read.is_ok();
-        done = done.and(cleared).and(up).and(read);
-    }
-    done
-}
-
 pub(super) fn post_key_chord(
     began: &Began,
     raw: u64,
@@ -271,6 +180,7 @@ pub(super) fn post_key_chord(
     gate: Gate<'_>,
 ) -> Result<(), WindowError> {
     let (top, hwnd) = key_target(began, raw, gate)?;
+    let to = Owner::of(hwnd).ok_or(WindowError::FocusMoved(raw))?;
     let check = |_| {
         while_ready(|| still_ready(raw, top, hwnd), || gate(process_of(hwnd)))?;
         // The focus may move while the gate is asked.
@@ -306,7 +216,7 @@ pub(super) fn post_key_chord(
             show: &|_| Ok(()),
             read: &|| all_read(raw, hwnd),
         };
-        return post_keys(began, hwnd, chord, alt, &pacing);
+        return post_keys(began, to, chord, alt, &pacing);
     }
     let (window, chord) = (hwnd as usize, chord.clone());
     let sends = began.clone();
@@ -357,7 +267,7 @@ pub(super) fn post_key_chord(
                 show,
                 read: &read,
             };
-            post_keys(&sends, hwnd, &chord, alt, &pacing)
+            post_keys(&sends, to, &chord, alt, &pacing)
         })
     };
     let serve = || {
@@ -408,6 +318,8 @@ fn surely_read(raw: u64, hwnd: HWND) -> Result<(), WindowError> {
     }
 }
 
+mod strokes;
+
 #[cfg(test)]
 mod field_tests;
 #[cfg(test)]
@@ -419,18 +331,24 @@ mod tests {
     use super::super::held_button::WATCH;
     use super::super::hold::tests::{answer_sent, own_window, read_until, slow_app};
     use super::super::{
-        modifiers::{VK_RSHIFT, VK_SHIFT},
+        modifiers::{Check, VK_RSHIFT, VK_SHIFT},
         reach::front,
         win_impl::post,
     };
+    use super::strokes::post_key;
     use super::*;
     use std::cell::Cell;
     use std::ptr::null_mut;
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DestroyWindow, GWL_STYLE, MoveWindow, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-        SetForegroundWindow, SetParent, SetWindowLongW, ShowWindow, WS_CHILD,
+        SetForegroundWindow, SetParent, SetWindowLongW, ShowWindow, WM_KEYDOWN, WM_KEYUP,
+        WM_SYSKEYDOWN, WM_SYSKEYUP, WS_CHILD,
     };
+
+    fn owner(hwnd: HWND) -> Owner {
+        Owner::of(hwnd).unwrap()
+    }
 
     #[test]
     fn a_shortcut_parts_from_its_app_when_a_window_of_it_comes_to_the_front() {
@@ -449,7 +367,7 @@ mod tests {
                         || Ok(()),
                         move |_, _| {
                             let hwnd = window as HWND;
-                            post_key(&Began::default(), hwnd, VK_CONTROL, true, false)?;
+                            post_key(&Began::default(), owner(hwnd), VK_CONTROL, true, false)?;
                             all_read(raw, hwnd)
                         },
                     )
@@ -494,7 +412,7 @@ mod tests {
                     show,
                     read: &|| all_read(window as u64, hwnd),
                 };
-                post_keys(&Began::default(), hwnd, &chord, false, &pacing)
+                post_keys(&Began::default(), owner(hwnd), &chord, false, &pacing)
             },
         );
         assert!(matches!(
@@ -667,7 +585,14 @@ mod tests {
             }
             Ok(())
         };
-        post_keys(&Began::default(), hwnd, &chord, true, &at_once(&may_press)).unwrap_err();
+        post_keys(
+            &Began::default(),
+            owner(hwnd),
+            &chord,
+            true,
+            &at_once(&may_press),
+        )
+        .unwrap_err();
         let shift = usize::from(VK_SHIFT);
         let seen = read_until(hwnd, (WM_KEYUP, shift));
         assert_eq!(seen, [(WM_KEYDOWN, shift), (WM_KEYUP, shift)]);
@@ -690,7 +615,13 @@ mod tests {
             }
             Ok(())
         };
-        let stopped = post_keys(&Began::default(), hwnd, &chord, false, &at_once(&may_press));
+        let stopped = post_keys(
+            &Began::default(),
+            owner(hwnd),
+            &chord,
+            false,
+            &at_once(&may_press),
+        );
         assert!(matches!(stopped, Err(WindowError::AppInFront(_))));
         let (ctrl, shift) = (usize::from(VK_CONTROL), usize::from(VK_SHIFT));
         let seen = read_until(hwnd, (WM_KEYUP, ctrl));
@@ -751,7 +682,7 @@ mod tests {
                         }
                     },
                 };
-                let sent = post_keys(&Began::default(), hwnd, &chord, false, &pacing);
+                let sent = post_keys(&Began::default(), owner(hwnd), &chord, false, &pacing);
                 let case = format!("{fails_at}: {sent:?}");
                 assert_eq!(sent.is_err(), reported, "{case}");
                 if closes {
@@ -775,7 +706,14 @@ mod tests {
             let hwnd = own_window();
             let modifiers = modifiers.to_vec();
             let chord = KeyChord { modifiers, key: F };
-            post_keys(&Began::default(), hwnd, &chord, true, &at_once(&|| Ok(()))).unwrap();
+            post_keys(
+                &Began::default(),
+                owner(hwnd),
+                &chord,
+                true,
+                &at_once(&|| Ok(())),
+            )
+            .unwrap();
             read_until(hwnd, (WM_KEYUP, usize::from(chord.modifiers[0])))
         };
         let (alt, shift, f) = (usize::from(VK_MENU), usize::from(VK_SHIFT), usize::from(F));
