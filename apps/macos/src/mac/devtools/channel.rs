@@ -591,7 +591,13 @@ pub(crate) struct KeptPipe {
     pid: i32,
     /// The `--user-data-dir=` argument of an agents' browser instance.
     agents: Option<String>,
+    /// Past every id this run has sent or still sends, so a late reply to
+    /// one of them answers no request of the next run.
+    next_id: u64,
 }
+
+/// More requests than one run sends between `hand_over` and its end.
+const IDS_LEFT: u64 = 100_000;
 
 /// The two ends of each pipe, in the order `resume` takes them. None for
 /// one with a write stuck for all of `wait`: its app reads no more, and half
@@ -634,6 +640,7 @@ pub(crate) fn hand_over(wait: Duration) -> Vec<(KeptPipe, [OwnedFd; 2])> {
             let pipe = KeptPipe {
                 pid: c.pid,
                 agents: super::agents::profile_of(c.pid),
+                next_id: c.next_id.load(Ordering::SeqCst) + IDS_LEFT,
             };
             Some((pipe, ends))
         })
@@ -647,7 +654,7 @@ pub(crate) fn resume(pipes: Vec<KeptPipe>, ends: Vec<OwnedFd>) {
         let (Some(writer), Some(reader)) = (ends.next(), ends.next()) else {
             return;
         };
-        if let Err(error) = attach(pipe.pid, writer, reader, false) {
+        if let Err(error) = attach(pipe.pid, writer, reader, Some(pipe.next_id)) {
             tracing::warn!("devtools: pid {}'s pipe didn't go on: {error}", pipe.pid);
         } else if let Some(argument) = pipe.agents {
             super::mark_agents(pipe.pid, &argument);
@@ -655,13 +662,19 @@ pub(crate) fn resume(pipes: Vec<KeptPipe>, ends: Vec<OwnedFd>) {
     }
 }
 
-/// `child` when this run of the app started the app, and so reaps it.
-pub(super) fn attach(pid: i32, writer: File, reader: File, child: bool) -> std::io::Result<()> {
+/// `kept`: the first request id on a pipe from the last run. Without it,
+/// this run started the app, and so reaps it.
+pub(super) fn attach(
+    pid: i32,
+    writer: File,
+    reader: File,
+    kept: Option<u64>,
+) -> std::io::Result<()> {
     let channel = Arc::new(Channel {
         pid,
         writer: Mutex::new(writer),
         reader: reader.try_clone()?,
-        next_id: AtomicU64::new(1),
+        next_id: AtomicU64::new(kept.unwrap_or(1)),
         pending: Mutex::new(HashMap::new()),
         events: Mutex::new(VecDeque::new()),
         state: Mutex::new(State::Starting),
@@ -682,7 +695,7 @@ pub(super) fn attach(pid: i32, writer: File, reader: File, child: bool) -> std::
             .spawn(move || channel.read(reader))?;
     }
     // Reap the app when it quits; its pipe goes with it.
-    if child {
+    if kept.is_none() {
         std::thread::Builder::new()
             .name("agent-screen-reap".into())
             .spawn(move || {

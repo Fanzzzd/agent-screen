@@ -281,7 +281,7 @@ pub(crate) fn spawn(
     let writer = unsafe { std::fs::File::from_raw_fd(to_app.1) };
     // SAFETY: `from_app.0` is the parent's open read end of a pipe made here, and this `File` becomes its only owner.
     let reader = unsafe { std::fs::File::from_raw_fd(from_app.0) };
-    channel::attach(pid, writer, reader, true)?;
+    channel::attach(pid, writer, reader, None)?;
     tracing::info!("devtools: started pid {pid} with a pipe");
     Ok(pid)
 }

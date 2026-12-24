@@ -31,6 +31,18 @@ struct Link {
     epoch: u64,
 }
 
+impl Link {
+    fn end_if_stuck(&self, answer: &Result<Answer>) {
+        if answer
+            .as_ref()
+            .is_err_and(|e| e.kind() == ErrorKind::WouldBlock)
+        {
+            // SAFETY: a signal to the holder this run started or took over, which still has its end of the socket.
+            unsafe { libc::kill(self.pid.cast_signed(), libc::SIGKILL) };
+        }
+    }
+}
+
 struct Links {
     current: Option<Link>,
     epoch: u64,
@@ -109,10 +121,7 @@ impl Links {
         let answer = lines.send(ask).and_then(|()| lines.receive());
         if let Err(error) = &answer {
             tracing::error!("displays: the holder {} failed: {error}", link.pid);
-            if error.kind() == ErrorKind::WouldBlock {
-                // SAFETY: a signal to the holder this run started or took over, which still has its end of the socket.
-                unsafe { libc::kill(link.pid.cast_signed(), libc::SIGKILL) };
-            }
+            link.end_if_stuck(&answer);
             link.lines = None;
         }
         answer
@@ -212,12 +221,18 @@ pub(crate) fn keep(path: &Path, wait: Duration, note: String, fds: &[BorrowedFd<
     // The holder keeps only once it has the descriptors. Its end closes
     // right after.
     KEPT.store(true, Ordering::Release);
-    let lines = links.current.as_mut().and_then(|l| l.lines.take());
-    let kept = lines.is_some_and(|mut lines| {
-        fds::send(lines.stream(), fds).is_ok() && matches!(lines.receive(), Ok(Answer::Done(true)))
+    let confirmed = links.current.as_mut().is_some_and(|link| {
+        let Some(mut lines) = link.lines.take() else {
+            return false;
+        };
+        let answer = fds::send(lines.stream(), fds).and_then(|()| lines.receive());
+        // It may keep them all the same, for a next run that then resumes
+        // what this one is about to dismiss.
+        link.end_if_stuck(&answer);
+        matches!(answer, Ok(Answer::Done(true)))
     });
-    KEPT.store(kept, Ordering::Release);
-    kept
+    KEPT.store(confirmed, Ordering::Release);
+    confirmed
 }
 
 /// Whether the displays stay for the next run of the app.
@@ -315,6 +330,28 @@ mod tests {
         assert!(links.ask(&Ask::Release { id: 40 }).is_err());
         links.clear();
         assert!(links.current.is_none());
+    }
+
+    #[test]
+    fn a_holder_that_never_confirms_it_keeps_the_displays_is_ended() {
+        let (ours, theirs) = UnixStream::pair().unwrap();
+        let mut process = Command::new("/bin/sleep").arg("60").spawn().unwrap();
+        LINKS.lock().current = Some(Link {
+            lines: Some(Lines::new(ours)),
+            pid: process.id(),
+            epoch: 1,
+        });
+        let holder = std::thread::spawn(move || {
+            let mut lines = Lines::new(theirs);
+            lines.receive::<Ask>().unwrap();
+            lines.send(&Answer::Done(true)).unwrap();
+            lines
+        });
+        let kept = keep(Path::new("unused"), Duration::ZERO, String::new(), &[]);
+        assert!(!kept && !keeps());
+        assert!(!process.wait().unwrap().success());
+        drop(holder.join().unwrap());
+        cleared();
     }
 
     #[test]
