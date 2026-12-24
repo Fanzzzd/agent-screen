@@ -6,7 +6,7 @@ use crate::mac::display::holder::{self, Resumed};
 use crate::mac::display::{self, VirtualDisplay};
 use crate::mac::{claims, colorsync, devtools};
 use crate::model::{DisplayId, Displays, EndReason, Kept};
-use agent_screen_mcp::process::{self, Identity};
+use agent_screen_mcp::process;
 use gpui::{AsyncApp, Context, Entity};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
@@ -64,17 +64,17 @@ enum Role {
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub(crate) struct Client {
     pid: i64,
-    process: Identity,
+    start_us: u64,
 }
 
 impl Client {
     pub(crate) fn of(pid: i32) -> Option<Self> {
         let pid = i64::from(pid);
-        process::identity(pid).map(|process| Self { pid, process })
+        process::start_us(pid).map(|start_us| Self { pid, start_us })
     }
 
     fn runs(&self) -> bool {
-        process::identity(self.pid).is_some_and(|now| now == self.process)
+        process::start_us(self.pid) == Some(self.start_us)
     }
 }
 
@@ -186,7 +186,7 @@ impl Core {
             let running = started
                 .into_iter()
                 .flatten()
-                .filter(|&pid| process::identity(i64::from(pid)).is_some());
+                .filter(|&pid| process::start_us(i64::from(pid)).is_some());
             super::hooks::catch_again(self, id, running.collect(), cx);
         }
         self.repark(cx);
@@ -349,6 +349,20 @@ pub(crate) async fn restore(core: &Entity<Core>, mut taken: Resumed<Note>, cx: &
 mod tests {
     use super::*;
     use crate::model::{DEFAULT_SIZE, Owner};
+
+    #[test]
+    fn a_client_whose_executable_an_update_replaced_still_runs() {
+        let dir = tempfile::tempdir().unwrap();
+        let app = dir.path().join("AgentScreen");
+        fs_err::copy("/bin/sleep", &app).unwrap();
+        let mut child = std::process::Command::new(&app).arg("60").spawn().unwrap();
+        let client = Client::of(child.id().cast_signed()).unwrap();
+        fs_err::remove_file(&app).unwrap();
+        assert!(client.runs());
+        child.kill().unwrap();
+        child.wait().unwrap();
+        assert!(!client.runs());
+    }
 
     #[test]
     fn a_session_silent_since_the_last_update_keeps_its_client_through_the_next() {

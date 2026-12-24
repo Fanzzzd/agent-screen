@@ -237,6 +237,16 @@ impl McpClient {
         Self::spawn(&command, &args, env, &client_name)
     }
 
+    /// Start `app`'s own MCP server, as a client the user set up has it.
+    pub fn start_from(app: &std::path::Path) -> Result<Self> {
+        if locked() {
+            skip("the screen is locked");
+        }
+        wait_for_app()?;
+        let command = format!("{}/Contents/MacOS/AgentScreen", app.display());
+        Self::spawn(&command, &["mcp".to_string()], &[], "smoke")
+    }
+
     /// Start this build's MCP server as a v1 process, the way `AgentScreen
     /// mcp` ran before the pipe: the tools in the process, calling the app
     /// with control protocol v1 (ADR 0021).

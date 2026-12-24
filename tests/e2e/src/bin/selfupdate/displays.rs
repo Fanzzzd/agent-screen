@@ -58,7 +58,7 @@ fn update_under_an_agent(bench: &Bench) -> Result<()> {
         next,
     )?
     .downloaded("0.0.2");
-    let agent = McpClient::start(&[])?;
+    let agent = McpClient::start_from(&app.app)?;
     let display = agent
         .call("create_display", json!({ "title": "Update" }))?
         .display_id()
@@ -103,6 +103,8 @@ fn update_under_an_agent(bench: &Bench) -> Result<()> {
         seen.is_empty(),
         format!("not there at {seen:?}"),
     );
+    // The agent thinks for longer than the Disconnect Grace.
+    sleep_ms(6000);
     let listed = agent.call("list_windows", json!({ "display_id": display }))?;
     let origin = listed.get("windows").as_array().and_then(|list| {
         list.iter()
