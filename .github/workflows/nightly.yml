@@ -47,9 +47,19 @@ permissions:
 # One run at a time, decide to publish, so a run decides only after the
 # one before it published, and the 3-hour gap reads its DMG. A newer
 # waiting run replaces an older one, which is fine: both build main's
-# head. A forced run skips the queue, as it skips the gap.
+# head. A forced run skips the queue, as it skips the gap. A CI run the
+# decide job's if: skips gets a group of its own: a run joins its group
+# before any if: is read, so in the queue it would cancel a waiting run
+# and then build nothing. test-nightly.sh keeps the two conditions alike.
 concurrency:
-  group: ${{ github.event_name == 'workflow_dispatch' && inputs.force && format('nightly-forced-{0}', github.run_id) || 'nightly-run' }}
+  group: >-
+    ${{ github.event_name == 'workflow_dispatch' && inputs.force && format('nightly-forced-{0}', github.run_id) ||
+    github.event_name == 'workflow_run' &&
+    !(github.event.workflow_run.conclusion == 'success' &&
+    github.event.workflow_run.event == 'push' &&
+    github.event.workflow_run.head_repository.full_name == github.repository) &&
+    format('nightly-skip-{0}', github.run_id) ||
+    'nightly-run' }}
   cancel-in-progress: false
 
 jobs:

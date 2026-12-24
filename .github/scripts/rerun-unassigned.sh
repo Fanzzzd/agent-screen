@@ -4,7 +4,8 @@
 # says in the job's annotation. A test that failed, a step that failed and
 # a run cancelled by a newer push are left alone, and so is a pull
 # request's run once the pull request has a newer one: its rerun would
-# join the pull request's concurrency group and cancel the newer run.
+# join the pull request's concurrency group and cancel the newer run. For
+# the same reason, a run cancelled before any job started stays cancelled.
 #
 # A rerun started with GITHUB_TOKEN fires workflow_run again when it
 # finishes (canonical/snapd's bot attempts 2 to 5 of Tests run
@@ -56,6 +57,14 @@ jobs="$(gh api --paginate "repos/$repo/actions/runs/$run/attempts/$attempt/jobs?
   --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "\(.id)\t\(.name)"')"
 
 if [[ -z "$jobs" ]]; then
+  # A run cancelled while it waited for its concurrency group has no jobs.
+  # A newer run took its place, or someone cancelled it. A rerun would wait
+  # in the group again and cancel whichever run waits there now.
+  if [[ "$conclusion" == cancelled &&
+        "$(gh api "repos/$repo/actions/runs/$run/attempts/$attempt/jobs?per_page=1" --jq .total_count)" == 0 ]]; then
+    echo "Run $run attempt $attempt: cancelled before any job started; not rerunning, which could cancel a newer waiting run."
+    exit 0
+  fi
   echo "Run $run attempt $attempt: no failed or cancelled job."
   exit 0
 fi
