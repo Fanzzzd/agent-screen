@@ -503,8 +503,9 @@ impl ProcessIdentity {
     }
 
     /// True only when `self` and `other` describe the exact same process
-    /// incarnation (matching PID, kernel discriminators, and bundle ID in both
-    /// directions, with at least one kernel discriminator present).
+    /// incarnation: each matches the other as a live read of it
+    /// (`matches_live`), so both carry the same PID and kernel
+    /// discriminators, at least one of them.
     pub fn same_incarnation(&self, other: &Self) -> bool {
         self.matches_live(other) && other.matches_live(self)
     }

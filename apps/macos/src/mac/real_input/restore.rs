@@ -195,6 +195,19 @@ fn already_forward(target: WindowTarget) -> bool {
             .is_some_and(|host_id| host_id == main_id)
 }
 
+/// Whether the app itself says it is active: macOS names it frontmost
+/// before the app has handled its activation, which can make another of its
+/// windows key.
+fn took_activation(pid: i32) -> bool {
+    let app = crate::mac::ax::application(pid);
+    // SAFETY: `app` is a live AXUIElement owned here, and the timeout is a plain float; the call only configures this element's messaging timeout.
+    unsafe { app.set_messaging_timeout(0.1) };
+    crate::mac::ax::attribute(&app, "AXFrontmost").is_some_and(|v| {
+        v.downcast_ref::<objc2_core_foundation::CFBoolean>()
+            .is_some_and(objc2_core_foundation::CFBoolean::as_bool)
+    })
+}
+
 fn write_main(
     target: WindowTarget,
     go: impl FnOnce() -> Result<(), &'static str>,
@@ -244,6 +257,11 @@ fn write_front(
 /// `NSRunningApplication`, with the loan's window already main, and touches
 /// the claim file again for that activation.
 ///
+/// macOS makes the window that was key last key again as an app activates,
+/// often the user's, whatever was main before, and a click on a window that
+/// isn't key only makes it key. So once the app has handled its activation,
+/// the loan's window is made main once more if another one is.
+///
 /// A window already main in the app in front, as after an earlier loan of
 /// the same grant, needs none of this: nothing activates, so no window
 /// manager lays anything out.
@@ -253,7 +271,7 @@ pub(crate) fn come_forward(
     target_ok: impl Fn() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     use agent_screen_model::real_click::{
-        ForwardChecks, ForwardStep, SettleStep, TOUCHING, forward_step,
+        FRONT_ACTIVATE_WAIT, ForwardChecks, ForwardStep, SettleStep, TOUCHING, forward_step,
     };
     if already_forward(target) {
         return target_ok();
@@ -274,6 +292,7 @@ pub(crate) fn come_forward(
     // activation if the app took the write and stayed behind.
     let mut since = asked;
     let mut activated = false;
+    let mut settled_main = false;
     loop {
         if aerospace && since.elapsed() < TOUCHING {
             crate::mac::claims::touch();
@@ -298,6 +317,15 @@ pub(crate) fn come_forward(
                 }
                 ForwardStep::GiveUp => {
                     return Err("the app didn't come to the front");
+                }
+            }
+        } else if !settled_main {
+            // An app that never answers gets its click as it is.
+            if took_activation(target.pid) || since.elapsed() > FRONT_ACTIVATE_WAIT {
+                settled_main = true;
+                if !already_forward(target) {
+                    write_main(target, || checks.activation_ok())?;
+                    still = std::time::Instant::now();
                 }
             }
         } else {

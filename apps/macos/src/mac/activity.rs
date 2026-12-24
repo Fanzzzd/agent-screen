@@ -466,11 +466,29 @@ fn window_under_pointer() -> Option<u32> {
         .map(|(target, _, _)| target.window_id)
 }
 
-/// A macOS prompt is on screen.
+/// A macOS prompt shows on a display. A window manager parks the windows of
+/// a workspace out of view past a screen's edge, a pixel of each still on
+/// it, or in the closet: a prompt left there waits for nobody.
 fn system_prompt() -> bool {
-    super::cg::on_screen_windows().iter().any(|w| {
-        (0..1000).contains(&w.layer) && agent_screen_model::alerts::is_prompt_owner(&w.owner_name)
-    })
+    use crate::model::DisplayRole::{Agent, User};
+    let prompts: Vec<_> = super::cg::on_screen_windows()
+        .into_iter()
+        .filter(|w| {
+            (0..1000).contains(&w.layer)
+                && agent_screen_model::alerts::is_prompt_owner(&w.owner_name)
+        })
+        .collect();
+    if prompts.is_empty() {
+        return false;
+    }
+    let displays: Vec<_> = super::cg::active_displays()
+        .into_iter()
+        .filter(|&id| matches!(super::cg::window_display_role(id), User | Agent))
+        .map(super::cg::display_bounds)
+        .collect();
+    prompts
+        .iter()
+        .any(|w| !agent_screen_model::regather::stranded(w.bounds, &displays))
 }
 
 /// An input method composes: it is the current source and its process

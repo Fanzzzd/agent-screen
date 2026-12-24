@@ -195,6 +195,20 @@ fn agent_key(lines: &[String], k: &str) -> bool {
         .any(|l| l.starts_with("pair agent keydown") && l.ends_with(&format!("\"{k}\"")))
 }
 
+/// Keys went to Field, which closed: the agent names its next window with a
+/// click, on the page's empty foot.
+fn click_foot(control: &Control, id: &Value, window: &Value) -> Result<()> {
+    let edge = |at: &str, size: &str, part: f64| {
+        window[at].as_f64().unwrap_or(0.0) + window[size].as_f64().unwrap_or(0.0) * part
+    };
+    control.call(
+        "click",
+        json!({ "sessionKey": KEY, "displayId": id,
+                "x": edge("x", "width", 0.5), "y": edge("y", "height", 0.95) }),
+    )?;
+    Ok(())
+}
+
 /// A front request in Auto: Agent Screen starts the front hold itself.
 fn front_request(control: &Control, id: &Value) -> Result<()> {
     let electron = std::env::var("E2E_ELECTRON")
@@ -247,6 +261,7 @@ fn front_request(control: &Control, id: &Value) -> Result<()> {
         json!({ "displayId": id, "windowId": window_id }),
     )?;
     sleep_ms(800);
+    click_foot(control, id, &window)?;
     let pid = lines(&log)
         .iter()
         .find_map(|l| l.strip_prefix("ready ").map(str::to_string))

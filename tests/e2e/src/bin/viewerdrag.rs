@@ -346,6 +346,40 @@ fn check_appex_menu_clicks(ctx: &Ctx, pane_state: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Have the fixture lay out its windows, once they rest: Agent Screen places
+/// each new one as `OmniWM` lets go of it, some after `launchApp` answers.
+fn lay_out(ctx: &Ctx, pane_state: &Path, custom_state: &Path) -> Result<()> {
+    let mut last = Vec::new();
+    let mut still = std::time::Instant::now();
+    for _ in 0..200 {
+        let windows = ctx.windows_on()?;
+        if custom_state.exists() {
+            if fs_err::read_to_string(custom_state)? == "ready" {
+                e2e_eprintln!("viewerdrag: ready {windows:?}");
+                return Ok(());
+            }
+        } else if pane_state.exists() {
+            let frame = |w: &Window| (w.window_id, [w.x, w.y, w.width, w.height]);
+            let frames: Vec<_> = windows.iter().map(frame).collect();
+            if frames != last {
+                last = frames;
+                still = std::time::Instant::now();
+            }
+            let shown = |name: &&str| {
+                let sized = |w: &Window| w.width > 0. && w.height > 0.;
+                windows.iter().any(|w| w.title == **name && sized(w))
+            };
+            if still.elapsed().as_millis() > 1200
+                && ["CustomDrag", "TallDrag", "SheetDrag"].iter().all(shown)
+            {
+                fs_err::write(custom_state, "layout")?;
+            }
+        }
+        sleep_ms(50);
+    }
+    anyhow::bail!("drag fixtures unavailable: {:?}", ctx.windows_on()?)
+}
+
 fn test(fixture: &Path) -> Result<()> {
     let control = Control::connect()?;
     let stage_id = control.call(
@@ -415,28 +449,7 @@ fn test(fixture: &Path) -> Result<()> {
             }
         }),
     )?;
-    let mut ready = false;
-    for _ in 0..80 {
-        if custom_state.exists() {
-            if fs_err::read_to_string(&custom_state)? == "ready" {
-                ready = true;
-                break;
-            }
-        } else if pane_state.exists() {
-            let windows = ctx.windows_on()?;
-            if ["CustomDrag", "TallDrag", "SheetDrag"].iter().all(|name| {
-                windows
-                    .iter()
-                    .any(|w| w.title == *name && w.width > 0. && w.height > 0.)
-            }) {
-                fs_err::write(&custom_state, "layout")?;
-            }
-        }
-        sleep_ms(50);
-    }
-    let windows = ctx.windows_on()?;
-    anyhow::ensure!(ready, "drag fixtures unavailable: {windows:?}");
-    e2e_eprintln!("viewerdrag: ready {windows:?}");
+    lay_out(&ctx, &pane_state, &custom_state)?;
 
     // Quitting Calculator can raise the previous app's floating windows
     // above the Viewer. Bring up the next fixture only once it is ready.
