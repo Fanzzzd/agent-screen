@@ -21,8 +21,7 @@
 //! - `watch`: with no display open, the install watch finds 0.0.3 before it
 //!   installs 0.0.2, and installs 0.0.3 by itself. Shows the Update card.
 //! - `restart`: Restart to Update with 0.0.2 downloaded and 0.0.3 out goes
-//!   straight to 0.0.3. Sparkle's progress window comes to the front for a
-//!   moment.
+//!   straight to 0.0.3. Shows the Update card.
 //! - `offline`: Restart to Update installs 0.0.2 when the feed is gone.
 //! - `quit`: quitting while 0.0.2 is cancelled neither hangs nor installs
 //!   it.
@@ -33,10 +32,17 @@
 //! - `late`: a quit ends the download of a nightly the user left.
 //! - `agents`: Restart Anyway with an agent's display up restarts on that
 //!   press. 2 displays, one a stage for the card.
+//! - `asked`, `joined`, `cancelled`: the Update card follows an update the
+//!   user asks for (`selfupdate/asked.rs`).
 //!
 //! All but `idle` play the user through `debugShow`, which only a debug
 //! build answers: the `e2e` instance, from a debug bundle with Sparkle put
 //! in. Their updates are stand-ins that do nothing when Sparkle opens them.
+
+#[path = "selfupdate/asked.rs"]
+mod asked;
+#[path = "selfupdate/server.rs"]
+mod server;
 
 use std::os::unix::process::CommandExt;
 use std::path::{Path, PathBuf};
@@ -51,6 +57,7 @@ use agent_screen_tests::{
     socket_of, swap_record,
 };
 use anyhow::{Context, Result, bail};
+use server::Server;
 
 const BUNDLE_ID: &str = "app.agentscreen.AgentScreen.updtest";
 const PORT: &str = "8768";
@@ -69,6 +76,9 @@ const CASES: &[Case] = &[
     ("nightly", nightly),
     ("late", late),
     ("agents", agents),
+    ("asked", asked::asked),
+    ("joined", asked::joined),
+    ("cancelled", asked::cancelled),
 ];
 
 fn main() -> ExitCode {
@@ -118,28 +128,7 @@ struct Bench {
     key: PathBuf,
 }
 
-/// The feed's server, gone once dropped.
-struct Server(Child);
-
-impl Drop for Server {
-    fn drop(&mut self) {
-        self.0.kill().ok();
-        self.0.wait().ok();
-    }
-}
-
 impl Bench {
-    fn serve(&self) -> Result<Server> {
-        let server = Command::new("/usr/bin/python3")
-            .args(["-m", "http.server", PORT, "--bind", "127.0.0.1", "-d"])
-            .arg(self.dir.join("feed"))
-            .stdout(Stdio::null())
-            .stderr(Stdio::null())
-            .spawn()?;
-        sleep_ms(1000);
-        Ok(Server(server))
-    }
-
     /// The feed's item for `version`, a DMG of `payload` built the first
     /// time a case asks.
     fn item(&self, version: &str, payload: &Path) -> Result<String> {
@@ -662,7 +651,7 @@ fn restart(bench: &Bench) -> Result<()> {
     let _server = bench.serve()?;
     let app = Debug::start(bench, "restart", Channel::Stable, &["0.0.2", "0.0.3"])?;
     app.publish("0.0.3")?;
-    allow_on_your_screen(OWNER, 60_000, "Sparkle's progress window");
+    allow_on_your_screen(OWNER, 60_000, "the Update card");
     app.press_restart("update-menu-restart")?;
     app.installs(
         "Restart to Update goes straight to the version out by then",
@@ -675,6 +664,7 @@ fn offline(bench: &Bench) -> Result<()> {
     let server = bench.serve()?;
     let app = Debug::start(bench, "offline", Channel::Stable, &["0.0.2"])?;
     drop(server);
+    allow_on_your_screen(OWNER, 60_000, "the Update card");
     app.press_restart("update-menu-restart")?;
     app.installs(
         "Restart to Update installs what waits when the feed is gone",

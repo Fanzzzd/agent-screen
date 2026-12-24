@@ -1,14 +1,17 @@
-//! Sparkle's standard windows, with the answers Agent Screen gives in the
-//! user's place while it moves on to a newer version.
+//! Sparkle's user interface, which Agent Screen shows on the Update card
+//! itself (`follow`). Sparkle's own windows are ordinary windows of an app
+//! that is never in front and has no Dock icon: any window can cover them, and
+//! nothing leads back to one. An update that waits in such a window is also
+//! unknown to the menu, the card and the install watch.
 
-use super::{FETCH, channel, channel_version, item_allowed, next_turn, refresh};
-use agent_screen_model::update::{Found, channel_allows};
+use super::follow::{self, set_cancel, shows};
+use super::{FETCH, channel, channel_version, disarming, item_allowed, ready, refresh};
+use agent_screen_model::update::{Follow, Found, Stage, channel_allows};
 use block2::{DynBlock, RcBlock};
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol, Sel};
-use objc2::{AnyThread, define_class, msg_send, sel};
+use objc2::runtime::{AnyObject, Bool, NSObject, NSObjectProtocol};
+use objc2::{AnyThread, define_class, msg_send};
 use objc2_foundation::NSError;
-use std::cell::{Cell, RefCell};
+use std::cell::RefCell;
 
 /// `SPUUserUpdateChoice` in Sparkle's `SPUUserUpdateState.h`. In reply to an
 /// update that is staged, Skip has `Autoupdate` exit without installing.
@@ -16,24 +19,22 @@ use std::cell::{Cell, RefCell};
 pub(super) const CHOICE_SKIP: isize = 0;
 pub(super) const CHOICE_INSTALL: isize = 1;
 pub(super) const CHOICE_DISMISS: isize = 2;
-/// `SPUUserUpdateStageInstalling` in the same header.
+/// `SPUUserUpdateStageNotDownloaded` and `SPUUserUpdateStageInstalling` in
+/// the same header.
+const STAGE_NOT_DOWNLOADED: isize = 0;
 const STAGE_INSTALLING: isize = 2;
 
 thread_local! {
-    /// The question `OFFER` is about.
-    static ASKED: Cell<u64> = const { Cell::new(0) };
-    static STANDARD: RefCell<Option<Retained<AnyObject>>> = const { RefCell::new(None) };
     /// The version Sparkle last found.
     static FOUND: RefCell<String> = const { RefCell::new(String::new()) };
-    /// What the user is being asked in Sparkle's window.
+    /// What the card asks the user.
     static OFFER: RefCell<Option<Offer>> = const { RefCell::new(None) };
 }
 
-/// An update in Sparkle's window that the user hasn't answered.
+/// An update the user hasn't answered.
 struct Offer {
     version: String,
-    /// Downloaded, with an installer that waits.
-    staged: bool,
+    downloaded: bool,
     reply: RcBlock<dyn Fn(isize)>,
 }
 
@@ -43,46 +44,48 @@ impl Offer {
     }
 
     /// Pass the user's `choice` on, as far as it still holds: the channel may
-    /// have changed since the window opened, or a quit begun.
+    /// have changed since the card asked, or a quit begun.
     fn answer(self, choice: isize) {
         let choice = match refresh(|r| r.found(self.allowed())) {
             Found::Cancel => CHOICE_SKIP,
             Found::Dismiss if choice == CHOICE_INSTALL => CHOICE_DISMISS,
             _ => choice,
         };
-        if choice == CHOICE_INSTALL && !self.staged {
-            // Sparkle starts the download in a later turn of the main queue.
-            FETCH.lock().downloads(self.version);
+        if choice == CHOICE_INSTALL {
+            follow::change(|follow| follow.downloads(self.version.clone()));
+            if !self.downloaded {
+                // Sparkle starts the download in a later turn of the main queue.
+                FETCH.lock().downloads(self.version);
+            }
+        } else {
+            follow::change(Follow::ends);
         }
         self.reply.call((choice,));
     }
 }
 
-/// Keep `reply` for the user's answer. The block to give Sparkle's window in
-/// its place answers once, and only the update asked about last.
-pub(super) fn ask(
-    version: String,
-    staged: bool,
-    reply: RcBlock<dyn Fn(isize)>,
-) -> RcBlock<dyn Fn(isize)> {
-    let turn = next_turn();
-    ASKED.set(turn);
+/// Ask the user on the card about `version`, and keep `reply` for the answer.
+pub(super) fn ask(version: String, downloaded: bool, reply: RcBlock<dyn Fn(isize)>) {
     OFFER.replace(Some(Offer {
-        version,
-        staged,
+        version: version.clone(),
+        downloaded,
         reply,
     }));
-    RcBlock::new(move |choice| {
-        if ASKED.get() == turn
-            && let Some(offer) = OFFER.take()
-        {
-            offer.answer(choice);
-        }
-    })
+    shows(Stage::Available { version });
 }
 
-/// Answer an open window for the user when the channel refuses its update.
-/// Sparkle then closes it.
+/// The user's answer to the update the card asks about. False when it asks
+/// about none any more.
+pub(super) fn answer_offer(choice: isize) -> bool {
+    let offer = OFFER.take();
+    let asked = offer.is_some();
+    if let Some(offer) = offer {
+        offer.answer(choice);
+    }
+    asked
+}
+
+/// Answer an open question for the user when the channel refuses its update.
 pub(super) fn drop_refused_offer() {
     let offer = OFFER.with_borrow_mut(|offer| offer.take_if(|offer| !offer.allowed()));
     if let Some(offer) = offer {
@@ -94,17 +97,24 @@ pub(super) fn drop_refused_offer() {
 /// Sparkle's session is over, and with it what it asked.
 pub(super) fn forget_offer() {
     OFFER.take();
+    set_cancel(None);
 }
 
-/// The `SPUStandardUserDriver` that shows what Agent Screen doesn't answer.
-pub(super) fn set_standard(driver: Option<Retained<AnyObject>>) {
-    STANDARD.with(|d| *d.borrow_mut() = driver);
-}
-
-/// Call the standard driver, outside the borrow: it may call back.
-fn standard<R>(f: impl FnOnce(&AnyObject) -> R) -> Option<R> {
-    let driver = STANDARD.with(|d| d.borrow().clone());
-    driver.map(|driver| f(&driver))
+/// Hold an update that is downloaded and staged, as one Sparkle got by
+/// itself: `reply` installs it, or cancels it when the refresh is disarming.
+fn hold(version: String, reply: &DynBlock<dyn Fn(isize)>) {
+    let reply = reply.copy();
+    ready(
+        version,
+        Box::new(move || {
+            let choice = if disarming() {
+                CHOICE_SKIP
+            } else {
+                CHOICE_INSTALL
+            };
+            reply.call((choice,));
+        }),
+    );
 }
 
 /// Answer an update in the user's place. False: the user answers.
@@ -116,13 +126,19 @@ fn answered(allowed: bool, reply: &DynBlock<dyn Fn(isize)>) -> bool {
             reply.call((CHOICE_SKIP,));
         }
         Found::Dismiss => reply.call((CHOICE_DISMISS,)),
-        Found::Install => reply.call((CHOICE_INSTALL,)),
+        Found::Install => {
+            let version = FOUND.with_borrow(String::clone);
+            follow::change(|follow| follow.restarts(version));
+            reply.call((CHOICE_INSTALL,));
+        }
     }
     true
 }
 
 define_class!(
-    /// Passes every call it doesn't implement on to `SPUStandardUserDriver`.
+    /// Sparkle's `SPUUserDriver`. It leaves out
+    /// `showUpdatePermissionRequest:reply:`, which Sparkle calls only without
+    /// `SUEnableAutomaticChecks` in Info.plist.
     #[unsafe(super(NSObject))]
     #[thread_kind = AnyThread]
     #[name = "AgentScreenUserDriver"]
@@ -131,41 +147,13 @@ define_class!(
     unsafe impl NSObjectProtocol for UserDriver {}
 
     impl UserDriver {
-        #[unsafe(method(respondsToSelector:))]
-        fn responds_to_selector(&self, sel: Sel) -> Bool {
-            if sel == sel!(showUpdateFoundWithAppcastItem:state:reply:)
-                || sel == sel!(showReadyToInstallAndRelaunch:)
-                || sel == sel!(showUserInitiatedUpdateCheckWithCancellation:)
-                || sel == sel!(showDownloadInitiatedWithCancellation:)
-                || sel == sel!(showUpdaterError:acknowledgement:)
-                || sel == sel!(forwardingTargetForSelector:)
-                || sel == sel!(conformsToProtocol:)
-            {
-                return Bool::YES;
+        #[unsafe(method(showUserInitiatedUpdateCheckWithCancellation:))]
+        fn show_checking(&self, cancel: &DynBlock<dyn Fn()>) {
+            set_cancel(Some(cancel));
+            // After Restart to Update the card says that already.
+            if !refresh(|r| r.user_waits()) {
+                shows(Stage::Checking);
             }
-            standard(|inner| {
-                // SAFETY: `-respondsToSelector:` takes a SEL and returns BOOL; `inner` is Sparkle's live driver.
-                unsafe { msg_send![inner, respondsToSelector: sel] }
-            })
-            .unwrap_or(Bool::NO)
-        }
-
-        #[unsafe(method(conformsToProtocol:))]
-        fn conforms_to_protocol(&self, protocol: &AnyObject) -> Bool {
-            standard(|inner| {
-                // SAFETY: `-conformsToProtocol:` takes a Protocol object and returns BOOL; `inner` is Sparkle's live driver.
-                unsafe { msg_send![inner, conformsToProtocol: protocol] }
-            })
-            .unwrap_or(Bool::NO)
-        }
-
-        #[unsafe(method(forwardingTargetForSelector:))]
-        fn forwarding_target(&self, _sel: Sel) -> *mut AnyObject {
-            STANDARD.with(|d| {
-                d.borrow().as_ref().map_or(std::ptr::null_mut(), |inner| {
-                    Retained::as_ptr(inner).cast_mut()
-                })
-            })
         }
 
         #[unsafe(method(showUpdateFoundWithAppcastItem:state:reply:))]
@@ -175,6 +163,7 @@ define_class!(
             state: &AnyObject,
             reply: &DynBlock<dyn Fn(isize)>,
         ) {
+            set_cancel(None);
             let version = channel_version(item);
             FOUND.replace(version.clone());
             if answered(item_allowed(item), reply) {
@@ -182,85 +171,79 @@ define_class!(
             }
             // SAFETY: `-stage` of `SPUUserUpdateState` takes no arguments and returns an NSInteger enum.
             let stage: isize = unsafe { msg_send![state, stage] };
-            let reply = ask(version, stage == STAGE_INSTALLING, reply.copy());
-            standard(|inner| {
-                // SAFETY: forwards the call Sparkle made to us, with a reply block of the same type, to the standard driver that
-                // implements `-showUpdateFoundWithAppcastItem:state:reply:` and returns void.
-                unsafe {
-                    let () = msg_send![
-                        inner,
-                        showUpdateFoundWithAppcastItem: item,
-                        state: state,
-                        reply: &*reply
-                    ];
-                }
-            });
-        }
-
-        #[unsafe(method(showReadyToInstallAndRelaunch:))]
-        fn show_ready_to_install(&self, reply: &DynBlock<dyn Fn(isize)>) {
-            let version = FOUND.with_borrow(String::clone);
-            if answered(channel_allows(channel(), &version), reply) {
-                return;
+            if stage == STAGE_INSTALLING {
+                hold(version, reply);
+            } else {
+                ask(version, stage != STAGE_NOT_DOWNLOADED, reply.copy());
             }
-            let reply = ask(version, true, reply.copy());
-            standard(|inner| {
-                // SAFETY: forwards the call Sparkle made to us, with a reply block of the same type, to the standard driver,
-                // which implements `-showReadyToInstallAndRelaunch:` and returns void.
-                unsafe {
-                    let () = msg_send![inner, showReadyToInstallAndRelaunch: &*reply];
-                }
-            });
         }
 
-        /// The standard driver closes its Checking… window when it shows
-        /// the update found, which `answered` keeps from it.
-        #[unsafe(method(showUserInitiatedUpdateCheckWithCancellation:))]
-        fn show_checking(&self, cancel: &DynBlock<dyn Fn()>) {
-            if refresh(|r| r.user_waits()) {
-                return;
+        /// The delegate declines release notes, which the card links to.
+        #[unsafe(method(showUpdateReleaseNotesWithDownloadData:))]
+        fn show_release_notes(&self, _data: &AnyObject) {}
+
+        #[unsafe(method(showUpdateReleaseNotesFailedToDownloadWithError:))]
+        fn show_no_release_notes(&self, _error: &NSError) {}
+
+        #[unsafe(method(showUpdateNotFoundWithError:acknowledgement:))]
+        fn show_not_found(&self, _error: &NSError, acknowledge: &DynBlock<dyn Fn()>) {
+            if !refresh(|r| r.hides_errors()) {
+                shows(Stage::UpToDate);
             }
-            standard(|inner| {
-                // SAFETY: forwards the call Sparkle made to us, with the same block, to the standard driver, which
-                // implements `-showUserInitiatedUpdateCheckWithCancellation:` and returns void.
-                unsafe {
-                    let () = msg_send![inner, showUserInitiatedUpdateCheckWithCancellation: cancel];
-                }
-            });
-        }
-
-        /// The standard driver comes forward with the window it shows first
-        /// after the user asked, and this is the first here.
-        #[unsafe(method(showDownloadInitiatedWithCancellation:))]
-        fn show_download(&self, cancel: &DynBlock<dyn Fn()>) {
-            standard(|inner| {
-                // SAFETY: forwards the call Sparkle made to us, with the same block, to the standard driver, which
-                // implements `-showDownloadInitiatedWithCancellation:` and returns void.
-                unsafe {
-                    let () = msg_send![inner, showDownloadInitiatedWithCancellation: cancel];
-                }
-                if refresh(|r| r.user_waits()) {
-                    // SAFETY: `-showUpdateInFocus` takes no arguments and returns void.
-                    unsafe {
-                        let () = msg_send![inner, showUpdateInFocus];
-                    }
-                }
-            });
+            acknowledge.call(());
         }
 
         #[unsafe(method(showUpdaterError:acknowledgement:))]
         fn show_error(&self, error: &NSError, acknowledge: &DynBlock<dyn Fn()>) {
-            if refresh(|r| r.hides_errors()) {
-                acknowledge.call(());
-                return;
+            if !refresh(|r| r.hides_errors()) {
+                let why = error.localizedDescription().to_string();
+                tracing::warn!("update: Sparkle failed: {why}");
+                shows(Stage::Failed { why });
             }
-            standard(|inner| {
-                // SAFETY: forwards the call Sparkle made to us with the same arguments, to the standard driver, which
-                // implements `-showUpdaterError:acknowledgement:` and returns void.
-                unsafe {
-                    let () = msg_send![inner, showUpdaterError: error, acknowledgement: acknowledge];
-                }
-            });
+            acknowledge.call(());
         }
+
+        #[unsafe(method(showDownloadInitiatedWithCancellation:))]
+        fn show_download(&self, cancel: &DynBlock<dyn Fn()>) {
+            set_cancel(Some(cancel));
+        }
+
+        #[unsafe(method(showDownloadDidReceiveExpectedContentLength:))]
+        fn show_download_length(&self, bytes: u64) {
+            follow::change(|follow| follow.expects(bytes));
+        }
+
+        #[unsafe(method(showDownloadDidReceiveDataOfLength:))]
+        fn show_download_progress(&self, bytes: u64) {
+            follow::receives(bytes);
+        }
+
+        #[unsafe(method(showDownloadDidStartExtractingUpdate))]
+        fn show_extracting(&self) {
+            set_cancel(None);
+        }
+
+        #[unsafe(method(showExtractionReceivedProgress:))]
+        fn show_extraction_progress(&self, _progress: f64) {}
+
+        #[unsafe(method(showReadyToInstallAndRelaunch:))]
+        fn show_ready_to_install(&self, reply: &DynBlock<dyn Fn(isize)>) {
+            let version = FOUND.with_borrow(String::clone);
+            if !answered(channel_allows(channel(), &version), reply) {
+                hold(version, reply);
+            }
+        }
+
+        #[unsafe(method(showInstallingUpdateWithApplicationTerminated:retryTerminatingApplication:))]
+        fn show_installing(&self, _terminated: Bool, _retry: &DynBlock<dyn Fn()>) {}
+
+        #[unsafe(method(showUpdateInstalledAndRelaunched:acknowledgement:))]
+        fn show_installed(&self, _relaunched: Bool, acknowledge: &DynBlock<dyn Fn()>) {
+            acknowledge.call(());
+        }
+
+        /// The card's stages end with Sparkle's cycle (`follow::session_over`).
+        #[unsafe(method(dismissUpdateInstallation))]
+        fn dismiss(&self) {}
     }
 );

@@ -55,6 +55,37 @@ fn shot(id: &'static str, steps: &[&'static str], reset: &[&'static str]) -> Sho
 pub fn catalog() -> Vec<Shot> {
     vec![
         shot("update-card", &["update-card"], &["update-card-later"]),
+        shot(
+            "update-checking",
+            &["update-checking"],
+            &["update-card-later"],
+        ),
+        shot(
+            "update-current",
+            &["update-current"],
+            &["update-card-later"],
+        ),
+        shot(
+            "update-available",
+            &["update-available"],
+            &["update-card-later"],
+        ),
+        shot(
+            "update-downloading",
+            &["update-downloading"],
+            &["update-card-later"],
+        ),
+        shot(
+            "update-preparing",
+            &["update-preparing"],
+            &["update-card-later"],
+        ),
+        shot(
+            "update-restarting",
+            &["update-restarting"],
+            &["update-card-later"],
+        ),
+        shot("update-failed", &["update-failed"], &["update-card-later"]),
         shot("crash-card", &["crash-card"], &["crash-card-dismiss"]),
         shot("report-card", &["report-card"], &["report-card-later"]),
         shot("resumed-card", &["resumed-card"], &["resumed-ok"]),

@@ -128,7 +128,7 @@ The card where an agent's bug report waits for the user's review: Open on GitHub
 _Avoid_: report dialog, consent popup
 
 **Update Card**:
-The card naming a downloaded update, once per version, with Restart to Update and Later.
+The card for an update of Agent Screen. It names a downloaded update once per version, with Restart to Update and Later. After Check for Updates… it shows each step, from the check to the restart, until the user closes it.
 _Avoid_: update dialog, update banner
 
 **Crash Card**:

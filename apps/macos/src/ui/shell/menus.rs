@@ -161,10 +161,12 @@ impl Shell {
                 MenuAction::InstallUpdate,
             );
         } else if update::available() {
-            menu.action(
-                t("Check for Updates…", "检查更新…"),
-                MenuAction::CheckForUpdates,
-            );
+            // While a download the user asked for goes on, this shows it.
+            let title = update::follow::stage()
+                .as_ref()
+                .and_then(crate::ui::cards::update::progress)
+                .unwrap_or_else(|| t("Check for Updates…", "检查更新…").to_string());
+            menu.action(&title, MenuAction::CheckForUpdates);
         }
         menu.separator();
         let quit = menu.action(
@@ -214,7 +216,7 @@ impl Shell {
                     core.end(display, EndReason::ClosedByUser, cx);
                 });
             }
-            MenuAction::CheckForUpdates => update::check(),
+            MenuAction::CheckForUpdates => self.check_for_updates(cx),
             MenuAction::InstallUpdate => self.install_update(cx),
             MenuAction::OpenAeroSpaceConfig => {
                 let pinned: Vec<String> = self

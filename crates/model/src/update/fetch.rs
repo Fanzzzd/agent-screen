@@ -80,6 +80,11 @@ impl Fetch {
             .retain(|i| !i.submitted || i.launch > launch);
     }
 
+    /// The version that downloads now.
+    pub fn downloading(&self) -> Option<&str> {
+        self.download.as_deref()
+    }
+
     /// Whether a download runs for a version `channel` refuses.
     pub fn downloads_refused(&self, channel: Channel) -> bool {
         self.download

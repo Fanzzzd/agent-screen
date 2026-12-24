@@ -25,6 +25,7 @@ mod setup_clients;
 mod setup_permissions;
 mod spaces;
 mod transit;
+mod update_card;
 mod viewer_ops;
 mod window_menus;
 #[cfg(test)]

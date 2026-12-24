@@ -34,8 +34,8 @@ impl Setup {
     }
 
     /// The app, its version, and what Sparkle can do now: restart into the
-    /// update it downloaded, asking first while agents use displays, or
-    /// check for one.
+    /// update it downloaded, asking first while agents use displays, check
+    /// for one, or show the one the user follows on the Update card.
     fn version_row(&self, theme: &Theme) -> AnyElement {
         let version = running_version();
         let mut row = widgets::row()
@@ -63,16 +63,28 @@ impl Setup {
                     .into_any_element(),
                 );
         } else if self.update.available {
-            row = row.action(
-                key_button(
-                    "setup-update-check",
-                    t("Check for Updates…", "检查更新…"),
-                    None,
-                    theme,
-                    |_| crate::mac::update::check(),
-                )
-                .into_any_element(),
-            );
+            let shell = self.shell.clone();
+            let stage = self.update.stage.as_ref();
+            let status = stage.map(update::status);
+            let shows = stage.is_some_and(|stage| !stage.is_outcome());
+            row = row
+                .note_opt(status.map(|status| (status, theme.label)))
+                .action(
+                    key_button(
+                        "setup-update-check",
+                        if shows {
+                            t("Show Update…", "显示更新…")
+                        } else {
+                            t("Check for Updates…", "检查更新…")
+                        },
+                        None,
+                        theme,
+                        move |cx| {
+                            tell(&shell, cx, crate::ui::shell::Shell::check_for_updates);
+                        },
+                    )
+                    .into_any_element(),
+                );
         } else {
             row = row.note(
                 t("This build doesn't update itself.", "此构建不会自动更新。"),

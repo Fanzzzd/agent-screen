@@ -20,6 +20,8 @@ pub(crate) enum ResetStep {
 pub(crate) struct UpdateState {
     pub available: bool,
     pub pending: Option<String>,
+    /// The update the user follows on the Update card.
+    pub stage: Option<agent_screen_model::update::Stage>,
     /// Agent Displays agents use, which a restart ends.
     pub agents_using: usize,
 }

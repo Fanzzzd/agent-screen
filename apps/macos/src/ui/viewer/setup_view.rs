@@ -4,7 +4,7 @@ mod controls;
 use super::{Viewer, measure};
 use crate::i18n::t;
 use crate::phone::setup::SetupPlan;
-use crate::ui::kit::key_button_if;
+use crate::ui::kit::{key_button_if, progress_bar};
 use crate::ui::shell::tell;
 use crate::ui::theme::Theme;
 pub(super) use controls::Controls;
@@ -122,23 +122,6 @@ pub(super) fn setup_view(
                 .px(px(4.))
                 .py(px(6.))
                 .child(content),
-        )
-}
-
-/// A thin bar showing how far a download or install has come.
-fn progress_bar(progress: f32, theme: &Theme) -> gpui::Div {
-    div()
-        .w_full()
-        .h(px(4.))
-        .rounded_full()
-        .bg(theme.label.opacity(0.1))
-        .overflow_hidden()
-        .child(
-            div()
-                .h_full()
-                .rounded_full()
-                .bg(theme.accent)
-                .w(gpui::relative(progress.clamp(0.0, 1.0))),
         )
 }
 
