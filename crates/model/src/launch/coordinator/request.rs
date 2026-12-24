@@ -275,12 +275,8 @@ impl LaunchRequest {
                 .or_else(|| live_identity.as_ref().and_then(|i| i.bundle_id.as_deref()));
             let bundle_ok = match (self.app.bundle_id.as_deref(), effective_bundle) {
                 (Some(eb), Some(nb)) => eb == nb,
-                (Some(_), None) => self
-                    .process_identity
-                    .as_ref()
-                    .is_some_and(|existing| existing.bundle_id.is_none()),
                 (None, Some(_)) => false,
-                (None, None) => true,
+                (_, None) => true,
             };
             let identity_ok = match (&self.process_identity, &live_identity) {
                 (Some(existing), Some(live)) => existing.same_incarnation(live),

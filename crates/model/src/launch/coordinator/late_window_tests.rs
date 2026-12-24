@@ -700,3 +700,21 @@ fn only_a_live_cold_start_of_the_app_goes_on() {
         assert_eq!(c.get(id).unwrap().display_id, 7);
     }
 }
+
+/// macOS found no app for the running process, so its bundle id is unread.
+#[test]
+fn an_unread_bundle_id_is_no_other_process() {
+    let bound = identity(500, 10_000_000, 4, "com.apple.TextEdit");
+    let unread = |pid_version| ProcessIdentity {
+        bundle_id: None,
+        ..identity(500, 10_000_000, pid_version, "")
+    };
+    assert!(bound.matches_live(&unread(4)));
+    assert!(!bound.matches_live(&unread(5)));
+    let no_version = ProcessIdentity {
+        pid_version: None,
+        ..bound.clone()
+    };
+    assert!(!no_version.matches_live(&unread(4)));
+    assert!(!bound.matches_live(&identity(500, 10_000_000, 4, "com.apple.Terminal")));
+}

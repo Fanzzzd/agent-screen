@@ -22,7 +22,8 @@ use agent_screen_model::claims::Claims;
 use agent_screen_model::omniwm_claims::{
     DisplayClaim, StartTime, WindowClaim, capability_is_current,
 };
-use std::collections::BTreeSet;
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -124,23 +125,43 @@ fn omniwm_running() -> Vec<Option<StartTime>> {
     use objc2_app_kit::NSRunningApplication;
     use objc2_foundation::NSString;
 
-    let mut starts = Vec::new();
+    static SEEN: Mutex<BTreeMap<i32, StartTime>> = Mutex::new(BTreeMap::new());
+    let mut found = Vec::new();
     for bundle in ["com.barut.OmniWM", "com.barut.OmniWM.dev"] {
         for app in &NSRunningApplication::runningApplicationsWithBundleIdentifier(
             &NSString::from_str(bundle),
         ) {
-            let start = process_start(app.processIdentifier()).or_else(|| {
-                let date = app.launchDate()?;
+            let launched = app.launchDate().and_then(|date| {
                 let time = Duration::try_from_secs_f64(date.timeIntervalSince1970()).ok()?;
                 Some(StartTime {
                     seconds: time.as_secs(),
                     microseconds: u64::from(time.subsec_micros()),
                 })
             });
-            starts.push(start);
+            found.push((app.processIdentifier(), launched));
         }
     }
-    starts
+    still_running(&mut SEEN.lock(), found, process_start)
+}
+
+/// The start times of the instances `found` now or `seen` before that still
+/// run. `NSRunningApplication` now and then finds no instance of an app that
+/// runs, mostly while another app starts or quits.
+fn still_running(
+    seen: &mut BTreeMap<i32, StartTime>,
+    found: Vec<(i32, Option<StartTime>)>,
+    start_of: impl Fn(i32) -> Option<StartTime>,
+) -> Vec<Option<StartTime>> {
+    let mut unread = Vec::new();
+    for (pid, launched) in found {
+        if let Some(start) = start_of(pid) {
+            seen.insert(pid, start);
+        } else {
+            unread.push(launched);
+        }
+    }
+    seen.retain(|&pid, start| start_of(pid) == Some(*start));
+    seen.values().copied().map(Some).chain(unread).collect()
 }
 
 fn provider_available_with(

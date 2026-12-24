@@ -493,12 +493,13 @@ impl ProcessIdentity {
         {
             return false;
         }
-        if let Some(expected) = &self.bundle_id
-            && live.bundle_id.as_deref() != Some(expected.as_str())
-        {
-            return false;
+        match (&self.bundle_id, &live.bundle_id) {
+            (Some(expected), Some(live)) => expected == live,
+            // macOS now and then finds no app for a running process. Only the
+            // version, matched above, tells one that ran another program since.
+            (Some(_), None) => self.pid_version.is_some(),
+            (None, _) => true,
         }
-        true
     }
 
     /// True only when `self` and `other` describe the exact same process
