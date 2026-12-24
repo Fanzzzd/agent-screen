@@ -2,9 +2,10 @@
 //! callbacks move it on, and the card's buttons answer Sparkle.
 
 use super::{
-    DISARM_RETRY, FETCH, after, available, check_with_sparkle, disarming, next_turn, pending,
-    quitting, session_in_progress, user_driver,
+    DISARM_RETRY, FETCH, NEXT_CHECK, after, available, check_with_sparkle, next_turn, pending,
+    quitting, refresh, session_in_progress, user_driver,
 };
+use crate::i18n::t;
 use crate::mac::native::{self, Native};
 use agent_screen_model::update::{Follow, Stage};
 use block2::{DynBlock, RcBlock};
@@ -48,10 +49,20 @@ pub(super) fn set_cancel(cancel: Option<&DynBlock<dyn Fn()>>) {
     CANCEL.replace(cancel.map(DynBlock::copy));
 }
 
-/// Sparkle's session is over with nothing to follow it. A check that waits
-/// for Sparkle to be free still answers the user.
-pub(super) fn session_over() {
-    if WAITS.get() == 0 {
+/// Sparkle's session is over with nothing to follow it, with the installer
+/// of a cancelled update still `running` or not. A check that waits for
+/// Sparkle to be free still answers the user.
+pub(super) fn session_over(running: bool) {
+    if WAITS.get() != 0 {
+        return;
+    }
+    if running {
+        let why = t(
+            "The previous update is still being cancelled. Try again in a moment.",
+            "上一个更新仍在取消，请稍后重试。",
+        );
+        change(|follow| follow.fails(why.into()));
+    } else {
         change(Follow::ends);
     }
 }
@@ -105,7 +116,9 @@ pub(super) fn check_once_free() {
         change(Follow::ends);
         return;
     }
-    if !session_in_progress() && !disarming() {
+    if !session_in_progress() && !refresh(|r| r.retries()) {
+        // It takes the place of one that is due.
+        NEXT_CHECK.set(0);
         check_with_sparkle();
         return;
     }

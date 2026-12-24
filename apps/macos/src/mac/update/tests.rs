@@ -751,13 +751,17 @@ fn a_session_that_ends_leaves_a_check_that_waits_for_it() {
     assert_eq!(stage(), None);
     follow::change(Follow::asks);
     follow::wait_for_tests();
-    follow::session_over();
+    follow::session_over(false);
     assert_eq!(stage(), Some("checking"), "the user's check is next");
     follow::cancel();
     follow::check_once_free();
     follow::change(Follow::asks);
-    follow::session_over();
+    follow::session_over(false);
     assert_eq!(stage(), None);
+    follow::change(Follow::asks);
+    follow::session_over(true);
+    assert_eq!(stage(), Some("failed"), "a stuck installer gets an answer");
+    follow::close();
 }
 
 #[test]

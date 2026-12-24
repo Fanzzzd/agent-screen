@@ -1,4 +1,4 @@
-//! Install and Relaunch in Sparkle's own window warns the user first while
+//! A restart into an update warns the user first while
 //! an agent uses a display (ADR 0012). Sparkle's delegate reads the count
 //! of displays agents use when the user clicks, so the count must follow
 //! every display made and ended, not only while a downloaded update waits
@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     run_e2e_en(test)
 }
 
-/// The count of displays agents use that Install and Relaunch reads, once
+/// The count of displays agents use that a restart into an update reads, once
 /// it is `want` or after 3 s.
 fn open_displays(control: &Control, want: u64) -> Result<u64> {
     let mut open = u64::MAX;
@@ -48,7 +48,7 @@ fn test() -> Result<()> {
     let id = made["displayId"].as_u64().context("display id")?;
     let open = open_displays(&control, 1)?;
     check(
-        "with an agent's display up, Install and Relaunch would warn first",
+        "with an agent's display up, a restart would warn first",
         open == 1,
         format!("agents' displays it reads: {open}"),
     );
@@ -58,7 +58,7 @@ fn test() -> Result<()> {
     )?;
     let open = open_displays(&control, 0)?;
     check(
-        "once the display ended, Install and Relaunch restarts at once",
+        "once the display ended, a restart goes ahead at once",
         open == 0,
         format!("agents' displays it reads: {open}"),
     );

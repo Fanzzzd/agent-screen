@@ -346,7 +346,7 @@ impl Shell {
                 handle.update(cx, |d, _, cx| d.set_park(park, cx)).ok();
             }
         }
-        // Sparkle's Install and Relaunch asks this count on the main thread,
+        // Sparkle's delegate asks this count on the main thread,
         // whenever the user clicks it: keep it current, not only while an
         // update waits (ADR 0012).
         let uses = self.display_uses(cx);

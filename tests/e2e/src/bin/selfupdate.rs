@@ -79,6 +79,7 @@ const CASES: &[Case] = &[
     ("asked", asked::asked),
     ("joined", asked::joined),
     ("cancelled", asked::cancelled),
+    ("held", asked::held),
 ];
 
 fn main() -> ExitCode {
@@ -460,6 +461,14 @@ impl<'a> Debug<'a> {
         self.bench.publish(version, &self.stand_in)
     }
 
+    /// Wait up to 30 s for a download to begin.
+    fn downloads(&self) {
+        let start = Instant::now();
+        while !Bench::log(&self.app).contains("downloading") && start.elapsed().as_secs() < 30 {
+            sleep_ms(50);
+        }
+    }
+
     fn show(&self, surface: &str) -> Result<Value> {
         self.control
             .call("debugShow", json!({ "surface": surface }))
@@ -752,10 +761,7 @@ fn late(bench: &Bench) -> Result<()> {
     sh("/usr/bin/mkfifo", &[&dmg.to_string_lossy()])?;
     let _server = bench.serve()?;
     let mut app = Debug::launch(bench, "late", Channel::Nightly, &[NIGHTLY], "100000")?;
-    let start = Instant::now();
-    while !Bench::log(&app.app).contains("downloading") && start.elapsed().as_secs() < 30 {
-        sleep_ms(100);
-    }
+    app.downloads();
     app.show("update-stable")?;
     app.control.call("debugQuit", json!({}))?;
     let took = app.exited(Duration::from_secs(10));

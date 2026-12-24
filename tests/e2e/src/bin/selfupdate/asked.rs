@@ -1,7 +1,7 @@
 //! The cases of an update the user asks for: the Update card shows each step
 //! until the user closes it.
 
-use super::{Bench, Debug, OWNER, Server, wait_state};
+use super::{Bench, Debug, Frozen, OWNER, Server, wait_state};
 use agent_screen_model::update::Channel;
 use agent_screen_tests::{Value, allow_on_your_screen, check, json, sleep_ms};
 use anyhow::Result;
@@ -67,9 +67,7 @@ pub(super) fn joined(bench: &Bench) -> Result<()> {
     allow_on_your_screen(OWNER, 90_000, "the Update card");
     let _server = bench.serve_slowly()?;
     let app = Debug::launch(bench, "joined", Channel::Stable, &["0.0.2"], "100000")?;
-    while !Bench::log(&app.app).contains("downloading") {
-        sleep_ms(50);
-    }
+    app.downloads();
     app.show("update-menu-check")?;
     reaches(
         &app,
@@ -104,5 +102,28 @@ pub(super) fn cancelled(bench: &Bench) -> Result<()> {
     check_still_shown(&app, "failed")?;
     app.show("update-menu-check")?;
     reaches(&app, "Try Again checks once more", at("available"));
+    Ok(())
+}
+
+/// Check for Updates… while the installer of a cancelled update doesn't exit.
+pub(super) fn held(bench: &Bench) -> Result<()> {
+    allow_on_your_screen(OWNER, 120_000, "the Update card");
+    let _server = bench.serve()?;
+    let app = Debug::start(bench, "held", Channel::Stable, &["0.0.2", "0.0.3"])?;
+    app.publish("0.0.3")?;
+    let frozen = Frozen::stop()?;
+    app.control.call("debugCheckForUpdates", json!({}))?;
+    let state = wait_state(&app.control, |s| s["phase"] == "disarming");
+    check(
+        "a newer version cancels the one that waits",
+        state["phase"] == "disarming",
+        state.to_string(),
+    );
+    app.show("update-menu-check")?;
+    reaches(&app, "the check says that it failed", at("failed"));
+    frozen.resume();
+    sleep_ms(2000);
+    app.show("update-menu-check")?;
+    reaches(&app, "Try Again offers the newer version", at("available"));
     Ok(())
 }

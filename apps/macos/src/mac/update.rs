@@ -255,7 +255,7 @@ define_class!(
                     if running {
                         tracing::warn!("update: the cancelled installer still runs");
                     }
-                    follow::session_over();
+                    follow::session_over(running);
                 }
                 next => check_soon(next),
             }
@@ -753,7 +753,7 @@ pub(crate) fn set_agents_using(agents: Agents) {
     }
 }
 
-/// What Install and Relaunch reads, also for scripts.
+/// What Sparkle's delegate reads before a relaunch, also for scripts.
 pub(crate) fn agents_using() -> Agents {
     AGENTS_USING.lock().clone()
 }

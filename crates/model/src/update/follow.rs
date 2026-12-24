@@ -143,12 +143,19 @@ impl Follow {
     }
 
     /// The update is ready to install, which the ready card shows from here
-    /// on. True when the user followed it, so that card shows even for a
-    /// version it told before.
+    /// on, also over the outcome of an earlier check. True when the user
+    /// followed it, so that card shows even for a version it told before.
     pub fn ready(&mut self) -> bool {
         let followed = self.under_way();
-        self.ends();
+        *self = Self::default();
         followed
+    }
+
+    /// The work the user follows failed. An outcome that shows stays.
+    pub fn fails(&mut self, why: String) {
+        if self.under_way() {
+            self.shows(Stage::Failed { why });
+        }
     }
 
     /// The work ended without an outcome of its own: an outcome that shows
@@ -252,11 +259,36 @@ mod tests {
         // Sparkle's session ends after its error.
         follow.ends();
         assert_eq!(follow.shown(), Some(&failed));
-        assert!(!follow.ready(), "an update that came by itself later");
+        follow.fails("later".into());
+        assert_eq!(follow.shown(), Some(&failed), "the first reason stays");
         assert!(follow.asks(), "Try Again checks");
         follow.shows(Stage::UpToDate);
         follow.closes();
         assert_eq!(follow.stage(), None);
+    }
+
+    #[test]
+    fn an_update_that_comes_by_itself_replaces_an_earlier_outcome() {
+        let failed = Stage::Failed {
+            why: "offline".into(),
+        };
+        for outcome in [Stage::UpToDate, failed] {
+            let mut follow = Follow::default();
+            follow.shows(outcome);
+            assert!(!follow.ready(), "nobody followed this one");
+            assert_eq!(follow.stage(), None, "the ready card shows");
+        }
+    }
+
+    #[test]
+    fn work_that_fails_shows_why_to_a_user_who_follows_it() {
+        let mut follow = Follow::default();
+        follow.fails("stuck".into());
+        assert_eq!(follow.stage(), None, "nobody asked");
+        follow.restarts("0.0.2".into());
+        follow.closes();
+        follow.fails("stuck".into());
+        assert_eq!(follow.shown().map(Stage::as_str), Some("failed"));
     }
 
     #[test]
