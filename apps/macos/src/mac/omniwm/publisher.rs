@@ -3,15 +3,19 @@
 //!
 //! `OmniWM` acknowledges a producer's file as a whole, so displays and windows
 //! are separate producers: a window it cannot settle holds up no display.
+//! It never settles a pop-up its app hid, so the window file leaves out the
+//! windows a wait has no use for when the acknowledgement is late. A third file
+//! names every window throughout.
 
+use super::desired::{Claim, Desired, Part};
 use super::fs::{read_ack, read_capability, remove_claim_file, write_atomic};
 use super::{new_id, omniwm_running, own_start_time};
 use crate::mac::claims::OwnerReservationError;
 use crate::mac::claims::gate::Gate;
 use agent_screen_model::inventory::{AGENT_PRODUCT, AGENT_VENDOR};
 use agent_screen_model::omniwm_claims::{
-    Acknowledgement, Capability, ClaimDocument, DisplayClaim, DisplayReservation, PROTOCOL,
-    ProducerIdentity, StartTime, VERSION, WINDOW_NOT_SETTLED, WindowClaim, WindowOwnerReservation,
+    Acknowledgement, Capability, ClaimDocument, DisplayReservation, PROTOCOL, ProducerIdentity,
+    StartTime, VERSION, WINDOW_NOT_SETTLED, WindowOwnerReservation,
 };
 use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
@@ -21,6 +25,10 @@ use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(20);
 const ACK_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a wait has the window file to itself. `OmniWM` usually takes 50 ms,
+/// and 500 ms on a very busy Mac. A turn that comes sooner rewrites a file
+/// `OmniWM` is about to acknowledge, which starts it over.
+pub(super) const TURN: Duration = Duration::from_millis(500);
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum WaitError {
@@ -63,46 +71,14 @@ pub(super) fn format_wait_budget(budget: Duration) -> String {
     }
 }
 
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-pub(super) struct Desired {
-    pub(super) reservations: Vec<DisplayReservation>,
-    pub(super) displays: Vec<DisplayClaim>,
-    pub(super) windows: Vec<WindowClaim>,
-    pub(super) window_owner_reservations: Vec<WindowOwnerReservation>,
-}
-
-/// One claim file, with its own producer id and generations.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum Part {
-    /// Displays and the reservations made before they exist.
-    Displays,
-    /// Windows and the owner reservations they replace. These two stay in one
-    /// file, so no acknowledgement falls between dropping one and adding the other.
-    Windows,
-}
-
-impl Desired {
-    fn part(&self, part: Part) -> Self {
-        match part {
-            Part::Displays => Self {
-                reservations: self.reservations.clone(),
-                displays: self.displays.clone(),
-                ..Self::default()
-            },
-            Part::Windows => Self {
-                windows: self.windows.clone(),
-                window_owner_reservations: self.window_owner_reservations.clone(),
-                ..Self::default()
-            },
-        }
-    }
-}
-
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Published {
     pub(super) session: String,
     pub(super) generation: u64,
     pub(super) desired: Desired,
+    /// When the first generation still without an acknowledgement was written,
+    /// or the latest wait took its turn with the file.
+    waiting_since: Instant,
 }
 
 pub(super) struct Producer {
@@ -127,6 +103,9 @@ pub(super) struct Client {
     pub(super) start_time: StartTime,
     pub(super) displays: Producer,
     pub(super) windows: Producer,
+    pub(super) held: Producer,
+    /// Claimed windows that `Part::Windows` leaves out.
+    pub(super) aside: BTreeSet<u32>,
     pub(super) desired: Desired,
     pub(super) display_uuids: BTreeMap<u32, String>,
     pub(super) active_window_owners: BTreeMap<u32, i32>,
@@ -141,7 +120,7 @@ pub(super) struct Publisher {
     /// The folder and producer ids of the claim files, which `close` reads
     /// without `state`: a write holds that for as long as the disk takes.
     root: PathBuf,
-    producers: [String; 2],
+    producers: [String; 3],
     running: RunningInstances,
 }
 
@@ -154,6 +133,8 @@ impl Client {
             start_time: own_start_time(),
             displays: Producer::new(),
             windows: Producer::new(),
+            held: Producer::new(),
+            aside: BTreeSet::new(),
             desired: Desired::default(),
             display_uuids: BTreeMap::default(),
             active_window_owners: BTreeMap::default(),
@@ -165,6 +146,7 @@ impl Client {
         match part {
             Part::Displays => &self.displays,
             Part::Windows => &self.windows,
+            Part::Held => &self.held,
         }
     }
 
@@ -172,6 +154,7 @@ impl Client {
         match part {
             Part::Displays => &mut self.displays,
             Part::Windows => &mut self.windows,
+            Part::Held => &mut self.held,
         }
     }
 
@@ -182,9 +165,19 @@ impl Client {
             .as_ref()
             .is_some_and(|last| last.session != capability.session)
         {
-            self.active_window_owners.clear();
-            self.retired_windows.clear();
+            self.forget_windows();
         }
+    }
+
+    /// Forget what only the windows published until now need.
+    fn forget_windows(&mut self) {
+        self.active_window_owners.clear();
+        self.retired_windows.clear();
+        self.aside.clear();
+    }
+
+    pub(super) fn producer_ids(&self) -> [String; 3] {
+        [&self.displays, &self.windows, &self.held].map(|producer| producer.id.clone())
     }
 
     /// What `part` published in this session, if anything.
@@ -201,7 +194,7 @@ impl Client {
         capability: Capability,
         gate: &Gate,
     ) -> Result<Option<(String, u64)>, String> {
-        let desired = self.desired.part(part);
+        let desired = self.desired.part(part, &self.aside);
         match self.published(part, &capability.session) {
             Some(last) if last.desired == desired => {
                 return Ok(Some((last.session.clone(), last.generation)));
@@ -209,7 +202,6 @@ impl Client {
             // Nothing to withdraw in this session. An empty file would still cost
             // OmniWM a full pass, which the next reservation would wait behind.
             None if desired == Desired::default() => {
-                self.clear_old_session_pins(&capability);
                 if self.producer_mut(part).last.take().is_some() {
                     remove_claim_file(&self.root, &self.producer(part).id);
                 }
@@ -242,17 +234,20 @@ impl Client {
             document.json().as_bytes(),
             gate,
         )?;
-        // A reservation may be the first write in a new session, before inventory sync.
-        self.clear_old_session_pins(&capability);
         for claim in &desired.windows {
             self.active_window_owners.insert(claim.id, claim.owner_pid);
         }
+        let waiting_since = match self.published(part, &capability.session) {
+            Some(last) if self.matching_ack(part, &capability).is_none() => last.waiting_since,
+            _ => Instant::now(),
+        };
         let producer = self.producer_mut(part);
         producer.generation = generation;
         producer.last = Some(Published {
             session: capability.session.clone(),
             generation,
             desired,
+            waiting_since,
         });
         Ok(Some((capability.session, generation)))
     }
@@ -271,6 +266,50 @@ impl Client {
         let last = self.published(part, &capability.session)?;
         self.session_ack(part, &capability.session)
             .filter(|ack| ack.generation == last.generation)
+    }
+
+    /// Take a turn with the window file for `claim`. A file `OmniWM` is late to
+    /// acknowledge keeps no other window, and an acknowledged one gains this
+    /// window. The wait with the fewest `turns` goes first, so one for a window
+    /// that never settles doesn't keep the others out.
+    fn take_turn(&mut self, claim: Claim<'_>, capability: &Capability, turns: &mut u32) {
+        let late = self.matching_ack(Part::Windows, capability).is_none();
+        let Some(last) = self.windows.last.as_mut() else {
+            return;
+        };
+        // An acknowledged file stays for its own turn, so that the wait it is
+        // for gets to read it.
+        let after = if late { *turns + 1 } else { (*turns).max(1) };
+        if last.waiting_since.elapsed() < TURN * after {
+            return;
+        }
+        *turns += 1;
+        if late {
+            last.waiting_since = Instant::now();
+            self.aside = self.desired.windows.iter().map(|w| w.id).collect();
+        }
+        if let Claim::Window(id) = claim {
+            self.aside.remove(&id);
+        }
+    }
+
+    /// Where `OmniWM`'s acknowledgement puts `claim`.
+    fn progress(&self, claim: Claim<'_>, capability: &Capability) -> Result<Progress, WaitError> {
+        let part = claim.part();
+        let Some(ack) = self
+            .published(part, &capability.session)
+            .filter(|last| last.desired.holds(claim))
+            .and_then(|_| self.matching_ack(part, capability))
+        else {
+            return Ok(Progress::Pending);
+        };
+        match claim.skip(&ack) {
+            None => Ok(Progress::Applied),
+            Some(WINDOW_NOT_SETTLED) => Ok(Progress::NotSettled),
+            Some(reason) => Err(WaitError::Refused(format!(
+                "OmniWM refused the {claim}: {reason}"
+            ))),
+        }
     }
 
     /// The generations a timed-out wait stopped between.
@@ -298,7 +337,12 @@ impl Publisher {
         if client.matching_ack(Part::Windows, &capability).is_none() {
             return;
         }
-        let published: BTreeSet<u32> = last.desired.windows.iter().map(|claim| claim.id).collect();
+        let held = client.held.last.as_ref();
+        let published: BTreeSet<u32> = std::iter::once(last)
+            .chain(held)
+            .flat_map(|last| &last.desired.windows)
+            .map(|claim| claim.id)
+            .collect();
         client.retired_windows.retain(|id| published.contains(id));
         client
             .active_window_owners
@@ -313,7 +357,7 @@ impl Publisher {
         let client = Client::new(root.clone());
         Self {
             root,
-            producers: [client.displays.id.clone(), client.windows.id.clone()],
+            producers: client.producer_ids(),
             state: Mutex::new(client),
             gate: Gate::new(),
             running,
@@ -330,7 +374,7 @@ impl Publisher {
         self.gate.is_closed()
     }
 
-    /// Remove both claim files for good. Waits at most until `deadline`, for
+    /// Remove the claim files for good. Waits at most until `deadline`, for
     /// a file being renamed into place, and never for `state`.
     pub(super) fn close(&self, deadline: Instant) {
         if !self.gate.close(deadline) {
@@ -342,8 +386,8 @@ impl Publisher {
     }
 
     /// Claim the same as process `holder` too, under producer ids of its own,
-    /// which `close` leaves in place. Both ids come back, as a later change
-    /// still writes under either.
+    /// which `close` leaves in place. Their ids come back, as a later change
+    /// still writes under them.
     pub(super) fn hand_over(&self, holder: u32) -> Vec<String> {
         let holder = i32::try_from(holder).unwrap_or(0);
         let Some(start_time) = super::process_start(holder) else {
@@ -354,26 +398,23 @@ impl Publisher {
         client.start_time = start_time;
         client.displays = Producer::new();
         client.windows = Producer::new();
-        [Part::Displays, Part::Windows]
-            .into_iter()
-            .map(|part| {
-                if let Err(error) = self.write_locked(&mut client, part) {
-                    tracing::warn!("omniwm: could not hand over: {error}");
-                }
-                client.producer(part).id.clone()
-            })
-            .collect()
+        client.held = Producer::new();
+        for part in [Part::Displays, Part::Windows] {
+            if let Err(error) = self.write_locked(&mut client, part) {
+                tracing::warn!("omniwm: could not hand over: {error}");
+            }
+        }
+        client.producer_ids().to_vec()
     }
 
-    /// Remove both claim files, which gives up everything they claim.
+    /// Remove the claim files, which gives up everything they claim.
     pub(super) fn withdraw(&self) {
         let mut client = self.state.lock();
-        for part in [Part::Displays, Part::Windows] {
+        for part in [Part::Displays, Part::Windows, Part::Held] {
             remove_claim_file(&client.root, &client.producer(part).id);
             client.producer_mut(part).last = None;
         }
-        client.active_window_owners.clear();
-        client.retired_windows.clear();
+        client.forget_windows();
     }
 
     pub(super) fn write_locked(
@@ -387,6 +428,11 @@ impl Publisher {
         let Some(capability) = self.capability(&client.root) else {
             return Ok(None);
         };
+        // A reservation may be the first write in a new session, before inventory sync.
+        client.clear_old_session_pins(&capability);
+        if part == Part::Windows {
+            client.write_if_changed(Part::Held, capability.clone(), &self.gate)?;
+        }
         client.write_if_changed(part, capability, &self.gate)
     }
 
@@ -406,28 +452,25 @@ impl Publisher {
         Ok(())
     }
 
-    fn wait_loop(
-        &self,
-        part: Part,
-        what: &str,
-        refresh: impl Fn(),
-        inspect: impl Fn(&Client, &Capability) -> Result<Progress, WaitError>,
-    ) -> Result<(), WaitError> {
+    /// Wait until `OmniWM` acknowledges `claim`.
+    fn wait(&self, claim: Claim<'_>, refresh: impl Fn()) -> Result<(), WaitError> {
         if objc2::MainThreadMarker::new().is_some() {
             return Err(WaitError::Unavailable(
                 "OmniWM's acknowledgement wait would block the UI thread; retry from a background task"
                     .into(),
             ));
         }
+        let part = claim.part();
         let started = Instant::now();
         let default_deadline = started + ACK_TIMEOUT;
         let deadline = crate::mac::claims::confirm_deadline()
             .map_or(default_deadline, |cap| cap.min(default_deadline));
         let budget = deadline.saturating_duration_since(started);
+        let mut turns = 0;
         loop {
             self.ensure_omniwm_running()?;
             refresh();
-            let (outcome, session) = {
+            let (progress, session) = {
                 let mut client = self.state.lock();
                 self.write_locked(&mut client, part)
                     .map_err(WaitError::Unavailable)?;
@@ -439,9 +482,18 @@ impl Publisher {
                             .into(),
                     ));
                 };
-                (inspect(&client, &capability), capability.session)
+                if matches!(claim, Claim::WindowOwner(_)) && !capability.window_owner_reservations {
+                    return Err(WaitError::Unavailable(
+                        "OmniWM does not advertise window owner reservations; the launch was not started"
+                            .into(),
+                    ));
+                }
+                let progress = client.progress(claim, &capability)?;
+                if matches!(progress, Progress::Pending) && part == Part::Windows {
+                    client.take_turn(claim, &capability, &mut turns);
+                }
+                (progress, capability.session)
             };
-            let progress = outcome?;
             match progress {
                 Progress::Applied
                     if self
@@ -459,7 +511,7 @@ impl Publisher {
                     String::new()
                 };
                 return Err(WaitError::Unavailable(format!(
-                    "OmniWM did not apply the claim for {what} within {}{settling} ({})",
+                    "OmniWM did not apply the {claim} within {}{settling} ({})",
                     format_wait_budget(budget),
                     self.state.lock().generations(part, &session),
                 )));
@@ -469,126 +521,22 @@ impl Publisher {
     }
 
     pub(super) fn wait_window(&self, window: u32, refresh: impl Fn()) -> Result<(), String> {
-        self.wait_loop(
-            Part::Windows,
-            &format!("window {window}"),
-            refresh,
-            |client, capability| {
-                let Some(last) = client.published(Part::Windows, &capability.session) else {
-                    return Ok(Progress::Pending);
-                };
-                let Some(claim) = last.desired.windows.iter().find(|claim| claim.id == window)
-                else {
-                    return Ok(Progress::Pending);
-                };
-                let Some(ack) = client.matching_ack(Part::Windows, capability) else {
-                    return Ok(Progress::Pending);
-                };
-                match ack.window_skip(window, claim.owner_pid) {
-                    Some(WINDOW_NOT_SETTLED) => Ok(Progress::NotSettled),
-                    Some(reason) => Err(WaitError::Refused(format!(
-                        "OmniWM refused the claim for window {window}: {reason}"
-                    ))),
-                    None => Ok(Progress::Applied),
-                }
-            },
-        )
-        .map_err(WaitError::into_message)
+        self.wait(Claim::Window(window), refresh)
+            .map_err(WaitError::into_message)
     }
 
     pub(super) fn wait_reservation(&self, token: &str) -> Result<(), String> {
-        self.wait_loop(
-            Part::Displays,
-            &format!("display reservation {token}"),
-            || {},
-            |client, capability| {
-                let Some(last) = client.published(Part::Displays, &capability.session) else {
-                    return Ok(Progress::Pending);
-                };
-                if !last.desired.reservations.iter().any(|r| r.token == token) {
-                    return Ok(Progress::Pending);
-                }
-                let Some(ack) = client.matching_ack(Part::Displays, capability) else {
-                    return Ok(Progress::Pending);
-                };
-                match ack.reservation_skip(token) {
-                    Some(reason) => Err(WaitError::Refused(format!(
-                        "OmniWM refused the display reservation {token}: {reason}"
-                    ))),
-                    None => Ok(Progress::Applied),
-                }
-            },
-        )
-        .map_err(WaitError::into_message)
+        self.wait(Claim::Reservation(token), || {})
+            .map_err(WaitError::into_message)
     }
 
     pub(super) fn wait_display(&self, id: u32, token: &str) -> Result<(), String> {
-        self.wait_loop(
-            Part::Displays,
-            &format!("display {id}"),
-            || {},
-            |client, capability| {
-                let Some(last) = client.published(Part::Displays, &capability.session) else {
-                    return Ok(Progress::Pending);
-                };
-                if !last.desired.displays.iter().any(|display| display.id == id)
-                    || !last.desired.reservations.iter().any(|r| r.token == token)
-                {
-                    return Ok(Progress::Pending);
-                }
-                let Some(ack) = client.matching_ack(Part::Displays, capability) else {
-                    return Ok(Progress::Pending);
-                };
-                if let Some(reason) = ack.display_skip(id) {
-                    return Err(WaitError::Refused(format!(
-                        "OmniWM refused the claim for display {id}: {reason}"
-                    )));
-                }
-                if let Some(reason) = ack.reservation_skip(token) {
-                    return Err(WaitError::Refused(format!(
-                        "OmniWM refused the display reservation {token}: {reason}"
-                    )));
-                }
-                Ok(Progress::Applied)
-            },
-        )
-        .map_err(WaitError::into_message)
+        self.wait(Claim::Display(id, token), || {})
+            .map_err(WaitError::into_message)
     }
 
     pub(super) fn wait_window_owner(&self, token: &str) -> Result<(), WaitError> {
-        self.wait_loop(
-            Part::Windows,
-            &format!("window owner reservation {token}"),
-            || {},
-            |client, capability| {
-                if !capability.window_owner_reservations {
-                    return Err(WaitError::Unavailable(
-                        "OmniWM does not advertise window owner reservations; the launch was not started"
-                            .into(),
-                    ));
-                }
-                let Some(last) = client.published(Part::Windows, &capability.session) else {
-                    return Ok(Progress::Pending);
-                };
-                if !last
-                    .desired
-                    .window_owner_reservations
-                    .iter()
-                    .any(|r| r.token == token)
-                {
-                    return Ok(Progress::Pending);
-                }
-                let Some(ack) = client.matching_ack(Part::Windows, capability) else {
-                    return Ok(Progress::Pending);
-                };
-                if let Some(reason) = ack.reservation_skip(token) {
-                    return Err(WaitError::Refused(format!(
-                        "OmniWM refused the window owner reservation {token}: {reason}"
-                    )));
-                }
-                Ok(Progress::Applied)
-            },
-        )
+        self.wait(Claim::WindowOwner(token), || {})
     }
 
     pub(super) fn reserve_window_owner(

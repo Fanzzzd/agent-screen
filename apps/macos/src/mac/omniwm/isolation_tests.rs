@@ -157,7 +157,7 @@ fn an_owner_reservation_shares_a_file_with_the_windows_that_replace_it() {
     assert_eq!(owners.len(), 1);
     assert_eq!(owners[0].windows, vec![window(7, 99)]);
     assert!(owners[0].displays.is_empty());
-    assert_eq!(documents.len(), 2);
+    assert_eq!(documents.len(), 3);
 }
 
 #[test]
@@ -171,7 +171,7 @@ fn the_first_empty_sync_writes_no_file() {
     sync(&publisher, &claims());
     sync(&publisher, &Claims::new());
     let withdrawn = documents(temp.path());
-    assert_eq!(withdrawn.len(), 2);
+    assert_eq!(withdrawn.len(), 3);
     for document in withdrawn.values() {
         assert_eq!(document.generation, 2);
         assert!(document.windows.is_empty() && document.displays.is_empty());
@@ -194,7 +194,7 @@ fn a_new_session_with_nothing_claimed_starts_without_a_file() {
 
     sync(&publisher, &claims());
     let documents = documents(temp.path());
-    assert_eq!(documents.len(), 2);
+    assert_eq!(documents.len(), 3);
     for document in documents.values() {
         assert_eq!(document.session, "SESSION-B");
         assert_eq!(document.generation, 2);
@@ -257,7 +257,7 @@ fn a_timeout_reports_the_required_and_last_acknowledged_generation() {
     }
     claims.claim(8, 5);
     sync(&publisher, &claims);
-    let _deadline = soon();
+    let _deadline = within(Duration::from_millis(150));
     let error = publisher.wait_window(8, || {}).unwrap_err();
     assert!(
         error.ends_with("(required generation 2, last acknowledged 1)"),
@@ -271,17 +271,17 @@ fn a_timeout_reports_the_required_and_last_acknowledged_generation() {
 }
 
 #[test]
-fn quitting_and_the_dead_process_sweep_remove_both_files() {
+fn quitting_and_the_dead_process_sweep_remove_every_file() {
     let temp = root();
     let running = publisher(temp.path());
     sync(&running, &claims());
     let own: Vec<_> = documents(temp.path()).into_keys().collect();
     let dead = publisher(temp.path());
     sync(&dead, &claims());
-    assert_eq!(documents(temp.path()).len(), 4);
+    assert_eq!(documents(temp.path()).len(), 6);
 
     let swept = sweep_dead_in(temp.path(), &own, |_, _| ProducerLiveness::Dead);
-    assert_eq!(swept, 2);
+    assert_eq!(swept, 3);
     assert_eq!(documents(temp.path()).into_keys().collect::<Vec<_>>(), own);
 
     running.withdraw();
@@ -306,14 +306,14 @@ fn a_quit_never_waits_for_a_write_and_no_claim_file_comes_after_it() {
     }
     publisher.publish(Part::Displays).unwrap();
     publisher.publish(Part::Windows).unwrap();
-    assert_eq!(files(), 2);
+    assert_eq!(files(), 3);
     publisher.state.lock().desired.windows.push(window(8, 99));
     std::thread::scope(|scope| {
         let mut writer = None;
         publisher.gate.put(
             || {
                 writer = Some(scope.spawn(|| publisher.publish(Part::Windows)));
-                while files() < 3 {
+                while files() < 4 {
                     std::thread::yield_now();
                 }
                 assert!(publisher.state.try_lock().is_none());
@@ -327,4 +327,170 @@ fn a_quit_never_waits_for_a_write_and_no_claim_file_comes_after_it() {
     assert_eq!(files(), 0);
     assert_eq!(publisher.publish(Part::Windows), Ok(None));
     assert_eq!(files(), 0);
+}
+
+/// Windows 7 and 8, where 7 is a pop-up its app hid while a display held it.
+fn beside_a_hidden_popup() -> Claims {
+    let mut claims = claims();
+    claims.claim(8, 5);
+    claims
+}
+
+fn within(limit: Duration) -> crate::mac::claims::ConfirmDeadline {
+    crate::mac::claims::confirm_before(Instant::now() + limit)
+}
+
+#[test]
+fn a_window_that_never_settles_blocks_no_other_window_or_launch() {
+    let temp = root();
+    let publisher = publisher(temp.path());
+    let omniwm = FakeOmniWM::start(temp.path(), Duration::ZERO, Some((7, Unsettled::Silent)));
+    sync(&publisher, &beside_a_hidden_popup());
+
+    publisher.wait_window(8, || {}).unwrap();
+    let owner = publisher.reserve_window_owner(99).unwrap();
+    assert!(owner.is_some());
+
+    // The hidden pop-up stays claimed, away from the file the waits look at.
+    let holding = |documents: &BTreeMap<String, ClaimDocument>, id| {
+        let named = |document: &&ClaimDocument| document.windows.contains(&window(id, 99));
+        documents.values().filter(named).count()
+    };
+    let before = documents(temp.path());
+    assert_eq!(before.len(), 3);
+    assert_eq!((holding(&before, 7), holding(&before, 8)), (1, 2));
+    let held = |documents: &BTreeMap<String, ClaimDocument>| {
+        documents[&publisher.state.lock().held.id].generation
+    };
+    let generation = held(&before);
+
+    let deadline = soon();
+    let error = publisher.wait_window(7, || {}).unwrap_err();
+    assert!(error.contains("did not apply the claim for window 7"));
+    drop(deadline);
+
+    omniwm.settle();
+    publisher.wait_window(7, || {}).unwrap();
+    publisher.wait_window(8, || {}).unwrap();
+    let after = documents(temp.path());
+    assert_eq!((holding(&after, 7), holding(&after, 8)), (2, 2));
+    // OmniWM reads the files one by one: the one that names both never changes.
+    assert_eq!((held(&after), generation), (1, 1));
+
+    publisher.close(Instant::now() + Duration::from_secs(1));
+    assert!(documents(temp.path()).is_empty());
+}
+
+/// A launch claims its window several times while it shows on the user's
+/// screen, so only the first wait may spend a `TURN`.
+#[test]
+fn only_the_first_wait_beside_a_window_that_never_settles_is_slow() {
+    let temp = root();
+    let publisher = publisher(temp.path());
+    let _omniwm = FakeOmniWM::start(temp.path(), Duration::ZERO, Some((7, Unsettled::Silent)));
+    let mut claims = beside_a_hidden_popup();
+    sync(&publisher, &claims);
+    publisher.wait_window(8, || {}).unwrap();
+
+    let started = Instant::now();
+    for _ in 0..4 {
+        claims.release(8);
+        sync(&publisher, &claims);
+        claims.claim(8, 5);
+        sync(&publisher, &claims);
+        publisher.wait_window(8, || {}).unwrap();
+    }
+    let took = started.elapsed();
+    assert!(took < 4 * publisher::TURN, "{took:?}");
+}
+
+#[test]
+fn waits_for_a_window_that_never_settles_let_the_others_through() {
+    let temp = root();
+    let publisher = publisher(temp.path());
+    let _omniwm = FakeOmniWM::start(temp.path(), Duration::ZERO, Some((7, Unsettled::Silent)));
+    sync(&publisher, &beside_a_hidden_popup());
+
+    std::thread::scope(|scope| {
+        for _ in 0..3 {
+            scope.spawn(|| publisher.wait_window(7, || {}).unwrap_err());
+        }
+        std::thread::sleep(Duration::from_millis(50));
+        let window = scope.spawn(|| publisher.wait_window(8, || {}));
+        let owner = scope.spawn(|| {
+            publisher
+                .reserve_window_owner(99)
+                .map(|owner| owner.is_some())
+        });
+        window.join().unwrap().unwrap();
+        assert_eq!(owner.join().unwrap(), Ok(true));
+    });
+}
+
+/// `OmniWM` keeps refusing a window it saw close until a file omits it, and
+/// another file's acknowledgement doesn't speak for the refused claim.
+#[test]
+fn a_refused_window_stays_refused() {
+    let temp = root();
+    let publisher = publisher(temp.path());
+    sync(&publisher, &claims());
+    let documents = documents(temp.path());
+    let id = &publisher.state.lock().windows.id.clone();
+    let document = &documents[id];
+    let skipped = SkippedResource {
+        kind: "window".into(),
+        id: Some(7),
+        owner_pid: Some(99),
+        token: None,
+        reason: "windowNotPresent".into(),
+    };
+    write_ack(temp.path(), id, document, vec![skipped]);
+    std::thread::sleep(Duration::from_millis(300));
+    let error = publisher.wait_window(7, || {}).unwrap_err();
+    assert!(error.contains("refused the claim for window 7: windowNotPresent"));
+    assert_eq!(self::documents(temp.path()).len(), 3);
+}
+
+/// A launch beside the hidden pop-up set every window aside. What claimed
+/// them then went, with `OmniWM`'s session or by a withdrawal.
+#[test]
+fn a_window_set_aside_comes_back_after_a_new_session_or_a_withdrawal() {
+    let new_session = r#"{"protocol":"omniwm.external-claims","versions":[1],"session":"SESSION-B",
+        "claimsDirectory":"v1/claims","windowOwnerReservations":true}"#;
+    for restarts in [true, false] {
+        let temp = root();
+        let publisher = publisher(temp.path());
+        let omniwm = FakeOmniWM::start(temp.path(), Duration::ZERO, Some((7, Unsettled::Silent)));
+        sync(&publisher, &beside_a_hidden_popup());
+        drop(publisher.reserve_window_owner(99).unwrap());
+        assert_eq!(publisher.state.lock().aside.len(), 2);
+
+        omniwm.settle();
+        if restarts {
+            fs_err::write(temp.path().join("capability.json"), new_session).unwrap();
+        } else {
+            publisher.withdraw();
+        }
+        let _deadline = within(Duration::from_secs(2));
+        publisher.wait_window(8, || {}).unwrap();
+        publisher.wait_window(7, || {}).unwrap();
+    }
+}
+
+/// The next app holds the windows from the hand-over on, set aside or not.
+#[test]
+fn a_hand_over_names_the_windows_set_aside_too() {
+    let temp = root();
+    let publisher = publisher(temp.path());
+    let _omniwm = FakeOmniWM::start(temp.path(), Duration::ZERO, Some((7, Unsettled::Silent)));
+    sync(&publisher, &beside_a_hidden_popup());
+    publisher.wait_window(8, || {}).unwrap();
+
+    let handed = publisher.hand_over(std::process::id());
+    publisher.close(Instant::now() + Duration::from_secs(1));
+    let left = documents(temp.path());
+    assert!(left.keys().all(|id| handed.contains(id)));
+    for id in [7, 8] {
+        assert!(left.values().any(|d| d.windows.contains(&window(id, 99))));
+    }
 }

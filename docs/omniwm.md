@@ -53,6 +53,11 @@ claim before moving the window. It confirms each display by ID and UUID.
 
 Displays and windows go in separate claim files, each with its own producer ID.
 A window that OmniWM cannot settle yet therefore never delays a new display.
+OmniWM acknowledges no file with a window that Accessibility stops listing, such
+as a pop-up its app hid. When the window file goes 500 ms without an
+acknowledgement, Agent Screen keeps only the window or reservation it needs
+there, and each other window returns when an action needs it. A third file, which
+no action waits for, names every window throughout, so all of them stay claimed.
 If OmniWM skips a window with `windowNotSettled`, Agent Screen keeps waiting. A
 wait that runs out after 5 seconds fails the action and leaves the window where
 it is. The error names the generation Agent Screen needed and the last one

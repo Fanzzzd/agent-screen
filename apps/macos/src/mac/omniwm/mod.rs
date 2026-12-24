@@ -2,6 +2,7 @@
 //! The file is published before a display or window move; an acknowledgement
 //! for the exact generation gates the operation.
 
+mod desired;
 mod fs;
 #[cfg(test)]
 mod fs_tests;
@@ -13,10 +14,11 @@ mod tests;
 pub(crate) use provider::PROVIDER;
 pub(crate) use publisher::{Reservation, WindowOwnerReservationGuard};
 
+use self::desired::{Desired, Part};
 use self::fs::{
     CapabilityFile, ProducerLiveness, read_capability, read_capability_raw, sweep_dead_in,
 };
-use self::publisher::{Desired, Part, Publisher};
+use self::publisher::Publisher;
 use crate::mac::claims::OwnerReservationError;
 use agent_screen_model::claims::Claims;
 use agent_screen_model::omniwm_claims::{
@@ -174,8 +176,7 @@ pub(crate) fn status() -> Option<Status> {
 /// (killed or crashed past the panic hook). At start.
 pub(crate) fn sweep_dead() {
     let own = PUBLISHER.get().map_or_else(Vec::new, |publisher| {
-        let client = publisher.state.lock();
-        vec![client.displays.id.clone(), client.windows.id.clone()]
+        publisher.state.lock().producer_ids().to_vec()
     });
     let _ = sweep_dead_in(&root(), &own, producer_liveness);
 }
@@ -278,6 +279,7 @@ fn sync_with_inventory_and_uuids(
     }
 
     let claimed: BTreeSet<u32> = claims.windows().map(|(id, _)| id).collect();
+    client.aside.retain(|id| claimed.contains(id));
     let mut windows = Vec::new();
     for id in &claimed {
         let Some(&owner_pid) = owners.get(id) else {

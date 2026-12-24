@@ -260,6 +260,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
       bar.addItem(fileItem)
       NSApp.mainMenu = bar
     }
+    // FIELD_POPUP=ms: start with a small borderless window as well, as a
+    // mail app's suggestions, and hide it after ms without closing it.
+    if let ms = Double(ProcessInfo.processInfo.environment["FIELD_POPUP"] ?? "") {
+      let popup = NSWindow(contentRect: NSRect(x: 220, y: 220, width: 380, height: 34),
+                           styleMask: [.borderless], backing: .buffered, defer: false)
+      popup.isReleasedWhenClosed = false
+      popup.title = "Field popup"
+      popup.orderFront(nil)
+      DispatchQueue.main.asyncAfter(deadline: .now() + ms / 1000) { popup.orderOut(nil) }
+    }
     // FIELD_REOPEN=ms: close the window after ms and open a new one, titled
     // "Field again", as a VM viewer does when its guest reboots (#46).
     if let ms = Double(ProcessInfo.processInfo.environment["FIELD_REOPEN"] ?? "") {

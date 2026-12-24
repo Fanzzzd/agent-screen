@@ -324,6 +324,7 @@ pub const SCRIPTS: &[Script] = &[
     script("keys", &[AgentInput, Browser], Full, Agent, 1),
     script("lastapp", &[Displays, Windows], Full, Agent, 1),
     script("latewindow", &[Windows], Full, Agent, 1).hands_off(),
+    script("hiddenpopup", &[Windows], Full, Agent, 1).hands_off(),
     script("hiddenrecovery", &[Windows], Full, Agent, 1).hands_off(),
     script("launchflash", &[Windows], Full, Agent, 1).hands_off(),
     script("launchagain", &[Windows], Full, Agent, 1).hands_off(),
