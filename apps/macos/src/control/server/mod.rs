@@ -15,12 +15,10 @@
 //! `Event`s and replies come back through a oneshot channel.
 
 use agent_screen_mcp::ledger::{Kept, Ledger};
-use agent_screen_mcp::line::{Line, read_capped};
 use agent_screen_mcp::pipe::FirstLine;
-use agent_screen_mcp::{AbortOnDrop, AppLink};
+use agent_screen_mcp::{AppLink, serve};
 use futures::channel::{mpsc, oneshot};
 use parking_lot::Mutex;
-use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
@@ -28,7 +26,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
+use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
@@ -327,12 +325,6 @@ fn keep<H>(
     kept
 }
 
-/// How long a new connection may take to send its first line, and how long
-/// that line may be: a pipe's hello or a v1 request.
-const FIRST_LINE_WITHIN: std::time::Duration = std::time::Duration::from_secs(10);
-const FIRST_LINE_MAX: usize = 1 << 20;
-/// The longest v1 request line.
-const LINE_MAX: usize = 16 << 20;
 /// The wait after a failed accept.
 const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
 
@@ -454,30 +446,6 @@ fn identified(shared: &Shared, connection: u64, peer: Option<Peer>) {
     }
 }
 
-/// Wraps a pipe's reader: when it reaches the end, `closed` cancels at once,
-/// before the MCP host has finished with its calls.
-struct UntilEnd<R> {
-    inner: R,
-    closed: CancellationToken,
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for UntilEnd<R> {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let polled = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let std::task::Poll::Ready(result) = &polled
-            && (result.is_err() || (buf.filled().len() == before && buf.remaining() > 0))
-        {
-            self.closed.cancel();
-        }
-        polled
-    }
-}
-
 /// One socket connection: its first line says whether a pipe or a v1
 /// process holds it.
 async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Shared>) {
@@ -493,83 +461,48 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
     });
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
-    // A peer that says nothing, or sends a line with no end, must not
-    // hold its task and descriptor for good (#288).
-    let mut bytes = Vec::new();
-    let read = tokio::time::timeout(
-        FIRST_LINE_WITHIN,
-        read_capped(&mut reader, &mut bytes, FIRST_LINE_MAX),
-    )
-    .await;
-    if !matches!(read, Ok(Ok(Line::Read))) {
-        tracing::debug!("control: connection {connection} sent no first line: {read:?}");
-    }
-    let first = String::from_utf8_lossy(&bytes).into_owned();
-    if matches!(read, Ok(Ok(Line::Read))) {
-        match agent_screen_mcp::pipe::first_line(&first) {
-            FirstLine::Pipe(hello) => {
-                tracing::info!(
-                    "control: pipe {} (parent {}) on connection {connection}{}",
-                    hello.client.pid,
-                    hello.parent_pid,
-                    if hello.resumed { ", resumed" } else { "" }
-                );
-                identified(&shared, connection, peer);
-                // The client's app is a Protected App while the pipe lives
-                // (ADR 0025).
-                let parent = i32::try_from(hello.parent_pid).unwrap_or(0);
-                if let Err(e) = tokio::task::spawn_blocking(move || {
-                    crate::autonomy::client_connected(connection, parent);
-                })
-                .await
-                {
-                    tracing::warn!("control: registering connection {connection} failed: {e}");
-                }
-                if writer
-                    .write_all(&agent_screen_mcp::pipe::accept_line())
-                    .await
-                    .is_ok()
-                {
-                    // The host's own connections into the app close when
-                    // the pipe does, so the session's Disconnect Grace
-                    // starts then, whatever calls the host still holds.
-                    let closed = CancellationToken::new();
-                    let link = in_process(shared.clone(), closed.clone());
-                    let reader = UntilEnd {
-                        inner: reader,
-                        closed: closed.clone(),
-                    };
-                    let client = agent_screen_mcp::host::Client::piped(hello);
-                    let ledger = shared.ledger.clone();
-                    if let Err(error) =
-                        agent_screen_mcp::host::serve(reader, writer, client, link, ledger).await
-                    {
-                        tracing::info!("control: pipe on connection {connection} ended: {error}");
-                    }
-                    closed.cancel();
-                }
-                crate::autonomy::client_closed(connection);
+    let Some((asks, line)) = serve::read_first(&mut reader).await else {
+        return;
+    };
+    match asks {
+        FirstLine::Pipe(hello) => {
+            tracing::info!(
+                "control: pipe {} (parent {}) on connection {connection}{}",
+                hello.client.pid,
+                hello.parent_pid,
+                if hello.resumed { ", resumed" } else { "" }
+            );
+            identified(&shared, connection, peer);
+            // The client's app is a Protected App while the pipe lives
+            // (ADR 0025).
+            let parent = i32::try_from(hello.parent_pid).unwrap_or(0);
+            if let Err(e) = tokio::task::spawn_blocking(move || {
+                crate::autonomy::client_connected(connection, parent);
+            })
+            .await
+            {
+                tracing::warn!("control: registering connection {connection} failed: {e}");
             }
-            FirstLine::Refused(reply) => {
-                // The refused peer may already be gone.
-                writer.write_all(&reply).await.ok();
-            }
-            FirstLine::V1 => {
-                identified(&shared, connection, peer);
-                let ended = || {
-                    lock_peers(&shared).remove(&connection);
-                };
-                serve(
-                    reader,
-                    writer,
-                    Some(first),
-                    connection,
-                    &shared.events,
-                    StreamLifetime::Socket,
-                    ended,
-                )
-                .await;
-            }
+            let ledger = shared.ledger.clone();
+            serve::serve_pipe(reader, writer, hello, ledger, |closed| {
+                in_process(shared.clone(), closed)
+            })
+            .await;
+            crate::autonomy::client_closed(connection);
+        }
+        FirstLine::Refused(reply) => {
+            // The refused peer may already be gone.
+            writer.write_all(&reply).await.ok();
+        }
+        FirstLine::V1 => {
+            identified(&shared, connection, peer);
+            let requests = Requests {
+                shared: shared.clone(),
+                connection,
+                session: true,
+            };
+            let closed = CancellationToken::new();
+            serve::serve_v1(reader, writer, Some(line), requests, closed, None).await;
         }
     }
     lock_peers(&shared).remove(&connection);
@@ -581,219 +514,96 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
 fn in_process(shared: Arc<Shared>, closed: CancellationToken) -> AppLink {
     let current = AtomicU64::new(0);
     AppLink::Session(Arc::new(move |input_wait| {
-        let connection = if input_wait.is_some() {
-            current.load(Ordering::Acquire)
-        } else {
+        let session = input_wait.is_none();
+        let connection = if session {
             let connection = shared.connection();
             current.store(connection, Ordering::Release);
             connection
+        } else {
+            current.load(Ordering::Acquire)
         };
-        // One stream each way, so dropping the host's writer is an EOF here
-        // and the app's closing is one there.
-        let (host_writes, app_reads) = tokio::io::duplex(1 << 20);
-        let (app_writes, host_reads) = tokio::io::duplex(1 << 20);
-        let shared = shared.clone();
+        let (host, (reader, writer)) = serve::in_process();
+        let requests = Requests {
+            shared: shared.clone(),
+            connection,
+            session,
+        };
         let closed = closed.clone();
-        tokio::spawn(async move {
-            serve(
-                BufReader::new(app_reads),
-                app_writes,
-                None,
-                connection,
-                &shared.events,
-                StreamLifetime::Host { closed, input_wait },
-                || {},
-            )
-            .await;
-        });
-        (
-            Box::new(host_reads) as agent_screen_mcp::endpoint::Reader,
-            Box::new(host_writes) as agent_screen_mcp::endpoint::Writer,
-        )
+        tokio::spawn(serve::serve_v1(
+            reader, writer, None, requests, closed, input_wait,
+        ));
+        host
     }))
 }
 
-enum StreamLifetime {
-    Socket,
-    Host {
-        closed: CancellationToken,
-        input_wait: Option<CancellationToken>,
-    },
+/// A v1 connection's way to the main thread.
+struct Requests {
+    shared: Arc<Shared>,
+    connection: u64,
+    /// The connection is its session's own, not one input call's: the app
+    /// hears when it closes.
+    session: bool,
 }
 
-/// A v1 connection: app-level NDJSON requests, from a v1 MCP process or an
-/// MCP host in this app. `first` is its first line, already read. It ends
-/// at the reader's end, or when `closed` is cancelled; then `ended` runs and
-/// the app hears the connection closed, before replies still pending.
-async fn serve<R, W>(
-    mut reader: BufReader<R>,
-    mut writer: W,
-    first: Option<String>,
-    connection: u64,
-    events: &mpsc::UnboundedSender<Event>,
-    lifetime: StreamLifetime,
-    ended: impl FnOnce(),
-) where
-    R: AsyncRead + Unpin + Send,
-    W: AsyncWrite + Unpin + Send + 'static,
-{
-    let (closed, input_wait) = match lifetime {
-        StreamLifetime::Socket => (None, None),
-        StreamLifetime::Host { closed, input_wait } => (Some(closed), input_wait),
-    };
-    let disposable = input_wait.is_some();
-    let wait = input_wait.unwrap_or_default();
-    // Replies are written in the order they finish, from one task.
-    let (lines, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    let mut write_task = AbortOnDrop(tokio::spawn(async move {
-        while let Some(line) = outgoing.recv().await {
-            if writer.write_all(&line).await.is_err() {
-                break;
-            }
-        }
-    }));
-    let mut responders = JoinSet::new();
+impl serve::App for Requests {
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
 
-    let mut pending = first;
-    let mut line = String::new();
-    let mut bytes = Vec::new();
-    loop {
-        line.clear();
-        if let Some(first) = pending.take() {
-            line = first;
-        } else {
-            let read = match closed.as_ref() {
-                // The close first: a call still running after the pipe
-                // ended may open a connection and send at once, and the
-                // app must not serve it.
-                Some(closed) => tokio::select! {
-                    biased;
-                    () = closed.cancelled() => break,
-                    read = read_capped(&mut reader, &mut bytes, LINE_MAX) => read,
-                },
-                None => read_capped(&mut reader, &mut bytes, LINE_MAX).await,
-            };
-            match read {
-                Ok(Line::Read) => {}
-                Ok(Line::TooLong) => {
-                    tracing::warn!(
-                        "control: connection {connection} sent a line over {LINE_MAX} bytes; closing it"
-                    );
-                    break;
-                }
-                Ok(Line::End) | Err(_) => break,
-            }
-            // A line that isn't UTF-8 is no request, as bad JSON isn't; it
-            // no longer ends the connection.
-            line = String::from_utf8_lossy(&bytes).into_owned();
-        }
-        let Ok(Value::Object(raw)) = serde_json::from_str::<Value>(line.trim_end()) else {
-            continue;
-        };
-        let Ok(RpcRequest { id, method, params }) = serde_json::from_value(Value::Object(raw))
-        else {
-            continue;
-        };
-        // Diagnostics never registers a session or touches the main/UI thread.
-        if let Some(mut reply) = agent_screen_mcp::diagnostics::control_reply(
-            id.clone(),
-            &method,
-            env!("CARGO_PKG_VERSION"),
-        ) {
-            // Why the last displays ended, from memory the main thread
-            // doesn't hold (#326).
-            reply["result"]["endedDisplays"] = crate::lifecycle::recent_ends();
-            // The feed this app updates from (ADR 0012), for reports.
-            reply["result"]["updateChannel"] = json!(crate::mac::update::channel().as_str());
-            reply["result"]["autonomy"] = crate::autonomy::diagnostics();
-            // The displays' classes and Universal Control's stored link,
-            // in English, with no UUID and no name.
-            reply["result"]["displays"] = crate::mac::uc::diagnostics();
-            // "Displays have separate Spaces" off, recorded only: Agent
-            // Screen moves stray windows itself and warns nobody.
-            reply["result"]["sharedSpaces"] = json!(crate::mac::spaces::shared());
-            let mut bytes = serde_json::to_vec(&reply).unwrap_or_default();
-            bytes.push(b'\n');
-            // The writer ends first when the connection drops.
-            lines.send(bytes).ok();
-            continue;
-        }
-        let params = match params {
-            Value::Object(params) => params,
-            _ => Map::new(),
-        };
-        if disposable && wait.is_cancelled() {
-            break;
-        }
+    fn diagnostics(&self, result: &mut Value) {
+        // Why the last displays ended, from memory the main thread
+        // doesn't hold (#326).
+        result["endedDisplays"] = crate::lifecycle::recent_ends();
+        // The feed this app updates from (ADR 0012), for reports.
+        result["updateChannel"] = json!(crate::mac::update::channel().as_str());
+        result["autonomy"] = crate::autonomy::diagnostics();
+        // The displays' classes and Universal Control's stored link,
+        // in English, with no UUID and no name.
+        result["displays"] = crate::mac::uc::diagnostics();
+        // "Displays have separate Spaces" off, recorded only: Agent
+        // Screen moves stray windows itself and warns nobody.
+        result["sharedSpaces"] = json!(crate::mac::spaces::shared());
+    }
+
+    fn request(
+        &self,
+        method: String,
+        params: Map<String, Value>,
+        input_wait: &CancellationToken,
+    ) -> Option<impl Future<Output = Result<Map<String, Value>, Value>> + Send + 'static> {
+        let connection = self.connection;
         let span = tracing::debug_span!(
             "control.request",
             connection,
             method = agent_screen_mcp::protocol::ControlMethod::log_label(&method)
         );
         let (reply, answer) = oneshot::channel();
-        if events
-            .unbounded_send(Event::Request {
-                connection,
-                method,
-                params,
-                reply,
-                input_wait: wait.clone(),
-            })
-            .is_err()
-        {
-            break;
-        }
-        while responders.try_join_next().is_some() {}
-        let lines = lines.clone();
-        responders.spawn(
-            async move {
-                let bytes = format_reply_line(&id, answer.await);
-                // The writer ends first when the connection drops.
-                lines.send(bytes).ok();
-            }
-            .instrument(span),
-        );
+        let request = Event::Request {
+            connection,
+            method,
+            params,
+            reply,
+            input_wait: input_wait.clone(),
+        };
+        self.shared.events.unbounded_send(request).ok()?;
+        let answer = async move {
+            answer
+                .await
+                .unwrap_or_else(|_| Err(ControlError::failed("the app dropped the request")))
+                .map_err(ControlError::into_wire)
+        };
+        Some(answer.instrument(span))
     }
-    ended();
-    // The app side is gone at shutdown.
-    wait.cancel();
-    if !disposable {
-        events.unbounded_send(Event::Closed { connection }).ok();
-    }
-    drop(lines);
-    // Release the read half before draining pending responders so a
-    // disconnected client's socket FD is not pinned by a slow reply.
-    drop(reader);
-    if disposable || closed.as_ref().is_some_and(CancellationToken::is_cancelled) {
-        // Its MCP host is gone: nobody reads the replies still pending.
-        responders.abort_all();
-        write_task.0.abort();
-    }
-    while responders.join_next().await.is_some() {}
-    // An aborted writer reports itself cancelled.
-    (&mut write_task.0).await.ok();
-}
 
-fn format_reply_line(id: &Value, answer: Result<Reply, oneshot::Canceled>) -> Vec<u8> {
-    let message = match answer {
-        Ok(Ok(result)) => json!({ "id": id, "result": result }),
-        Ok(Err(error)) => json!({ "id": id, "error": error.into_wire() }),
-        Err(_) => {
-            json!({ "id": id, "error": { "code": "failed", "message": "the app dropped the request" } })
+    fn ended(&self) {
+        if self.session {
+            let connection = self.connection;
+            lock_peers(&self.shared).remove(&connection);
+            // The app side is gone at shutdown.
+            self.shared
+                .events
+                .unbounded_send(Event::Closed { connection })
+                .ok();
         }
-    };
-    let mut bytes = serde_json::to_vec(&message).unwrap_or_default();
-    bytes.push(b'\n');
-    bytes
-}
-
-#[derive(Deserialize)]
-struct RpcRequest {
-    #[serde(default)]
-    id: Value,
-    method: String,
-    #[serde(default)]
-    params: Value,
+    }
 }
 
 #[cfg(test)]

@@ -763,8 +763,7 @@ fn create_display_reply(managed: &ManagedDisplay, reused: bool) -> Map<String, V
 pub(super) fn parse_request<T: DeserializeOwned>(
     params: &Map<String, Value>,
 ) -> Result<T, CoreError> {
-    serde_json::from_value(Value::Object(params.clone()))
-        .map_err(|err| CoreError::invalid(format!("invalid request parameters: {err}")))
+    agent_screen_mcp::protocol::parse(params).map_err(CoreError::invalid)
 }
 
 fn validate_dim(

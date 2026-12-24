@@ -20,6 +20,7 @@ pub struct DisplayOnlyRequest {
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentReadyRequest {
+    #[serde(default)]
     pub client: String,
 }
 
@@ -56,10 +57,13 @@ pub struct AdoptGroup {
 #[serde(rename_all = "camelCase")]
 pub struct CreateDisplayRequest {
     pub session_key: String,
+    #[serde(default = "agent")]
     pub client: String,
+    #[serde(default)]
     pub title: String,
     pub width: Option<i64>,
     pub height: Option<i64>,
+    #[serde(default)]
     pub new: bool,
     pub adopt_groups: Option<Vec<AdoptGroup>>,
     pub turns: Option<Vec<SavedTurn>>,
@@ -110,7 +114,9 @@ pub struct ZoomScreenshotRequest {
 #[serde(rename_all = "camelCase")]
 pub struct FollowUpRequest {
     pub display_id: i64,
+    #[serde(default)]
     pub settle: bool,
+    #[serde(default)]
     pub news: bool,
 }
 
@@ -121,9 +127,13 @@ pub struct ClickRequest {
     pub display_id: i64,
     pub x: f64,
     pub y: f64,
+    #[serde(default = "left")]
     pub button: String,
+    #[serde(default = "once")]
     pub count: u8,
+    #[serde(default)]
     pub modifiers: Vec<String>,
+    #[serde(default)]
     pub real_input: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
@@ -155,7 +165,9 @@ pub struct DragRequest {
     pub from_y: f64,
     pub to_x: f64,
     pub to_y: f64,
+    #[serde(default)]
     pub modifiers: Vec<String>,
+    #[serde(default)]
     pub real_input: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
@@ -168,7 +180,9 @@ pub struct DragRequest {
 #[serde(rename_all = "camelCase")]
 pub struct MouseButtonRequest {
     pub display_id: i64,
+    #[serde(default)]
     pub modifiers: Vec<String>,
+    #[serde(default)]
     pub real_input: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<f64>,
@@ -187,8 +201,11 @@ pub struct ScrollRequest {
     pub display_id: i64,
     pub x: f64,
     pub y: f64,
+    #[serde(default)]
     pub delta_x: f64,
+    #[serde(default)]
     pub delta_y: f64,
+    #[serde(default)]
     pub modifiers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
@@ -202,6 +219,7 @@ pub struct ScrollRequest {
 pub struct HoldKeyRequest {
     pub display_id: i64,
     pub keys: String,
+    #[serde(default = "one_second")]
     pub seconds: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
@@ -215,6 +233,7 @@ pub struct HoldKeyRequest {
 pub struct TypeRequest {
     pub display_id: i64,
     pub text: String,
+    #[serde(default)]
     pub via_input_method: bool,
     pub input_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -229,6 +248,7 @@ pub struct TypeRequest {
 pub struct KeyRequest {
     pub display_id: i64,
     pub keys: String,
+    #[serde(default)]
     pub via_input_method: bool,
     pub input_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -364,12 +384,16 @@ pub struct WaitForChangeRequest {
     pub window_id: i64,
     pub root: Option<usize>,
     pub max_depth: Option<usize>,
+    #[serde(default)]
     pub conditions: WaitConditionsRequest,
+    #[serde(default = "thirty_seconds")]
     pub timeout_seconds: f64,
     pub baseline: Option<String>,
+    #[serde(default)]
     pub baseline_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub baseline_truncation_reasons: Vec<String>,
+    #[serde(default)]
     pub wait_id: u64,
 }
 
@@ -413,6 +437,7 @@ pub struct RequestHelpRequest {
     pub display_id: i64,
     pub reason: String,
     pub steps: Option<Vec<String>>,
+    #[serde(default)]
     pub answers: bool,
 }
 
@@ -439,7 +464,9 @@ pub struct RequestControlRequest {
 pub struct WaitForControlRequest {
     pub display_id: i64,
     pub timeout_seconds: Option<f64>,
+    #[serde(default)]
     pub done_signals: bool,
+    #[serde(default)]
     pub wait_id: u64,
 }
 
@@ -464,6 +491,7 @@ pub struct AppNotesGetRequest {
 pub struct AppNotesSetRequest {
     pub bundle_id: String,
     pub note: String,
+    #[serde(default)]
     pub append: bool,
 }
 
@@ -472,5 +500,26 @@ pub struct AppNotesSetRequest {
 #[serde(rename_all = "camelCase")]
 pub struct AppNotesDeleteRequest {
     pub bundle_id: String,
+    #[serde(default)]
     pub reset_defaults: bool,
+}
+
+fn agent() -> String {
+    "agent".into()
+}
+
+fn left() -> String {
+    "left".into()
+}
+
+const fn once() -> u8 {
+    1
+}
+
+const fn one_second() -> f64 {
+    1.0
+}
+
+const fn thirty_seconds() -> f64 {
+    30.0
 }

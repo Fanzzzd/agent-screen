@@ -362,7 +362,9 @@ fn app_notes(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let (reply, changed) = crate::control::app_notes::handle(method, p)?;
+    let (reply, changed) =
+        agent_screen_mcp::answer_app_notes(crate::state::store(), method, p.raw())
+            .map_err(ControlError::invalid)?;
     if changed {
         core.update(cx, |_, cx| cx.notify());
     }

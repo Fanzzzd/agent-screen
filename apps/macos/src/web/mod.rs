@@ -27,13 +27,10 @@ const STREAM_FPS: i32 = 8;
 const MIN_FRAME_INTERVAL: Duration = Duration::from_millis(125);
 const INITIAL_FRAME_WAIT: Duration = Duration::from_millis(1500);
 const FIRST_SEND_TIMEOUT: Duration = Duration::from_secs(4);
-const HEADER_READ_TIMEOUT: Duration = Duration::from_secs(5);
-const STREAM_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 const FRAME_LEASE_GRACE: Duration = Duration::from_secs(5);
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 /// Connections served at once; a further one is closed at once.
 const MAX_CONNECTIONS: usize = 32;
-const MAX_REQUEST_BYTES: usize = 8192;
 
 pub(crate) enum Event {
     Subscribe {

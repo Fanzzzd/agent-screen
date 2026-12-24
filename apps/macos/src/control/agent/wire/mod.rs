@@ -33,10 +33,7 @@ pub(in crate::control) use input::{
     key_text, modifiers, mouse_button_params, phone_click_params, point_hint, point_xy,
     popup_click_or_drag_point, popup_hold_next, popup_point, scroll_params, type_params,
 };
-pub(in crate::control) use report::{
-    AppNotesDeleteParams, AppNotesSetParams, app_notes_delete_params, app_notes_get_params,
-    app_notes_set_params, file_report_params, report_context_session_key,
-};
+pub(in crate::control) use report::{file_report_params, report_context_session_key};
 pub(in crate::control) use takeover::{
     RequestControlParams, RequestHelpParams, WaitForControlParams, agent_ready_client,
     answer_help_params, request_control_is_chat, request_control_params, request_help_params,
@@ -66,7 +63,7 @@ impl<'a> Args<'a> {
         Self(params)
     }
 
-    fn raw(&self) -> &'a Params {
+    pub(in crate::control) fn raw(&self) -> &'a Params {
         self.0
     }
 

@@ -410,24 +410,22 @@ fn cancelling_closed_token_aborts_pending_responders_immediately() {
     runtime().block_on(async {
         let (client_writes, server_reads) = tokio::io::duplex(4096);
         let (server_writes, client_reads) = tokio::io::duplex(4096);
-        let (events_tx, mut events_rx) = mpsc::unbounded();
+        let fake = orphan(&[]);
+        let (shared, mut events_rx) = shared(&fake, Ledger::default());
         let closed = CancellationToken::new();
-        let serve_closed = closed.clone();
-        let task = tokio::spawn(async move {
-            serve(
-                BufReader::new(server_reads),
-                server_writes,
-                None,
-                99,
-                &events_tx,
-                StreamLifetime::Host {
-                    closed: serve_closed,
-                    input_wait: None,
-                },
-                || {},
-            )
-            .await;
-        });
+        let requests = Requests {
+            shared,
+            connection: 99,
+            session: true,
+        };
+        let task = tokio::spawn(serve::serve_v1(
+            BufReader::new(server_reads),
+            server_writes,
+            None,
+            requests,
+            closed.clone(),
+            None,
+        ));
         let mut client_writes = client_writes;
         client_writes
             .write_all(b"{\"id\":1,\"method\":\"waitForControl\",\"params\":{}}\n")
