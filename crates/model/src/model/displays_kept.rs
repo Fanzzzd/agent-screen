@@ -92,14 +92,7 @@ impl<H> Displays<H> {
             }
         }
         self.connection_disconnected(NO_CONNECTION, now_ms);
-        let keys: BTreeSet<String> = self
-            .list
-            .iter()
-            .filter_map(|d| d.session().map(String::from))
-            .collect();
-        for key in keys {
-            self.turn_restore(&key, &kept.turns, now_ms);
-        }
+        self.turn_resume(&kept.turns, now_ms);
         if let Some(id) = kept.transit.filter(|&id| self.get(id).is_some()) {
             self.transit.restore(id, kept.in_transit, now_ms);
         }
@@ -146,12 +139,18 @@ impl<H> Displays<H> {
     }
 
     /// The displays that wait for a client whose process `runs` no longer
-    /// has: `expire_disconnected` ends them from now on.
-    pub fn stop_awaiting(&mut self, mut runs: impl FnMut(&Display<H>) -> bool) -> bool {
+    /// has are disconnected as of now: `expire_disconnected` ends them once
+    /// their grace period is over. True when there was one.
+    pub fn stop_awaiting(
+        &mut self,
+        now_ms: u64,
+        mut runs: impl FnMut(&Display<H>) -> bool,
+    ) -> bool {
         let mut stopped = false;
         for d in self.list.iter_mut().filter(|d| d.awaits_client) {
             if !runs(d) {
                 d.awaits_client = false;
+                d.disconnected_at_ms = Some(now_ms);
                 stopped = true;
             }
         }

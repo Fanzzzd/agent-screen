@@ -144,6 +144,8 @@ pub(crate) struct Core {
     /// The Agent Session each connection created or reused a display for.
     /// A connection may only use displays its session owns.
     pub sessions: FxHashMap<u64, String>,
+    /// The MCP process of each session whose kept displays wait for it.
+    awaited: std::collections::BTreeMap<String, kept::Client>,
     /// Displays moved to where they stay. Until then a new display can sit
     /// over one of the user's windows parked off screen.
     pub tucked: FxHashSet<DisplayId>,
@@ -281,6 +283,7 @@ impl Core {
             closed: FxHashSet::default(),
             closed_order: std::collections::VecDeque::new(),
             sessions: FxHashMap::default(),
+            awaited: std::collections::BTreeMap::default(),
             tucked: FxHashSet::default(),
             repark_state: agent_screen_model::arrangement::ReparkState::default(),
             reparks: Backoff::default(),

@@ -33,7 +33,7 @@ use gpui::{
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
@@ -44,10 +44,16 @@ const QUIT_SAVES: Duration = Duration::from_secs(6);
 /// process's end removes what is left of the displays.
 const QUIT_RELEASES: Duration = Duration::from_secs(3);
 const QUIT_CLAIMS: Duration = Duration::from_secs(1);
+/// And before an update's restart, for the calls agents have under way.
+const QUIT_REQUESTS: Duration = Duration::from_secs(1);
+
+type LastTurn = Box<dyn FnOnce(Option<kept::Offer>)>;
 
 thread_local! {
     /// Windows already went back before quitting.
     pub(super) static TIDIED: Cell<bool> = const { Cell::new(false) };
+    /// What `keep_displays` ends the app with.
+    static LAST_TURN: RefCell<Option<LastTurn>> = const { RefCell::new(None) };
 }
 
 /// Back to a menu bar app, out of the Dock. A regular app also takes part
@@ -335,56 +341,82 @@ async fn open_panels(
     Ok(closing)
 }
 
+/// An update opens the app again: the displays, their windows and the
+/// agents' browsers wait for it.
+fn keep_displays(core: Entity<Core>, app: AsyncApp) {
+    // One turn of the main thread notes the displays, hands them over and
+    // ends the app, so no change to them comes too late for the note.
+    let last_turn = move |offer: Option<kept::Offer>| {
+        let kept = offer.is_some_and(|offer| {
+            let note = app.update(|cx| core.read(cx).note(crate::control::server::client_of));
+            kept::hand_over(offer, note)
+        });
+        if kept || !dismiss_displays(&core, &app) {
+            native::reply_terminate_now(true);
+        }
+    };
+    LAST_TURN.with(|l| *l.borrow_mut() = Some(Box::new(last_turn)));
+    std::thread::spawn(|| {
+        crate::control::server::close_intake(QUIT_REQUESTS);
+        crate::mac::recording::stop_all();
+        let offer = kept::offer();
+        native::main_runloop(move || {
+            if let Some(last_turn) = LAST_TURN.with(|l| l.borrow_mut().take()) {
+                last_turn(offer);
+            }
+        });
+    });
+}
+
+/// Every display's windows go where Dismissal sends them, as if each display
+/// were closed. It runs on its own thread: the AeroSpace CLI it calls
+/// queries this app over AX. True when `reply_terminate` follows.
+fn dismiss_displays(core: &Entity<Core>, app: &AsyncApp) -> bool {
+    let plans: Vec<Item> = app.update(|cx| {
+        core.read(cx)
+            .displays
+            .virtual_displays()
+            .flat_map(dismissal::plan)
+            .collect()
+    });
+    if plans.is_empty()
+        && !crate::mac::recording::any_active()
+        && !crate::mac::devtools::any_agents()
+    {
+        return false;
+    }
+    let main = main_screen_name();
+    std::thread::spawn(move || {
+        // A recording in progress is finished and saved first: writing the
+        // video takes a moment.
+        crate::mac::recording::stop_all();
+        if !plans.is_empty() {
+            dismissal::execute(&plans, main.as_deref());
+        }
+        // Left running, the agents' browser would take the user's Dock click
+        // and links (ADR 0022). It may take seconds to quit.
+        crate::mac::devtools::end_agents(true);
+        native::reply_terminate(true);
+    });
+    true
+}
+
 /// A normal quit, the menu's or a logout's, tidies up as Dismissal would,
 /// without asking: each window follows its Disposition. A crash leaves the
 /// windows to macOS.
 fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut App) {
     {
-        // Before the app exits, every display's windows go where Dismissal
-        // sends them, as if each display were closed. It runs on its own
-        // thread: the AeroSpace CLI it calls queries this app over AX.
+        // Nothing calls the quit off any more. True when `reply_terminate`
+        // follows.
         let (core, app) = (core.clone(), cx.to_async());
         let tidy = Rc::new(move || {
             viewer_input::portal::shutdown();
-            let plans: Vec<Item> = app.update(|cx| {
-                core.read(cx)
-                    .displays
-                    .virtual_displays()
-                    .flat_map(dismissal::plan)
-                    .collect()
-            });
             TIDIED.with(|t| t.set(true));
-            // An update opens the app again: the displays, their windows and
-            // the agents' browsers wait for it.
-            let note = update::relaunches()
-                .then(|| app.update(|cx| core.read(cx).note(crate::control::server::client_of)));
-            // A recording in progress is finished and saved first, off the
-            // main thread: writing the video takes a moment.
-            let recording = crate::mac::recording::any_active();
-            if plans.is_empty() && note.is_none() {
-                if !recording && !crate::mac::devtools::any_agents() {
-                    return false;
-                }
-                // Left running, the agents' browser would take the user's
-                // Dock click and links (ADR 0022). Off the main thread: it
-                // may take seconds to quit.
-                std::thread::spawn(|| {
-                    crate::mac::recording::stop_all();
-                    crate::mac::devtools::end_agents(true);
-                    native::reply_terminate(true);
-                });
+            if update::relaunches() {
+                keep_displays(core.clone(), app.clone());
                 return true;
             }
-            let main = main_screen_name();
-            std::thread::spawn(move || {
-                crate::mac::recording::stop_all();
-                if !note.is_some_and(kept::hand_over) {
-                    dismissal::execute(&plans, main.as_deref());
-                    crate::mac::devtools::end_agents(true);
-                }
-                native::reply_terminate(true);
-            });
-            true
+            dismiss_displays(&core, &app)
         });
         native::intercept_terminate(mtm, move || {
             // An update may call the quit off, and nothing can once `tidy`

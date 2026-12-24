@@ -5,13 +5,13 @@ use super::{Core, DisplayHandle, Spare, label_soon};
 use crate::mac::display::holder::{self, Resumed};
 use crate::mac::display::{self, VirtualDisplay};
 use crate::mac::{claims, colorsync, devtools};
-use crate::model::{DisplayId, EndReason, Kept};
+use crate::model::{DisplayId, Displays, EndReason, Kept};
 use agent_screen_mcp::process::{self, Identity};
 use gpui::{AsyncApp, Context, Entity};
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
-use std::os::fd::AsFd;
+use std::os::fd::{AsFd, OwnedFd};
 use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
@@ -122,17 +122,10 @@ impl Core {
         let fillers = display::fillers()
             .into_iter()
             .map(|f| unnamed(f, Role::Filler));
-        let clients = self
-            .displays
-            .virtual_displays()
-            .filter(|d| d.is_live())
-            .filter_map(|d| d.owner.as_ref())
-            .filter_map(|o| Some((o.session_key.clone(), client(o.connection)?)))
-            .collect();
         Note {
             model: self.displays.kept(),
             handles: used.chain(spares).chain(retiring).chain(fillers).collect(),
-            clients,
+            clients: clients(&self.displays, &self.awaited, client),
             preview_port: crate::web::port(),
             ..Note::default()
         }
@@ -227,45 +220,84 @@ impl Core {
             self.remove_with(id, &super::SpareSnapshot::default(), cx);
         }
         self.retiring.clear();
+        holder::cleared();
     }
 
-    /// End the kept displays whose client is gone. True while some still
-    /// wait for theirs.
-    fn check_clients(
-        &mut self,
-        clients: &BTreeMap<String, Client>,
-        cx: &mut Context<Self>,
-    ) -> bool {
-        let stopped = self.displays.stop_awaiting(|d| {
+    /// Disconnect the kept displays whose client is gone. True while some
+    /// still wait for theirs.
+    fn check_clients(&mut self, cx: &mut Context<Self>) -> bool {
+        let now = self.elapsed_ms();
+        let awaited = &self.awaited;
+        let stopped = self.displays.stop_awaiting(now, |d| {
             d.session()
-                .and_then(|key| clients.get(key))
+                .and_then(|key| awaited.get(key))
                 .is_some_and(Client::runs)
         });
         if stopped {
-            self.expire(cx);
+            self.expire_after_grace(cx);
         }
-        self.displays.list.iter().any(|d| d.awaits_client)
+        let waits = self.displays.list.iter().any(|d| d.awaits_client);
+        if !waits {
+            self.awaited.clear();
+        }
+        waits
     }
+}
+
+/// The MCP process of each session with a live display: the one behind its
+/// connection, or the one it is `awaited` from since the last restart.
+fn clients<H>(
+    displays: &Displays<H>,
+    awaited: &BTreeMap<String, Client>,
+    behind: impl Fn(u64) -> Option<Client>,
+) -> BTreeMap<String, Client> {
+    displays
+        .virtual_displays()
+        .filter(|d| d.is_live())
+        .filter_map(|d| {
+            let owner = d.owner.as_ref()?;
+            let client = if d.awaits_client {
+                awaited.get(&owner.session_key).cloned()
+            } else {
+                behind(owner.connection)
+            };
+            Some((owner.session_key.clone(), client?))
+        })
+        .collect()
 }
 
 async fn off<R: Send + 'static>(cx: &AsyncApp, f: impl FnOnce() -> R + Send + 'static) -> R {
     cx.background_executor().spawn(async move { f() }).await
 }
 
-/// Hand the displays to the holder for the next run. Blocking. False when
-/// it can't keep them: they are then this run's to dismiss.
-pub(crate) fn hand_over(mut note: Note) -> bool {
-    let Some(holder) = holder::pid() else {
-        return false;
-    };
+/// What goes to the next run beside the `Note`.
+pub(crate) struct Offer {
+    claims: claims::Handed,
+    pipes: Vec<devtools::KeptPipe>,
+    ends: Vec<OwnedFd>,
+}
+
+/// Get ready to hand the displays over. Blocking: claims may wait on a
+/// window manager. None without a holder.
+pub(crate) fn offer() -> Option<Offer> {
+    let holder = holder::pid()?;
     let (pipes, ends): (Vec<_>, Vec<_>) = devtools::pipes().into_iter().unzip();
-    note.pipes = pipes;
-    note.claims = claims::hand_over(holder);
-    let Ok(text) = serde_json::to_string(&note) else {
-        return false;
-    };
-    let ends: Vec<_> = ends.iter().flatten().map(AsFd::as_fd).collect();
-    let kept = holder::keep(&path(), NEXT_RUN_WAIT, text, &ends);
+    Some(Offer {
+        claims: claims::hand_over(holder),
+        pipes,
+        ends: ends.into_iter().flatten().collect(),
+    })
+}
+
+/// Hand the displays to the holder for the next run. For the main thread's
+/// last turn, so nothing changes them after `note`. False when the holder
+/// can't keep them: they are then this run's to dismiss.
+pub(crate) fn hand_over(offer: Offer, mut note: Note) -> bool {
+    note.pipes = offer.pipes;
+    note.claims = offer.claims;
+    let ends: Vec<_> = offer.ends.iter().map(AsFd::as_fd).collect();
+    let kept = serde_json::to_string(&note)
+        .is_ok_and(|text| holder::keep(&path(), NEXT_RUN_WAIT, text, &ends));
     if kept {
         for handle in &note.handles {
             crate::lifecycle::critical_note("kept", handle.id, "for the next run");
@@ -287,10 +319,10 @@ pub(crate) async fn take(cx: &AsyncApp) -> Option<Resumed<Note>> {
 /// Resume its displays, before any agent can call.
 pub(crate) async fn restore(core: &Entity<Core>, mut taken: Resumed<Note>, cx: &mut AsyncApp) {
     let ids = core.update(cx, |core, cx| {
+        core.awaited = std::mem::take(&mut taken.note.clients);
         core.resume(&mut taken, cx);
         core.virtual_ids()
     });
-    let clients = std::mem::take(&mut taken.note.clients);
     off(cx, move || {
         claims::take_back(&taken.note.claims, &ids);
         devtools::resume(
@@ -303,12 +335,40 @@ pub(crate) async fn restore(core: &Entity<Core>, mut taken: Resumed<Note>, cx: &
     .await;
     let core = core.downgrade();
     cx.spawn(async move |cx| {
-        while core
-            .update(cx, |core, cx| core.check_clients(&clients, cx))
-            .unwrap_or(false)
-        {
+        while core.update(cx, Core::check_clients).unwrap_or(false) {
             cx.background_executor().timer(CLIENTS_EVERY).await;
         }
     })
     .detach();
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::model::{DEFAULT_SIZE, Owner};
+
+    #[test]
+    fn a_session_silent_since_the_last_update_keeps_its_client_through_the_next() {
+        let me = Client::of(std::process::id().cast_signed()).unwrap();
+        let mut first = Displays::<()>::default();
+        let owner = Owner {
+            session_key: "s".into(),
+            client: "Claude Code".into(),
+            title: "Update".into(),
+            connection: 3,
+        };
+        first.add(7, "Agent Screen 1".into(), DEFAULT_SIZE, Some(owner), ());
+        let behind = |connection| (connection == 3).then(|| me.clone());
+        let mut awaited = clients(&first, &BTreeMap::new(), behind);
+        assert_eq!(awaited["s"], me);
+
+        let mut displays = first;
+        for _ in 0..2 {
+            let mut next = Displays::<()>::default();
+            next.restore(displays.kept(), |_| Some(()), 0);
+            awaited = clients(&next, &awaited, |_| None);
+            assert_eq!(awaited["s"], me);
+            displays = next;
+        }
+    }
 }

@@ -27,8 +27,8 @@ pub(crate) use panels::{
     card_keys_on, frame, front_anchor, front_anchor_away, give_up_keys, has_shadow,
     hide_giving_back, intercept_terminate, is_key, is_visible, make_key, ns_window, order_front,
     order_out, own_shadow, post_click, post_mouse_event, post_scroll_wheel, quit, reply_terminate,
-    set_alpha, set_frame, set_frame_later, set_keyable, set_keyable_while_typing, style_panel,
-    window_frame,
+    reply_terminate_now, set_alpha, set_frame, set_frame_later, set_keyable,
+    set_keyable_while_typing, style_panel, window_frame,
 };
 pub(crate) use panels::{
     ensure_viewer_accepts_mouse, observe_viewer_geometry, set_portal_mouse_window,

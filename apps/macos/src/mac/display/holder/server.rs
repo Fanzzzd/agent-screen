@@ -4,10 +4,12 @@ use super::raw::Raw;
 use super::{Answer, Ask, Hello, Lines, Mode, PROTOCOL, Spec, fds};
 use std::collections::BTreeMap;
 use std::io::ErrorKind;
+use std::net::Shutdown;
 use std::os::fd::{AsFd, FromRawFd, OwnedFd};
 use std::os::unix::fs::PermissionsExt;
 use std::os::unix::net::{UnixListener, UnixStream};
 use std::path::PathBuf;
+use std::sync::mpsc::{RecvTimeoutError, Sender, channel};
 use std::time::{Duration, Instant};
 
 /// Displays as macOS makes them; tests make their own.
@@ -116,6 +118,7 @@ fn next_run(kept: Kept, displays: Vec<u32>) -> std::io::Result<Lines> {
     fs_err::remove_file(&kept.path)?;
     let stream = connected?;
     stream.set_nonblocking(false)?;
+    let _limit = end_at(&stream, kept.until)?;
     let mut lines = Lines::new(stream);
     lines.send(&Hello {
         protocol: PROTOCOL,
@@ -132,6 +135,22 @@ fn next_run(kept: Kept, displays: Vec<u32>) -> std::io::Result<Lines> {
         }
         _ => Err(ErrorKind::InvalidData.into()),
     }
+}
+
+/// Shut `stream` down at `until`, whatever it waits for then, unless what
+/// this returns is dropped before.
+fn end_at(stream: &UnixStream, until: Instant) -> std::io::Result<Sender<()>> {
+    let (limit, over) = channel();
+    let stream = stream.try_clone()?;
+    std::thread::Builder::new()
+        .name("display-holder-limit".into())
+        .spawn(move || {
+            let left = until.saturating_duration_since(Instant::now());
+            if over.recv_timeout(left) == Err(RecvTimeoutError::Timeout) {
+                stream.shutdown(Shutdown::Both).ok();
+            }
+        })?;
+    Ok(limit)
 }
 
 fn accept_until(listener: &UnixListener, until: Instant) -> std::io::Result<UnixStream> {

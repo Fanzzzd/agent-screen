@@ -428,15 +428,35 @@ impl<H> Displays<H> {
     /// to stays a key until that session has a live display. The holder
     /// counts as having just used it, so nothing moves at once.
     pub fn turn_restore(&mut self, key: &str, saved: &[Saved], now_ms: u64) -> usize {
-        let mut restored = 0;
-        for s in saved {
-            let Some(holder) = self
+        self.turn_put_back(saved, now_ms, |displays, s| {
+            displays
                 .of_session(key)
                 .into_iter()
-                .find(|&id| self.get(id).is_some_and(|d| d.started.contains(&s.pid)))
-            else {
+                .find(|&id| displays.get(id).is_some_and(|d| d.started.contains(&s.pid)))
+        })
+    }
+
+    /// The saved turns back on the displays that had them, which stayed
+    /// through a restart with their windows.
+    pub fn turn_resume(&mut self, saved: &[Saved], now_ms: u64) -> usize {
+        self.turn_put_back(saved, now_ms, |displays, s| {
+            displays.get(s.holder).filter(|d| d.is_live()).map(|d| d.id)
+        })
+    }
+
+    fn turn_put_back(
+        &mut self,
+        saved: &[Saved],
+        now_ms: u64,
+        holder: impl Fn(&Self, &Saved) -> Option<DisplayId>,
+    ) -> usize {
+        let mut restored = 0;
+        for s in saved {
+            let Some(holder) = holder(self, s) else {
                 continue;
             };
+            let own = self.get(holder).and_then(|d| d.session());
+            let from = s.from.clone().filter(|f| Some(f.as_str()) != own);
             let next_slot_id = &mut self.turns.next_slot_id;
             let slot = self.turns.slots.entry(s.window).or_insert_with(|| {
                 *next_slot_id += 1;
@@ -453,7 +473,7 @@ impl<H> Displays<H> {
             slot.yield_at_ms = None;
             slot.at_step_end = false;
             slot.away = None;
-            slot.from_key = s.from.clone().filter(|f| f != key);
+            slot.from_key = from;
             let usage = self.turns.usage.entry((holder, s.window)).or_default();
             usage.last_touch_ms = Some(now_ms);
             usage.last_input_ms = Some(now_ms);

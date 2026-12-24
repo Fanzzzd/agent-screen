@@ -447,7 +447,6 @@ impl Core {
         self.drain_dropped_launches();
         #[cfg(debug_assertions)]
         crate::mac::cg::clear_user_stage_connection(connection);
-        let grace = disconnect_grace();
         let now_ms = self.elapsed_ms();
         self.release_phone_connection(connection, cx);
         let marked = Self::disconnect_connection_in(
@@ -459,23 +458,29 @@ impl Core {
             connection,
             now_ms,
         );
-        if grace.is_zero() {
-            let ended = self.displays.expire_disconnected(now_ms, 0);
-            self.finished(&ended, cx);
-            return;
-        }
         if marked > 0 {
-            cx.notify();
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(grace).await;
-                this.update(cx, Self::expire).ok();
-            })
-            .detach();
+            self.expire_after_grace(cx);
         }
     }
 
+    /// Displays were just disconnected: end those still so once their
+    /// Disconnect Grace is over.
+    pub(super) fn expire_after_grace(&mut self, cx: &mut Context<Self>) {
+        let grace = disconnect_grace();
+        if grace.is_zero() {
+            self.expire(cx);
+            return;
+        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(grace).await;
+            this.update(cx, Self::expire).ok();
+        })
+        .detach();
+    }
+
     /// End the disconnected displays whose Disconnect Grace is over.
-    pub(super) fn expire(&mut self, cx: &mut Context<Self>) {
+    fn expire(&mut self, cx: &mut Context<Self>) {
         let grace_ms = u64::try_from(disconnect_grace().as_millis()).unwrap_or(u64::MAX);
         let ended = self
             .displays

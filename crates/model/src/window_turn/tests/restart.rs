@@ -207,3 +207,23 @@ fn rule_22_no_turn_outlives_its_display() {
     assert!(transfer(&mut d, 8, 7, wecom(), "WeCom", IDLE).is_err());
     assert!(d.turns.slot(123).is_none());
 }
+
+// A display that stayed through an update keeps its turns, whoever started
+// the window's app.
+#[test]
+fn a_kept_display_keeps_the_turns_it_had() {
+    let mut d = sessions();
+    d.get_mut(7).unwrap().started.insert(30);
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    mv(&mut d, 8, Why::Idle, IDLE);
+    // An app the user started, which no session did.
+    d.turns.set_turn(9, 456, 31, "Notes", Turn::Free);
+    let mut next = Displays::<()>::default();
+    next.restore(d.kept(), |_| Some(()), 1_000);
+
+    let visit = next.turns.slot(123).unwrap();
+    assert_eq!((visit.holder, visit.turn), (8, Turn::Use));
+    assert_eq!(visit.away.as_ref().map(|a| a.from), Some(7));
+    let users = next.turns.slot(456).unwrap();
+    assert_eq!((users.holder, users.turn), (9, Turn::Free));
+}

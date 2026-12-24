@@ -26,7 +26,7 @@ mod server;
 mod tests;
 
 pub(super) use client::{Held, make};
-pub(crate) use client::{Resumed, keep, keeps, pid, resume};
+pub(crate) use client::{Resumed, cleared, keep, keeps, pid, resume};
 pub(crate) use server::serve;
 
 const PROTOCOL: u32 = 1;

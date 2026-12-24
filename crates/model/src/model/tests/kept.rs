@@ -39,10 +39,22 @@ fn a_session_finds_its_display_and_windows_after_a_restart() {
 fn a_kept_display_waits_for_its_session_as_long_as_the_client_runs() {
     let mut next = restarted(&displays(), None);
     assert!(next.expire_disconnected(u64::MAX, 2_000).is_empty());
-    assert!(!next.stop_awaiting(|_| true));
+    assert!(!next.stop_awaiting(50_000, |_| true));
     assert!(next.expire_disconnected(u64::MAX, 2_000).is_empty());
-    assert!(next.stop_awaiting(|_| false));
-    assert_eq!(next.expire_disconnected(u64::MAX, 2_000), [7]);
+}
+
+#[test]
+fn a_client_that_left_during_the_restart_has_the_grace_period_to_come_back() {
+    let mut gone = restarted(&displays(), None);
+    assert!(gone.stop_awaiting(50_000, |_| false));
+    assert!(!gone.stop_awaiting(50_001, |_| false));
+    assert!(gone.expire_disconnected(51_999, 2_000).is_empty());
+    assert_eq!(gone.expire_disconnected(52_000, 2_000), [7]);
+
+    let mut back = restarted(&displays(), None);
+    back.stop_awaiting(50_000, |_| false);
+    assert_eq!(back.rebind_disconnected("s", 5, 51_000), [7]);
+    assert!(back.expire_disconnected(u64::MAX, 2_000).is_empty());
 }
 
 #[test]

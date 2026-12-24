@@ -7,7 +7,7 @@ use std::thread::JoinHandle;
 
 /// How many of `Fake`'s displays with one serial are up: each test has its
 /// own serial.
-static UP: [AtomicU32; 4] = [const { AtomicU32::new(0) }; 4];
+static UP: [AtomicU32; 5] = [const { AtomicU32::new(0) }; 5];
 
 struct Fake(usize);
 
@@ -153,4 +153,16 @@ fn kept_displays_go_when_the_next_run_cannot_use_them() {
     drop(UnixStream::connect(&path).unwrap());
     holder.join().unwrap();
     assert_eq!(up(3), 0);
+}
+
+#[test]
+fn kept_displays_go_when_the_next_run_connects_and_never_takes_them() {
+    let dir = tempfile::tempdir().unwrap();
+    let path = dir.path().join("displays.sock");
+    let (mut app, holder) = holder();
+    ask(&mut app, &Ask::Make(spec(4)));
+    keep(&mut app, &path, 1, &[]);
+    let _stuck = UnixStream::connect(&path).unwrap();
+    holder.join().unwrap();
+    assert_eq!(up(4), 0);
 }

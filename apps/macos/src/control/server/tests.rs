@@ -614,3 +614,15 @@ async fn a_ledger_the_store_failed_to_write_is_saved_by_the_next_unchanged_keep(
     assert_eq!(saved(), 1);
     assert!(!ledger.save_failed());
 }
+
+#[test]
+fn a_restart_waits_for_running_requests_and_takes_no_more() {
+    let intake = Intake::default();
+    let running = intake.begin().unwrap();
+    assert!(!intake.close(Duration::from_millis(1)), "one still runs");
+    assert!(intake.begin().is_none());
+    std::thread::scope(|scope| {
+        scope.spawn(|| drop(running));
+        assert!(intake.close(Duration::from_secs(20)));
+    });
+}
