@@ -206,8 +206,6 @@ pub(super) fn write_atomic(
             .map_err(|error| format!("could not write {}: {error}", final_path.display()))?;
         std::io::Write::write_all(&mut file, contents)
             .map_err(|error| format!("could not write {}: {error}", final_path.display()))?;
-        file.sync_all()
-            .map_err(|error| format!("could not write {}: {error}", final_path.display()))?;
         drop(file);
         validate_subdir(root, claims_directory)
             .map_err(|error| format!("could not write {}: {error}", final_path.display()))?;
