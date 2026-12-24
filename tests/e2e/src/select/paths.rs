@@ -58,6 +58,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/i18n.rs", &[Phones, Viewer]),
     ("apps/macos/src/loan/**", &[InputQueue]),
     ("apps/macos/src/reports.rs", &[Settings]),
+    ("apps/macos/src/child_output.rs", &[]),
     ("apps/macos/src/try_once.rs", &[]),
     ("apps/macos/src/control/agent/**", &[]),
     (

@@ -28,12 +28,15 @@ fs-err = "3"
 futures = "0.3"
 futures-channel = "0.3"
 hex = "0.4"
+percent-encoding = "2"
+hmac-sha256 = "1"
 insta = { version = "1", features = ["json"] }
 libc = "0.2"
 log = "0.4"
 parking_lot = "0.12"
 plist = "1"
 pretty_assertions = "1"
+quick-xml = "0.42"
 regex = "1"
 roxmltree = { version = "0.21", default-features = false }
 rusqlite = { version = "0.41", features = ["bundled"] }

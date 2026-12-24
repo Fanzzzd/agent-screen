@@ -772,10 +772,6 @@ fn long_front_operations_with_same_prefix_never_collide() {
     let op2 = format!("type {{\"text\":\"{prefix}SECOND\"}}");
     assert_ne!(compact_front_operation(&op1), compact_front_operation(&op2));
     assert!(compact_front_operation(&op1).chars().count() <= OPERATION_CHARS);
-    assert_eq!(
-        sha256_hex(b"abc"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
     let req1 = submit_front(
         &mut input,
         &owner,

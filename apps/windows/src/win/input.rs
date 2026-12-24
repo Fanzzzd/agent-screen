@@ -95,14 +95,6 @@ pub struct LoanPermit {
 }
 
 impl LoanPermit {
-    /// Mint a loan permit after authorization checks pass in `core`.
-    pub fn new_authorized(request_id: u64) -> Self {
-        Self {
-            request_id,
-            cancel: None,
-        }
-    }
-
     /// Mint a loan permit bound to `cancel` so Takeover or Stop Autonomy can
     /// interrupt in-flight foreground holds immediately.
     pub fn new_authorized_with_cancel(request_id: u64, cancel: LoanCancel) -> Self {
@@ -229,17 +221,6 @@ pub fn drag_waypoints(
 /// Convert UTF-8 text into UTF-16 code units for `SendInput(KEYEVENTF_UNICODE)`.
 pub fn encode_unicode_units(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
-}
-
-/// Map a modifier name (e.g. `"ctrl"`, `"shift"`, `"alt"`, `"win"`) to its Win32 virtual key.
-pub fn parse_modifier_vk(name: &str) -> Option<u16> {
-    match name.trim().to_ascii_lowercase().as_str() {
-        "ctrl" | "control" => Some(0x11),
-        "shift" => Some(0x10),
-        "alt" | "option" => Some(0x12),
-        "win" | "super" | "meta" | "cmd" | "command" => Some(0x5B),
-        _ => None,
-    }
 }
 
 /// Post a background `WM_MOUSEMOVE` to `hwnd` at screen coordinates `(screen_x, screen_y)`.
@@ -569,7 +550,5 @@ mod tests {
 
         // Emoji requires a UTF-16 surrogate pair.
         assert_eq!(encode_unicode_units("A😀").len(), 3);
-        assert_eq!(parse_modifier_vk("ctrl"), Some(0x11));
-        assert_eq!(parse_modifier_vk("unknown"), None);
     }
 }

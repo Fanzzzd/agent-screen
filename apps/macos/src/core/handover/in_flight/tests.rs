@@ -108,7 +108,7 @@ impl End {
         let key = self.key(target);
         assert!(self.ledger().end(key).is_some());
         self.transactions
-            .confirm_returned(ENDED, self.lt, target.window_id)
+            .update(ENDED, self.lt, |tx| tx.confirm_returned(target.window_id))
             .unwrap();
     }
 
@@ -201,7 +201,7 @@ fn dropping_a_return_leaves_nothing_under_way() {
     }
     assert_eq!(end.unsettled(), [DRAFT]);
     end.transactions
-        .fail(ENDED, lt, DRAFT.window_id, INTERRUPTED)
+        .update(ENDED, lt, |tx| tx.fail(DRAFT.window_id, INTERRUPTED))
         .unwrap();
 
     assert!(end.moves.is_empty() && end.waits.is_empty() && end.unsettled().is_empty());
@@ -381,12 +381,12 @@ fn only_what_the_return_left_open_is_settled() {
     assert_eq!(end.unsettled(), ALL);
     let moving = end.begin(DOCUMENT);
     end.transactions
-        .defer_for_turn(ENDED, end.lt, DRAFT.window_id)
+        .update(ENDED, end.lt, |tx| tx.defer_for_turn(DRAFT.window_id))
         .unwrap();
     assert_eq!(end.unsettled(), [NOTES]);
     // Settled meanwhile, as by a display that went.
     end.transactions
-        .fail(ENDED, end.lt, DOCUMENT.window_id, "gone")
+        .update(ENDED, end.lt, |tx| tx.fail(DOCUMENT.window_id, "gone"))
         .unwrap();
     end.cancel(moving);
     let HandoverReturnState::Failed { reason } = end.state(DOCUMENT) else {

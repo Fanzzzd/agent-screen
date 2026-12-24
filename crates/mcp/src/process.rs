@@ -39,9 +39,8 @@ pub fn identity(pid: i64) -> Option<Identity> {
 
 #[cfg(windows)]
 pub fn identity(pid: i64) -> Option<Identity> {
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, FILETIME, GetLastError, HANDLE,
-    };
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, FILETIME, GetLastError};
     use windows_sys::Win32::System::Threading::{
         GetProcessTimes, OpenProcess, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
@@ -49,23 +48,14 @@ pub fn identity(pid: i64) -> Option<Identity> {
     /// Microseconds between Windows FILETIME epoch (1601-01-01) and Unix epoch (1970-01-01).
     const FILETIME_UNIX_EPOCH_US: u64 = 11_644_473_600_000_000;
 
-    struct HandleGuard(HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            // SAFETY: `HandleGuard` owns the valid process handle returned by `OpenProcess`.
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-
     let pid = u32::try_from(pid).ok().filter(|p| *p > 0)?;
     // SAFETY: Opening a process with `PROCESS_QUERY_LIMITED_INFORMATION` is read-only.
     let handle = unsafe { OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid) };
     if handle.is_null() {
         return None;
     }
-    let _guard = HandleGuard(handle);
+    // SAFETY: `OpenProcess` gave this function `handle` to close.
+    let _guard = unsafe { OwnedHandle::from_raw_handle(handle) };
 
     let zero = FILETIME {
         dwLowDateTime: 0,

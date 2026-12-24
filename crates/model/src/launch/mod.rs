@@ -7,6 +7,7 @@
 
 #[cfg(not(test))]
 use crate::prelude::*;
+use percent_encoding::{AsciiSet, percent_decode_str, utf8_percent_encode};
 
 pub mod coordinator;
 mod lookup;
@@ -445,17 +446,8 @@ pub fn browser_window_switches(display: Rect) -> Vec<String> {
 /// A file URL for an absolute path, as a browser takes it in its address
 /// field: everything but unreserved characters and `/` percent-encoded.
 pub fn file_url(path: &str) -> String {
-    use core::fmt::Write as _;
-
-    let mut url = String::from("file://");
-    for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            url.push(byte as char);
-        } else {
-            write!(url, "%{byte:02X}").expect("a String takes any write");
-        }
-    }
-    url
+    const PATH: &AsciiSet = &crate::report::UNRESERVED.remove(b'/');
+    format!("file://{}", utf8_percent_encode(path, PATH))
 }
 
 /// The path of a file URL, with its percent escapes decoded.
@@ -463,23 +455,7 @@ pub fn file_url_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
     let rest = rest.split(['?', '#']).next().unwrap_or(rest);
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    let bytes = rest.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(byte) = rest
-                .get(i + 1..i + 3)
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    let path = String::from_utf8(out).ok()?;
+    let path = percent_decode_str(rest).decode_utf8().ok()?;
     Some(PathBuf::from(path.trim_end_matches('/')))
 }
 

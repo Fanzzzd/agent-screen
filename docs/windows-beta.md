@@ -13,7 +13,7 @@ Agent Screen for Windows gives each MCP agent session a dedicated off-screen vir
 
 `apps/windows` shares `crates/model`, `crates/store`, and `crates/mcp` with the macOS app and layers Windows-specific subsystems strictly from bottom to top:
 
-- `win/`: OS bridges (`SudoVDA` IOCTL, CCD `QueryDisplayConfig`/`SetDisplayConfig` parking, WGC + D3D11 capture, DPAPI sealing, Named Pipe DACL security, UI Automation, loopback CDP, Win32 `PostMessageW`, guarded `SendInput`, `WH_MOUSE_LL` cursor guard, and non-activating popup + `Shell_NotifyIconW` tray helpers).
+- `win/`: OS bridges (`SudoVDA` IOCTL, CCD `QueryDisplayConfig`/`SetDisplayConfig` parking, WGC + D3D11 capture, DPAPI sealing, Named Pipe DACL security, UI Automation, Win32 `PostMessageW`, guarded `SendInput`, `WH_MOUSE_LL` cursor guard, and non-activating popup + `Shell_NotifyIconW` tray helpers).
 - `core/`: Display registry, live CCD isolation checks (rejects primary, cloned, or overlapping displays), `SudoVDA` watchdog heartbeat, Takeover enforcement, Input Queue, and sealed Autonomy Mode state.
 - `control/`: Windows Named Pipe server (`\\.\pipe\agent-screen-control-<user>`) with `reject_remote_clients` and current-user DACL speaking both v2 MCP pipe and v1 NDJSON protocols.
 - `ui/`: GPUI 0.3 desktop shell (`Peek`, `Viewer`, `Approvals`, `Setup & Diagnostics`) plus a floating non-activating Input Queue approval popup (`WS_EX_NOACTIVATE` and `WM_MOUSEACTIVATE -> MA_NOACTIVATE`).
@@ -68,12 +68,11 @@ Launch modes:
 
 ## Input Hierarchy and Security Boundaries
 
-Windows agent actions follow a four-tier delivery order so background delivery runs first and foreground input always passes through explicit user policy:
+Windows agent actions follow a three-tier delivery order so background delivery runs first and foreground input always passes through explicit user policy:
 
 1. **UI Automation (UIA)**: `get_window_state` and `act_on_element` read control trees and invoke patterns in the background. Password fields are redacted and blocked unless unrestricted mode is enabled.
-2. **Loopback CDP**: Chromium and Electron windows registered on `127.0.0.1:<port>` receive trusted background input over local Chrome DevTools Protocol.
-3. **Win32 `PostMessageW`**: Standard clicks, moves, drags, scrolls, typing, and key chords deliver to display-scoped windows in the background without moving the cursor or stealing focus.
-4. **Guarded `SendInput` (Input Loans)**: Actions marked `real_input` or requiring global modifiers wait in the Input Queue under your sealed Autonomy Mode (`Ask`, `Auto`, or `YOLO`). During a loan, foreground ownership is verified before injection, injected keys/buttons are tracked by an RAII release guard, and the `WH_MOUSE_LL` cursor guard pauses only for the loan window.
+2. **Win32 `PostMessageW`**: Standard clicks, moves, drags, scrolls, typing, and key chords deliver to display-scoped windows in the background without moving the cursor or stealing focus.
+3. **Guarded `SendInput` (Input Loans)**: Actions marked `real_input` or requiring global modifiers wait in the Input Queue under your sealed Autonomy Mode (`Ask`, `Auto`, or `YOLO`). During a loan, foreground ownership is verified before injection, injected keys/buttons are tracked by an RAII release guard, and the `WH_MOUSE_LL` cursor guard pauses only for the loan window.
 
 Additional boundaries enforced on Windows:
 
@@ -86,7 +85,7 @@ Additional boundaries enforced on Windows:
 
 ## Known Beta Limits
 
-- **Live Windows host soak**: `SudoVDA` IOCTL, CCD virtual display parking, WGC D3D11 frame capture, UIA live trees, loopback CDP discovery, DPAPI sealing, Named Pipe DACL isolation, GPUI 0.3 Direct3D11 rendering, and clean uninstall have been verified inside a live Windows 11 24H2 VM; multi-GPU and bare-metal Windows 10/11 hardware soak testing remains part of the Beta checklist.
+- **Live Windows host soak**: `SudoVDA` IOCTL, CCD virtual display parking, WGC D3D11 frame capture, UIA live trees, DPAPI sealing, Named Pipe DACL isolation, GPUI 0.3 Direct3D11 rendering, and clean uninstall have been verified inside a live Windows 11 24H2 VM; multi-GPU and bare-metal Windows 10/11 hardware soak testing remains part of the Beta checklist.
 - **Driver Test Signing**: Beta testing requires `SudoVDA` Test Signing (which conflicts with UEFI Secure Boot on most machines) until a WHQL-signed driver package is distributed.
 - **Platform scope**: Phone Screens (Android/iOS), AeroSpace integration, Sparkle updates, and MP4 recording remain macOS-only in this Beta.
 

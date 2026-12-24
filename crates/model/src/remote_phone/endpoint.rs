@@ -204,10 +204,6 @@ impl RemotePhones {
         Some(taken)
     }
 
-    pub fn remove_by_id(&mut self, phone_id: &str) -> bool {
-        self.take_by_id(phone_id).is_some()
-    }
-
     pub fn to_json(&self) -> Value {
         json!({
             "version": 1,
@@ -277,8 +273,7 @@ mod tests {
         assert!(list.upsert(parse_remote_input("100.83.124.117:5555").unwrap()));
         let decoded = RemotePhones::from_json(&list.to_json());
         assert_eq!(decoded, list);
-        assert!(list.remove_by_id("android:100.83.124.117:5555"));
-        assert_eq!(list.endpoints.len(), 1);
+        assert_eq!(list.endpoints.len(), 2);
     }
 
     #[test]

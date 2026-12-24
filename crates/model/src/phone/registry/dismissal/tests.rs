@@ -50,11 +50,6 @@ fn dismiss_hides_phone_across_sync_detaches_agent_and_restores_cleanly() {
     assert_eq!(phones.dismissed_shown().len(), 0);
     assert_eq!(phones.dismissed_offline_count(), 1);
 
-    // JSON round-trip preserves dismissed IDs.
-    let json = phones.dismissed_to_json().to_string();
-    let loaded = Phones::dismissed_from_json(&json);
-    assert_eq!(loaded, phones.dismissed);
-
     // Replugging and restoring brings it back immediately.
     phones.sync(vec![p1, p2]);
     assert!(phones.restore(&id1));

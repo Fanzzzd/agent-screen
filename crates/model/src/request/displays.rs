@@ -117,23 +117,9 @@ impl<H> Displays<H> {
         Some((d.requests.open(Ask::Window { window, held }, Some(tx)), rx))
     }
 
-    /// The Window Request `request` went unanswered for too long. False
-    /// when it had ended already.
-    pub fn time_out_window(&mut self, id: DisplayId, request: RequestId) -> bool {
-        let Some(d) = self.get_mut(id) else {
-            return false;
-        };
-        if d.requests.get(Kind::Window).map(|r| r.id) != Some(request) {
-            return false;
-        }
-        d.requests
-            .resolve(Kind::Window, Resolution::TimedOut)
-            .is_some()
-    }
-
-    /// Like `time_out_window`, but also requires display `id` to still belong
-    /// to `lifetime` so an expired timer from an ended display can never time
-    /// out a replacement display's request sharing the same handle and ID.
+    /// The Window Request `request` went unanswered for too long. False when it
+    /// had ended already, or when display `id` belongs to another `lifetime`:
+    /// a timer from an ended display never ends the request of its replacement.
     pub fn time_out_window_in_lifetime(
         &mut self,
         id: DisplayId,

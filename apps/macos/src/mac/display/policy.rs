@@ -138,7 +138,6 @@ fn connect_policy_path() -> std::path::PathBuf {
 /// sibling; nothing without the lock, and with `wait` false nothing while
 /// another holds it.
 fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) -> T) -> Option<T> {
-    use std::os::fd::AsRawFd;
     let path = connect_policy_path();
     if let Some(dir) = path.parent()
         && let Err(error) = fs_err::create_dir_all(dir)
@@ -150,14 +149,14 @@ fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) 
         .truncate(false)
         .write(true)
         .open(path.with_extension("lock"))
-        .ok()?;
-    let how = if wait {
-        libc::LOCK_EX
+        .ok()?
+        .into_file();
+    let locked = if wait {
+        lock.lock().is_ok()
     } else {
-        libc::LOCK_EX | libc::LOCK_NB
+        lock.try_lock().is_ok()
     };
-    // SAFETY: `lock` is an open file for the whole call, so its descriptor is valid; `flock` takes only the descriptor and the operation flags.
-    if unsafe { libc::flock(lock.as_raw_fd(), how) } != 0 {
+    if !locked {
         tracing::warn!("couldn't lock {}", path.with_extension("lock").display());
         return None;
     }

@@ -6,7 +6,7 @@ mod plan;
 pub(crate) mod transaction;
 
 pub(crate) use panels::PanelClaims;
-pub(crate) use transaction::{CompatWindowEntry, EndSeed};
+pub(crate) use transaction::EndSeed;
 
 use super::Core;
 use crate::mac::windows::LeftWhen;

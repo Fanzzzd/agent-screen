@@ -8,10 +8,9 @@ use crate::win::windows::{KeyChord, MouseButton, WindowError, is_extended_vk, pa
 use agent_screen_model::user_activity::Hands;
 use std::io;
 use std::mem::size_of;
+use std::os::windows::io::{FromRawHandle, OwnedHandle};
 use std::ptr::null_mut;
-use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, WPARAM,
-};
+use windows_sys::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, WPARAM};
 use windows_sys::Win32::Graphics::Gdi::ScreenToClient;
 use windows_sys::Win32::Security::{
     GetSidSubAuthority, GetSidSubAuthorityCount, GetTokenInformation, TOKEN_MANDATORY_LABEL,
@@ -40,18 +39,6 @@ use windows_sys::Win32::UI::WindowsAndMessaging::{
 const MK_LBUTTON: WPARAM = 0x0001;
 const MK_RBUTTON: WPARAM = 0x0002;
 const MK_MBUTTON: WPARAM = 0x0010;
-
-struct OwnedHandle(HANDLE);
-impl Drop for OwnedHandle {
-    fn drop(&mut self) {
-        if !self.0.is_null() {
-            // SAFETY: owned Win32 kernel handle.
-            unsafe {
-                CloseHandle(self.0);
-            }
-        }
-    }
-}
 
 struct LoanRestoreGuard {
     prev_fg: HWND,
@@ -609,7 +596,8 @@ fn token_integrity_rid(process: HANDLE) -> Result<u32, io::Error> {
     if unsafe { OpenProcessToken(process, TOKEN_QUERY, &raw mut token) } == 0 {
         return Err(io::Error::last_os_error());
     }
-    let _token_guard = OwnedHandle(token);
+    // SAFETY: `OpenProcessToken` gave this function `token` to close.
+    let _token_guard = unsafe { OwnedHandle::from_raw_handle(token) };
 
     let mut needed: u32 = 0;
     // SAFETY: sizing query with null buffer returns required byte length.
@@ -663,7 +651,8 @@ pub(super) fn is_process_elevated(pid: u32) -> Result<bool, WindowError> {
         }
         return Err(WindowError::Io(err));
     }
-    let _proc_guard = OwnedHandle(proc_handle);
+    // SAFETY: `OpenProcess` gave this function `proc_handle` to close.
+    let _proc_guard = unsafe { OwnedHandle::from_raw_handle(proc_handle) };
     let target_rid = match token_integrity_rid(proc_handle) {
         Ok(rid) => rid,
         Err(err) if err.raw_os_error() == Some(ERROR_ACCESS_DENIED.cast_signed()) => {
@@ -680,7 +669,8 @@ pub(super) fn process_image_name(pid: u32) -> Option<String> {
     if proc_handle.is_null() {
         return None;
     }
-    let _guard = OwnedHandle(proc_handle);
+    // SAFETY: `OpenProcess` gave this function `proc_handle` to close.
+    let _guard = unsafe { OwnedHandle::from_raw_handle(proc_handle) };
     let mut buf = vec![0u16; 1024];
     let mut len = u32::try_from(buf.len()).unwrap_or(1024);
     // SAFETY: `buf` is writable UTF-16 buffer of length `len`.

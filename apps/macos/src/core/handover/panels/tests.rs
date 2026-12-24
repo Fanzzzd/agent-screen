@@ -138,10 +138,10 @@ fn a_panel_becomes_a_handover_the_end_waits_for() {
             Some(hosted_panel::home(&host_home(), (800.0, 450.0)))
         );
         transactions
-            .confirm_returned(7, lt, DOCUMENT.window_id)
+            .update(7, lt, |tx| tx.confirm_returned(DOCUMENT.window_id))
             .unwrap();
         transactions
-            .confirm_returned(7, lt, NOTES.window_id)
+            .update(7, lt, |tx| tx.confirm_returned(NOTES.window_id))
             .unwrap();
         let tx = transactions.get(7, lt).unwrap();
         assert_eq!(tx.state(), EndDisplayState::Returning);
@@ -253,7 +253,7 @@ fn a_panel_waits_for_its_apps_return() {
     let outcome = |t: &EndTransactions| host_outcome_in(t, (7, lt), &one);
     // Another app's window says nothing about Preview's.
     transactions
-        .confirm_returned(7, lt, NOTES.window_id)
+        .update(7, lt, |tx| tx.confirm_returned(NOTES.window_id))
         .unwrap();
     assert_eq!(outcome(&transactions), HostOutcome::Pending);
     let next = |t: &EndTransactions, waiters: &mut EndWaiters| match next_panel_in(
@@ -274,11 +274,13 @@ fn a_panel_waits_for_its_apps_return() {
 
     let mut stayed = transactions.clone();
     stayed
-        .fail(7, lt, DOCUMENT.window_id, crate::core::handover::STAYED)
+        .update(7, lt, |tx| {
+            tx.fail(DOCUMENT.window_id, crate::core::handover::STAYED)
+        })
         .unwrap();
     assert_eq!(outcome(&stayed), HostOutcome::Stayed);
     transactions
-        .confirm_returned(7, lt, DOCUMENT.window_id)
+        .update(7, lt, |tx| tx.confirm_returned(DOCUMENT.window_id))
         .unwrap();
     assert_eq!(outcome(&transactions), HostOutcome::Left);
     for settled in [&stayed, &transactions] {
@@ -341,13 +343,15 @@ fn a_host_the_user_takes_back_still_brings_its_panel() {
             assert_eq!(outcome(&transactions), HostOutcome::Pending);
             if back {
                 transactions
-                    .confirm_returned(7, lt, DOCUMENT.window_id)
+                    .update(7, lt, |tx| tx.confirm_returned(DOCUMENT.window_id))
                     .unwrap();
                 assert_eq!(outcome(&transactions), HostOutcome::Left);
             } else {
                 displays.give_back_failed_on(7, given);
                 transactions
-                    .fail(7, lt, DOCUMENT.window_id, crate::core::handover::STAYED)
+                    .update(7, lt, |tx| {
+                        tx.fail(DOCUMENT.window_id, crate::core::handover::STAYED)
+                    })
                     .unwrap();
                 assert_eq!(outcome(&transactions), HostOutcome::Stayed);
             }
@@ -371,11 +375,11 @@ fn a_window_a_turn_moves_hosts_no_panel() {
             .clone()
     };
     transactions
-        .defer_for_turn(7, lt, DOCUMENT.window_id)
+        .update(7, lt, |tx| tx.defer_for_turn(DOCUMENT.window_id))
         .unwrap();
     assert_eq!(hosts(&transactions), None);
     transactions
-        .begin_returning(7, lt, DOCUMENT.window_id)
+        .update(7, lt, |tx| tx.begin_returning(DOCUMENT.window_id))
         .unwrap();
     assert_eq!(hosts(&transactions), Some(Hosts::Any(vec![DOCUMENT])));
 }
@@ -481,10 +485,12 @@ impl End {
     fn settle(&mut self, window: WindowTarget, left: bool) {
         let w = window.window_id;
         let settled = if left {
-            self.transactions.confirm_returned(7, self.lt, w)
+            self.transactions
+                .update(7, self.lt, |tx| tx.confirm_returned(w))
         } else {
             let stayed = crate::core::handover::STAYED;
-            self.transactions.fail(7, self.lt, w, stayed)
+            self.transactions
+                .update(7, self.lt, |tx| tx.fail(w, stayed))
         };
         settled.unwrap();
     }

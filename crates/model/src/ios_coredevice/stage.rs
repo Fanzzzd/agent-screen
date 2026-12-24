@@ -74,18 +74,6 @@ impl RemountGuard {
     pub fn clear(&mut self, udid: &str) {
         self.history.remove(udid);
     }
-
-    /// Count of replacements currently inside the sliding window for `udid`.
-    pub fn recent_count(&self, udid: &str, now: Duration) -> usize {
-        self.history
-            .get(udid)
-            .map(|q| {
-                q.iter()
-                    .filter(|&&ts| now.saturating_sub(ts) < self.window)
-                    .count()
-            })
-            .unwrap_or(0)
-    }
 }
 
 // MARK: - CoreDevice session stage and failure model (Fable §1a)
@@ -325,7 +313,6 @@ mod tests {
         let mut guard = RemountGuard::new();
         let t0 = Duration::from_secs(100);
         assert_eq!(guard.try_replace("udid-a", t0), RemountVerdict::Allowed);
-        assert_eq!(guard.recent_count("udid-a", t0 + Duration::from_secs(1)), 1);
 
         // Second replacement inside 10 minutes triggers XcodeLoop (Lane B3).
         assert_eq!(

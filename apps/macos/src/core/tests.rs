@@ -274,7 +274,6 @@ fn end_transaction_builder_tracks_handovers_turns_and_ineligible_reconciliation(
             off_screen: None,
         }],
         handover_apps: FxHashMap::from_iter([(100, "Notes".into()), (101, "Mail".into())]),
-        compat_windows: Vec::new(),
     };
     let (tx, seeded_concurrent) =
         build_end_transaction(&displays, 7, &[101], &[], Some(seed)).unwrap();
@@ -300,7 +299,7 @@ fn end_transaction_builder_tracks_handovers_turns_and_ineligible_reconciliation(
         classify_ineligible_handover(&displays, 7, lt, 100, false),
         IneligibleResolution::Returned
     );
-    reg.confirm_returned(7, lt, 100).unwrap();
+    reg.update(7, lt, |tx| tx.confirm_returned(100)).unwrap();
     assert!(reg.is_returning(7, lt));
 
     // Window 101 transfers to display 8 by Window Turn -> classifies as HandedOff, not Returned.
@@ -311,7 +310,7 @@ fn end_transaction_builder_tracks_handovers_turns_and_ineligible_reconciliation(
         classify_ineligible_handover(&displays, 7, lt, 101, false),
         IneligibleResolution::HandedOff
     );
-    reg.mark_handed_off(7, lt, 101).unwrap();
+    reg.update(7, lt, |tx| tx.mark_handed_off(101)).unwrap();
 
     // All handovers settled; non-handover window 102 keeps display 7 in Review.
     let settled = reg.get(7, lt).unwrap();
@@ -368,7 +367,8 @@ fn in_place_transit_parking_transitions_end_transaction_and_survives_lifetime_sw
         classify_ineligible_handover(&displays, 9, lt, 200, false),
         IneligibleResolution::Transit(9)
     );
-    reg.confirm_all_parked_in_transit(9, lt, &[w], 9).unwrap();
+    reg.update(9, lt, |tx| tx.confirm_all_parked_in_transit(&[w], 9))
+        .unwrap();
 
     let parked = reg.idempotent_for_display(9, Some("s1"), true).unwrap();
     assert_eq!(parked.state(), EndDisplayState::Transit);
@@ -442,7 +442,7 @@ fn in_flight_take_back_stays_returning_until_success_callback() {
         classify_ineligible_handover(&displays, 7, lt7, 300, false),
         IneligibleResolution::Returned
     );
-    reg.confirm_returned(7, lt7, 300).unwrap();
+    reg.update(7, lt7, |tx| tx.confirm_returned(300)).unwrap();
     let done = reg.get(7, lt7).unwrap();
     assert_eq!(done.state(), EndDisplayState::Returned);
     assert!(done.allows_sweep());
@@ -482,12 +482,12 @@ fn in_flight_take_back_fails_when_give_back_restores_record() {
     assert!(reg.begin(tx8));
     assert!(displays.give_back_failed_on(8, given_fail));
     assert!(displays.get(8).unwrap().records.contains_key(&302));
-    reg.fail(
-        8,
-        lt8,
-        302,
-        "window did not leave the ended display and stays there for review",
-    )
+    reg.update(8, lt8, |tx| {
+        tx.fail(
+            302,
+            "window did not leave the ended display and stays there for review",
+        )
+    })
     .unwrap();
     let done = reg.get(8, lt8).unwrap();
     assert_eq!(done.state(), EndDisplayState::Failed);
@@ -568,8 +568,8 @@ fn in_flight_first_window_turn_transfer_defers_source_transaction_until_rollback
     assert_eq!(displays.turns.slot(400).unwrap().moving_origin, None);
     assert_eq!(displays.handovers_at_end(7), vec![h_rollback]);
     assert!(reg.is_returning(7, lt7));
-    reg.begin_returning(7, lt7, 400).unwrap();
-    reg.confirm_returned(7, lt7, 400).unwrap();
+    reg.update(7, lt7, |tx| tx.begin_returning(400)).unwrap();
+    reg.update(7, lt7, |tx| tx.confirm_returned(400)).unwrap();
     assert_eq!(reg.get(7, lt7).unwrap().state(), EndDisplayState::Returned);
 }
 
@@ -635,7 +635,7 @@ fn in_flight_first_window_turn_transfer_defers_source_transaction_until_commit()
         classify_ineligible_handover(&displays, 9, lt9, 402, false),
         IneligibleResolution::HandedOff
     );
-    reg.mark_handed_off(9, lt9, 402).unwrap();
+    reg.update(9, lt9, |tx| tx.mark_handed_off(402)).unwrap();
     let settled = reg.get(9, lt9).unwrap();
     assert_eq!(settled.state(), EndDisplayState::Returned);
     assert!(settled.handed_off.contains(&402));
@@ -678,7 +678,7 @@ fn end_transaction_waiters_only_wake_on_settlement_and_prune_closed_senders() {
     assert_eq!(waiters[&(7, 1)].len(), 2);
 
     // Completing batch 1 while deferred window 501 is still active must NOT wake waiters.
-    reg.confirm_returned(7, 1, 500).unwrap();
+    reg.update(7, 1, |tx| tx.confirm_returned(500)).unwrap();
     assert_eq!(wake_if_settled_in(&reg, &mut waiters, 7, 1), 0);
     assert_eq!(rx1.try_recv(), Ok(None));
     assert_eq!(rx2.try_recv(), Ok(None));
@@ -704,7 +704,7 @@ fn end_transaction_waiters_only_wake_on_settlement_and_prune_closed_senders() {
     assert_eq!(waiters[&(7, 1)].len(), 1);
 
     // Once the final deferred handover settles, the live waiter wakes and the entry clears.
-    reg.confirm_returned(7, 1, 501).unwrap();
+    reg.update(7, 1, |tx| tx.confirm_returned(501)).unwrap();
     assert_eq!(wake_if_settled_in(&reg, &mut waiters, 7, 1), 1);
     assert_eq!(rx_live.try_recv(), Ok(Some(())));
     assert!(waiters.is_empty());
@@ -755,12 +755,12 @@ fn stale_sweep_probe_from_inflight_take_back_never_removes_display_after_failed_
     // 2. Take Back fails: restores Handover record and settles transaction to `Failed`.
     assert!(displays.give_back_failed_on(7, given));
     returning_handovers.remove(&(7, lt, 600));
-    reg.fail(
-        7,
-        lt,
-        600,
-        "window did not leave the ended display and stays there for review",
-    )
+    reg.update(7, lt, |tx| {
+        tx.fail(
+            600,
+            "window did not leave the ended display and stays there for review",
+        )
+    })
     .unwrap();
     assert_eq!(reg.get(7, lt).unwrap().state(), EndDisplayState::Failed);
     assert!(!reg.is_returning(7, lt));

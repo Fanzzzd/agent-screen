@@ -12,21 +12,6 @@ use crate::prelude::*;
 use alloc::collections::BTreeSet;
 
 impl Phones {
-    /// Load persisted dismissed phone IDs (e.g. from the `dismissed-phones` record).
-    pub fn load_dismissed(&mut self, ids: impl IntoIterator<Item = PhoneId>) {
-        self.dismissed = ids.into_iter().filter(|id| !id.is_empty()).collect();
-        self.dismissed_mirroring_names
-            .retain(|id, _| self.dismissed.contains(id));
-        self.dismissed_usb_names
-            .retain(|id, _| self.dismissed.contains(id));
-        self.dismissed_seq
-            .retain(|id, _| self.dismissed.contains(id));
-        self.restored_seq
-            .retain(|id, _| !self.dismissed.contains(id));
-        self.legacy_dismissed
-            .retain(|id| self.dismissed.contains(id));
-    }
-
     /// Load persisted dismissal state (both IDs and device-name pairing maps)
     /// from JSON, accepting either the current object schema or a legacy array.
     pub fn load_dismissed_json(&mut self, text: &str) {
@@ -152,14 +137,6 @@ impl Phones {
             "restoredMirroringSeq": self.restored_mirroring_seq,
             "legacyIds": self.legacy_dismissed.iter().collect::<Vec<_>>(),
         })
-    }
-
-    /// Parse persisted dismissed phone IDs from JSON (array or object schema),
-    /// ignoring malformed input.
-    pub fn dismissed_from_json(text: &str) -> BTreeSet<PhoneId> {
-        let mut phones = Self::default();
-        phones.load_dismissed_json(text);
-        phones.dismissed
     }
 
     pub(super) fn mirroring_device_name(info: &PhoneInfo) -> Option<String> {
@@ -424,25 +401,6 @@ impl Phones {
             self.dismissed_seq.remove(id);
         }
         offline.len()
-    }
-
-    /// Restore every removed phone ID. Returns the number restored.
-    pub fn restore_all(&mut self) -> usize {
-        let all: Vec<PhoneId> = self.dismissed.iter().cloned().collect();
-        if all.is_empty() {
-            return 0;
-        }
-        self.dismiss_seq = self.dismiss_seq.saturating_add(1);
-        let seq = self.dismiss_seq;
-        self.dismissed.clear();
-        self.legacy_dismissed.clear();
-        for id in &all {
-            self.record_restored_seq(id, seq, None);
-        }
-        self.dismissed_mirroring_names.clear();
-        self.dismissed_usb_names.clear();
-        self.dismissed_seq.clear();
-        all.len()
     }
 
     /// Currently discovered phones the user previously removed, deduplicated

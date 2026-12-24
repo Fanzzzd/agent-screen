@@ -1,10 +1,7 @@
 //! Unit tests for the Windows GPUI desktop shell view-model, Takeover
 //! enforcement, Input Queue approval actions, and sealed Autonomy Mode UI.
 
-use super::state::{
-    UiAction, UiTab, WindowsUiState, active_displays_summary, autonomy_mode_label,
-    render_image_from_bgra, window_count_label,
-};
+use super::state::{UiAction, UiTab, WindowsUiState, autonomy_mode_label, render_image_from_bgra};
 use crate::core::WindowsCore;
 use crate::core::handover::Transfer;
 use crate::core::semantic_mock::SemanticMockBackend;
@@ -490,17 +487,6 @@ fn yolo_confirmation_flow_and_pluralized_summaries() {
     let _ = ui.apply_action(&core, UiAction::DismissNotice);
     assert!(ui.last_notice.is_none());
     assert!(ui.last_error.is_none());
-
-    set_for_test(Lang::En);
-    assert_eq!(active_displays_summary(0), "No active virtual displays");
-    assert_eq!(active_displays_summary(1), "1 virtual display active");
-    assert_eq!(active_displays_summary(3), "3 virtual displays active");
-    assert_eq!(window_count_label(1), "1 window");
-    assert_eq!(window_count_label(2), "2 windows");
-
-    set_for_test(Lang::ZhHans);
-    assert_eq!(active_displays_summary(1), "当前 1 个虚拟显示器运行中");
-    assert_eq!(window_count_label(1), "1 个窗口");
 }
 
 #[test]

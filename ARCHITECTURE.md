@@ -23,7 +23,7 @@ Agent Screen is a Cargo workspace:
   - `src/ui/`: GPUI Desktop Viewer (live frames, serialized Pointer/Keyboard Portal, Takeover clipboard sync) and Wayland-only `zwlr_layer_shell_v1` Peek overlay.
   - `src/web/`: the read-only loopback Web Preview server.
 - `apps/windows/`: the Windows Beta daemon and GPUI 0.3 desktop app (see [docs/windows-beta.md](docs/windows-beta.md)):
-  - `src/win/`: Windows OS bridges (`SudoVDA`, CCD, WGC, DPAPI, Named Pipe ACLs, UIA, loopback CDP, Win32 input, `WH_MOUSE_LL` cursor guard, tray and non-activating popup helpers).
+  - `src/win/`: Windows OS bridges (`SudoVDA`, CCD, WGC, DPAPI, Named Pipe ACLs, UIA, Win32 input, `WH_MOUSE_LL` cursor guard, tray and non-activating popup helpers).
   - `src/core/`: shared `WindowsCore` registry, CCD isolation checks, watchdog, Takeover, Input Queue, and typed control dispatch.
   - `src/control/`: Windows Named Pipe v1/v2 control server.
   - `src/ui/`: GPUI 0.3 desktop shell (`Peek`, `Viewer`, `Approvals`, `Setup & Diagnostics`) and floating approval popup.

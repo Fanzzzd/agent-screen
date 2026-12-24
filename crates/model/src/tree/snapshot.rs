@@ -155,33 +155,12 @@ impl Completeness {
         Self::from_legacy_truncated(truncated.unwrap_or(false))
     }
 
-    /// Decode from typed wire fields (`truncated: bool` and `Vec<String>`).
-    /// Fails closed on any non-empty reason list.
-    pub fn from_wire_parts(truncated: bool, reason_tags: &[String]) -> Self {
-        if !reason_tags.is_empty() {
-            let parsed = TruncationReasons::from_tags(reason_tags.iter().map(String::as_str));
-            return Self::Truncated(parsed);
-        }
-        Self::from_legacy_truncated(truncated)
-    }
-
     /// Combine two completeness values: complete only when both are complete.
     #[must_use]
     pub const fn merge(self, other: Self) -> Self {
         match (self, other) {
             (Self::Complete, Self::Complete) => Self::Complete,
             (a, b) => Self::Truncated(a.reasons().union(b.reasons())),
-        }
-    }
-
-    /// Add one or more truncation reasons, upgrading `Complete` to `Truncated`
-    /// when `reason` is non-empty.
-    #[must_use]
-    pub const fn with_reason(self, reason: TruncationReasons) -> Self {
-        if reason.is_empty() {
-            self
-        } else {
-            Self::Truncated(self.reasons().union(reason))
         }
     }
 

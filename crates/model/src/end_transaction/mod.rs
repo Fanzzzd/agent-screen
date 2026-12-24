@@ -17,13 +17,15 @@ use crate::prelude::*;
 use core::fmt::Write as _;
 
 use crate::model::{DisplayId, Disposition, WindowId, WindowTarget};
+use serde::{Deserialize, Serialize};
 
 /// Maximum number of ended display transactions kept for idempotent
 /// `end_display` calls and diagnostics.
 pub const KEEP: usize = crate::ended::KEEP;
 
 /// Explicit display-level outcome of an `end_display` transaction.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum EndDisplayState {
     /// One or more handover returns or transit placements are still in flight
     /// (including handovers deferred while a Window Turn transfer settles).
@@ -44,27 +46,6 @@ pub enum EndDisplayState {
 }
 
 impl EndDisplayState {
-    pub const fn as_str(self) -> &'static str {
-        match self {
-            Self::Returning => "returning",
-            Self::Returned => "returned",
-            Self::Transit => "transit",
-            Self::Failed => "failed",
-            Self::Review => "review",
-        }
-    }
-
-    pub fn from_tag(tag: &str) -> Option<Self> {
-        match tag {
-            "returning" => Some(Self::Returning),
-            "returned" => Some(Self::Returned),
-            "transit" => Some(Self::Transit),
-            "failed" => Some(Self::Failed),
-            "review" => Some(Self::Review),
-            _ => None,
-        }
-    }
-
     pub const fn is_terminal(self) -> bool {
         !matches!(self, Self::Returning)
     }
@@ -109,12 +90,14 @@ impl HandoverReturnState {
 
 /// A window staying on an ended display for the user's review. A Handover is
 /// none, except an Open or Save panel left with its app's window (#700).
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct ReviewWindow {
     pub window_id: WindowId,
     pub app: Option<String>,
     pub origin: String,
     pub disposition: Option<Disposition>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub off_screen: Option<String>,
 }
 
@@ -127,7 +110,8 @@ pub struct HandoverEntry {
 }
 
 /// Explicit failure entry for a Handover that could not return.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct FailedHandover {
     pub window_id: WindowId,
     pub app: Option<String>,
@@ -151,14 +135,20 @@ pub enum TransitionError {
 }
 
 /// Snapshot of a display-end transaction's current state and disjoint window
-/// buckets.
-#[derive(Clone, Debug, PartialEq, Eq)]
+/// buckets, as the `endDisplay` reply carries it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct TransactionSummary {
     pub state: EndDisplayState,
     pub review: Vec<ReviewWindow>,
     pub returning: Vec<WindowId>,
     pub returned: Vec<WindowId>,
     pub transit: Vec<WindowId>,
+    #[serde(
+        rename = "transitDisplayId",
+        default,
+        skip_serializing_if = "Option::is_none"
+    )]
     pub transit_display: Option<DisplayId>,
     pub failed: Vec<FailedHandover>,
 }

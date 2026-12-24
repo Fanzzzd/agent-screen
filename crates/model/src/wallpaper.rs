@@ -110,7 +110,7 @@ impl Choice {
 /// new artwork gets a new name, as macOS skips setting a picture whose
 /// URL a display already shows.
 pub fn file_name(id: &str, bytes: &[u8]) -> String {
-    format!("{id}-{:016x}.png", fnv1a(bytes))
+    format!("{id}-{:016x}.png", crate::direct_input::fnv1a64(bytes))
 }
 
 /// Whether `file` is a copy of built-in picture `id`, current or not.
@@ -189,14 +189,6 @@ impl Labels {
         self.shown.retain(|id, _| live.contains(id));
         self.new.retain(|id| live.contains(id));
     }
-}
-
-/// 64-bit FNV-1a: stable across builds and platforms, unlike `std`'s
-/// hasher.
-fn fnv1a(bytes: &[u8]) -> u64 {
-    bytes.iter().fold(0xcbf2_9ce4_8422_2325, |hash, &b| {
-        (hash ^ u64::from(b)).wrapping_mul(0x0000_0100_0000_01b3)
-    })
 }
 
 /// The names Agent Screen gave the displays it made, each fixed by
@@ -380,13 +372,6 @@ mod tests {
         labels.set_new(9, true);
         labels.keep_only(&[]);
         assert!(labels.due(9, "/p/a.png"));
-    }
-
-    #[test]
-    fn the_hash_is_fnv1a() {
-        // Published test vectors.
-        assert_eq!(fnv1a(b""), 0xcbf2_9ce4_8422_2325);
-        assert_eq!(fnv1a(b"a"), 0xaf63_dc4c_8601_ec8c);
     }
 
     /// A unit-twin retry shares its twin's name while both are online:

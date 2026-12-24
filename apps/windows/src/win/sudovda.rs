@@ -13,9 +13,6 @@ use serde::{Deserialize, Serialize};
 use std::io;
 use thiserror::Error;
 
-/// Hardware ID reported by `SudoVDA`'s INF (`root\sudomaker\sudovda`).
-pub const HARDWARE_ID: &str = r"root\sudomaker\sudovda";
-
 /// Build a Windows `CTL_CODE(device_type, function, method, access)` value.
 pub const fn ctl_code(device_type: u32, function: u32, method: u32, access: u32) -> u32 {
     (device_type << 16) | (access << 14) | (function << 2) | method
@@ -29,8 +26,6 @@ pub const IOCTL_ADD_VIRTUAL_DISPLAY: u32 =
     ctl_code(FILE_DEVICE_UNKNOWN, 0x800, METHOD_BUFFERED, FILE_ANY_ACCESS);
 pub const IOCTL_REMOVE_VIRTUAL_DISPLAY: u32 =
     ctl_code(FILE_DEVICE_UNKNOWN, 0x801, METHOD_BUFFERED, FILE_ANY_ACCESS);
-pub const IOCTL_SET_RENDER_ADAPTER: u32 =
-    ctl_code(FILE_DEVICE_UNKNOWN, 0x802, METHOD_BUFFERED, FILE_ANY_ACCESS);
 pub const IOCTL_GET_WATCHDOG: u32 =
     ctl_code(FILE_DEVICE_UNKNOWN, 0x803, METHOD_BUFFERED, FILE_ANY_ACCESS);
 pub const IOCTL_DRIVER_PING: u32 =
@@ -66,14 +61,6 @@ impl WinGuid {
         Self::from_uuid_bytes(*uuid::Uuid::new_v4().as_bytes())
     }
 }
-
-/// `{4d36e968-e325-11ce-bfc1-08002be10318}` (`GUID_DEVCLASS_DISPLAY`).
-pub const CLASS_GUID: WinGuid = WinGuid {
-    data1: 0x4d36_e968,
-    data2: 0xe325,
-    data3: 0x11ce,
-    data4: [0xbf, 0xc1, 0x08, 0x00, 0x2b, 0xe1, 0x03, 0x18],
-};
 
 /// `{e5bcc234-1e0c-418a-a0d4-ef8b7501414d}` (`SUVDA_INTERFACE_GUID`).
 pub const INTERFACE_GUID: WinGuid = WinGuid {
@@ -163,13 +150,6 @@ pub struct VirtualDisplayRemoveParams {
     pub monitor_guid: WinGuid,
 }
 
-/// `VIRTUAL_DISPLAY_SET_RENDER_ADAPTER_PARAMS` (`8` bytes).
-#[repr(C)]
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct VirtualDisplaySetRenderAdapterParams {
-    pub adapter_luid: AdapterLuid,
-}
-
 /// `VIRTUAL_DISPLAY_GET_WATCHDOG_OUT` (`8` bytes).
 #[repr(C)]
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -222,26 +202,7 @@ pub enum SudoVdaError {
 /// Live handle to the `SudoVDA` virtual display driver.
 #[cfg(windows)]
 pub struct SudoVdaDevice {
-    handle: windows_sys::Win32::Foundation::HANDLE,
-}
-
-#[cfg(windows)]
-// SAFETY: A Win32 device handle opened for synchronous IOCTLs can be sent across
-// threads; external synchronization (e.g. a Mutex) serializes calls when shared.
-unsafe impl Send for SudoVdaDevice {}
-
-#[cfg(windows)]
-impl Drop for SudoVdaDevice {
-    fn drop(&mut self) {
-        if !self.handle.is_null()
-            && self.handle != windows_sys::Win32::Foundation::INVALID_HANDLE_VALUE
-        {
-            // SAFETY: `self.handle` was returned by `CreateFileW` and owned exclusively here.
-            unsafe {
-                windows_sys::Win32::Foundation::CloseHandle(self.handle);
-            }
-        }
-    }
+    handle: std::os::windows::io::OwnedHandle,
 }
 
 #[cfg(windows)]
@@ -270,7 +231,7 @@ impl SudoVdaDevice {
             },
         };
         win_impl::ioctl::<(), _>(
-            self.handle,
+            &self.handle,
             IOCTL_GET_PROTOCOL_VERSION,
             None,
             Some(&mut out),
@@ -280,12 +241,12 @@ impl SudoVdaDevice {
 
     pub fn watchdog(&self) -> Result<VirtualDisplayWatchdog, SudoVdaError> {
         let mut out = VirtualDisplayWatchdog::default();
-        win_impl::ioctl::<(), _>(self.handle, IOCTL_GET_WATCHDOG, None, Some(&mut out))?;
+        win_impl::ioctl::<(), _>(&self.handle, IOCTL_GET_WATCHDOG, None, Some(&mut out))?;
         Ok(out)
     }
 
     pub fn ping(&self) -> Result<(), SudoVdaError> {
-        win_impl::ioctl::<(), ()>(self.handle, IOCTL_DRIVER_PING, None, None)?;
+        win_impl::ioctl::<(), ()>(&self.handle, IOCTL_DRIVER_PING, None, None)?;
         Ok(())
     }
 
@@ -295,7 +256,7 @@ impl SudoVdaDevice {
     ) -> Result<VirtualDisplayAddOut, SudoVdaError> {
         let mut out = VirtualDisplayAddOut::default();
         win_impl::ioctl(
-            self.handle,
+            &self.handle,
             IOCTL_ADD_VIRTUAL_DISPLAY,
             Some(params),
             Some(&mut out),
@@ -306,17 +267,11 @@ impl SudoVdaDevice {
     pub fn remove_display(&self, monitor_guid: WinGuid) -> Result<(), SudoVdaError> {
         let params = VirtualDisplayRemoveParams { monitor_guid };
         win_impl::ioctl::<_, ()>(
-            self.handle,
+            &self.handle,
             IOCTL_REMOVE_VIRTUAL_DISPLAY,
             Some(&params),
             None,
         )?;
-        Ok(())
-    }
-
-    pub fn set_render_adapter(&self, adapter_luid: AdapterLuid) -> Result<(), SudoVdaError> {
-        let params = VirtualDisplaySetRenderAdapterParams { adapter_luid };
-        win_impl::ioctl::<_, ()>(self.handle, IOCTL_SET_RENDER_ADAPTER, Some(&params), None)?;
         Ok(())
     }
 }
@@ -338,6 +293,7 @@ pub fn probe_driver() -> Result<ProtocolVersion, SudoVdaError> {
 mod win_impl {
     use super::{SudoVdaError, WinGuid};
     use std::io;
+    use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
     use std::ptr::{null, null_mut};
     use windows_sys::Win32::Devices::DeviceAndDriverInstallation::{
         DIGCF_DEVICEINTERFACE, DIGCF_PRESENT, HDEVINFO, SP_DEVICE_INTERFACE_DATA,
@@ -345,7 +301,7 @@ mod win_impl {
         SetupDiEnumDeviceInterfaces, SetupDiGetClassDevsW, SetupDiGetDeviceInterfaceDetailW,
     };
     use windows_sys::Win32::Foundation::{
-        ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE, HANDLE, INVALID_HANDLE_VALUE,
+        ERROR_INSUFFICIENT_BUFFER, GENERIC_READ, GENERIC_WRITE, INVALID_HANDLE_VALUE,
     };
     use windows_sys::Win32::Storage::FileSystem::{
         CreateFileW, FILE_ATTRIBUTE_NORMAL, FILE_FLAG_NO_BUFFERING, FILE_FLAG_WRITE_THROUGH,
@@ -376,7 +332,7 @@ mod win_impl {
         }
     }
 
-    pub(super) fn open_interface(interface_guid: &WinGuid) -> Result<HANDLE, SudoVdaError> {
+    pub(super) fn open_interface(interface_guid: &WinGuid) -> Result<OwnedHandle, SudoVdaError> {
         let sys_guid = to_sys_guid(interface_guid);
         // SAFETY: `sys_guid` is valid for the call; returned `HDEVINFO` is owned by `DevInfoGuard`.
         let dev_info = unsafe {
@@ -474,14 +430,15 @@ mod win_impl {
                 )
             };
             if !handle.is_null() && handle != INVALID_HANDLE_VALUE {
-                return Ok(handle);
+                // SAFETY: `CreateFileW` gave this function `handle` to close.
+                return Ok(unsafe { OwnedHandle::from_raw_handle(handle) });
             }
         }
         Err(SudoVdaError::DriverUnavailable)
     }
 
     pub(super) fn ioctl<In, Out>(
-        handle: HANDLE,
+        handle: &OwnedHandle,
         code: u32,
         input: Option<&In>,
         output: Option<&mut Out>,
@@ -504,7 +461,7 @@ mod win_impl {
         // SAFETY: `handle` is open for synchronous IOCTLs; `in_ptr` and `out_ptr` match `in_len` and `out_len`.
         let ok = unsafe {
             DeviceIoControl(
-                handle,
+                handle.as_raw_handle(),
                 code,
                 in_ptr,
                 in_len,
@@ -535,7 +492,6 @@ mod tests {
     fn ioctl_codes_match_sudovda_header() {
         assert_eq!(IOCTL_ADD_VIRTUAL_DISPLAY, 0x0022_2000);
         assert_eq!(IOCTL_REMOVE_VIRTUAL_DISPLAY, 0x0022_2004);
-        assert_eq!(IOCTL_SET_RENDER_ADAPTER, 0x0022_2008);
         assert_eq!(IOCTL_GET_WATCHDOG, 0x0022_200C);
         assert_eq!(IOCTL_DRIVER_PING, 0x0022_2220);
         assert_eq!(IOCTL_GET_PROTOCOL_VERSION, 0x0022_23FC);
@@ -549,7 +505,6 @@ mod tests {
         assert_eq!(size_of::<VirtualDisplayAddParams>(), 56);
         assert_eq!(size_of::<VirtualDisplayAddOut>(), 12);
         assert_eq!(size_of::<VirtualDisplayRemoveParams>(), 16);
-        assert_eq!(size_of::<VirtualDisplaySetRenderAdapterParams>(), 8);
         assert_eq!(size_of::<VirtualDisplayWatchdog>(), 8);
         assert_eq!(size_of::<VirtualDisplayProtocolVersionOut>(), 4);
     }

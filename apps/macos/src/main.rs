@@ -33,6 +33,7 @@ macro_rules! cli_err {
 #[macro_use]
 mod i18n;
 mod autonomy;
+mod child_output;
 mod cli;
 mod control;
 mod core;
