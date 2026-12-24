@@ -700,3 +700,35 @@ fn only_a_live_cold_start_of_the_app_goes_on() {
         assert_eq!(c.get(id).unwrap().display_id, 7);
     }
 }
+
+/// macOS found no app for the running process, so its bundle id is unread.
+#[test]
+fn an_unread_bundle_id_is_no_other_process() {
+    let bound = identity(500, 10_000_000, 4, "com.apple.TextEdit");
+    let unread = |pid_version| ProcessIdentity {
+        bundle_id: None,
+        ..identity(500, 10_000_000, pid_version, "")
+    };
+    assert!(bound.matches_live(&unread(4)));
+    assert!(!bound.matches_live(&unread(5)));
+    let no_version = ProcessIdentity {
+        pid_version: None,
+        ..bound.clone()
+    };
+    assert!(!no_version.matches_live(&unread(4)));
+    assert!(!bound.matches_live(&identity(500, 10_000_000, 4, "com.apple.Terminal")));
+
+    let mut coord = LaunchCoordinator::new();
+    let textedit = spec(3, 1, "TextEdit", "/System/Applications/TextEdit.app");
+    let id = coord.try_begin(textedit, 1_000).unwrap();
+    let mut bind = |live: ProcessIdentity| {
+        let bundle_id = live.bundle_id.clone();
+        coord.bind_process_checked(id, 500, bundle_id, Some(live), true, LaunchMode::RunningApp)
+    };
+    bind(bound.clone()).unwrap();
+    bind(unread(4)).unwrap();
+    assert!(bind(unread(5)).is_err());
+    let request = coord.get(id).unwrap();
+    assert_eq!(request.app.bundle_id, bound.bundle_id);
+    assert_eq!(request.process_identity, Some(bound));
+}

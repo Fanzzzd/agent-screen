@@ -154,3 +154,32 @@ fn stale_capability_after_restart_ends_wait() {
         .unwrap_err();
     assert!(error.contains("became unavailable"), "{error}");
 }
+
+/// The lookup by bundle id comes back empty once while `OmniWM` runs.
+#[test]
+fn an_instance_a_lookup_misses_runs_until_its_process_ends() {
+    let start = |seconds| StartTime {
+        seconds,
+        microseconds: 0,
+    };
+    let mut seen = BTreeMap::new();
+    let alive = |pid| (pid == 7).then_some(start(100));
+    assert_eq!(
+        still_running(&mut seen, vec![(7, None)], alive),
+        [Some(start(100))]
+    );
+    assert_eq!(
+        still_running(&mut seen, Vec::new(), alive),
+        [Some(start(100))]
+    );
+
+    // Another process has its pid now.
+    assert!(still_running(&mut seen, Vec::new(), |_| Some(start(200))).is_empty());
+    assert!(still_running(&mut seen, Vec::new(), alive).is_empty());
+
+    // A start time only AppKit knows is still one instance.
+    assert_eq!(
+        still_running(&mut seen, vec![(8, Some(start(300)))], alive),
+        [Some(start(300))]
+    );
+}
