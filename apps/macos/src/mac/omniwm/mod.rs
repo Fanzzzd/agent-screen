@@ -152,15 +152,18 @@ fn still_running(
     found: Vec<(i32, Option<StartTime>)>,
     start_of: impl Fn(i32) -> Option<StartTime>,
 ) -> Vec<Option<StartTime>> {
+    seen.retain(|&pid, start| start_of(pid) == Some(*start));
     let mut unread = Vec::new();
     for (pid, launched) in found {
+        if seen.contains_key(&pid) {
+            continue;
+        }
         if let Some(start) = start_of(pid) {
             seen.insert(pid, start);
         } else {
             unread.push(launched);
         }
     }
-    seen.retain(|&pid, start| start_of(pid) == Some(*start));
     seen.values().copied().map(Some).chain(unread).collect()
 }
 

@@ -717,4 +717,18 @@ fn an_unread_bundle_id_is_no_other_process() {
     };
     assert!(!no_version.matches_live(&unread(4)));
     assert!(!bound.matches_live(&identity(500, 10_000_000, 4, "com.apple.Terminal")));
+
+    let mut coord = LaunchCoordinator::new();
+    let textedit = spec(3, 1, "TextEdit", "/System/Applications/TextEdit.app");
+    let id = coord.try_begin(textedit, 1_000).unwrap();
+    let mut bind = |live: ProcessIdentity| {
+        let bundle_id = live.bundle_id.clone();
+        coord.bind_process_checked(id, 500, bundle_id, Some(live), true, LaunchMode::RunningApp)
+    };
+    bind(bound.clone()).unwrap();
+    bind(unread(4)).unwrap();
+    assert!(bind(unread(5)).is_err());
+    let request = coord.get(id).unwrap();
+    assert_eq!(request.app.bundle_id, bound.bundle_id);
+    assert_eq!(request.process_identity, Some(bound));
 }
