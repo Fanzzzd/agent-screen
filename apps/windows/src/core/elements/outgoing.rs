@@ -32,7 +32,7 @@ impl ElementTable {
 
     /// Input that does `what` is about to go out to display `id`, whose
     /// numbers are in `tables`.
-    pub(super) fn outgoing(
+    pub(in crate::core) fn outgoing(
         &mut self,
         tables: &Arc<Mutex<Self>>,
         id: u64,

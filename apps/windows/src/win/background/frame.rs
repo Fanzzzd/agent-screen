@@ -1,0 +1,344 @@
+//! Where a window is, and moving it without focus.
+use super::attach::ACT_TIMEOUT;
+use super::win_impl::ask;
+use crate::win::ccd::ScreenRect;
+use crate::win::delivery::Began;
+use crate::win::windows::{Placement, WindowError, is_moving, move_in_order};
+use std::io;
+use std::mem::size_of;
+use std::ptr::null_mut;
+use std::time::{Duration, Instant};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Graphics::Dwm::{DWMWA_EXTENDED_FRAME_BOUNDS, DwmGetWindowAttribute};
+use windows_sys::Win32::Graphics::Gdi::{
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow, ScreenToClient,
+};
+use windows_sys::Win32::UI::WindowsAndMessaging::{
+    GA_PARENT, GWL_STYLE, GetAncestor, GetSystemMetrics, GetWindowLongW, GetWindowRect, IsZoomed,
+    MINMAXINFO, SM_CXMINTRACK, SM_CYMINTRACK, SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER,
+    SetWindowPos, WM_GETMINMAXINFO, WS_CAPTION, WS_CHILD, WS_MAXIMIZEBOX,
+};
+
+/// The window whose title bar or border `hwnd` shows: itself for a window inside another,
+/// or the window that contains it for a control that draws the title bar.
+pub(super) fn framed(hwnd: HWND, top: HWND) -> HWND {
+    let mut at = hwnd;
+    while at != top {
+        // SAFETY: reads the style and parent of a window handle.
+        unsafe {
+            if GetWindowLongW(at, GWL_STYLE).cast_unsigned() & WS_CAPTION == WS_CAPTION {
+                return at;
+            }
+            at = GetAncestor(at, GA_PARENT);
+        }
+        if at.is_null() {
+            return top;
+        }
+    }
+    top
+}
+
+pub(in crate::win) fn bounds_of(hwnd: HWND) -> Result<ScreenRect, WindowError> {
+    let mut rect = RECT::default();
+    // SAFETY: `rect` is valid writable memory.
+    if unsafe { GetWindowRect(hwnd, &raw mut rect) } == 0 {
+        return Err(WindowError::Io(io::Error::last_os_error()));
+    }
+    Ok(rect_of(rect))
+}
+
+fn rect_of(rect: RECT) -> ScreenRect {
+    ScreenRect::new(
+        rect.left,
+        rect.top,
+        (rect.right - rect.left).unsigned_abs(),
+        (rect.bottom - rect.top).unsigned_abs(),
+    )
+}
+
+/// The display that holds `hwnd`.
+pub(in crate::win) fn display_of(hwnd: HWND) -> Result<ScreenRect, WindowError> {
+    // SAFETY: plain struct, sized as the API requires.
+    unsafe {
+        let mut info: MONITORINFO = std::mem::zeroed();
+        info.cbSize = u32::try_from(size_of::<MONITORINFO>()).unwrap_or(0);
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        if GetMonitorInfoW(monitor, &raw mut info) == 0 {
+            return Err(WindowError::Io(io::Error::last_os_error()));
+        }
+        Ok(rect_of(info.rcMonitor))
+    }
+}
+
+/// `area` for the whole frame of `hwnd`, whose resize borders are wider than what shows.
+pub(super) fn room_for(hwnd: HWND, area: ScreenRect) -> Result<ScreenRect, WindowError> {
+    let frame = bounds_of(hwnd)?;
+    let mut shown = RECT::default();
+    // SAFETY: `shown` is valid writable memory of the size this attribute has.
+    let read = unsafe {
+        DwmGetWindowAttribute(
+            hwnd,
+            DWMWA_EXTENDED_FRAME_BOUNDS.cast_unsigned(),
+            (&raw mut shown).cast(),
+            u32::try_from(size_of::<RECT>()).unwrap_or(0),
+        )
+    };
+    // Windows inside another have no frame of their own here.
+    Ok(if read == 0 {
+        area.grown_by_border(frame, rect_of(shown))
+    } else {
+        area
+    })
+}
+
+/// Move or resize without taking focus or changing the stacking. Waits for the app.
+fn set_frame(hwnd: HWND, to: ScreenRect) -> Result<(), WindowError> {
+    let mut origin = POINT { x: to.x, y: to.y };
+    let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER;
+    // SAFETY: `origin` is valid writable memory; the calls take any window handle.
+    let ok = unsafe {
+        // A window inside another is placed in its parent's coordinates.
+        if GetWindowLongW(hwnd, GWL_STYLE).cast_unsigned() & WS_CHILD != 0 {
+            ScreenToClient(GetAncestor(hwnd, GA_PARENT), &raw mut origin);
+        }
+        SetWindowPos(
+            hwnd,
+            null_mut(),
+            origin.x,
+            origin.y,
+            to.width.cast_signed(),
+            to.height.cast_signed(),
+            flags,
+        )
+    };
+    if ok == 0 {
+        Err(WindowError::Io(io::Error::last_os_error()))
+    } else {
+        Ok(())
+    }
+}
+
+/// The size `hwnd` has at least. Asked for less, it keeps that size and grows away from the
+/// origin it was given.
+pub(super) fn least_size(hwnd: HWND) -> (i32, i32) {
+    // SAFETY: plain struct, and argument-only queries.
+    let mut info: MINMAXINFO = unsafe {
+        let mut info: MINMAXINFO = std::mem::zeroed();
+        info.ptMinTrackSize.x = GetSystemMetrics(SM_CXMINTRACK);
+        info.ptMinTrackSize.y = GetSystemMetrics(SM_CYMINTRACK);
+        info
+    };
+    // Windows copies the struct to the other process and back.
+    ask(hwnd, WM_GETMINMAXINFO, (&raw mut info) as LPARAM);
+    (info.ptMinTrackSize.x, info.ptMinTrackSize.y)
+}
+
+/// Move or resize `hwnd` during a drag that began at `from`. An app may choose another place
+/// or size than `to`; the window goes back when that is not `allowed`. All of that is one of
+/// the window's moves, so when a busy app gets to it late, a placement or a return that was
+/// asked for since still comes after. It does nothing when `goes_on` says no by then.
+pub(super) fn drag_to(
+    began: &Began,
+    hwnd: HWND,
+    (from, to): (ScreenRect, ScreenRect),
+    goes_on: impl Fn() -> bool + Send + 'static,
+    allowed: impl Fn(ScreenRect) -> bool + Send + 'static,
+) -> Result<(), WindowError> {
+    let window = hwnd as usize;
+    let raw = window as u64;
+    let moves = began.clone();
+    let step = move || {
+        if !goes_on() {
+            return Err(WindowError::MovedAway(raw));
+        }
+        moves.set();
+        let hwnd = window as HWND;
+        set_frame(hwnd, to)?;
+        if allowed(bounds_of(hwnd)?) {
+            return Ok(());
+        }
+        set_frame(hwnd, from)?;
+        Err(WindowError::TooLarge(raw))
+    };
+    match move_in_order(raw, ACT_TIMEOUT, step)? {
+        Placement::Done => Ok(()),
+        // The window may still move once its app gets to it.
+        Placement::Queued => {
+            began.set();
+            Err(WindowError::Unresponsive(raw))
+        }
+    }
+}
+
+/// Whether a double click on the title bar maximizes `hwnd`, or restores it.
+pub(super) fn maximizes(hwnd: HWND) -> bool {
+    // SAFETY: reads the state and style of a window handle.
+    unsafe {
+        IsZoomed(hwnd) != 0 || GetWindowLongW(hwnd, GWL_STYLE).cast_unsigned() & WS_MAXIMIZEBOX != 0
+    }
+}
+
+/// Wait up to `within` until the moves of `hwnd` are done.
+pub(super) fn wait_for_moves(hwnd: HWND, within: Duration) {
+    let start = Instant::now();
+    while is_moving(hwnd as usize as u64) && start.elapsed() < within {
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::win::windows::return_window;
+    use std::ptr::null;
+    use std::sync::mpsc::channel;
+    use windows_sys::Win32::Foundation::{LRESULT, WPARAM};
+    use windows_sys::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
+        PeekMessageW, RegisterClassW, SetWindowLongW, UnregisterClassW, WINDOWPOS,
+        WM_WINDOWPOSCHANGING, WNDCLASSW, WS_POPUP,
+    };
+
+    /// An app that keeps its window at least 300 pixels wide, however it is asked.
+    unsafe extern "system" fn wide(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        // SAFETY: `lparam` points to the struct that each message comes with.
+        unsafe {
+            match msg {
+                WM_GETMINMAXINFO => {
+                    (*(lparam as *mut MINMAXINFO)).ptMinTrackSize = POINT { x: 300, y: 200 };
+                    0
+                }
+                WM_WINDOWPOSCHANGING => {
+                    let to = &mut *(lparam as *mut WINDOWPOS);
+                    if to.cx < 300 {
+                        // Neither the size nor the place it was asked for.
+                        (to.x, to.cx) = (to.x + 5, 300);
+                    }
+                    0
+                }
+                _ => DefWindowProcW(hwnd, msg, wparam, lparam),
+            }
+        }
+    }
+
+    /// Run `act` on the window of such an app, 400 by 300 at (100, 50). The app reads nothing
+    /// for `busy` first.
+    fn with_wide_window(busy: Duration, act: impl FnOnce(HWND)) {
+        let (made, window) = channel();
+        let (stop, stopped) = channel::<()>();
+        let app = std::thread::spawn(move || {
+            let class: Vec<u16> = "AgentScreenWideTest\0".encode_utf16().collect();
+            // SAFETY: the class and its name outlive the window, whose messages this thread
+            // reads into valid writable memory.
+            unsafe {
+                let mut of: WNDCLASSW = std::mem::zeroed();
+                of.lpfnWndProc = Some(wide);
+                of.lpszClassName = class.as_ptr();
+                RegisterClassW(&raw const of);
+                let hwnd = CreateWindowExW(
+                    0,
+                    class.as_ptr(),
+                    null(),
+                    WS_POPUP,
+                    100,
+                    50,
+                    400,
+                    300,
+                    null_mut(),
+                    null_mut(),
+                    null_mut(),
+                    null(),
+                );
+                made.send(hwnd as usize).unwrap();
+                std::thread::sleep(busy);
+                let mut msg: MSG = std::mem::zeroed();
+                while stopped.try_recv().is_err() {
+                    if PeekMessageW(&raw mut msg, null_mut(), 0, 0, PM_REMOVE) != 0 {
+                        DispatchMessageW(&raw const msg);
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                }
+                DestroyWindow(hwnd);
+                UnregisterClassW(class.as_ptr(), null_mut());
+            }
+        });
+        act(window.recv().unwrap() as HWND);
+        stop.send(()).unwrap();
+        app.join().unwrap();
+    }
+
+    const FROM: ScreenRect = ScreenRect::new(100, 50, 400, 300);
+    const NARROW: ScreenRect = ScreenRect::new(468, 50, 32, 300);
+
+    fn inside(now: ScreenRect) -> bool {
+        ScreenRect::new(0, 0, 600, 600).contains(now)
+    }
+
+    #[test]
+    fn a_window_that_stays_wider_than_asked_goes_back_when_it_sticks_out() {
+        with_wide_window(Duration::ZERO, |hwnd| {
+            assert_eq!(least_size(hwnd), (300, 200));
+            let right = ScreenRect::new(120, 60, 420, 300);
+            let [moved, went_back] = [Began::default(), Began::default()];
+            drag_to(&moved, hwnd, (FROM, right), || true, inside).unwrap();
+            assert!(moved.get());
+            assert_eq!(bounds_of(hwnd).unwrap(), right);
+            assert!(drag_to(&went_back, hwnd, (FROM, NARROW), || true, inside).is_err());
+            assert!(went_back.get());
+            assert_eq!(bounds_of(hwnd).unwrap(), FROM);
+        });
+    }
+
+    #[test]
+    fn a_drag_whose_press_has_ended_moves_nothing() {
+        with_wide_window(Duration::ZERO, |hwnd| {
+            let right = ScreenRect::new(120, 60, 420, 300);
+            let began = Began::default();
+            assert!(drag_to(&began, hwnd, (FROM, right), || false, inside).is_err());
+            assert!(!began.get());
+            assert_eq!(bounds_of(hwnd).unwrap(), FROM);
+        });
+    }
+
+    #[test]
+    fn a_title_bar_maximizes_only_a_window_that_can_be() {
+        with_wide_window(Duration::ZERO, |hwnd| {
+            for (style, can) in [
+                (WS_POPUP | WS_CAPTION, false),
+                (WS_POPUP | WS_CAPTION | WS_MAXIMIZEBOX, true),
+            ] {
+                // SAFETY: changes the style of this test's window.
+                unsafe { SetWindowLongW(hwnd, GWL_STYLE, style.cast_signed()) };
+                assert_eq!(maximizes(hwnd), can);
+            }
+        });
+    }
+
+    #[test]
+    fn a_busy_app_that_resizes_its_window_later_does_not_leave_it_outside() {
+        with_wide_window(ACT_TIMEOUT * 2, |hwnd| {
+            let began = Began::default();
+            let late = drag_to(&began, hwnd, (FROM, NARROW), || true, inside);
+            assert!(matches!(late, Err(WindowError::Unresponsive(_))));
+            assert!(began.get(), "the app moves its window once it reads again");
+            wait_for_moves(hwnd, ACT_TIMEOUT * 10);
+            assert_eq!(bounds_of(hwnd).unwrap(), FROM);
+        });
+    }
+
+    #[test]
+    fn a_window_returned_during_a_late_drag_stays_where_it_was_returned_to() {
+        with_wide_window(ACT_TIMEOUT * 2, |hwnd| {
+            drag_to(&Began::default(), hwnd, (FROM, NARROW), || true, inside).unwrap_err();
+            let home = ScreenRect::new(700, 60, 420, 310);
+            return_window(hwnd as usize as u64, home).unwrap();
+            wait_for_moves(hwnd, ACT_TIMEOUT * 10);
+            assert_eq!(bounds_of(hwnd).unwrap(), home);
+        });
+    }
+}

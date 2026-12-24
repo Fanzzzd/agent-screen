@@ -41,7 +41,7 @@ fn queue_req(display_id: i64, action: &str, request_id: Option<u64>) -> InputQue
 }
 
 #[test]
-fn input_queue_ask_auto_yolo_and_loan_raii_restore_cursor_guard() {
+fn input_queue_ask_auto_yolo_and_failed_loans() {
     let backend = SemanticMockBackend::with_primary_and_window();
     let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
     let display_id = create_default_display(&core, 3, "queue-s")["displayId"]
@@ -83,7 +83,9 @@ fn input_queue_ask_auto_yolo_and_loan_raii_restore_cursor_guard() {
     assert_eq!(ok["route"], "send_input");
     assert_eq!(backend.state.lock().send_clicks.len(), 1);
     assert_eq!(backend.state.lock().send_clicks[0].0, req_id);
-    assert_eq!(backend.state.lock().guard_loans, vec![true, false]);
+    let pid = backend.state.lock().windows[0].pid;
+    let display = core.registry.lock().displays[&u64::try_from(display_id).unwrap()].bounds;
+    assert_eq!(backend.state.lock().loan_targets, [(pid, display)]);
 
     core.dispatch(
         3,
@@ -134,10 +136,6 @@ fn input_queue_ask_auto_yolo_and_loan_raii_restore_cursor_guard() {
     );
     let loan_fail = core.dispatch(3, "click", &params).unwrap_err();
     assert_eq!(loan_fail.code, "failed");
-    assert_eq!(
-        backend.state.lock().guard_loans,
-        vec![true, false, true, false, true, false]
-    );
     backend.state.lock().fail_send_input = false;
 
     // 5. endDisplay tears down cursor guard layout cleanly.
@@ -566,6 +564,13 @@ fn cross_window_drag_enforces_destination_uipi_and_protected_policy() {
         .unwrap_err();
     assert_eq!(prot_drag.code, "input_pending");
     assert_eq!(prot_drag.into_wire()["waitingOn"], "userApproval");
+
+    // Once approved, only the approved window may take the drop.
+    let rev = core.input_queue_approval();
+    assert!(core.allow_input_queue(rev));
+    core.dispatch(14, "drag", &to_params(&drag_req)).unwrap();
+    let onto = backend.state.lock().send_drags[0].2.onto;
+    assert_eq!(onto, Some((9010, 5500)));
 
     // 2. Elevated destination is ALWAYS rejected with forbidden (UIPI).
     backend.state.lock().elevated_pids.insert(5500);

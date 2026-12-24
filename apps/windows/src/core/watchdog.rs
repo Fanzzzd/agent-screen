@@ -4,6 +4,7 @@
 use super::backend::HostBackend;
 use super::elements::ElementTable;
 use super::handover::return_windows;
+use super::press::release_displays;
 use super::queue::{InputQueueState, unregister_queue_display_locked};
 use super::{DisplayRegistry, ManagedDisplay};
 use crate::win::ccd::find_by_target;
@@ -243,11 +244,12 @@ pub(super) fn reconcile_displays_against_ccd(
                     .displays
                     .extract_if(|id, d| gone(id, d))
                     .collect();
+                release_displays(backend, registry, evicted.iter().map(|(_, d)| d));
                 for (id, display) in &evicted {
                     takeover_displays.lock().remove(id);
                     elements.lock().clear_display(*id);
                     if let Err(err) =
-                        return_windows(backend.as_ref(), registry, elements, queue_state, display)
+                        return_windows(backend, registry, elements, queue_state, display)
                     {
                         tracing::warn!(display_id = id, %err, "windows: could not return handed-over windows");
                     }

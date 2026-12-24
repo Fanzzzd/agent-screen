@@ -1,9 +1,8 @@
-//! Win32 window enumeration, non-activating placement, and cursor-free background input.
+//! Win32 window enumeration, non-activating placement, and key names.
 //!
 //! Core Agent Screen invariant: outside explicit user-approved Input Queue / Takeover,
 //! nothing in this module calls `SetCursorPos`, `SendInput`, or `SetForegroundWindow`.
-//! Placement uses `SetWindowPos(..., SWP_NOACTIVATE | SWP_NOZORDER)` and background
-//! input posts messages directly to the target `HWND` via `PostMessageW`.
+//! Placement uses `SetWindowPos(..., SWP_NOACTIVATE | SWP_NOZORDER)`.
 
 use crate::win::ccd::ScreenRect;
 use agent_screen_model::keychord::{self, Keymap, navigates_on};
@@ -49,7 +48,7 @@ impl KeyChord {
         model_key(self.key).is_none_or(|key| {
             let modifiers = keychord::Modifiers {
                 control: held(&[VK_CONTROL, VK_RCONTROL]),
-                shift: held(&[VK_SHIFT]),
+                shift: held(&[VK_SHIFT, VK_RSHIFT]),
                 alt: held(&[VK_MENU, VK_RMENU]),
                 command: held(&[VK_LWIN, VK_RWIN]),
                 function: false,
@@ -65,7 +64,7 @@ fn model_key(vk: u16) -> Option<keychord::KeyChord> {
         VK_BACK => "backspace",
         VK_TAB => "tab",
         VK_RETURN => "return",
-        VK_SHIFT => "shift",
+        VK_SHIFT | VK_RSHIFT => "shift",
         VK_CONTROL | VK_RCONTROL => "ctrl",
         VK_MENU | VK_RMENU => "alt",
         VK_ESCAPE => "escape",
@@ -125,6 +124,7 @@ const VK_RWIN: u16 = 0x5C;
 const VK_APPS: u16 = 0x5D;
 const VK_DIVIDE: u16 = 0x6F;
 const VK_F1: u16 = 0x70;
+const VK_RSHIFT: u16 = 0xA1;
 const VK_RCONTROL: u16 = 0xA3;
 const VK_RMENU: u16 = 0xA5;
 
@@ -199,7 +199,8 @@ pub fn parse_modifier_vk(token: &str) -> Option<u16> {
         "rctrl" | "rcontrol" => Some(VK_RCONTROL),
         "alt" | "option" | "lalt" => Some(VK_MENU),
         "ralt" | "altgr" => Some(VK_RMENU),
-        "shift" | "lshift" | "rshift" => Some(VK_SHIFT),
+        "shift" | "lshift" => Some(VK_SHIFT),
+        "rshift" => Some(VK_RSHIFT),
         "super" | "meta" | "win" | "windows" | "cmd" | "command" | "lwin" => Some(VK_LWIN),
         "rwin" => Some(VK_RWIN),
         _ => None,
@@ -317,8 +318,60 @@ pub enum WindowError {
     /// An input action failed before its first event went out.
     #[error("{0}")]
     NotSent(Box<Self>),
+    #[error("window {0} waits for a dialog that is not on this display")]
+    BlockedByDialog(u64),
+    #[error("window {0} is still handling the request; read it again to see the result")]
+    StillActing(u64),
+    #[error("a dialog blocks window {0}; answer the dialog first")]
+    BehindDialog(u64),
+    #[error("something else in window {0} covers that control")]
+    Covered(u64),
+    #[error("that control in window {0} is disabled")]
+    Disabled(u64),
+    #[error("another app draws that control in window {0}; click its coordinates instead")]
+    ForeignControl(u64),
+    #[error("the control moved out of window {0} before the input reached it")]
+    MovedAway(u64),
+    #[error(
+        "the keyboard focus in window {0} moved before all keys reached it; read the window, then send the rest"
+    )]
+    FocusMoved(u64),
+    #[error(
+        "window {0} does not fit on its display, and moving it would put it on another one; make it smaller first"
+    )]
+    TooLarge(u64),
+    #[error("window {0} did not give that control the focus")]
+    FocusRefused(u64),
+    #[error("Windows did not let the shortcut's modifier keys reach window {0}")]
+    ModifiersRefused(u64),
+    #[error(
+        "the shortcut reached window {0}, but Windows did not let its modifier keys come up there; read the window before you send it again"
+    )]
+    ModifiersStuck(u64),
+    #[error(
+        "the user is working in this app, and input to window {0} would mix with theirs; try again when they leave that app"
+    )]
+    AppInFront(u64),
+    #[error(
+        "real input for another window has the user's front right now, and input to window {0} could take it; try again in a few seconds"
+    )]
+    FrontLent(u64),
+    #[error(
+        "this part of the window follows the real pointer; use act_on_element, or click or drag with real_input"
+    )]
+    NeedsRealInput,
+    #[error(
+        "a mouse button is held in another window of the app of window {0}, and these windows share the mouse; try again once it is released"
+    )]
+    ButtonHeld(u64),
+    #[error(
+        "the button was released in window {0}, but Windows still shows it to the app as held; look at the window before you click there again"
+    )]
+    ButtonStuck(u64),
     #[error("Win32 window APIs are only available on Windows")]
     UnsupportedPlatform,
+    #[error("{0}")]
+    Refused(String),
 }
 
 impl WindowError {
@@ -332,10 +385,12 @@ impl WindowError {
 /// secondary taskbars) that should never be exposed as application windows.
 #[cfg(any(windows, test))]
 pub(crate) fn is_shell_chrome_class(class_name: &str) -> bool {
-    matches!(
-        class_name,
-        "Shell_TrayWnd" | "Shell_SecondaryTrayWnd" | "Progman" | "WorkerW"
-    )
+    matches!(class_name, "Shell_TrayWnd" | "Shell_SecondaryTrayWnd") || is_desktop_class(class_name)
+}
+
+#[cfg(any(windows, test))]
+pub(crate) fn is_desktop_class(class_name: &str) -> bool {
+    matches!(class_name, "Progman" | "WorkerW")
 }
 
 /// Enumerate visible, non-cloaked top-level windows.
@@ -413,83 +468,10 @@ pub fn place_window_no_activate(hwnd: u64, target: ScreenRect) -> Result<Placeme
     }
 }
 
-/// Post `count` background mouse clicks directly to `hwnd` at virtual-screen coordinates
-/// `(screen_x, screen_y)`, converting via Win32 `ScreenToClient` without moving the real
-/// system cursor or activating the window.
-pub fn post_click_screen(
-    hwnd: u64,
-    screen_x: i32,
-    screen_y: i32,
-    button: MouseButton,
-    count: u8,
-) -> Result<(), WindowError> {
-    #[cfg(windows)]
-    {
-        win_impl::post_click_screen(hwnd, screen_x, screen_y, button, count)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (hwnd, screen_x, screen_y, button, count);
-        Err(WindowError::UnsupportedPlatform)
-    }
-}
-
-/// Post a background mouse click directly to `hwnd` at window-client `(x, y)` without
-/// moving the real system cursor or activating the window.
-pub fn post_click(hwnd: u64, x: i32, y: i32, button: MouseButton) -> Result<(), WindowError> {
-    #[cfg(windows)]
-    {
-        win_impl::post_click(hwnd, x, y, button)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (hwnd, x, y, button);
-        Err(WindowError::UnsupportedPlatform)
-    }
-}
-
-/// Post UTF-16 text via `WM_CHAR` directly to `hwnd` without touching the user's focus.
-pub fn post_text(hwnd: u64, text: &str) -> Result<(), WindowError> {
-    #[cfg(windows)]
-    {
-        win_impl::post_text(hwnd, text)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (hwnd, text);
-        Err(WindowError::UnsupportedPlatform)
-    }
-}
-
-/// Post a virtual key down + up pair (`WM_KEYDOWN` / `WM_KEYUP`) directly to `hwnd`.
-pub fn post_virtual_key(hwnd: u64, vk: u16) -> Result<(), WindowError> {
-    #[cfg(windows)]
-    {
-        win_impl::post_virtual_key(hwnd, vk)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (hwnd, vk);
-        Err(WindowError::UnsupportedPlatform)
-    }
-}
-
-/// Post a full keyboard chord (modifier keydowns, main key down/up, modifier keyups)
-/// directly to `hwnd` without stealing focus.
-pub fn post_key_chord(hwnd: u64, chord: &KeyChord) -> Result<(), WindowError> {
-    #[cfg(windows)]
-    {
-        win_impl::post_key_chord(hwnd, chord)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (hwnd, chord);
-        Err(WindowError::UnsupportedPlatform)
-    }
-}
-
 #[cfg(windows)]
 mod win_impl;
+#[cfg(windows)]
+pub(super) use win_impl::{is_cloaked, is_desktop, move_in_order, read_class_name};
 
 #[cfg(test)]
 mod tests {
@@ -509,6 +491,8 @@ mod tests {
         let chord = parse_key_chord("ctrl+shift+Delete").unwrap();
         assert_eq!(chord.modifiers, vec![VK_CONTROL, VK_SHIFT]);
         assert_eq!(chord.key, VK_DELETE);
+        let right = parse_key_chord("rctrl+ralt+rshift+a").unwrap();
+        assert_eq!(right.modifiers, vec![VK_RCONTROL, VK_RMENU, VK_RSHIFT]);
         assert!(is_extended_vk(VK_DELETE));
         assert!(is_extended_vk(VK_RIGHT));
         assert!(is_extended_vk(VK_RCONTROL));
@@ -612,6 +596,8 @@ mod tests {
         assert!(is_shell_chrome_class("Shell_SecondaryTrayWnd"));
         assert!(is_shell_chrome_class("Progman"));
         assert!(is_shell_chrome_class("WorkerW"));
+        assert!(is_desktop_class("WorkerW"));
+        assert!(!is_desktop_class("Shell_SecondaryTrayWnd"));
         assert!(!is_shell_chrome_class("Notepad"));
         assert!(!is_shell_chrome_class("Chrome_WidgetWin_1"));
     }

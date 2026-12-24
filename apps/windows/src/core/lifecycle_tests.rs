@@ -684,6 +684,7 @@ fn watchdog_reconciliation_does_not_evict_display_registered_during_ccd_query() 
                 authorized_windows: HashMap::new(),
                 handovers: HashMap::new(),
                 focused_window: None,
+                pressed: None,
                 cursor_pos: None,
             },
         );

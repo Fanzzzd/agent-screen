@@ -1,10 +1,14 @@
 use super::WindowsCore;
+use super::handover::Transfer;
 use super::semantic_mock::SemanticMockBackend;
 use super::tests::{create_default_display, to_params};
+use crate::win::ccd::ScreenRect;
 use agent_screen_mcp::protocol::{
     DisplayOnlyRequest, DragRequest, ElementActionRequest, KeyRequest, MouseButtonRequest,
     MoveRequest, ScrollRequest, WindowStateRequest,
 };
+use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 
 fn element_action_req(display_id: i64, element: i64, action: &str) -> ElementActionRequest {
@@ -231,7 +235,18 @@ fn extended_post_message_gestures_and_cursor_position_tracking_work() {
         expect_seconds: None,
     };
     core.dispatch(2, "mouseDown", &to_params(&btn_req)).unwrap();
-    core.dispatch(2, "mouseUp", &to_params(&btn_req)).unwrap();
+    // A release outside the pressed window still reaches it.
+    let held = backend.state.lock().post_buttons[0].0;
+    let outside = MouseButtonRequest {
+        x: Some(1900.0),
+        y: Some(1060.0),
+        ..btn_req
+    };
+    let up = core.dispatch(2, "mouseUp", &to_params(&outside)).unwrap();
+    assert_eq!(up["windowId"], held);
+    assert_eq!(backend.state.lock().post_buttons[1].0, held);
+    let gone = core.dispatch(2, "mouseUp", &to_params(&outside));
+    assert_eq!(gone.unwrap_err().code, "not_found");
     core.dispatch(
         2,
         "scroll",
@@ -420,8 +435,8 @@ fn stale_reuse(change_title: bool) {
     assert_eq!(backend.state.lock().uia_actions.len(), 2);
     read();
     type_text().unwrap();
-    let weak = std::sync::Arc::downgrade(&backend);
-    backend.state.lock().uia_find_hook = Some(std::sync::Arc::new(move || {
+    let weak = Arc::downgrade(&backend);
+    backend.state.lock().uia_find_hook = Some(Arc::new(move || {
         weak.upgrade().unwrap().state.lock().windows[0].title = "Changed during lookup".into();
     }));
     assert_eq!(type_text().unwrap_err().code, "stale_element");
@@ -435,4 +450,126 @@ fn stale_reuse_after_title_change() {
 #[test]
 fn stale_reuse_after_return() {
     stale_reuse(false);
+}
+
+#[test]
+fn a_press_the_agent_can_no_longer_release_is_let_go() {
+    for end in [
+        "takeover",
+        "take back",
+        "close",
+        "disconnect",
+        "second press",
+    ] {
+        let backend = SemanticMockBackend::with_primary_and_window();
+        let core = WindowsCore::with_backend(backend.clone());
+        let created = core
+            .dispatch(
+                2,
+                "createDisplay",
+                &to_params(&json!({"client": "codex", "sessionKey": "s", "title": "t", "width": 1920, "height": 1080, "new": false})),
+            )
+            .unwrap();
+        let id = created["displayId"].as_u64().unwrap();
+        backend.state.lock().windows[0].bounds = ScreenRect::new(40, 50, 900, 500);
+        let give = core
+            .transfer_candidates(id, Transfer::Give)
+            .unwrap()
+            .remove(0);
+        core.transfer_window(id, Transfer::Give, &give).unwrap();
+        let hwnd = give.hwnd;
+        let display = core.registry.lock().displays[&id].bounds;
+        let window = backend.state.lock().windows[0].bounds;
+        let down = to_params(&json!({
+            "displayId": id,
+            "x": window.x - display.x + 100,
+            "y": window.y - display.y + 100,
+            "modifiers": [],
+            "realInput": false,
+        }));
+        core.dispatch(2, "mouseDown", &down).unwrap();
+        assert!(backend.state.lock().cancelled_presses.is_empty());
+        match end {
+            "takeover" => {
+                core.set_takeover(id, true).unwrap();
+            }
+            "take back" => {
+                let choice = core
+                    .transfer_candidates(id, Transfer::TakeBack)
+                    .unwrap()
+                    .remove(0);
+                core.transfer_window(id, Transfer::TakeBack, &choice)
+                    .unwrap();
+            }
+            "close" => core.end_display_from_ui(id).unwrap(),
+            "disconnect" => core.release_connection(2),
+            _ => {
+                core.dispatch(2, "mouseDown", &down).unwrap();
+            }
+        }
+        core.settle_releases();
+        assert_eq!(backend.state.lock().cancelled_presses, [hwnd], "{end}");
+    }
+}
+
+pub(super) fn held_display(name: &str) -> (Arc<SemanticMockBackend>, Arc<WindowsCore>, u64, Value) {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
+    let id = create_default_display(&core, 9, name)["displayId"]
+        .as_u64()
+        .unwrap();
+    let at = json!({
+        "displayId": id, "x": 120.0, "y": 120.0, "button": "left", "count": 1,
+        "deltaX": 0.0, "deltaY": -1.0, "modifiers": [], "realInput": false,
+    });
+    (backend, Arc::new(core), id, at)
+}
+
+#[test]
+fn a_click_ends_the_press_before_it_and_a_scroll_over_another_window_keeps_it() {
+    let (backend, core, id, at) = held_display("ended");
+    let held = || core.registry.lock().displays[&id].pressed.is_some();
+    for (method, after) in [("mouseDown", true), ("scroll", true), ("click", false)] {
+        core.dispatch(9, method, &to_params(&at)).unwrap();
+        assert_eq!(held(), after, "{method}");
+        let mut state = backend.state.lock();
+        let mut above = state.windows[0].clone();
+        above.hwnd = 9002;
+        state.windows.insert(0, above);
+    }
+    let state = backend.state.lock();
+    assert_eq!(state.post_scrolls[0].0, 9002);
+    assert_eq!(state.scrolls_held, [Some(9001)]);
+}
+
+#[test]
+fn input_asks_about_the_app_that_owns_the_control_under_it() {
+    let (backend, core, _, at) = held_display("embedded");
+    let mut state = backend.state.lock();
+    state.recipient = Some(4300);
+    state
+        .process_names
+        .insert(4300, r"C:\Program Files\1Password\1Password.exe".into());
+    drop(state);
+    let err = core.dispatch(9, "click", &to_params(&at)).unwrap_err();
+    assert_eq!(err.code, "forbidden", "{err}");
+    assert!(backend.state.lock().post_clicks.is_empty());
+}
+
+#[test]
+fn a_refused_release_ends_the_press() {
+    for embedded in [true, false] {
+        let (backend, core, id, at) = held_display("refused");
+        core.dispatch(9, "mouseDown", &to_params(&at)).unwrap();
+        {
+            let mut state = backend.state.lock();
+            let protected = if embedded { 4300 } else { state.windows[0].pid };
+            state.recipient = Some(protected);
+            let name = r"C:\Program Files\1Password\1Password.exe".into();
+            state.process_names.insert(protected, name);
+        }
+        core.dispatch(9, "mouseUp", &to_params(&at)).unwrap_err();
+        assert!(core.registry.lock().displays[&id].pressed.is_none());
+        assert_eq!(backend.state.lock().cancelled_presses.len(), 1);
+    }
 }

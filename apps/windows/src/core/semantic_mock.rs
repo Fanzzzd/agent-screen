@@ -1,22 +1,23 @@
 use super::backend::HostBackend;
+use crate::win::background::{Gate, PostedInput, Press, Step};
 use crate::win::capture::{CaptureCapabilities, CaptureError, CapturedFrame};
 use crate::win::ccd::{ActiveDisplay, CcdError, ScreenRect};
-use crate::win::input::{LoanPermit, UserHandsSnapshot};
+use crate::win::input::{DragPath, LoanPermit, UserHandsSnapshot};
 use crate::win::sudovda::{
     AdapterLuid, EXPECTED_PROTOCOL, ProtocolVersion, SudoVdaError, VirtualDisplayAddOut,
     VirtualDisplayAddParams, VirtualDisplayWatchdog, WinGuid,
 };
-use crate::win::uia::{UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns};
+use crate::win::uia::{Start, UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns};
 use crate::win::windows::{KeyChord, MouseButton, Placement, WindowError, WindowInfo};
 use agent_screen_model::cursor_guard::GuardLayout;
 use agent_screen_model::user_activity::Hands;
 use parking_lot::Mutex;
-use std::collections::{HashMap, HashSet};
+use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
 pub(crate) type SendClickCall = (u64, u64, i32, i32, MouseButton, u8, Vec<u16>);
-pub(crate) type SendDragCall = (u64, u64, i32, i32, i32, i32, Vec<u16>);
+pub(crate) type SendDragCall = (u64, u64, DragPath, Vec<u16>);
 pub(crate) type SendScrollCall = (u64, u64, i32, i32, f64, f64, Vec<u16>);
 
 /// When an input action fails.
@@ -45,10 +46,20 @@ pub(crate) struct SemanticState {
     pub(crate) post_clicks: Vec<(u64, i32, i32, MouseButton, u8)>,
     pub(crate) post_moves: Vec<(u64, i32, i32)>,
     pub(crate) post_buttons: Vec<(u64, i32, i32, MouseButton, bool)>,
+    /// Windows that moved while an app still saw the button as held on them.
+    pub(crate) moved_while_held: Vec<u64>,
+    pub(crate) cancelled_presses: Vec<u64>,
+    /// Where the app moved the control that a button is held on.
+    pub(crate) held_in: Option<u64>,
+    /// How long an app takes to let go of a button.
+    pub(crate) cancel_takes: Duration,
     pub(crate) post_scrolls: Vec<(u64, i32, i32, f64, f64)>,
+    pub(crate) scrolls_held: Vec<Option<u64>>,
+    pub(crate) holding: BTreeMap<u64, Press>,
     pub(crate) post_drags: Vec<(u64, i32, i32, i32, i32)>,
     pub(crate) post_texts: Vec<(u64, String)>,
     pub(crate) post_keys: Vec<(u64, KeyChord)>,
+    pub(crate) loan_targets: Vec<(u32, ScreenRect)>,
     pub(crate) send_clicks: Vec<SendClickCall>,
     pub(crate) send_drags: Vec<SendDragCall>,
     pub(crate) send_scrolls: Vec<SendScrollCall>,
@@ -58,19 +69,33 @@ pub(crate) struct SemanticState {
     pub(crate) redirect_placement: Option<ScreenRect>,
     pub(crate) unresponsive: Option<u64>,
     pub(crate) hangs_on_move: Option<u64>,
+    /// Where a pending move puts the window right after somebody looks at it.
+    pub(crate) rolls_back: Option<ScreenRect>,
     pub(crate) queued_moves: Vec<ScreenRect>,
     pub(crate) fail_remove: bool,
     pub(crate) list_windows_hook: Option<Arc<dyn Fn() + Send + Sync>>,
-    pub(crate) post_text_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The process whose window takes posted input, when a test embeds one.
+    pub(crate) recipient: Option<u32>,
+    /// Runs while the policy for `recipient` is looked up.
+    pub(crate) recipient_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs before each character of a text.
+    pub(crate) char_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) post_chars: String,
+    pub(crate) post_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) read_tree_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) uia_find_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) uia_act_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Whether element actions click, as they do on classic controls.
+    pub(crate) uia_clicks: bool,
+    /// Runs between the first change of an element action and its last.
+    /// Runs once, during the next look at a window.
+    pub(crate) inspect_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    pub(crate) uia_step_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) fail_send_input: bool,
     pub(crate) fail_delivery: Option<Failure>,
     pub(crate) fail_ping: bool,
     pub(crate) fail_probe_driver: bool,
     pub(crate) guard_layouts: Vec<GuardLayout>,
-    pub(crate) guard_loans: Vec<bool>,
     pub(crate) probe_hands_hook: Option<Arc<dyn Fn() + Send + Sync>>,
 }
 
@@ -124,6 +149,15 @@ impl SemanticMockBackend {
                 Failure::PartWay => why,
             })
         })
+    }
+
+    fn find_node(&self, hwnd: u64, runtime_id: &[i32]) -> Result<UiaNode, UiaError> {
+        let st = self.state.lock();
+        let root = st.uia_trees.get(&hwnd);
+        let root = root.ok_or(UiaError::WindowUnavailable(hwnd))?;
+        crate::win::uia::find_node_by_runtime_id(root, runtime_id)
+            .cloned()
+            .ok_or(UiaError::ElementStale(0))
     }
 }
 
@@ -325,6 +359,9 @@ impl HostBackend for SemanticMockBackend {
         target: ScreenRect,
     ) -> Result<Placement, WindowError> {
         let mut st = self.state.lock();
+        if st.holding.contains_key(&hwnd) {
+            st.moved_while_held.push(hwnd);
+        }
         if st.unresponsive == Some(hwnd) {
             return Err(WindowError::Unresponsive(hwnd));
         }
@@ -350,12 +387,29 @@ impl HostBackend for SemanticMockBackend {
     }
 
     fn inspect_window(&self, hwnd: u64) -> Option<WindowInfo> {
-        let st = self.state.lock();
-        st.windows.iter().find(|w| w.hwnd == hwnd).cloned()
+        let hook = self.state.lock().inspect_hook.take();
+        if let Some(hook) = hook {
+            hook();
+        }
+        let mut st = self.state.lock();
+        let seen = st.windows.iter().find(|w| w.hwnd == hwnd).cloned();
+        if seen.is_some()
+            && let Some(back) = st.rolls_back.take()
+        {
+            st.unresponsive = None;
+            st.queued_moves.clear();
+            for w in st.windows.iter_mut().filter(|w| w.hwnd == hwnd) {
+                w.bounds = back;
+            }
+        }
+        seen
     }
 
     fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<Placement, WindowError> {
         let mut st = self.state.lock();
+        if st.holding.contains_key(&hwnd) {
+            st.moved_while_held.push(hwnd);
+        }
         if st.unresponsive == Some(hwnd) {
             st.queued_moves.push(target);
             return Ok(Placement::Queued);
@@ -369,35 +423,71 @@ impl HostBackend for SemanticMockBackend {
         Ok(Placement::Done)
     }
 
-    fn post_click_screen(
+    fn post_input(
         &self,
         hwnd: u64,
-        screen_x: i32,
-        screen_y: i32,
-        button: MouseButton,
-        count: u8,
+        input: &PostedInput<'_>,
+        gate: Gate<'_>,
     ) -> Result<(), WindowError> {
-        self.deliver(hwnd)?;
-        self.state
-            .lock()
-            .post_clicks
-            .push((hwnd, screen_x, screen_y, button, count));
-        Ok(())
-    }
-
-    fn post_text(&self, hwnd: u64, text: &str) -> Result<(), WindowError> {
-        self.deliver(hwnd)?;
-        let hook = self.state.lock().post_text_hook.clone();
+        let hook = self.state.lock().post_hook.clone();
         if let Some(hook) = hook {
             hook();
         }
-        self.state.lock().post_texts.push((hwnd, text.to_string()));
-        Ok(())
-    }
-
-    fn post_key_chord(&self, hwnd: u64, chord: &KeyChord) -> Result<(), WindowError> {
+        let pid = {
+            let state = self.state.lock();
+            let owner = || state.windows.iter().find(|w| w.hwnd == hwnd).map(|w| w.pid);
+            state.recipient.or_else(owner)
+        };
+        let pid = pid.ok_or(WindowError::InvalidHandle(hwnd))?;
+        let unsent = |why| WindowError::NotSent(Box::new(why));
+        gate(pid).map_err(unsent)?;
         self.deliver(hwnd)?;
-        self.state.lock().post_keys.push((hwnd, chord.clone()));
+        if let PostedInput::Text(text) = *input {
+            for (nth, typed) in text.chars().enumerate() {
+                let hook = self.state.lock().char_hook.clone();
+                if let Some(hook) = hook {
+                    hook();
+                }
+                gate(pid).map_err(|why| if nth == 0 { unsent(why) } else { why })?;
+                self.state.lock().post_chars.push(typed);
+            }
+        }
+        let mut state = self.state.lock();
+        match *input {
+            PostedInput::Click {
+                at: (x, y),
+                button,
+                count,
+            } => state.post_clicks.push((hwnd, x, y, button, count)),
+            PostedInput::Button {
+                at: (x, y),
+                button,
+                down,
+                press,
+            } => {
+                if down {
+                    state.holding.insert(hwnd, press);
+                } else if state.holding.remove(&hwnd) != Some(press) {
+                    return Err(WindowError::MovedAway(hwnd));
+                }
+                state.post_buttons.push((hwnd, x, y, button, down));
+            }
+            PostedInput::Move { at: (x, y), .. } => state.post_moves.push((hwnd, x, y)),
+            PostedInput::Scroll {
+                at: (x, y),
+                delta: (dx, dy),
+                held,
+            } => {
+                state.post_scrolls.push((hwnd, x, y, dx, dy));
+                state.scrolls_held.push(held.map(|(window, _)| window));
+            }
+            PostedInput::Drag { from, to } => {
+                state.post_drags.push((hwnd, from.0, from.1, to.0, to.1));
+            }
+            PostedInput::Text(text) => state.post_texts.push((hwnd, text.to_owned())),
+            PostedInput::Keys(chord) => state.post_keys.push((hwnd, chord.clone())),
+        }
+        drop(state);
         Ok(())
     }
 
@@ -419,60 +509,20 @@ impl HostBackend for SemanticMockBackend {
         }
     }
 
-    fn post_move_screen(&self, hwnd: u64, screen_x: i32, screen_y: i32) -> Result<(), WindowError> {
-        self.state
-            .lock()
-            .post_moves
-            .push((hwnd, screen_x, screen_y));
-        Ok(())
+    fn held_in(&self, hwnd: u64, press: Press) -> Option<u64> {
+        let state = self.state.lock();
+        let held = state.holding.get(&hwnd) == Some(&press);
+        state.held_in.filter(|_| held)
     }
 
-    fn post_mouse_button_screen(
-        &self,
-        hwnd: u64,
-        screen_x: i32,
-        screen_y: i32,
-        button: MouseButton,
-        down: bool,
-    ) -> Result<(), WindowError> {
-        self.deliver(hwnd)?;
-        self.state
-            .lock()
-            .post_buttons
-            .push((hwnd, screen_x, screen_y, button, down));
-        Ok(())
-    }
-
-    fn post_scroll_screen(
-        &self,
-        hwnd: u64,
-        screen_x: i32,
-        screen_y: i32,
-        delta_x: f64,
-        delta_y: f64,
-    ) -> Result<(), WindowError> {
-        self.deliver(hwnd)?;
-        self.state
-            .lock()
-            .post_scrolls
-            .push((hwnd, screen_x, screen_y, delta_x, delta_y));
-        Ok(())
-    }
-
-    fn post_drag_screen(
-        &self,
-        hwnd: u64,
-        from_x: i32,
-        from_y: i32,
-        to_x: i32,
-        to_y: i32,
-    ) -> Result<(), WindowError> {
-        self.deliver(hwnd)?;
-        self.state
-            .lock()
-            .post_drags
-            .push((hwnd, from_x, from_y, to_x, to_y));
-        Ok(())
+    fn cancel_press(&self, hwnd: u64, press: Press) {
+        let takes = self.state.lock().cancel_takes;
+        std::thread::sleep(takes);
+        let mut state = self.state.lock();
+        if state.holding.get(&hwnd) == Some(&press) {
+            state.holding.remove(&hwnd);
+            state.cancelled_presses.push(hwnd);
+        }
     }
 
     fn send_input_click(
@@ -490,6 +540,7 @@ impl HostBackend for SemanticMockBackend {
         if st.fail_send_input {
             return Err(WindowError::InvalidHandle(hwnd));
         }
+        st.loan_targets.extend(permit.target());
         st.send_clicks.push((
             permit.request_id(),
             hwnd,
@@ -506,22 +557,14 @@ impl HostBackend for SemanticMockBackend {
         &self,
         permit: &LoanPermit,
         hwnd: u64,
-        from_x: i32,
-        from_y: i32,
-        to_x: i32,
-        to_y: i32,
+        path: DragPath,
         modifier_vks: &[u16],
     ) -> Result<(), WindowError> {
         self.deliver(hwnd)?;
-        self.state.lock().send_drags.push((
-            permit.request_id(),
-            hwnd,
-            from_x,
-            from_y,
-            to_x,
-            to_y,
-            modifier_vks.to_vec(),
-        ));
+        self.state
+            .lock()
+            .send_drags
+            .push((permit.request_id(), hwnd, path, modifier_vks.to_vec()));
         Ok(())
     }
 
@@ -597,31 +640,67 @@ impl HostBackend for SemanticMockBackend {
         runtime_id: &[i32],
         action: &UiaAction,
         unrestricted: bool,
-        start: &dyn Fn(i32, &str) -> Result<(), UiaError>,
+        start: Start<'_>,
     ) -> Result<UiaActionOutcome, UiaError> {
-        let (find, act) = {
+        let (find, act, step, clicks) = {
             let st = self.state.lock();
-            (st.uia_find_hook.clone(), st.uia_act_hook.clone())
+            (
+                st.uia_find_hook.clone(),
+                st.uia_act_hook.clone(),
+                st.uia_step_hook.clone(),
+                st.uia_clicks && *action == UiaAction::Press,
+            )
         };
-        if let Some(find) = find {
-            find();
-        }
-        let node = {
-            let st = self.state.lock();
-            let root = st
-                .uia_trees
-                .get(&hwnd)
-                .ok_or(UiaError::WindowUnavailable(hwnd))?;
-            crate::win::uia::find_node_by_runtime_id(root, runtime_id)
-                .cloned()
-                .ok_or(UiaError::ElementStale(0))?
+        let find = || {
+            if let Some(find) = &find {
+                find();
+            }
         };
+        let ask = |step| {
+            let seen = !matches!(step, Step::Write | Step::LetGo);
+            let node = seen.then(|| self.find_node(hwnd, runtime_id)).transpose()?;
+            start(
+                step,
+                node.as_ref().map(|n| (n.control_type, n.name.as_str())),
+            )
+        };
+        find();
+        let node = self.find_node(hwnd, runtime_id)?;
         if matches!(action, UiaAction::Press) && !node.patterns.invoke {
             return Err(UiaError::UnsupportedAction("no Invoke pattern".into()));
         }
-        start(node.control_type, &node.name)?;
+        ask(Step::Check)?;
+        let press = Press::next();
+        match action {
+            UiaAction::ReadText => {}
+            UiaAction::InsertText(text) => {
+                crate::win::uia::extended(text, ask, || {
+                    find();
+                    Ok(String::new())
+                })?;
+            }
+            _ if clicks => {
+                ask(Step::Press(press))?;
+                self.state.lock().holding.insert(hwnd, press);
+            }
+            _ => ask(Step::Act)?,
+        }
         if let Some(act) = act {
             act();
+        }
+        if clicks {
+            // As for a posted click, the app answers before the button comes up.
+            let up = ask(Step::Check);
+            if up.is_err() {
+                self.cancel_press(hwnd, press);
+            }
+            self.state.lock().holding.remove(&hwnd);
+            ask(Step::LetGo)?;
+            up?;
+        }
+        if let Some(step) = step {
+            step();
+            ask(Step::Act)?;
         }
         let mut st = self.state.lock();
         if node.is_password
@@ -636,19 +715,25 @@ impl HostBackend for SemanticMockBackend {
         st.uia_actions
             .push((hwnd, runtime_id.to_vec(), action.clone()));
         match action {
-            UiaAction::Press => Ok(UiaActionOutcome::Done { note: None }),
+            UiaAction::Press => {
+                if node.patterns.invoke {
+                    Ok(UiaActionOutcome::Done)
+                } else {
+                    Err(UiaError::UnsupportedAction("no Invoke pattern".into()))
+                }
+            }
             UiaAction::ReadText => Ok(UiaActionOutcome::ReadText {
                 text: node.value,
                 selected: Some("notes".into()),
             }),
             UiaAction::Increment | UiaAction::Decrement => {
                 if node.patterns.range_value {
-                    Ok(UiaActionOutcome::Done { note: None })
+                    Ok(UiaActionOutcome::Done)
                 } else {
                     Err(UiaError::UnsupportedAction("no RangeValuePattern".into()))
                 }
             }
-            _ => Ok(UiaActionOutcome::Done { note: None }),
+            _ => Ok(UiaActionOutcome::Done),
         }
     }
 
@@ -657,6 +742,13 @@ impl HostBackend for SemanticMockBackend {
     }
 
     fn process_image_name(&self, pid: u32) -> Option<String> {
+        let state = self.state.lock();
+        let hook = state.recipient_hook.clone();
+        let hook = hook.filter(|_| state.recipient == Some(pid));
+        drop(state);
+        if let Some(hook) = hook {
+            hook();
+        }
         self.state.lock().process_names.get(&pid).cloned()
     }
 
@@ -676,10 +768,6 @@ impl HostBackend for SemanticMockBackend {
 
     fn update_cursor_guard(&self, layout: GuardLayout) {
         self.state.lock().guard_layouts.push(layout);
-    }
-
-    fn set_cursor_guard_loan(&self, active: bool) {
-        self.state.lock().guard_loans.push(active);
     }
 
     fn ccd_poll_interval(&self) -> Duration {

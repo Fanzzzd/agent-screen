@@ -3,6 +3,7 @@
 //!
 //! Layer rule: `win/` never reaches up into `core/`, `control/`, or `cli`.
 
+pub mod background;
 pub mod capture;
 pub mod ccd;
 pub mod cursor_guard;

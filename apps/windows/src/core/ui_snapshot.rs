@@ -4,6 +4,7 @@
 //! Layer rule: `core/` exposes read-only snapshots and explicit user actions
 //! without importing `ui/`.
 
+use super::press::taken_over;
 use super::queue::{InputQueueState, operation_base, reconcile_queue, to_model_display_id};
 use super::{
     CoreError, ManagedDisplay, WindowsCore, WindowsDiagnostics, ensure_isolated_virtual_display,
@@ -148,6 +149,9 @@ impl WindowsCore {
             }
         }
         self.apply_queue_takeover(display_id, active);
+        if active {
+            self.drop_press(display_id);
+        }
         Ok(active)
     }
 
@@ -164,6 +168,9 @@ impl WindowsCore {
         self.unregister_queue_display(display_id);
         let mut revision = self.placement.write();
         *revision = revision.wrapping_add(1);
+        // Windows leave the display next.
+        self.drop_press(display_id);
+        self.settle_releases();
         let managed = self.display_for_transfer(display_id)?;
         // Restoring may succeed where removing fails: old element numbers must not outlive it.
         self.elements.lock().retire_display(display_id);
@@ -196,10 +203,7 @@ impl WindowsCore {
     ) -> Result<ManagedDisplay, CoreError> {
         let managed = self.live_owned_display(connection, display_id)?;
         if self.is_takeover_active(managed.display_id) {
-            return Err(CoreError::forbidden(format!(
-                "display {} is in user takeover; wait for the user to hand control back",
-                managed.display_id
-            )));
+            return Err(taken_over(managed.display_id));
         }
         Ok(managed)
     }

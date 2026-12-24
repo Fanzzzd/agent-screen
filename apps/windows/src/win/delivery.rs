@@ -1,19 +1,21 @@
 //! Whether any event of an input action reached Windows before it failed.
 
 use super::windows::WindowError;
-use std::cell::Cell;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
-/// Set once the action's first event is out.
-#[derive(Default)]
-pub(super) struct Began(Cell<bool>);
+/// Set once the action's first event is out. Clones report the same action, for the threads that
+/// send its input.
+#[derive(Clone, Default)]
+pub(super) struct Began(Arc<AtomicBool>);
 
 impl Began {
     pub(super) fn set(&self) {
-        self.0.set(true);
+        self.0.store(true, Ordering::SeqCst);
     }
 
     pub(super) fn get(&self) -> bool {
-        self.0.get()
+        self.0.load(Ordering::SeqCst)
     }
 }
 

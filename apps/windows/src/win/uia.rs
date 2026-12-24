@@ -6,12 +6,14 @@
 //! UIA runtime ID across snapshots so stale indices fail closed instead of
 //! acting on an unrelated control.
 
+use crate::win::background::Step;
 use crate::win::ccd::ScreenRect;
 use agent_screen_model::tree::{
     Branch, Completeness, Scope, TruncationReasons, cut_line, preview, walk,
 };
 use std::collections::HashMap;
 use std::fmt::Write as _;
+use std::time::Duration;
 use thiserror::Error;
 
 /// Stable Windows UIA runtime identifier (`GetRuntimeId`).
@@ -111,12 +113,8 @@ impl UiaAction {
             "press" => Ok(Some(Self::Press)),
             "show_menu" => Ok(Some(Self::ShowMenu)),
             "focus" => Ok(Some(Self::Focus)),
-            "set_value" => Ok(Some(Self::SetValue(value.ok_or_else(|| {
-                UiaError::InvalidArgument("set_value requires a value string".into())
-            })?))),
-            "insert_text" => Ok(Some(Self::InsertText(value.ok_or_else(|| {
-                UiaError::InvalidArgument("insert_text requires a value string".into())
-            })?))),
+            "set_value" => Ok(Some(Self::SetValue(text_for(action, value)?))),
+            "insert_text" => Ok(Some(Self::InsertText(text_for(action, value)?))),
             "read_text" => Ok(Some(Self::ReadText)),
             "scroll_into_view" => Ok(Some(Self::ScrollIntoView)),
             "increment" => Ok(Some(Self::Increment)),
@@ -129,17 +127,38 @@ impl UiaAction {
     }
 }
 
+/// The text of `action`. Windows ends the text of a control at a NUL character, so what comes
+/// after one would be lost, along with what the text replaces.
+fn text_for(action: &str, value: Option<String>) -> Result<String, UiaError> {
+    let text = value
+        .ok_or_else(|| UiaError::InvalidArgument(format!("{action} requires a value string")))?;
+    if text.contains('\0') {
+        return Err(UiaError::InvalidArgument(format!(
+            "{action} takes no NUL characters"
+        )));
+    }
+    Ok(text)
+}
+
 /// Outcome of executing a UIA semantic action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiaActionOutcome {
-    Done {
-        note: Option<String>,
-    },
+    Done,
+    /// The app was asked and has not finished yet.
+    Pending,
     ReadText {
         text: Option<String>,
         selected: Option<String>,
     },
 }
+
+/// Asked before each step of an action, with the control type and name the element has by then.
+/// It gets `None` for [`Step::Write`] and [`Step::LetGo`], where the app must not be asked.
+/// Nothing more happens once it refuses.
+pub type Start<'a> = &'a dyn Fn(Step, Option<(i32, &str)>) -> Result<(), UiaError>;
+
+/// How long an action on an element may go on. It changes nothing after that.
+pub const ACTION_TIMEOUT: Duration = Duration::from_secs(2);
 
 #[derive(Debug, Error)]
 pub enum UiaError {
@@ -469,7 +488,7 @@ pub fn perform_uia_action(
     runtime_id: &[i32],
     action: &UiaAction,
     unrestricted: bool,
-    start: &dyn Fn(i32, &str) -> Result<(), UiaError>,
+    start: Start<'_>,
 ) -> Result<UiaActionOutcome, UiaError> {
     #[cfg(windows)]
     {
@@ -480,6 +499,34 @@ pub fn perform_uia_action(
         let _ = (hwnd, runtime_id, action, unrestricted, start);
         Err(UiaError::UnsupportedPlatform)
     }
+}
+
+/// How often to read a text that keeps changing.
+#[cfg(any(windows, test))]
+const EXTEND_TRIES: usize = 5;
+
+/// What an element holds once `text` follows it, read right before the caller writes it. The app
+/// may never answer the read, which leaves the element as it was, so only `Step::Write` says that
+/// something changes. The app may also make it a password field meanwhile, which the second
+/// `Step::Check` sees, or change its text, which the second read sees.
+#[cfg(any(windows, test))]
+pub(crate) fn extended(
+    text: &str,
+    start: impl Fn(Step) -> Result<(), UiaError>,
+    read: impl Fn() -> Result<String, UiaError>,
+) -> Result<String, UiaError> {
+    for _ in 0..EXTEND_TRIES {
+        start(Step::Check)?;
+        let held = read()?;
+        start(Step::Check)?;
+        if read()? == held {
+            start(Step::Write)?;
+            return Ok(held + text);
+        }
+    }
+    Err(UiaError::Platform(
+        "the text of this control keeps changing, so nothing was written".into(),
+    ))
 }
 
 #[cfg(windows)]
@@ -560,6 +607,50 @@ mod tests {
         UiaTreeRead {
             root,
             truncation: TruncationReasons::empty(),
+        }
+    }
+
+    #[test]
+    fn a_text_that_changes_while_it_is_read_is_not_overwritten() {
+        use std::cell::Cell;
+        let extend = |hides_at: usize, texts: fn(usize) -> &'static str| {
+            let reads = Cell::new(0);
+            let steps = Cell::new(0);
+            let start = |step| {
+                steps.set(steps.get() + usize::from(step == Step::Write));
+                // `Step::Write` does not ask the app.
+                if step != Step::Write && reads.get() >= hides_at {
+                    return Err(UiaError::PasswordProtected);
+                }
+                Ok(())
+            };
+            let read = || {
+                reads.set(reads.get() + 1);
+                Ok(texts(reads.get()).to_owned())
+            };
+            (extended("+", start, read), steps.get())
+        };
+        let (all, writes) = extend(usize::MAX, |_| "a");
+        assert_eq!((all.unwrap().as_str(), writes), ("a+", 1));
+        // The user types once meanwhile.
+        let (all, writes) = extend(usize::MAX, |nth| if nth == 1 { "a" } else { "ab" });
+        assert_eq!((all.unwrap().as_str(), writes), ("ab+", 1));
+        let (all, writes) = extend(usize::MAX, |nth| if nth % 2 == 0 { "a" } else { "b" });
+        assert!(matches!(all, Err(UiaError::Platform(_))));
+        assert_eq!(writes, 0);
+        let (all, writes) = extend(1, |_| "a");
+        assert!(matches!(all, Err(UiaError::PasswordProtected)));
+        assert_eq!(writes, 0);
+    }
+
+    #[test]
+    fn a_text_with_a_nul_character_is_refused() {
+        for action in ["set_value", "insert_text"] {
+            for text in ["\0", "\0rest", "text\0"] {
+                let refused = UiaAction::parse(action, Some(text.into()));
+                assert!(matches!(refused, Err(UiaError::InvalidArgument(_))));
+            }
+            assert!(UiaAction::parse(action, Some("text".into())).is_ok());
         }
     }
 

@@ -1,11 +1,14 @@
 //! Windows UI Automation (`windowState` and `elementAction`) dispatch handlers
 //! and per-window stable element-number tables for [`super::WindowsCore`].
 
+use super::backend::HostBackend;
+use super::press::taken_over;
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
+use crate::win::background::Step;
 use crate::win::ccd::ScreenRect;
 use crate::win::uia::{
-    ElementNumbers, UiaAction, UiaActionOutcome, UiaElementEntry, UiaError, UiaTreeRead,
-    render_uia_read,
+    ACTION_TIMEOUT, ElementNumbers, UiaAction, UiaActionOutcome, UiaElementEntry, UiaError,
+    UiaTreeRead, render_uia_read,
 };
 use crate::win::uia::{control_type_role, face, find_node_by_runtime_id};
 use crate::win::windows::{MouseButton, WindowInfo, window_belongs_to_display};
@@ -19,15 +22,13 @@ use base64::Engine as _;
 use parking_lot::{Mutex, RwLockReadGuard};
 use serde_json::{Map, Value, json};
 use std::collections::{HashMap, HashSet};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc::RecvTimeoutError;
 use std::sync::{Arc, Weak};
-use std::time::Duration;
 
 mod outgoing;
+mod permission;
 pub(super) use outgoing::Outgoing;
-
-const ELEMENT_ACTION_TIMEOUT: Duration = Duration::from_secs(2);
+use permission::Permission;
 
 /// Per-`(display_id, hwnd)` stable element numbering tables.
 #[derive(Default)]
@@ -36,7 +37,7 @@ pub(super) struct ElementTable {
     /// Navigating input on its way to each display.
     traffic: HashMap<u64, Traffic>,
     /// The window each running action is for. The action holds the other end.
-    acting: Vec<(u64, Weak<AtomicBool>)>,
+    acting: Vec<(u64, Weak<Permission>)>,
     /// How often the user took over each display.
     takeovers: HashMap<u64, u64>,
 }
@@ -53,12 +54,9 @@ pub(super) struct Target {
 }
 
 impl Target {
-    fn live(
-        &self,
-        backend: &dyn super::backend::HostBackend,
-        role: i32,
-        name: &str,
-    ) -> Result<Live, UiaError> {
+    /// Its window and element now. `seen` is the control type and name the app just told, or
+    /// `None` where it must not be asked again.
+    fn live(&self, backend: &dyn HostBackend, seen: Option<(i32, &str)>) -> Result<Live, UiaError> {
         let win = backend
             .inspect_window(self.hwnd)
             .filter(|w| {
@@ -69,7 +67,10 @@ impl Target {
             })
             .ok_or_else(|| self.stale())?;
         Ok(Live {
-            face: face(control_type_role(role), name),
+            face: seen.map_or_else(
+                || self.stamp.face().clone(),
+                |(role, name)| face(control_type_role(role), name),
+            ),
             title: Some(win.title),
         })
     }
@@ -99,6 +100,19 @@ impl Target {
         live: &Live,
         go: impl FnOnce(&mut ElementTable) -> Result<R, UiaError>,
     ) -> Result<R, UiaError> {
+        self.admit_unless_over(takeovers, tables, |tables| {
+            self.check(tables, live)?;
+            go(tables)
+        })
+    }
+
+    /// As [`Self::admit`], for input that already changed the element.
+    fn admit_unless_over<R>(
+        &self,
+        takeovers: &Mutex<HashSet<u64>>,
+        tables: &Mutex<ElementTable>,
+        go: impl FnOnce(&mut ElementTable) -> Result<R, UiaError>,
+    ) -> Result<R, UiaError> {
         // Locked in the order `set_takeover` does.
         let takeovers = takeovers.lock();
         if takeovers.contains(&self.display) {
@@ -108,7 +122,6 @@ impl Target {
         if tables.takeovers(self.display) != self.takeovers {
             return Err(self.stale());
         }
-        self.check(&mut tables, live)?;
         go(&mut tables)
     }
 
@@ -131,7 +144,7 @@ impl Target {
             .filter(|n| n.bounds == self.entry.bounds)
             .ok_or_else(|| map_uia_error(self.stale()))?;
         let live = self
-            .live(core.backend.as_ref(), node.control_type, &node.name)
+            .live(core.backend.as_ref(), Some((node.control_type, &node.name)))
             .map_err(map_uia_error)?;
         self.admit(&core.takeover_displays, &core.elements, &live, |tables| {
             Ok(tables.outgoing(&core.elements, self.display, what, Some(hwnd)))
@@ -174,19 +187,14 @@ impl ElementTable {
         })
     }
 
-    fn takeovers(&self, display_id: u64) -> u64 {
+    /// How often the user took over the display.
+    pub(super) fn takeovers(&self, display_id: u64) -> u64 {
         self.takeovers.get(&display_id).copied().unwrap_or(0)
     }
 
     /// The user took over the display, which ends every action that began before.
     pub(super) fn taken_over(&mut self, display_id: u64) {
         *self.takeovers.entry(display_id).or_default() += 1;
-    }
-
-    /// Whether an action on `hwnd` is still running, even if its caller stopped waiting.
-    pub(super) fn is_acting(&mut self, hwnd: u64) -> bool {
-        self.acting.retain(|(_, action)| action.strong_count() > 0);
-        self.acting.iter().any(|(window, _)| *window == hwnd)
     }
 
     /// Retire the numbers of windows whose place changes, whichever display read them.
@@ -502,7 +510,7 @@ impl WindowsCore {
     }
 
     /// Act on an element, and stop waiting for an app that hangs so the user can still move
-    /// its window. An action that did not start by then never does.
+    /// its window. By then it may change nothing more.
     fn act_in_time(
         &self,
         target: &Target,
@@ -510,12 +518,11 @@ impl WindowsCore {
         unrestricted: bool,
     ) -> Result<UiaActionOutcome, UiaError> {
         let hwnd = target.hwnd;
-        let claimed = Arc::new(AtomicBool::new(false));
-        let acting = (hwnd, Arc::downgrade(&claimed));
-        self.elements.lock().acting.push(acting);
+        let permission = Arc::new(Permission::default());
+        self.elements.lock().add_action(hwnd, &permission);
         let (tx, rx) = std::sync::mpsc::channel();
         {
-            let (backend, claimed) = (Arc::clone(&self.backend), Arc::clone(&claimed));
+            let (backend, permission) = (Arc::clone(&self.backend), Arc::clone(&permission));
             let target = target.clone();
             let tables = self.elements.clone();
             let takeovers = self.takeover_displays.clone();
@@ -528,16 +535,32 @@ impl WindowsCore {
                     UiaAction::ScrollIntoView => Some(Sent::Scroll),
                     _ => None,
                 };
-                let start = |role, name: &str| {
-                    let live = target.live(backend.as_ref(), role, name)?;
-                    target.admit(&takeovers, &tables, &live, |locked| {
-                        if claimed.swap(true, Ordering::SeqCst) {
+                let start = |step, seen: Option<(i32, &str)>| {
+                    if step == Step::LetGo {
+                        permission.grants(step);
+                        return Ok(());
+                    }
+                    // The user may take over while the window is looked up.
+                    let live = target.live(backend.as_ref(), seen)?;
+                    let go = |locked: &mut ElementTable| {
+                        if !permission.grants(step) {
                             return Err(UiaError::Unresponsive);
                         }
-                        *going.lock() = what
-                            .map(|what| locked.outgoing(&tables, target.display, what, Some(hwnd)));
+                        if step != Step::Check {
+                            going.lock().get_or_insert_with(|| {
+                                what.map(|what| {
+                                    locked.outgoing(&tables, target.display, what, Some(hwnd))
+                                })
+                            });
+                        }
                         Ok(())
-                    })
+                    };
+                    // A button that went down may rename its control. It still has to come up.
+                    if permission.holds().is_some() {
+                        target.admit_unless_over(&takeovers, &tables, go)
+                    } else {
+                        target.admit(&takeovers, &tables, &live, go)
+                    }
                 };
                 let done = backend.perform_uia_action(
                     hwnd,
@@ -558,7 +581,8 @@ impl WindowsCore {
                     && let Ok(read) = backend.read_window_uia_tree(hwnd)
                     && let Some(node) =
                         find_node_by_runtime_id(&read.root, &target.entry.runtime_id)
-                    && let Ok(live) = target.live(backend.as_ref(), node.control_type, &node.name)
+                    && let Ok(live) =
+                        target.live(backend.as_ref(), Some((node.control_type, &node.name)))
                     && let Some(numbers) = tables.lock().tables.get_mut(&(target.display, hwnd))
                 {
                     numbers.ids.edited(&target.stamp.edited(&live));
@@ -569,17 +593,15 @@ impl WindowsCore {
                 tx.send(done).ok();
             });
         }
-        match rx.recv_timeout(ELEMENT_ACTION_TIMEOUT) {
+        match rx.recv_timeout(ACTION_TIMEOUT) {
             Ok(done) => done,
             Err(RecvTimeoutError::Disconnected) => {
                 Err(UiaError::Platform("the element action failed".into()))
             }
             Err(RecvTimeoutError::Timeout) => {
-                let started = claimed.swap(true, Ordering::SeqCst);
+                let started = permission.revoke();
                 if started && !matches!(action, UiaAction::ReadText) {
-                    Ok(UiaActionOutcome::Done {
-                        note: Some("The app is still handling this action. Read the window again to see the result.".into()),
-                    })
+                    Ok(UiaActionOutcome::Pending)
                 } else {
                     Err(UiaError::Unresponsive)
                 }
@@ -613,6 +635,9 @@ impl WindowsCore {
                 "cannot read or modify password field while restrictions are active",
             ));
         }
+        if *uia_action != UiaAction::ReadText {
+            self.make_way(managed.display_id, target.hwnd)?;
+        }
         match self.act_in_time(target, uia_action, unrestricted) {
             Ok(UiaActionOutcome::ReadText { text, selected }) => {
                 let mut out = Map::new();
@@ -625,14 +650,21 @@ impl WindowsCore {
                 out.insert("route".into(), json!("uia"));
                 Ok(out)
             }
-            Ok(UiaActionOutcome::Done { note }) => {
+            Ok(outcome @ (UiaActionOutcome::Done | UiaActionOutcome::Pending)) => {
                 let mut out = Map::new();
                 out.insert("ok".into(), json!(true));
                 out.insert("route".into(), json!("uia"));
-                if let Some(n) = note {
-                    out.insert("note".into(), json!(n));
+                if outcome == UiaActionOutcome::Pending {
+                    out.insert("note".into(), json!("The app is still handling this action. Read the window again to see the result."));
+                } else if *uia_action == UiaAction::Focus
+                    && let Some(d) = self.registry.lock().displays.get_mut(&managed.display_id)
+                {
+                    d.focused_window = Some(target.hwnd);
                 }
                 Ok(out)
+            }
+            Err(UiaError::Unresponsive) if self.is_takeover_active(managed.display_id) => {
+                Err(taken_over(managed.display_id))
             }
             Err(UiaError::UnsupportedAction(_)) if matches!(uia_action, UiaAction::Press) => {
                 let (cx, cy) = element_center_display_local(&target.entry, managed.bounds)
@@ -661,6 +693,11 @@ impl WindowsCore {
                     json!("Element had no UIA press pattern; clicked its center instead."),
                 );
                 Ok(out)
+            }
+            Err(UiaError::ElementStale(_) | UiaError::Unresponsive)
+                if self.is_takeover_active(managed.display_id) =>
+            {
+                Err(taken_over(managed.display_id))
             }
             Err(UiaError::ElementStale(_)) => Err(map_uia_error(target.stale())),
             Err(err) => Err(map_uia_error(err)),
