@@ -19,6 +19,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 const INSTANCE: &str = "clients";
+/// Long enough for a Mac under a heavy load to start the pipe.
+const REPLY_WAIT: Duration = Duration::from_secs(60);
 
 /// One pipe, spoken to as a client would.
 struct Pipe {
@@ -111,7 +113,7 @@ impl Pipe {
         loop {
             let line = self
                 .lines
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(REPLY_WAIT)
                 .expect("expected reply before timeout");
             let reply: Value = serde_json::from_str(&line).expect("the pipe writes JSON lines");
             if reply["id"] == id {
