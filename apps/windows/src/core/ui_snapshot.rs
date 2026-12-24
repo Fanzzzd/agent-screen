@@ -167,10 +167,10 @@ impl WindowsCore {
         // Leave the queue before waiting for agent input that is already running:
         // this interrupts a held key and stops a request that is still being admitted.
         self.unregister_queue_display(display_id);
+        self.stop_moves(display_id);
         let mut revision = self.placement.write();
         *revision = revision.wrapping_add(1);
         // Windows leave the display next.
-        self.stop_moves(display_id);
         self.drop_press(display_id);
         self.settle_releases();
         let managed = self.display_for_transfer(display_id)?;

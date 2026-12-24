@@ -212,10 +212,16 @@ fn drag_to(
     let window = owners.window() as usize;
     let step = move || {
         let hwnd = window as HWND;
+        // The handle may have gone to another window since the move was let start.
+        owners
+            .may_move(raw)
+            .map_err(|why| WindowError::NotSent(Box::new(why)))?;
         set_frame(hwnd, to)?;
         if allowed(bounds_of(hwnd)?) {
             return Ok(());
         }
+        // Only whose window it is counts here. `may_move` would also refuse a panel that its app
+        // put off the display, which is what has to go back.
         owners.check(raw)?;
         set_frame(hwnd, from)?;
         Err(WindowError::TooLarge(window as u64))
@@ -246,7 +252,7 @@ pub(super) fn wait_for_moves(hwnd: HWND, within: Duration) {
 
 #[cfg(test)]
 mod tests {
-    use super::super::owner::tests::owners;
+    use super::super::owner::tests::{Replaced, owners};
     use super::*;
     use crate::win::windows::{move_in_order, return_window};
     use std::ptr::null;
@@ -254,7 +260,7 @@ mod tests {
     use windows_sys::Win32::Foundation::{LRESULT, WPARAM};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, MSG, PM_REMOVE,
-        PeekMessageW, RegisterClassW, SetWindowLongW, UnregisterClassW, WINDOWPOS,
+        PeekMessageW, RegisterClassW, SetParent, SetWindowLongW, UnregisterClassW, WINDOWPOS,
         WM_WINDOWPOSCHANGING, WNDCLASSW, WS_POPUP,
     };
 
@@ -373,6 +379,79 @@ mod tests {
             assert!(drag(&began, hwnd, right, ended).is_err());
             assert!(!began.get());
             assert_eq!(bounds_of(hwnd).unwrap(), FROM);
+        });
+    }
+
+    /// Drag `held`, which a press on `top` holds, by 20 pixels. Windows gives the number of
+    /// `goes` to another window once the move was let start, before it reaches the window.
+    fn drag_while_replaced(top: HWND, held: HWND, goes: Option<HWND>) {
+        let from = bounds_of(held).unwrap();
+        let to = ScreenRect::new(from.x + 20, from.y, from.width, from.height);
+        let began = Began::default();
+        let (starts, goes) = (began.clone(), goes.map(|hwnd| hwnd as usize));
+        let (keep, replaced) = channel();
+        let while_goes_on = move |begin: Begin<'_>| {
+            begin()?;
+            assert!(starts.get(), "the move was let start");
+            keep.send(goes.map(|hwnd| Replaced::new(hwnd as HWND))).ok();
+            Ok(())
+        };
+        let press = (top as usize as u64, owners(top, held));
+        let dragged = drag_to(
+            &began,
+            press,
+            (from, to),
+            || Ok(()),
+            while_goes_on,
+            |_| true,
+        );
+        let replaced = replaced.recv().unwrap();
+        if replaced.is_some() {
+            assert!(matches!(dragged, Err(WindowError::MovedAway(_))));
+            assert!(!began.get(), "nothing was moved");
+            assert_eq!(bounds_of(held).unwrap(), from);
+        } else {
+            dragged.unwrap();
+            assert!(began.get());
+            assert_eq!(bounds_of(held).unwrap(), to);
+        }
+    }
+
+    #[test]
+    fn a_window_that_got_the_number_after_the_start_is_not_moved() {
+        with_wide_window(Duration::ZERO, |top| {
+            for goes in [Some(top), None] {
+                drag_while_replaced(top, top, goes);
+            }
+            with_wide_window(Duration::ZERO, |child| {
+                // SAFETY: changes the style and parent of this test's windows.
+                unsafe {
+                    SetWindowLongW(child, GWL_STYLE, WS_CHILD.cast_signed());
+                    SetParent(child, top);
+                }
+                for goes in [Some(child), Some(top), None] {
+                    drag_while_replaced(top, child, goes);
+                }
+            });
+        });
+    }
+
+    #[test]
+    fn a_window_that_got_the_number_during_the_move_is_not_put_back() {
+        with_wide_window(Duration::ZERO, |hwnd| {
+            let (began, right) = (Began::default(), ScreenRect::new(120, 60, 420, 300));
+            let press = (hwnd as usize as u64, owners(hwnd, hwnd));
+            let (raw, (keep, replaced)) = (hwnd as usize, channel());
+            let sticks_out = move |_| {
+                keep.send(Replaced::new(raw as HWND)).ok();
+                false
+            };
+            let start = |begin: Begin<'_>| begin();
+            let dragged = drag_to(&began, press, (FROM, right), || Ok(()), start, sticks_out);
+            let _replaced = replaced.recv().unwrap();
+            assert!(matches!(dragged, Err(WindowError::MovedAway(_))));
+            assert!(began.get(), "the first window was moved");
+            assert_eq!(bounds_of(hwnd).unwrap(), right);
         });
     }
 

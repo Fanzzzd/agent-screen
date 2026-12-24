@@ -12,18 +12,18 @@ pub struct Began(Arc<Mutex<Progress>>);
 
 #[derive(Default)]
 struct Progress {
-    sent: bool,
+    sent: usize,
     closed: bool,
 }
 
 impl Began {
     #[cfg(any(windows, test))]
     pub(super) fn set(&self) {
-        self.0.lock().sent = true;
+        self.0.lock().sent += 1;
     }
 
     pub(crate) fn get(&self) -> bool {
-        self.0.lock().sent
+        self.0.lock().sent > 0
     }
 
     /// Send an event of the action to `window` with `send`, which must not wait. It counts only
@@ -35,19 +35,26 @@ impl Began {
         send: impl FnOnce() -> Result<(), WindowError>,
     ) -> Result<(), WindowError> {
         let mut progress = self.0.lock();
-        if progress.closed && !progress.sent {
+        if progress.closed && progress.sent == 0 {
             return Err(WindowError::Unresponsive(window));
         }
         send()?;
-        progress.sent = true;
+        progress.sent += 1;
         Ok(())
+    }
+
+    /// Take back one event that counted as out and then never went. Others still count.
+    #[cfg(any(windows, test))]
+    pub(super) fn take_back(&self) {
+        let mut progress = self.0.lock();
+        progress.sent = progress.sent.saturating_sub(1);
     }
 
     /// Nobody waits for the action any more, so it may not begin after this. Whether it had.
     pub(crate) fn close(&self) -> bool {
         let mut progress = self.0.lock();
         progress.closed = true;
-        progress.sent
+        progress.sent > 0
     }
 }
 

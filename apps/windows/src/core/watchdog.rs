@@ -4,7 +4,7 @@
 use super::backend::HostBackend;
 use super::elements::ElementTable;
 use super::handover::return_windows;
-use super::press::release_displays;
+use super::press::{release_displays, stop_moves};
 use super::queue::{InputQueueState, unregister_queue_display_locked};
 use super::{DisplayRegistry, ManagedDisplay};
 use crate::win::ccd::find_by_target;
@@ -234,9 +234,10 @@ pub(super) fn reconcile_displays_against_ccd(
             };
             if !missing.is_empty() {
                 // A held key keeps the placement lock until its display leaves the queue.
-                for id in missing {
-                    unregister_queue_display_locked(queue_state, loan_cancel, id);
+                for id in &missing {
+                    unregister_queue_display_locked(queue_state, loan_cancel, *id);
                 }
+                stop_moves(backend, registry, &missing);
                 let mut revision = placement.write();
                 *revision = revision.wrapping_add(1);
                 let evicted: Vec<(u64, ManagedDisplay)> = registry

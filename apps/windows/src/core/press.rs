@@ -170,17 +170,9 @@ impl WindowsCore {
         self.backend.post_input(target.hwnd, input, &gate)
     }
 
-    /// Stop the window moves that input on `display_id` was allowed to make but has yet to
-    /// start. The gate refuses new ones by now.
+    /// As [`stop_moves`], for one display.
     pub(super) fn stop_moves(&self, display_id: u64) {
-        let windows: Vec<_> = {
-            let reg = self.registry.lock();
-            let here = reg.posting.iter().filter(|(on, _)| *on == display_id);
-            here.map(|(_, window)| *window).collect()
-        };
-        for window in windows {
-            self.backend.stop_moves(window);
-        }
+        stop_moves(&self.backend, &self.registry, &[display_id]);
     }
 
     /// Record a press that went out. One that lost its display is let go instead, as is one
@@ -334,6 +326,26 @@ pub(super) fn release_windows(
         releasing.start(backend, Some(elements));
     }
     releases.wait(|under_way| holds_any(backend, under_way, windows));
+}
+
+/// Stop the window moves that input on `displays` was allowed to make but has yet to start.
+///
+/// A Takeover calls this once the gate refuses new ones. A display that ends calls it before it
+/// takes the placement lock: input holds that lock until it is done, so afterwards none is left
+/// to stop, and what still begins in between is over before the display ends.
+pub(super) fn stop_moves(
+    backend: &Arc<dyn HostBackend>,
+    registry: &Mutex<DisplayRegistry>,
+    displays: &[u64],
+) {
+    let windows: Vec<_> = {
+        let reg = registry.lock();
+        let here = reg.posting.iter().filter(|(on, _)| displays.contains(on));
+        here.map(|(_, window)| *window).collect()
+    };
+    for window in windows {
+        backend.stop_moves(window);
+    }
 }
 
 /// Let go of every button held on `displays`, which are no longer registered, and wait until

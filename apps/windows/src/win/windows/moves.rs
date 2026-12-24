@@ -132,7 +132,8 @@ pub(crate) fn stop_moves(raw_hwnd: u64) {
 /// The caller runs `may_start` when the turn of the move has come. The thread that moves the
 /// window may get to run much later, so it runs `while_allowed` right before `step`. The move
 /// never starts when either refuses, after [`stop_moves`], or when the caller stopped waiting.
-/// `began` tells whether it started, after which it may end late.
+/// `began` tells whether it started, after which it may end late. A `step` that refuses before it
+/// touches the window says so with [`WindowError::NotSent`], and then the move never began.
 pub(in crate::win) fn move_if_allowed(
     began: &Began,
     (input_to, raw_hwnd): (u64, u64),
@@ -154,7 +155,13 @@ pub(in crate::win) fn move_if_allowed(
         #[cfg(test)]
         tests::wait_while_paused(raw_hwnd);
         runs.start(&begins, raw_hwnd, while_allowed)?;
-        step()
+        step().map_err(|why| match why {
+            WindowError::NotSent(why) => {
+                begins.take_back();
+                *why
+            }
+            why => why,
+        })
     });
     let late = |_| WindowError::Unresponsive(raw_hwnd);
     comes.recv_timeout(patience).map_err(late)?;
@@ -433,6 +440,25 @@ pub(in crate::win) mod tests {
             Ok(())
         };
         move_if_allowed(&began, (window, window), LONG, || Ok(()), anyway, step).unwrap();
+        assert!(began.get());
+    }
+
+    #[test]
+    fn a_move_that_refuses_before_it_touches_the_window_never_began() {
+        let window = 0xA9;
+        let refuse = |began: &Began, why: fn() -> WindowError| {
+            let step = move || Err(why());
+            move_if_allowed(began, (window, window), LONG, || Ok(()), anyway, step).unwrap_err()
+        };
+        let unsent = || WindowError::NotSent(Box::new(WindowError::MovedAway(1)));
+        let began = Began::default();
+        assert!(matches!(refuse(&began, unsent), WindowError::MovedAway(1)));
+        assert!(!began.get());
+        // It failed after it moved the window.
+        refuse(&began, || WindowError::MovedAway(1));
+        assert!(began.get());
+        // What the action sent before still counts.
+        refuse(&began, unsent);
         assert!(began.get());
     }
 }

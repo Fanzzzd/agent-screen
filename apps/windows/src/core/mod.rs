@@ -35,7 +35,7 @@ pub use self::watchdog::watchdog_ping_interval;
 use self::backend::{HostBackend, LiveWindowsBackend};
 use self::elements::ElementTable;
 use self::handover::Home;
-use self::press::{Releases, release_displays};
+use self::press::{Releases, release_displays, stop_moves};
 use self::queue::InputQueueState;
 use self::watchdog::WatchdogState;
 use crate::win::ccd::{ActiveDisplay, ScreenRect, compute_park_origin, find_by_target};
@@ -256,6 +256,13 @@ impl WindowsCore {
     pub fn release_connection(&self, connection: u64) {
         // Interrupt this connection's loan first: a held key keeps the read lock.
         self.disconnect_queue_connection(connection);
+        let ending: Vec<u64> = {
+            let reg = self.registry.lock();
+            let owned = |d: &&ManagedDisplay| d.owner_connection == connection;
+            let ending = reg.displays.values().filter(owned);
+            ending.map(|d| d.display_id).collect()
+        };
+        stop_moves(&self.backend, &self.registry, &ending);
         let mut revision = self.placement.write();
         let owned: Vec<ManagedDisplay> = {
             let mut reg = self.registry.lock();
@@ -708,6 +715,7 @@ impl Drop for WindowsCore {
         if let Some(handle) = self.watchdog_thread.lock().take() {
             handle.join().ok();
         }
+        // Input borrows the core, so none is under way and no window move waits any more.
         let displays = std::mem::take(&mut self.registry.lock().displays);
         release_displays(&self.backend, &self.registry, displays.values());
         let mut guids: Vec<_> = displays

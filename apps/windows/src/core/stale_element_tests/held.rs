@@ -2,6 +2,9 @@
 //! background, do to the numbers.
 
 use super::*;
+use crate::core::backend::HostBackend;
+use crate::core::watchdog::reconcile_displays_against_ccd;
+use std::time::Instant;
 
 impl Desk {
     fn id(&self) -> u64 {
@@ -101,6 +104,56 @@ fn a_takeover_stops_the_moves_of_input_that_is_under_way() {
     // Nothing is under way any more.
     desk.brief_takeover();
     assert_eq!(stopped(), [FRONT]);
+}
+
+/// Input keeps the lock that ending a display waits for, so its moves have to be stopped before.
+#[test]
+fn a_display_that_ends_first_stops_the_moves_of_input_that_is_under_way() {
+    type End = fn(&Desk);
+    let ends: [(&str, End); 3] = [
+        ("disconnect", |desk| desk.core.release_connection(1)),
+        ("close", |desk| {
+            desk.core.end_display_from_ui(desk.id()).unwrap();
+        }),
+        ("disappear", |desk| {
+            let backend = &desk.backend;
+            backend.state.lock().ccd_displays.retain(|d| d.primary);
+            let backend: Arc<dyn HostBackend> = backend.clone();
+            let core = &desk.core;
+            reconcile_displays_against_ccd(
+                &backend,
+                &core.registry,
+                &core.queue_state,
+                &core.elements,
+                &core.takeover_displays,
+                &core.loan_cancel,
+                &core.placement,
+            );
+        }),
+    ];
+    for (name, end) in ends {
+        let desk = Desk::open();
+        desk.read(FRONT);
+        let (hook, began, go) = hold_up_once();
+        desk.backend.state.lock().post_hook = Some(hook);
+        std::thread::scope(|scope| {
+            let input = scope.spawn(|| desk.call("move", desk.field()));
+            began.recv_timeout(WAIT).unwrap();
+            let ending = scope.spawn(|| end(&desk));
+            let by = Instant::now() + WAIT / 2;
+            while desk.backend.state.lock().stopped_moves.is_empty() && Instant::now() < by {
+                std::thread::yield_now();
+            }
+            let stopped = desk.backend.state.lock().stopped_moves.clone();
+            let ended = ending.is_finished();
+            go.send(()).unwrap();
+            input.join().unwrap().ok();
+            ending.join().unwrap();
+            assert_eq!(stopped, [FRONT], "{name}");
+            assert!(!ended, "{name} waits for the input");
+        });
+        assert!(desk.core.registry.lock().displays.is_empty(), "{name}");
+    }
 }
 
 /// The app takes its time over posted input, and a user who came and left in that time may have
