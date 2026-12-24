@@ -260,9 +260,9 @@ impl Rig<'_> {
         // Your own app answers the chord too, and would leave its mode.
         let yours = user_record("autonomy")
             .and_then(|(text, _)| serde_json::from_str::<Value>(&text).ok())
-            .map(|setting| setting["mode"].clone());
-        if yours.is_some_and(|mode| mode != "ask") {
-            e2e_println!("skip the Stop chord: it would turn your own app's mode to Ask");
+            .map_or(Value::Null, |setting| setting["mode"].clone());
+        if yours != "ask" {
+            e2e_println!("skip the Stop chord: your own app's mode is {yours}, not a known Ask");
             return Ok(());
         }
         // The Stop chord during a loan.
@@ -270,7 +270,9 @@ impl Rig<'_> {
         let (dragged, live) = std::thread::scope(|scope| {
             let dragging = scope.spawn(|| self.drag(30));
             let live = wait_glow(self.control, "live", 8000);
-            hid(&["key", PERIOD, CHORD_FLAGS]).ok();
+            if live {
+                hid(&["key", PERIOD, CHORD_FLAGS]).ok();
+            }
             (dragging.join().expect("drag thread"), live)
         });
         let queue = self.wait_ended()?;

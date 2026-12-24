@@ -51,12 +51,15 @@ pub fn plain_keyboard() -> Option<String> {
     Some(source)
 }
 
-/// Put back the input source [`plain_keyboard`] replaced.
+/// Put back the input source [`plain_keyboard`] replaced, also in a run
+/// `E2E_ABORT_ON_INPUT` stopped, where [`hid`] posts nothing.
 pub fn restore_input_source(source: Option<String>) {
     if let Some(source) = source
         && probe(&["source"]).is_ok_and(|now| now.trim() != source)
     {
-        hid(&["source", &source]).ok();
+        tool("hid")
+            .and_then(|hid| sh(hid, &["source", &source]))
+            .ok();
     }
 }
 

@@ -6,13 +6,14 @@
 //   hid scroll X Y STEPS       a trackpad gesture: began, STEPS changes, ended
 //   hid wheel X Y TICKS        mouse wheel ticks, no phases
 //   hid replay LOG FROM TO X Y replay scroll events recorded by `probe tap`
-//   hid key CODE [FLAGS]       press and release a key, the pointer untouched
+//   hid key CODE [FLAGS [PID]] press and release a key, the pointer untouched; with PID, only while that app is in front
 //   hid type TEXT MS           type ASCII TEXT with real key codes, MS between characters
 //   hid source [ID]            print the keyboard input source, or select ID
 //   hid where                  print the pointer's location "x y"
 //   hid warp X Y               put the pointer there
 //
 // HID_STAY=1 leaves the pointer where a command took it.
+import AppKit
 import Carbon
 import CoreGraphics
 import Foundation
@@ -58,10 +59,18 @@ func field(_ line: Substring, _ key: String) -> String {
 }
 
 // key <keycode> [flags]: flags, as CGEventFlags' raw value, ride on both
-// events, as a chord pressed with its modifiers held.
+// events, as a chord pressed with its modifiers held. With a PID, a key
+// macOS would give to any other app is not pressed.
 if args[1] == "key" {
   let code = CGKeyCode(Int(args[2])!)
-  let flags = args.count > 3 ? CGEventFlags(rawValue: UInt64(args[3])!) : nil
+  let flags = args.count > 3 && args[3] != "0" ? CGEventFlags(rawValue: UInt64(args[3])!) : nil
+  if args.count > 4 {
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    guard front == pid_t(args[4])! else {
+      fputs("app \(front) is in front, not \(args[4]): no key pressed\n", stderr)
+      exit(1)
+    }
+  }
   for down in [true, false] {
     let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
     if let flags { event.flags = flags }

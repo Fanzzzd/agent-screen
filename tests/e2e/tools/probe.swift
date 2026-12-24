@@ -164,7 +164,6 @@ case "touched":
   // Waits for the user's mouse or keyboard, says what they did and exits.
   // An event a process posted names it; a device's, or Universal Control's
   // from another Mac, names none. Exits with 1 when it can't watch.
-  let start = CGEvent(source: nil)!.location
   let watched: [CGEventType] = [
     .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved, .leftMouseDragged,
     .scrollWheel, .keyDown, .flagsChanged,
@@ -172,19 +171,23 @@ case "touched":
   guard let tap = CGEvent.tapCreate(
     tap: .cghidEventTap, place: .headInsertEventTap, options: .listenOnly,
     eventsOfInterest: watched.reduce(0) { $0 | (1 << CGEventMask($1.rawValue)) },
-    callback: { _, type, event, start in
-      let from = start!.assumingMemoryBound(to: CGPoint.self).pointee
-      let device = event.getIntegerValueField(.eventSourceUnixProcessID) == 0
-      // The pointer resting on a trackpad still reports a point or two.
-      let far = hypot(event.location.x - from.x, event.location.y - from.y) > 4
-      if device && (type != .mouseMoved || far) {
+    callback: { _, type, event, moved in
+      guard event.getIntegerValueField(.eventSourceUnixProcessID) == 0 else {
+        return Unmanaged.passUnretained(event)
+      }
+      // A finger resting on a trackpad still reports a point or two. Only
+      // the device's own travel counts: a script moves the pointer too.
+      let travel = moved!.assumingMemoryBound(to: CGPoint.self)
+      travel.pointee.x += event.getDoubleValueField(.mouseEventDeltaX)
+      travel.pointee.y += event.getDoubleValueField(.mouseEventDeltaY)
+      if type != .mouseMoved || hypot(travel.pointee.x, travel.pointee.y) > 4 {
         print("event type \(type.rawValue) at \(Int(event.location.x)),\(Int(event.location.y))")
         exit(0)
       }
       return Unmanaged.passUnretained(event)
     }, userInfo: {
       let kept = UnsafeMutablePointer<CGPoint>.allocate(capacity: 1)
-      kept.initialize(to: start)
+      kept.initialize(to: .zero)
       return UnsafeMutableRawPointer(kept)
     }())
   else { exit(1) }
