@@ -143,6 +143,11 @@ impl<H> Display<H> {
         }
     }
 
+    /// When its Disconnect Grace began, while it runs.
+    pub fn grace_since_ms(&self) -> Option<u64> {
+        self.disconnected_at_ms.filter(|_| !self.awaits_client)
+    }
+
     /// A live Agent Display: an Agent Session still uses it.
     pub fn is_live(&self) -> bool {
         self.owner.is_some() && !self.is_ended()

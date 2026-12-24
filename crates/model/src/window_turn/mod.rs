@@ -38,7 +38,7 @@ use crate::model::{DisplayId, Record, WindowId};
 #[cfg(not(test))]
 use crate::prelude::*;
 use crate::session::Liveness;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
 mod displays;
@@ -130,7 +130,7 @@ pub struct Want {
 }
 
 /// What the holder says it needs of a window.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Turn {
     /// Using it: wait. Takeable after [`IDLE_MS`] without a call.
     #[default]
@@ -258,7 +258,7 @@ pub enum Avail {
 }
 
 /// The session a window goes back to after a visit.
-#[derive(Clone, Debug, PartialEq)]
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 pub struct Away {
     pub from: DisplayId,
     pub since_ms: u64,
@@ -306,8 +306,9 @@ impl Waiter {
     }
 }
 
-/// One window that has a turn, a visit or a line.
-#[derive(Clone, Debug, PartialEq)]
+/// One window that has a turn, a visit or a line. What it skips ends with
+/// the app: calls and moves under way, and times on this run's clock.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[expect(
     clippy::struct_excessive_bools,
     reason = "independent state flags of one turn slot"
@@ -326,40 +327,51 @@ pub struct Slot {
     /// What the holder is doing with the window (<= 40 chars, #412).
     pub purpose: Option<String>,
     /// Monotonic timestamp when a `turn: "free"` + `in_seconds` promise matures (#412).
+    #[serde(skip)]
     pub yield_at_ms: Option<u64>,
     /// Holder promised to yield as soon as its current input step ends (#412).
+    #[serde(skip)]
     pub at_step_end: bool,
     pub away: Option<Away>,
+    #[serde(skip)]
     pub waiters: Vec<Waiter>,
     /// A move runs: one at a time per window.
+    #[serde(skip)]
     pub moving: bool,
     /// Destination display of the active move, when known (`turn_transfer_on_review`).
+    #[serde(skip)]
     pub moving_to: Option<DisplayId>,
     /// Source window origin when an in-flight transfer removed the source
     /// display's record before moving (`turn_transfer_on_review`), so
     /// `end_display` on the source display knows whether rollback would
     /// restore a Handover even on a first transfer without `away`.
+    #[serde(skip)]
     pub moving_origin: Option<crate::model::Origin>,
     /// Whether the active move's destination waiter was a short visit when the
     /// transfer started, preserved even if `display_ended` removes the waiter
     /// before `turn_moved_if` commits (#414).
+    #[serde(skip)]
     moving_short_visit: bool,
     /// Monotonic token for the active move so stale transfer cleanup cannot
     /// clear a newer turn slot's `moving` flag after Take Back.
+    #[serde(skip)]
     move_token: Option<u64>,
     /// Moves of the window this slot has seen: Window Turn transfers and
     /// placements between one session's displays. A window lookup that
     /// spans a move can miss a window that was off screen for it (#501,
     /// #502).
+    #[serde(skip)]
     moves: u64,
     /// Commit time of the most recent Window Turn transfer, on the same
     /// clock as the waiting call's deadline (#526).
+    #[serde(skip)]
     landed_ms: u64,
     /// After a restart, the session key of the session it goes back to,
     /// until that session has a live display again.
     pub from_key: Option<String>,
     /// Running calls whose place another display of their session took, by
     /// call token, with that display (#500).
+    #[serde(skip)]
     replaced: Vec<(u64, DisplayId)>,
 }
 

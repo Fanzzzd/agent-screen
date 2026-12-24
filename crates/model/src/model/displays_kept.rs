@@ -5,7 +5,7 @@ use super::{Display, DisplayId, Displays, EndReason, Owner, Record, WindowId};
 #[cfg(not(test))]
 use crate::prelude::*;
 use crate::transit::InTransit;
-use crate::window_turn::Saved;
+use crate::window_turn::Slot;
 use alloc::collections::{BTreeMap, BTreeSet};
 use serde::{Deserialize, Serialize};
 
@@ -15,7 +15,7 @@ use serde::{Deserialize, Serialize};
 #[derive(Clone, Debug, Default, PartialEq, Serialize, Deserialize)]
 pub struct Kept {
     pub displays: Vec<KeptDisplay>,
-    turns: Vec<Saved>,
+    turns: BTreeMap<WindowId, Slot>,
     transit: Option<DisplayId>,
     in_transit: Vec<InTransit>,
 }
@@ -70,7 +70,7 @@ impl<H> Displays<H> {
                     given: d.given.clone(),
                 })
                 .collect(),
-            turns: self.turn_saved(),
+            turns: self.turns.slots().map(|(&w, s)| (w, s.clone())).collect(),
             transit,
             in_transit,
         }
@@ -92,7 +92,7 @@ impl<H> Displays<H> {
             }
         }
         self.connection_disconnected(NO_CONNECTION, now_ms);
-        self.turn_resume(&kept.turns, now_ms);
+        self.turn_resume(kept.turns, now_ms);
         if let Some(id) = kept.transit.filter(|&id| self.get(id).is_some()) {
             self.transit.restore(id, kept.in_transit, now_ms);
         }

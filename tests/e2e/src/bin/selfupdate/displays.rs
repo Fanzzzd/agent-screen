@@ -4,8 +4,9 @@
 use super::{BUNDLE_ID, Bench, Debug, OWNER, PORT, version_of};
 use agent_screen_model::update::Channel;
 use agent_screen_tests::{
-    Control, McpClient, allow_on_your_screen, bundle_debug, check, debug_app, field_app, json, out,
-    pid_of, sh, sh_lenient, sleep_ms, socket_of, window_on_display,
+    Control, McpClient, allow_on_your_screen, bounds_of, bundle_debug, check, debug_app,
+    e2e_println, field_app, json, out, pid_of, sh, sh_lenient, sleep_ms, socket_of,
+    window_on_display, within,
 };
 use anyhow::{Context, Result};
 use std::path::PathBuf;
@@ -96,7 +97,7 @@ fn update_under_an_agent(bench: &Bench) -> Result<()> {
         sleep_ms(50);
     }
     let new = new.with_context(|| format!("0.0.2 didn't open\n{}", Bench::log(&app.app)))?;
-    agent_screen_tests::e2e_println!("     back after {:?}", pressed.elapsed());
+    e2e_println!("     back after {:?}", pressed.elapsed());
     check(
         "the display and its window stay up while 0.0.2 replaces 0.0.1",
         seen.is_empty(),
@@ -113,18 +114,26 @@ fn update_under_an_agent(bench: &Bench) -> Result<()> {
         origin == Some(json!("launched")),
         listed.text(),
     );
+    // macOS opened 0.0.2, so it has the grants the user gave Agent Screen
+    // Dev itself, and none a terminal lent 0.0.1.
     let again = agent.call("create_display", json!({ "title": "Update" }))?;
-    check(
-        "and create_display returns the same one",
-        again.display_id() == Some(display) && again.get("reused") == &json!(true),
-        again.text(),
-    );
+    if again.text().contains("is missing the macOS") {
+        e2e_println!("skip create_display after the update: 0.0.2 has no grants of its own");
+    } else {
+        check(
+            "and create_display returns the same one",
+            again.display_id() == Some(display) && again.get("reused") == &json!(true),
+            again.text(),
+        );
+    }
+    // Field first: its window would go to the user's screen.
+    sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "selfupdate-field"]);
+    sleep_ms(500);
     agent.call("end_display", json!({ "display_id": display }))?;
-    sleep_ms(2000);
     check(
         "ending it removes it",
-        !there(),
-        format!("Field's window is on display {display}"),
+        within(5, || bounds_of(display).is_ok_and(|b| b[2] == 0.0)),
+        format!("display {display} is still there"),
     );
     new.send("debugQuit", json!({})).ok();
     sleep_ms(1500);

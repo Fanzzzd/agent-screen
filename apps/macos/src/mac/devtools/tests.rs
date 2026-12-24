@@ -300,3 +300,29 @@ mod drag_tests {
         );
     }
 }
+
+mod pipe_tests {
+    use super::super::channel::ends;
+    use parking_lot::Mutex;
+    use std::fs::File;
+    use std::io::{Read as _, Write as _};
+    use std::os::fd::OwnedFd;
+    use std::time::{Duration, Instant};
+
+    #[test]
+    fn a_pipe_the_browser_stopped_reading_holds_up_no_restart() {
+        const MORE_THAN_A_PIPE_HOLDS: usize = 1 << 20;
+        let (mut far, writer) = std::io::pipe().unwrap();
+        let writer = Mutex::new(File::from(OwnedFd::from(writer)));
+        let reader = File::from(OwnedFd::from(far.try_clone().unwrap()));
+        std::thread::scope(|scope| {
+            let writes = scope.spawn(|| writer.lock().write_all(&vec![1; MORE_THAN_A_PIPE_HOLDS]));
+            far.read_exact(&mut [0]).unwrap();
+            assert!(ends(&writer, &reader, Instant::now() + Duration::from_millis(20)).is_none());
+            far.read_exact(&mut vec![0; MORE_THAN_A_PIPE_HOLDS - 1])
+                .unwrap();
+            writes.join().unwrap().unwrap();
+        });
+        assert!(ends(&writer, &reader, Instant::now()).is_some());
+    }
+}

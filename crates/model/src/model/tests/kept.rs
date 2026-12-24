@@ -39,6 +39,10 @@ fn a_session_finds_its_display_and_windows_after_a_restart() {
 fn a_kept_display_waits_for_its_session_as_long_as_the_client_runs() {
     let mut next = restarted(&displays(), None);
     assert!(next.expire_disconnected(u64::MAX, 2_000).is_empty());
+    assert_eq!(
+        next.holder_status_at(7, 50_000).unwrap().liveness,
+        crate::session::Liveness::Idle { idle_secs: 49 }
+    );
     assert!(!next.stop_awaiting(50_000, |_| true));
     assert!(next.expire_disconnected(u64::MAX, 2_000).is_empty());
 }

@@ -593,19 +593,33 @@ pub(crate) struct KeptPipe {
     agents: Option<String>,
 }
 
-/// Every live pipe, with its two ends in the order `resume` takes them.
-pub(crate) fn pipes() -> Vec<(KeptPipe, [OwnedFd; 2])> {
-    channels()
+/// The two ends of a pipe, in the order `resume` takes them. None when a
+/// write on it is stuck past `until`: the app reads no more, and half a
+/// message is in the pipe.
+pub(super) fn ends(writer: &Mutex<File>, reader: &File, until: Instant) -> Option<[OwnedFd; 2]> {
+    let writer = writer.try_lock_until(until)?.try_clone().ok()?;
+    Some([writer.into(), reader.try_clone().ok()?.into()])
+}
+
+/// Every live pipe, with its ends. Blocking, for `wait` at most.
+pub(crate) fn pipes(wait: Duration) -> Vec<(KeptPipe, [OwnedFd; 2])> {
+    let until = Instant::now() + wait;
+    let live: Vec<_> = channels()
         .values()
         .filter(|c| *c.state.lock() != State::Dead)
+        .cloned()
+        .collect();
+    live.iter()
         .filter_map(|c| {
-            let writer = c.writer.lock().try_clone().ok()?;
-            let reader = c.reader.try_clone().ok()?;
+            let Some(ends) = ends(&c.writer, &c.reader, until) else {
+                tracing::warn!("devtools: pid {}'s pipe is stuck and stays behind", c.pid);
+                return None;
+            };
             let pipe = KeptPipe {
                 pid: c.pid,
                 agents: super::agents::profile_of(c.pid),
             };
-            Some((pipe, [writer.into(), reader.into()]))
+            Some((pipe, ends))
         })
         .collect()
 }

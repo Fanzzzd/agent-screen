@@ -729,8 +729,10 @@ fn macos_version() -> (u32, u32, u32) {
     )
 }
 
-/// Install the waiting update and restart Agent Screen. Ends every Agent
-/// Display, so agents' displays that `by` didn't agree to end stop it here:
+/// Install the waiting update and restart Agent Screen. Agent Displays stay,
+/// and agents lose a phone or one of the user's screens they use: those `by`
+/// didn't agree to disconnect stop it here, as an agent's display stops an
+/// automatic install.
 /// Sparkle asks `postpone_relaunch` once per update, and not again when the
 /// block it was given then runs.
 fn install(by: By) {

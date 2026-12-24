@@ -19,6 +19,9 @@ use std::time::{Duration, Instant};
 /// but macOS may ask the user for their password first.
 const NEXT_RUN_WAIT: Duration = Duration::from_mins(3);
 
+/// How long the restart waits for messages on their way to browsers.
+const PIPES_WAIT: Duration = Duration::from_secs(1);
+
 /// How often the app looks whether the clients of kept displays still run.
 const CLIENTS_EVERY: Duration = Duration::from_secs(2);
 
@@ -281,7 +284,7 @@ pub(crate) struct Offer {
 /// window manager. None without a holder.
 pub(crate) fn offer() -> Option<Offer> {
     let holder = holder::pid()?;
-    let (pipes, ends): (Vec<_>, Vec<_>) = devtools::pipes().into_iter().unzip();
+    let (pipes, ends): (Vec<_>, Vec<_>) = devtools::pipes(PIPES_WAIT).into_iter().unzip();
     Some(Offer {
         claims: claims::hand_over(holder),
         pipes,
