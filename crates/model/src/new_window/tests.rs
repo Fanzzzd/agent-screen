@@ -1,10 +1,15 @@
 use super::*;
 
+/// A scan of an action that started with no window there.
+fn scan_from(acted: Instant) -> LateScan {
+    LateScan::new(acted, [])
+}
+
 #[test]
 fn a_late_look_adopts_only_windows_seen_by_the_deadline() {
     let acted = crate::test_instant();
     let at = |ms: u64| acted + Duration::from_millis(ms);
-    let mut scan = LateScan::new(acted);
+    let mut scan = scan_from(acted);
     scan.observe(at(900), [5]);
     scan.observe(at(2900), [5, 6]);
     // First shown at 3.1 s, after ADR 0007's 3 s: the user's to keep,
@@ -12,7 +17,7 @@ fn a_late_look_adopts_only_windows_seen_by_the_deadline() {
     scan.observe(at(3100), [5, 6, 7]);
     assert!(scan.may_adopt(5) && scan.may_adopt(6));
     assert!(!scan.may_adopt(7));
-    assert!(!LateScan::new(acted).may_adopt(5));
+    assert!(!scan_from(acted).may_adopt(5));
 }
 
 /// An action's readings from its start, as the app makes them: each
@@ -55,7 +60,7 @@ fn on_screen(shows: Duration) -> impl Fn(Duration) -> Vec<u32> {
 
 #[test]
 fn the_ids_are_read_from_the_action_and_closely_as_its_3_s_end() {
-    let mut scan = LateScan::new(crate::test_instant());
+    let mut scan = scan_from(crate::test_instant());
     let made = read_through(&mut scan, |_| vec![]);
     let us: Vec<u128> = made.iter().map(Duration::as_micros).collect();
     // From the action itself, whatever the settle after it waits for.
@@ -84,7 +89,7 @@ fn the_ids_are_read_from_the_action_and_closely_as_its_3_s_end() {
 fn a_reading_that_ends_late_still_leaves_one_before_the_deadline() {
     let acted = crate::test_instant();
     let at = |us: u64| acted + Duration::from_micros(us);
-    let scan = LateScan::new(acted);
+    let scan = scan_from(acted);
     // The reading planned for 2.99 s ended at 2.991 s: a whole step on
     // is past the 3 s, so the next comes halfway instead of never.
     assert_eq!(scan.next_reading(at(2_991_000)), Some(at(2_995_500)));
@@ -109,7 +114,7 @@ fn a_reading_that_ends_late_still_leaves_one_before_the_deadline() {
         let slow = late + takes;
         let bound = (2 * slow).max(LAST_READ_GAP) + takes;
         let shows = ACTION_WINDOW.saturating_sub(bound);
-        let mut scan = LateScan::new(acted);
+        let mut scan = scan_from(acted);
         let made = read_late(&mut scan, late, takes, on_screen(shows));
         assert!(
             scan.may_adopt(9),
@@ -119,11 +124,11 @@ fn a_reading_that_ends_late_still_leaves_one_before_the_deadline() {
         assert!(made.len() < 60, "{} readings", made.len());
         // A window that showed just past the 3 s never counts, though
         // readings that began in time end after it showed.
-        let mut scan = LateScan::new(acted);
+        let mut scan = scan_from(acted);
         read_late(&mut scan, late, takes, on_screen(ACTION_WINDOW + us(1)));
         assert!(!scan.may_adopt(9));
         // Nor one a reading saw as it began in time and ended late.
-        let mut scan = LateScan::new(acted);
+        let mut scan = scan_from(acted);
         scan.observe(acted + ACTION_WINDOW + us(1), [5, 9]);
         assert!(!scan.may_adopt(9));
     }
@@ -134,15 +139,15 @@ fn a_window_shown_late_in_the_3_s_is_the_agents_and_one_after_them_is_not() {
     // A display change made the app show its child 2.95 s after the
     // click instead of 2 s: the one reading at 2.9 s missed it.
     let on_screen = |shows: u64| on_screen(Duration::from_millis(shows));
-    let mut scan = LateScan::new(crate::test_instant());
+    let mut scan = scan_from(crate::test_instant());
     read_through(&mut scan, on_screen(2950));
     assert!(scan.may_adopt(9));
-    let mut scan = LateScan::new(crate::test_instant());
+    let mut scan = scan_from(crate::test_instant());
     read_through(&mut scan, on_screen(2995));
     assert!(scan.may_adopt(9));
     // ADR 0007's 3 s stay 3 s: a window first shown past them is
     // refused, though the look at 3.25 s finds it.
-    let mut scan = LateScan::new(crate::test_instant());
+    let mut scan = scan_from(crate::test_instant());
     read_through(&mut scan, on_screen(3005));
     scan.observe(scan.acted() + Duration::from_millis(3250), [5, 9]);
     assert!(!scan.may_adopt(9));
@@ -155,14 +160,12 @@ fn a_settle_that_waits_out_the_3_s_still_adopts_what_showed_in_them() {
     // The display kept changing, so the settle waited its 1.5 s
     // twice: its first look came at 1.5 s and its next at 3.45 s. The
     // child showed at 2 s.
-    let mut scan = LateScan::new(acted);
+    let mut scan = scan_from(acted);
     scan.observe(at(1500), [5]);
     scan.observe(at(3450), [5, 9]);
     assert!(!scan.may_adopt(9));
     // The readings ran from the action, not from the settle's end.
-    let mut readings = LateScan::new(acted);
-    read_through(&mut readings, on_screen(Duration::from_millis(2000)));
-    scan.absorb(&readings);
+    read_through(&mut scan, on_screen(Duration::from_millis(2000)));
     assert!(scan.may_adopt(9));
 }
 
@@ -170,7 +173,7 @@ fn a_settle_that_waits_out_the_3_s_still_adopts_what_showed_in_them() {
 fn the_last_look_comes_once_after_the_deadline() {
     let acted = crate::test_instant();
     let at = |ms: u64| acted + Duration::from_millis(ms);
-    let mut scan = LateScan::new(acted);
+    let mut scan = scan_from(acted);
     // The settle's looks ended at 1.9 s: one more at 3.25 s, when a
     // window seen at 2.99 s has finished showing.
     assert_eq!(scan.last_look(at(1900)), Some(at(3250)));
@@ -178,15 +181,15 @@ fn the_last_look_comes_once_after_the_deadline() {
     assert_eq!(scan.last_look(at(2400)), None);
     // A settle whose own look already came after that, as a
     // screenshot much later: that look was the last.
-    assert_eq!(LateScan::new(acted).last_look(at(3450)), None);
-    assert_eq!(LateScan::new(acted).last_look(at(3100)), Some(at(3250)));
+    assert_eq!(scan_from(acted).last_look(at(3450)), None);
+    assert_eq!(scan_from(acted).last_look(at(3100)), Some(at(3250)));
 }
 
 #[test]
 fn a_look_delayed_past_the_deadline_still_knows_what_showed_in_time() {
     let acted = crate::test_instant();
     let at = |ms: u64| acted + Duration::from_millis(ms);
-    let mut scan = LateScan::new(acted);
+    let mut scan = scan_from(acted);
     scan.observe(at(1900), [5]);
     // The child showed at 2.1 s. Another session's new display kept
     // the main thread busy from 2.5 s to 3.3 s, so its next look read
@@ -195,33 +198,42 @@ fn a_look_delayed_past_the_deadline_still_knows_what_showed_in_time() {
     assert!(!scan.may_adopt(9));
     // The readings off the main thread saw it at 2.2 s, and a window
     // that showed during the stall at 3.1 s only after the deadline.
-    let mut readings = LateScan::new(acted);
-    readings.observe(at(2200), [5, 9]);
-    readings.observe(at(3100), [5, 9, 12]);
-    scan.absorb(&readings);
+    scan.observe(at(2200), [5, 9]);
+    scan.observe(at(3100), [5, 9, 12]);
     assert!(scan.may_adopt(9));
     assert!(!scan.may_adopt(12));
 }
 
 #[test]
-fn readings_count_for_their_own_action_only() {
+fn a_window_from_before_the_action_is_never_what_it_opened() {
     let acted = crate::test_instant();
-    let mut scan = LateScan::new(acted);
-    // Readings of the action before, still running as this one began.
-    let mut older = LateScan::new(acted.checked_sub(Duration::from_millis(800)).unwrap());
-    older.observe(acted + Duration::from_millis(100), [9]);
-    scan.absorb(&older);
-    assert!(!scan.may_adopt(9));
+    let mut scan = LateScan::new(acted, [5]);
+    scan.observe(acted + Duration::from_millis(100), [5, 9]);
+    assert!(!scan.may_have_opened(5) && !scan.may_adopt(5));
+    assert!(scan.may_have_opened(9) && scan.may_adopt(9));
+    assert_eq!(scan.undecided([5, 9]), [9]);
+}
+
+#[test]
+fn a_decided_window_is_passed_by_and_still_counts_as_the_actions() {
+    let acted = crate::test_instant();
+    let mut scan = scan_from(acted);
+    scan.observe(acted + Duration::from_millis(100), [9]);
+    scan.decide([9]);
+    assert!(!scan.may_adopt(9) && scan.undecided([9]).is_empty());
+    // Another display's launch, asking whose it is, still hears it may be
+    // this action's.
+    assert!(scan.may_have_opened(9));
 }
 
 #[test]
 fn a_newer_action_supersedes_a_scan_before_it_moves_anything() {
     let acted = crate::test_instant();
-    let scan = LateScan::new(acted);
+    let scan = scan_from(acted);
     assert!(scan.current(Some(acted)));
     // The agent acted again during the press lookup: the older scan
     // claims and moves nothing.
-    let newer = LateScan::new(acted + Duration::from_millis(1200));
+    let newer = scan_from(acted + Duration::from_millis(1200));
     assert!(!scan.current(Some(newer.acted())));
     assert!(!scan.current(None));
 }
