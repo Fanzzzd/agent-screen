@@ -81,19 +81,36 @@ fn a_made_up_update_leaves_a_real_offer_alone() {
 }
 
 #[test]
-fn a_click_on_a_button_the_card_replaced_does_nothing() {
+fn a_click_counts_only_for_the_step_it_was_on() {
     let _shared = SHARED.lock();
+    let version = || "0.0.2".to_string();
+    let downloading = |received| Stage::Downloading {
+        version: version(),
+        received,
+        total: Some(100),
+    };
     follows("0.0.2");
-    let replies = offer("0.0.2", false);
-    follow::cancel();
-    assert_eq!(stage(), Some("available"), "Cancel came with the offer");
+    assert!(
+        !follow::still_shows(Some(&Stage::Checking)),
+        "Cancel, as the offer came"
+    );
+    let offered = Stage::Available { version: version() };
+    assert!(follow::still_shows(Some(&offered)));
     follow::accept();
-    follow::accept();
-    assert_eq!(stage(), Some("downloading"), "a double click on Update");
-    assert_eq!(*replies.borrow(), [CHOICE_INSTALL]);
-    follow::change(|follow| follow.prepares("0.0.2".into()));
-    follow::cancel();
-    assert_eq!(stage(), Some("preparing"), "too late to cancel");
-    follow::change(|follow| *follow = Follow::default());
+    assert!(
+        !follow::still_shows(Some(&offered)),
+        "a double click on Update"
+    );
+    follow::shows(downloading(50));
+    assert!(follow::still_shows(Some(&downloading(10))), "it went on");
+    follow::shows(Stage::Failed {
+        why: "offline".into(),
+    });
+    assert!(
+        !follow::still_shows(Some(&downloading(50))),
+        "Hide, as it failed"
+    );
+    follow::close();
+    assert!(follow::still_shows(None), "the ready card's buttons");
     FETCH.lock().session_over();
 }

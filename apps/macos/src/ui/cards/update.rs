@@ -330,18 +330,31 @@ impl UpdateCard {
         theme: &Theme,
         press: impl Fn(&mut Shell, &mut Context<Shell>) + Copy + 'static,
     ) -> Stateful<Div> {
-        let shell = self.shell.clone();
-        card_button(id, title, tone, theme)
-            .flex_1()
-            .on_click(move |_, _, cx| tell(&shell, cx, press))
+        self.on_press(card_button(id, title, tone, theme).flex_1(), press)
     }
 
     /// The button that closes the card.
     fn later(&self, title: &'static str, theme: &Theme) -> Stateful<Div> {
+        let button = card_button("update-later", title, Tone::Plain, theme).px(px(14.));
+        self.on_press(button, Shell::update_close)
+    }
+
+    /// Run `press` on a click, unless the card moved on since it painted.
+    fn on_press(
+        &self,
+        button: Stateful<Div>,
+        press: impl Fn(&mut Shell, &mut Context<Shell>) + Copy + 'static,
+    ) -> Stateful<Div> {
         let shell = self.shell.clone();
-        card_button("update-later", title, Tone::Plain, theme)
-            .px(px(14.))
-            .on_click(move |_, _, cx| tell(&shell, cx, Shell::update_close))
+        let painted = match &self.shown {
+            Some(Shown::Followed(followed)) => Some(followed.stage.clone()),
+            _ => None,
+        };
+        button.on_click(move |_, _, cx| {
+            if follow::still_shows(painted.as_ref()) {
+                tell(&shell, cx, press);
+            }
+        })
     }
 }
 

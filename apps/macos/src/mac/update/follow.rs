@@ -78,6 +78,12 @@ pub(crate) fn shown() -> Option<Followed> {
     Some(Followed { stage, cancels })
 }
 
+/// Whether the card still shows the step it had `painted`. A click that
+/// comes after Sparkle moved it on is for buttons that are gone.
+pub(crate) fn still_shows(painted: Option<&Stage>) -> bool {
+    FOLLOW.with_borrow(|follow| follow.shown().map(Stage::as_str) == painted.map(Stage::as_str))
+}
+
 /// What the user follows, also while the card is closed.
 pub(crate) fn stage() -> Option<Stage> {
     FOLLOW.with_borrow(|follow| follow.stage().cloned())
@@ -131,18 +137,13 @@ pub(super) fn check_once_free() {
     });
 }
 
-/// Update on the card: download the version it offers. A second click finds
-/// no offer.
+/// Update on the card: download the version it offers.
 pub(crate) fn accept() {
     user_driver::answer_offer(user_driver::CHOICE_INSTALL);
 }
 
-/// Cancel on the card: end the check or the download. A click that comes
-/// after the card moved on, as to an offer, ends nothing.
+/// Cancel on the card: end the check or the download.
 pub(crate) fn cancel() {
-    if !shown().is_some_and(|followed| followed.cancels) {
-        return;
-    }
     let cancel = CANCEL.take();
     change(Follow::ends);
     if let Some(cancel) = cancel {
