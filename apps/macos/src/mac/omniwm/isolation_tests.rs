@@ -287,3 +287,44 @@ fn quitting_and_the_dead_process_sweep_remove_both_files() {
     running.withdraw();
     assert!(documents(temp.path()).is_empty());
 }
+
+/// The writer holds the publisher's lock and has its file written, short of
+/// the rename, when the quit comes.
+#[test]
+fn a_quit_never_waits_for_a_write_and_no_claim_file_comes_after_it() {
+    let temp = root();
+    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| vec![None]));
+    let directory = temp.path().join("v1/claims");
+    let files = || fs_err::read_dir(&directory).unwrap().count();
+    {
+        let mut client = publisher.state.lock();
+        client.desired.windows.push(window(7, 99));
+        client
+            .desired
+            .displays
+            .push(DisplayClaim { id: 3, uuid: None });
+    }
+    publisher.publish(Part::Displays).unwrap();
+    publisher.publish(Part::Windows).unwrap();
+    assert_eq!(files(), 2);
+    publisher.state.lock().desired.windows.push(window(8, 99));
+    std::thread::scope(|scope| {
+        let mut writer = None;
+        publisher.gate.put(
+            || {
+                writer = Some(scope.spawn(|| publisher.publish(Part::Windows)));
+                while files() < 3 {
+                    std::thread::yield_now();
+                }
+                assert!(publisher.state.try_lock().is_none());
+                publisher.close(Instant::now() + Duration::from_millis(20));
+                assert_eq!(files(), 1, "only the temporary file is left");
+            },
+            || {},
+        );
+        assert!(writer.unwrap().join().unwrap().is_err());
+    });
+    assert_eq!(files(), 0);
+    assert_eq!(publisher.publish(Part::Windows), Ok(None));
+    assert_eq!(files(), 0);
+}

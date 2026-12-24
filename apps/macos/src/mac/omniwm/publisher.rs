@@ -7,6 +7,7 @@
 use super::fs::{read_ack, read_capability, remove_claim_file, write_atomic};
 use super::{new_id, omniwm_running, own_start_time};
 use crate::mac::claims::OwnerReservationError;
+use crate::mac::claims::gate::Gate;
 use agent_screen_model::inventory::{AGENT_PRODUCT, AGENT_VENDOR};
 use agent_screen_model::omniwm_claims::{
     Acknowledgement, Capability, ClaimDocument, DisplayClaim, DisplayReservation, PROTOCOL,
@@ -16,7 +17,6 @@ use parking_lot::Mutex;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::PathBuf;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 const POLL: Duration = Duration::from_millis(20);
@@ -137,7 +137,11 @@ type RunningInstances = Arc<dyn Fn() -> Vec<Option<StartTime>> + Send + Sync>;
 
 pub(super) struct Publisher {
     pub(super) state: Mutex<Client>,
-    stopped: AtomicBool,
+    pub(super) gate: Gate,
+    /// The folder and producer ids of the claim files, which `close` reads
+    /// without `state`: a write holds that for as long as the disk takes.
+    root: PathBuf,
+    producers: [String; 2],
     running: RunningInstances,
 }
 
@@ -195,6 +199,7 @@ impl Client {
         &mut self,
         part: Part,
         capability: Capability,
+        gate: &Gate,
     ) -> Result<Option<(String, u64)>, String> {
         let desired = self.desired.part(part);
         match self.published(part, &capability.session) {
@@ -235,6 +240,7 @@ impl Client {
             &capability.claims_directory,
             &producer.id,
             document.json().as_bytes(),
+            gate,
         )?;
         // A reservation may be the first write in a new session, before inventory sync.
         self.clear_old_session_pins(&capability);
@@ -304,9 +310,12 @@ impl Publisher {
     }
 
     pub(super) fn with_running(root: PathBuf, running: RunningInstances) -> Self {
+        let client = Client::new(root.clone());
         Self {
-            state: Mutex::new(Client::new(root)),
-            stopped: AtomicBool::new(false),
+            root,
+            producers: [client.displays.id.clone(), client.windows.id.clone()],
+            state: Mutex::new(client),
+            gate: Gate::new(),
             running,
         }
     }
@@ -317,12 +326,19 @@ impl Publisher {
             .map(|file| file.capability)
     }
 
-    pub(super) fn is_stopped(&self) -> bool {
-        self.stopped.load(Ordering::Acquire)
+    pub(super) fn is_closed(&self) -> bool {
+        self.gate.is_closed()
     }
 
-    pub(super) fn mark_stopped(&self) {
-        self.stopped.store(true, Ordering::Release);
+    /// Remove both claim files for good. Waits at most until `deadline`, for
+    /// a file being renamed into place, and never for `state`.
+    pub(super) fn close(&self, deadline: Instant) {
+        if !self.gate.close(deadline) {
+            tracing::warn!("omniwm: a claim file is still being written at quit");
+        }
+        for producer in &self.producers {
+            remove_claim_file(&self.root, producer);
+        }
     }
 
     /// Remove both claim files, which gives up everything they claim.
@@ -341,13 +357,13 @@ impl Publisher {
         client: &mut Client,
         part: Part,
     ) -> Result<Option<(String, u64)>, String> {
-        if self.is_stopped() {
+        if self.is_closed() {
             return Ok(None);
         }
         let Some(capability) = self.capability(&client.root) else {
             return Ok(None);
         };
-        client.write_if_changed(part, capability)
+        client.write_if_changed(part, capability, &self.gate)
     }
 
     #[cfg(test)]
@@ -560,7 +576,7 @@ impl Publisher {
             self.capability(&client.root)
                 .is_some_and(|capability| capability.window_owner_reservations)
         };
-        if self.is_stopped() || !supported {
+        if self.is_closed() || !supported {
             return Ok(None);
         }
         let token = new_id();
@@ -621,7 +637,7 @@ impl Publisher {
         name: &str,
         serial: u32,
     ) -> Result<Option<Reservation>, String> {
-        if self.is_stopped() || self.capability(&self.state.lock().root).is_none() {
+        if self.is_closed() || self.capability(&self.state.lock().root).is_none() {
             return Ok(None);
         }
         let token = new_id();

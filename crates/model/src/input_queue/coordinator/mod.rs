@@ -90,6 +90,15 @@ impl DisplayGeometry {
         Some(GeometryChange(self.0.clone()))
     }
 
+    /// Reserve a change that can't wait for real input, as a display being
+    /// removed: a loan under way goes on, and no other starts until the
+    /// reservation drops.
+    #[must_use]
+    pub fn begin_forced_change(&self) -> GeometryChange {
+        self.0.locked().changes += 1;
+        GeometryChange(self.0.clone())
+    }
+
     fn changing(&self) -> bool {
         self.0.locked().changes != 0
     }

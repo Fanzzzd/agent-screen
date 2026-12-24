@@ -413,3 +413,121 @@ fn a_new_v1_connection_forgets_what_the_last_run_saw() {
     ledger.connected();
     assert_eq!(ledger.ended_with_app(7, "a"), Some(DisplayKind::Virtual));
 }
+
+/// Hold the store's thread, as a disk that stalls would, until the returned
+/// sender goes.
+fn stall(store: &'static Store) -> std::sync::mpsc::Sender<()> {
+    let (go, wait) = std::sync::mpsc::channel();
+    store.later(move || {
+        wait.recv().ok();
+    });
+    go
+}
+
+fn saved_displays(store: &Store) -> Vec<u64> {
+    let value: Value = serde_json::from_str(&saved(store)).unwrap();
+    let displays = value["displays"].as_array().unwrap();
+    displays
+        .iter()
+        .map(|d| d["display"].as_u64().unwrap())
+        .collect()
+}
+
+async fn still_waiting(kept: Kept) -> bool {
+    tokio::time::timeout(Duration::from_millis(30), kept.wait())
+        .await
+        .is_err()
+}
+
+#[tokio::test]
+async fn a_slow_store_holds_the_reply_back_but_not_the_caller() {
+    let file = store();
+    let ledger = open(file, None);
+    let go = stall(file);
+
+    let kept = ledger.sync_later(&[live(3, "s", &[501])]);
+    assert_eq!(saved_displays(file), [0; 0]);
+    // The hosts read the new state at once.
+    assert_eq!(ledger.ended_with_app(3, "s"), None);
+    assert!(still_waiting(ledger.kept()).await);
+    // A reply after an unchanged sync still waits for the write under way.
+    assert!(still_waiting(ledger.sync_later(&[live(3, "s", &[501])])).await);
+
+    drop(go);
+    kept.wait().await;
+    assert_eq!(saved_displays(file), [3]);
+    assert_eq!(open(file, None).orphans("s"), Some(vec![(3, vec![501])]));
+}
+
+#[tokio::test]
+async fn the_newest_snapshot_wins_and_ends_the_wait_for_older_ones() {
+    let file = store();
+    let ledger = open(file, None);
+    let go = stall(file);
+    let first = ledger.sync_later(&[live(3, "s", &[])]);
+    let second = ledger.sync_later(&[live(4, "s", &[])]);
+    // Back to what the store has: the waiting snapshots must not land.
+    let last = ledger.sync_later(&[]);
+    drop(go);
+    first.wait().await;
+    assert_eq!(saved_displays(file), [0; 0]);
+    second.wait().await;
+    last.wait().await;
+
+    // One that lands while a queued write waits is not undone by it.
+    let go = stall(file);
+    let queued = ledger.sync_later(&[live(5, "s", &[])]);
+    ledger.sync(&[live(6, "s", &[])]);
+    queued.wait().await;
+    drop(go);
+    assert!(file.settle(Duration::from_secs(5)));
+    assert_eq!(saved_displays(file), [6]);
+}
+
+#[test]
+fn snapshots_from_many_syncs_land_in_order() {
+    let file = store();
+    let ledger = open(file, None);
+    for id in 1..=200 {
+        ledger.sync_later(&[live(id, "s", &[])]);
+    }
+    assert!(file.settle(Duration::from_secs(5)));
+    assert_eq!(saved_displays(file), [200]);
+}
+
+/// The quit settles the store.
+#[test]
+fn settling_the_store_writes_a_queued_ledger() {
+    let file = store();
+    let ledger = open(file, None);
+    let go = stall(file);
+    ledger.sync_later(&[live(3, "s", &[])]);
+    assert!(!file.settle(Duration::from_millis(20)));
+    drop(go);
+    assert!(file.settle(Duration::from_secs(5)));
+    assert_eq!(saved_displays(file), [3]);
+}
+
+/// A store whose file can't be used writes in memory only, which is no save:
+/// the reply goes all the same, and the next sync tries again.
+#[tokio::test]
+async fn a_failed_write_ends_the_wait_and_is_tried_again() {
+    let dir = tempfile::tempdir().unwrap();
+    let not_a_folder = dir.path().join("file");
+    fs_err::write(&not_a_folder, "").unwrap();
+    let file: &'static Store = Box::leak(Box::new(Store::open(&not_a_folder, None)));
+    let ledger = open(file, None);
+    let shown = [live(3, "s", &[])];
+    let saver = ledger.saver.as_ref().unwrap();
+    let failed = ledger.sync_later(&shown);
+    failed.wait().await;
+    assert!(file.settle(Duration::from_secs(5)));
+    assert!(ledger.follow(&shown), "the same displays are noted again");
+    saver.write();
+    assert!(!still_waiting(ledger.kept()).await);
+}
+
+#[tokio::test]
+async fn a_v1_ledger_has_nothing_to_wait_for() {
+    connected_ledger().sync_later(&[]).wait().await;
+}

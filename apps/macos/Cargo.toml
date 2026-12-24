@@ -61,6 +61,7 @@ idevice = { version = "0.1.68", default-features = false, features = [
 
 [dev-dependencies]
 insta.workspace = true
+rusqlite.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation.workspace = true
