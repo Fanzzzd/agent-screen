@@ -50,7 +50,7 @@ ITEM = re.compile(
 TEST_MOD = re.compile(
     r"^#\[cfg\(test\)\]\n(?:pub(?:\([^)]*\))? )?mod \w+ \{\n.*?^\}", re.M | re.S
 )
-COMMENT = re.compile(r"//[^\n]*")
+COMMENT = re.compile(r"(?<!:)//[^\n]*")  # not the one in a URL
 
 
 def is_test_file(rel: str) -> bool:

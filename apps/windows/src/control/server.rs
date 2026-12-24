@@ -5,32 +5,28 @@
 //! The initial instance also sets `first_pipe_instance(true)` so a second app
 //! instance cannot shadow or hijack the control endpoint.
 //!
-//! Protocol handling mirrors `apps/macos/src/control/server/mod.rs`:
-//! - A connection whose first line is a v2 pipe hello (`method: "pipe"`) gets
-//!   `accept_line()` and hands the stream to `agent_screen_mcp::host::serve`,
-//!   which calls back into `WindowsCore` over an in-process duplex stream bound
-//!   to the parent pipe connection ID.
+//! - A connection whose first line is a v2 pipe hello (`method: "pipe"`) goes
+//!   to `agent_screen_mcp::serve::serve_pipe`, which calls back into
+//!   `WindowsCore` over an in-process stream bound to the parent pipe
+//!   connection ID.
 //! - Any other connection is served directly as v1 NDJSON requests bound to its
 //!   own connection ID.
 
 use crate::core::{CoreError, WindowsCore};
-use agent_screen_mcp::AppLink;
 use agent_screen_mcp::ledger::Ledger;
 use agent_screen_mcp::line::{Line, read_capped};
 use agent_screen_mcp::pipe::FirstLine;
+use agent_screen_mcp::{AppLink, serve};
 use parking_lot::Mutex;
 use serde::Deserialize;
 use serde_json::{Map, Value, json};
 use std::io;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
 use tokio::io::{AsyncRead, AsyncWrite, AsyncWriteExt, BufReader};
 use tokio::task::JoinHandle;
 use tokio_util::sync::CancellationToken;
 
-const FIRST_LINE_TIMEOUT: Duration = Duration::from_secs(5);
-const FIRST_LINE_MAX: usize = 64 * 1024;
 const REQUEST_LINE_MAX: usize = 4 * 1024 * 1024;
 
 static NEXT_CONNECTION_ID: AtomicU64 = AtomicU64::new(1);
@@ -61,7 +57,6 @@ struct WorkerPool {
 struct ConnectionCleanup {
     core: Arc<WindowsCore>,
     connection: u64,
-    closed: Option<CancellationToken>,
     workers: Option<Arc<Mutex<WorkerPool>>>,
     draining: Vec<JoinHandle<()>>,
     finished: bool,
@@ -73,9 +68,6 @@ impl ConnectionCleanup {
             let mut pool = workers.lock();
             pool.closed = true;
             self.draining.append(&mut pool.handles);
-        }
-        if let Some(token) = &self.closed {
-            token.cancel();
         }
         self.core.release_connection(self.connection);
     }
@@ -140,52 +132,25 @@ pub async fn serve_connection<R, W>(
     W: AsyncWrite + Send + Unpin + 'static,
 {
     let connection = next_connection_id();
-    let closed = shutdown.child_token();
     let workers = Arc::new(Mutex::new(WorkerPool::default()));
     let mut cleanup = ConnectionCleanup {
         core: Arc::clone(&core),
         connection,
-        closed: Some(closed.clone()),
         workers: Some(Arc::clone(&workers)),
         draining: Vec::new(),
         finished: false,
     };
     let mut reader = BufReader::new(reader);
-    let mut bytes = Vec::new();
-    let read = tokio::time::timeout(
-        FIRST_LINE_TIMEOUT,
-        read_capped(&mut reader, &mut bytes, FIRST_LINE_MAX),
-    )
-    .await;
-    let Ok(Ok(Line::Read)) = read else {
+    let Some((asks, first)) = serve::read_first(&mut reader).await else {
         cleanup.finish().await;
         return;
     };
-    let first = String::from_utf8_lossy(&bytes).into_owned();
-    match agent_screen_mcp::pipe::first_line(&first) {
+    match asks {
         FirstLine::Pipe(hello) => {
-            if writer
-                .write_all(&agent_screen_mcp::pipe::accept_line())
-                .await
-                .is_err()
-            {
-                cleanup.finish().await;
-                return;
-            }
-            let link = in_process_link(
-                Arc::clone(&core),
-                closed.clone(),
-                connection,
-                Arc::clone(&workers),
-            );
-            let client = agent_screen_mcp::host::Client::piped(hello);
+            let link = |closed| in_process_link(core, closed, connection, workers);
             tokio::select! {
                 () = shutdown.cancelled() => {}
-                res = agent_screen_mcp::host::serve(reader, writer, client, link, ledger) => {
-                    if let Err(err) = res {
-                        tracing::info!("control: pipe ended: {err}");
-                    }
-                }
+                () = serve::serve_pipe(reader, writer, hello, ledger, link) => {}
             }
             cleanup.finish().await;
         }
@@ -215,30 +180,21 @@ fn in_process_link(
     workers: Arc<Mutex<WorkerPool>>,
 ) -> AppLink {
     AppLink::InProcess(Arc::new(move || {
-        let (host_writes, app_reads) = tokio::io::duplex(1 << 20);
-        let (app_writes, host_reads) = tokio::io::duplex(1 << 20);
+        let (host, (app_reads, app_writes)) = serve::in_process();
         let mut pool = workers.lock();
         if pool.closed {
             // Connection is already tearing down: drop server ends for immediate EOF
             // without spawning any late worker.
-            return (Box::new(host_reads), Box::new(host_writes));
+            return host;
         }
         pool.handles.retain(|h| !h.is_finished());
         let core = core.clone();
         let closed = closed.clone();
         let handle = tokio::spawn(async move {
-            serve_v1(
-                BufReader::new(app_reads),
-                app_writes,
-                None,
-                core,
-                connection,
-                closed,
-            )
-            .await;
+            serve_v1(app_reads, app_writes, None, core, connection, closed).await;
         });
         pool.handles.push(handle);
-        (Box::new(host_reads), Box::new(host_writes))
+        host
     }))
 }
 
@@ -262,6 +218,7 @@ async fn serve_v1<R, W>(
     loop {
         buf.clear();
         let step = tokio::select! {
+            biased;
             () = shutdown.cancelled() => break,
             res = read_capped(&mut reader, &mut buf, REQUEST_LINE_MAX) => res,
         };

@@ -4,7 +4,7 @@ Agent Screen is a Cargo workspace:
 
 - `crates/model/`: OS-free domain rules and state machines (displays, windows, Input Queue, Window Turn, Autonomy Mode, Takeover, Peek, arrangement, reports). Put pure rules and their unit tests here.
 - `crates/store/`: SQLite persistence and sealed records (`part`, `records`, `dump`, `seal`, `migration`).
-- `crates/mcp/`: the stdio pipe (`AgentScreen mcp`), MCP host, wire protocol (`src/protocol/`), tool schemas and dispatch (`src/tools/`), and client installer (`src/install/`).
+- `crates/mcp/`: the stdio pipe (`AgentScreen mcp`), MCP host, wire protocol (`src/protocol/`), the app's end of a control connection (`src/serve.rs`), Web Preview's HTTP (`src/preview_http.rs`), tool schemas and dispatch (`src/tools/`), and client installer (`src/install/`).
 - `crates/ui/`: OS-agnostic GPUI 0.3 design system shared by macOS, Windows, and Linux (canonical SVG `Assets`, Light/Dark `Theme`, elevation shadows, AppKit-measured button metrics, keyboard-accessible buttons, floating card anatomy, and Settings/Shell widgets). `viewer.rs` and `peek.rs` own the Viewer page, primary action, controls and thumbnail strip across all three desktops. `desktop.rs` adapts CPU frames for Windows and Linux. `transfer.rs` supplies the Give and Take Back controls for window-capable hosts. macOS supplies CoreVideo surfaces and transitions. Platform shells own window placement and execute display actions.
 - `crates/colorsync/`: the root helper that keeps ColorSync's display registry short.
 - `vendor/gpui_renderer_metal/`: Agent Screen's patched copy of GPUI's Metal renderer (continuous superellipse corners).
@@ -100,9 +100,9 @@ claims lock is released.
 | **Peek, Viewer & Live Frames** | `peek.rs`, `viewer_press.rs`, `viewer_portal/`, `pointer_geometry.rs`, `display_picture.rs` | `viewer_input/` (`portal/`, `portal_cursor.rs`, `portal_focus.rs`), `capture.rs`, `clock.rs`, `screenshot/`, `menubar.rs` | `control/agent/screenshot.rs` | `peek/`, `stream/`, `viewer/`, `status.rs`, `shell/{peek,peek_state,viewer_ops}.rs` |
 | **Web Preview** | `web_preview.rs` | `screenshot/` | `web/{mod,feed,encode,http}.rs` | none |
 | **Recording** | `recording_playback.rs` | `recording/`, `mux.rs`, `playback.rs` | `control/agent/screenshot.rs` | `recordings.rs` |
-| **Settings, Setup, Notes, Reports & Updates** | `settings.rs`, `app_notes.rs`, `report/`, `crash.rs`, `uc/`, `update.rs`, `update/`, `assist.rs`, `location.rs`, `wallpaper.rs` | `permissions.rs`, `assist.rs`, `uc.rs`, `update.rs`, `update/`, `relocate.rs`, `keychain.rs` | `state.rs`, `crates/store/src/app_notes.rs`, `control/app_notes.rs`, `reports.rs`, `crash.rs`, `logger.rs` | `setup/`, `cards/{crash,report,update}.rs`, `shell/{setup,setup_clients,setup_permissions}.rs` |
+| **Settings, Setup, Notes, Reports & Updates** | `settings.rs`, `app_notes.rs`, `report/`, `crash.rs`, `uc/`, `update.rs`, `update/`, `assist.rs`, `location.rs`, `wallpaper.rs` | `permissions.rs`, `assist.rs`, `uc.rs`, `update.rs`, `update/`, `relocate.rs`, `keychain.rs` | `state.rs`, `crates/store/src/app_notes.rs`, `crates/mcp/src/control/app_notes.rs`, `reports.rs`, `crash.rs`, `logger.rs` | `setup/`, `cards/{crash,report,update}.rs`, `shell/{setup,setup_clients,setup_permissions}.rs` |
 | **Phone Screens** | `phone/`, `phone_tree/`, `scrcpy/`, `display_policy.rs` | none (`apps/macos/native/VideoDecoder.m`) | `phone/`, `control/phone/`, `core/phones.rs` | `device_card/`, `peek/phone_tile.rs`, `cards/help/phone.rs`, `shell/phone/` |
-| **MCP Pipe & Tools** | `mcp_process.rs`, `diagnostics.rs` | none | `crates/mcp/src/{pipe/,host.rs,protocol/,tools/,install/,ledger/,report/}` | none |
+| **MCP Pipe & Tools** | `mcp_process.rs`, `diagnostics.rs` | none | `crates/mcp/src/{pipe/,host.rs,serve.rs,protocol/,tools/,install/,ledger/,report/}` | none |
 
 ## Module conventions
 

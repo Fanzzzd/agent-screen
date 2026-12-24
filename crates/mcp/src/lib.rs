@@ -10,13 +10,15 @@ pub mod install;
 pub mod ledger;
 pub mod line;
 pub mod pipe;
+pub mod preview_http;
 pub mod process;
 pub mod protocol;
 pub mod report;
+pub mod serve;
 mod session;
 mod tools;
 
-pub use control::{AbortOnDrop, Abortable, AppLink};
+pub use control::{AbortOnDrop, Abortable, AppLink, ControlError, answer_app_notes};
 pub use session::ClientEnv;
 
 /// Run the pipe until the client closes stdin or the parent exits.

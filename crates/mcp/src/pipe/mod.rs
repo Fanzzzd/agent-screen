@@ -137,7 +137,7 @@ pub fn accept_line() -> Vec<u8> {
     reply_line(&json!({ "id": 0, "result": { "version": PIPE_PROTOCOL_VERSION } }))
 }
 
-fn reply_line(value: &Value) -> Vec<u8> {
+pub(crate) fn reply_line(value: &Value) -> Vec<u8> {
     let mut line = serde_json::to_vec(value).expect("reply");
     line.push(b'\n');
     line
