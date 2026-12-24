@@ -259,7 +259,7 @@ pub(super) enum ProducerLiveness {
 /// files, and symlinks untouched.
 pub(super) fn sweep_dead_in(
     root: &Path,
-    own_producer_id: Option<&str>,
+    own_producer_ids: &[String],
     liveness: impl Fn(i32, StartTime) -> ProducerLiveness,
 ) -> usize {
     let Ok(directory) = validate_subdir(root, CLAIMS_SUBDIR) else {
@@ -291,7 +291,7 @@ pub(super) fn sweep_dead_in(
         {
             continue;
         }
-        if own_producer_id == Some(document.producer.id.as_str()) {
+        if own_producer_ids.contains(&document.producer.id) {
             continue;
         }
         if liveness(document.producer.pid, document.producer.start_time) != ProducerLiveness::Dead {

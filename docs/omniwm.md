@@ -51,6 +51,13 @@ If OmniWM is running and External Claims is enabled, Agent Screen waits for
 OmniWM to acknowledge each display reservation before creation and each window
 claim before moving the window. It confirms each display by ID and UUID.
 
+Displays and windows go in separate claim files, each with its own producer ID.
+A window that OmniWM cannot settle yet therefore never delays a new display.
+If OmniWM skips a window with `windowNotSettled`, Agent Screen keeps waiting. A
+wait that runs out after 5 seconds fails the action and leaves the window where
+it is. The error names the generation Agent Screen needed and the last one
+OmniWM acknowledged.
+
 OmniWM briefly holds new windows centered on a claimed display while it waits
 for an owner reservation or window claim. It resumes normal management when
 the hold expires without a claim or reservation, or when Agent Screen releases

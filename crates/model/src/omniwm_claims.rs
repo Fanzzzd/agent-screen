@@ -9,6 +9,9 @@ use serde::{Deserialize, Serialize};
 
 pub const PROTOCOL: &str = "omniwm.external-claims";
 pub const VERSION: u32 = 1;
+/// A window `OmniWM` skips for now and keeps retrying. It acknowledges the same
+/// generation again without the skip once the window settles.
+pub const WINDOW_NOT_SETTLED: &str = "windowNotSettled";
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub struct StartTime {
