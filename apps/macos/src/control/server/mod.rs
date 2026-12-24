@@ -280,8 +280,8 @@ static LEDGER: std::sync::OnceLock<(Arc<Ledger>, Mutex<Vec<agent_screen_mcp::led
 /// Keep the ledger in step with the model: its live displays and the apps
 /// still theirs (`Displays::live_ledger_entries`), so after a restart no display
 /// adopts an app the user took back or one of a display that had ended
-/// (ADR 0021). The store's own thread writes, only when they changed; a
-/// reply waits on the returned `Kept` for what an earlier call left too.
+/// (ADR 0021). The store's own thread writes, only when they changed or the
+/// last write failed; a reply waits on the returned `Kept` for what an earlier call left too.
 pub(crate) fn keep_ledger<H>(displays: &crate::model::Displays<H>) -> Kept {
     LEDGER
         .get()
@@ -319,7 +319,7 @@ fn keep<H>(
         })
         .collect();
     let mut seen = seen.lock();
-    if *seen == live {
+    if *seen == live && !ledger.save_failed() {
         return ledger.kept();
     }
     let kept = ledger.sync_later(&live);

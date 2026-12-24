@@ -3,6 +3,7 @@
 
 use agent_screen_model::claims::Claims;
 use std::any::Any;
+use std::time::Instant;
 
 use crate::mac::claims::providers::{ClaimProvider, DisplayClaim, OwnerReservationError};
 
@@ -47,6 +48,10 @@ impl ClaimProvider for OmniWMClaims {
     }
 
     fn withdraw_all(&self) {
-        super::delete();
+        super::publisher().withdraw();
+    }
+
+    fn close(&self, deadline: Instant) {
+        super::publisher().close(deadline);
     }
 }

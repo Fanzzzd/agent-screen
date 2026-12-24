@@ -3,6 +3,7 @@
 
 use agent_screen_model::claims::Claims;
 use std::any::Any;
+use std::time::Instant;
 
 type DisplayConfirmation = Box<dyn FnOnce(u32) -> Result<(), String> + Send>;
 type WindowOwnerGuard = Box<dyn Any + Send>;
@@ -56,8 +57,13 @@ pub(crate) trait ClaimProvider: Send + Sync {
         Ok(None)
     }
 
-    /// Forget provider state for the claim files after a panic or a clean quit.
+    /// Remove the claim files after a panic, and forget what they said, so
+    /// the next `publish` writes them again.
     fn withdraw_all(&self) {}
+
+    /// Remove the claim files as the app quits, for good: a write under way
+    /// must not put one back (`Gate`). Never waits on a lock past `deadline`.
+    fn close(&self, _deadline: Instant) {}
 }
 
 pub(crate) struct DisplayClaim {
@@ -169,6 +175,12 @@ pub(super) fn reserve_window_owner(
 pub(super) fn withdraw_all() {
     for provider in PROVIDERS {
         provider.withdraw_all();
+    }
+}
+
+pub(super) fn close(deadline: Instant) {
+    for provider in PROVIDERS {
+        provider.close(deadline);
     }
 }
 

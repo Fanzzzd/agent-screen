@@ -187,7 +187,7 @@ pub(crate) fn start() {
     let spawned = std::thread::Builder::new()
         .name("omniwm-claims".into())
         .spawn(|| {
-            while !publisher().is_stopped() {
+            while !publisher().is_closed() {
                 watch_tick(&root(), publisher(), || {
                     crate::mac::claims::with_desired(sync_from_claims)
                 });
@@ -222,7 +222,7 @@ fn sync_from_claims_with(
     owners: impl FnOnce() -> Option<std::collections::HashMap<u32, i32>>,
     display_uuid: impl Fn(u32) -> Option<String>,
 ) -> Result<(), String> {
-    if publisher.is_stopped() {
+    if publisher.is_closed() {
         return Ok(());
     }
     {
@@ -344,14 +344,4 @@ pub(crate) fn wait_window(window: u32) -> Result<(), String> {
         ),
     }
     result
-}
-
-pub(crate) fn delete() {
-    publisher().withdraw();
-}
-
-pub(crate) fn shutdown() {
-    let publisher = publisher();
-    publisher.mark_stopped();
-    delete();
 }

@@ -4,6 +4,7 @@ use super::fs::{
 };
 use super::publisher::format_wait_budget;
 use super::*;
+use crate::mac::claims::gate::Gate;
 use agent_screen_model::omniwm_claims::{
     Acknowledgement, ClaimDocument, PROTOCOL, ProducerIdentity, StartTime, VERSION, WindowClaim,
 };
@@ -58,7 +59,7 @@ fn write_atomic_rejects_symlink_dirs_loose_modes_and_destination_symlinks() {
     // Pre-existing predictable `.producer.tmp` symlink must never be followed or truncated.
     let predictable_tmp = temp.path().join("v1/claims/.PRODUCER.tmp");
     symlink(&victim, &predictable_tmp).unwrap();
-    write_atomic(temp.path(), "v1/claims", "PRODUCER", b"{}").unwrap();
+    write_atomic(temp.path(), "v1/claims", "PRODUCER", b"{}", &Gate::new()).unwrap();
     assert_eq!(fs_err::read(&victim).unwrap(), b"untouched");
 
     // Direct exclusive temp creation on a symlink must fail without touching its target.
@@ -68,7 +69,7 @@ fn write_atomic_rejects_symlink_dirs_loose_modes_and_destination_symlinks() {
     // Destination symlink is rejected.
     let dest_link = temp.path().join("v1/claims/LINKED.json");
     symlink(&victim, &dest_link).unwrap();
-    let err = write_atomic(temp.path(), "v1/claims", "LINKED", b"{}").unwrap_err();
+    let err = write_atomic(temp.path(), "v1/claims", "LINKED", b"{}", &Gate::new()).unwrap_err();
     assert!(err.contains("symlink"), "{err}");
     assert_eq!(fs_err::read(&victim).unwrap(), b"untouched");
 
@@ -78,7 +79,7 @@ fn write_atomic_rejects_symlink_dirs_loose_modes_and_destination_symlinks() {
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    let err = write_atomic(temp.path(), "v1/claims", "PRODUCER", b"{}").unwrap_err();
+    let err = write_atomic(temp.path(), "v1/claims", "PRODUCER", b"{}", &Gate::new()).unwrap_err();
     assert!(err.contains("0755"), "{err}");
 
     // Symlinked claims directory is rejected.
@@ -86,7 +87,7 @@ fn write_atomic_rejects_symlink_dirs_loose_modes_and_destination_symlinks() {
     fs_err::set_permissions(real_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     fs_err::remove_dir_all(temp.path().join("v1/claims")).unwrap();
     symlink(real_dir.path(), temp.path().join("v1/claims")).unwrap();
-    let err = write_atomic(temp.path(), "v1/claims", "PRODUCER", b"{}").unwrap_err();
+    let err = write_atomic(temp.path(), "v1/claims", "PRODUCER", b"{}", &Gate::new()).unwrap_err();
     assert!(err.contains("symlink"), "{err}");
 }
 

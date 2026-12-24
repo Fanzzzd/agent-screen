@@ -124,6 +124,23 @@ fn a_loan_waits_for_a_display_change_already_in_progress() {
 }
 
 #[test]
+fn a_forced_change_lets_the_running_loan_end_and_holds_the_next_one_back() {
+    let (mut input, a, b) = two();
+    let first = submit(&mut input, &a, "drag", "Drag", Some(plan(1.0)));
+    let second = submit(&mut input, &b, "drag", "Drag", Some(plan(2.0)));
+    approve(&mut input);
+    assert_eq!(start_id(&mut input), Some(first));
+    let geometry = input.display_geometry();
+    assert!(geometry.begin_change().is_none());
+    let change = geometry.begin_forced_change();
+    assert_eq!(req_status(&input, &a, first)["state"], "running");
+    input.finish_loan(first, None, true);
+    assert_eq!(start_id(&mut input), None);
+    drop(change);
+    assert_eq!(start_id(&mut input), Some(second));
+}
+
+#[test]
 fn detached_plans_do_not_pin_geometry_and_waiting_for_an_app_does_not() {
     for plan in [
         click_plan(1, None, 1, "left_click", "Notes"),

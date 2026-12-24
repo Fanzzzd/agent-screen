@@ -49,8 +49,8 @@ fn queue(job: Job) -> Result<(), Job> {
 static RELEASES: Releases = Releases::new();
 static GEOMETRY: OnceLock<DisplayGeometry> = OnceLock::new();
 
-/// The gate a display's removal holds from its release on the main thread
-/// until it is done, so no Loan of the user's pointer starts meanwhile.
+/// The gate a display's removal holds from its release until it is done, so
+/// no Loan of the user's pointer starts meanwhile.
 pub(crate) fn set_geometry(geometry: DisplayGeometry) {
     GEOMETRY.get_or_init(|| geometry);
 }
@@ -62,15 +62,27 @@ fn on_main() -> bool {
 /// Run `take_down` for display `id`: on the display worker when called on
 /// the main thread, before any display job queued later; else here.
 pub(super) fn release(id: u32, take_down: impl FnOnce() + Send + 'static) {
-    let change = GEOMETRY.get().and_then(DisplayGeometry::begin_change);
+    let take_down = guarded(GEOMETRY.get(), take_down);
     RELEASES.run(id, on_main(), queue, move || {
         debug_assert!(
             !on_main() || RELEASES.quitting(),
             "display {id} was taken down on the main thread"
         );
         take_down();
-        drop(change);
     });
+}
+
+/// `take_down`, holding `geometry` from now until it is done. A Loan under
+/// way doesn't stop it, since the display goes in any case.
+fn guarded(
+    geometry: Option<&DisplayGeometry>,
+    take_down: impl FnOnce() + Send + 'static,
+) -> impl FnOnce() + Send + 'static {
+    let change = geometry.map(DisplayGeometry::begin_forced_change);
+    move || {
+        let _change = change;
+        take_down();
+    }
 }
 
 /// Displays released and not yet taken down. WindowServer may still list
@@ -181,6 +193,58 @@ mod tests {
         go.send(()).unwrap();
         assert_ne!(ran_on.recv().unwrap(), here());
         assert!(releases.finish(Duration::from_secs(5)));
+    }
+
+    #[test]
+    fn no_loan_starts_until_a_display_released_during_one_is_gone() {
+        use crate::model::{Owner, Rect};
+        use agent_screen_model::input_queue::{Direct, DirectAction, Gate, InputQueue, Plan};
+        let mut input = InputQueue::new(Gate::ASK);
+        let submit = |input: &mut InputQueue, display: u32| {
+            let session = Owner {
+                session_key: format!("s{display}"),
+                client: "Claude".into(),
+                title: "Work".into(),
+                connection: u64::from(display),
+            };
+            input.register(display, &session);
+            let owner = input.owner(display, u64::from(display)).unwrap();
+            let plan = Plan::Direct(Direct {
+                area: Rect::new(0.0, 0.0, 800.0, 600.0),
+                display_name: "Studio Display".into(),
+                target_pids: None,
+                to_pids: None,
+                action: DirectAction::Move {
+                    at: (10.0, 10.0),
+                    flags: 0,
+                },
+                needs_allow: false,
+            });
+            input
+                .submit(owner, "click".into(), "Click".into(), Some(plan))
+                .unwrap()
+        };
+        let first = submit(&mut input, 1);
+        let second = submit(&mut input, 2);
+        assert!(input.approve(input.queue.approval()));
+        assert_eq!(input.start_loan().unwrap().0, first);
+
+        let releases = releases();
+        let (started, running) = channel();
+        let (go, wait) = channel::<()>();
+        let take_down = guarded(Some(&input.display_geometry()), move || {
+            started.send(()).unwrap();
+            wait.recv().unwrap();
+        });
+        releases.run(7, true, queue, take_down);
+        input.finish_loan(first, None, true);
+        assert!(input.start_loan().is_none());
+        running.recv().unwrap();
+        assert!(input.start_loan().is_none());
+
+        go.send(()).unwrap();
+        assert!(releases.finish(Duration::from_secs(5)));
+        assert_eq!(input.start_loan().unwrap().0, second);
     }
 
     #[test]

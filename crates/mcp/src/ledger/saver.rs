@@ -11,7 +11,7 @@ pub(super) struct Saver {
     store: &'static Store,
     queue: Mutex<Queue>,
     writing: Mutex<()>,
-    /// The number of the last snapshot whose write ended.
+    /// The number of the last snapshot whose write ended, saved or not.
     landed: watch::Sender<u64>,
 }
 
@@ -20,7 +20,7 @@ struct Queue {
     /// Numbers the snapshots, from 1.
     noted: u64,
     /// The last snapshot's displays, so an unchanged ledger isn't written
-    /// again. None once its write failed.
+    /// again. None once its write failed: nothing durable has them.
     text: Option<String>,
     waiting: Option<Saving>,
 }
@@ -64,13 +64,18 @@ impl Saver {
             };
             (queue.noted, saving)
         };
-        let _landing = Landing(self, number);
-        if !self.store.put(&saving) {
-            let mut queue = self.queue.lock();
-            if queue.noted == number {
-                queue.text = None;
-            }
-        }
+        let mut landing = Landing {
+            saver: self,
+            number,
+            saved: false,
+        };
+        landing.saved = self.store.put(&saving);
+    }
+
+    /// Whether the newest snapshot's write failed, so the same displays have
+    /// to be noted again.
+    pub(super) fn failed(&self) -> bool {
+        self.queue.lock().text.is_none()
     }
 
     pub(super) fn write_later(self: &Arc<Self>) {
@@ -83,12 +88,23 @@ impl Saver {
     }
 }
 
-/// Tells the waiting `Kept` that a write ended, on a panic too.
-struct Landing<'a>(&'a Saver, u64);
+/// Tells the waiting `Kept` that a write ended, on a panic too. One that
+/// saved nothing is forgotten first, so whoever waited can note it again.
+struct Landing<'a> {
+    saver: &'a Saver,
+    number: u64,
+    saved: bool,
+}
 
 impl Drop for Landing<'_> {
     fn drop(&mut self) {
-        self.0.landed.send_replace(self.1);
+        if !self.saved {
+            let mut queue = self.saver.queue.lock();
+            if queue.noted == self.number {
+                queue.text = None;
+            }
+        }
+        self.saver.landed.send_replace(self.number);
     }
 }
 

@@ -4,6 +4,7 @@
 //! unique PID/nonce temp file opened with `O_CREAT | O_EXCL | O_NOFOLLOW` and
 //! mode `0600`.
 
+use crate::mac::claims::gate::{CLOSED, Gate};
 use agent_screen_model::omniwm_claims::{
     Acknowledgement, Capability, ClaimDocument, PROTOCOL, StartTime,
 };
@@ -163,6 +164,7 @@ pub(super) fn write_atomic(
     claims_directory: &str,
     producer: &str,
     contents: &[u8],
+    gate: &Gate,
 ) -> Result<(), String> {
     if !is_single_name(producer) {
         return Err(format!("invalid producer id {producer:?}"));
@@ -209,8 +211,12 @@ pub(super) fn write_atomic(
         drop(file);
         validate_subdir(root, claims_directory)
             .map_err(|error| format!("could not write {}: {error}", final_path.display()))?;
-        fs_err::rename(&temporary, &final_path)
-            .map_err(|error| format!("could not write {}: {error}", final_path.display()))
+        gate.put(
+            || fs_err::rename(&temporary, &final_path),
+            || remove_claim_file(root, producer),
+        )
+        .unwrap_or_else(|| Err(std::io::Error::other(CLOSED)))
+        .map_err(|error| format!("could not write {}: {error}", final_path.display()))
     })();
     if result.is_err()
         && let Err(error) = fs_err::remove_file(&temporary)

@@ -292,6 +292,12 @@ impl Ledger {
         self.saver.as_ref().map(|s| s.kept()).unwrap_or_default()
     }
 
+    /// Whether the store failed to write the newest snapshot. Displays that
+    /// haven't changed since then need another `sync_later`.
+    pub fn save_failed(&self) -> bool {
+        self.saver.as_ref().is_some_and(|s| s.failed())
+    }
+
     /// Whether a write has to be queued for them (`Saver::note`).
     fn follow(&self, live: &[Live]) -> bool {
         let mut state = self.state.lock();

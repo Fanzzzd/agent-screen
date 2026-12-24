@@ -340,13 +340,31 @@ fn report_name(stamp: &str, instance: &str, pid: u32) -> String {
 }
 
 /// The instance in a report's name. One with only a stamp, as versions up to
-/// 0.1.63 wrote, is the installed app's.
+/// 0.1.63 wrote, is the installed app's. None for a name no version writes:
+/// `prune` must leave that file alone.
 fn reporter(name: &str) -> Option<&str> {
     let rest = name.strip_prefix("hang ")?.strip_suffix(".txt")?;
-    let Some((_, rest)) = rest.split_once(' ') else {
-        return Some(INSTALLED);
+    let Some((stamp, rest)) = rest.split_once(' ') else {
+        return is_stamp(rest).then_some(INSTALLED);
     };
-    rest.rsplit_once(' ').map(|(instance, _)| instance)
+    let (instance, pid) = rest.rsplit_once(' ')?;
+    let pid: u32 = pid.parse().ok()?;
+    (is_stamp(stamp) && report_name(stamp, instance, pid) == name).then_some(instance)
+}
+
+/// When a report was written, in its name: `lifecycle::now` with dashes.
+fn stamp() -> String {
+    crate::lifecycle::now().replace([' ', ':'], "-")
+}
+
+fn is_stamp(text: &str) -> bool {
+    const SHAPE: &[u8] = b"0000-00-00-00-00-00.000";
+    text.len() == SHAPE.len()
+        && text.bytes().zip(SHAPE).all(|(byte, &shape)| match shape {
+            b'0' => byte.is_ascii_digit(),
+            _ => byte == shape,
+        })
+        && jiff::civil::DateTime::strptime("%Y-%m-%d-%H-%M-%S%.f", text).is_ok()
 }
 
 /// The full report of a stall, beside the log, keeping the newest few.
@@ -357,10 +375,9 @@ fn keep(waited: Duration, report: &str) {
     let Some(folder) = crate::lifecycle::folder() else {
         return;
     };
-    let stamp = crate::lifecycle::now().replace([' ', ':'], "-");
     let instance = agent_screen_mcp::endpoint::instance();
     let instance = instance.as_deref().unwrap_or(INSTALLED);
-    let file = folder.join(report_name(&stamp, instance, std::process::id()));
+    let file = folder.join(report_name(&stamp(), instance, std::process::id()));
     if let Err(error) = fs_err::write(
         &file,
         format!("main thread busy {} ms\n{report}", waited.as_millis()),
@@ -371,17 +388,20 @@ fn keep(waited: Duration, report: &str) {
 }
 
 /// Remove all but `instance`'s newest `SAMPLES_KEPT` reports, by the stamp
-/// that starts their names.
+/// that starts their names. Only plain files count as reports.
 fn prune(folder: &std::path::Path, instance: &str) {
     let mut old: Vec<_> = fs_err::read_dir(folder)
         .into_iter()
         .flatten()
         .flatten()
-        .map(|e| e.path())
-        .filter(|p| {
-            p.file_name()
-                .is_some_and(|n| reporter(&n.to_string_lossy()) == Some(instance))
+        // The entry's own type: a symlink isn't followed.
+        .filter(|e| e.file_type().is_ok_and(|t| t.is_file()))
+        .filter(|e| {
+            e.file_name()
+                .to_str()
+                .is_some_and(|n| reporter(n) == Some(instance))
         })
+        .map(|e| e.path())
         .collect();
     old.sort();
     for stale in old.iter().rev().skip(SAMPLES_KEPT) {
@@ -395,40 +415,37 @@ fn prune(folder: &std::path::Path, instance: &str) {
 mod tests {
     use super::*;
 
+    /// The main thread answers while the watcher is busy, and the watcher
+    /// comes back long after.
     #[test]
     fn a_watcher_that_wakes_late_adds_nothing_to_the_wait() {
-        let ack = Arc::new(Ack::new());
+        let ack = Ack::new();
         let posted = Instant::now();
-        let main = {
-            let ack = ack.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(LATE * 2);
-                ack.answer(1);
-                Instant::now()
-            })
-        };
-        let answered = ack.wait(1, || std::thread::sleep(Duration::from_millis(400)));
-        assert!(answered >= posted + LATE * 2);
-        assert!(answered <= main.join().unwrap());
-        assert!(posted.elapsed() >= Duration::from_millis(400));
+        let mut ran = posted;
+        let answered = ack.wait(1, || {
+            ack.answer(1);
+            ran = Instant::now();
+            std::thread::sleep(LATE);
+        });
+        assert!(answered >= posted + LATE + TICK);
+        assert!(answered <= ran);
+        assert!(Instant::now() >= answered + LATE);
     }
 
     #[test]
     fn a_real_stall_is_measured_whole_and_sampled() {
-        let ack = Arc::new(Ack::new());
+        const SAMPLES: u32 = 5;
+        let ack = Ack::new();
         let posted = Instant::now();
-        let main = {
-            let ack = ack.clone();
-            std::thread::spawn(move || {
-                std::thread::sleep(NOTE * 2);
-                ack.answer(1);
-            })
-        };
         let mut samples = 0;
-        let answered = ack.wait(1, || samples += 1);
-        assert!(answered - posted >= NOTE * 2);
-        assert!(samples > 0);
-        main.join().unwrap();
+        let answered = ack.wait(1, || {
+            samples += 1;
+            if samples == SAMPLES {
+                ack.answer(1);
+            }
+        });
+        assert_eq!(samples, SAMPLES);
+        assert!(answered >= posted + LATE + TICK * SAMPLES);
     }
 
     #[test]
@@ -436,29 +453,55 @@ mod tests {
         let name = report_name("2026-12-24-10-00-00.000", INSTALLED, 42);
         assert_eq!(name, "hang 2026-12-24-10-00-00.000 Agent Screen 42.txt");
         assert_eq!(reporter(&name), Some(INSTALLED));
-        assert_eq!(reporter(&report_name("s", "e2e", 7)), Some("e2e"));
+        assert_eq!(reporter(&report_name(&stamp(), "e2e", 7)), Some("e2e"));
         assert_eq!(
             reporter("hang 2026-12-24-10-00-00.000.txt"),
             Some(INSTALLED)
         );
-        assert_eq!(reporter("displays.log"), None);
+    }
+
+    #[test]
+    fn a_name_no_version_writes_is_no_report() {
+        for name in [
+            "displays.log",
+            "hang .txt",
+            "hang notes.txt",
+            "hang 0000.txt",
+            "hang 2026-12-24.txt",
+            "hang 2026-12-24 10:00:00.000.txt",
+            "hang 2026-13-24-10-00-00.000.txt",
+            "hang 2026-12-24-25-00-00.000.txt",
+            "hang 2026-12-24-10-00-00.0000.txt",
+            "hang +026-12-24-10-00-00.000.txt",
+            "hang 2026-12-24-10-00-00.000 e2e.txt",
+            "hang 2026-12-24-10-00-00.000 e2e x.txt",
+            "hang 2026-12-24-10-00-00.000 e2e +7.txt",
+            "hang 2026-12-24-10-00-00.000 e2e 07.txt",
+            "hang 2026-12-24-10-00-00.000 e2e 99999999999.txt",
+            "hang notes e2e 7.txt",
+            "hang 2026-12-24-10-00-00.000 e2e 7.txt.bak",
+        ] {
+            assert_eq!(reporter(name), None, "{name}");
+        }
+    }
+
+    fn at(n: usize) -> String {
+        format!("2026-12-24-10-00-00.{n:03}")
     }
 
     #[test]
     fn an_instance_prunes_only_its_own_reports_oldest_first() {
         let dir = tempfile::tempdir().unwrap();
         let write = |name: &str| fs_err::write(dir.path().join(name), "").unwrap();
+        let legacy = format!("hang {}.txt", at(0));
         write("displays.log");
-        write("hang 0000.txt");
+        write(&legacy);
         for n in 1..=SAMPLES_KEPT {
-            write(&report_name(&format!("{n:04}"), INSTALLED, 9));
+            write(&report_name(&at(n), INSTALLED, 9));
         }
+        let e2e = |n| report_name(&at(n), "e2e", 1000 - u32::try_from(n).unwrap());
         for n in 1..=SAMPLES_KEPT + 5 {
-            write(&report_name(
-                &format!("{n:04}"),
-                "e2e",
-                1000 - u32::try_from(n).unwrap(),
-            ));
+            write(&e2e(n));
         }
         let count = |instance| {
             fs_err::read_dir(dir.path())
@@ -471,13 +514,35 @@ mod tests {
         prune(dir.path(), "e2e");
         assert_eq!(count("e2e"), SAMPLES_KEPT);
         assert_eq!(count(INSTALLED), SAMPLES_KEPT + 1);
-        assert!(!dir.path().join(report_name("0005", "e2e", 995)).exists());
-        assert!(dir.path().join(report_name("0006", "e2e", 994)).exists());
+        assert!(!dir.path().join(e2e(5)).exists());
+        assert!(dir.path().join(e2e(6)).exists());
 
         prune(dir.path(), INSTALLED);
         assert_eq!(count(INSTALLED), SAMPLES_KEPT);
-        assert!(!dir.path().join("hang 0000.txt").exists());
+        assert!(!dir.path().join(legacy).exists());
         assert!(dir.path().join("displays.log").exists());
+    }
+
+    #[test]
+    fn pruning_leaves_anything_that_is_no_report_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let path = |name: &str| dir.path().join(name);
+        fs_err::write(path("target"), "").unwrap();
+        let (link, folder) = (report_name(&at(0), "e2e", 1), report_name(&at(1), "e2e", 1));
+        fs_err::os::unix::fs::symlink(path("target"), path(&link)).unwrap();
+        fs_err::create_dir(path(&folder)).unwrap();
+        let mine = "hang 0 e2e notes.txt";
+        fs_err::write(path(mine), "").unwrap();
+        for n in 2..=SAMPLES_KEPT + 2 {
+            fs_err::write(path(&report_name(&at(n), "e2e", 1)), "").unwrap();
+        }
+
+        prune(dir.path(), "e2e");
+        for kept in [&link, &folder, mine, "target"] {
+            assert!(path(kept).exists(), "{kept}");
+        }
+        assert!(!path(&report_name(&at(2), "e2e", 1)).exists());
+        assert!(path(&report_name(&at(3), "e2e", 1)).exists());
     }
 }
 

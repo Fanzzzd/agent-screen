@@ -9,9 +9,9 @@ use agent_screen_model::claims::{
 };
 use agent_screen_model::stranding::{Held, Sighting, stranded};
 use parking_lot::Mutex;
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
+pub(crate) mod gate;
 pub(crate) mod providers;
 pub(crate) use providers::{DisplayClaims, OwnerReservationError, WindowOwnerClaims};
 
@@ -26,12 +26,7 @@ fn change(apply: impl FnOnce(&mut Claims) -> bool) {
     }
 }
 
-static CLOSED: AtomicBool = AtomicBool::new(false);
-
 fn write(claims: &Claims) -> std::io::Result<()> {
-    if CLOSED.load(Ordering::SeqCst) {
-        return Ok(());
-    }
     providers::publish(claims).map_err(std::io::Error::other)
 }
 
@@ -423,21 +418,18 @@ pub(crate) fn touch() {
     }
 }
 
-/// Withdraw every provider's claim. On quit the window manager treats what is
-/// left as the user's.
+/// Withdraw every provider's claim, after a panic. The window manager treats
+/// what is left as the user's.
 pub(crate) fn delete() {
     providers::withdraw_all();
 }
 
-/// `delete`, as the app quits: no claim is published after it, and one
-/// being published on another thread gets at most `within` to end first.
+/// `delete`, as the app quits: no claim file comes after it, not even from
+/// a write under way on another thread. Such a write may hold `CLAIMS` or a
+/// provider's own lock for as long as the disk takes, so this takes neither,
+/// and waits at most `within` for a file being renamed into place.
 pub(crate) fn close(within: Duration) {
-    CLOSED.store(true, Ordering::SeqCst);
-    let publishing = CLAIMS.try_lock_for(within);
-    if publishing.is_none() {
-        tracing::warn!("claims: still being published at quit");
-    }
-    delete();
+    providers::close(Instant::now() + within);
 }
 
 /// Write the claims again, after a panic the app lived through removed
