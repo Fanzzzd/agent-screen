@@ -338,8 +338,12 @@ fn ready(version: String, install: Box<dyn Fn()>) {
 }
 
 /// A made-up downloaded update for scripts, as Sparkle hands one over.
-/// Its install only counts (`debug_installs`); nothing restarts.
+/// Its install only counts (`debug_installs`); nothing restarts. An app that
+/// updates itself takes none, so its real update stays.
 pub(crate) fn debug_ready(version: String) {
+    if available() {
+        return;
+    }
     ready(
         version,
         Box::new(|| {

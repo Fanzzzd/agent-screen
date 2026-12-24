@@ -188,7 +188,9 @@ impl Shell {
     /// `version` that never restarts the app.
     pub(crate) fn preview_update(&mut self, version: &str, cx: &mut Context<Self>) {
         update::debug_ready(version.to_string());
-        self.update_notice.show(version);
+        if update::pending().as_deref() == Some(version) {
+            self.update_notice.show(version);
+        }
         self.sync_card(cx);
     }
 

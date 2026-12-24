@@ -4,7 +4,7 @@ use super::job::Job;
 use super::quit::{Begun, begin, decide, settled};
 use super::user_driver::{CHOICE_DISMISS, CHOICE_INSTALL, CHOICE_SKIP, answer_offer, ask};
 use super::*;
-use agent_screen_model::update::{Agent, Fetch, QUIT_END_WAIT, QUIT_WAIT};
+use agent_screen_model::update::{Agent, Fetch, QUIT_END_WAIT, QUIT_WAIT, Stage};
 use objc2_foundation::{NSArray, NSNumber};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -774,4 +774,21 @@ fn a_restart_that_agents_hold_up_takes_its_card_back() {
     assert_eq!(stage(), None, "the ready card warns");
     PENDING.set(None);
     set_agents_using(agents([]));
+}
+
+#[test]
+fn a_made_up_update_leaves_a_real_offer_alone() {
+    let _shared = SHARED.lock();
+    follows("0.0.2");
+    let replies = offer("0.0.2", false);
+    // SAFETY: `+new` of NSObject takes no arguments. Nothing messages it here.
+    let sparkle: Retained<AnyObject> = unsafe { msg_send![objc2::class!(NSObject), new] };
+    UPDATER.set(Some(sparkle));
+    debug_ready("0.2.0".into());
+    follow::preview(Stage::Checking);
+    UPDATER.set(None);
+    assert_eq!(pending(), None);
+    assert_eq!(stage(), Some("available"), "the card still asks");
+    follow::close();
+    assert_eq!(*replies.borrow(), [CHOICE_DISMISS], "and Sparkle hears");
 }
