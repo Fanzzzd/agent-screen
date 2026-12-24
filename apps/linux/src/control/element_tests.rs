@@ -3,6 +3,8 @@
 
 mod app;
 mod delivery;
+mod session;
+mod silence;
 mod takeover;
 
 use self::app::{APP, BUTTON, ENTRY, FRAME, LINK, Node, PANEL, World};
@@ -193,7 +195,7 @@ struct Desk {
     fail: Arc<Mutex<Option<Failure>>>,
     /// Each time the device was told to let go of what it holds.
     releases: Arc<Semaphore>,
-    _app: zbus::Connection,
+    app: zbus::Connection,
 }
 
 impl Desk {
@@ -289,7 +291,7 @@ impl Desk {
             hold,
             fail,
             releases,
-            _app: app,
+            app,
         })
     }
 

@@ -447,7 +447,7 @@ async fn handle_window_and_element(
                 .await
                 .map_err(|e| {
                     let msg = e.to_string();
-                    if e.is::<windows::StaleElement>() {
+                    if e.is::<windows::StaleElement>() || e.is::<windows::NoAnswer>() {
                         ControlError::new("tree_unavailable", msg)
                     } else if msg.contains("not found") {
                         ControlError::not_found(msg)

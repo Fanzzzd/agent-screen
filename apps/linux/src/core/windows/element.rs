@@ -11,7 +11,7 @@ use agent_screen_model::numbers::{Face, Live, Numbers, Sent, Stale, Stamp, edits
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
-pub(crate) use atspi::StaleElement;
+pub(crate) use atspi::{NoAnswer, StaleElement};
 
 fn check_target<E: Clone + Eq + std::hash::Hash>(
     nums: &mut Numbers<E>,

@@ -1,7 +1,8 @@
 use super::{
     AtspiRef, Connection, Context, ElementOutcome, Face, Result, StaleElement, SwayWindow, belongs,
-    connect_atspi, find_window_accessible, get_bounds, get_name, get_role, is_password_role,
+    connect_atspi, find_window_accessible, get_bounds, get_name, get_role, gone, is_password_role,
     map_atspi_role, node_proxy,
+    patience::{LOOK, said_or, within},
 };
 use crate::linux::elements::Outgoing;
 use std::pin::Pin;
@@ -43,10 +44,10 @@ impl LiveElement {
         belongs(&self.conn, &self.target, &self.frame).await?;
         let role = get_role(&self.conn, &self.target)
             .await
-            .map_err(|_| StaleElement)?;
+            .map_err(|why| gone(&why))?;
         let name = get_name(&self.conn, &self.target)
             .await
-            .map_err(|_| StaleElement)?;
+            .map_err(|why| gone(&why))?;
         Ok(map_atspi_role(role).face(Some(&name)))
     }
 
@@ -68,7 +69,7 @@ impl LiveElement {
         match action {
             "read_text" => {
                 go(self.face().await?).await?;
-                return read_element_text(&self.conn, &self.target).await;
+                return within(LOOK, read_element_text(&self.conn, &self.target)).await;
             }
             "set_value" => self.set_text(required(action, value)?, go).await?,
             "insert_text" => self.insert_text(required(action, value)?, go).await?,
@@ -91,29 +92,23 @@ impl LiveElement {
     /// Whether the element took its own action. One without any takes a click.
     async fn do_action(&self, go: &Go<'_>) -> Result<bool> {
         let proxy = self.proxy("org.a11y.atspi.Action").await?;
-        let n: i32 = proxy.get_property("NActions").await.unwrap_or(0);
+        let n: i32 = said_or(proxy.get_property("NActions").await, 0)?;
         if n <= 0 {
             return Ok(false);
         }
         let out = go(self.face().await?).await?;
-        match proxy.call::<_, _, bool>("DoAction", &(0_i32,)).await {
-            Ok(true) => Ok(true),
-            Ok(false) => {
-                if let Some(out) = out {
-                    out.withdraw();
-                }
-                Ok(false)
-            }
-            // It may have run, so `out` counts it.
-            Err(_) => Ok(false),
+        // A click after an unclear answer could press it twice.
+        let pressed = confirmed("press", proxy.call("DoAction", &(0_i32,)).await)?;
+        if !pressed && let Some(out) = out {
+            out.withdraw();
         }
+        Ok(pressed)
     }
 
     async fn grab_focus(&self, go: &Go<'_>) -> Result<()> {
         let proxy = self.proxy("org.a11y.atspi.Component").await?;
         let _out = go(self.face().await?).await?;
-        let focused: bool = proxy.call("GrabFocus", &()).await?;
-        if !focused {
+        if !confirmed("focus", proxy.call("GrabFocus", &()).await)? {
             anyhow::bail!("AT-SPI Component.GrabFocus returned false");
         }
         Ok(())
@@ -122,8 +117,7 @@ impl LiveElement {
     async fn set_text(&self, text: &str, go: &Go<'_>) -> Result<()> {
         let proxy = self.proxy("org.a11y.atspi.EditableText").await?;
         let _out = go(self.face().await?).await?;
-        let ok: bool = proxy.call("SetTextContents", &(text,)).await?;
-        if !ok {
+        if !confirmed("set_value", proxy.call("SetTextContents", &(text,)).await)? {
             anyhow::bail!("AT-SPI EditableText.SetTextContents returned false");
         }
         Ok(())
@@ -131,16 +125,26 @@ impl LiveElement {
 
     async fn insert_text(&self, text: &str, go: &Go<'_>) -> Result<()> {
         let text_proxy = self.proxy("org.a11y.atspi.Text").await?;
-        let caret: i32 = text_proxy.get_property("CaretOffset").await.unwrap_or(0);
+        let caret: i32 = said_or(text_proxy.get_property("CaretOffset").await, 0)?;
         let edit_proxy = self.proxy("org.a11y.atspi.EditableText").await?;
         let len = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
         let _out = go(self.face().await?).await?;
-        let ok: bool = edit_proxy.call("InsertText", &(caret, text, len)).await?;
-        if !ok {
+        let sent = edit_proxy.call("InsertText", &(caret, text, len)).await;
+        if !confirmed("insert_text", sent)? {
             anyhow::bail!("AT-SPI EditableText.InsertText returned false");
         }
         Ok(())
     }
+}
+
+/// The app's answer to an `action` that went out. Without one the action may
+/// have run, so the caller must neither repeat it nor stand in for it.
+fn confirmed(action: &str, answer: zbus::Result<bool>) -> Result<bool> {
+    answer.map_err(|why| {
+        anyhow::anyhow!(
+            "{action} was sent, but the app did not confirm it ({why}). It may have run: check with get_window_state before trying again."
+        )
+    })
 }
 
 /// The text an edit writes. Without one, an edit would clear the field.
@@ -161,16 +165,14 @@ async fn read_element_text(conn: &Connection, target: &AtspiRef) -> Result<Eleme
         });
     }
     let proxy = node_proxy(conn, target, "org.a11y.atspi.Text").await?;
-    let count: i32 = proxy.get_property("CharacterCount").await.unwrap_or(0);
+    let count: i32 = said_or(proxy.get_property("CharacterCount").await, 0)?;
     let text = if count > 0 {
-        proxy
-            .call::<_, _, String>("GetText", &(0_i32, count))
-            .await
-            .unwrap_or_default()
+        let text = proxy.call("GetText", &(0_i32, count)).await;
+        said_or(text, String::new())?
     } else {
         get_name(conn, target).await.unwrap_or_default()
     };
-    let n_sel: i32 = proxy.call("GetNSelections", &()).await.unwrap_or(0);
+    let n_sel: i32 = said_or(proxy.call("GetNSelections", &()).await, 0)?;
     let selected = if n_sel > 0
         && let Ok((start, end)) = proxy
             .call::<_, _, (i32, i32)>("GetSelection", &(0_i32,))
