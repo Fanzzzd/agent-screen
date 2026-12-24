@@ -340,40 +340,15 @@ pub(super) fn classify_uia_hresult<T>(res: Result<T, i32>) -> UiaWalkStep<T> {
 }
 
 /// Format a [`UiaTreeRead`] into the Agent Screen text snapshot, combining any
-/// COM traversal truncation with `agent_screen_model::tree::walk` limits.
+/// COM traversal truncation with `agent_screen_model::tree::walk` limits and
+/// stable [`ElementNumbers`].
 pub fn render_uia_read(
     read: &UiaTreeRead,
     display_origin: (i32, i32),
     scope: Scope,
     numbers: &mut ElementNumbers,
 ) -> Result<UiaSnapshot, UiaError> {
-    render_uia_snapshot_with_truncation(&read.root, read.truncation, display_origin, scope, numbers)
-}
-
-/// Format a [`UiaNode`] tree into the Agent Screen text snapshot using
-/// `agent_screen_model::tree::walk` and stable [`ElementNumbers`].
-pub fn render_uia_snapshot(
-    root: &UiaNode,
-    display_origin: (i32, i32),
-    scope: Scope,
-    numbers: &mut ElementNumbers,
-) -> Result<UiaSnapshot, UiaError> {
-    render_uia_snapshot_with_truncation(
-        root,
-        TruncationReasons::empty(),
-        display_origin,
-        scope,
-        numbers,
-    )
-}
-
-fn render_uia_snapshot_with_truncation(
-    root: &UiaNode,
-    prior_truncation: TruncationReasons,
-    display_origin: (i32, i32),
-    scope: Scope,
-    numbers: &mut ElementNumbers,
-) -> Result<UiaSnapshot, UiaError> {
+    let root = &read.root;
     let start_node = if let Some(root_index) = scope.root {
         let entry = numbers.get(root_index).ok_or(UiaError::RootUnavailable)?;
         find_node_by_runtime_id(root, &entry.runtime_id).ok_or(UiaError::RootUnavailable)?
@@ -415,7 +390,7 @@ fn render_uia_snapshot_with_truncation(
 
     let mut elements: Vec<UiaElementEntry> =
         raw_entries.iter().map(|raw| raw.entry.clone()).collect();
-    let completeness = Completeness::from_reasons(prior_truncation | walk_res.truncation);
+    let completeness = Completeness::from_reasons(read.truncation | walk_res.truncation);
     let complete = scope.root.is_none() && completeness.is_complete() && !walk_res.depth_limited;
     numbers.assign(&mut elements, complete);
 
@@ -581,12 +556,19 @@ mod tests {
         }
     }
 
+    fn whole(root: UiaNode) -> UiaTreeRead {
+        UiaTreeRead {
+            root,
+            truncation: TruncationReasons::empty(),
+        }
+    }
+
     #[test]
     fn renders_display_local_coords_redacts_passwords_and_preserves_stable_numbers() {
         let mut numbers = ElementNumbers::default();
         let tree = sample_tree();
         let snap1 =
-            render_uia_snapshot(&tree, (2560, 1440), Scope::default(), &mut numbers).unwrap();
+            render_uia_read(&whole(tree), (2560, 1440), Scope::default(), &mut numbers).unwrap();
         assert_eq!(snap1.elements.len(), 4);
         assert_eq!(snap1.completeness, Completeness::Complete);
         assert!(!snap1.depth_limited);
@@ -620,7 +602,7 @@ mod tests {
         });
 
         let snap2 =
-            render_uia_snapshot(&tree2, (2560, 1440), Scope::default(), &mut numbers).unwrap();
+            render_uia_read(&whole(tree2), (2560, 1440), Scope::default(), &mut numbers).unwrap();
         assert!(numbers.get(1).is_none(), "vanished element must retire");
         assert_eq!(numbers.get(2).unwrap().name, "Editor");
         assert_eq!(numbers.get(4).unwrap().name, "Cancel");
@@ -630,8 +612,8 @@ mod tests {
     #[test]
     fn depth_limit_and_subtree_root_work_via_model_tree_walk() {
         let mut numbers = ElementNumbers::default();
-        let tree = sample_tree();
-        let shallow = render_uia_snapshot(
+        let tree = whole(sample_tree());
+        let shallow = render_uia_read(
             &tree,
             (2560, 1440),
             Scope {
@@ -646,7 +628,7 @@ mod tests {
         assert!(shallow.tree.contains("3 children not read"));
 
         // Reading subtree rooted at an unknown index fails closed.
-        let err = render_uia_snapshot(
+        let err = render_uia_read(
             &tree,
             (2560, 1440),
             Scope {
@@ -664,7 +646,7 @@ mod tests {
         let mut numbers = ElementNumbers::default();
         let full = sample_tree();
         let snap1 =
-            render_uia_snapshot(&full, (2560, 1440), Scope::default(), &mut numbers).unwrap();
+            render_uia_read(&whole(full), (2560, 1440), Scope::default(), &mut numbers).unwrap();
         assert_eq!(snap1.completeness, Completeness::Complete);
         assert!(numbers.get(1).is_some());
 

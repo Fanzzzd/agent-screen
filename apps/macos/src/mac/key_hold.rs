@@ -13,6 +13,7 @@
 //! it is, and ends `BACKSTOP` after the user's first input at the latest.
 
 use crate::model::WindowTarget;
+use crate::try_once::{InFlight, Report, TryOnce};
 use agent_screen_model::hold_takeover::{
     self, BACKSTOP, CARRIED_END_AFTER, Carried, Current, Replay, Start, yielding_destination,
 };
@@ -26,7 +27,6 @@ use objc2_core_graphics::{
 };
 use parking_lot::Mutex;
 use std::ptr::NonNull;
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{Duration, Instant};
 
@@ -122,7 +122,8 @@ struct Tap(CFRetained<CFMachPort>);
 unsafe impl Send for Tap {}
 // SAFETY: see `Send`; the port is only enabled, disabled or queried through thread-safe CoreGraphics calls.
 unsafe impl Sync for Tap {}
-static TAP: OnceLock<Option<Tap>> = OnceLock::new();
+static TAP: TryOnce<Tap> = TryOnce::new();
+static INSTALLING: InFlight<Tap> = InFlight::new();
 
 /// What a hold holds (`Hold::status`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -256,7 +257,7 @@ fn begin(
     limit: Option<Duration>,
 ) -> Option<Hold> {
     let yielding = user.is_none();
-    let tap = TAP.get_or_init(install).as_ref()?;
+    let tap = TAP.get_or_try(install)?;
     let id = NEXT.fetch_add(1, Ordering::Relaxed);
     {
         let mut state = STATE.lock();
@@ -378,7 +379,7 @@ pub(crate) fn finish(id: u64, why: End) -> bool {
                 hold.release(why);
                 *state = State::Idle;
                 super::activation_hold::set_slot(super::activation_hold::Slot::KeyHold, false);
-                if let Some(Some(tap)) = TAP.get() {
+                if let Some(tap) = TAP.get() {
                     CGEvent::tap_enable(&tap.0, false);
                 }
                 return true;
@@ -446,7 +447,7 @@ pub(crate) fn finish(id: u64, why: End) -> bool {
     if !drain {
         super::activation_hold::set_slot(super::activation_hold::Slot::KeyHold, false);
     }
-    if !drain && let Some(Some(tap)) = TAP.get() {
+    if !drain && let Some(tap) = TAP.get() {
         CGEvent::tap_enable(&tap.0, false);
     }
     drop(state);
@@ -529,7 +530,7 @@ fn end_drain() {
     if matches!(*state, State::Draining { until, .. } if Instant::now() >= until) {
         *state = State::Idle;
         super::activation_hold::set_slot(super::activation_hold::Slot::KeyHold, false);
-        if let Some(Some(tap)) = TAP.get() {
+        if let Some(tap) = TAP.get() {
             CGEvent::tap_enable(&tap.0, false);
         }
     }
@@ -553,44 +554,42 @@ fn install() -> Option<Tap> {
     ]
     .iter()
     .fold(0_u64, |mask, kind| mask | (1_u64 << kind.0));
-    let (ready, made) = std::sync::mpsc::channel();
-    let spawned = std::thread::Builder::new()
-        .name("key-hold".into())
-        .spawn(move || {
-            // SAFETY: `seen` has the callback signature `CGEventTapCallBack` wants and only reads the event it is
-            // handed. The user-info pointer is null because `seen` ignores it.
-            let tap = unsafe {
-                CGEvent::tap_create(
-                    CGEventTapLocation::HIDEventTap,
-                    CGEventTapPlacement::HeadInsertEventTap,
-                    CGEventTapOptions::Default,
-                    mask,
-                    Some(seen),
-                    std::ptr::null_mut(),
-                )
-            };
-            let Some(tap) = tap else {
-                // The installer stops waiting after a second; then nobody needs this.
-                ready.send(None).ok();
-                return;
-            };
-            let (Some(source), Some(run_loop)) = (
-                CFMachPort::new_run_loop_source(None, Some(&tap), 0),
-                CFRunLoop::current(),
-            ) else {
-                ready.send(None).ok();
-                return;
-            };
-            // SAFETY: `kCFRunLoopDefaultMode` is a process-lifetime CoreFoundation constant, only read here.
-            run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
-            CGEvent::tap_enable(&tap, false);
-            ready.send(Some(Tap(tap))).ok();
-            CFRunLoop::run();
-        });
-    if spawned.is_err() {
-        return None;
-    }
-    let tap = made.recv_timeout(Duration::from_secs(1)).ok().flatten();
+    let start = move |ready: Report<Tap>| {
+        std::thread::Builder::new()
+            .name("key-hold".into())
+            .spawn(move || {
+                // SAFETY: `seen` has the callback signature `CGEventTapCallBack` wants and only reads the event it is
+                // handed. The user-info pointer is null because `seen` ignores it.
+                let tap = unsafe {
+                    CGEvent::tap_create(
+                        CGEventTapLocation::HIDEventTap,
+                        CGEventTapPlacement::HeadInsertEventTap,
+                        CGEventTapOptions::Default,
+                        mask,
+                        Some(seen),
+                        std::ptr::null_mut(),
+                    )
+                };
+                let Some(tap) = tap else {
+                    ready.made(None);
+                    return;
+                };
+                let (Some(source), Some(run_loop)) = (
+                    CFMachPort::new_run_loop_source(None, Some(&tap), 0),
+                    CFRunLoop::current(),
+                ) else {
+                    ready.made(None);
+                    return;
+                };
+                // SAFETY: `kCFRunLoopDefaultMode` is a process-lifetime CoreFoundation constant, only read here.
+                run_loop.add_source(Some(&source), unsafe { kCFRunLoopDefaultMode });
+                CGEvent::tap_enable(&tap, false);
+                ready.made(Some(Tap(tap)));
+                CFRunLoop::run();
+            })
+            .is_ok()
+    };
+    let tap = INSTALLING.get(Duration::from_secs(1), start);
     if tap.is_none() {
         tracing::warn!("key hold: no tap; keys typed during a launch go as they are");
     }
@@ -609,7 +608,7 @@ unsafe extern "C-unwind" fn seen(
         CGEventType::TapDisabledByTimeout | CGEventType::TapDisabledByUserInput
     ) {
         let holding = !matches!(*STATE.lock(), State::Idle);
-        if holding && let Some(Some(tap)) = TAP.get() {
+        if holding && let Some(tap) = TAP.get() {
             CGEvent::tap_enable(&tap.0, true);
         }
         return event.as_ptr();

@@ -2,6 +2,7 @@ use super::{DisplayId, Rect, WindowId};
 use crate::access::Authority;
 #[cfg(not(test))]
 use crate::prelude::*;
+use serde::{Deserialize, Serialize};
 
 /// A display's role in window ownership. A test stage may supply the User
 /// role without changing the hardware's identity or the placement rules.
@@ -96,7 +97,8 @@ impl Origin {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Disposition {
     Keep,
     Close,

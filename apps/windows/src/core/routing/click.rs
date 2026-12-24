@@ -1,7 +1,6 @@
 use super::{
-    CdpAction, CoreError, InputRoute, ManagedDisplay, MouseButton, Sent, Tiers, WindowInfo,
-    WindowsCore, cdp_modifiers_mask, delivered, display_point_to_screen, modifier_vks_key,
-    parse_modifiers, screen_to_window_local_f64,
+    CoreError, InputRoute, ManagedDisplay, MouseButton, Sent, WindowInfo, WindowsCore, delivered,
+    display_point_to_screen, modifier_vks_key, parse_modifiers, send_routed,
 };
 use crate::core::elements;
 impl WindowsCore {
@@ -39,22 +38,9 @@ impl WindowsCore {
             None => Ok(self.outgoing(managed.display_id, what, Some(target.hwnd))),
         };
         let count = count.max(1);
-        let (local_x, local_y) = screen_to_window_local_f64(&target, screen_x, screen_y);
-        let route = self.send_routed(
-            &target,
-            Tiers {
-                cdp: true,
-                real_input,
-                foreground: !modifier_vks.is_empty(),
-            },
-            &CdpAction::Click {
-                x: local_x,
-                y: local_y,
-                button,
-                count,
-                modifiers: cdp_modifiers_mask(modifiers),
-            },
-            || going().map(Some),
+        let route = send_routed(
+            real_input || !modifier_vks.is_empty(),
+            going,
             || {
                 self.backend
                     .post_click_screen(target.hwnd, screen_x, screen_y, button, count)

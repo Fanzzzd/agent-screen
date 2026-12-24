@@ -263,17 +263,6 @@ impl WindowsCore {
         qs.queue.approval() != before
     }
 
-    /// Decline all currently waiting Input Queue requests matching `approval`.
-    pub fn decline_input_queue(&self, approval: u64) -> bool {
-        let reviewed_ids: Vec<u64> = {
-            let mut qs = self.queue_state.lock();
-            let now = qs.now_ms();
-            reconcile_queue(&mut qs, now);
-            qs.queue.waiting().map(|r| r.id).collect()
-        };
-        self.decline_input_queue_reviewed(approval, &reviewed_ids)
-    }
-
     /// Stop Autonomy Mode (resets to Ask, revokes active/open loans, and persists
     /// sealed state). On persistence failure, retires the stored seal domain so a
     /// permissive setting cannot reload after restart, and returns an error.

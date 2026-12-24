@@ -579,7 +579,8 @@ mod end_display_transaction_tests {
         // 3. After parking in place as Transit Display, repeat end_display from s1 joins `(7, lt1)`.
         let cand = displays.transit_candidate(7, &[w]).unwrap();
         assert!(displays.park_in_transit(&cand, &[w], 10));
-        txs.confirm_all_parked_in_transit(7, lt1, &[w], 7).unwrap();
+        txs.update(7, lt1, |tx| tx.confirm_all_parked_in_transit(&[w], 7))
+            .unwrap();
         assert!(matches!(
             classify_end_request(&displays, &txs, &sessions, 1, 7, Some("s1"), |_| false),
             EndRequestPlan::JoinTransaction { lifetime } if lifetime == lt1
@@ -664,18 +665,17 @@ mod end_display_transaction_tests {
                 ),
             ],
         );
-        // While all are returning, compat `windows` contains only review window 10.
-        let early = end_transaction_reply(&tx, None);
+        let early = end_transaction_reply(&tx);
         assert_eq!(early["state"], json!("returning"));
         assert_eq!(early["returned"], json!([]));
         assert_eq!(early["returning"], json!([20, 21, 22, 23]));
-        assert_eq!(early["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(early["review"].as_array().unwrap().len(), 1);
 
         tx.confirm_returned(20).unwrap();
         tx.confirm_transit(21, 9).unwrap();
         tx.fail(22, "window stayed on display").unwrap();
         // Window 23 still returning -> overall state stays `returning`.
-        let mid = end_transaction_reply(&tx, None);
+        let mid = end_transaction_reply(&tx);
         assert_eq!(mid["state"], json!("returning"));
         assert_eq!(mid["returned"], json!([20]));
         assert_eq!(mid["transit"], json!([21]));
@@ -686,18 +686,10 @@ mod end_display_transaction_tests {
             mid["failed"][0]["reason"],
             json!("window stayed on display")
         );
-        // Compat `windows` includes review window 10 + confirmed-returned 20 ONLY.
-        let compat_ids: Vec<u64> = mid["windows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|w| w["windowId"].as_u64())
-            .collect();
-        assert_eq!(compat_ids, vec![10, 20]);
 
         tx.confirm_returned(23).unwrap();
         assert_eq!(tx.state(), EndDisplayState::Failed);
-        let final_reply = end_transaction_reply(&tx, None);
+        let final_reply = end_transaction_reply(&tx);
         assert_eq!(final_reply["state"], json!("failed"));
         assert_eq!(final_reply["returned"], json!([20, 23]));
         assert_eq!(final_reply["returning"], json!([]));

@@ -105,9 +105,9 @@ fn model_key(vk: u16) -> Option<keychord::KeyChord> {
 const VK_BACK: u16 = 0x08;
 const VK_TAB: u16 = 0x09;
 const VK_RETURN: u16 = 0x0D;
-const VK_SHIFT: u16 = 0x10;
-const VK_CONTROL: u16 = 0x11;
-const VK_MENU: u16 = 0x12;
+pub(crate) const VK_SHIFT: u16 = 0x10;
+pub(crate) const VK_CONTROL: u16 = 0x11;
+pub(crate) const VK_MENU: u16 = 0x12;
 const VK_ESCAPE: u16 = 0x1B;
 const VK_SPACE: u16 = 0x20;
 const VK_PRIOR: u16 = 0x21;
@@ -120,7 +120,7 @@ const VK_RIGHT: u16 = 0x27;
 const VK_DOWN: u16 = 0x28;
 const VK_INSERT: u16 = 0x2D;
 const VK_DELETE: u16 = 0x2E;
-const VK_LWIN: u16 = 0x5B;
+pub(crate) const VK_LWIN: u16 = 0x5B;
 const VK_RWIN: u16 = 0x5C;
 const VK_APPS: u16 = 0x5D;
 const VK_DIVIDE: u16 = 0x6F;
@@ -192,8 +192,9 @@ pub fn parse_key_chord(spec: &str) -> Result<KeyChord, String> {
     Ok(KeyChord { modifiers, key })
 }
 
-fn parse_modifier_vk(token: &str) -> Option<u16> {
-    match token.to_ascii_lowercase().as_str() {
+/// The key code of a modifier as agents name it.
+pub fn parse_modifier_vk(token: &str) -> Option<u16> {
+    match token.trim().to_ascii_lowercase().as_str() {
         "ctrl" | "control" | "lctrl" => Some(VK_CONTROL),
         "rctrl" | "rcontrol" => Some(VK_RCONTROL),
         "alt" | "option" | "lalt" => Some(VK_MENU),
@@ -301,25 +302,6 @@ pub fn pack_point_lparam(x: i32, y: i32) -> isize {
 
 fn clamp_i16(v: i32) -> i16 {
     i16::try_from(v.clamp(i32::from(i16::MIN), i32::from(i16::MAX))).unwrap_or(0)
-}
-
-/// Convert a display-local coordinate `(dx, dy)` on `display` into a client-relative
-/// coordinate inside `window` (returns `None` if the point lies outside `window`).
-pub fn display_point_to_window_local(
-    display: ScreenRect,
-    window: ScreenRect,
-    dx: i32,
-    dy: i32,
-) -> Option<(i32, i32)> {
-    let screen_x = display.x.saturating_add(dx);
-    let screen_y = display.y.saturating_add(dy);
-    if !window.contains_point(screen_x, screen_y) {
-        return None;
-    }
-    Some((
-        screen_x.saturating_sub(window.x),
-        screen_y.saturating_sub(window.y),
-    ))
 }
 
 #[derive(Debug, Error)]
@@ -520,17 +502,6 @@ mod tests {
         let x = i16::from_ne_bytes(u16::try_from(neg & 0xFFFF).unwrap().to_ne_bytes());
         let y = i16::from_ne_bytes(u16::try_from((neg >> 16) & 0xFFFF).unwrap().to_ne_bytes());
         assert_eq!((x, y), (-5, -10));
-    }
-
-    #[test]
-    fn display_point_maps_into_window_local_coordinates() {
-        let display = ScreenRect::new(1920, 0, 1440, 900);
-        let window = ScreenRect::new(2020, 100, 800, 600);
-        assert_eq!(
-            display_point_to_window_local(display, window, 150, 140),
-            Some((50, 40))
-        );
-        assert_eq!(display_point_to_window_local(display, window, 50, 50), None);
     }
 
     #[test]

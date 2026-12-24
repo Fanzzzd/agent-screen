@@ -1,16 +1,10 @@
 use super::WindowsCore;
-use super::routing::{InputRoute, choose_input_route};
 use super::semantic_mock::SemanticMockBackend;
 use super::tests::{create_default_display, to_params};
-use crate::win::cdp::websocket_accept;
 use agent_screen_mcp::protocol::{
-    ClickRequest, DisplayOnlyRequest, DragRequest, ElementActionRequest, KeyRequest,
-    MouseButtonRequest, MoveRequest, ScrollRequest, TypeRequest, WindowStateRequest,
+    DisplayOnlyRequest, DragRequest, ElementActionRequest, KeyRequest, MouseButtonRequest,
+    MoveRequest, ScrollRequest, WindowStateRequest,
 };
-use serde_json::{Value, json};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::net::TcpListener;
-use std::thread;
 use std::time::Duration;
 
 fn element_action_req(display_id: i64, element: i64, action: &str) -> ElementActionRequest {
@@ -26,20 +20,6 @@ fn element_action_req(display_id: i64, element: i64, action: &str) -> ElementAct
         purpose: None,
         expect_seconds: None,
     }
-}
-
-#[test]
-fn choose_input_route_enforces_four_tier_precedence() {
-    assert_eq!(choose_input_route(true, false, false), InputRoute::Cdp);
-    assert_eq!(
-        choose_input_route(false, false, false),
-        InputRoute::PostMessage
-    );
-    assert_eq!(
-        choose_input_route(false, false, true),
-        InputRoute::SendInput
-    );
-    assert_eq!(choose_input_route(true, true, false), InputRoute::SendInput);
 }
 
 #[test]
@@ -214,7 +194,7 @@ fn extended_post_message_gestures_and_cursor_position_tracking_work() {
         .unwrap();
     assert_eq!(mv["route"], "post_message");
 
-    // Modified move without CDP is rejected rather than silently dropping modifiers.
+    // Modified move is rejected rather than silently dropping modifiers.
     let mv_mod_err = core
         .dispatch(
             2,
@@ -293,161 +273,16 @@ fn extended_post_message_gestures_and_cursor_position_tracking_work() {
     assert_eq!(st.post_drags.len(), 1);
 }
 
-fn spawn_single_click_cdp_server(
-    listener: TcpListener,
-    port: u16,
-) -> thread::JoinHandle<Vec<String>> {
-    thread::spawn(move || {
-        {
-            let (mut http, _) = listener.accept().unwrap();
-            let mut r = BufReader::new(http.try_clone().unwrap());
-            loop {
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
-                    break;
-                }
-            }
-            let body = serde_json::to_string(&json!([{
-                "id": "tab-1",
-                "type": "page",
-                "title": "Sample App",
-                "url": "http://localhost/",
-                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/tab-1")
-            }]))
-            .unwrap();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            http.write_all(resp.as_bytes()).unwrap();
-            http.flush().unwrap();
-        }
-        let (ws, _) = listener.accept().unwrap();
-        let mut w = ws.try_clone().unwrap();
-        let mut r = BufReader::new(ws);
-        let mut key = String::new();
-        loop {
-            let mut line = String::new();
-            r.read_line(&mut line).unwrap();
-            if line.trim().is_empty() {
-                break;
-            }
-            if let Some((k, v)) = line.trim().split_once(':')
-                && k.trim().eq_ignore_ascii_case("sec-websocket-key")
-            {
-                key = v.trim().to_string();
-            }
-        }
-        let accept = websocket_accept(&key);
-        let upgrade = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        w.write_all(upgrade.as_bytes()).unwrap();
-        w.flush().unwrap();
-
-        let mut methods = Vec::new();
-        for _ in 0..3 {
-            let mut hdr = [0u8; 2];
-            r.read_exact(&mut hdr).unwrap();
-            let mut len = usize::from(hdr[1] & 0x7F);
-            if len == 126 {
-                let mut ext = [0u8; 2];
-                r.read_exact(&mut ext).unwrap();
-                len = usize::from(u16::from_be_bytes(ext));
-            }
-            let mut mask = [0u8; 4];
-            r.read_exact(&mut mask).unwrap();
-            let mut data = vec![0u8; len];
-            r.read_exact(&mut data).unwrap();
-            for (i, b) in data.iter_mut().enumerate() {
-                *b ^= mask[i & 3];
-            }
-            let msg: Value = serde_json::from_slice(&data).unwrap();
-            methods.push(msg["method"].as_str().unwrap().to_string());
-            let reply = format!(r#"{{"id":{},"result":{{}}}}"#, msg["id"].as_u64().unwrap());
-            let bytes = reply.as_bytes();
-            let mut frame = vec![0x81, u8::try_from(bytes.len()).unwrap()];
-            frame.extend_from_slice(bytes);
-            w.write_all(&frame).unwrap();
-            w.flush().unwrap();
-        }
-        methods
-    })
-}
-
 #[test]
-fn loopback_cdp_tier_routes_click_and_falls_back_safely_on_disconnect() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = spawn_single_click_cdp_server(listener, port);
-
+fn modified_scroll_waits_for_a_loan_and_posts_nothing() {
     let backend = SemanticMockBackend::with_primary_and_window();
     let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
-    let display_id = create_default_display(&core, 4, "cdp-s")["displayId"]
+    let display_id = create_default_display(&core, 4, "mod-scroll")["displayId"]
         .as_i64()
         .unwrap();
-    core.register_cdp_window_port(9001, port).unwrap();
 
-    // First click hits real loopback CDP server!
-    let cdp_click = core
-        .dispatch(
-            4,
-            "click",
-            &to_params(&ClickRequest {
-                display_id,
-                x: 120.0,
-                y: 120.0,
-                button: "left".into(),
-                count: 1,
-                modifiers: vec![],
-                real_input: false,
-                purpose: None,
-                expect_seconds: None,
-            }),
-        )
-        .unwrap();
-    assert_eq!(cdp_click["route"], "cdp");
-    assert!(backend.state.lock().post_clicks.is_empty());
-
-    let methods = server.join().unwrap();
-    assert_eq!(methods.len(), 3);
-
-    // Server closed -> unmodified type/key fall back to PostMessage; modified scroll falls
-    // back to guarded SendInput (input_pending in Ask mode), never dropping modifiers.
-    let fb_type = core
-        .dispatch(
-            4,
-            "type",
-            &to_params(&TypeRequest {
-                display_id,
-                text: "fallback".into(),
-                via_input_method: false,
-                input_source: None,
-                purpose: None,
-                expect_seconds: None,
-            }),
-        )
-        .unwrap();
-    assert_eq!(fb_type["route"], "post_message");
-
-    let fb_key = core
-        .dispatch(
-            4,
-            "key",
-            &to_params(&KeyRequest {
-                display_id,
-                keys: "Return".into(),
-                via_input_method: false,
-                input_source: None,
-                purpose: None,
-                expect_seconds: None,
-            }),
-        )
-        .unwrap();
-    assert_eq!(fb_key["route"], "post_message");
-
-    let fb_mod_scroll = core
-        .dispatch(
+    let scroll_with = |modifier: &str| {
+        core.dispatch(
             4,
             "scroll",
             &to_params(&ScrollRequest {
@@ -456,16 +291,16 @@ fn loopback_cdp_tier_routes_click_and_falls_back_safely_on_disconnect() {
                 y: 120.0,
                 delta_x: 0.0,
                 delta_y: 2.0,
-                modifiers: vec!["ctrl".into()],
+                modifiers: vec![modifier.into()],
                 purpose: None,
                 expect_seconds: None,
             }),
         )
-        .unwrap_err();
-    assert_eq!(fb_mod_scroll.code, "input_pending");
+        .unwrap_err()
+    };
+    assert_eq!(scroll_with("altgr").code, "invalid");
+    assert_eq!(scroll_with("ctrl").code, "input_pending");
     assert!(backend.state.lock().post_scrolls.is_empty());
-    assert_eq!(backend.state.lock().post_texts.len(), 1);
-    assert_eq!(backend.state.lock().post_keys.len(), 1);
 }
 
 #[test]
@@ -534,96 +369,6 @@ fn protected_app_blocks_semantic_uia_even_with_real_input_and_rejects_split_send
         )
         .unwrap_err();
     assert_eq!(split_err.code, "invalid");
-}
-
-#[test]
-fn cdp_in_flight_failure_does_not_fallback_to_post_message() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = thread::spawn(move || {
-        // 1. Serve /json/list with matching target.
-        {
-            let (mut http, _) = listener.accept().unwrap();
-            let mut r = BufReader::new(http.try_clone().unwrap());
-            loop {
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
-                    break;
-                }
-            }
-            let body = serde_json::to_string(&json!([{
-                "id": "tab-1",
-                "type": "page",
-                "title": "Sample App",
-                "url": "http://localhost/",
-                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/tab-1")
-            }]))
-            .unwrap();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            http.write_all(resp.as_bytes()).unwrap();
-            http.flush().unwrap();
-        }
-        // 2. Complete WS handshake, read one command frame, then drop connection mid-flight.
-        let (ws, _) = listener.accept().unwrap();
-        let mut w = ws.try_clone().unwrap();
-        let mut r = BufReader::new(ws);
-        let mut key = String::new();
-        loop {
-            let mut line = String::new();
-            r.read_line(&mut line).unwrap();
-            if line.trim().is_empty() {
-                break;
-            }
-            if let Some((k, v)) = line.trim().split_once(':')
-                && k.trim().eq_ignore_ascii_case("sec-websocket-key")
-            {
-                key = v.trim().to_string();
-            }
-        }
-        let accept = websocket_accept(&key);
-        let upgrade = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        w.write_all(upgrade.as_bytes()).unwrap();
-        w.flush().unwrap();
-        let mut hdr = [0u8; 2];
-        r.read_exact(&mut hdr).ok();
-        // Drop immediately without sending response -> post-dispatch I/O error!
-    });
-
-    let backend = SemanticMockBackend::with_primary_and_window();
-    let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
-    let display_id = create_default_display(&core, 7, "cdp-drop")["displayId"]
-        .as_i64()
-        .unwrap();
-    core.register_cdp_window_port(9001, port).unwrap();
-
-    let err = core
-        .dispatch(
-            7,
-            "click",
-            &to_params(&ClickRequest {
-                display_id,
-                x: 120.0,
-                y: 120.0,
-                button: "left".into(),
-                count: 1,
-                modifiers: vec![],
-                real_input: false,
-                purpose: None,
-                expect_seconds: None,
-            }),
-        )
-        .unwrap_err();
-    assert_eq!(err.code, "failed");
-    assert!(
-        backend.state.lock().post_clicks.is_empty(),
-        "mid-flight CDP failure must NOT fall back to PostMessage"
-    );
-    server.join().unwrap();
 }
 
 fn stale_reuse(change_title: bool) {

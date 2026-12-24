@@ -25,11 +25,11 @@ fn state_tags_round_trip_and_terminal_flags_hold() {
         (EndDisplayState::Review, "review", true),
     ];
     for (state, tag, terminal) in all {
-        assert_eq!(state.as_str(), tag);
-        assert_eq!(EndDisplayState::from_tag(tag), Some(state));
+        let wire = serde_json::json!(tag);
+        assert_eq!(serde_json::json!(state), wire);
+        assert_eq!(serde_json::from_value(wire).ok(), Some(state));
         assert_eq!(state.is_terminal(), terminal);
     }
-    assert_eq!(EndDisplayState::from_tag("unknown"), None);
 }
 
 #[test]
@@ -387,8 +387,10 @@ fn registry_enforces_idempotency_session_isolation_and_spare_reuse_invalidation(
     assert!(reg.idempotent_for_display(7, None, false).is_none());
     assert!(reg.idempotent_for_display(7, Some("s1"), true).is_none());
 
-    reg.confirm_all_parked_in_transit(7, 1, &[target(10, 100)], 7)
-        .unwrap();
+    reg.update(7, 1, |tx| {
+        tx.confirm_all_parked_in_transit(&[target(10, 100)], 7)
+    })
+    .unwrap();
     assert!(!reg.is_returning(7, 1));
     let parked = reg.idempotent_for_display(7, Some("s1"), true).unwrap();
     assert_eq!(parked.state(), EndDisplayState::Transit);
@@ -469,7 +471,8 @@ fn registry_never_evicts_active_returning_transactions_even_past_keep_cap() {
     // Settling all active transactions transitions them into the bounded settled cap.
     for lt in 1..=total_active {
         let display = u32::try_from(lt).unwrap();
-        reg.confirm_returned(display, lt, u32::try_from(1000 + lt).unwrap())
+        let window = u32::try_from(1000 + lt).unwrap();
+        reg.update(display, lt, |tx| tx.confirm_returned(window))
             .unwrap();
     }
     assert_eq!(reg.active_len(), 0);

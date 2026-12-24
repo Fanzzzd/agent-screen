@@ -2,7 +2,7 @@
 //! when its future is dropped before the move ended. That happens when a task
 //! is cancelled and when another future it runs beside panics.
 
-use super::transaction::log_transition;
+use super::transaction::transition;
 use super::{Core, ReturnCtx};
 use crate::core::DisplayHandle;
 use crate::model::{DisplayId, Displays, GivenBack, WindowId, WindowTarget};
@@ -196,16 +196,16 @@ impl<H> Ledger<'_, H> {
         if !waits_for(self.end_transactions, key) {
             return;
         }
-        let (op, settled) = if left {
-            let returned = self.end_transactions.confirm_returned(id, lifetime, window);
-            ("confirm_returned", returned)
+        let end = (id, lifetime);
+        if left {
+            transition(self.end_transactions, end, "confirm_returned", |tx| {
+                tx.confirm_returned(window)
+            });
         } else {
-            let failed = self
-                .end_transactions
-                .fail(id, lifetime, window, INTERRUPTED);
-            ("fail", failed)
-        };
-        log_transition(id, lifetime, op, settled);
+            transition(self.end_transactions, end, "fail", |tx| {
+                tx.fail(window, INTERRUPTED)
+            });
+        }
     }
 
     /// A move of `window` that is under way, off whichever display.

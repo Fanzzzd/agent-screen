@@ -548,8 +548,12 @@ fn a_window_request_times_out_or_gives_way_on_its_own() {
     let (first, mut old) = d.request_window(7, window(9), None).unwrap();
     let (second, mut new) = d.request_window(7, window(10), None).unwrap();
     assert_eq!(old.try_recv(), Ok(Some(Resolution::Replaced)));
-    assert!(!d.time_out_window(7, first), "the old one ended already");
-    assert!(d.time_out_window(7, second));
+    let lifetime = d.get(7).unwrap().lifetime;
+    assert!(
+        !d.time_out_window_in_lifetime(7, lifetime, first),
+        "the old one ended already"
+    );
+    assert!(d.time_out_window_in_lifetime(7, lifetime, second));
     assert_eq!(new.try_recv(), Ok(Some(Resolution::TimedOut)));
     assert!(d.get(7).unwrap().requests.window().is_none());
 }

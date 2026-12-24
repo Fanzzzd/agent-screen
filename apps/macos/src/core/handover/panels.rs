@@ -3,7 +3,7 @@
 //! its own, or an agent's one: it becomes a Handover here, so its return
 //! and its failure show in the `end_display` result like its app's.
 
-use super::transaction::{EndWaiters, log_transition};
+use super::transaction::{EndWaiters, transition};
 use super::{Core, ReturnCtx, TargetStep};
 use crate::mac::windows;
 use crate::model::{DisplayId, Displays, EndReason, Home, Origin, Record, WindowId, WindowTarget};
@@ -257,12 +257,10 @@ pub(crate) fn claim_panels_in<H>(
         let Some(hosts) = hosts else {
             if !tracked {
                 let review = as_found(displays, end_transactions).review;
-                log_transition(
-                    id,
-                    lifetime,
-                    "add_review",
-                    end_transactions.add_review(id, lifetime, review),
-                );
+                transition(end_transactions, (id, lifetime), "add_review", |tx| {
+                    tx.add_review(review);
+                    Ok(())
+                });
             }
             continue;
         };
@@ -280,23 +278,18 @@ pub(crate) fn claim_panels_in<H>(
             record.home.clone_from(&home);
         }
         displays.claim_on(id, panel.target, Origin::HandedOver, home);
-        log_transition(
-            id,
-            lifetime,
+        transition(
+            end_transactions,
+            (id, lifetime),
             "track_deferred_handover",
-            end_transactions.track_deferred_handover(
-                id,
-                lifetime,
-                panel.target,
-                Some(panel.app.clone()),
-            ),
+            |tx| {
+                tx.track_deferred_handover(panel.target, Some(panel.app.clone()));
+                Ok(())
+            },
         );
-        log_transition(
-            id,
-            lifetime,
-            "begin_returning",
-            end_transactions.begin_returning(id, lifetime, window),
-        );
+        transition(end_transactions, (id, lifetime), "begin_returning", |tx| {
+            tx.begin_returning(window)
+        });
         claimed.push(panel.target);
     }
     hosted_panel::return_order(targets, &claimed)
@@ -327,12 +320,9 @@ pub(crate) fn release_panel_in<H>(
     let before = claimed
         .unwrap_or_else(|| Unclaimed::of(displays, end_transactions, (id, lifetime), target, None));
     displays.restore_record_on_if(id, window, None, before.record);
-    log_transition(
-        id,
-        lifetime,
-        "release",
-        end_transactions.release(id, lifetime, before.review),
-    );
+    transition(end_transactions, (id, lifetime), "release", |tx| {
+        tx.release(before.review)
+    });
     true
 }
 

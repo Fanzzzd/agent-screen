@@ -93,6 +93,10 @@ A pull request that changes `apps/{macos,linux,windows}/{src/ui,assets}`, `apps/
 
 The PR evidence workflow checks the description. Screenshots count only when GitHub hosts them, and Before and After must be different images. A table or line inside an HTML comment or a code block doesn't count. Editing the description runs the check again.
 
+### Growth
+
+A pull request that adds over 1,000 net source lines, tests included, says why on a line of its description, at least 40 characters: `Growth: <which existing path you considered, and why it can't carry this>`. Extending a path or replacing it in the same pull request keeps the count down. `.github/scripts/check-pr-growth.sh` checks it.
+
 ## Changesets
 
 A change users will notice comes with a changeset: a file `.changeset/<slug>.md` that names the change type and says, for users, what they saw before and what happens now.

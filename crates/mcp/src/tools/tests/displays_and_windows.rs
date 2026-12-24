@@ -1,41 +1,11 @@
 use super::args;
-use crate::control::Object;
 use crate::tools::args::decode;
-use crate::tools::displays::{end_output, end_reply_output};
+use crate::tools::displays::end_reply_output;
 use crate::tools::windows::{
     access_output, disposition_output, launch_output, place_output, window_access_params,
 };
 use crate::tools::{definitions, read_only};
 use serde_json::{Value, json};
-
-#[test]
-fn end_output_says_what_waits_for_review_and_what_went_back() {
-    let list = |windows: Value| -> Object {
-        json!({ "windows": windows, "scale": 1.0 })
-            .as_object()
-            .unwrap()
-            .clone()
-    };
-    let out = end_output(&list(json!([
-        { "windowId": 1, "app": "Safari", "origin": "launched", "disposition": "keep" },
-        { "windowId": 2, "app": "TextEdit", "origin": "placed", "disposition": null },
-        { "windowId": 3, "app": "Notes", "origin": "handedOver", "disposition": null },
-        { "windowId": 4, "app": "Safari", "origin": "launched", "offDisplay": true }
-    ])));
-    assert_eq!(out["returned"], json!([3]));
-    assert_eq!(out["review"].as_array().unwrap().len(), 2, "{out}");
-    assert_eq!(out["review"][0]["window_id"], 1);
-    let note = out["note"].as_str().unwrap();
-    assert!(note.contains("review its 2 windows"), "{note}");
-    assert!(note.contains("1 had no disposition"), "{note}");
-    assert!(note.contains("go back to them"), "{note}");
-    let empty = end_output(&list(json!([])));
-    assert_eq!(empty["review"], json!([]));
-    assert!(
-        empty["note"].as_str().unwrap().contains("closed"),
-        "{empty}"
-    );
-}
 
 #[test]
 fn hints_say_which_tools_reach_beyond_the_mac_and_which_only_read() {
@@ -157,7 +127,7 @@ fn place_output_reports_the_frame_and_what_the_app_refused() {
     // A plain place has no frame to compare.
     assert_eq!(
         place_output(
-            &Object::new(),
+            &serde_json::Map::new(),
             &[("x", None), ("y", None), ("width", None), ("height", None)]
         ),
         json!({ "placed": true })
@@ -607,7 +577,6 @@ fn end_reply_output_separates_user_display_from_virtual_review() {
         "ended": true,
         "displayKind": "user",
         "note": "Detached from the user's screen. No window was closed or moved.",
-        "windows": [{ "windowId": 99, "app": "1Password" }],
     })));
     assert_eq!(user["ended"], true);
     assert_eq!(user["display_kind"], "user");
@@ -618,7 +587,12 @@ fn end_reply_output_separates_user_display_from_virtual_review() {
     let virt = end_reply_output(&args(json!({
         "ended": true,
         "displayKind": "virtual",
-        "windows": [{ "windowId": 1, "app": "Safari", "origin": "launched", "disposition": "keep" }],
+        "state": "review",
+        "review": [{ "windowId": 1, "app": "Safari", "origin": "launched", "disposition": "keep" }],
+        "returning": [],
+        "returned": [],
+        "transit": [],
+        "failed": [],
     })));
     assert_eq!(virt["ended"], true);
     assert_eq!(virt["review"][0]["window_id"], 1);
@@ -635,7 +609,6 @@ fn end_reply_output_reports_explicit_transaction_states_without_premature_return
         "returned": [],
         "transit": [],
         "failed": [],
-        "windows": [],
     })));
     assert_eq!(returning["state"], "returning");
     assert_eq!(returning["returning"], json!([30]));
@@ -657,7 +630,6 @@ fn end_reply_output_reports_explicit_transaction_states_without_premature_return
         "transit": [30],
         "transitDisplayId": 7,
         "failed": [],
-        "windows": [],
     })));
     assert_eq!(transit["state"], "transit");
     assert_eq!(transit["transit"], json!([30]));
@@ -679,7 +651,6 @@ fn end_reply_output_reports_explicit_transaction_states_without_premature_return
         "returned": [20],
         "transit": [],
         "failed": [{ "windowId": 30, "app": "Notes", "reason": "window stayed on display" }],
-        "windows": [],
     })));
     assert_eq!(failed["state"], "failed");
     assert_eq!(failed["returned"], json!([20]));
@@ -705,7 +676,6 @@ fn end_reply_output_reports_explicit_transaction_states_without_premature_return
         "transit": [21],
         "transitDisplayId": 9,
         "failed": [],
-        "windows": [],
     })));
     assert_eq!(review["state"], "review");
     assert_eq!(review["returned"], json!([20]));
@@ -724,7 +694,6 @@ fn end_reply_output_reports_explicit_transaction_states_without_premature_return
         "returned": [20],
         "transit": [],
         "failed": [],
-        "windows": [],
     })));
     assert_eq!(returned["state"], "returned");
     assert_eq!(returned["returned"], json!([20]));

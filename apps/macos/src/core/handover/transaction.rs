@@ -1,22 +1,13 @@
 use super::Core;
 use super::in_flight::Moves;
 use crate::model::{Display, DisplayId, Displays, Origin, WindowId, WindowTarget};
-use agent_screen_model::end_transaction::{EndDisplayTransaction, EndTransactions, ReviewWindow};
+use agent_screen_model::end_transaction::{
+    EndDisplayTransaction, EndTransactions, ReviewWindow, TransitionError,
+};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(crate) type EndWaiters =
     FxHashMap<(DisplayId, u64), Vec<futures::channel::oneshot::Sender<()>>>;
-
-/// Pre-end legacy window payload captured before `Displays::end` so
-/// `end_display`'s compatibility `windows` array preserves `title`, `kind`,
-/// scaled bounds, `offDisplay`, and `offScreen` metadata for review windows
-/// and confirmed-returned handovers.
-#[derive(Clone, Debug)]
-pub(crate) struct CompatWindowEntry {
-    pub(crate) window_id: WindowId,
-    pub(crate) is_handover: bool,
-    pub(crate) json: serde_json::Value,
-}
 
 /// Pre-end window metadata captured by `end_display` before `Displays::end`
 /// transfers `d.started` onto a sibling live display.
@@ -24,7 +15,6 @@ pub(crate) struct CompatWindowEntry {
 pub(crate) struct EndSeed {
     pub(crate) review_windows: Vec<ReviewWindow>,
     pub(crate) handover_apps: FxHashMap<WindowId, String>,
-    pub(crate) compat_windows: Vec<CompatWindowEntry>,
 }
 
 /// Pure helper constructing the initial [`EndDisplayTransaction`] for an ended
@@ -258,12 +248,8 @@ impl Core {
         &mut self,
         id: DisplayId,
         moving: &[WindowId],
-        mut seed: Option<EndSeed>,
+        seed: Option<EndSeed>,
     ) {
-        let compat_windows = seed
-            .as_mut()
-            .map(|s| std::mem::take(&mut s.compat_windows))
-            .unwrap_or_default();
         let in_flight_returns = self
             .displays
             .get(id)
@@ -277,12 +263,6 @@ impl Core {
                 self.concurrent_end_return_waits.insert((id, lifetime, w));
             }
             self.end_transactions.begin(tx);
-            if !compat_windows.is_empty() {
-                self.end_compat_windows
-                    .insert((id, lifetime), compat_windows);
-            }
-            self.end_compat_windows
-                .retain(|&(d, lt), _| self.end_transactions.contains(d, lt));
             self.wake_if_end_transaction_settled(id, lifetime);
         }
     }
@@ -322,19 +302,20 @@ impl Core {
         lifetime: u64,
         target: WindowTarget,
     ) {
-        log_transition(
-            id,
-            lifetime,
+        transition(
+            &mut self.end_transactions,
+            (id, lifetime),
             "track_deferred_handover",
-            self.end_transactions
-                .track_deferred_handover(id, lifetime, target, None),
+            |tx| {
+                tx.track_deferred_handover(target, None);
+                Ok(())
+            },
         );
-        log_transition(
-            id,
-            lifetime,
+        transition(
+            &mut self.end_transactions,
+            (id, lifetime),
             "begin_returning",
-            self.end_transactions
-                .begin_returning(id, lifetime, target.window_id),
+            |tx| tx.begin_returning(target.window_id),
         );
     }
 
@@ -343,11 +324,11 @@ impl Core {
     pub(super) fn await_take_back(&mut self, id: DisplayId, lifetime: u64, window: WindowId) {
         self.concurrent_end_return_waits
             .insert((id, lifetime, window));
-        log_transition(
-            id,
-            lifetime,
+        transition(
+            &mut self.end_transactions,
+            (id, lifetime),
             "begin_returning",
-            self.end_transactions.begin_returning(id, lifetime, window),
+            |tx| tx.begin_returning(window),
         );
     }
 
@@ -365,19 +346,21 @@ impl Core {
             .filter(|r| r.origin == Origin::HandedOver)
             .map(|r| r.target)
         {
-            log_transition(
-                id,
-                lifetime,
+            transition(
+                &mut self.end_transactions,
+                (id, lifetime),
                 "track_deferred_handover",
-                self.end_transactions
-                    .track_deferred_handover(id, lifetime, target, None),
+                |tx| {
+                    tx.track_deferred_handover(target, None);
+                    Ok(())
+                },
             );
         } else {
-            log_transition(
-                id,
-                lifetime,
+            transition(
+                &mut self.end_transactions,
+                (id, lifetime),
                 "defer_for_turn",
-                self.end_transactions.defer_for_turn(id, lifetime, window),
+                |tx| tx.defer_for_turn(window),
             );
         }
     }
@@ -390,11 +373,11 @@ impl Core {
     ) {
         self.concurrent_end_return_waits
             .remove(&(id, lifetime, window));
-        log_transition(
-            id,
-            lifetime,
+        transition(
+            &mut self.end_transactions,
+            (id, lifetime),
             "confirm_returned",
-            self.end_transactions.confirm_returned(id, lifetime, window),
+            |tx| tx.confirm_returned(window),
         );
         self.wake_if_end_transaction_settled(id, lifetime);
     }
@@ -408,12 +391,11 @@ impl Core {
     ) {
         self.concurrent_end_return_waits
             .remove(&(id, lifetime, window));
-        log_transition(
-            id,
-            lifetime,
+        transition(
+            &mut self.end_transactions,
+            (id, lifetime),
             "confirm_transit",
-            self.end_transactions
-                .confirm_transit(id, lifetime, window, transit_display),
+            |tx| tx.confirm_transit(window, transit_display),
         );
         self.wake_if_end_transaction_settled(id, lifetime);
     }
@@ -428,12 +410,11 @@ impl Core {
             self.concurrent_end_return_waits
                 .remove(&(id, lifetime, t.window_id));
         }
-        log_transition(
-            id,
-            lifetime,
+        transition(
+            &mut self.end_transactions,
+            (id, lifetime),
             "confirm_all_parked_in_transit",
-            self.end_transactions
-                .confirm_all_parked_in_transit(id, lifetime, targets, id),
+            |tx| tx.confirm_all_parked_in_transit(targets, id),
         );
         self.wake_if_end_transaction_settled(id, lifetime);
     }
@@ -447,12 +428,9 @@ impl Core {
     ) {
         self.concurrent_end_return_waits
             .remove(&(id, lifetime, window));
-        log_transition(
-            id,
-            lifetime,
-            "fail",
-            self.end_transactions.fail(id, lifetime, window, reason),
-        );
+        transition(&mut self.end_transactions, (id, lifetime), "fail", |tx| {
+            tx.fail(window, reason)
+        });
         self.wake_if_end_transaction_settled(id, lifetime);
     }
 
@@ -466,13 +444,9 @@ impl Core {
         for target in targets {
             self.concurrent_end_return_waits
                 .remove(&(id, lifetime, target.window_id));
-            log_transition(
-                id,
-                lifetime,
-                "fail",
-                self.end_transactions
-                    .fail(id, lifetime, target.window_id, reason),
-            );
+            transition(&mut self.end_transactions, (id, lifetime), "fail", |tx| {
+                tx.fail(target.window_id, reason)
+            });
         }
         self.wake_if_end_transaction_settled(id, lifetime);
     }
@@ -485,12 +459,11 @@ impl Core {
     ) {
         self.concurrent_end_return_waits
             .retain(|&(d, lt, _)| !(d == id && lt == lifetime));
-        log_transition(
-            id,
-            lifetime,
+        transition(
+            &mut self.end_transactions,
+            (id, lifetime),
             "fail_all_returning",
-            self.end_transactions
-                .fail_all_returning(id, lifetime, reason),
+            |tx| tx.fail_all_returning(reason),
         );
         self.wake_if_end_transaction_settled(id, lifetime);
     }
@@ -510,11 +483,11 @@ impl Core {
             IneligibleResolution::HandedOff => {
                 self.concurrent_end_return_waits
                     .remove(&(id, lifetime, window));
-                log_transition(
-                    id,
-                    lifetime,
+                transition(
+                    &mut self.end_transactions,
+                    (id, lifetime),
                     "mark_handed_off",
-                    self.end_transactions.mark_handed_off(id, lifetime, window),
+                    |tx| tx.mark_handed_off(window),
                 );
                 self.wake_if_end_transaction_settled(id, lifetime);
             }
@@ -644,13 +617,13 @@ pub(crate) fn can_sweep_ended_probe<H>(
         && !displays.turn_waits_on(probe.id)
 }
 
-pub(super) fn log_transition<T>(
-    id: DisplayId,
-    lifetime: u64,
+pub(super) fn transition<T>(
+    end_transactions: &mut EndTransactions,
+    (id, lifetime): (DisplayId, u64),
     op: &'static str,
-    result: Result<T, agent_screen_model::end_transaction::TransitionError>,
+    change: impl FnOnce(&mut EndDisplayTransaction) -> Result<T, TransitionError>,
 ) {
-    if let Err(err) = result {
+    if let Err(err) = end_transactions.update(id, lifetime, change) {
         tracing::debug!("end_display tx ({id}, {lifetime}) {op} ignored: {err:?}");
     }
 }

@@ -65,14 +65,13 @@ impl LiveElement {
         value: Option<&str>,
         go: &Go<'_>,
     ) -> Result<ElementOutcome> {
-        let text = value.unwrap_or("");
         match action {
             "read_text" => {
                 go(self.face().await?).await?;
                 return read_element_text(&self.conn, &self.target).await;
             }
-            "set_value" => self.set_text(text, go).await?,
-            "insert_text" => self.insert_text(text, go).await?,
+            "set_value" => self.set_text(required(action, value)?, go).await?,
+            "insert_text" => self.insert_text(required(action, value)?, go).await?,
             "focus" => self.grab_focus(go).await?,
             "press" => {
                 if !self.do_action(go).await? {
@@ -144,6 +143,11 @@ impl LiveElement {
     }
 }
 
+/// The text an edit writes. Without one, an edit would clear the field.
+fn required<'a>(action: &str, value: Option<&'a str>) -> Result<&'a str> {
+    value.with_context(|| format!("value is required for {action}"))
+}
+
 async fn read_element_text(conn: &Connection, target: &AtspiRef) -> Result<ElementOutcome> {
     // Fail closed: never read text or selection unless role lookup succeeds
     // and confirms the element is not a password field.
@@ -181,4 +185,16 @@ async fn read_element_text(conn: &Connection, target: &AtspiRef) -> Result<Eleme
         None
     };
     Ok(ElementOutcome::ReadText { text, selected })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::required;
+
+    #[test]
+    fn an_edit_without_a_value_is_refused_and_an_empty_one_clears() {
+        let refused = required("set_value", None).unwrap_err().to_string();
+        assert_eq!(refused, "value is required for set_value");
+        assert_eq!(required("set_value", Some("")).unwrap(), "");
+    }
 }

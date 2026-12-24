@@ -1,8 +1,8 @@
 //! Windows parent-process discovery and exit watching for the MCP pipe.
 
+use std::os::windows::io::{AsRawHandle, FromRawHandle, OwnedHandle};
 use windows_sys::Win32::Foundation::{
-    CloseHandle, ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE,
-    WAIT_OBJECT_0,
+    ERROR_INVALID_PARAMETER, FILETIME, GetLastError, HANDLE, INVALID_HANDLE_VALUE, WAIT_OBJECT_0,
 };
 use windows_sys::Win32::System::Diagnostics::ToolHelp::{
     CreateToolhelp32Snapshot, PROCESSENTRY32W, Process32FirstW, Process32NextW, TH32CS_SNAPPROCESS,
@@ -12,17 +12,6 @@ use windows_sys::Win32::System::Threading::{
     PROCESS_SYNCHRONIZE, WaitForSingleObject,
 };
 
-struct HandleGuard(HANDLE);
-
-impl Drop for HandleGuard {
-    fn drop(&mut self) {
-        // SAFETY: `HandleGuard` owns a valid Win32 handle opened by this module.
-        unsafe {
-            CloseHandle(self.0);
-        }
-    }
-}
-
 /// The pid of the process that created this process, or `0` if unavailable.
 pub(super) fn parent_pid() -> u32 {
     let me = std::process::id();
@@ -31,7 +20,8 @@ pub(super) fn parent_pid() -> u32 {
     if snapshot.is_null() || snapshot == INVALID_HANDLE_VALUE {
         return 0;
     }
-    let _guard = HandleGuard(snapshot);
+    // SAFETY: `CreateToolhelp32Snapshot` gave this function `snapshot` to close.
+    let _guard = unsafe { OwnedHandle::from_raw_handle(snapshot) };
     let Ok(size) = u32::try_from(size_of::<PROCESSENTRY32W>()) else {
         return 0;
     };
@@ -106,7 +96,8 @@ pub(super) fn watch_exit(pid: u32) -> std::io::Result<()> {
             ))
         };
     }
-    let guard = HandleGuard(handle);
+    // SAFETY: `OpenProcess` gave this function `handle` to close.
+    let guard = unsafe { OwnedHandle::from_raw_handle(handle) };
     // Windows retains the original parent PID even after exit; if the PID was
     // recycled, the new process has a later creation timestamp than this one.
     // An elevated parent can deny PROCESS_QUERY_LIMITED_INFORMATION while still
@@ -115,15 +106,16 @@ pub(super) fn watch_exit(pid: u32) -> std::io::Result<()> {
     if can_query {
         // SAFETY: `GetCurrentProcess` returns a pseudo-handle valid for the current process.
         let self_handle = unsafe { GetCurrentProcess() };
-        if let (Some(parent_started), Some(self_started)) =
-            (creation_time(guard.0), creation_time(self_handle))
-            && parent_started > self_started
+        if let (Some(parent_started), Some(self_started)) = (
+            creation_time(guard.as_raw_handle()),
+            creation_time(self_handle),
+        ) && parent_started > self_started
         {
             return Ok(());
         }
     }
-    // SAFETY: `guard.0` is a valid process handle with `PROCESS_SYNCHRONIZE` access.
-    let waited = unsafe { WaitForSingleObject(guard.0, INFINITE) };
+    // SAFETY: `guard` is a valid process handle with `PROCESS_SYNCHRONIZE` access.
+    let waited = unsafe { WaitForSingleObject(guard.as_raw_handle(), INFINITE) };
     if waited == WAIT_OBJECT_0 {
         Ok(())
     } else {

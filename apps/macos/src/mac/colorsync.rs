@@ -223,33 +223,6 @@ pub(crate) fn remove(prompt: &str) -> Result<(), String> {
 /// start.
 const RUN_LIMIT: std::time::Duration = std::time::Duration::from_secs(60);
 
-/// `command`'s output, or an error once it has run for `limit`.
-fn output_within(
-    command: &mut Command,
-    limit: std::time::Duration,
-) -> Result<std::process::Output, String> {
-    use std::process::Stdio;
-    let mut child = command
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| e.to_string())?;
-    let started = std::time::Instant::now();
-    loop {
-        match child.try_wait().map_err(|e| e.to_string())? {
-            Some(_) => return child.wait_with_output().map_err(|e| e.to_string()),
-            None if started.elapsed() > limit => {
-                // Past the limit: the child may already be gone, and either
-                // way the helper's outcome is the timeout below.
-                child.kill().ok();
-                child.wait().ok();
-                return Err(format!("the helper ran over {} s", limit.as_secs()));
-            }
-            None => std::thread::sleep(std::time::Duration::from_millis(50)),
-        }
-    }
-}
-
 /// What a reclaim run reported.
 #[derive(Clone, Debug, Default)]
 pub(crate) struct Report {
@@ -273,10 +246,11 @@ pub(crate) fn reclaim() -> Result<Report, String> {
         args.push("--keep".into());
         args.push(uuid);
     }
-    let output = output_within(
+    let output = crate::child_output::output_within(
         Command::new("/usr/bin/sudo").args(&args).env_clear(),
         RUN_LIMIT,
-    )?;
+    )
+    .map_err(|e| format!("the helper {e}"))?;
     let line = String::from_utf8_lossy(&output.stdout).trim().to_string();
     let value: serde_json::Value = serde_json::from_str(&line).map_err(|_| {
         let error = String::from_utf8_lossy(&output.stderr).trim().to_string();

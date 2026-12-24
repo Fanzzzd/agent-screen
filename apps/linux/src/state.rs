@@ -103,7 +103,6 @@ pub(crate) fn profiles_dir_for_token(token: &str) -> PathBuf {
 /// Acquire an exclusive non-blocking lock for this daemon instance before
 /// starting Web Preview or recovering surviving compositors.
 pub(crate) fn acquire_instance_lock() -> anyhow::Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
 
     let sock = agent_screen_mcp::endpoint::socket_path();
@@ -127,10 +126,7 @@ pub(crate) fn acquire_instance_lock() -> anyhow::Result<std::fs::File> {
         .into_file();
     fs_err::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).ok();
 
-    // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
+    if let Err(err) = file.try_lock() {
         anyhow::bail!(
             "another Agent Screen daemon is already running (lock {} held: {err})",
             lock_path.display()
