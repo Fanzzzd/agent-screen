@@ -292,6 +292,12 @@ impl Notice {
         self.warned = false;
     }
 
+    /// No agent uses a display now: what the card warned of is over, so the
+    /// next agent's display warns again.
+    pub fn agents_left(&mut self) {
+        self.warned = false;
+    }
+
     /// Restart to Update on the card, with `agents` displays an agent
     /// uses. True: install now. With agents, the first press warns and the
     /// second installs (rule 6).
@@ -359,6 +365,17 @@ mod tests {
         viewed: false,
         review: false,
     };
+
+    #[test]
+    fn a_warning_ends_with_the_agents_it_named() {
+        let mut notice = Notice::new(None);
+        notice.show("0.2.0");
+        assert!(!notice.restart(1), "it warns");
+        notice.agents_left();
+        assert_eq!(notice.showing(), Some("0.2.0"), "the card stays");
+        assert!(!notice.restart(1), "another agent's display warns again");
+        assert!(notice.restart(1), "and the second press installs");
+    }
 
     #[test]
     fn each_version_has_its_release_page() {

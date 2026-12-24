@@ -91,6 +91,9 @@ impl Shell {
         // The icon's tooltip names the update until it installs.
         self.icon.set_update(pending);
         let agents = agent_screen_model::update::agents_using(&self.display_uses(cx)).len();
+        if agents == 0 {
+            self.update_notice.agents_left();
+        }
         let free = self.card_shown.is_none()
             && !self.resumed_card_shown
             && self.report_shown.is_none()
@@ -98,7 +101,7 @@ impl Shell {
             && !self.peek.shown();
         let ready = || {
             let version = self.update_notice.showing()?.to_string();
-            let warn = (self.update_notice.warned() && agents > 0).then_some(agents);
+            let warn = self.update_notice.warned().then_some(agents);
             Some(Shown::Ready { version, warn })
         };
         let shown = update::follow::shown()
