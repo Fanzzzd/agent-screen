@@ -151,6 +151,14 @@ impl Follow {
         followed
     }
 
+    /// The update on the open ready card makes way for a newer one, which
+    /// the card goes on to show.
+    pub fn superseded(&mut self) {
+        if !self.under_way() {
+            self.shows(Stage::Checking);
+        }
+    }
+
     /// The work the user follows failed. An outcome that shows stays.
     pub fn fails(&mut self, why: String) {
         if self.under_way() {
@@ -278,6 +286,20 @@ mod tests {
             assert!(!follow.ready(), "nobody followed this one");
             assert_eq!(follow.stage(), None, "the ready card shows");
         }
+    }
+
+    #[test]
+    fn a_newer_update_replaces_the_ready_one_on_the_card() {
+        let mut follow = Follow::default();
+        follow.asks();
+        follow.downloads("0.0.2".into());
+        follow.ready();
+        follow.superseded();
+        assert_eq!(follow.shown(), Some(&Stage::Checking));
+        follow.downloads("0.0.3".into());
+        follow.superseded();
+        assert_eq!(follow.shown().map(Stage::as_str), Some("downloading"));
+        assert!(follow.ready(), "its ready card shows too");
     }
 
     #[test]

@@ -35,7 +35,13 @@ fn check_still_shown(app: &Debug, stage: &str) -> Result<()> {
 fn offered<'a>(bench: &'a Bench, name: &str, watch: &str) -> Result<(Server, Debug<'a>)> {
     allow_on_your_screen(OWNER, 90_000, "the Update card");
     let server = bench.serve_slowly()?;
-    let app = Debug::launch(bench, name, Channel::Stable, &["0.0.1", "0.0.2"], watch)?;
+    let app = Debug::launch(
+        bench,
+        name,
+        Channel::Stable,
+        &["0.0.1", "0.0.2", "0.0.3"],
+        watch,
+    )?;
     app.show("update-menu-check")?;
     reaches(
         &app,
@@ -125,5 +131,22 @@ pub(super) fn held(bench: &Bench) -> Result<()> {
     sleep_ms(2000);
     app.show("update-menu-check")?;
     reaches(&app, "Try Again offers the newer version", at("available"));
+    Ok(())
+}
+
+/// A newer version replaces the one on the open ready card.
+pub(super) fn superseded(bench: &Bench) -> Result<()> {
+    let (_server, app) = offered(bench, "superseded", "100000")?;
+    app.show("update-card-accept")?;
+    let ready = |version: &'static str| {
+        move |s: &Value| {
+            s["pending"] == version && s["card"]["showing"] == version && s["card"]["shown"] == true
+        }
+    };
+    reaches(&app, "0.0.2 is on the ready card", ready("0.0.2"));
+    app.publish("0.0.3")?;
+    app.control.call("debugCheckForUpdates", json!({}))?;
+    reaches(&app, "the card shows 0.0.3's download", at("downloading"));
+    reaches(&app, "then 0.0.3 is on the ready card", ready("0.0.3"));
     Ok(())
 }

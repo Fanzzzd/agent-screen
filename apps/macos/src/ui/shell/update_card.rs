@@ -1,6 +1,7 @@
 //! The Update card and the watch that installs an update by itself.
 
 use super::Shell;
+use crate::i18n::t;
 use crate::mac::{native, update};
 use crate::ui::cards::update::Shown;
 use gpui::Context;
@@ -82,6 +83,9 @@ impl Shell {
         };
         let pending = update::pending();
         if pending.is_none() {
+            if self.update_notice.showing().is_some() {
+                update::follow::ready_card_lost_its_update();
+            }
             self.update_notice.clear();
         }
         // The icon's tooltip names the update until it installs.
@@ -170,8 +174,11 @@ impl Shell {
             "update-preparing" => update::follow::preview(Stage::Preparing { version }),
             "update-restarting" => update::follow::preview(Stage::Restarting { version }),
             "update-failed" => update::follow::preview(Stage::Failed {
-                why: "An error occurred while downloading the update. Please try again later."
-                    .into(),
+                why: t(
+                    "An error occurred while downloading the update. Please try again later.",
+                    "下载更新时出错，请稍后重试。",
+                )
+                .into(),
             }),
             // The card's own buttons, and Check for Updates… in the menu.
             "update-menu-check" => self.check_for_updates(cx),

@@ -2,8 +2,8 @@
 //! callbacks move it on, and the card's buttons answer Sparkle.
 
 use super::{
-    DISARM_RETRY, FETCH, NEXT_CHECK, after, available, check_with_sparkle, next_turn, pending,
-    quitting, refresh, session_in_progress, user_driver,
+    DISARM_RETRY, FETCH, NEXT_CHECK, after, available, check_with_sparkle, disarming, next_turn,
+    pending, quitting, refresh, session_in_progress, user_driver,
 };
 use crate::i18n::t;
 use crate::mac::native::{self, Native};
@@ -135,6 +135,14 @@ pub(super) fn check_once_free() {
             check_once_free();
         }
     });
+}
+
+/// The ready card is open and its update is gone. While a newer one takes
+/// its place, the card shows that.
+pub(crate) fn ready_card_lost_its_update() {
+    if disarming() && !quitting() {
+        change(Follow::superseded);
+    }
 }
 
 /// Update on the card: download the version it offers.

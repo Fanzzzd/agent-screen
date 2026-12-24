@@ -80,6 +80,7 @@ const CASES: &[Case] = &[
     ("joined", asked::joined),
     ("cancelled", asked::cancelled),
     ("held", asked::held),
+    ("superseded", asked::superseded),
 ];
 
 fn main() -> ExitCode {
