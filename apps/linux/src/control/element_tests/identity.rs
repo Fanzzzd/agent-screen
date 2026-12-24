@@ -33,6 +33,10 @@ async fn a_lookalike_never_stands_in_for_an_app_the_bus_could_not_place() {
     *desk.world.stuck.lock() = &["Name"];
     found(None, Some(1)).await.unwrap_err();
     found(Some(2), Some(1)).await.unwrap_err();
+    // Nor does one of the same process.
+    found(Some(pid), Some(pid)).await.unwrap_err();
+    *desk.world.stuck.lock() = &["GetChildren"];
+    found(Some(pid), Some(pid)).await.unwrap_err();
     *desk.world.stuck.lock() = &[];
     found(None, None).await.unwrap_err();
     // An app of the window's own process needs no word on the others.

@@ -9,7 +9,7 @@ use tokio::sync::Semaphore;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath};
 
 pub(super) const APP: &str = "/app";
-const NOWHERE: &str = "/org/a11y/atspi/null";
+pub(super) const NOWHERE: &str = "/org/a11y/atspi/null";
 const REGISTRY: (&str, &str) = ("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root");
 
 pub(super) const FRAME: u32 = 23;
@@ -41,7 +41,8 @@ pub(super) struct World {
     pub press_may_end: Semaphore,
     /// What the app says once a press ran.
     pub press_answer: Mutex<Result<bool, &'static str>>,
-    /// The calls that no longer get an answer, by D-Bus name.
+    /// The calls that no longer get an answer, by D-Bus name, and the
+    /// elements that answer none.
     pub stuck: Mutex<&'static [&'static str]>,
     /// What `stuck` becomes once the app said how long a text is.
     pub stuck_next: Mutex<Option<&'static [&'static str]>>,
@@ -107,8 +108,8 @@ impl Element {
 
     /// Never returns while the app leaves `call` without an answer.
     async fn answers(&self, call: &str) {
-        let stuck = self.world.stuck.lock().contains(&call);
-        if stuck {
+        let stuck = *self.world.stuck.lock();
+        if stuck.contains(&call) || stuck.contains(&self.path) {
             std::future::pending::<()>().await;
         }
     }
@@ -123,7 +124,8 @@ impl Element {
     }
 
     fn reference(&self, path: &str) -> Ref {
-        (self.app.clone(), ObjectPath::try_from(path).unwrap().into())
+        let app = if path == NOWHERE { "" } else { &self.app };
+        (app.into(), ObjectPath::try_from(path).unwrap().into())
     }
 }
 
@@ -280,6 +282,8 @@ impl EditableText {
 pub(super) async fn serve(atspi_address: &str, world: &Arc<World>) -> zbus::Connection {
     let connection = zbus::connection::Builder::address(atspi_address)
         .unwrap()
+        // As the reader's own, for a test that asks over this one.
+        .method_timeout(Duration::from_millis(1500))
         .build()
         .await
         .unwrap();

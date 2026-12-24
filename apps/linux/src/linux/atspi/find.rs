@@ -105,6 +105,18 @@ fn only(mut frames: Vec<AtspiRef>) -> Option<AtspiRef> {
     last.filter(|_| frames.is_empty())
 }
 
+/// Every window of `app` and its title. One that could not be read may be the
+/// window asked for, or a second like it, so it is an error.
+async fn frames_of(conn: &Connection, app: &AtspiRef) -> Result<Vec<(String, AtspiRef)>> {
+    let (listed, missing) = get_children(conn, app).await.map_err(heard)?;
+    anyhow::ensure!(missing.is_empty(), "the app did not list all its windows");
+    let mut frames = Vec::new();
+    for frame in listed {
+        frames.push((get_name(conn, &frame).await.map_err(heard)?, frame));
+    }
+    Ok(frames)
+}
+
 /// The window with the title of `window` in `apps`, all of its process, or
 /// the only one they have.
 async fn frame_by_pid(
@@ -112,31 +124,16 @@ async fn frame_by_pid(
     apps: Vec<AtspiRef>,
     window: &SwayWindow,
 ) -> Result<Option<AtspiRef>> {
-    let (mut titled, mut all, mut unread) = (Vec::new(), Vec::new(), None);
+    let (mut titled, mut all) = (Vec::new(), Vec::new());
     for app in apps {
-        let frames = match get_children(conn, &app).await {
-            Ok((frames, _)) => frames,
-            Err(why) => {
-                unread = Some(why);
-                continue;
-            }
-        };
-        for frame in frames {
-            match get_name(conn, &frame).await {
-                Ok(title) if !window.title.is_empty() && title == window.title => {
-                    titled.push(frame.clone());
-                }
-                Ok(_) => {}
-                Err(why) => unread = Some(why),
+        for (title, frame) in frames_of(conn, &app).await? {
+            if !window.title.is_empty() && title == window.title {
+                titled.push(frame.clone());
             }
             all.push(frame);
         }
     }
-    let found = only(if titled.is_empty() { all } else { titled });
-    match unread {
-        Some(why) if found.is_none() => Err(heard(why)),
-        _ => Ok(found),
-    }
+    Ok(only(if titled.is_empty() { all } else { titled }))
 }
 
 /// The only window titled as `window` in those of `apps` with the name of its
@@ -172,13 +169,9 @@ async fn app_frames_by_name(
     if !atspi_app_matches_window(&get_name(conn, app).await?, &window.app_id) {
         return Ok(Vec::new());
     }
-    let mut titled = Vec::new();
-    for frame in get_children(conn, app).await?.0 {
-        if get_name(conn, &frame).await? == window.title {
-            titled.push(frame);
-        }
-    }
-    Ok(titled)
+    let mut frames = frames_of(conn, app).await?;
+    frames.retain(|(title, _)| *title == window.title);
+    Ok(frames.into_iter().map(|(_, frame)| frame).collect())
 }
 
 async fn connection_pid(conn: &Connection, bus_name: &str) -> zbus::Result<u32> {

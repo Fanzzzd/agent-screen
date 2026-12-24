@@ -85,6 +85,28 @@ async fn an_app_that_hangs_holds_up_no_other_window() {
     assert!(tree.contains("Message"), "{tree}");
 }
 
+#[tokio::test(flavor = "multi_thread")]
+async fn a_window_the_app_says_nothing_of_may_be_the_one_asked_for() {
+    let desk = Desk::open().await;
+    let link = desk.number(FIRST, "More").await;
+    desk.world.press_may_end.add_permits(1);
+    let refused = async || {
+        let state = promptly(desk.read(FIRST, None)).await.unwrap();
+        let why = state["treeError"].as_str().unwrap();
+        assert!(why.contains("did not answer"), "{why}");
+        promptly(desk.act(FIRST, link, "press")).await.unwrap_err();
+        assert!(desk.ran().is_empty() && desk.clicks.lock().is_empty());
+    };
+    // The title of the first window matches, but the second's may too.
+    *desk.world.stuck.lock() = &["/second"];
+    refused().await;
+    *desk.world.stuck.lock() = &[];
+    // A third window that the app cannot name.
+    let unlisted = desk.world.nodes.lock()["/second"].clone();
+    desk.world.nodes.lock().insert(app::NOWHERE, unlisted);
+    refused().await;
+}
+
 /// Ask an app that leaves `call` without an answer for `action`.
 async fn ask_silent(
     (call, action, element): (&'static [&'static str], &str, &str),
