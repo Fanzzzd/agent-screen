@@ -22,8 +22,11 @@ case "$*" in
     jq -r "${!#}" <<<"{\"workflow_runs\":[{\"id\":${FAKE_NEWEST:-1},\"head_sha\":\"abc\"}]}" ;;
   *"/actions/runs/1 "* | *"/actions/runs/1")
     jq -nr --argjson attempt "${FAKE_ATTEMPT:-1}" --arg event "${FAKE_EVENT:-push}" --arg name "${FAKE_NAME:-CI}" \
+      --arg conclusion "${FAKE_CONCLUSION:-failure}" \
       '{id:1, run_attempt:$attempt, event:$event, head_sha:"abc", head_branch:"main",
-        workflow_id:9, name:$name, status:"completed", conclusion:"failure"} | '"${!#}" ;;
+        workflow_id:9, name:$name, status:"completed", conclusion:$conclusion} | '"${!#}" ;;
+  # How many jobs the attempt has, whatever became of them.
+  *"/jobs?per_page=1 "*) echo "${FAKE_TOTAL:-2}" ;;
   *"/attempts/1/jobs"*) printf '%b' "$FAKE_FIRST_JOBS" ;;
   *"/attempts/2/jobs"*) printf '%b' "$FAKE_SECOND_JOBS" ;;
   *"/check-runs/"*"/annotations"*)
@@ -43,7 +46,8 @@ failed=0
 expect() { # <name> <rerun|keep> <jobs, id TAB name per line> [id=note ...]
   local name="$1" want="$2" jobs="$3" got out
   shift 3
-  local env=(PATH="$fake:$PATH" GITHUB_REPOSITORY=o/r DRY_RUN=1 FAKE_NAME="${FAKE_NAME:-CI}" FAKE_EVENT="${FAKE_EVENT:-push}")
+  local env=(PATH="$fake:$PATH" GITHUB_REPOSITORY=o/r DRY_RUN=1 FAKE_NAME="${FAKE_NAME:-CI}" FAKE_EVENT="${FAKE_EVENT:-push}"
+    FAKE_CONCLUSION="${FAKE_CONCLUSION:-failure}" FAKE_TOTAL="${FAKE_TOTAL:-2}")
   if [[ "${FAKE_ATTEMPT:-1}" == 2 ]]; then
     env+=(FAKE_FIRST_JOBS='99\told job\n' FAKE_SECOND_JOBS="$jobs")
   else
@@ -61,7 +65,14 @@ expect() { # <name> <rerun|keep> <jobs, id TAB name per line> [id=note ...]
   fi
 }
 
-expect "nothing failed" keep ""
+WANT_OUT="no failed or cancelled job" expect "nothing failed" keep ""
+# A newer run took its place in the concurrency group. A rerun would wait
+# there again and cancel the newer one.
+for event in workflow_run schedule; do
+  FAKE_NAME=Nightly FAKE_EVENT="$event" FAKE_CONCLUSION=cancelled FAKE_TOTAL=0 \
+    WANT_OUT="cancelled before any job started" expect \
+    "a Nightly ($event) cancelled with 0 jobs" keep ""
+done
 expect "the macOS job had no runner" rerun '11\tmacOS build and tests\n' "11=$none"
 expect "no runner, and the summary failed with it" rerun \
   '11\tmacOS build and tests\n12\tCI passed\n' "11=$none"
