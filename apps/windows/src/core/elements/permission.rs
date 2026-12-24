@@ -12,7 +12,7 @@ pub(super) struct Permission(Mutex<Stage>);
 
 #[derive(Clone, Copy, Default)]
 struct Stage {
-    started: bool,
+    changed: bool,
     holds: Option<Press>,
     revoked: bool,
 }
@@ -24,13 +24,21 @@ impl Permission {
             stage.holds = None;
             return true;
         }
-        stage.started |= step != Step::Check && !stage.revoked;
-        if let Step::Press(press) = step
-            && !stage.revoked
-        {
-            stage.holds = Some(press);
+        if stage.revoked {
+            return false;
         }
-        !stage.revoked
+        match step {
+            // The app has yet to get it, which only the backend can tell.
+            Step::Press(press) => stage.holds = Some(press),
+            Step::Act | Step::Write => stage.changed = true,
+            Step::Check | Step::LetGo => {}
+        }
+        true
+    }
+
+    /// Whether the action was let change its app, other than with a click.
+    pub(super) fn changed(&self) -> bool {
+        self.0.lock().changed
     }
 
     /// The press whose button may not be up yet.
@@ -38,11 +46,9 @@ impl Permission {
         self.0.lock().holds
     }
 
-    /// Stop the action before its next change. True when it already made one.
-    pub(super) fn revoke(&self) -> bool {
-        let mut stage = self.0.lock();
-        stage.revoked = true;
-        stage.started
+    /// Stop the action before its next change.
+    pub(super) fn revoke(&self) {
+        self.0.lock().revoked = true;
     }
 }
 

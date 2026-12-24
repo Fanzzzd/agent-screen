@@ -1,5 +1,5 @@
 use super::backend::HostBackend;
-use crate::win::background::{Gate, PostedInput, Press, Step};
+use crate::win::background::{Began, Gate, PostedInput, Press, Step};
 use crate::win::capture::{CaptureCapabilities, CaptureError, CapturedFrame};
 use crate::win::ccd::{ActiveDisplay, CcdError, ScreenRect};
 use crate::win::input::{DragPath, LoanPermit, UserHandsSnapshot};
@@ -7,7 +7,7 @@ use crate::win::sudovda::{
     AdapterLuid, EXPECTED_PROTOCOL, ProtocolVersion, SudoVdaError, VirtualDisplayAddOut,
     VirtualDisplayAddParams, VirtualDisplayWatchdog, WinGuid,
 };
-use crate::win::uia::{Start, UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns};
+use crate::win::uia::{Start, UiaAction, UiaActionOutcome, UiaError, UiaNode};
 use crate::win::windows::{KeyChord, MouseButton, Placement, WindowError, WindowInfo};
 use agent_screen_model::cursor_guard::GuardLayout;
 use agent_screen_model::user_activity::Hands;
@@ -15,6 +15,9 @@ use parking_lot::Mutex;
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
+
+mod tree;
+pub(crate) use tree::sample_uia_tree;
 
 pub(crate) type SendClickCall = (u64, u64, i32, i32, MouseButton, u8, Vec<u16>);
 pub(crate) type SendDragCall = (u64, u64, DragPath, Vec<u16>);
@@ -82,14 +85,20 @@ pub(crate) struct SemanticState {
     pub(crate) char_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) post_chars: String,
     pub(crate) post_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs once posted input is out, before its caller hears of it.
+    pub(crate) posted_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) read_tree_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) uia_find_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) uia_act_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Whether element actions click, as they do on classic controls.
     pub(crate) uia_clicks: bool,
-    /// Runs between the first change of an element action and its last.
+    /// Runs when such a click may press, before it does.
+    pub(crate) uia_granted_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Whether Windows refuses the press of such a click.
+    pub(crate) uia_press_fails: bool,
     /// Runs once, during the next look at a window.
     pub(crate) inspect_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// Runs between the first change of an element action and its last.
     pub(crate) uia_step_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) fail_send_input: bool,
     pub(crate) fail_delivery: Option<Failure>,
@@ -158,98 +167,6 @@ impl SemanticMockBackend {
         crate::win::uia::find_node_by_runtime_id(root, runtime_id)
             .cloned()
             .ok_or(UiaError::ElementStale(0))
-    }
-}
-
-pub(crate) fn sample_uia_tree() -> UiaNode {
-    UiaNode {
-        runtime_id: vec![1, 0],
-        control_type: 50032,
-        name: "Sample App".into(),
-        value: None,
-        bounds: Some(ScreenRect::new(2600, -1000, 1000, 700)),
-        enabled: true,
-        focused: false,
-        is_password: false,
-        selected: None,
-        patterns: UiaPatterns::default(),
-        children: vec![
-            UiaNode {
-                runtime_id: vec![1, 1],
-                control_type: 50000,
-                name: "Submit".into(),
-                value: None,
-                bounds: Some(ScreenRect::new(2660, -940, 80, 30)),
-                enabled: true,
-                focused: false,
-                is_password: false,
-                selected: None,
-                patterns: UiaPatterns {
-                    invoke: true,
-                    ..UiaPatterns::default()
-                },
-                children: vec![],
-            },
-            UiaNode {
-                runtime_id: vec![1, 2],
-                control_type: 50025,
-                name: "CanvasTile".into(),
-                value: None,
-                bounds: Some(ScreenRect::new(2800, -900, 100, 40)),
-                enabled: true,
-                focused: false,
-                is_password: false,
-                selected: None,
-                patterns: UiaPatterns::default(),
-                children: vec![],
-            },
-            UiaNode {
-                runtime_id: vec![1, 3],
-                control_type: 50004,
-                name: "Notes".into(),
-                value: Some("hello notes".into()),
-                bounds: Some(ScreenRect::new(2660, -860, 300, 40)),
-                enabled: true,
-                focused: true,
-                is_password: false,
-                selected: None,
-                patterns: UiaPatterns {
-                    value: true,
-                    text: true,
-                    ..UiaPatterns::default()
-                },
-                children: vec![],
-            },
-            UiaNode {
-                runtime_id: vec![1, 4],
-                control_type: 50004,
-                name: "Password".into(),
-                value: Some("topsecret".into()),
-                bounds: Some(ScreenRect::new(2660, -800, 200, 30)),
-                enabled: true,
-                focused: false,
-                is_password: true,
-                selected: None,
-                patterns: UiaPatterns {
-                    value: true,
-                    ..UiaPatterns::default()
-                },
-                children: vec![],
-            },
-            UiaNode {
-                runtime_id: vec![1, 5],
-                control_type: 50015,
-                name: "Volume".into(),
-                value: Some("50".into()),
-                bounds: Some(ScreenRect::new(2660, -740, 200, 24)),
-                enabled: true,
-                focused: false,
-                is_password: false,
-                selected: None,
-                patterns: UiaPatterns::default(),
-                children: vec![],
-            },
-        ],
     }
 }
 
@@ -487,7 +404,11 @@ impl HostBackend for SemanticMockBackend {
             PostedInput::Text(text) => state.post_texts.push((hwnd, text.to_owned())),
             PostedInput::Keys(chord) => state.post_keys.push((hwnd, chord.clone())),
         }
+        let hook = state.posted_hook.clone();
         drop(state);
+        if let Some(hook) = hook {
+            hook();
+        }
         Ok(())
     }
 
@@ -641,6 +562,7 @@ impl HostBackend for SemanticMockBackend {
         action: &UiaAction,
         unrestricted: bool,
         start: Start<'_>,
+        began: &Began,
     ) -> Result<UiaActionOutcome, UiaError> {
         let (find, act, step, clicks) = {
             let st = self.state.lock();
@@ -681,7 +603,22 @@ impl HostBackend for SemanticMockBackend {
             }
             _ if clicks => {
                 ask(Step::Press(press))?;
-                self.state.lock().holding.insert(hwnd, press);
+                let granted = self.state.lock().uia_granted_hook.clone();
+                if let Some(granted) = granted {
+                    granted();
+                }
+                let out = began.post(hwnd, || {
+                    let mut state = self.state.lock();
+                    if state.uia_press_fails {
+                        return Err(WindowError::InvalidHandle(hwnd));
+                    }
+                    state.holding.insert(hwnd, press);
+                    Ok(())
+                });
+                if let Err(why) = out {
+                    ask(Step::LetGo)?;
+                    return Err(UiaError::Platform(why.to_string()));
+                }
             }
             _ => ask(Step::Act)?,
         }

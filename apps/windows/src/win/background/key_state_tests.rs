@@ -6,6 +6,7 @@ use super::hold::tests::own_window_in;
 use super::hold::{Gesture, Hold, release_client};
 use super::keys::post_key_chord;
 use super::modifiers::show_held;
+use super::owner::tests::owners;
 use super::pace::{Read, let_it_read};
 use super::reach::thread_of;
 use super::win_impl::{post, release};
@@ -92,7 +93,8 @@ fn shown_left(window: usize) -> Gesture {
     gesture.begin().unwrap();
     let state = HeldState::of(window as HWND, button, || Ok(())).unwrap();
     assert!(state.keep());
-    let hold = Hold::Client { window, button };
+    let whose = owners(window as HWND, window as HWND);
+    let hold = (Hold::Client { window, button }, whose);
     gesture.hold(&Began::default(), hold, Some(state)).unwrap();
     gesture
 }

@@ -4,7 +4,7 @@
 use super::backend::HostBackend;
 use super::press::taken_over;
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
-use crate::win::background::Step;
+use crate::win::background::{Began, Step};
 use crate::win::ccd::ScreenRect;
 use crate::win::uia::{
     ACTION_TIMEOUT, ElementNumbers, UiaAction, UiaActionOutcome, UiaElementEntry, UiaError,
@@ -519,6 +519,8 @@ impl WindowsCore {
     ) -> Result<UiaActionOutcome, UiaError> {
         let hwnd = target.hwnd;
         let permission = Arc::new(Permission::default());
+        // Whether a click is out, which being allowed to press does not mean.
+        let began = Began::default();
         self.elements.lock().add_action(hwnd, &permission);
         let (tx, rx) = std::sync::mpsc::channel();
         {
@@ -526,7 +528,7 @@ impl WindowsCore {
             let target = target.clone();
             let tables = self.elements.clone();
             let takeovers = self.takeover_displays.clone();
-            let action = action.clone();
+            let (action, began) = (action.clone(), began.clone());
             std::thread::spawn(move || {
                 // Held until the app is done, even once nobody waits for it.
                 let going = Mutex::new(None);
@@ -568,6 +570,7 @@ impl WindowsCore {
                     &action,
                     unrestricted,
                     &start,
+                    &began,
                 );
                 let edits = matches!(
                     action,
@@ -587,8 +590,13 @@ impl WindowsCore {
                 {
                     numbers.ids.edited(&target.stamp.edited(&live));
                 }
-                // Counted before the caller hears back.
-                drop(going.into_inner());
+                // Counted before the caller hears back, unless the app got nothing.
+                if let Some(going) = going.into_inner().flatten()
+                    && !permission.changed()
+                    && !began.get()
+                {
+                    going.withdraw();
+                }
                 // Nobody listens once the wait ended.
                 tx.send(done).ok();
             });
@@ -599,7 +607,9 @@ impl WindowsCore {
                 Err(UiaError::Platform("the element action failed".into()))
             }
             Err(RecvTimeoutError::Timeout) => {
-                let started = permission.revoke();
+                permission.revoke();
+                // Closed even when something else changed, so no click goes out later.
+                let started = began.close() || permission.changed();
                 if started && !matches!(action, UiaAction::ReadText) {
                     Ok(UiaActionOutcome::Pending)
                 } else {

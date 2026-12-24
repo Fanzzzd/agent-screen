@@ -2,40 +2,40 @@
 use super::super::attach::ACT_TIMEOUT;
 use super::super::attach::tests::show;
 use super::super::frame::{bounds_of, display_of};
+use super::super::owner::tests::{owners, reused};
 use super::super::scroll_bar::{post_wheel, press_part};
 use super::super::win_impl::{let_up, move_to, post, release};
 use super::*;
+use crate::win::windows::move_in_order;
 use std::ptr::{null, null_mut};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Sender, TryRecvError, channel};
 use windows_sys::Win32::Foundation::{LPARAM, LRESULT, WPARAM};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
-    CreateWindowExW, DefWindowProcW, DispatchMessageW, GWLP_WNDPROC, HWND_MESSAGE, MSG, MoveWindow,
-    PM_QS_SENDMESSAGE, PM_REMOVE, PeekMessageW, SB_LINEDOWN, SW_SHOWNOACTIVATE, SetWindowLongPtrW,
-    ShowWindow, WM_GETICON, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETICON, WM_SYSCOMMAND,
-    WM_VSCROLL,
+    CreateWindowExW, DefWindowProcW, DispatchMessageW, GWL_STYLE, GWLP_WNDPROC, HWND_MESSAGE, MSG,
+    MoveWindow, PM_QS_SENDMESSAGE, PM_REMOVE, PeekMessageW, SB_LINEDOWN, SW_SHOWNOACTIVATE,
+    SetParent, SetWindowLongPtrW, SetWindowLongW, ShowWindow, WM_GETICON, WM_LBUTTONDOWN,
+    WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_SETICON, WM_SYSCOMMAND, WM_VSCROLL, WS_CHILD,
 };
 
-fn pressed(raw: u64) -> Gesture {
-    let gesture = Gesture::new(raw);
-    gesture.begin().unwrap();
-    gesture
-        .hold(&Began::default(), Hold::Done { window: 0 }, None)
-        .unwrap();
-    gesture
+fn pressed(hwnd: HWND) -> Gesture {
+    let window = hwnd as usize;
+    holding(hwnd, Hold::Done { window })
 }
 
 #[test]
 fn a_press_cancelled_after_its_last_check_releases_nothing() {
-    let gesture = pressed(u64::MAX);
+    let hwnd = own_window();
+    let gesture = pressed(hwnd);
     gesture.ensure_current().unwrap();
-    cancel_press(u64::MAX, gesture.press);
+    cancel_press(hwnd as usize as u64, gesture.press);
     assert!(gesture.end(&Began::default(), |_| Ok(())).is_err());
 }
 
 #[test]
 fn an_old_press_cannot_end_a_newer_one() {
-    let (old, new) = (pressed(u64::MAX - 1), pressed(u64::MAX - 1));
+    let hwnd = own_window();
+    let (old, new) = (pressed(hwnd), pressed(hwnd));
     let began = Began::default();
     old.cancel(&began);
     assert!(old.end(&began, |_| Ok(())).is_err());
@@ -113,7 +113,10 @@ pub(in super::super) fn read_next() -> Option<u32> {
 pub(in super::super) fn holding(hwnd: HWND, hold: Hold) -> Gesture {
     let gesture = Gesture::new(hwnd as usize as u64);
     gesture.begin().unwrap();
-    gesture.hold(&Began::default(), hold, None).unwrap();
+    let owners = owners(hwnd, hold.window());
+    gesture
+        .hold(&Began::default(), (hold, owners), None)
+        .unwrap();
     gesture
 }
 
@@ -133,6 +136,60 @@ fn a_release_the_app_had_no_room_for_still_arrives() {
     let seen = read_until(hwnd, (WM_LBUTTONUP, 0));
     assert_eq!(seen, [(WM_CANCELMODE, 0), (WM_LBUTTONUP, 0)]);
     assert!(release.join().unwrap().is_err());
+}
+
+#[test]
+fn the_window_that_got_the_number_of_a_pressed_one_does_not_get_its_release() {
+    let hwnd = own_window();
+    let (window, button) = (hwnd as usize, MouseButton::Left);
+    let gesture = Gesture::new(window as u64);
+    gesture.begin().unwrap();
+    let hold = (Hold::Client { window, button }, reused(owners(hwnd, hwnd)));
+    let began = Began::default();
+    gesture.hold(&began, hold, None).unwrap();
+    assert!(gesture.while_held(|| panic!("it got input")).is_err());
+    assert!(
+        gesture
+            .end(&began, |_| panic!("it got the release"))
+            .is_err()
+    );
+    assert!(!began.get());
+    assert_eq!(read_next(), None);
+}
+
+#[test]
+fn a_release_that_waits_for_room_is_dropped_once_its_window_is_another() {
+    let hwnd = own_window();
+    while post(hwnd, WM_NULL, 0, 0).is_ok() {}
+    let asked = AtomicUsize::new(0);
+    let still = || asked.fetch_add(1, Ordering::SeqCst) == 0;
+    let up = (WM_LBUTTONUP, 0, 0);
+    assert!(!post_by(hwnd, up, Instant::now() + ROOM, still).unwrap());
+    assert_eq!(asked.load(Ordering::SeqCst), 2);
+    while let Some(read) = read_next() {
+        assert_eq!(read, WM_NULL);
+    }
+}
+
+#[test]
+fn a_control_that_moved_to_another_window_of_its_app_still_gets_the_release() {
+    let (windows, ups, _stop) = slow_app(3, Duration::ZERO, WM_LBUTTONUP);
+    let [first, second, control] = [windows[0], windows[1], windows[2]].map(|w| w as HWND);
+    let moves_to = |top| {
+        // SAFETY: moves a control of this test, whose app answers.
+        unsafe {
+            SetWindowLongW(control, GWL_STYLE, WS_CHILD.cast_signed());
+            SetParent(control, top);
+        }
+    };
+    moves_to(first);
+    let (window, button) = (control as usize, MouseButton::Left);
+    let gesture = holding(first, Hold::Client { window, button });
+    moves_to(second);
+    let began = Began::default();
+    gesture.cancel(&began);
+    assert!(began.get());
+    assert_eq!(ups.load(Ordering::SeqCst), 1);
 }
 
 /// End a press on an app that reads nothing for 1.2 s. Whether it had read the release by
@@ -265,13 +322,9 @@ fn a_takeover_while_the_app_has_yet_to_read_the_press_ends_it_without_a_click() 
     let state = HeldState::of(window as HWND, button, || Ok(())).unwrap();
     assert!(state.keep());
     post(window as HWND, WM_LBUTTONDOWN, 1, 0).unwrap();
-    gesture
-        .hold(
-            &Began::default(),
-            Hold::Client { window, button },
-            Some(state),
-        )
-        .unwrap();
+    let whose = owners(window as HWND, window as HWND);
+    let hold = (Hold::Client { window, button }, whose);
+    gesture.hold(&Began::default(), hold, Some(state)).unwrap();
     let start = Instant::now();
     let gate = |_| {
         (start.elapsed() < CATCH_UP / 2)
@@ -341,7 +394,8 @@ fn a_window_command_and_a_thumb_are_up_only_when_a_busy_app_has_read_them() {
             }
         };
         let (raw, began) = (window as u64, Began::default());
-        let_up(&began, raw, Some(hold), (0, 0), MouseButton::Left, true).unwrap();
+        let end = ((0, 0), MouseButton::Left, true);
+        let_up(&began, raw, Some(hold), end, &|_| Ok(())).unwrap();
         assert!(began.get());
         assert_eq!(read.load(Ordering::SeqCst), 1 + usize::from(thumb));
     }
@@ -399,6 +453,54 @@ fn a_title_bar_that_was_not_dragged_leaves_its_window_where_the_app_put_it() {
 }
 
 #[test]
+fn a_release_that_still_waits_for_its_turn_moves_nothing_once_the_press_is_cancelled() {
+    let (windows, _read, _stop) = slow_app(1, Duration::ZERO, WM_NULL);
+    let (window, hwnd, raw) = (windows[0], windows[0] as HWND, windows[0] as u64);
+    // SAFETY: only moves and shows the window of this test.
+    unsafe {
+        MoveWindow(hwnd, 100, 300, 200, 200, 0);
+        ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+    }
+    let from = bounds_of(hwnd).unwrap();
+    let display = display_of(hwnd).unwrap();
+    let hold = Hold::Frame {
+        window,
+        edges: Edges::ALL,
+        from,
+        display,
+        area: display,
+        least: (0, 0),
+        at: (150, 310),
+        moved: true,
+    };
+    let gesture = holding(hwnd, hold);
+    let (go, until) = channel::<()>();
+    let earlier = move || {
+        until.recv().ok();
+        Ok(())
+    };
+    move_in_order(raw, Duration::ZERO, earlier).unwrap();
+    let began = Began::default();
+    std::thread::scope(|scope| {
+        let released = scope.spawn(|| {
+            let end = ((180, 310), MouseButton::Left, false);
+            let gate = |_| gesture.release_goes_on();
+            gesture.end(&began, |held| let_up(&began, raw, held, end, &gate))
+        });
+        // The release has taken the press, so the Takeover finds nothing to let go of.
+        while gesture.held().is_some() {
+            std::thread::yield_now();
+        }
+        cancel_press(raw, gesture.press);
+        drop(go);
+        assert!(released.join().unwrap().is_err());
+    });
+    assert!(!began.get());
+    wait_for_moves(hwnd, ROOM);
+    assert_eq!(bounds_of(hwnd).unwrap(), from);
+}
+
+#[test]
 fn a_move_whose_press_ends_while_it_is_checked_posts_nothing() {
     let (windows, moves, _stop) = slow_app(1, Duration::ZERO, WM_MOUSEMOVE);
     let (window, button) = (windows[0], MouseButton::Left);
@@ -425,10 +527,20 @@ fn a_wheel_step_whose_press_ends_first_does_not_claim_its_button() {
     let gesture = holding(window as HWND, Hold::Client { window, button });
     let wheel = [(WM_MOUSEWHEEL, 0)];
     let [on_time, too_late] = [Began::default(), Began::default()];
-    post_wheel(&on_time, window as HWND, &wheel, 0, Some(gesture)).unwrap();
+    post_wheel(
+        &on_time,
+        window as HWND,
+        &wheel,
+        0,
+        Some(gesture),
+        || Ok(()),
+    )
+    .unwrap();
     assert!(on_time.get());
     gesture.cancel(&Began::default());
-    let late = post_wheel(&too_late, window as HWND, &wheel, 0, Some(gesture));
+    let late = post_wheel(&too_late, window as HWND, &wheel, 0, Some(gesture), || {
+        Ok(())
+    });
     assert!(matches!(late, Err(WindowError::MovedAway(_))));
     assert!(!too_late.get());
     std::thread::sleep(Duration::from_millis(100));

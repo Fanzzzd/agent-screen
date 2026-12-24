@@ -117,6 +117,8 @@ pub struct ManagedDisplay {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) struct Pressed {
     pub(super) hwnd: u64,
+    /// The app that had the window then. Windows may give its number to another one.
+    pub(super) pid: u32,
     pub(super) press: Press,
 }
 

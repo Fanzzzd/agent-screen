@@ -2,7 +2,7 @@
 //! and the `WH_MOUSE_LL` cursor guard so `WindowsCore` lifecycle, routing,
 //! accessibility, and queue logic can be exercised end-to-end in tests.
 
-use crate::win::background::{Gate, PostedInput, Press, cancel_press, held_in, post_input};
+use crate::win::background::{Began, Gate, PostedInput, Press, cancel_press, held_in, post_input};
 use crate::win::capture::{
     CaptureCapabilities, CaptureError, CapturedFrame, capture_display_rect, probe_capabilities,
 };
@@ -188,7 +188,8 @@ pub trait HostBackend: Send + Sync {
         Err(UiaError::UnsupportedPlatform)
     }
 
-    /// `start` is asked before each step; once it refuses, nothing more happens.
+    /// `start` is asked before each step; once it refuses, nothing more happens. It only allows a
+    /// press to go out: `began` tells whether it did.
     fn perform_uia_action(
         &self,
         hwnd: u64,
@@ -196,8 +197,9 @@ pub trait HostBackend: Send + Sync {
         action: &UiaAction,
         unrestricted: bool,
         start: Start<'_>,
+        began: &Began,
     ) -> Result<UiaActionOutcome, UiaError> {
-        let _ = (hwnd, runtime_id, action, unrestricted, start);
+        let _ = (hwnd, runtime_id, action, unrestricted, start, began);
         Err(UiaError::UnsupportedPlatform)
     }
 
@@ -505,8 +507,9 @@ impl HostBackend for LiveWindowsBackend {
         action: &UiaAction,
         unrestricted: bool,
         start: Start<'_>,
+        began: &Began,
     ) -> Result<UiaActionOutcome, UiaError> {
-        perform_uia_action(hwnd, runtime_id, action, unrestricted, start)
+        perform_uia_action(hwnd, runtime_id, action, unrestricted, start, began)
     }
 
     fn is_process_elevated(&self, pid: u32) -> Result<bool, WindowError> {

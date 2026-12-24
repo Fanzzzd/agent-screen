@@ -524,3 +524,22 @@ fn key_sent(chord: &KeyChord) -> Option<Sent> {
 }
 
 mod click;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pointer_action_takes_no_modifier_of_one_side() {
+        for name in ["rshift", "rctrl", "ralt"] {
+            // It is a modifier, which a shortcut may name.
+            assert!(parse_key_chord(&format!("{name}+a")).is_ok(), "{name}");
+            let why = parse_modifiers(&["shift".into(), name.into()]).unwrap_err();
+            assert_eq!(why.code, "invalid", "{name}: {why}");
+            assert!(why.message.contains(name), "{why}");
+        }
+        let either = ["shift", "ctrl", "alt"].map(String::from);
+        let vks = parse_modifiers(&either).unwrap();
+        assert_eq!(vks, [VK_SHIFT, VK_CONTROL, VK_MENU]);
+    }
+}

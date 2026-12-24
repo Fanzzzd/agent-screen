@@ -161,6 +161,7 @@ fn hold_up_once() -> (Hook, mpsc::Receiver<()>, mpsc::Sender<()>) {
 }
 
 mod held;
+mod unsent;
 
 #[track_caller]
 fn refused(reply: Reply) {

@@ -320,7 +320,8 @@ impl WindowsCore {
             return Ok(None);
         };
         Ok(self.agent_windows()?.into_iter().find(|w| {
-            w.hwnd == pressed.hwnd && window_belongs_to_display(w.bounds, managed.bounds)
+            (w.hwnd, w.pid) == (pressed.hwnd, pressed.pid)
+                && window_belongs_to_display(w.bounds, managed.bounds)
         }))
     }
 

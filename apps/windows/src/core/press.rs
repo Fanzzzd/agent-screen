@@ -31,8 +31,10 @@ impl WindowsCore {
         down: bool,
     ) -> Result<Map<String, Value>, CoreError> {
         let req: MouseButtonRequest = parse_request(params)?;
+        // Counted before anything is looked up. An id below zero is refused next.
+        let takeovers = u64::try_from(req.display_id).map_or(0, |id| self.takeovers(id));
         let managed = self.live_owned_display_for_action(connection, req.display_id)?;
-        let done = self.press_or_release(&managed, &req, down);
+        let done = self.press_or_release(&managed, &req, down, takeovers);
         // A release that fails ends the press too.
         if done.is_err() && !down {
             self.end_press(managed.display_id);
@@ -45,6 +47,7 @@ impl WindowsCore {
         managed: &ManagedDisplay,
         req: &MouseButtonRequest,
         down: bool,
+        takeovers: u64,
     ) -> Result<Map<String, Value>, CoreError> {
         let modifier_vks = parse_modifiers(&req.modifiers)?;
         let (x, y) = match (req.x, req.y, managed.cursor_pos) {
@@ -89,7 +92,8 @@ impl WindowsCore {
         let going = self.outgoing(managed.display_id, what, Some(target.hwnd));
         delivered(
             Some(going),
-            self.post(
+            self.post_since(
+                takeovers,
                 managed.display_id,
                 &target,
                 &PostedInput::Button {
@@ -101,12 +105,17 @@ impl WindowsCore {
             ),
         )?;
 
+        if down {
+            let pressed = Pressed {
+                hwnd: target.hwnd,
+                pid: target.pid,
+                press,
+            };
+            self.keep_press(managed.display_id, pressed, takeovers)?;
+        } else if let Some(d) = self.registry.lock().displays.get_mut(&managed.display_id) {
+            d.pressed.take_if(|p| p.press == press);
+        }
         self.record_pointer_and_focus(managed.display_id, x, y, Some(target.hwnd));
-        let pressed = down.then_some(Pressed {
-            hwnd: target.hwnd,
-            press,
-        });
-        self.set_pressed(managed.display_id, pressed);
         Ok(input_reply(InputRoute::PostMessage, target.hwnd))
     }
 
@@ -119,14 +128,28 @@ impl WindowsCore {
         target: &WindowInfo,
         input: &PostedInput<'_>,
     ) -> Result<(), WindowError> {
-        let takeovers = || self.elements.lock().takeovers(display_id);
-        let before = takeovers();
+        self.post_since(self.takeovers(display_id), display_id, target, input)
+    }
+
+    /// How often the user took over the display so far.
+    fn takeovers(&self, display_id: u64) -> u64 {
+        self.elements.lock().takeovers(display_id)
+    }
+
+    /// As [`Self::post`], for input that any Takeover after the first `before` ones stops.
+    fn post_since(
+        &self,
+        before: u64,
+        display_id: u64,
+        target: &WindowInfo,
+        input: &PostedInput<'_>,
+    ) -> Result<(), WindowError> {
         let gate = |pid| {
             let refuse = |err: CoreError| WindowError::Refused(err.message);
             let policy = (pid != target.pid).then(|| self.check_target_policy(pid));
-            let shows = still_shows(&self.backend, &self.registry, display_id, target.hwnd);
+            let shows = still_shows(&self.backend, &self.registry, display_id, target);
             // Last, since the user may take over while the others are asked.
-            if self.is_takeover_active(display_id) || takeovers() != before {
+            if self.is_takeover_active(display_id) || self.takeovers(display_id) != before {
                 return Err(refuse(taken_over(display_id)));
             }
             if !shows {
@@ -145,24 +168,31 @@ impl WindowsCore {
         self.backend.post_input(target.hwnd, input, &gate)
     }
 
-    /// Record an agent's press, or its release. A press that lost its display or met a
-    /// Takeover meanwhile is let go, since its release will be refused.
-    pub(super) fn set_pressed(&self, display_id: u64, pressed: Option<Pressed>) {
-        let lost = match self.registry.lock().displays.get_mut(&display_id) {
-            Some(d) => {
-                d.pressed = pressed;
-                None
-            }
-            None => pressed,
-        };
-        if let Some(lost) = lost {
-            let releases = Arc::clone(&self.registry.lock().releases);
-            Releasing::new(&releases, (display_id, lost)).start(&self.backend, None);
-            return;
+    /// Record a press that went out. One that lost its display is let go instead, as is one
+    /// that met a Takeover after the first `before` ones, even if the user handed back already.
+    fn keep_press(&self, display_id: u64, pressed: Pressed, before: u64) -> Result<(), CoreError> {
+        // Locked in the order `set_takeover` does, so a Takeover comes before this or finds the
+        // press on its display.
+        let active = self.takeover_displays.lock();
+        let over = active.contains(&display_id) || self.takeovers(display_id) != before;
+        let mut reg = self.registry.lock();
+        let display = reg.displays.get_mut(&display_id);
+        let lives = display.is_some();
+        if let Some(display) = display.filter(|_| !over) {
+            display.pressed = Some(pressed);
+            return Ok(());
         }
-        if self.is_takeover_active(display_id) {
-            self.drop_press(display_id);
+        let releasing = Releasing::new(&reg.releases, (display_id, pressed));
+        drop(reg);
+        drop(active);
+        // Nobody asks for the numbers of a display that ended.
+        releasing.start(&self.backend, lives.then_some(&self.elements));
+        if lives {
+            return Err(taken_over(display_id));
         }
+        Err(CoreError::not_found(format!(
+            "display {display_id} ended before the press was over"
+        )))
     }
 
     /// Let go of the button the agent holds before its next gesture on `window`, and of one
@@ -238,18 +268,19 @@ impl WindowsCore {
     }
 }
 
-/// Whether `hwnd` still shows on `display_id`. An app may move or hide its window at any time.
+/// Whether `target` still shows on `display_id`. An app may move, hide or close its window at any
+/// time, and Windows may give the number of a closed one to another app.
 pub(super) fn still_shows(
     backend: &Arc<dyn HostBackend>,
     registry: &Mutex<DisplayRegistry>,
     display_id: u64,
-    hwnd: u64,
+    target: &WindowInfo,
 ) -> bool {
     let bounds = registry.lock().displays.get(&display_id).map(|d| d.bounds);
-    let window = backend.inspect_window(hwnd);
+    let window = backend.inspect_window(target.hwnd);
     bounds.zip(window).is_some_and(|(display, window)| {
         let shown = window.visible && !window.minimized && !window.cloaked;
-        shown && window_belongs_to_display(window.bounds, display)
+        shown && window.pid == target.pid && window_belongs_to_display(window.bounds, display)
     })
 }
 

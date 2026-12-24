@@ -2,7 +2,7 @@ use super::{
     ACTION_TIMEOUT, Start, UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns,
     UiaRuntimeId, UiaTreeRead, UiaWalkStep, classify_uia_hresult, extended,
 };
-use crate::win::background::{self, Step};
+use crate::win::background::{self, Began, Step};
 use crate::win::ccd::ScreenRect;
 use crate::win::windows::WindowError;
 use agent_screen_model::tree::{MAX_DEPTH, MAX_VISITS, TruncationReasons};
@@ -343,6 +343,7 @@ pub(super) fn perform_uia_action(
     action: &UiaAction,
     unrestricted: bool,
     start: Start<'_>,
+    began: &Began,
 ) -> Result<UiaActionOutcome, UiaError> {
     let _com = ComGuard::init_mta()?;
     let uia = create_automation()?;
@@ -420,7 +421,10 @@ pub(super) fn perform_uia_action(
         front.reaches(app.cast_unsigned());
     }
     // SAFETY: executing UIA pattern calls on the validated live COM element.
-    let done = unsafe { execute_pattern(hwnd, &walker, &elem, (action, unrestricted), start) };
+    let done = unsafe {
+        let how = (action, unrestricted);
+        execute_pattern(hwnd, &walker, &elem, how, start, began)
+    };
     done.map_err(|why| refused.take().unwrap_or(why))
 }
 
@@ -477,6 +481,7 @@ fn click_element(
     walker: &IUIAutomationTreeWalker,
     elem: &IUIAutomationElement,
     start: impl Fn(Step) -> Result<(), UiaError>,
+    began: &Began,
 ) -> Result<UiaActionOutcome, UiaError> {
     // SAFETY: reads properties of a valid element.
     let (offscreen, bounds) =
@@ -515,7 +520,7 @@ fn click_element(
             }
             !moved.get() && start(step).is_ok()
         };
-        result = background::click_control(hwnd, target, at, &start);
+        result = background::click_control(hwnd, target, at, &start, began);
         if moved.get() {
             result = Err(WindowError::Covered(hwnd));
         }
@@ -556,13 +561,14 @@ unsafe fn execute_press(
     walker: &IUIAutomationTreeWalker,
     elem: &IUIAutomationElement,
     start: impl Fn(Step) -> Result<(), UiaError>,
+    began: &Began,
 ) -> Result<UiaActionOutcome, UiaError> {
     // SAFETY: querying and invoking COM UIA patterns on a valid `IUIAutomationElement`.
     unsafe {
         if let Ok(inv) = elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
         {
             if raises_its_window(elem) {
-                return click_element(hwnd, walker, elem, start);
+                return click_element(hwnd, walker, elem, start, began);
             }
             start(Step::Act)?;
             inv.Invoke()
@@ -572,7 +578,7 @@ unsafe fn execute_press(
         if let Ok(tog) = elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
         {
             if raises_its_window(elem) {
-                return click_element(hwnd, walker, elem, start);
+                return click_element(hwnd, walker, elem, start, began);
             }
             start(Step::Act)?;
             tog.Toggle()
@@ -650,11 +656,12 @@ unsafe fn execute_pattern(
     elem: &IUIAutomationElement,
     (action, unrestricted): (&UiaAction, bool),
     start: impl Fn(Step) -> Result<(), UiaError>,
+    began: &Began,
 ) -> Result<UiaActionOutcome, UiaError> {
     // SAFETY: all COM pattern calls below operate on the caller's validated `IUIAutomationElement`.
     unsafe {
         match action {
-            UiaAction::Press => execute_press(hwnd, walker, elem, start),
+            UiaAction::Press => execute_press(hwnd, walker, elem, start, began),
             UiaAction::ShowMenu => {
                 if let Ok(ec) = elem.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                     UIA_ExpandCollapsePatternId,

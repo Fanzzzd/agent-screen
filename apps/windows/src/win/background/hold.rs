@@ -3,7 +3,8 @@ use super::Press;
 use super::frame::wait_for_moves;
 use super::front::UserFront;
 use super::held_button::HeldState;
-use super::held_in::Ending;
+use super::held_in::{Ending, cancel_release, release_goes_on};
+use super::owner::Owners;
 use super::pace::{Read, let_it_read_by};
 use super::parts::{Edges, Part, Track};
 use super::reach::process_of;
@@ -82,9 +83,20 @@ impl Hold {
 struct Held {
     press: Press,
     /// Not known until the press has arrived.
-    hold: Option<Hold>,
+    hold: Option<(Hold, Owners)>,
     /// The app sees the button as held until this drops.
     state: State,
+}
+
+impl Held {
+    fn owners(&self) -> Option<Owners> {
+        self.hold.map(|(_, owners)| owners)
+    }
+
+    /// Refuse input once what the press holds is another window.
+    fn check(&self, raw: u64) -> Result<(), WindowError> {
+        self.owners().map_or(Ok(()), |owners| owners.check(raw))
+    }
 }
 
 /// Whoever ends the press keeps the lock until the button shows as up.
@@ -93,14 +105,17 @@ type State = Arc<Mutex<Option<HeldState>>>;
 /// Show the button as up before its release arrives, and as held to what the app has yet to
 /// read until then.
 /// Whether the app sees the button as up now.
-fn show_up(hold: Option<Hold>, state: &State) -> bool {
+fn show_up(owners: Option<Owners>, state: &State) -> bool {
     let state = state.lock();
-    let (Some(state), Some(hold)) = (&*state, hold) else {
+    let (Some(state), Some(owners)) = (&*state, owners) else {
         return true;
     };
-    let hwnd = hold.window();
+    let hwnd = owners.window();
     let by = Instant::now() + ROOM;
-    while let_it_read_by(hwnd, Instant::now() + CATCH_UP) == Read::No && Instant::now() < by {
+    while owners.hold()
+        && let_it_read_by(hwnd, Instant::now() + CATCH_UP) == Read::No
+        && Instant::now() < by
+    {
         // An app that answers but reads no mark follows the pointer in a loop of its own.
         if ask(hwnd, WM_NULL, 0).is_some() {
             break;
@@ -156,16 +171,17 @@ impl Gesture {
             .ok_or(WindowError::MovedAway(self.raw))
     }
 
-    /// Record what the press holds. A press that ended meanwhile lets go of it.
+    /// Record what the press holds, and whose it was before the press went out. A press that
+    /// ended meanwhile lets go of it.
     pub(super) fn hold(
         self,
         began: &Began,
-        hold: Hold,
+        (hold, owners): (Hold, Owners),
         state: Option<HeldState>,
     ) -> Result<(), WindowError> {
         let held = Held {
             press: self.press,
-            hold: Some(hold),
+            hold: Some((hold, owners)),
             state: Arc::new(Mutex::new(state)),
         };
         let mut holds = HOLDS.lock();
@@ -184,9 +200,9 @@ impl Gesture {
         deliver: impl FnOnce() -> Result<(), WindowError>,
     ) -> Result<(), WindowError> {
         let holds = HOLDS.lock();
-        if holds.get(&self.raw).is_none_or(|h| h.press != self.press) {
-            return Err(WindowError::MovedAway(self.raw));
-        }
+        let held = holds.get(&self.raw).filter(|h| h.press == self.press);
+        held.ok_or(WindowError::MovedAway(self.raw))?
+            .check(self.raw)?;
         deliver()
     }
 
@@ -194,12 +210,12 @@ impl Gesture {
     pub(super) fn follow(self, to: (i32, i32)) {
         let mut holds = HOLDS.lock();
         let held = holds.get_mut(&self.raw).filter(|h| h.press == self.press);
-        if let Some(Hold::Frame { at, moved, .. }) = held.and_then(|h| h.hold.as_mut()) {
+        if let Some((Hold::Frame { at, moved, .. }, _)) = held.and_then(|h| h.hold.as_mut()) {
             *moved |= *at != to;
         }
     }
 
-    pub(super) fn held(self) -> Option<Hold> {
+    fn holds(self) -> Option<(Hold, Owners)> {
         let holds = HOLDS.lock();
         holds
             .get(&self.raw)
@@ -207,14 +223,28 @@ impl Gesture {
             .and_then(|h| h.hold)
     }
 
+    pub(super) fn held(self) -> Option<Hold> {
+        self.holds().map(|(hold, _)| hold)
+    }
+
+    pub(super) fn owners(self) -> Option<Owners> {
+        self.holds().map(|(_, owners)| owners)
+    }
+
+    /// Whether what is still to come of the release may start. A cancelled press ends there,
+    /// also once `end` has taken what it held.
+    pub(super) fn release_goes_on(self) -> Result<(), WindowError> {
+        release_goes_on(self.raw, self.press)
+    }
+
     /// Show the button as up, which waits for the app. The press may be cancelled meanwhile.
     pub(super) fn show_up(self) -> Result<(), WindowError> {
         let shown = {
             let holds = HOLDS.lock();
             let held = holds.get(&self.raw).filter(|h| h.press == self.press);
-            held.map(|held| (held.hold, Arc::clone(&held.state)))
+            held.map(|held| (held.owners(), Arc::clone(&held.state)))
         };
-        let up = shown.is_none_or(|(hold, state)| show_up(hold, &state));
+        let up = shown.is_none_or(|(owners, state)| show_up(owners, &state));
         up.then_some(()).ok_or(WindowError::ButtonStuck(self.raw))
     }
 
@@ -222,8 +252,8 @@ impl Gesture {
         let mut holds = HOLDS.lock();
         let held = holds.get(&self.raw).filter(|h| h.press == self.press)?;
         let ending = held
-            .hold
-            .map(|h| Ending::new(self.raw, self.press, h.window()));
+            .owners()
+            .map(|owners| Ending::new(self.raw, self.press, owners));
         Some((holds.remove(&self.raw)?, ending))
     }
 
@@ -235,39 +265,50 @@ impl Gesture {
         release: impl FnOnce(Option<Hold>) -> Result<(), WindowError>,
     ) -> Result<(), WindowError> {
         let (held, _ending) = self.take().ok_or(WindowError::MovedAway(self.raw))?;
-        release(held.hold).inspect_err(|_| let_go(began, self.raw, &held))
+        let hold = held.hold.map(|(hold, _)| hold);
+        held.check(self.raw)
+            .and_then(|()| release(hold))
+            .inspect_err(|_| let_go(began, self.raw, &held))
     }
 
-    /// Let go of the button without a click.
+    /// Let go of the button without a click. A release that is under way starts nothing more.
     pub(super) fn cancel(self, began: &Began) {
         if let Some((held, _ending)) = self.take() {
             let_go(began, self.raw, &held);
+        } else {
+            cancel_release(self.raw, self.press);
         }
     }
 }
 
 fn let_go(began: &Began, raw: u64, held: &Held) {
-    show_up(held.hold, &held.state);
-    let (hwnd, messages) = match held.hold {
-        Some(Hold::Client { window, button }) => {
+    show_up(held.owners(), &held.state);
+    let Some((hold, owners)) = held.hold else {
+        return;
+    };
+    let (hwnd, messages) = match hold {
+        Hold::Client { window, button } => {
             let outside = pack_point_lparam(-1, -1);
             let up = (up_message(button), 0, outside);
             (window as HWND, vec![(WM_CANCELMODE, 0, 0), up])
         }
-        Some(Hold::Thumb {
+        Hold::Thumb {
             window, vertical, ..
-        }) => {
+        } => {
             let (msg, wparam) = scroll_bar_message(vertical, SB_ENDSCROLL, 0);
             (window as HWND, vec![(msg, wparam, 0)])
         }
-        Some(Hold::Frame { window, .. }) => {
+        Hold::Frame { window, .. } => {
             wait_for_moves(window as HWND, ROOM);
             return;
         }
         // The press has posted it all, and the app may not have read it.
-        Some(Hold::Done { window }) => (window as HWND, Vec::new()),
-        Some(Hold::Command { .. }) | None => return,
+        Hold::Done { window } => (window as HWND, Vec::new()),
+        Hold::Command { .. } => return,
     };
+    if !owners.hold() {
+        return;
+    }
     // The app may come to the front for the release, long after the press.
     let front = UserFront::for_release(raw);
     if let Ok(front) = &front {
@@ -275,15 +316,19 @@ fn let_go(began: &Began, raw: u64, held: &Held) {
     }
     let by = Instant::now() + ROOM;
     let sent = messages.into_iter().try_for_each(|message| {
-        post_by(hwnd, message, by)?;
-        began.set();
+        // The app may close the control, and Windows give its number away, before each try.
+        if post_by(hwnd, message, by, || owners.hold())? {
+            began.set();
+        }
         Ok::<_, WindowError>(())
     });
     if let Err(err) = sent {
         tracing::warn!(raw, %err, "windows: could not release a held button");
         return;
     }
-    wait_until_read(raw, hwnd, by);
+    if owners.hold() {
+        wait_until_read(raw, hwnd, by);
+    }
 }
 
 /// Post the button-up of a press, and wait until the app has read it.

@@ -3,6 +3,7 @@ use super::front::UserFront;
 use super::held_button::HeldState;
 use super::hold::{Gesture, Hold, release_client, up_message, wait_until_read};
 use super::keys::{post_key_chord, post_text};
+use super::owner::{Owner, Owners};
 use super::pace::{Read, let_it_read};
 use super::parts::{Edges, Part, is_double, may_land, while_ready};
 use super::reach::{
@@ -72,37 +73,40 @@ pub(super) fn send(
     wparam: WPARAM,
     lparam: LPARAM,
 ) -> Result<(), WindowError> {
-    post(hwnd, msg, wparam, lparam)?;
-    began.set();
-    Ok(())
+    began.post(hwnd as usize as u64, || post(hwnd, msg, wparam, lparam))
 }
 
 /// How long an app may take to make room for a release.
 pub(super) const ROOM: Duration = Duration::from_secs(2);
 
 /// For what ends a press, which must not get lost: post again while the app has too many
-/// messages to read. An app that has gone holds nothing.
+/// messages to read. A window that has gone holds nothing, nor does one that got its number.
 pub(super) fn post_when_room(
     hwnd: HWND,
     (msg, wparam, lparam): (u32, WPARAM, LPARAM),
 ) -> Result<(), WindowError> {
-    post_by(hwnd, (msg, wparam, lparam), Instant::now() + ROOM)
+    let owner = Owner::of(hwnd);
+    let still = || owner.is_some_and(Owner::still);
+    post_by(hwnd, (msg, wparam, lparam), Instant::now() + ROOM, still).map(drop)
 }
 
-/// As `post_when_room`, but try no later than `by`.
+/// As `post_when_room`, but try no later than `by`, and only while the handle is `still` the
+/// window that was pressed. Whether it went out.
 pub(super) fn post_by(
     hwnd: HWND,
     (msg, wparam, lparam): (u32, WPARAM, LPARAM),
     by: Instant,
-) -> Result<(), WindowError> {
-    loop {
+    still: impl Fn() -> bool,
+) -> Result<bool, WindowError> {
+    while still() {
         match post(hwnd, msg, wparam, lparam) {
             // SAFETY: only reads whether the handle is a window.
-            Err(_) if unsafe { IsWindow(hwnd) } == 0 => return Ok(()),
+            Err(_) if unsafe { IsWindow(hwnd) } == 0 => break,
             Err(_) if Instant::now() < by => std::thread::sleep(ROOM / 40),
-            sent => return sent,
+            sent => return sent.map(|()| true),
         }
     }
+    Ok(false)
 }
 
 /// Ask `hwnd` and wait for its answer; `None` when it does not respond in time.
@@ -256,17 +260,20 @@ fn begin_press(
     aim: &Aim<'_>,
 ) -> Result<(), WindowError> {
     let top = leave_user_focus(raw)?;
+    let owner = Owner::of(top).ok_or(WindowError::InvalidHandle(raw))?;
     (aim.gate)(process_of(top))?;
     if gesture.begin()? {
         aim.began.set();
     }
     let spot = arrive(raw, top, (x, y), aim)?;
     let Spot { hwnd, part, .. } = spot;
+    let owners = Owners::new(raw, owner, hwnd)?;
     // Each wait gives the user time to take over.
     let reached =
         |within: Within| within.control == hwnd || !within.itself && contains(within.control, hwnd);
     let in_reach = || -> Result<(), WindowError> {
         gesture.ensure_current()?;
+        owners.check(raw)?;
         still_ready(raw, top, hwnd)?;
         if !aim.within.is_none_or(reached) {
             return Err(WindowError::Covered(raw));
@@ -356,21 +363,22 @@ fn begin_press(
         (Part::Outside, _) => return Err(WindowError::MovedAway(raw)),
         _ => return Err(WindowError::NeedsRealInput),
     };
-    gesture.hold(aim.began, hold, state)?;
+    let owners = owners.holding(raw, hold.window())?;
+    gesture.hold(aim.began, (hold, owners), state)?;
     let mut pressed = PRESSED.lock();
     pressed.retain(|window, _| live(*window).is_ok());
     pressed.insert(raw, (hwnd as usize, part));
     Ok(())
 }
 
-/// `goes_on` is asked once the move is on its way, so a cancelled press either waits for it or
-/// stops it.
+/// `gate` is asked with the app of the window when the turn of the move comes, so a cancelled
+/// press or a Takeover either comes after its start or stops it.
 fn drag_frame(
     began: &Began,
     hold: Hold,
     x: i32,
     y: i32,
-    goes_on: impl Fn() -> bool + Send + 'static,
+    gate: Gate<'_>,
 ) -> Result<(), WindowError> {
     let Hold::Frame {
         window,
@@ -402,7 +410,8 @@ fn drag_frame(
             .ok_or(WindowError::TooLarge(window as u64))?
     };
     let allowed = move |now| may_land(from, now, area, display);
-    drag_to(began, hwnd, (from, to), goes_on, allowed)
+    let may_start = || gate(process_of(hwnd));
+    drag_to(began, hwnd, (from, to), may_start, allowed)
 }
 
 /// What `gesture` holds on `raw`, if it may still take input. Otherwise the press ends here.
@@ -415,7 +424,13 @@ fn held_on(
     gesture.ensure_current()?;
     let held = gesture.held();
     if let Some(hwnd) = held.map(Hold::window)
-        && let Err(refused) = while_ready(|| still_held(raw, hwnd), || gate(process_of(hwnd)))
+        && let Err(refused) = while_ready(
+            || {
+                gesture.while_held(|| Ok(()))?;
+                still_held(raw, hwnd)
+            },
+            || gate(process_of(hwnd)),
+        )
     {
         gesture.cancel(began);
         return Err(refused);
@@ -455,7 +470,11 @@ pub(super) fn move_to(
             })
         }
         Some(hold @ Hold::Frame { .. }) => {
-            drag_frame(began, hold, x, y, move || gesture.ensure_current().is_ok())
+            let gate: Gate<'_> = &|app| {
+                gate(app)?;
+                gesture.while_held(|| Ok(()))
+            };
+            drag_frame(began, hold, x, y, gate)
         }
         Some(hold @ Hold::Thumb { .. }) => {
             gesture.while_held(|| drag_thumb(began, hold, (x, y), SB_THUMBTRACK))
@@ -549,21 +568,26 @@ pub(super) fn release(
         }
         _ => false,
     };
-    // Takeover may have ended the press since. What the press held goes with it.
+    // Takeover may have ended the press since. What the press held goes with it. A release that
+    // has to wait asks again, since the press can no longer be ended then.
+    let gate: Gate<'_> = &|app| {
+        gate(app)?;
+        gesture.release_goes_on()
+    };
     let released = gesture.end(began, |held| {
-        let_up(began, raw, held, (x, y), button, still_on)
+        let_up(began, raw, held, ((x, y), button, still_on), gate)
     });
     released.and(up)
 }
 
-/// Release what a press held, and wait until the app has read it.
+/// Release what a press held, and wait until the app has read it. `gate` is asked before what
+/// may only start after a wait.
 pub(super) fn let_up(
     began: &Began,
     raw: u64,
     held: Option<Hold>,
-    (x, y): (i32, i32),
-    button: MouseButton,
-    still_on: bool,
+    ((x, y), button, still_on): ((i32, i32), MouseButton, bool),
+    gate: Gate<'_>,
 ) -> Result<(), WindowError> {
     match held {
         Some(Hold::Client { window, .. }) => {
@@ -586,7 +610,7 @@ pub(super) fn let_up(
             wait_until_read(raw, window as HWND, Instant::now() + ROOM);
             Ok(())
         }
-        Some(hold @ Hold::Frame { .. }) => drag_frame(began, hold, x, y, || true),
+        Some(hold @ Hold::Frame { .. }) => drag_frame(began, hold, x, y, gate),
         // What the press did may still be unread.
         Some(Hold::Done { window }) => {
             wait_until_read(raw, window as HWND, Instant::now() + ROOM);
@@ -663,11 +687,13 @@ fn send_input(
 
 /// Click `control`, or a part of it, inside `raw` and nothing that covers it. With `itself`
 /// the target is something `control` draws, so another control inside it covers the target.
+/// `start` only allows the press. `began` tells whether it went out.
 pub(in crate::win) fn click_control(
     raw: u64,
     (control, itself): (u64, bool),
     at: (i32, i32),
     start: Start<'_>,
+    began: &Began,
 ) -> Result<(), WindowError> {
     let gesture = Gesture::new(raw);
     let owner = process_of(live(raw)?);
@@ -692,8 +718,7 @@ pub(in crate::win) fn click_control(
         over: window_over(at),
         gate: &gate,
         act: &act,
-        // The core counts the press as sent once it is granted.
-        began: &Began::default(),
+        began,
     };
     let clicked = click(gesture, raw, at, MouseButton::Left, 0, &aim);
     start(Step::LetGo);
@@ -740,14 +765,15 @@ pub(super) fn scroll(
         enabled(raw, hwnd)?;
         spot.still_at(raw, top, (x, y))
     };
-    while_ready(takes_it, || gate(process_of(hwnd)))?;
+    takes_it()?;
     let held = held.and_then(|(window, press)| {
         let gesture = Gesture::of(window, press);
         let hold = gesture.held()?;
         // The app may have hidden the held window or its pressed control, or moved one to
         // another display. The core ends the press then, before its next input.
         let holder = live(window).ok()?;
-        let here = still_held(window, hold.window()).is_ok()
+        let here = gesture.while_held(|| Ok(())).is_ok()
+            && still_held(window, hold.window()).is_ok()
             && shows(holder)
             && on_display_of(live(raw).ok()?, holder).ok()?;
         here.then_some((gesture, hold))
@@ -763,5 +789,8 @@ pub(super) fn scroll(
         .map(|(msg, units)| (msg, usize::from(units.cast_unsigned()) << 16 | keys));
     // Wheel messages carry screen coordinates, unlike the other mouse messages.
     let lparam = pack_point_lparam(x, y);
-    post_wheel(began, hwnd, &steps.collect::<Vec<_>>(), lparam, holder)
+    let steps: Vec<_> = steps.collect();
+    // The app or the user may be quicker than the second axis.
+    let allowed = || while_ready(takes_it, || gate(process_of(hwnd)));
+    post_wheel(began, hwnd, &steps, lparam, holder, allowed)
 }

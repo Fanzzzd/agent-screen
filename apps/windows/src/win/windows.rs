@@ -444,7 +444,7 @@ pub fn return_window(hwnd: u64, target: ScreenRect) -> Result<Placement, WindowE
 pub fn is_moving(hwnd: u64) -> bool {
     #[cfg(windows)]
     {
-        win_impl::is_moving(hwnd)
+        moves::is_moving(hwnd)
     }
     #[cfg(not(windows))]
     {
@@ -468,10 +468,16 @@ pub fn place_window_no_activate(hwnd: u64, target: ScreenRect) -> Result<Placeme
     }
 }
 
+#[cfg(any(windows, test))]
+mod moves;
+#[cfg(windows)]
+pub(super) use moves::move_if_allowed;
+#[cfg(all(windows, test))]
+pub(super) use moves::move_in_order;
 #[cfg(windows)]
 mod win_impl;
 #[cfg(windows)]
-pub(super) use win_impl::{is_cloaked, is_desktop, move_in_order, read_class_name};
+pub(super) use win_impl::{is_cloaked, is_desktop, read_class_name};
 
 #[cfg(test)]
 mod tests {

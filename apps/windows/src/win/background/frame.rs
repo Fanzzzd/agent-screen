@@ -3,7 +3,7 @@ use super::attach::ACT_TIMEOUT;
 use super::win_impl::ask;
 use crate::win::ccd::ScreenRect;
 use crate::win::delivery::Began;
-use crate::win::windows::{Placement, WindowError, is_moving, move_in_order};
+use crate::win::windows::{WindowError, is_moving, move_if_allowed};
 use std::io;
 use std::mem::size_of;
 use std::ptr::null_mut;
@@ -136,22 +136,18 @@ pub(super) fn least_size(hwnd: HWND) -> (i32, i32) {
 /// Move or resize `hwnd` during a drag that began at `from`. An app may choose another place
 /// or size than `to`; the window goes back when that is not `allowed`. All of that is one of
 /// the window's moves, so when a busy app gets to it late, a placement or a return that was
-/// asked for since still comes after. It does nothing when `goes_on` says no by then.
+/// asked for since still comes after. `may_start` is asked when its turn comes. A move that an
+/// earlier one held up for too long never starts.
 pub(super) fn drag_to(
     began: &Began,
     hwnd: HWND,
     (from, to): (ScreenRect, ScreenRect),
-    goes_on: impl Fn() -> bool + Send + 'static,
+    may_start: impl FnOnce() -> Result<(), WindowError>,
     allowed: impl Fn(ScreenRect) -> bool + Send + 'static,
 ) -> Result<(), WindowError> {
     let window = hwnd as usize;
     let raw = window as u64;
-    let moves = began.clone();
     let step = move || {
-        if !goes_on() {
-            return Err(WindowError::MovedAway(raw));
-        }
-        moves.set();
         let hwnd = window as HWND;
         set_frame(hwnd, to)?;
         if allowed(bounds_of(hwnd)?) {
@@ -160,14 +156,7 @@ pub(super) fn drag_to(
         set_frame(hwnd, from)?;
         Err(WindowError::TooLarge(raw))
     };
-    match move_in_order(raw, ACT_TIMEOUT, step)? {
-        Placement::Done => Ok(()),
-        // The window may still move once its app gets to it.
-        Placement::Queued => {
-            began.set();
-            Err(WindowError::Unresponsive(raw))
-        }
-    }
+    move_if_allowed(began, raw, ACT_TIMEOUT, may_start, step)
 }
 
 /// Whether a double click on the title bar maximizes `hwnd`, or restores it.
@@ -189,7 +178,7 @@ pub(super) fn wait_for_moves(hwnd: HWND, within: Duration) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::win::windows::return_window;
+    use crate::win::windows::{move_in_order, return_window};
     use std::ptr::null;
     use std::sync::mpsc::channel;
     use windows_sys::Win32::Foundation::{LRESULT, WPARAM};
@@ -285,10 +274,10 @@ mod tests {
             assert_eq!(least_size(hwnd), (300, 200));
             let right = ScreenRect::new(120, 60, 420, 300);
             let [moved, went_back] = [Began::default(), Began::default()];
-            drag_to(&moved, hwnd, (FROM, right), || true, inside).unwrap();
+            drag_to(&moved, hwnd, (FROM, right), || Ok(()), inside).unwrap();
             assert!(moved.get());
             assert_eq!(bounds_of(hwnd).unwrap(), right);
-            assert!(drag_to(&went_back, hwnd, (FROM, NARROW), || true, inside).is_err());
+            assert!(drag_to(&went_back, hwnd, (FROM, NARROW), || Ok(()), inside).is_err());
             assert!(went_back.get());
             assert_eq!(bounds_of(hwnd).unwrap(), FROM);
         });
@@ -299,7 +288,8 @@ mod tests {
         with_wide_window(Duration::ZERO, |hwnd| {
             let right = ScreenRect::new(120, 60, 420, 300);
             let began = Began::default();
-            assert!(drag_to(&began, hwnd, (FROM, right), || false, inside).is_err());
+            let ended = || Err(WindowError::MovedAway(1));
+            assert!(drag_to(&began, hwnd, (FROM, right), ended, inside).is_err());
             assert!(!began.get());
             assert_eq!(bounds_of(hwnd).unwrap(), FROM);
         });
@@ -323,7 +313,7 @@ mod tests {
     fn a_busy_app_that_resizes_its_window_later_does_not_leave_it_outside() {
         with_wide_window(ACT_TIMEOUT * 2, |hwnd| {
             let began = Began::default();
-            let late = drag_to(&began, hwnd, (FROM, NARROW), || true, inside);
+            let late = drag_to(&began, hwnd, (FROM, NARROW), || Ok(()), inside);
             assert!(matches!(late, Err(WindowError::Unresponsive(_))));
             assert!(began.get(), "the app moves its window once it reads again");
             wait_for_moves(hwnd, ACT_TIMEOUT * 10);
@@ -332,9 +322,29 @@ mod tests {
     }
 
     #[test]
+    fn a_drag_that_an_earlier_move_held_up_never_starts() {
+        with_wide_window(Duration::ZERO, |hwnd| {
+            let raw = hwnd as usize as u64;
+            let (go, until) = channel::<()>();
+            let earlier = move || {
+                until.recv().ok();
+                Ok(())
+            };
+            move_in_order(raw, Duration::ZERO, earlier).unwrap();
+            let (began, right) = (Began::default(), ScreenRect::new(120, 60, 420, 300));
+            let late = drag_to(&began, hwnd, (FROM, right), || Ok(()), inside);
+            assert!(matches!(late, Err(WindowError::Unresponsive(_))));
+            assert!(!began.get());
+            drop(go);
+            wait_for_moves(hwnd, ACT_TIMEOUT * 10);
+            assert_eq!(bounds_of(hwnd).unwrap(), FROM);
+        });
+    }
+
+    #[test]
     fn a_window_returned_during_a_late_drag_stays_where_it_was_returned_to() {
         with_wide_window(ACT_TIMEOUT * 2, |hwnd| {
-            drag_to(&Began::default(), hwnd, (FROM, NARROW), || true, inside).unwrap_err();
+            drag_to(&Began::default(), hwnd, (FROM, NARROW), || Ok(()), inside).unwrap_err();
             let home = ScreenRect::new(700, 60, 420, 310);
             return_window(hwnd as usize as u64, home).unwrap();
             wait_for_moves(hwnd, ACT_TIMEOUT * 10);

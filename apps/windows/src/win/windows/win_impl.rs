@@ -1,12 +1,10 @@
 //! Win32 window queries, placement and state.
 
+use super::moves::{is_moving, move_in_order};
 use super::{Placement, WindowError, WindowInfo};
 use crate::win::ccd::ScreenRect;
-use parking_lot::Mutex;
-use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::ptr::null_mut;
-use std::sync::mpsc;
 use std::time::Duration;
 use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
@@ -228,57 +226,6 @@ fn to_rect(bounds: ScreenRect) -> RECT {
         top: bounds.y,
         right: bounds.right(),
         bottom: bounds.bottom(),
-    }
-}
-
-type Move = Box<dyn FnOnce() + Send>;
-
-/// The moves each window still has to make, oldest first. A window is here until the
-/// thread that runs its moves is done.
-static MOVES: Mutex<BTreeMap<u64, VecDeque<Move>>> = Mutex::new(BTreeMap::new());
-
-pub(super) fn is_moving(raw_hwnd: u64) -> bool {
-    MOVES.lock().contains_key(&raw_hwnd)
-}
-
-/// Run `step` after the window's earlier moves, and wait up to `patience` for it. A move
-/// runs the app's handlers, which may never return, so it gets a thread. `SetWindowPlacement`
-/// has no usable alternative: a minimized window ignores `WPF_ASYNCWINDOWPLACEMENT`.
-pub(in crate::win) fn move_in_order(
-    raw_hwnd: u64,
-    patience: Duration,
-    step: impl FnOnce() -> Result<(), WindowError> + Send + 'static,
-) -> Result<Placement, WindowError> {
-    let (done, result) = mpsc::channel();
-    let step: Move = Box::new(move || {
-        done.send(step()).ok();
-    });
-    {
-        let mut moves = MOVES.lock();
-        if let Some(waiting) = moves.get_mut(&raw_hwnd) {
-            waiting.push_back(step);
-        } else {
-            moves.insert(raw_hwnd, VecDeque::from([step]));
-            std::thread::spawn(move || run_moves(raw_hwnd));
-        }
-    }
-    match result.recv_timeout(patience) {
-        Ok(moved) => moved.map(|()| Placement::Done),
-        Err(_) => Ok(Placement::Queued),
-    }
-}
-
-fn run_moves(raw_hwnd: u64) {
-    loop {
-        let step = {
-            let mut moves = MOVES.lock();
-            let Some(step) = moves.get_mut(&raw_hwnd).and_then(VecDeque::pop_front) else {
-                moves.remove(&raw_hwnd);
-                return;
-            };
-            step
-        };
-        step();
     }
 }
 

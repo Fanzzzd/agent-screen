@@ -19,11 +19,11 @@ use windows_sys::Win32::UI::Input::Ime::ImmGetDefaultIMEWnd;
 use windows_sys::Win32::UI::Input::KeyboardAndMouse::EnableWindow;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DefWindowProcW, DestroyWindow, DispatchMessageW, GA_PARENT, GWL_STYLE, GWLP_HWNDPARENT,
-    GWLP_WNDPROC, HTCLOSE, HWND_MESSAGE, ICON_BIG, InSendMessage, IsWindowVisible, MSG, MoveWindow,
-    PM_NOREMOVE, PM_REMOVE, PeekMessageW, SW_HIDE, SW_SHOWNOACTIVATE, SendMessageW, SetParent,
-    SetWindowLongPtrW, SetWindowLongW, ShowWindow, WM_LBUTTONDOWN, WM_MOUSEMOVE, WM_MOUSEWHEEL,
-    WM_NCHITTEST, WM_SETFOCUS, WM_SETICON, WM_SYSCOMMAND, WS_CHILD, WS_POPUP, WS_VISIBLE,
-    WindowFromPoint,
+    GWLP_WNDPROC, HTCLOSE, HWND_MESSAGE, HWND_TOPMOST, ICON_BIG, InSendMessage, IsWindowVisible,
+    MSG, MoveWindow, PM_NOREMOVE, PM_REMOVE, PeekMessageW, SW_HIDE, SW_SHOWNOACTIVATE,
+    SWP_NOACTIVATE, SendMessageW, SetParent, SetWindowLongPtrW, SetWindowLongW, SetWindowPos,
+    ShowWindow, WM_LBUTTONDOWN, WM_MOUSEHWHEEL, WM_MOUSEMOVE, WM_MOUSEWHEEL, WM_NCHITTEST,
+    WM_SETFOCUS, WM_SETICON, WM_SYSCOMMAND, WS_CHILD, WS_POPUP, WS_VISIBLE, WindowFromPoint,
 };
 
 type Fields = [HWND; 2];
@@ -113,6 +113,13 @@ unsafe extern "system" fn close_button(
     unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
 }
 
+/// Put a window of the calling thread at `AT`, over whatever else the desktop shows there, as a
+/// console window may.
+fn over_all(hwnd: HWND) {
+    // SAFETY: moves the window of a test.
+    unsafe { SetWindowPos(hwnd, HWND_TOPMOST, AT.0, AT.1, 50, 50, SWP_NOACTIVATE) };
+}
+
 fn run_app(
     input: impl FnOnce(u64, Gate<'_>) -> Result<(), WindowError> + Send + 'static,
     starts: impl Fn(Fields),
@@ -123,8 +130,8 @@ fn run_app(
     let fields = [front_window(), front_window()];
     // SAFETY: the windows belong to this thread.
     unsafe {
-        // Away from the windows of other tests, one field beside the other.
-        MoveWindow(top, AT.0, AT.1, 50, 50, 0);
+        // One field beside the other.
+        over_all(top);
         for (x, field) in [0, 25].into_iter().zip(fields) {
             SetWindowLongW(field, GWL_STYLE, (WS_CHILD | SS_NOTIFY).cast_signed());
             SetParent(field, top);
@@ -147,7 +154,13 @@ fn run_app(
     });
     let (mut gates, mut arrived, mut changed_at) = (0, 0, None);
     let is_input = |message| {
-        let pointer = [WM_MOUSEMOVE, WM_LBUTTONDOWN, WM_MOUSEWHEEL, WM_SYSCOMMAND];
+        let pointer = [
+            WM_MOUSEMOVE,
+            WM_LBUTTONDOWN,
+            WM_MOUSEWHEEL,
+            WM_MOUSEHWHEEL,
+            WM_SYSCOMMAND,
+        ];
         matches!(message, Some(WM_CHAR | WM_KEYDOWN))
             || message.is_some_and(|m| pointer.contains(&m))
     };
@@ -408,7 +421,7 @@ fn is_covered(_: HWND) {
     let cover = front_window();
     // SAFETY: the new window belongs to this thread.
     unsafe {
-        MoveWindow(cover, AT.0, AT.1, 50, 50, 0);
+        over_all(cover);
         ShowWindow(cover, SW_SHOWNOACTIVATE);
     }
 }
@@ -421,7 +434,14 @@ fn at_point() -> u64 {
 }
 
 fn click_first(raw: u64, gate: Gate<'_>) -> Result<(), WindowError> {
-    click_control(raw, (at_point(), false), IN_FIRST, &|_| gate(0).is_ok())
+    let start = |_| gate(0).is_ok();
+    click_control(
+        raw,
+        (at_point(), false),
+        IN_FIRST,
+        &start,
+        &Began::default(),
+    )
 }
 
 fn no_start(_: Fields) {}
@@ -726,7 +746,14 @@ fn a_click_for_a_control_does_not_reach_one_that_left_it() {
     let click_outer: Input = |raw, gate| {
         // SAFETY: reads the relation of window handles.
         let outer = unsafe { GetAncestor(at_point() as HWND, GA_PARENT) };
-        click_control(raw, (outer as u64, false), IN_FIRST, &|_| gate(0).is_ok())
+        let start = |_| gate(0).is_ok();
+        click_control(
+            raw,
+            (outer as u64, false),
+            IN_FIRST,
+            &start,
+            &Began::default(),
+        )
     };
     // The field stays at the point.
     let parts: Change = |field| {
@@ -734,40 +761,6 @@ fn a_click_for_a_control_does_not_reach_one_that_left_it() {
         unsafe { SetParent(field, GetAncestor(field, GA_ROOT)) };
     };
     nothing_arrives_after("click", click_outer, nests, parts);
-}
-
-#[test]
-fn a_held_control_that_moves_to_another_window_is_held_there() {
-    let [first, second] = [front_window(), front_window()];
-    let (button, press) = (MouseButton::Left, Press::next());
-    let field = own_window_in(first);
-    let gesture = Gesture::of(first as u64, press);
-    gesture.begin().unwrap();
-    let window = field as usize;
-    gesture
-        .hold(&Began::default(), Hold::Client { window, button }, None)
-        .unwrap();
-    for top in [first, second] {
-        // SAFETY: the windows belong to this thread.
-        unsafe {
-            SetWindowLongW(field, GWL_STYLE, WS_CHILD.cast_signed());
-            SetParent(field, top);
-        }
-        assert_eq!(held_in(first as u64, press), Some(top as u64));
-    }
-    assert_eq!(held_in(first as u64, Press::next()), None);
-    // Its release is still on the way.
-    gesture
-        .end(&Began::default(), |_| {
-            assert_eq!(held_in(first as u64, press), Some(second as u64));
-            Ok(())
-        })
-        .unwrap();
-    assert_eq!(held_in(first as u64, press), None);
-    for hwnd in [first, second] {
-        // SAFETY: as above.
-        unsafe { DestroyWindow(hwnd) };
-    }
 }
 
 /// The field closes as soon as it is pressed.
@@ -789,4 +782,5 @@ fn a_click_that_closes_its_control_has_arrived() {
 }
 
 mod began_tests;
+mod held_tests;
 mod text_tests;

@@ -46,7 +46,8 @@ fn refused_part_way(
         }
     }
     assert!(over.get(), "{name}");
-    assert_eq!(partial.get(), name == "text", "{name}");
+    let several = ["text", "wheel on both axes"].contains(&name);
+    assert_eq!(partial.get(), several, "{name}");
 }
 
 #[test]
@@ -57,8 +58,31 @@ fn a_refusal_counts_as_not_sent_only_until_the_app_got_something() {
     refused_part_way("wheel", |began, raw, gate| {
         scroll(began, raw, IN_FIRST, (0.0, 1.0), None, gate)
     });
+    refused_part_way("wheel on both axes", |began, raw, gate| {
+        scroll(began, raw, IN_FIRST, (1.0, 1.0), None, gate)
+    });
     refused_part_way("hover", |began, raw, gate| {
         move_to(began, raw, None, IN_FIRST, gate)
+    });
+}
+
+#[test]
+fn a_press_that_was_allowed_but_never_posted_is_not_out() {
+    let click = |raw, gate: Gate<'_>| {
+        let field = at_point();
+        let start = |step| {
+            if matches!(step, Step::Press(_)) {
+                is_disabled(field as HWND);
+            }
+            gate(0).is_ok()
+        };
+        deliver(|began| click_control(raw, (field, false), IN_FIRST, &start, began))
+    };
+    in_some_try(|| {
+        let outcome = input_to_fields(click, |_, _| {}, |_| read_next());
+        right(&outcome, |o| {
+            o.arrived == 0 && o.sent.as_ref().is_err_and(WindowError::is_not_sent)
+        })
     });
 }
 

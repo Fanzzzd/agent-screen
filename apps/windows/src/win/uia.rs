@@ -6,7 +6,7 @@
 //! UIA runtime ID across snapshots so stale indices fail closed instead of
 //! acting on an unrelated control.
 
-use crate::win::background::Step;
+use crate::win::background::{Began, Step};
 use crate::win::ccd::ScreenRect;
 use agent_screen_model::tree::{
     Branch, Completeness, Scope, TruncationReasons, cut_line, preview, walk,
@@ -482,21 +482,23 @@ pub fn read_window_uia_tree(hwnd: u64) -> Result<UiaTreeRead, UiaError> {
     }
 }
 
-/// Perform a semantic UIA action on the element identified by `runtime_id` inside `hwnd`.
+/// Perform a semantic UIA action on the element identified by `runtime_id` inside `hwnd`. An
+/// action that clicks marks `began` once its press is out.
 pub fn perform_uia_action(
     hwnd: u64,
     runtime_id: &[i32],
     action: &UiaAction,
     unrestricted: bool,
     start: Start<'_>,
+    began: &Began,
 ) -> Result<UiaActionOutcome, UiaError> {
     #[cfg(windows)]
     {
-        win_impl::perform_uia_action(hwnd, runtime_id, action, unrestricted, start)
+        win_impl::perform_uia_action(hwnd, runtime_id, action, unrestricted, start, began)
     }
     #[cfg(not(windows))]
     {
-        let _ = (hwnd, runtime_id, action, unrestricted, start);
+        let _ = (hwnd, runtime_id, action, unrestricted, start, began);
         Err(UiaError::UnsupportedPlatform)
     }
 }

@@ -130,21 +130,23 @@ pub(super) fn drag_thumb(
     scroll_message(began, window as HWND, vertical, code, to)
 }
 
-/// Post wheel messages. Those that say a button is down go out only while `holder` holds it.
+/// Post wheel messages, one for each axis, and ask whether it is `allowed` right before each. A
+/// refusal after the first leaves that one sent. Those that say a button is down go out only
+/// while `holder` holds it.
 pub(super) fn post_wheel(
     began: &Began,
     hwnd: HWND,
     steps: &[(u32, WPARAM)],
     lparam: LPARAM,
     holder: Option<Gesture>,
+    allowed: impl Fn() -> Result<(), WindowError>,
 ) -> Result<(), WindowError> {
-    let deliver = || {
-        steps
-            .iter()
-            .try_for_each(|&(msg, wparam)| send(began, hwnd, msg, wparam, lparam))
-    };
-    match holder {
-        Some(gesture) => gesture.while_held(deliver),
-        None => deliver(),
-    }
+    steps.iter().try_for_each(|&(msg, wparam)| {
+        allowed()?;
+        let deliver = || send(began, hwnd, msg, wparam, lparam);
+        match holder {
+            Some(gesture) => gesture.while_held(deliver),
+            None => deliver(),
+        }
+    })
 }
