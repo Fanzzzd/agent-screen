@@ -3,7 +3,7 @@ use crate::{Control, card_of, command, env_is, json, locked, manifest, probe, sh
 use agent_screen_model::i18n::{Lang, choose, parse};
 use anyhow::{Context, Result};
 use std::io::Read as _;
-use std::process::Stdio;
+use std::process::{ChildStdin, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -214,6 +214,9 @@ pub(crate) fn open_sign() -> bool {
 /// When the user first used the Mac during the run, in seconds into it.
 pub(super) static YOU_ACTED: parking_lot::Mutex<Option<u64>> = parking_lot::Mutex::new(None);
 
+/// The watcher's stdin, open while the script's checks run.
+static WATCHING: parking_lot::Mutex<Option<ChildStdin>> = parking_lot::Mutex::new(None);
+
 /// With `E2E_ABORT_ON_INPUT=1`, a run the user touched stops acting: from
 /// then on every action, new display and real input of the script fails,
 /// so it ends through its usual cleanup. Reads, ends and closes still go.
@@ -252,7 +255,8 @@ pub fn stop_if_you_acted(what: &str) -> Result<()> {
 
 /// Watch for the user's mouse and keyboard while the script runs. A run
 /// they touched may fail for that alone: the sign and the result say so.
-/// The watcher ends with this process, whose end of its stdin closes.
+/// The watcher ends when `WATCHING` closes: at the result, or as this
+/// process dies.
 fn watch_for_you() {
     let started = Instant::now();
     let watcher = tool("probe").and_then(|probe| {
@@ -266,6 +270,7 @@ fn watch_for_you() {
         crate::e2e_println!("     your input isn't watched: probe didn't start");
         return;
     };
+    *WATCHING.lock() = watcher.stdin.take();
     std::thread::spawn(move || {
         let mut said = String::new();
         if let Some(mut out) = watcher.stdout.take() {
@@ -273,6 +278,9 @@ fn watch_for_you() {
         }
         if watcher.wait().is_ok_and(|status| !status.success()) {
             crate::e2e_println!("     your input isn't watched: no event tap");
+            return;
+        }
+        if said.is_empty() {
             return;
         }
         let at = started.elapsed().as_secs();
@@ -321,6 +329,7 @@ pub(crate) enum Outcome<'a> {
 
 /// The sign shows the result and goes a few seconds later, by itself.
 pub(crate) fn finish_sign(outcome: Outcome) {
+    WATCHING.lock().take();
     let Some(mut sign) = sign().take() else {
         return;
     };

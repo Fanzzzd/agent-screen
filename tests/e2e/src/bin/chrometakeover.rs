@@ -8,8 +8,8 @@
 //! the request until 4 s after the hand-back, never changes, stays inside
 //! the display, and `list_windows` still lists it there. The jump the issue
 //! saw doesn't happen on every Mac: a last round moves the window during
-//! the Takeover until only its left 20 points show, on the display's right
-//! edge, and the hand-back must put it back. The Viewer takes the
+//! the Takeover until only 20 points of it show, at a side of the display
+//! with no other display, and the hand-back must put it back. The Viewer takes the
 //! keyboard, so its sign asks for hands off.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e chrometakeover
@@ -27,9 +27,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_screen_tests::{
     Control, agents_profile_dir, bounds_of as bounds, check, cut, e2e_eprintln, e2e_main,
-    e2e_println, json, open_stage, out, quit_profile, read_http_path, run, running_headed,
-    serve_loopback, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, trunc_i64,
-    wait_for_unlocked, windows_of, write_html_ok,
+    e2e_println, json, online_display_bounds, open_stage, out, quit_profile, read_http_path, run,
+    running_headed, serve_loopback, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
+    trunc_i64, wait_for_unlocked, windows_of, write_html_ok,
 };
 use anyhow::{Context, Result};
 
@@ -248,6 +248,22 @@ fn test(stand_in: bool, port: u16, user_profile: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Whether `window` would show on display `id` and no other.
+fn shows_only_on(id: u64, window: [f64; 4]) -> bool {
+    online_display_bounds().is_ok_and(|lines| {
+        lines.iter().all(|line| {
+            let mut parts = line.split_whitespace();
+            let other = parts.next() != Some(id.to_string().as_str());
+            let frame: Vec<f64> = parts.filter_map(|n| n.parse().ok()).collect();
+            let overlaps = |axis: usize| {
+                window[axis] < frame[axis] + frame[axis + 2]
+                    && window[axis] + window[axis + 2] > frame[axis]
+            };
+            frame.len() == 4 && !(other && overlaps(0) && overlaps(1))
+        })
+    })
+}
+
 /// Move the agents' page window to `left`, `top`, through the DevTools
 /// pipe.
 fn strand(control: &Control, pid: u32, left: f64, top: f64) -> Result<()> {
@@ -309,17 +325,20 @@ fn round(
             "strand" => {
                 // Through Chrome's own window bounds, as Chrome moves it.
                 // macOS keeps a title bar on some display, so the window
-                // can't go above the main display here as in the issue:
-                // its left 20 points stay on the Agent Display's right
-                // edge, the rest right of it. The stage and the spares
-                // are stacked above and below the display, none beside it.
-                let (left, top) = (display[0] + display[2] - 20.0, start[1]);
+                // can't go above the main display here as in the issue: 20
+                // points stay on the Agent Display, the rest beside it. On
+                // another display, as the stage, it would show and stay.
+                let top = start[1];
+                let left = [display[0] + display[2] - 20.0, display[0] + 20.0 - start[2]]
+                    .into_iter()
+                    .find(|&left| shows_only_on(id, [left, top, start[2], start[3]]))
+                    .context("other displays on both sides of the Agent Display")?;
                 strand(control, pid, left, top)?;
                 sleep_ms(300);
                 let now = frame_of(pid, window);
                 check(
                     &format!("{name}: only 20 points of the window show"),
-                    now.is_some_and(|f| f[0] >= display[0] + display[2] - 21.0),
+                    now.is_some_and(|f| (f[0] - left).abs() <= 1.0),
                     format!("{now:?}"),
                 );
                 stranded = true;

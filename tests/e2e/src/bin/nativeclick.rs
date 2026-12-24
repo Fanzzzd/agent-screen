@@ -15,8 +15,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, field_app, json, kill_ours, login_app, our_binary, probe, run_e2e, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, check, field_app, json, kill_ours, login_app, our_binary, plain_keyboard,
+    press_key_in, probe, restore_input_source, run_e2e, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -26,7 +26,9 @@ fn main() -> ExitCode {
         let login = login_app()?;
         let field = field_app()?;
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+        let source = plain_keyboard();
         let result = test(&login.to_string_lossy(), &field.to_string_lossy());
+        restore_input_source(source);
         kill_ours(our_binary("Login"));
         kill_ours(our_binary("Field"));
         stop_test_app();
@@ -130,16 +132,7 @@ fn run_round(
         after.contains(&format!("focus={name}")),
         format!("{before} then {after}"),
     );
-    // A password field gets the key as it is with any input source. In
-    // the user field an input method selected on this Mac would compose
-    // it in the Viewer, and the test is about where the keyboard went,
-    // not about composing (viewerime, viewerwetype): the key goes as
-    // with a keyboard layout.
-    let mut press = json!({ "kind": "key", "code": code });
-    if name == "user" {
-        press["source"] = json!("layout");
-    }
-    let routed = control.call("debugViewerInput", press)?;
+    press_key_in(login_pid, code)?;
     sleep_ms(400);
     if name == "user" {
         typed_user.push_str(letter);
@@ -150,7 +143,7 @@ fn run_round(
     check(
         &format!("the key typed next lands in the {name} field {how}"),
         typed.contains(&format!("text={typed_user}|{typed_password} ")),
-        format!("{typed}, the key went {routed}"),
+        typed,
     );
     Ok(())
 }

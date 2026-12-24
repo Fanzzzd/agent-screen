@@ -249,3 +249,16 @@ pub fn viewer_pointer(
     }
     Ok(())
 }
+
+/// Press a key as the user's keyboard does. macOS gives it to the front
+/// app, so this fails unless that is `pid`: the key may not reach an app
+/// of the user's.
+pub fn press_key_in(pid: i64, code: u16) -> Result<()> {
+    let front = probe(&["frontpid"])?;
+    anyhow::ensure!(
+        front.trim() == pid.to_string(),
+        "app {} is in front, not {pid}: no key pressed",
+        front.trim()
+    );
+    crate::hid(&["key", &code.to_string()]).map(drop)
+}

@@ -19,8 +19,8 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     Control, allow_on_your_screen, check, e2e_eprintln, e2e_main, fixture, json, kill_ours,
-    our_binary, out, probe, require_electron, run, sh_lenient, sign_step, sleep_ms, start_test_app,
-    stop_test_app,
+    our_binary, out, plain_keyboard, press_key_in, probe, require_electron, restore_input_source,
+    run, sh_lenient, sign_step, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -47,7 +47,9 @@ fn main() -> ExitCode {
                 ("AGENTSCREEN_LANG", "en"),
                 ("AGENTSCREEN_NO_CLAIMS", &unclaimed),
             ])?;
+            let source = plain_keyboard();
             let result = test(&electron, &field);
+            restore_input_source(source);
             kill_ours(fixture("login"));
             kill_ours(our_binary("Field"));
             stop_test_app();
@@ -123,22 +125,18 @@ fn click_password_field(
     Ok(())
 }
 
-fn check_key_lands(control: &Control, id: u64) -> Result<()> {
-    // "a", through the Viewer's own handler. With an input method selected
-    // and the page answering no focus lookup yet, the key waits for one up
-    // to `HOLD_MS` (400 ms), then goes as the key: the title has until
-    // then and a second more.
-    let routed = control.call("debugViewerInput", json!({ "kind": "key", "code": 0 }))?;
+fn check_key_lands(control: &Control, id: u64, pid: i64) -> Result<()> {
+    press_key_in(pid, 0)?; // "a"
     let typed_at = std::time::Instant::now();
     let mut typed = title(control, id);
-    while !typed.contains("text=|a ") && typed_at.elapsed().as_millis() < 1400 {
+    while !typed.contains("text=|a ") && typed_at.elapsed().as_millis() < 1000 {
         sleep_ms(100);
         typed = title(control, id);
     }
     check(
         "the key typed next lands in the password field",
         typed.contains("text=|a "),
-        format!("{typed}, the key went {routed}"),
+        typed,
     );
     Ok(())
 }
@@ -160,7 +158,7 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
     // window, and a click makes the test app active, so keys typed
     // meanwhile would go to them: the sign `run` counted down first.
     sign_step("1/3 Opening the login window", "1/3 打开登录窗口");
-    control.call(
+    let launched = control.call(
         "launchApp",
         json!({
             "sessionKey": key,
@@ -170,6 +168,7 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
             "environment": { "LOGIN_ACTIVATE": "1" },
         }),
     )?;
+    let login_pid = launched["pid"].as_i64().context("the login app's pid")?;
     let window = wait_login_window(&control, id)?;
     // The app made itself the active app: AeroSpace, holding a window it
     // doesn't know for a second, must leave this one as it is. Laid out,
@@ -231,7 +230,7 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
         (wx + 180.0, wy + (wh - 200.0) + 122.0),
         (dw, dh),
     )?;
-    check_key_lands(&control, id)?;
+    check_key_lands(&control, id, login_pid)?;
     control.call("endDisplay", json!({ "sessionKey": key, "displayId": id }))?;
     Ok(())
 }
