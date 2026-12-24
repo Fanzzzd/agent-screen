@@ -356,12 +356,6 @@ impl AppNotes {
         changed
     }
 
-    /// Back to what Agent Screen ships for every app.
-    pub fn reset_all(&mut self) {
-        self.learned.clear();
-        self.dismissed.clear();
-    }
-
     /// Every note that shows, by bundle id.
     pub fn list(&self) -> Vec<AppNote> {
         let mut ids: Vec<String> = self.learned.keys().cloned().collect();
@@ -510,13 +504,13 @@ mod tests {
         assert!(!notes.reset(WECOM));
 
         // Clearing learned notes keeps deleted built-in notes deleted;
-        // reset_all brings them back.
+        // restoring brings them back.
         notes.delete(WECHAT);
         notes.set("a.b", "tip").unwrap();
         assert_eq!(notes.clear_learned(), 1);
         assert_eq!(notes.get(WECHAT), None);
         assert!(!notes.dismissed.is_empty());
-        notes.reset_all();
+        assert!(notes.restore_built_in());
         assert_eq!(notes.get(WECHAT).unwrap().source, Source::BuiltIn);
         assert_eq!(notes, AppNotes::default());
 
@@ -529,7 +523,7 @@ mod tests {
         assert_eq!(notes.get(WECHAT).unwrap().source, Source::BuiltIn);
         assert_eq!(notes.get("a.b").unwrap().text, "tip");
         assert!(!notes.restore_built_in());
-        notes.reset_all();
+        notes.clear_learned();
 
         // A plain app has nothing to delete or reset.
         assert!(!notes.delete("a.b"));

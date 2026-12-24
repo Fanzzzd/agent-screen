@@ -1,5 +1,4 @@
 pub(crate) mod agent;
-mod app_notes;
 mod debug;
 #[cfg(debug_assertions)]
 mod debug_visual;

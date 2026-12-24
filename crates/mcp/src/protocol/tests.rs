@@ -688,3 +688,36 @@ fn wait_for_change_request_preserves_wire_backwards_compatibility_for_truncation
         serde_json::json!(["node_cap", "partial_read"])
     );
 }
+
+fn read<T: serde::de::DeserializeOwned>(params: &serde_json::Value) -> Result<T, String> {
+    parse(params.as_object().unwrap())
+}
+
+#[test]
+fn a_request_reads_with_its_defaults() {
+    let click: ClickRequest =
+        read(&serde_json::json!({ "displayId": 7, "x": 1, "y": 2.5 })).unwrap();
+    assert_eq!((click.x, click.y), (1.0, 2.5));
+    assert_eq!((click.button.as_str(), click.count), ("left", 1));
+    assert!(click.modifiers.is_empty() && !click.real_input);
+
+    let create: CreateDisplayRequest = read(&serde_json::json!({ "sessionKey": "s" })).unwrap();
+    assert_eq!(create.client, "agent");
+
+    let hold: HoldKeyRequest =
+        read(&serde_json::json!({ "displayId": 7, "keys": "Shift" })).unwrap();
+    assert_eq!(hold.seconds, 1.0);
+}
+
+#[test]
+fn a_malformed_or_missing_field_is_refused() {
+    let params = serde_json::json!({ "displayId": 7, "app": "Safari", "arguments": "--help" });
+    let refused = read::<LaunchAppRequest>(&params).unwrap_err();
+    assert!(refused.contains("invalid type: string"), "{refused}");
+
+    let refused = read::<AppNotesDeleteRequest>(&serde_json::json!({})).unwrap_err();
+    assert!(refused.contains("missing field `bundleId`"), "{refused}");
+
+    let refused = read::<ClickRequest>(&serde_json::json!({ "displayId": 7, "x": 1 })).unwrap_err();
+    assert!(refused.contains("missing field `y`"), "{refused}");
+}

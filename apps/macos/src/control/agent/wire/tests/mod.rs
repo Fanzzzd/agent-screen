@@ -12,15 +12,15 @@ use crate::mac::input::Button;
 use crate::model::{Disposition, FrameRequest};
 use agent_screen_mcp::ledger::SavedTurn;
 use agent_screen_mcp::protocol::{
-    AdoptGroup, AgentReadyRequest, AnswerHelpRequest, AppNotesDeleteRequest, AppNotesGetRequest,
-    AppNotesSetRequest, CancelWaitForChangeRequest, CancelWaitForControlRequest, ClickRequest,
-    ControlMethod, CreateDisplayRequest, DisplayOnlyRequest, DragRequest, ElementActionRequest,
-    FileReportRequest, FollowUpRequest, HoldKeyRequest, InputQueueRequest, KeyRequest,
-    LaunchAppRequest, ListWindowsRequest, MouseButtonRequest, MoveRequest, PlaceWindowRequest,
-    ReportContextRequest, RequestControlRequest, RequestHelpRequest, ScrollRequest,
-    SetDispositionRequest, TypeRequest, UsePhoneDisplayRequest, UseScreenDisplayRequest,
-    WaitConditionsRequest, WaitElementMatchRequest, WaitForChangeRequest, WaitForControlRequest,
-    WindowAccessRequest, WindowStateRequest, ZoomScreenshotRequest,
+    AdoptGroup, AgentReadyRequest, AnswerHelpRequest, CancelWaitForChangeRequest,
+    CancelWaitForControlRequest, ClickRequest, ControlMethod, CreateDisplayRequest,
+    DisplayOnlyRequest, DragRequest, ElementActionRequest, FileReportRequest, FollowUpRequest,
+    HoldKeyRequest, InputQueueRequest, KeyRequest, LaunchAppRequest, ListWindowsRequest,
+    MouseButtonRequest, MoveRequest, PlaceWindowRequest, ReportContextRequest,
+    RequestControlRequest, RequestHelpRequest, ScrollRequest, SetDispositionRequest, TypeRequest,
+    UsePhoneDisplayRequest, UseScreenDisplayRequest, WaitConditionsRequest,
+    WaitElementMatchRequest, WaitForChangeRequest, WaitForControlRequest, WindowAccessRequest,
+    WindowStateRequest, ZoomScreenshotRequest,
 };
 use agent_screen_model::input_queue::Action;
 use agent_screen_model::report::{self, Via};
@@ -668,7 +668,7 @@ fn help_and_control_handover_requests_decode_through_production_parsers() {
 }
 
 #[test]
-fn report_and_app_notes_requests_decode_through_production_parsers() {
+fn report_requests_decode_through_production_parsers() {
     let ready = wire(&AgentReadyRequest {
         client: "Codex".into(),
     });
@@ -700,38 +700,6 @@ fn report_and_app_notes_requests_decode_through_production_parsers() {
     assert_eq!(filing.url, report_url);
     assert_eq!(filing.body, "details");
     assert_eq!(via, Via::Relay);
-
-    let notes_get = wire(&AppNotesGetRequest {
-        bundle_id: Some("com.apple.TextEdit".into()),
-    });
-    assert_eq!(
-        app_notes_get_params(&Args(&notes_get)).unwrap().as_deref(),
-        Some("com.apple.TextEdit")
-    );
-    let notes_set = wire(&AppNotesSetRequest {
-        bundle_id: "com.apple.TextEdit".into(),
-        note: "use cmd+s".into(),
-        append: true,
-    });
-    assert_eq!(
-        app_notes_set_params(&Args(&notes_set)).unwrap(),
-        AppNotesSetParams {
-            bundle_id: "com.apple.TextEdit".into(),
-            note: "use cmd+s".into(),
-            append: true,
-        }
-    );
-    let notes_del = wire(&AppNotesDeleteRequest {
-        bundle_id: "com.apple.TextEdit".into(),
-        reset_defaults: true,
-    });
-    assert_eq!(
-        app_notes_delete_params(&Args(&notes_del)).unwrap(),
-        AppNotesDeleteParams {
-            bundle_id: Some("com.apple.TextEdit".into()),
-            reset_defaults: true,
-        }
-    );
 }
 
 #[test]

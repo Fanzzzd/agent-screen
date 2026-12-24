@@ -290,7 +290,7 @@ async fn only_input_that_went_out_retires_the_numbers() {
             match when {
                 Failure::BeforeFirstEvent => assert!(edit.is_ok(), "{method} {params}: {edit:?}"),
                 Failure::PartWay => {
-                    assert_eq!(edit, Err("stale_element"), "{method} {params}");
+                    assert_eq!(edit, Err("stale_element".into()), "{method} {params}");
                 }
             }
         }

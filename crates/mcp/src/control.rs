@@ -13,10 +13,12 @@
 //! The MCP server runs in the app and reaches it through an in-process
 //! stream; a v1 process (ADR 0021) reaches it through the control socket.
 
+mod app_notes;
 mod error;
 mod launch;
 mod trees;
 
+pub use app_notes::answer_app_notes;
 pub use error::{AbortOnDrop, Abortable, ControlError, ErrorCode};
 
 pub(crate) use trees::SeenTree;

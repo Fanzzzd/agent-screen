@@ -1,21 +1,25 @@
 //! Dispatch ADR 0005 `ControlMethod` calls onto `Core` and Linux displays.
 
 use super::takeover::handle_takeover;
-use super::wire::Args;
 use super::{ControlError, Reply};
+use super::{Params, parse};
 use crate::core::Core;
 use crate::core::display::LinuxDisplay;
 use crate::core::windows;
 use crate::linux::capture;
 use crate::linux::input::{InputCommand, MouseButton};
 use agent_screen_mcp::ledger::Ledger;
-use agent_screen_mcp::protocol::ControlMethod;
-use agent_screen_model::app_notes as notes;
+use agent_screen_mcp::protocol::{
+    AgentReadyRequest, CancelWaitForChangeRequest, ClickRequest, ControlMethod,
+    CreateDisplayRequest, DisplayOnlyRequest, DragRequest, ElementActionRequest, FollowUpRequest,
+    HoldKeyRequest, KeyRequest, LaunchAppRequest, MouseButtonRequest, MoveRequest,
+    PlaceWindowRequest, ReportContextRequest, ScrollRequest, SetDispositionRequest, TypeRequest,
+    WaitForChangeRequest, WindowStateRequest, ZoomScreenshotRequest,
+};
 use agent_screen_model::keychord::KeyChord;
 use agent_screen_model::model::{DisplayId, EndReason};
-use agent_screen_model::{tree::Completeness, watch::Conditions};
+use agent_screen_model::watch::Conditions;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
 use std::sync::Arc;
 
 /// Handle a single control request asynchronously.
@@ -26,17 +30,17 @@ pub(crate) async fn handle_request(
     method: &str,
     params: Map<String, Value>,
 ) -> Reply {
-    let args = Args::new(&params);
+    let args = &params;
     let Some(parsed) = ControlMethod::parse(method) else {
         return Err(ControlError::invalid(format!("unknown method '{method}'")));
     };
 
     let result = match parsed {
-        ControlMethod::AgentReady => Ok(handle_agent_ready(&args)),
+        ControlMethod::AgentReady => handle_agent_ready(args),
         ControlMethod::CreateDisplay => {
-            handle_create_display(&core, &ledger, connection, &args).await
+            handle_create_display(&core, &ledger, connection, args).await
         }
-        ControlMethod::EndDisplay => handle_end_display(&core, &ledger, connection, &args),
+        ControlMethod::EndDisplay => handle_end_display(&core, &ledger, connection, args),
         ControlMethod::UseDisplay => Err(ControlError::invalid(
             "User Display and Phone Screen attachment are not available in Linux Beta. Call create_display to start an isolated Linux Agent Display.",
         )),
@@ -49,8 +53,8 @@ pub(crate) async fn handle_request(
         ControlMethod::RecordStart | ControlMethod::RecordStop => Err(ControlError::invalid(
             "record_display is not yet available in Linux Beta.",
         )),
-        ControlMethod::Screenshot => handle_screenshot(&core, connection, &args).await,
-        ControlMethod::Settle => handle_settle(&core, connection, &args).await,
+        ControlMethod::Screenshot => handle_screenshot(&core, connection, args).await,
+        ControlMethod::Settle => handle_settle(&core, connection, args).await,
         ControlMethod::Click
         | ControlMethod::Move
         | ControlMethod::Drag
@@ -60,35 +64,34 @@ pub(crate) async fn handle_request(
         | ControlMethod::Key
         | ControlMethod::HoldKey
         | ControlMethod::Type
-        | ControlMethod::CursorPosition => handle_input(&core, connection, parsed, &args).await,
+        | ControlMethod::CursorPosition => handle_input(&core, connection, parsed, args).await,
         ControlMethod::ListWindows
         | ControlMethod::PlaceWindow
         | ControlMethod::LaunchApp
         | ControlMethod::SetDisposition
         | ControlMethod::WindowState
         | ControlMethod::ElementAction
-        | ControlMethod::WaitForChange
-        | ControlMethod::CancelWaitForChange => {
-            handle_window_and_element(&core, &ledger, connection, parsed, &args).await
+        | ControlMethod::WaitForChange => {
+            handle_window_and_element(&core, connection, parsed, args).await
         }
         ControlMethod::RequestHelp
         | ControlMethod::WithdrawHelp
         | ControlMethod::AnswerHelp
         | ControlMethod::RequestControl
         | ControlMethod::WithdrawControlRequest
-        | ControlMethod::WaitForControl => handle_takeover(&core, connection, parsed, &args).await,
-        ControlMethod::CancelWaitForControl => {
-            let wait_id = args
-                .opt_u64("waitId")
-                .ok_or_else(|| ControlError::invalid("waitId is required"))?;
+        | ControlMethod::WaitForControl => handle_takeover(&core, connection, parsed, args).await,
+        ControlMethod::CancelWaitForControl | ControlMethod::CancelWaitForChange => {
+            let wait_id = parse::<CancelWaitForChangeRequest>(args)?.wait_id;
             Ok(obj(
                 json!({ "cancelled": core.cancel_wait(connection, wait_id) }),
             ))
         }
         ControlMethod::AppNotesGet | ControlMethod::AppNotesSet | ControlMethod::AppNotesDelete => {
-            handle_app_notes(parsed, &args)
+            agent_screen_mcp::answer_app_notes(crate::state::store(), parsed, args)
+                .map(|(reply, _)| obj(reply))
+                .map_err(ControlError::invalid)
         }
-        ControlMethod::ReportContext => Ok(handle_report_context(&core, &args)),
+        ControlMethod::ReportContext => handle_report_context(&core, args),
         ControlMethod::FileReport => Err(ControlError::invalid(
             "fileReport is not configured on this Linux daemon.",
         )),
@@ -108,10 +111,10 @@ pub(crate) async fn handle_request(
     result
 }
 
-fn handle_agent_ready(args: &Args<'_>) -> Map<String, Value> {
-    let client = args.opt_str("client").unwrap_or("agent");
+fn handle_agent_ready(args: &Params) -> Reply {
+    let AgentReadyRequest { client } = parse(args)?;
     tracing::info!("agent connected: {client}");
-    obj(json!({
+    Ok(obj(json!({
         "ok": true,
         "platform": "linux",
         "capabilities": {
@@ -122,32 +125,29 @@ fn handle_agent_ready(args: &Args<'_>) -> Map<String, Value> {
             "viaInputMethod": false,
             "recording": false,
         }
-    }))
+    })))
 }
 
 async fn handle_create_display(
     core: &Arc<Core>,
     ledger: &Arc<Ledger>,
     connection: u64,
-    args: &Args<'_>,
+    args: &Params,
 ) -> Reply {
-    let session_key = args.req_str("sessionKey")?.to_string();
-    let client = args.opt_str("client").unwrap_or("agent").to_string();
-    let title = args.opt_str("title").unwrap_or("").to_string();
-    let width = args.opt_i64("width").and_then(|v| u32::try_from(v).ok());
-    let height = args.opt_i64("height").and_then(|v| u32::try_from(v).ok());
-    let force_new = args.opt_bool("new").unwrap_or(false);
+    let request: CreateDisplayRequest = parse(args)?;
+    let session_key = filled("sessionKey", request.session_key)?;
+    let size = |value: Option<i64>| value.and_then(|v| u32::try_from(v).ok());
 
     let (display, reused, adopted) = core
         .create_or_reuse_display(
             ledger,
             connection,
             session_key.clone(),
-            client,
-            title,
-            width,
-            height,
-            force_new,
+            request.client,
+            request.title,
+            size(request.width),
+            size(request.height),
+            request.new,
         )
         .await
         .map_err(|e| ControlError::failed(e.to_string()))?;
@@ -185,10 +185,9 @@ fn handle_end_display(
     core: &Arc<Core>,
     ledger: &Arc<Ledger>,
     connection: u64,
-    args: &Args<'_>,
+    args: &Params,
 ) -> Reply {
-    let id = args.req_display_id()?;
-    let _display = require_display(core, connection, args, id, false)?;
+    let id = shown_display(core, connection, args, false)?.id;
     if core.end_display(id, EndReason::Finished).is_none() {
         return Err(ControlError::not_found(format!("display {id} not found")));
     }
@@ -196,15 +195,19 @@ fn handle_end_display(
     Ok(obj(json!({ "ended": true, "displayId": id })))
 }
 
-pub(super) fn require_display(
+/// The display `displayId` names, when this connection may use it.
+pub(super) fn shown_display(
     core: &Core,
     connection: u64,
-    args: &Args<'_>,
-    id: DisplayId,
+    args: &Params,
     check_takeover: bool,
 ) -> Result<Arc<LinuxDisplay>, ControlError> {
+    let id = parse::<DisplayOnlyRequest>(args)?.display_id;
+    let id = DisplayId::try_from(id)
+        .map_err(|_| ControlError::not_found(format!("display {id} not found")))?;
     let caller_session = args
-        .opt_str("sessionKey")
+        .get("sessionKey")
+        .and_then(Value::as_str)
         .map(String::from)
         .or_else(|| core.session_of_connection(connection));
 
@@ -227,19 +230,20 @@ pub(super) fn require_display(
     }
     if let Some(ended) = core.ended_info(id) {
         let own = caller_session.is_some() && ended.session_key == caller_session;
-        return Err(ControlError::ended(
-            format!("display {id} has ended ({:?})", ended.reason),
-            own,
-        ));
+        let message = format!("display {id} has ended ({:?})", ended.reason);
+        return Err(ControlError::new("ended", message).with_current_run(own));
     }
     Err(ControlError::not_found(format!("display {id} not found")))
 }
 
-async fn handle_screenshot(core: &Arc<Core>, connection: u64, args: &Args<'_>) -> Reply {
-    let id = args.req_display_id()?;
-    let display = require_display(core, connection, args, id, false)?;
-    let settle = args.opt_bool("settle").unwrap_or(false);
-    let region = args.opt_region();
+async fn handle_screenshot(core: &Arc<Core>, connection: u64, args: &Params) -> Reply {
+    let display = shown_display(core, connection, args, false)?;
+    let settle = parse::<FollowUpRequest>(args)?.settle;
+    let region = args
+        .contains_key("region")
+        .then(|| parse::<ZoomScreenshotRequest>(args))
+        .transpose()?
+        .map(|zoom| zoom.region);
     let scale = display.shot_scale();
     let inv = if scale > 0.0 { 1.0 / scale } else { 1.0 };
     let cap = display.capture.clone();
@@ -271,7 +275,7 @@ async fn handle_screenshot(core: &Arc<Core>, connection: u64, args: &Args<'_>) -
     .map_err(|e| ControlError::failed(e.to_string()))?
     .map_err(|e| ControlError::failed(e.to_string()))?;
     if settle {
-        require_display(core, connection, args, id, true)?;
+        shown_display(core, connection, args, true)?;
     }
 
     Ok(obj(json!({
@@ -282,15 +286,14 @@ async fn handle_screenshot(core: &Arc<Core>, connection: u64, args: &Args<'_>) -
     })))
 }
 
-async fn handle_settle(core: &Arc<Core>, connection: u64, args: &Args<'_>) -> Reply {
-    let id = args.req_display_id()?;
-    let display = require_display(core, connection, args, id, false)?;
+async fn handle_settle(core: &Arc<Core>, connection: u64, args: &Params) -> Reply {
+    let display = shown_display(core, connection, args, false)?;
     let cap = display.capture.clone();
     tokio::task::spawn_blocking(move || cap.settle())
         .await
         .map_err(|e| ControlError::failed(e.to_string()))?
         .map_err(|e| ControlError::failed(e.to_string()))?;
-    require_display(core, connection, args, id, true)?;
+    shown_display(core, connection, args, true)?;
     Ok(obj(json!({ "settled": true })))
 }
 
@@ -298,11 +301,10 @@ async fn handle_input(
     core: &Arc<Core>,
     connection: u64,
     method: ControlMethod,
-    args: &Args<'_>,
+    args: &Params,
 ) -> Reply {
-    let id = args.req_display_id()?;
     let needs_control = method != ControlMethod::CursorPosition;
-    let display = require_display(core, connection, args, id, needs_control)?;
+    let display = shown_display(core, connection, args, needs_control)?;
     let scale = display.shot_scale();
 
     if method == ControlMethod::CursorPosition {
@@ -326,7 +328,7 @@ async fn handle_input(
 
 fn parse_input_command(
     method: ControlMethod,
-    args: &Args<'_>,
+    args: &Params,
     shot_scale: f64,
 ) -> Result<InputCommand, ControlError> {
     let inv = if shot_scale > 0.0 {
@@ -334,164 +336,135 @@ fn parse_input_command(
     } else {
         1.0
     };
-    let parse_mods = |names: &[String]| {
-        KeyChord::parse_modifiers(names).map_err(|e| ControlError::invalid(e.to_string()))
-    };
-    let mods_list = args.string_list("modifiers");
-    match method {
+    let chord = |e: agent_screen_model::keychord::ParseError| ControlError::invalid(e.to_string());
+    let modifiers = |names: &[String]| KeyChord::parse_modifiers(names).map_err(chord);
+    Ok(match method {
         ControlMethod::Click => {
-            let count = args
-                .opt_u64("count")
-                .and_then(|v| u8::try_from(v).ok())
-                .unwrap_or(1);
-            Ok(InputCommand::Click {
-                x: args.req_f64("x")? * inv,
-                y: args.req_f64("y")? * inv,
-                button: MouseButton::parse(args.opt_str("button").unwrap_or("left")),
-                count,
-                modifiers: parse_mods(&mods_list)?,
-            })
+            let r: ClickRequest = parse(args)?;
+            InputCommand::Click {
+                x: r.x * inv,
+                y: r.y * inv,
+                button: MouseButton::parse(&r.button),
+                count: r.count,
+                modifiers: modifiers(&r.modifiers)?,
+            }
         }
-        ControlMethod::Move => Ok(InputCommand::Move {
-            x: args.req_f64("x")? * inv,
-            y: args.req_f64("y")? * inv,
-            modifiers: parse_mods(&mods_list)?,
-        }),
-        ControlMethod::MouseDown => Ok(InputCommand::MouseDown {
-            x: args.opt_f64("x").map(|v| v * inv),
-            y: args.opt_f64("y").map(|v| v * inv),
-            modifiers: parse_mods(&mods_list)?,
-        }),
-        ControlMethod::MouseUp => Ok(InputCommand::MouseUp {
-            x: args.opt_f64("x").map(|v| v * inv),
-            y: args.opt_f64("y").map(|v| v * inv),
-            modifiers: parse_mods(&mods_list)?,
-        }),
-        ControlMethod::Drag => Ok(InputCommand::Drag {
-            from_x: args.req_f64("fromX")? * inv,
-            from_y: args.req_f64("fromY")? * inv,
-            to_x: args.req_f64("toX")? * inv,
-            to_y: args.req_f64("toY")? * inv,
-            modifiers: parse_mods(&mods_list)?,
-        }),
-        ControlMethod::Scroll => Ok(InputCommand::Scroll {
-            x: args.req_f64("x")? * inv,
-            y: args.req_f64("y")? * inv,
-            delta_x: args.opt_f64("deltaX").unwrap_or(0.0),
-            delta_y: args.opt_f64("deltaY").unwrap_or(0.0),
-            modifiers: parse_mods(&mods_list)?,
-        }),
+        ControlMethod::Move => {
+            let r: MoveRequest = parse(args)?;
+            InputCommand::Move {
+                x: r.x * inv,
+                y: r.y * inv,
+                modifiers: modifiers(&r.modifiers)?,
+            }
+        }
+        ControlMethod::MouseDown | ControlMethod::MouseUp => {
+            let r: MouseButtonRequest = parse(args)?;
+            let (x, y) = (r.x.map(|v| v * inv), r.y.map(|v| v * inv));
+            let modifiers = modifiers(&r.modifiers)?;
+            if method == ControlMethod::MouseDown {
+                InputCommand::MouseDown { x, y, modifiers }
+            } else {
+                InputCommand::MouseUp { x, y, modifiers }
+            }
+        }
+        ControlMethod::Drag => {
+            let r: DragRequest = parse(args)?;
+            InputCommand::Drag {
+                from_x: r.from_x * inv,
+                from_y: r.from_y * inv,
+                to_x: r.to_x * inv,
+                to_y: r.to_y * inv,
+                modifiers: modifiers(&r.modifiers)?,
+            }
+        }
+        ControlMethod::Scroll => {
+            let r: ScrollRequest = parse(args)?;
+            InputCommand::Scroll {
+                x: r.x * inv,
+                y: r.y * inv,
+                delta_x: r.delta_x,
+                delta_y: r.delta_y,
+                modifiers: modifiers(&r.modifiers)?,
+            }
+        }
         ControlMethod::Key => {
-            let chords = KeyChord::parse_sequence(args.req_str("keys")?)
-                .map_err(|e| ControlError::invalid(e.to_string()))?;
-            Ok(InputCommand::Key { chords })
+            let r: KeyRequest = parse(args)?;
+            InputCommand::Key {
+                chords: KeyChord::parse_sequence(&r.keys).map_err(chord)?,
+            }
         }
         ControlMethod::HoldKey => {
-            let chord = KeyChord::parse(args.req_str("keys")?)
-                .map_err(|e| ControlError::invalid(e.to_string()))?;
-            let seconds = args.opt_f64("seconds").unwrap_or(1.0);
-            Ok(InputCommand::HoldKey { chord, seconds })
+            let r: HoldKeyRequest = parse(args)?;
+            InputCommand::HoldKey {
+                chord: KeyChord::parse(&r.keys).map_err(chord)?,
+                seconds: r.seconds,
+            }
         }
-        ControlMethod::Type => Ok(InputCommand::TypeText {
-            text: args.req_str("text")?.to_string(),
-        }),
-        _ => Err(ControlError::invalid("unexpected input method")),
-    }
+        ControlMethod::Type => InputCommand::TypeText {
+            text: filled("text", parse::<TypeRequest>(args)?.text)?,
+        },
+        _ => return Err(ControlError::invalid("unexpected input method")),
+    })
 }
 
 async fn handle_window_and_element(
     core: &Arc<Core>,
-    _ledger: &Arc<Ledger>,
     connection: u64,
     method: ControlMethod,
-    args: &Args<'_>,
+    args: &Params,
 ) -> Reply {
-    if method == ControlMethod::CancelWaitForChange {
-        let wait_id = args
-            .opt_u64("waitId")
-            .ok_or_else(|| ControlError::invalid("waitId is required"))?;
-        return Ok(obj(json!({
-            "cancelled": core.cancel_wait(connection, wait_id)
-        })));
-    }
-    let id = args.req_display_id()?;
     let check_takeover = matches!(
         method,
         ControlMethod::PlaceWindow | ControlMethod::LaunchApp | ControlMethod::ElementAction
     );
-    let display = require_display(core, connection, args, id, check_takeover)?;
+    let display = shown_display(core, connection, args, check_takeover)?;
 
     match method {
         ControlMethod::ListWindows => {
             windows::list_windows(&display).map_err(|e| ControlError::failed(e.to_string()))
         }
-        ControlMethod::PlaceWindow => windows::place_window(
-            &display,
-            args.opt_i64("windowId"),
-            args.opt_str("app"),
-            args.opt_f64("x"),
-            args.opt_f64("y"),
-            args.opt_f64("width"),
-            args.opt_f64("height"),
-        )
-        .map_err(|e| ControlError::not_found(e.to_string())),
+        ControlMethod::PlaceWindow => {
+            windows::place_window(&display, &parse::<PlaceWindowRequest>(args)?)
+                .map_err(|e| ControlError::not_found(e.to_string()))
+        }
         ControlMethod::LaunchApp => {
-            let app = args.req_str("app")?.to_string();
-            let open = args.opt_str("open").map(String::from);
-            let arguments = args
-                .raw()
-                .get("arguments")
-                .and_then(|v| serde_json::from_value::<Vec<String>>(v.clone()).ok());
-            let environment = args
-                .raw()
-                .get("environment")
-                .and_then(|v| serde_json::from_value::<BTreeMap<String, String>>(v.clone()).ok());
-            windows::launch_app(display, app, open, arguments, environment)
+            let r: LaunchAppRequest = parse(args)?;
+            let app = filled("app", r.app.unwrap_or_default())?;
+            windows::launch_app(display, app, r.open, r.arguments, r.environment)
                 .await
                 .map_err(|e| ControlError::failed(e.to_string()))
         }
         ControlMethod::SetDisposition => {
-            if let (Some(win_id), Some(disp)) =
-                (args.opt_i64("windowId"), args.opt_str("disposition"))
-            {
+            let r: SetDispositionRequest = parse(args)?;
+            if let (Some(window), Some(disposition)) = (r.window_id, r.disposition) {
                 // Defer `close` until display dismissal per tool contract.
-                display.dispositions.lock().insert(win_id, disp.to_string());
+                display.dispositions.lock().insert(window, disposition);
             }
             Ok(obj(json!({ "ok": true })))
         }
         ControlMethod::WindowState => {
-            let window_id = args.req_i64("windowId")?;
-            let want_image = args.opt_bool("image").unwrap_or(true);
-            windows::window_state(
-                display,
-                window_id,
-                args.opt_usize("root"),
-                args.opt_usize("maxDepth"),
-                want_image,
-            )
-            .await
-            .map_err(|e| {
-                let msg = e.to_string();
-                if e.is::<windows::StaleElement>() {
-                    ControlError::with_code("tree_unavailable", msg)
-                } else if msg.contains("not found") {
-                    ControlError::not_found(msg)
-                } else {
-                    ControlError::failed(msg)
-                }
-            })
+            windows::window_state(display, &parse::<WindowStateRequest>(args)?)
+                .await
+                .map_err(|e| {
+                    let msg = e.to_string();
+                    if e.is::<windows::StaleElement>() {
+                        ControlError::new("tree_unavailable", msg)
+                    } else if msg.contains("not found") {
+                        ControlError::not_found(msg)
+                    } else {
+                        ControlError::failed(msg)
+                    }
+                })
         }
         ControlMethod::ElementAction => {
-            let window_id = args.req_i64("windowId")?;
-            let element = args
-                .opt_usize("element")
-                .ok_or_else(|| ControlError::invalid("element is required"))?;
-            let action = args.req_str("action")?;
-            windows::element_action(display, window_id, element, action, args.opt_str("value"))
+            let r: ElementActionRequest = parse(args)?;
+            let element = usize::try_from(r.element)
+                .map_err(|_| ControlError::invalid("element must not be negative"))?;
+            windows::element_action(display, r.window_id, element, &r.action, r.value.as_deref())
                 .await
                 .map_err(|e| {
                     if e.is::<windows::StaleElement>() {
-                        ControlError::with_code("stale_element", e.to_string())
+                        ControlError::new("stale_element", e.to_string())
                     } else {
                         ControlError::failed(e.to_string())
                     }
@@ -508,95 +481,60 @@ async fn handle_wait_for_change(
     core: &Arc<Core>,
     connection: u64,
     display: Arc<LinuxDisplay>,
-    args: &Args<'_>,
+    args: &Params,
 ) -> Reply {
-    let window_id = args.req_i64("windowId")?;
-    let wait_id = args.opt_u64("waitId").unwrap_or(0);
-    let cond_val = args.raw().get("conditions").unwrap_or(&Value::Null);
-    let conditions = Conditions::from_json(cond_val).map_err(ControlError::invalid)?;
-    let timeout = args.opt_f64("timeoutSeconds").unwrap_or(30.0);
-    let baseline_completeness = Completeness::from_wire_json(
-        args.opt_bool("baselineTruncated"),
-        args.raw().get("baselineTruncationReasons"),
-    );
+    let request: WaitForChangeRequest = parse(args)?;
+    let conditions = Conditions::from_json(args.get("conditions").unwrap_or(&Value::Null))
+        .map_err(ControlError::invalid)?;
+    let wait_id = request.wait_id;
     let (wait_seq, token) = core.register_wait(connection, wait_id);
-    let result = windows::wait_for_change(
-        core.clone(),
-        display,
-        window_id,
-        args.opt_usize("root"),
-        args.opt_usize("maxDepth"),
-        conditions,
-        timeout,
-        args.opt_str("baseline").map(String::from),
-        baseline_completeness,
-        token,
-    )
-    .await
-    .map_err(|e| ControlError::failed(e.to_string()));
+    let result = windows::wait_for_change(core.clone(), display, request, conditions, token)
+        .await
+        .map_err(|e| ControlError::failed(e.to_string()));
     core.finish_wait(connection, wait_id, wait_seq);
     result
 }
 
-fn handle_app_notes(method: ControlMethod, args: &Args<'_>) -> Reply {
-    let store = crate::state::store();
-    match method {
-        ControlMethod::AppNotesGet => {
-            if let Some(bundle) = args.opt_str("bundleId") {
-                let bundle =
-                    notes::bundle_id(bundle).map_err(|e| ControlError::invalid(e.to_string()))?;
-                let found = store.app_note(&bundle);
-                Ok(obj(match found {
-                    Some(n) => n.to_json(),
-                    None => json!({ "bundleId": bundle, "note": Value::Null }),
-                }))
-            } else {
-                let all = store.app_notes();
-                let items: Vec<Value> = all.list().into_iter().map(|n| n.to_json()).collect();
-                Ok(obj(json!({ "notes": items })))
-            }
-        }
-        ControlMethod::AppNotesSet => {
-            let bundle = notes::bundle_id(args.req_str("bundleId")?)
-                .map_err(|e| ControlError::invalid(e.to_string()))?;
-            let note_text = args.req_str("note")?;
-            let append = args.opt_bool("append").unwrap_or(false);
-            let (updated, _) = store
-                .write_app_note(&bundle, note_text, append)
-                .map_err(|e| ControlError::invalid(e.to_string()))?;
-            Ok(obj(updated.to_json()))
-        }
-        ControlMethod::AppNotesDelete => {
-            let bundle = notes::bundle_id(args.req_str("bundleId")?)
-                .map_err(|e| ControlError::invalid(e.to_string()))?;
-            let reset = args.opt_bool("resetDefaults").unwrap_or(false);
-            let (changed, now) = store.remove_app_note(&bundle, reset);
-            Ok(obj(json!({
-                "bundleId": bundle,
-                "changed": changed,
-                "now": now.map(|note| note.to_json()),
-            })))
-        }
-        _ => Err(ControlError::invalid("unexpected app_notes method")),
-    }
-}
-
-fn handle_report_context(core: &Arc<Core>, args: &Args<'_>) -> Map<String, Value> {
-    let session = args.opt_str("sessionKey").unwrap_or("");
+fn handle_report_context(core: &Arc<Core>, args: &Params) -> Reply {
+    let ReportContextRequest { session_key } = parse(args)?;
     let displays: Vec<Value> = core
-        .session_displays_summary(session)
+        .session_displays_summary(&session_key)
         .into_iter()
         .map(|(id, label)| json!({ "displayId": id, "label": label }))
         .collect();
-    obj(json!({
+    Ok(obj(json!({
         "platform": "linux",
         "displays": displays,
-    }))
+    })))
+}
+
+/// `value`, refused when it is empty.
+pub(super) fn filled(key: &str, value: String) -> Result<String, ControlError> {
+    if value.is_empty() {
+        return Err(ControlError::invalid(format!("{key} is required")));
+    }
+    Ok(value)
 }
 
 pub(super) fn obj(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(map) => map,
         _ => Map::new(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[tokio::test]
+    async fn a_display_needs_a_session() {
+        for params in [json!({ "sessionKey": "" }), json!({})] {
+            let core = Core::new();
+            let refused = handle_request(core, Arc::default(), 1, "createDisplay", obj(params))
+                .await
+                .unwrap_err();
+            assert_eq!(refused.code, "invalid", "{refused}");
+        }
     }
 }

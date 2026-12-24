@@ -10,6 +10,7 @@ use crate::linux::atspi;
 use crate::linux::capture;
 use crate::linux::launcher;
 use crate::linux::sway_ipc::SwayWindow;
+use agent_screen_mcp::protocol::{PlaceWindowRequest, WaitForChangeRequest, WindowStateRequest};
 use agent_screen_model::launch::{LaunchOutcomeKind, resolve_polled_launch};
 use agent_screen_model::numbers::relabel;
 use agent_screen_model::tree::Completeness;
@@ -217,15 +218,10 @@ fn build_linux_launch_reply(
 /// Move, resize, and focus an existing window on `display`.
 pub(crate) fn place_window(
     display: &LinuxDisplay,
-    window_id: Option<i64>,
-    app: Option<&str>,
-    x: Option<f64>,
-    y: Option<f64>,
-    width: Option<f64>,
-    height: Option<f64>,
+    request: &PlaceWindowRequest,
 ) -> Result<Map<String, Value>> {
     let windows = display.windows()?;
-    let target = find_target_window(&windows, window_id, app).ok_or_else(|| {
+    let target = find_target_window(&windows, request.window_id, request.app.as_deref()).ok_or_else(|| {
         anyhow::anyhow!(
             "No matching window was found on display {}. On Linux Wayland, windows from the user's host desktop cannot be moved into an isolated Agent Display; call launch_app to start the app on this display.",
             display.id
@@ -239,22 +235,22 @@ pub(crate) fn place_window(
         clippy::cast_possible_truncation,
         reason = "window pixel coordinates fit i32"
     )]
-    let px = x.map(|v| (v * inv).round() as i32);
+    let px = request.x.map(|v| (v * inv).round() as i32);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "window pixel coordinates fit i32"
     )]
-    let py = y.map(|v| (v * inv).round() as i32);
+    let py = request.y.map(|v| (v * inv).round() as i32);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "window pixel dimensions fit i32"
     )]
-    let pw = width.map(|v| (v * inv).round().max(1.0) as i32);
+    let pw = request.width.map(|v| (v * inv).round().max(1.0) as i32);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "window pixel dimensions fit i32"
     )]
-    let ph = height.map(|v| (v * inv).round().max(1.0) as i32);
+    let ph = request.height.map(|v| (v * inv).round().max(1.0) as i32);
 
     {
         let comp = display.compositor.lock();
@@ -304,20 +300,18 @@ fn find_target_window(
 /// Snapshot a window's AT-SPI2 element tree, assign stable numbers, and optionally crop a PNG.
 pub(crate) async fn window_state(
     display: Arc<LinuxDisplay>,
-    window_id: i64,
-    root: Option<usize>,
-    max_depth: Option<usize>,
-    want_image: bool,
+    request: &WindowStateRequest,
 ) -> Result<Map<String, Value>> {
+    let window_id = request.window_id;
     let disp = display.clone();
     let window = tokio::task::spawn_blocking(move || disp.windows())
         .await??
         .into_iter()
         .find(|w| w.id == window_id)
         .with_context(|| format!("window {window_id} not found on display {}", display.id))?;
-    let read = window_state_for_window(&display, &window, root, max_depth).await;
+    let read = window_state_for_window(&display, &window, request.root, request.max_depth).await;
     let mut reply = Map::new();
-    if want_image && (read.is_ok() || root.is_none()) {
+    if request.image.unwrap_or(true) && (read.is_ok() || request.root.is_none()) {
         let cap = display.capture.clone();
         let rect = window.rect;
         if let Ok(Ok(img)) = tokio::task::spawn_blocking(move || {
@@ -340,7 +334,9 @@ pub(crate) async fn window_state(
             reply.extend(state);
         }
         Err(error)
-            if window.visible && root.is_none() && (!want_image || reply.contains_key("data")) =>
+            if window.visible
+                && request.root.is_none()
+                && (!request.image.unwrap_or(true) || reply.contains_key("data")) =>
         {
             let disp = display.clone();
             let current = tokio::task::spawn_blocking(move || disp.windows()).await??;
@@ -556,24 +552,26 @@ fn wait_fired_reply(
     out
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches WaitForChangeRequest fields cleanly"
-)]
 pub(crate) async fn wait_for_change(
     core: Arc<Core>,
     display: Arc<LinuxDisplay>,
-    window_id: i64,
-    root: Option<usize>,
-    max_depth: Option<usize>,
+    request: WaitForChangeRequest,
     conditions: Conditions,
-    timeout_seconds: f64,
-    baseline: Option<String>,
-    baseline_completeness: Completeness,
     cancel: CancellationToken,
 ) -> Result<Map<String, Value>> {
+    let WaitForChangeRequest {
+        window_id,
+        root,
+        max_depth,
+        baseline,
+        ..
+    } = request;
+    let baseline_completeness = Completeness::from_wire_json(
+        Some(request.baseline_truncated),
+        Some(&json!(request.baseline_truncation_reasons)),
+    );
     let started = Instant::now();
-    let deadline = started + Duration::from_secs_f64(timeout_seconds.clamp(0.0, 120.0));
+    let deadline = started + Duration::from_secs_f64(request.timeout_seconds.clamp(0.0, 120.0));
     let tokio_deadline = tokio::time::Instant::from_std(deadline);
     let baseline_from_agent = baseline.is_some();
     let initial = baseline.map(|tree| Read::new(tree, baseline_completeness));

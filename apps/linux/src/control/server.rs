@@ -2,14 +2,12 @@
 //! and direct v1 NDJSON control clients (`FirstLine::V1`).
 
 use super::dispatch::handle_request;
-use super::{ControlError, Reply};
+use super::{ControlError, Params};
 use crate::core::Core;
 use agent_screen_mcp::ledger::Ledger;
-use agent_screen_mcp::line::{Line, read_capped};
 use agent_screen_mcp::pipe::FirstLine;
-use agent_screen_mcp::{AbortOnDrop, AppLink};
-use serde::Deserialize;
-use serde_json::{Map, Value, json};
+use agent_screen_mcp::{AppLink, serve};
+use serde_json::{Value, json};
 use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
@@ -20,9 +18,6 @@ use tokio::net::{UnixListener, UnixStream};
 use tokio::task::JoinSet;
 use tokio_util::sync::CancellationToken;
 
-const FIRST_LINE_WITHIN: Duration = Duration::from_secs(10);
-const FIRST_LINE_MAX: usize = 1 << 20;
-const LINE_MAX: usize = 16 << 20;
 const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 struct Shared {
@@ -36,14 +31,6 @@ impl Shared {
     fn next_connection(&self) -> u64 {
         self.next_conn.fetch_add(1, Ordering::Relaxed)
     }
-}
-
-#[derive(Deserialize)]
-struct RpcRequest {
-    id: Value,
-    method: String,
-    #[serde(default)]
-    params: Value,
 }
 
 /// Bind the per-instance control socket (mode 0600) and serve until `shutdown` cancels.
@@ -108,28 +95,6 @@ fn prepare_socket_path() -> anyhow::Result<PathBuf> {
     Ok(path)
 }
 
-struct UntilEnd<R> {
-    inner: R,
-    closed: CancellationToken,
-}
-
-impl<R: AsyncRead + Unpin> AsyncRead for UntilEnd<R> {
-    fn poll_read(
-        mut self: std::pin::Pin<&mut Self>,
-        cx: &mut std::task::Context<'_>,
-        buf: &mut tokio::io::ReadBuf<'_>,
-    ) -> std::task::Poll<std::io::Result<()>> {
-        let before = buf.filled().len();
-        let polled = std::pin::Pin::new(&mut self.inner).poll_read(cx, buf);
-        if let std::task::Poll::Ready(result) = &polled
-            && (result.is_err() || (buf.filled().len() == before && buf.remaining() > 0))
-        {
-            self.closed.cancel();
-        }
-        polled
-    }
-}
-
 async fn accept_connection(stream: UnixStream, connection: u64, shared: Arc<Shared>) {
     let creds = stream.peer_cred().ok();
     if creds.as_ref().map(tokio::net::unix::UCred::uid) != Some(shared.uid) {
@@ -139,179 +104,102 @@ async fn accept_connection(stream: UnixStream, connection: u64, shared: Arc<Shar
 
     let (reader, mut writer) = stream.into_split();
     let mut reader = BufReader::new(reader);
-    let mut bytes = Vec::new();
-    let read = tokio::time::timeout(
-        FIRST_LINE_WITHIN,
-        read_capped(&mut reader, &mut bytes, FIRST_LINE_MAX),
-    )
-    .await;
-    if !matches!(read, Ok(Ok(Line::Read))) {
+    let Some((asks, line)) = serve::read_first(&mut reader).await else {
         return;
-    }
-    let first = String::from_utf8_lossy(&bytes).into_owned();
-    match agent_screen_mcp::pipe::first_line(&first) {
+    };
+    match asks {
         FirstLine::Pipe(hello) => {
-            serve_pipe(reader, writer, hello, connection, shared).await;
+            tracing::info!(
+                "control: pipe {} (parent {}) on connection {connection}",
+                hello.client.pid,
+                hello.parent_pid
+            );
+            let ledger = shared.ledger.clone();
+            serve::serve_pipe(reader, writer, hello, ledger, |closed| {
+                in_process_link(shared, closed)
+            })
+            .await;
         }
         FirstLine::Refused(reply) => {
             writer.write_all(&reply).await.ok();
         }
         FirstLine::V1 => {
-            serve_v1(reader, writer, Some(first), connection, shared, None).await;
+            let closed = CancellationToken::new();
+            serve_v1(reader, writer, Some(line), connection, shared, closed).await;
         }
     }
-}
-
-async fn serve_pipe(
-    reader: BufReader<tokio::net::unix::OwnedReadHalf>,
-    mut writer: tokio::net::unix::OwnedWriteHalf,
-    hello: agent_screen_mcp::pipe::Hello,
-    connection: u64,
-    shared: Arc<Shared>,
-) {
-    tracing::info!(
-        "control: pipe {} (parent {}) on connection {connection}",
-        hello.client.pid,
-        hello.parent_pid
-    );
-    if writer
-        .write_all(&agent_screen_mcp::pipe::accept_line())
-        .await
-        .is_err()
-    {
-        return;
-    }
-    let closed = CancellationToken::new();
-    let link = in_process_link(shared.clone(), closed.clone());
-    let reader = UntilEnd {
-        inner: reader,
-        closed: closed.clone(),
-    };
-    let client = agent_screen_mcp::host::Client::piped(hello);
-    let ledger = shared.ledger.clone();
-    if let Err(error) = agent_screen_mcp::host::serve(reader, writer, client, link, ledger).await {
-        tracing::info!("control: pipe {connection} ended: {error}");
-    }
-    closed.cancel();
 }
 
 fn in_process_link(shared: Arc<Shared>, closed: CancellationToken) -> AppLink {
     AppLink::InProcess(Arc::new(move || {
-        let (host_writes, app_reads) = tokio::io::duplex(1 << 20);
-        let (app_writes, host_reads) = tokio::io::duplex(1 << 20);
+        let (host, (reader, writer)) = serve::in_process();
         let connection = shared.next_connection();
-        let shared = shared.clone();
-        let closed = closed.clone();
-        tokio::spawn(async move {
-            serve_v1(
-                BufReader::new(app_reads),
-                app_writes,
-                None,
-                connection,
-                shared,
-                Some(closed),
-            )
-            .await;
-        });
-        (
-            Box::new(host_reads) as agent_screen_mcp::endpoint::Reader,
-            Box::new(host_writes) as agent_screen_mcp::endpoint::Writer,
-        )
+        tokio::spawn(serve_v1(
+            reader,
+            writer,
+            None,
+            connection,
+            shared.clone(),
+            closed.child_token(),
+        ));
+        host
     }))
 }
 
+/// A v1 connection and the requests it runs. Its end cancels `closed`, which
+/// stops those requests before the core lets go of the connection.
+struct Requests {
+    shared: Arc<Shared>,
+    connection: u64,
+    closed: CancellationToken,
+}
+
+impl serve::App for Requests {
+    const VERSION: &'static str = env!("CARGO_PKG_VERSION");
+
+    fn diagnostics(&self, result: &mut Value) {
+        result["platform"] = json!("linux");
+        result["displays"] = json!(self.shared.core.diagnostics_displays());
+    }
+
+    fn request(
+        &self,
+        method: String,
+        params: Params,
+        _: &CancellationToken,
+    ) -> Option<impl Future<Output = Result<Params, Value>> + Send + 'static> {
+        let core = self.shared.core.clone();
+        let ledger = self.shared.ledger.clone();
+        let connection = self.connection;
+        Some(async move {
+            handle_request(core, ledger, connection, &method, params)
+                .await
+                .map_err(ControlError::into_wire)
+        })
+    }
+
+    fn ended(&self) {
+        self.closed.cancel();
+    }
+}
+
 async fn serve_v1<R, W>(
-    mut reader: BufReader<R>,
-    mut writer: W,
+    reader: BufReader<R>,
+    writer: W,
     first: Option<String>,
     connection: u64,
     shared: Arc<Shared>,
-    closed: Option<CancellationToken>,
+    closed: CancellationToken,
 ) where
     R: AsyncRead + Unpin + Send,
     W: AsyncWrite + Unpin + Send + 'static,
 {
-    let (lines_tx, mut outgoing) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
-    let _write_task = AbortOnDrop(tokio::spawn(async move {
-        while let Some(line) = outgoing.recv().await {
-            if writer.write_all(&line).await.is_err() {
-                break;
-            }
-        }
-    }));
-
-    let mut responders = JoinSet::new();
-    let mut pending = first;
-    let mut bytes = Vec::new();
-
-    loop {
-        let line = if let Some(first_line) = pending.take() {
-            first_line
-        } else {
-            let read = match closed.as_ref() {
-                Some(tok) => tokio::select! {
-                    biased;
-                    () = tok.cancelled() => break,
-                    r = read_capped(&mut reader, &mut bytes, LINE_MAX) => r,
-                },
-                None => read_capped(&mut reader, &mut bytes, LINE_MAX).await,
-            };
-            match read {
-                Ok(Line::Read) => String::from_utf8_lossy(&bytes).into_owned(),
-                Ok(Line::TooLong | Line::End) | Err(_) => break,
-            }
-        };
-
-        let Ok(Value::Object(raw)) = serde_json::from_str::<Value>(line.trim_end()) else {
-            continue;
-        };
-        let Ok(RpcRequest { id, method, params }) = serde_json::from_value(Value::Object(raw))
-        else {
-            continue;
-        };
-
-        if let Some(mut reply) = agent_screen_mcp::diagnostics::control_reply(
-            id.clone(),
-            &method,
-            env!("CARGO_PKG_VERSION"),
-        ) {
-            reply["result"]["platform"] = json!("linux");
-            reply["result"]["displays"] = json!(shared.core.diagnostics_displays());
-            let mut out = serde_json::to_vec(&reply).unwrap_or_default();
-            out.push(b'\n');
-            lines_tx.send(out).ok();
-            continue;
-        }
-
-        let params = match params {
-            Value::Object(map) => map,
-            _ => Map::new(),
-        };
-        while responders.try_join_next().is_some() {}
-        let tx = lines_tx.clone();
-        let core = shared.core.clone();
-        let ledger = shared.ledger.clone();
-        responders.spawn(async move {
-            let reply = handle_request(core, ledger, connection, &method, params).await;
-            let encoded = format_reply_line(&id, reply);
-            tx.send(encoded).ok();
-        });
-    }
-
-    responders.abort_all();
-    while responders.join_next().await.is_some() {}
-    shared.core.connection_closed(connection);
-}
-
-fn format_reply_line(id: &Value, reply: Reply) -> Vec<u8> {
-    let payload = match reply {
-        Ok(result) => json!({ "id": id, "result": Value::Object(result) }),
-        Err(err) => json!({ "id": id, "error": err.into_wire() }),
+    let core = shared.core.clone();
+    let requests = Requests {
+        shared,
+        connection,
+        closed: closed.clone(),
     };
-    let mut bytes = serde_json::to_vec(&payload).unwrap_or_else(|_| {
-        let fallback = ControlError::failed("failed to serialize reply");
-        serde_json::to_vec(&json!({ "id": id, "error": fallback.into_wire() })).unwrap_or_default()
-    });
-    bytes.push(b'\n');
-    bytes
+    serve::serve_v1(reader, writer, first, requests, closed, None).await;
+    core.connection_closed(connection);
 }
