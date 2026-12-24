@@ -22,11 +22,18 @@ use parking_lot::Mutex;
 use rustc_hash::FxHashMap;
 use serde::{Deserialize, Serialize};
 use std::collections::HashSet;
+use std::sync::Arc;
+
+mod saver;
+
+pub use saver::Kept;
+use saver::Saver;
 
 pub struct Ledger {
     state: Mutex<State>,
-    /// The app's store; `None` for a v1 process, which keeps it in memory.
-    store: Option<&'static Store>,
+    /// Writes to the app's store; `None` for a v1 process, which keeps the
+    /// ledger in memory.
+    saver: Option<Arc<Saver>>,
     /// Who has a pid now; tests give their own.
     identify: fn(i64) -> Option<Identity>,
     /// The app keeps this run's displays with `sync`, from its model; the
@@ -70,7 +77,7 @@ impl Default for Ledger {
     fn default() -> Self {
         Self {
             state: Mutex::default(),
-            store: None,
+            saver: None,
             identify: process::identity,
             kept_by_app: false,
         }
@@ -86,9 +93,6 @@ struct State {
     /// the app's model at a sync. One that ended in this run didn't end with
     /// the app, whatever an earlier run's entry for its id says.
     seen_this_run: HashSet<(u64, String)>,
-    /// The displays last written, so an unchanged ledger isn't written
-    /// again.
-    written: Option<String>,
 }
 
 #[derive(Clone)]
@@ -204,20 +208,20 @@ impl Ledger {
                 run: 1,
                 made,
                 seen_this_run: HashSet::new(),
-                written: None,
             }),
-            store: Some(store),
+            saver: Some(Saver::new(store)),
             identify,
             kept_by_app: true,
         };
-        ledger.save(&mut ledger.state.lock());
+        ledger.note(&ledger.state.lock());
+        ledger.write();
         ledger
     }
 
     /// A v1 process opened another control connection: the app it reaches
     /// started anew. The app's own ledger has one run for its life.
     pub fn connected(&self) {
-        if self.store.is_none() {
+        if self.saver.is_none() {
             let mut state = self.state.lock();
             state.run += 1;
             state.seen_this_run.clear();
@@ -245,7 +249,6 @@ impl Ledger {
                 ..Made::default()
             };
         }
-        self.save(&mut state);
     }
 
     /// Note an app `launch_app` started for a display.
@@ -258,7 +261,6 @@ impl Ledger {
         let run = state.run;
         if let Some(made) = state.made.get_mut(&(display, run)) {
             made.started.push(Started { pid, process });
-            self.save(&mut state);
         }
     }
 
@@ -268,7 +270,30 @@ impl Ledger {
     /// closing it, and an app the user took back, are never handed on
     /// after a restart (ADR 0016). An app keeps the process it was noted
     /// with; one new here is noted with the process that has its pid now.
+    /// Returns once the store has written them, or has failed to.
     pub fn sync(&self, live: &[Live]) {
+        self.follow(live);
+        self.write();
+    }
+
+    /// `sync`, for a thread that mustn't wait for the disk: the store's own
+    /// thread writes, and `Kept::wait` waits for it.
+    pub fn sync_later(&self, live: &[Live]) -> Kept {
+        if self.follow(live)
+            && let Some(saver) = &self.saver
+        {
+            saver.write_later();
+        }
+        self.kept()
+    }
+
+    /// The newest snapshot, which may still be on its way to the store.
+    pub fn kept(&self) -> Kept {
+        self.saver.as_ref().map(|s| s.kept()).unwrap_or_default()
+    }
+
+    /// Whether a write has to be queued for them (`Saver::note`).
+    fn follow(&self, live: &[Live]) -> bool {
         let mut state = self.state.lock();
         let run = state.run;
         let mut before: FxHashMap<u64, Made> = FxHashMap::default();
@@ -308,7 +333,7 @@ impl Ledger {
                 },
             );
         }
-        self.save(&mut state);
+        self.note(&state)
     }
 
     /// Whether any earlier run recorded display `id` for `session`. Limiting
@@ -412,11 +437,18 @@ impl Ledger {
         }
     }
 
-    /// Write this run's displays, for the next app run. Earlier runs' are
-    /// left out: the next run can't reach them either.
-    fn save(&self, state: &mut State) {
-        let Some(store) = self.store else {
-            return;
+    fn write(&self) {
+        if let Some(saver) = &self.saver {
+            saver.write();
+        }
+    }
+
+    /// This run's displays, for the next app run. Earlier runs' are left
+    /// out: the next run can't reach them either. Whether a write has to be
+    /// queued for them (`Saver::note`).
+    fn note(&self, state: &State) -> bool {
+        let Some(saver) = &self.saver else {
+            return false;
         };
         let mut saved: Vec<Saved> = state
             .made
@@ -431,19 +463,7 @@ impl Ledger {
             })
             .collect();
         saved.sort_by_key(|s| s.display);
-        let Ok(text) = serde_json::to_string(&saved) else {
-            return;
-        };
-        if state.written.as_ref() == Some(&text) {
-            return;
-        }
-        let saving = Saving {
-            saved_ms: Some(millis(std::time::SystemTime::now())),
-            displays: saved,
-        };
-        if store.put(&saving) {
-            state.written = Some(text);
-        }
+        saver.note(saved)
     }
 }
 

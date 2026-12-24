@@ -38,6 +38,13 @@ use std::collections::{HashMap, HashSet};
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
+/// The longest a quit waits for queued saves: a slow disk has taken 4.8 s.
+const QUIT_SAVES: Duration = Duration::from_secs(6);
+/// Then for the displays being removed, and for a claim being published. The
+/// process's end removes what is left of the displays.
+const QUIT_RELEASES: Duration = Duration::from_secs(3);
+const QUIT_CLAIMS: Duration = Duration::from_secs(1);
+
 thread_local! {
     /// Windows already went back before quitting.
     pub(super) static TIDIED: Cell<bool> = const { Cell::new(false) };
@@ -395,8 +402,8 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             crate::mac::recording::stop_all();
             // A Stop just before the quit is what the next launch reads.
             crate::autonomy::drain_saves();
-            // Display identities and serials queued to save.
-            if !crate::state::store().settle(Duration::from_secs(1)) {
+            // Display identities, serials and the ledger queued to save.
+            if !crate::state::store().settle(QUIT_SAVES) {
                 tracing::warn!("state: queued saves still waiting at quit");
             }
             let plans: Vec<Item> = core
@@ -411,7 +418,10 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             if !TIDIED.with(Cell::get) {
                 crate::mac::devtools::end_agents(true);
             }
-            crate::mac::claims::delete();
+            if !crate::mac::display::finish_releases(QUIT_RELEASES) {
+                tracing::warn!("displays: a release still runs at quit");
+            }
+            crate::mac::claims::close(QUIT_CLAIMS);
             crate::mac::omniwm::shutdown();
             crate::web::delete_state();
             crate::crash::clean_quit();

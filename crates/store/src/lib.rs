@@ -368,16 +368,23 @@ impl Store {
         &'static self,
         job: impl FnOnce(R) -> Option<R> + Send + 'static,
     ) {
-        not_in_job();
-        self.later.push(Box::new(move || {
+        self.later(move || {
             if let Err(error) = self.update(|record| ((), job(record))) {
                 tracing::warn!("store: queued {}: {error}", R::KEY);
             }
-        }));
+        });
     }
 
-    /// Wait until every write `update_later` queued so far is done, at
-    /// most `within`. False when some still wait.
+    /// Run `job` on the store's own thread, after every job queued before
+    /// it: for a write that needs to know when it is done. `job` may use
+    /// the store. `settle` waits for it too.
+    pub fn later(&self, job: impl FnOnce() + Send + 'static) {
+        not_in_job();
+        self.later.push(Box::new(job));
+    }
+
+    /// Wait until every job queued so far, by `update_later` or `later`,
+    /// is done, at most `within`. False when some still wait.
     pub fn settle(&self, within: std::time::Duration) -> bool {
         self.later.settle(within)
     }

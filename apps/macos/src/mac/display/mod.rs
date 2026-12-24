@@ -18,6 +18,7 @@ mod policy;
 mod preflight;
 mod retire;
 mod unmirror;
+mod worker;
 
 pub(crate) use arrange::{
     ArrangeError, arrange, arrangement_connected, filler_ids, is_ours, is_tucked, old_side,
@@ -37,6 +38,7 @@ use unmirror::{
     unmirror,
 };
 pub(crate) use unmirror::{native_pixels, restore_mode};
+pub(crate) use worker::{configure, finish_releases, releasing, set_geometry};
 
 use std::sync::OnceLock;
 
@@ -49,35 +51,47 @@ pub(crate) fn set_park_fillers_hook(hook: fn(&[u32])) {
 pub(crate) struct VirtualDisplay {
     pub id: u32,
     /// Keeps the display alive; macOS removes it when this is released.
-    handle: Option<Retained<AnyObject>>,
+    handle: Option<Handle>,
     /// Its serial, free again once the display has gone.
     serial: Option<Serial>,
 }
 
+struct Handle(Retained<AnyObject>);
+
+// SAFETY: made on the display worker, then held, and messaged only by the thread that owns it (`resize`); its last
+// release needs no particular thread. The ObjC object is not touched from two threads at once.
+unsafe impl Send for Handle {}
+
+/// Removing a display waits on WindowServer, and with claims to withdraw on
+/// the window managers too, for up to seconds: `worker::release` keeps that
+/// off the main thread wherever a display is let go.
 impl Drop for VirtualDisplay {
     fn drop(&mut self) {
-        super::claims::remove_display(self.id);
-        let id = self.id;
-        if self.handle.is_some() {
-            crate::mac::app::forget_screen_name(id);
-        }
-        // With another Agent Display staying, the displays left are a set
-        // macOS may never have seen, one with no stored arrangement: it
-        // would mirror them as it does a new display. Without one, they
-        // are the user's own set, arranged before.
-        let extend = self.handle.is_some()
-            && cg::online()
-                .into_iter()
-                .any(|d| d != id && cg::is_agent_screen(d));
-        let extend = extend.then(extend_new_displays);
-        drop(self.handle.take());
-        // WindowServer removes the display a moment later. Its serial waits
-        // for that: a display with it now would be refused, or share its
-        // identity with the one going. The policy comes back once it has
-        // gone, or after 3 s.
-        let serial = self.serial.take();
-        retire::enqueue(id, extend, serial);
+        let (id, handle, serial) = (self.id, self.handle.take(), self.serial.take());
+        worker::release(id, move || take_down(id, handle, serial));
     }
+}
+
+fn take_down(id: u32, handle: Option<Handle>, serial: Option<Serial>) {
+    super::claims::remove_display(id);
+    if handle.is_some() {
+        crate::mac::app::forget_screen_name(id);
+    }
+    // With another Agent Display staying, the displays left are a set
+    // macOS may never have seen, one with no stored arrangement: it
+    // would mirror them as it does a new display. Without one, they
+    // are the user's own set, arranged before.
+    let extend = handle.is_some()
+        && cg::online()
+            .into_iter()
+            .any(|d| d != id && cg::is_agent_screen(d));
+    let extend = extend.then(extend_new_displays);
+    drop(handle);
+    // WindowServer removes the display a moment later. Its serial waits
+    // for that: a display with it now would be refused, or share its
+    // identity with the one going. The policy comes back once it has
+    // gone, or after 3 s.
+    retire::enqueue(id, extend, serial);
 }
 
 /// Sets the policy back when dropped, with the process's last one
@@ -152,10 +166,6 @@ impl Drop for Serial {
         SERIALS.lock().remove(&self.0);
     }
 }
-
-// SAFETY: made on a background thread and then only held, never messaged, on the main thread, until released there; the
-// handle's ObjC object is not touched from two threads at once.
-unsafe impl Send for VirtualDisplay {}
 
 impl VirtualDisplay {
     /// A `HiDPI` display of `width` × `height` points, with a unit number no
@@ -272,7 +282,7 @@ impl VirtualDisplay {
         let Some(handle) = &self.handle else {
             return false;
         };
-        if !apply_mode(handle, width, height) {
+        if !apply_mode(&handle.0, width, height) {
             return false;
         }
         restore_mode(self.id, width, height)
@@ -330,7 +340,7 @@ impl VirtualDisplay {
             crate::mac::app::remember_screen_name(id, name);
             Some(Self {
                 id,
-                handle: Some(handle),
+                handle: Some(Handle(handle)),
                 serial: None,
             })
         }
@@ -374,41 +384,6 @@ fn apply_mode(handle: &AnyObject, width: u32, height: u32) -> bool {
         let applied: Bool = msg_send![handle, applySettings: &*settings];
         applied.as_bool()
     }
-}
-
-/// Display configuration runs on a thread of its own. Each change waits
-/// on WindowServer for 100 ms or more, which on the main thread stalls the
-/// menu bar, Peek and the Viewer. One at a time, since each picks a free
-/// spot from where the others are.
-pub(crate) async fn configure<T: Send + 'static>(job: impl FnOnce() -> T + Send + 'static) -> T {
-    type Job = Box<dyn FnOnce() + Send>;
-    static WORKER: OnceLock<parking_lot::Mutex<std::sync::mpsc::Sender<Job>>> = OnceLock::new();
-    let worker = WORKER.get_or_init(|| {
-        let (send, receive) = std::sync::mpsc::channel::<Job>();
-        std::thread::Builder::new()
-            .name("agent-screen-displays".into())
-            .spawn(move || {
-                // A job that panics loses only its own answer: the jobs
-                // after it still run (#288). Its caller hears the panic as
-                // the job ending without one.
-                for job in receive {
-                    if std::panic::catch_unwind(std::panic::AssertUnwindSafe(job)).is_err() {
-                        tracing::error!("display job panicked; the display thread goes on");
-                    }
-                }
-            })
-            .expect("display thread");
-        parking_lot::Mutex::new(send)
-    });
-    let (done, result) = futures::channel::oneshot::channel();
-    let job: Job = Box::new(move || {
-        // The caller dropped its receiver: nobody waits for the result.
-        done.send(job()).ok();
-    });
-    if worker.lock().send(job).is_err() {
-        tracing::error!("display thread is gone; the job was dropped");
-    }
-    result.await.expect("display job panicked")
 }
 
 /// Why no display came of a creation.

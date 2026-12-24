@@ -123,7 +123,7 @@ fn this_holder() -> Option<Holder> {
     Some(Holder {
         pid,
         started_us: started_us(i32::try_from(pid).ok()?)?,
-        session: cg::session_uuid(),
+        session: session().to_owned(),
         instance: agent_screen_mcp::endpoint::instance().unwrap_or_default(),
     })
 }
@@ -167,7 +167,7 @@ fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) 
         .unwrap_or_default();
     let mut system = MacPolicy {
         path,
-        session: cg::session_uuid(),
+        session: session().to_owned(),
     };
     let out = job(&mut hold, &mut system);
     // Dropping the file releases the lock.
@@ -293,10 +293,21 @@ static GUARD: parking_lot::Mutex<CreationGuard> = parking_lot::Mutex::new(Creati
 
 /// The login session's unique id, which a logout or restart changes along
 /// with WindowServer. Empty when CoreGraphics doesn't say: then no record
-/// matches.
+/// matches, and the next call asks again.
 fn session() -> &'static str {
     static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SESSION.get_or_init(cg::session_uuid)
+    known_session(&SESSION, cg::session_uuid)
+}
+
+fn known_session(known: &std::sync::OnceLock<String>, read: impl FnOnce() -> String) -> &str {
+    if let Some(session) = known.get() {
+        return session;
+    }
+    let session = read();
+    if session.is_empty() {
+        return "";
+    }
+    known.get_or_init(|| session)
 }
 
 /// Seconds since this process first asked.
@@ -400,5 +411,18 @@ pub(super) fn refusal_after(not_made: &NotMade) -> Option<String> {
     match not_made {
         NotMade::Refused(why) => Some(why.clone()),
         NotMade::OnUser { .. } | NotMade::Unparked | NotMade::MacRefused => creation_refusal(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_session_is_read_once_known_and_an_empty_answer_is_asked_again() {
+        let known = std::sync::OnceLock::new();
+        assert_eq!(known_session(&known, String::new), "");
+        assert_eq!(known_session(&known, || "A1".into()), "A1");
+        assert_eq!(known_session(&known, || unreachable!()), "A1");
     }
 }

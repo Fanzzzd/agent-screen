@@ -60,9 +60,7 @@ pub(crate) fn watch() {
         .name("agent-screen-hang-watch".into())
         .spawn(move || {
             let mut samples: Vec<[usize; DEPTH]> = Vec::with_capacity(MAX_SAMPLES);
-            // Reuse one Condvar + generation pair instead of allocating a new
-            // channel every 100 ms.
-            let ack = Arc::new((Mutex::new(0u64), Condvar::new()));
+            let ack = Arc::new(Ack::new());
             let mut seq = 0u64;
             loop {
                 std::thread::sleep(EVERY);
@@ -72,36 +70,17 @@ pub(crate) fn watch() {
                 let posted = Instant::now();
                 let target = seq;
                 let ack_main = Arc::clone(&ack);
-                dispatch2::DispatchQueue::main().exec_async(move || {
-                    let (lock, cv) = &*ack_main;
-                    *lock.lock() = target;
-                    cv.notify_one();
-                });
+                dispatch2::DispatchQueue::main().exec_async(move || ack_main.answer(target));
                 samples.clear();
-                let (lock, cv) = &*ack;
-                let mut seen = lock.lock();
-                let mut guard = seen;
-                cv.wait_while_for(&mut guard, |s| *s != target, LATE);
-                if *guard != target {
-                    while *guard != target {
-                        cv.wait_while_for(&mut guard, |s| *s != target, TICK);
-                        if *guard == target {
-                            break;
-                        }
-                        if samples.len() < MAX_SAMPLES {
-                            // Release the lock before suspending the main thread.
-                            drop(guard);
-                            let mut stack = [0usize; DEPTH];
-                            if main.stack(&mut stack) {
-                                samples.push(stack);
-                            }
-                            guard = lock.lock();
+                let answered = ack.wait(target, || {
+                    if samples.len() < MAX_SAMPLES {
+                        let mut stack = [0usize; DEPTH];
+                        if main.stack(&mut stack) {
+                            samples.push(stack);
                         }
                     }
-                }
-                seen = guard;
-                drop(seen);
-                let waited = posted.elapsed();
+                });
+                let waited = answered.saturating_duration_since(posted);
                 if waited >= NOTE && !modal_during(opened, open) {
                     let (summary, full) = profile(&samples);
                     crate::lifecycle::line(&format!(
@@ -115,6 +94,42 @@ pub(crate) fn watch() {
         });
     if let Err(error) = spawned {
         tracing::warn!("hang watcher did not start: {error}");
+    }
+}
+
+/// The main thread's answer to the watcher's last block: its number and
+/// when the main thread ran it. The watcher itself may wake much later on a
+/// Mac short of CPU, and its own clock would count that as a stall.
+struct Ack {
+    answered: Mutex<(u64, Instant)>,
+    cv: Condvar,
+}
+
+impl Ack {
+    fn new() -> Self {
+        Self {
+            answered: Mutex::new((0, Instant::now())),
+            cv: Condvar::new(),
+        }
+    }
+
+    fn answer(&self, seq: u64) {
+        *self.answered.lock() = (seq, Instant::now());
+        self.cv.notify_one();
+    }
+
+    /// When block `seq` ran, calling `late` every `TICK` it is late. `late`
+    /// stops the main thread, which may be in `answer`, so it runs unlocked.
+    fn wait(&self, seq: u64, mut late: impl FnMut()) -> Instant {
+        let mut answered = self.answered.lock();
+        self.cv.wait_while_for(&mut answered, |a| a.0 != seq, LATE);
+        while answered.0 != seq {
+            self.cv.wait_while_for(&mut answered, |a| a.0 != seq, TICK);
+            if answered.0 != seq {
+                parking_lot::MutexGuard::unlocked(&mut answered, &mut late);
+            }
+        }
+        answered.1
     }
 }
 
@@ -315,6 +330,25 @@ fn symbol(address: usize) -> String {
     format!("{:#}", rustc_demangle::demangle(&raw))
 }
 
+/// Whose hang report a file is: every instance keeps its own newest few in
+/// one folder. No instance name has a space (`endpoint::instance`), so the
+/// installed app's can't be taken by another.
+const INSTALLED: &str = "Agent Screen";
+
+fn report_name(stamp: &str, instance: &str, pid: u32) -> String {
+    format!("hang {stamp} {instance} {pid}.txt")
+}
+
+/// The instance in a report's name. One with only a stamp, as versions up to
+/// 0.1.63 wrote, is the installed app's.
+fn reporter(name: &str) -> Option<&str> {
+    let rest = name.strip_prefix("hang ")?.strip_suffix(".txt")?;
+    let Some((_, rest)) = rest.split_once(' ') else {
+        return Some(INSTALLED);
+    };
+    rest.rsplit_once(' ').map(|(instance, _)| instance)
+}
+
 /// The full report of a stall, beside the log, keeping the newest few.
 fn keep(waited: Duration, report: &str) {
     if report.is_empty() {
@@ -324,29 +358,126 @@ fn keep(waited: Duration, report: &str) {
         return;
     };
     let stamp = crate::lifecycle::now().replace([' ', ':'], "-");
-    let file = folder.join(format!("hang {stamp}.txt"));
+    let instance = agent_screen_mcp::endpoint::instance();
+    let instance = instance.as_deref().unwrap_or(INSTALLED);
+    let file = folder.join(report_name(&stamp, instance, std::process::id()));
     if let Err(error) = fs_err::write(
         &file,
         format!("main thread busy {} ms\n{report}", waited.as_millis()),
     ) {
         tracing::warn!("hang: writing {} failed: {error}", file.display());
     }
-    let mut old: Vec<_> = fs_err::read_dir(&folder)
+    prune(&folder, instance);
+}
+
+/// Remove all but `instance`'s newest `SAMPLES_KEPT` reports, by the stamp
+/// that starts their names.
+fn prune(folder: &std::path::Path, instance: &str) {
+    let mut old: Vec<_> = fs_err::read_dir(folder)
         .into_iter()
         .flatten()
         .flatten()
         .map(|e| e.path())
         .filter(|p| {
             p.file_name()
-                .is_some_and(|n| n.to_string_lossy().starts_with("hang "))
+                .is_some_and(|n| reporter(&n.to_string_lossy()) == Some(instance))
         })
         .collect();
     old.sort();
-    while old.len() > SAMPLES_KEPT {
-        let stale = old.remove(0);
-        if let Err(error) = fs_err::remove_file(&stale) {
+    for stale in old.iter().rev().skip(SAMPLES_KEPT) {
+        if let Err(error) = fs_err::remove_file(stale) {
             tracing::warn!("hang: removing {} failed: {error}", stale.display());
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_watcher_that_wakes_late_adds_nothing_to_the_wait() {
+        let ack = Arc::new(Ack::new());
+        let posted = Instant::now();
+        let main = {
+            let ack = ack.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(LATE * 2);
+                ack.answer(1);
+                Instant::now()
+            })
+        };
+        let answered = ack.wait(1, || std::thread::sleep(Duration::from_millis(400)));
+        assert!(answered >= posted + LATE * 2);
+        assert!(answered <= main.join().unwrap());
+        assert!(posted.elapsed() >= Duration::from_millis(400));
+    }
+
+    #[test]
+    fn a_real_stall_is_measured_whole_and_sampled() {
+        let ack = Arc::new(Ack::new());
+        let posted = Instant::now();
+        let main = {
+            let ack = ack.clone();
+            std::thread::spawn(move || {
+                std::thread::sleep(NOTE * 2);
+                ack.answer(1);
+            })
+        };
+        let mut samples = 0;
+        let answered = ack.wait(1, || samples += 1);
+        assert!(answered - posted >= NOTE * 2);
+        assert!(samples > 0);
+        main.join().unwrap();
+    }
+
+    #[test]
+    fn a_report_names_its_instance_and_process() {
+        let name = report_name("2026-12-24-10-00-00.000", INSTALLED, 42);
+        assert_eq!(name, "hang 2026-12-24-10-00-00.000 Agent Screen 42.txt");
+        assert_eq!(reporter(&name), Some(INSTALLED));
+        assert_eq!(reporter(&report_name("s", "e2e", 7)), Some("e2e"));
+        assert_eq!(
+            reporter("hang 2026-12-24-10-00-00.000.txt"),
+            Some(INSTALLED)
+        );
+        assert_eq!(reporter("displays.log"), None);
+    }
+
+    #[test]
+    fn an_instance_prunes_only_its_own_reports_oldest_first() {
+        let dir = tempfile::tempdir().unwrap();
+        let write = |name: &str| fs_err::write(dir.path().join(name), "").unwrap();
+        write("displays.log");
+        write("hang 0000.txt");
+        for n in 1..=SAMPLES_KEPT {
+            write(&report_name(&format!("{n:04}"), INSTALLED, 9));
+        }
+        for n in 1..=SAMPLES_KEPT + 5 {
+            write(&report_name(
+                &format!("{n:04}"),
+                "e2e",
+                1000 - u32::try_from(n).unwrap(),
+            ));
+        }
+        let count = |instance| {
+            fs_err::read_dir(dir.path())
+                .unwrap()
+                .flatten()
+                .filter(|e| reporter(&e.file_name().to_string_lossy()) == Some(instance))
+                .count()
+        };
+
+        prune(dir.path(), "e2e");
+        assert_eq!(count("e2e"), SAMPLES_KEPT);
+        assert_eq!(count(INSTALLED), SAMPLES_KEPT + 1);
+        assert!(!dir.path().join(report_name("0005", "e2e", 995)).exists());
+        assert!(dir.path().join(report_name("0006", "e2e", 994)).exists());
+
+        prune(dir.path(), INSTALLED);
+        assert_eq!(count(INSTALLED), SAMPLES_KEPT);
+        assert!(!dir.path().join("hang 0000.txt").exists());
+        assert!(dir.path().join("displays.log").exists());
     }
 }
 

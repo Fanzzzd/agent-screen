@@ -545,3 +545,35 @@ fn in_process_cancel_mid_request_exits_serve_and_writer_cleanly() {
         );
     });
 }
+
+/// The main thread keeps the ledger on every change of the model, and a
+/// request's reply waits for what an earlier call left to write.
+#[tokio::test]
+async fn a_reply_waits_for_the_ledger_and_the_main_thread_does_not() {
+    let store: &'static agent_screen_store::Store =
+        Box::leak(Box::new(agent_screen_store::Store::open_in_memory()));
+    let ledger = Ledger::persistent(store);
+    let seen = Mutex::default();
+    let mut displays = crate::model::Displays::<()>::default();
+    let owner = crate::model::Owner {
+        session_key: "s".into(),
+        client: "Claude Code".into(),
+        title: String::new(),
+        connection: 1,
+    };
+    displays.add(3, "Agent".into(), (1280.0, 800.0), Some(owner), ());
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    store.later(move || {
+        wait.recv().ok();
+    });
+
+    drop(keep(&ledger, &seen, &displays));
+    let reply = tokio::spawn(keep(&ledger, &seen, &displays).wait());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!reply.is_finished());
+
+    drop(go);
+    reply.await.unwrap();
+    let next_run = Ledger::persistent(store);
+    assert_eq!(next_run.orphans("s"), Some(vec![(3, Vec::new())]));
+}

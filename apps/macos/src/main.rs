@@ -340,6 +340,7 @@ fn start_app(cx: &mut App, reopen_setup: bool) {
     mac::omniwm::start();
     register_layer_hooks();
     let core = cx.new(core::Core::new);
+    mac::display::set_geometry(core.read(cx).input_queue.display_geometry());
     core::watch_alerts(core.clone(), cx);
     core::watch_colorsync(core.clone(), cx);
     core::watch_idle(core.clone(), cx);
@@ -426,9 +427,9 @@ fn start_control_socket(core: gpui::Entity<core::Core>, cx: &mut App) {
                                     .await;
                                 // Before the reply: an abort right after
                                 // it still leaves what it made or launched.
-                                core.read_with(cx, |core, _| {
-                                    server::keep_ledger(&core.displays);
-                                });
+                                core.read_with(cx, |core, _| server::keep_ledger(&core.displays))
+                                    .wait()
+                                    .await;
                                 reply.send(result).ok();
                             })
                             .detach();

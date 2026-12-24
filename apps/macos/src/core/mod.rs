@@ -409,8 +409,10 @@ impl Core {
             helper_ready: self.reclaim.helper == Some(colorsync::Helper::Ready),
         };
         // Displays being made count too, or parallel calls each find room
-        // for one more (#477).
-        let ids = crate::mac::cg::online();
+        // for one more (#477). Displays released already go before any made.
+        let releasing = display::releasing();
+        let mut ids = crate::mac::cg::online();
+        ids.retain(|id| !releasing.contains(id));
         let serials: Vec<u32> = ids
             .iter()
             .filter(|&&id| crate::mac::cg::is_agent_screen(id))

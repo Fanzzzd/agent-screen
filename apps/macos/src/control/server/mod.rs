@@ -14,7 +14,7 @@
 //! The socket runs on its own thread; requests go to the main thread as
 //! `Event`s and replies come back through a oneshot channel.
 
-use agent_screen_mcp::ledger::Ledger;
+use agent_screen_mcp::ledger::{Kept, Ledger};
 use agent_screen_mcp::line::{Line, read_capped};
 use agent_screen_mcp::pipe::FirstLine;
 use agent_screen_mcp::{AbortOnDrop, AppLink};
@@ -280,11 +280,20 @@ static LEDGER: std::sync::OnceLock<(Arc<Ledger>, Mutex<Vec<agent_screen_mcp::led
 /// Keep the ledger in step with the model: its live displays and the apps
 /// still theirs (`Displays::live_ledger_entries`), so after a restart no display
 /// adopts an app the user took back or one of a display that had ended
-/// (ADR 0021). Writes only when they changed.
-pub(crate) fn keep_ledger<H>(displays: &crate::model::Displays<H>) {
-    let Some((ledger, seen)) = LEDGER.get() else {
-        return;
-    };
+/// (ADR 0021). The store's own thread writes, only when they changed; a
+/// reply waits on the returned `Kept` for what an earlier call left too.
+pub(crate) fn keep_ledger<H>(displays: &crate::model::Displays<H>) -> Kept {
+    LEDGER
+        .get()
+        .map(|(ledger, seen)| keep(ledger, seen, displays))
+        .unwrap_or_default()
+}
+
+fn keep<H>(
+    ledger: &Ledger,
+    seen: &Mutex<Vec<agent_screen_mcp::ledger::Live>>,
+    displays: &crate::model::Displays<H>,
+) -> Kept {
     // Window Turns, and the session each window goes back to (ADR 0030).
     let saved = displays.turn_saved();
     let live: Vec<agent_screen_mcp::ledger::Live> = displays
@@ -310,10 +319,12 @@ pub(crate) fn keep_ledger<H>(displays: &crate::model::Displays<H>) {
         })
         .collect();
     let mut seen = seen.lock();
-    if *seen != live {
-        ledger.sync(&live);
-        *seen = live;
+    if *seen == live {
+        return ledger.kept();
     }
+    let kept = ledger.sync_later(&live);
+    *seen = live;
+    kept
 }
 
 /// How long a new connection may take to send its first line, and how long
