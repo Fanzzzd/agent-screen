@@ -6,12 +6,12 @@
 //! 2. The ready card shows once per version, across restarts.
 //! 3. A display an agent uses blocks the install, a Phone Display too; so
 //!    does one the user made, and one the Viewer shows.
-//! 4. A Review Display blocks it as well: restarting would close or hand
-//!    back its windows mid-work. The card and the menu ask the user
-//!    instead. A spare blocks nothing.
+//! 4. A Review Display blocks it as well: its windows are mid-work. The
+//!    card and the menu ask the user instead. A spare blocks nothing.
 //! 5. The install runs after two idle checks in a row, so a display being
 //!    made isn't cut off.
-//! 6. Restart to Update warns only while an agent uses a display.
+//! 6. Agent Displays outlive the restart. Restart to Update warns only
+//!    while an agent uses what doesn't: a phone or the user's own screen.
 //! 7. The user picks a channel: Stable, the default, reads the latest
 //!    release's feed, and Nightly the rolling `nightly` pre-release's.
 //!    A value this version doesn't know reads as Stable.
@@ -195,11 +195,14 @@ pub fn sparkle_version(version: &str) -> String {
 /// one, so an id doesn't say which display the user agreed to end.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
 pub enum Agent {
+    /// An Agent Display, which outlives an update's restart.
     Display(u64),
+    /// The user's own screen.
+    Screen(u64),
     Phone(u64),
 }
 
-/// What restarting ends under agents.
+/// What an update's restart ends under agents.
 pub type Agents = BTreeSet<Agent>;
 
 /// One Agent Display or Phone Display, as the install gate sees it.
@@ -212,26 +215,26 @@ pub struct DisplayUse {
     pub user_made: bool,
     /// The Viewer shows it now.
     pub viewed: bool,
-    /// It waits for review: restarting would close its windows or hand
-    /// them back onto the user's screen.
+    /// It waits for review.
     pub review: bool,
 }
 
 impl DisplayUse {
-    /// Restarting would end it under someone (rules 3 and 4).
+    /// Restarting would interrupt someone (rules 3 and 4).
     pub fn in_use(&self) -> bool {
         self.agent.is_some() || self.user_made || self.viewed || self.review
     }
 }
 
-/// Displays restarting would end under someone.
+/// Displays whose use restarting would interrupt.
 pub fn in_use(displays: &[DisplayUse]) -> usize {
     displays.iter().filter(|d| d.in_use()).count()
 }
 
-/// The displays agents use: what Restart to Update warns about (rule 6).
-pub fn agents_using(displays: &[DisplayUse]) -> Agents {
-    displays.iter().filter_map(|d| d.agent).collect()
+/// What agents use and lose: Restart to Update warns about it (rule 6).
+pub fn agents_lose(displays: &[DisplayUse]) -> Agents {
+    let agents = displays.iter().filter_map(|d| d.agent);
+    agents.filter(|a| !matches!(a, Agent::Display(_))).collect()
 }
 
 /// The install by itself: a downloaded update installs once no display
@@ -348,7 +351,7 @@ mod tests {
     use super::*;
 
     const AGENT: DisplayUse = DisplayUse {
-        agent: Some(Agent::Display(1)),
+        agent: Some(Agent::Phone(1)),
         user_made: false,
         viewed: false,
         review: false,
@@ -494,7 +497,7 @@ mod tests {
         // Spares never reach the gate: none means nothing blocks.
         assert_eq!(in_use(&[]), 0);
         // Restart to Update still warns only about agents.
-        assert_eq!(agents_using(&[REVIEW]), Agents::new());
+        assert_eq!(agents_lose(&[REVIEW]), Agents::new());
     }
 
     #[test]
@@ -535,6 +538,12 @@ mod tests {
         assert!(notice.restart(1));
         let mut notice = Notice::new(Some("1.0".into()));
         assert!(notice.restart_from_menu("1.0", 0));
-        assert_eq!(agents_using(&[AGENT, REVIEW]).len(), 1);
+        assert_eq!(agents_lose(&[AGENT, REVIEW]).len(), 1);
+        let kept = DisplayUse {
+            agent: Some(Agent::Display(1)),
+            ..IDLE
+        };
+        assert_eq!(agents_lose(&[kept]), Agents::new());
+        assert!(kept.in_use(), "but no update installs by itself");
     }
 }

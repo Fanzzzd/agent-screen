@@ -60,6 +60,7 @@ impl<H> Displays<H> {
             purpose: None,
             expect_secs: None,
             disconnected_at_ms: None,
+            awaits_client: false,
             ended: None,
             records: BTreeMap::new(),
             started: BTreeSet::new(),
@@ -110,6 +111,7 @@ impl<H> Displays<H> {
             purpose: None,
             expect_secs: None,
             disconnected_at_ms: None,
+            awaits_client: false,
             ended: None,
             records: BTreeMap::new(),
             started: BTreeSet::new(),
@@ -477,6 +479,7 @@ impl<H> Displays<H> {
             {
                 owner.connection = connection;
                 d.disconnected_at_ms = None;
+                d.awaits_client = false;
                 rebound.push(d.id);
             }
         }
@@ -497,6 +500,7 @@ impl<H> Displays<H> {
             .iter()
             .filter(|d| {
                 d.is_live()
+                    && !d.awaits_client
                     && d.disconnected_at_ms
                         .is_some_and(|at| now_ms.saturating_sub(at) >= grace_ms)
             })

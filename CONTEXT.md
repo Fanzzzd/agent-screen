@@ -21,6 +21,10 @@ _Avoid_: mobile display, mirrored window, device bay
 **Phone Route** (连接方式):
 The driver used for a Phone Screen. USB control requires iOS 27 or later and uses CoreDevice. Earlier versions can use iPhone Mirroring on compatible devices. The route stays fixed until the device disconnects.
 
+**Display Holder**:
+The process of Agent Screen's that owns every virtual display. It ends with the app, except while an update restarts it: then it keeps the displays for the new version.
+_Avoid_: display server, daemon, helper
+
 **Spare**:
 An Agent Display that closed while empty and stays connected, out of sight, for the next display of its size to reuse.
 _Avoid_: pooled display, idle display

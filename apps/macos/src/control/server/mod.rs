@@ -270,6 +270,22 @@ impl Shared {
     }
 }
 
+/// The pid of the MCP process each session's connection is for.
+static CLIENTS: Mutex<std::collections::BTreeMap<u64, i32>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+fn behind(connection: u64, client: Option<i32>) {
+    if let Some(pid) = client {
+        CLIENTS.lock().insert(connection, pid);
+    }
+}
+
+/// The MCP process that `connection` is for, for the app's next run.
+pub(crate) fn client_of(connection: u64) -> Option<crate::core::kept::Client> {
+    let pid = CLIENTS.lock().get(&connection).copied()?;
+    crate::core::kept::Client::of(pid)
+}
+
 /// The app's display ledger, which the MCP hosts read, with the live
 /// displays it was last told of.
 static LEDGER: std::sync::OnceLock<(Arc<Ledger>, Mutex<Vec<agent_screen_mcp::ledger::Live>>)> =
@@ -285,6 +301,17 @@ pub(crate) fn keep_ledger<H>(displays: &crate::model::Displays<H>) -> Kept {
         .get()
         .map(|(ledger, seen)| keep(ledger, seen, displays))
         .unwrap_or_default()
+}
+
+/// At launch: the sessions of displays kept through a restart have them
+/// still, so nothing of theirs is left over to adopt.
+pub(crate) fn resume_ledger<H>(displays: &crate::model::Displays<H>) {
+    keep_ledger(displays);
+    if let Some((ledger, _)) = LEDGER.get() {
+        for (_, _, session, _) in displays.live_ledger_entries() {
+            ledger.adopted(&session);
+        }
+    }
 }
 
 fn keep<H>(
@@ -485,7 +512,7 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
             }
             let ledger = shared.ledger.clone();
             serve::serve_pipe(reader, writer, hello, ledger, |closed| {
-                in_process(shared.clone(), closed)
+                in_process(shared.clone(), closed, peer.map(|p| p.pid))
             })
             .await;
             crate::autonomy::client_closed(connection);
@@ -496,6 +523,7 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
         }
         FirstLine::V1 => {
             identified(&shared, connection, peer);
+            behind(connection, peer.map(|p| p.pid));
             let requests = Requests {
                 shared: shared.clone(),
                 connection,
@@ -511,13 +539,14 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
 /// The MCP host's way into the app: each call opens a v1 connection to this
 /// handler over in-process streams, which closes when the host lets it go
 /// or when `closed` is cancelled.
-fn in_process(shared: Arc<Shared>, closed: CancellationToken) -> AppLink {
+fn in_process(shared: Arc<Shared>, closed: CancellationToken, client: Option<i32>) -> AppLink {
     let current = AtomicU64::new(0);
     AppLink::Session(Arc::new(move |input_wait| {
         let session = input_wait.is_none();
         let connection = if session {
             let connection = shared.connection();
             current.store(connection, Ordering::Release);
+            behind(connection, client);
             connection
         } else {
             current.load(Ordering::Acquire)
@@ -597,6 +626,7 @@ impl serve::App for Requests {
         if self.session {
             let connection = self.connection;
             lock_peers(&self.shared).remove(&connection);
+            CLIENTS.lock().remove(&connection);
             // The app side is gone at shutdown.
             self.shared
                 .events

@@ -31,7 +31,6 @@ TEST_ONLY = {
     "allows_sweep",
     "any_down",
     "authorize_window",
-    "connection_disconnected",
     "input_queue_approval",
     "is_degraded",
     "is_portal",

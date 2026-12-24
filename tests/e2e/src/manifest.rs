@@ -418,7 +418,6 @@ pub const SCRIPTS: &[Script] = &[
     script("unmirror", &[Displays], Full, Agent, 4).hands_off(),
     script("updatecard", &[Displays], Full, Hook, 3),
     script("updatechannel", &[Settings], Full, Hook, 0).hands_off(),
-    script("updatewait", &[Displays], Full, Agent, 1),
     script("phonescreen", &[Phones, Takeover], Core, Hook, 0).hands_off(),
     script("phonesetup", &[Phones, Peek, Viewer], Core, Hook, 0).hands_off(),
     script("phoneviewer", &[Phones, Viewer], Core, Hook, 0).hands_off(),

@@ -4,7 +4,7 @@ use self::watchers::{spawn_housekeeping_loop, spawn_permission_watcher};
 use super::{
     CURRENT, GlowState, PeekState, PermissionWait, Previews, Shell, cursor_guard, main_screen_name,
 };
-use crate::core::Core;
+use crate::core::{Core, kept};
 use crate::dismissal::{self, Item};
 use crate::mac::native::{self, Native, StatusIcon};
 use crate::mac::permissions::{self, Permission};
@@ -354,10 +354,14 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
                     .collect()
             });
             TIDIED.with(|t| t.set(true));
+            // An update opens the app again: the displays, their windows and
+            // the agents' browsers wait for it.
+            let note = update::relaunches()
+                .then(|| app.update(|cx| core.read(cx).note(crate::control::server::client_of)));
             // A recording in progress is finished and saved first, off the
             // main thread: writing the video takes a moment.
             let recording = crate::mac::recording::any_active();
-            if plans.is_empty() {
+            if plans.is_empty() && note.is_none() {
                 if !recording && !crate::mac::devtools::any_agents() {
                     return false;
                 }
@@ -374,8 +378,10 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             let main = main_screen_name();
             std::thread::spawn(move || {
                 crate::mac::recording::stop_all();
-                dismissal::execute(&plans, main.as_deref());
-                crate::mac::devtools::end_agents(true);
+                if !note.is_some_and(kept::hand_over) {
+                    dismissal::execute(&plans, main.as_deref());
+                    crate::mac::devtools::end_agents(true);
+                }
                 native::reply_terminate(true);
             });
             true
@@ -426,8 +432,10 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             crate::crash::clean_quit();
             // Every display goes with the process: the log says so, as
             // each is a display change all apps handle.
-            for id in core.read(cx).virtual_ids() {
-                crate::lifecycle::critical_note("released", id, "quit");
+            if !crate::mac::display::holder::keeps() {
+                for id in core.read(cx).virtual_ids() {
+                    crate::lifecycle::critical_note("released", id, "quit");
+                }
             }
             crate::lifecycle::critical_line(&format!("app quit pid={}", std::process::id()));
             let _ = crate::lifecycle::flush();

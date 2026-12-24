@@ -5,6 +5,7 @@ mod access;
 mod apps;
 mod geometry;
 mod handover;
+mod kept;
 mod lifecycle;
 mod placement;
 mod records;

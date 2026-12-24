@@ -206,7 +206,7 @@ fn a_connection_the_host_opens_after_its_pipe_ended_serves_nothing() {
         let fake = Arc::new(Fake::default());
         let (shared, mut events) = shared(&fake, Ledger::default());
         let closed = CancellationToken::new();
-        let AppLink::Session(open) = in_process(shared.clone(), closed.clone()) else {
+        let AppLink::Session(open) = in_process(shared.clone(), closed.clone(), None) else {
             panic!("not in process");
         };
         closed.cancel();
@@ -465,7 +465,7 @@ fn input_eof_cancels_only_its_wait_and_keeps_the_session() {
         let fake = Arc::new(Fake::default());
         let (shared, mut events) = shared(&fake, Ledger::default());
         let closed = CancellationToken::new();
-        let AppLink::Session(open) = in_process(shared, closed.clone()) else {
+        let AppLink::Session(open) = in_process(shared, closed.clone(), None) else {
             panic!("not in process");
         };
         let (_session, mut main) = open(None);
@@ -512,7 +512,7 @@ fn in_process_cancel_mid_request_exits_serve_and_writer_cleanly() {
         let fake = Arc::new(Fake::default());
         let (shared, mut events_rx) = shared(&fake, Ledger::default());
         let closed = CancellationToken::new();
-        let AppLink::Session(open) = in_process(shared, closed.clone()) else {
+        let AppLink::Session(open) = in_process(shared, closed.clone(), None) else {
             panic!("not in process");
         };
         let (reader, mut writer) = open(None);

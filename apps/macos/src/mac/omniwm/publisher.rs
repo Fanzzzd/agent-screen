@@ -341,6 +341,30 @@ impl Publisher {
         }
     }
 
+    /// Claim the same as process `holder` too, under producer ids of its own,
+    /// which `close` leaves in place.
+    pub(super) fn hand_over(&self, holder: u32) -> Vec<String> {
+        let holder = i32::try_from(holder).unwrap_or(0);
+        let Some(start_time) = super::process_start(holder) else {
+            return Vec::new();
+        };
+        let mut client = self.state.lock();
+        client.pid = holder;
+        client.start_time = start_time;
+        client.displays = Producer::new();
+        client.windows = Producer::new();
+        [Part::Displays, Part::Windows]
+            .into_iter()
+            .filter_map(|part| match self.write_locked(&mut client, part) {
+                Ok(written) => written.map(|_| client.producer(part).id.clone()),
+                Err(error) => {
+                    tracing::warn!("omniwm: could not hand over: {error}");
+                    None
+                }
+            })
+            .collect()
+    }
+
     /// Remove both claim files, which gives up everything they claim.
     pub(super) fn withdraw(&self) {
         let mut client = self.state.lock();

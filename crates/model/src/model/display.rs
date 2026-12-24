@@ -26,6 +26,9 @@ pub struct Display<H> {
     /// Monotonic timestamp (ms) when `owner.connection` closed, while waiting
     /// out the disconnect grace period before ending (#189).
     pub disconnected_at_ms: Option<u64>,
+    /// Kept through a restart of the app, and its session hasn't called
+    /// since: no grace period runs while its client's process does.
+    pub awaits_client: bool,
     /// Set once the owning Agent Session stopped using the display.
     pub ended: Option<EndReason>,
     /// Windows Agent Screen put on this display, by id.

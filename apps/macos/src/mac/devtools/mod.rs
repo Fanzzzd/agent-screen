@@ -35,7 +35,7 @@ pub(crate) use agents::{
     any_agents, close_agents_window, end_agents, hold_agents, is_agents, mark_agents,
     on_agents_activated, quit_agents, start_users_browser,
 };
-pub(crate) use channel::{Channel, channel, has_pipe};
+pub(crate) use channel::{Channel, KeptPipe, channel, has_pipe, pipes, resume};
 pub(crate) use drag::Drag;
 
 /// A launch's hold on the agents' instances: no idle quit starts until it
@@ -281,7 +281,7 @@ pub(crate) fn spawn(
     let writer = unsafe { std::fs::File::from_raw_fd(to_app.1) };
     // SAFETY: `from_app.0` is the parent's open read end of a pipe made here, and this `File` becomes its only owner.
     let reader = unsafe { std::fs::File::from_raw_fd(from_app.0) };
-    channel::attach(pid, writer, reader)?;
+    channel::attach(pid, writer, reader, true)?;
     tracing::info!("devtools: started pid {pid} with a pipe");
     Ok(pid)
 }

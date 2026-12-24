@@ -130,7 +130,7 @@ pub struct Want {
 }
 
 /// What the holder says it needs of a window.
-#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub enum Turn {
     /// Using it: wait. Takeable after [`IDLE_MS`] without a call.
     #[default]

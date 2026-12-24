@@ -15,7 +15,7 @@ use core::time::Duration;
 /// An active display, by its hardware role: another Agent Screen
 /// instance's displays are Agent Displays too, though this one doesn't
 /// claim them.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Screen {
     pub id: u32,
     pub serial: u32,
@@ -25,7 +25,7 @@ pub struct Screen {
 
 /// The source screen at Handover. An Agent Display can reuse both the
 /// hardware id and serial of an earlier one, so keep its lifetime too.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HomeDisplay {
     screen: Screen,
     unheld_lifetime: Option<u64>,

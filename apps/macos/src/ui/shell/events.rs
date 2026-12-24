@@ -96,6 +96,7 @@ impl Shell {
             Native::Activated { pid, previous, at } => self.activated(pid, previous, at, cx),
             Native::UserClicked { x, y } => self.user_clicked((x, y), cx).detach(),
             Native::UpdateReady { followed } => self.update_ready(followed, cx),
+            Native::DisplaysLost => self.core.update(cx, Core::displays_lost),
             Native::UpdateChanged => self.update_changed(cx),
             Native::ViewerResized => self.viewer_resized(cx),
             Native::MenuBarClick { display, x } => self.menu_bar(display, x, cx),
@@ -350,7 +351,7 @@ impl Shell {
         // whenever the user clicks it: keep it current, not only while an
         // update waits (ADR 0012).
         let uses = self.display_uses(cx);
-        update::set_agents_using(agent_screen_model::update::agents_using(&uses));
+        update::set_agents_lose(agent_screen_model::update::agents_lose(&uses));
     }
 
     fn notify_displays(&self, core: &Core, cx: &Context<Self>) -> HashMap<DisplayId, u64> {

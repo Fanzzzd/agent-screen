@@ -1,5 +1,5 @@
 use super::spares::{SPARE_LIFE, SPARES};
-use super::{Core, DisplayHandle, EndSeed, Spare, SpareSnapshot, label_soon};
+use super::{Core, DisplayHandle, EndSeed, Spare, SpareSnapshot};
 use crate::mac::colorsync;
 use crate::mac::display::{self, VirtualDisplay};
 use crate::mac::input::Forwarder;
@@ -108,17 +108,10 @@ impl Core {
         self.end_transactions.clear_latest_for_display(id);
         self.displays
             .add(id, name, size, owner, DisplayHandle::Virtual(handle));
-        if let Some(display) = self.displays.get(id) {
-            let _ = crate::web::register_display(id, display.label(), size);
-        }
         self.last_used = Some(Instant::now());
         // Its record is new and has all 39 names.
         self.reclaim_soon(cx);
-        label_soon(id, cx);
-        self.tucked.insert(id);
-        self.repark_state
-            .note_adopted(id, crate::mac::cg::display_bounds(id));
-        cx.notify();
+        self.settled_in(id, None, cx);
         Some(id)
     }
 
@@ -473,19 +466,21 @@ impl Core {
         }
         if marked > 0 {
             cx.notify();
-            let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
             cx.spawn(async move |this, cx| {
                 cx.background_executor().timer(grace).await;
-                this.update(cx, |core, cx| {
-                    let ended = core
-                        .displays
-                        .expire_disconnected(core.elapsed_ms(), grace_ms);
-                    core.finished(&ended, cx);
-                })
-                .ok();
+                this.update(cx, Self::expire).ok();
             })
             .detach();
         }
+    }
+
+    /// End the disconnected displays whose Disconnect Grace is over.
+    pub(super) fn expire(&mut self, cx: &mut Context<Self>) {
+        let grace_ms = u64::try_from(disconnect_grace().as_millis()).unwrap_or(u64::MAX);
+        let ended = self
+            .displays
+            .expire_disconnected(self.elapsed_ms(), grace_ms);
+        self.finished(&ended, cx);
     }
 
     pub(crate) fn disconnect_connection_in<H>(

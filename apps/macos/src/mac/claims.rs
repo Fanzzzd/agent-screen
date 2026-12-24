@@ -30,6 +30,44 @@ fn write(claims: &Claims) -> std::io::Result<()> {
     providers::publish(claims).map_err(std::io::Error::other)
 }
 
+/// The claims, handed to `holder` for the app's next run.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Handed {
+    /// Each claimed window with its display.
+    windows: Vec<(u32, u32)>,
+    providers: Vec<Vec<String>>,
+}
+
+/// Claim everything as `holder` too, so no window manager takes the windows
+/// while the app restarts.
+pub(crate) fn hand_over(holder: u32) -> Handed {
+    let claims = CLAIMS.lock();
+    Handed {
+        windows: claims.desired().windows().collect(),
+        providers: providers::hand_over(claims.desired(), holder),
+    }
+}
+
+/// Claim what the last run had claimed on `displays`, in one change, and
+/// remove what it handed over.
+pub(crate) fn take_back(handed: &Handed, displays: &[u32]) {
+    change(|c| {
+        for &display in displays {
+            c.add_display(display);
+        }
+        for &(window, display) in &handed.windows {
+            c.claim(window, display);
+        }
+        true
+    });
+    providers::take_back(&handed.providers);
+}
+
+/// Nothing takes over what `hand_over` gave after all.
+pub(crate) fn drop_handed(handed: &Handed) {
+    providers::take_back(&handed.providers);
+}
+
 pub(crate) fn add_display(display: u32) {
     change(|c| c.add_display(display));
 }

@@ -185,7 +185,7 @@ pub enum Source {
 }
 
 /// One window on the Transit Display.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct InTransit {
     pub target: WindowTarget,
     /// Where it returns to: the place it had before its first Handover.
@@ -209,6 +209,21 @@ pub struct Transit {
 }
 
 impl Transit {
+    /// The Transit Display and the windows waiting there, for the next run
+    /// of the app.
+    pub(crate) fn kept(&self) -> (Option<DisplayId>, Vec<InTransit>) {
+        (self.display, self.windows.values().cloned().collect())
+    }
+
+    /// `display` from the last run, with its windows waiting since `now_ms`.
+    pub(crate) fn restore(&mut self, display: DisplayId, windows: Vec<InTransit>, now_ms: u64) {
+        for window in windows {
+            let since_ms = now_ms;
+            self.arrive(display, InTransit { since_ms, ..window });
+        }
+        self.display = Some(display);
+    }
+
     pub(crate) fn vacant(&self) -> bool {
         self.display.is_none() && self.windows.is_empty() && self.arriving == 0
     }

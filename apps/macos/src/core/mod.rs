@@ -6,6 +6,7 @@ mod catches;
 mod elements;
 pub(crate) mod handover;
 pub(crate) mod hooks;
+pub(crate) mod kept;
 mod launch;
 mod lifecycle;
 mod phones;
@@ -42,6 +43,7 @@ use std::time::{Duration, Instant};
 
 /// Off-thread snapshot of online displays, window counts, and unit-twin status
 /// for `take_spare_with` and `remove_with` (L3).
+#[derive(Default)]
 pub(crate) struct SpareSnapshot {
     pub online: Vec<DisplayId>,
     pub counts: HashMap<DisplayId, usize>,

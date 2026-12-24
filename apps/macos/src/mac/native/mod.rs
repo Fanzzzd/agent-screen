@@ -109,6 +109,8 @@ pub(crate) enum Native {
     UpdateReady {
         followed: bool,
     },
+    /// The process that holds the displays is gone, and they are with it.
+    DisplaysLost,
     /// The update the user follows moved on, or the one that waited is gone.
     UpdateChanged,
     /// App `pid` became the front app, after `previous`. `at` is when the

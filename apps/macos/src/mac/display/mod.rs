@@ -1,5 +1,6 @@
 //! A `CGVirtualDisplay`, created through the private CoreGraphics classes
-//! (the same interface `DeskPad` and `BetterDisplay` use).
+//! (the same interface `DeskPad` and `BetterDisplay` use) in the Display
+//! Holder's process (`holder`).
 
 use super::cg;
 use agent_screen_model::arrangement;
@@ -7,13 +8,10 @@ use agent_screen_model::input_queue::DisplayGeometry;
 use agent_screen_model::inventory::{AGENT_PRODUCT, AGENT_VENDOR};
 use agent_screen_model::landing::Outcome;
 use agent_screen_model::model::{SerialBook, SerialSizes};
-use objc2::msg_send;
-use objc2::rc::Retained;
-use objc2::runtime::{AnyObject, Bool};
-use objc2_foundation::{NSArray, NSSize as CGSize, NSString};
 
 mod arrange;
 mod config;
+pub(crate) mod holder;
 mod policy;
 mod preflight;
 mod retire;
@@ -21,11 +19,12 @@ mod unmirror;
 mod worker;
 
 pub(crate) use arrange::{
-    ArrangeError, arrange, arrangement_connected, filler_ids, is_ours, is_tucked, old_side,
-    origins, release_fillers, release_fillers_twinning_ours, set_in_use, set_side, set_strays,
-    side, switch_side, tuck_away,
+    ArrangeError, add_filler, arrange, arrangement_connected, drop_fillers, filler_ids, fillers,
+    is_ours, is_tucked, old_side, origins, release_fillers, release_fillers_twinning_ours,
+    set_in_use, set_side, set_strays, side, switch_side, tuck_away,
 };
 use arrange::{FILLERS, MAX_FILLERS, screens, tuck_away_restoring, tucked, twins_ours};
+use holder::{Held, Mode, Resumed, Spec};
 #[cfg(debug_assertions)]
 pub(crate) use policy::debug_pause_new_displays;
 pub(crate) use policy::{
@@ -50,17 +49,11 @@ pub(crate) fn set_park_fillers_hook(hook: fn(&[u32])) {
 
 pub(crate) struct VirtualDisplay {
     pub id: u32,
-    /// Keeps the display alive; macOS removes it when this is released.
-    handle: Option<Handle>,
+    /// Keeps the display alive; macOS removes it when this is dropped.
+    handle: Option<Held>,
     /// Its serial, free again once the display has gone.
     serial: Option<Serial>,
 }
-
-struct Handle(Retained<AnyObject>);
-
-// SAFETY: made on the display worker, then held, and messaged only by the thread that owns it (`resize`); its last
-// release needs no particular thread. The ObjC object is not touched from two threads at once.
-unsafe impl Send for Handle {}
 
 /// Removing a display waits on WindowServer, and with claims to withdraw on
 /// the window managers too, for up to seconds: `worker::release` keeps that
@@ -72,7 +65,7 @@ impl Drop for VirtualDisplay {
     }
 }
 
-fn take_down(id: u32, handle: Option<Handle>, serial: Option<Serial>) {
+fn take_down(id: u32, handle: Option<Held>, serial: Option<Serial>) {
     super::claims::remove_display(id);
     if handle.is_some() {
         crate::mac::app::forget_screen_name(id);
@@ -274,6 +267,11 @@ impl VirtualDisplay {
         twinned.pop().ok_or(NotMade::MacRefused)
     }
 
+    /// Its serial and the first of its instance's range, for `resumed`.
+    pub(crate) fn lease(&self) -> Option<(u32, u32)> {
+        self.serial.as_ref().map(|s| (s.0, s.1))
+    }
+
     /// Its serial, and the serial's place in its instance's range, from 1.
     pub(crate) fn serial(&self) -> Option<(u32, u32)> {
         self.serial.as_ref().map(|s| (s.get(), s.slot()))
@@ -287,107 +285,72 @@ impl VirtualDisplay {
         let Some(handle) = &self.handle else {
             return false;
         };
-        if !apply_mode(&handle.0, width, height) {
+        if !handle.set_mode(mode(width, height)) {
             return false;
         }
         restore_mode(self.id, width, height)
     }
 
     fn create_once(name: &str, width: u32, height: u32, serial: u32) -> Option<Self> {
-        let classes = preflight::verified()?;
+        preflight::verified()?;
         let (_, scale) = mode_settings();
-        // SAFETY: `preflight::verified()` confirmed every `CGVirtualDisplay*` class and selector invoked below
-        // (including the matched serial setter) exists on this macOS. Argument types match CoreGraphics' private
-        // descriptor and display API, every object is retained by `Retained`, and the callback queue lives for the app.
-        unsafe {
-            let descriptor: Retained<AnyObject> = msg_send![classes.descriptor, new];
-            // The display's own callbacks run on a queue of Agent Screen's,
-            // not the main one, which draws the menu bar icon and Viewer.
-            let _: () = msg_send![&descriptor, setQueue: callback_queue()];
-            let _: () = msg_send![&descriptor, setName: &*NSString::from_str(name)];
-            // Room for the largest size an agent may ask for, so a spare
-            // can take any size later: a mode change, not a new display.
-            let largest = if knob("AGENTSCREEN_MAX_PIXELS").as_deref() == Some("fit") {
-                (width, height)
-            } else {
-                LARGEST
-            };
-            let _: () = msg_send![&descriptor, setMaxPixelsWide: largest.0.max(width) * scale];
-            let _: () = msg_send![&descriptor, setMaxPixelsHigh: largest.1.max(height) * scale];
-            // A ~110 ppi panel, so macOS picks sensible default scaling.
-            let mm = 25.4 / 110.0;
-            let physical = CGSize::new(f64::from(width) * mm, f64::from(height) * mm);
-            let _: () = msg_send![&descriptor, setSizeInMillimeters: physical];
-            let _: () = msg_send![&descriptor, setVendorID: AGENT_VENDOR];
-            let _: () = msg_send![&descriptor, setProductID: AGENT_PRODUCT];
-            match classes.serial_setter {
-                preflight::SerialSetter::SerialNum => {
-                    let _: () = msg_send![&descriptor, setSerialNum: serial];
-                }
-                preflight::SerialSetter::SerialNumber => {
-                    let _: () = msg_send![&descriptor, setSerialNumber: serial];
-                }
-            }
+        // Room for the largest size an agent may ask for, so a spare
+        // can take any size later: a mode change, not a new display.
+        let largest = if knob("AGENTSCREEN_MAX_PIXELS").as_deref() == Some("fit") {
+            (width, height)
+        } else {
+            LARGEST
+        };
+        // A ~110 ppi panel, so macOS picks sensible default scaling.
+        let mm = 25.4 / 110.0;
+        let (id, handle) = holder::make(Spec {
+            name: name.into(),
+            max_pixels: (largest.0.max(width) * scale, largest.1.max(height) * scale),
+            millimeters: (f64::from(width) * mm, f64::from(height) * mm),
+            vendor: AGENT_VENDOR,
+            product: AGENT_PRODUCT,
+            serial,
+            mode: mode(width, height),
+        })?;
+        crate::mac::app::remember_screen_name(id, name);
+        Some(Self {
+            id,
+            handle: Some(handle),
+            serial: None,
+        })
+    }
 
-            let handle: Option<Retained<AnyObject>> =
-                msg_send![msg_send![classes.display, alloc], initWithDescriptor: &*descriptor];
-            let handle = handle?;
-
-            if !apply_mode(&handle, width, height) {
-                return None;
-            }
-            let id: u32 = msg_send![&handle, displayID];
-            // WindowServer refused it, as it does a display whose identity
-            // another online display has.
-            if id == 0 {
-                return None;
-            }
-            crate::mac::app::remember_screen_name(id, name);
-            Some(Self {
-                id,
-                handle: Some(Handle(handle)),
-                serial: None,
-            })
-        }
+    /// Display `id` of the last run, which had `name` and `serial` in the
+    /// range from `first`. None when the holder doesn't have it.
+    pub(crate) fn resumed<N>(
+        from: &mut Resumed<N>,
+        id: u32,
+        name: &str,
+        (serial, first): (u32, u32),
+    ) -> Option<Self> {
+        let handle = from.held(id)?;
+        SERIALS.lock().insert(serial);
+        crate::mac::app::remember_screen_name(id, name);
+        crate::lifecycle::note("kept", id, &format!("through a restart, serial={serial}"));
+        Some(Self {
+            id,
+            handle: Some(handle),
+            serial: Some(Serial(serial, first)),
+        })
     }
 }
 
 const LARGEST: (u32, u32) = (2560, 1600);
 
-/// The serial queue virtual displays call back on.
-fn callback_queue() -> &'static AnyObject {
-    static QUEUE: OnceLock<usize> = OnceLock::new();
-    let queue = *QUEUE.get_or_init(|| {
-        let queue = dispatch2::DispatchQueue::new("app.agentscreen.virtual-displays", None);
-        // Kept for the app's life.
-        dispatch2::DispatchRetained::into_raw(queue).as_ptr() as usize
-    });
-    // SAFETY: `queue` is the address of the dispatch queue created above, which is retained for the life of the app,
-    // and a dispatch queue is an ObjC object, so it is valid as `&AnyObject` for `'static`.
-    unsafe { &*(queue as *const AnyObject) }
-}
-
-/// Give the display one mode, `width` × `height` points at the build's
+/// The one mode of a display of `width` × `height` points, at the build's
 /// refresh rate and scale.
-fn apply_mode(handle: &AnyObject, width: u32, height: u32) -> bool {
-    let Some(classes) = preflight::verified() else {
-        return false;
-    };
+fn mode(width: u32, height: u32) -> Mode {
     let (hz, scale) = mode_settings();
-    // SAFETY: `preflight::verified()` confirmed every `CGVirtualDisplayMode`, `CGVirtualDisplaySettings`, and
-    // `applySettings:` selector exists on this macOS; `handle` is a live `CGVirtualDisplay`, and each object is
-    // retained by `Retained` across the calls.
-    unsafe {
-        let mode: Retained<AnyObject> = msg_send![
-            msg_send![classes.mode, alloc],
-            initWithWidth: width, height: height, refreshRate: hz
-        ];
-        let settings: Retained<AnyObject> = msg_send![classes.settings, new];
-        let _: () = msg_send![&settings, setHiDPI: u32::from(scale == 2)];
-        let modes = NSArray::from_retained_slice(&[mode]);
-        let _: () = msg_send![&settings, setModes: &*modes];
-        let applied: Bool = msg_send![handle, applySettings: &*settings];
-        applied.as_bool()
+    Mode {
+        width,
+        height,
+        hz,
+        hidpi: scale == 2,
     }
 }
 

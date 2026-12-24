@@ -115,14 +115,14 @@ fn is_long(version: &str) -> bool {
 pub(crate) fn warning(n: usize) -> String {
     if n == 1 {
         t(
-            "Restarting ends the display an agent is using.",
-            "重启会结束 agent 正在使用的显示器。",
+            "Restarting disconnects the phone or screen an agent uses.",
+            "重启会断开 agent 正在使用的手机或屏幕。",
         )
         .to_string()
     } else {
         tf!(
-            "Restarting ends {n} displays agents are using.",
-            "重启会结束 agent 正在使用的 {n} 块显示器。"
+            "Restarting disconnects {n} phones or screens agents use.",
+            "重启会断开 agent 正在使用的 {n} 个手机或屏幕。"
         )
     }
 }
@@ -170,8 +170,8 @@ impl UpdateCard {
                 .into_any_element(),
             None => note(
                 t(
-                    "Restart now, or it installs by itself once no display is in use or waiting for review.",
-                    "现在重启即可更新。否则会在没有显示器使用中或待查看时自动安装。",
+                    "Restart now and Agent Displays stay open, or it installs by itself once none is in use or waiting for review.",
+                    "现在重启即可更新，Agent 显示器会保留。否则会在没有显示器使用中或待查看时自动安装。",
                 )
                 .into(),
                 theme,

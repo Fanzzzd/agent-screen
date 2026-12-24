@@ -90,6 +90,10 @@ pub(crate) fn is_agents(pid: i32) -> bool {
     agents().contains_key(&pid)
 }
 
+pub(super) fn profile_of(pid: i32) -> Option<String> {
+    agents().get(&pid).map(|(_, argument)| argument.clone())
+}
+
 /// Whether any agents' browser instance Agent Screen started may run.
 pub(crate) fn any_agents() -> bool {
     !agents().is_empty()
