@@ -21,9 +21,9 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Holder, Value, allow_on_your_screen, check, e2e_only_main, hid, hidclick_app, json,
-    locked, probe, put_back_autonomy, run, set_autonomy_file, sh_lenient, skip, sleep_ms,
-    start_test_app, stop_test_app, wait_glow,
+    Control, Holder, Value, allow_on_your_screen, check, e2e_only_main, e2e_println, hid,
+    hidclick_app, json, locked, probe, put_back_autonomy, run, set_autonomy_file, sh_lenient, skip,
+    sleep_ms, start_test_app, stop_test_app, user_record, wait_glow,
 };
 use anyhow::{Context, Result, ensure};
 
@@ -257,12 +257,22 @@ impl Rig<'_> {
     }
 
     fn check_stop_chord(&self, holder: &Holder) -> Result<()> {
+        // Your own app answers the chord too, and would leave its mode.
+        let yours = user_record("autonomy")
+            .and_then(|(text, _)| serde_json::from_str::<Value>(&text).ok())
+            .map_or(Value::Null, |setting| setting["mode"].clone());
+        if yours != "ask" {
+            e2e_println!("skip the Stop chord: your own app's mode is {yours}, not a known Ask");
+            return Ok(());
+        }
         // The Stop chord during a loan.
         let typed_before = holder.text();
         let (dragged, live) = std::thread::scope(|scope| {
             let dragging = scope.spawn(|| self.drag(30));
             let live = wait_glow(self.control, "live", 8000);
-            hid(&["key", PERIOD, CHORD_FLAGS]).ok();
+            if live {
+                hid(&["key", PERIOD, CHORD_FLAGS]).ok();
+            }
             (dragging.join().expect("drag thread"), live)
         });
         let queue = self.wait_ended()?;

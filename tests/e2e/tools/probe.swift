@@ -9,6 +9,7 @@
 //   probe bounds ID           display ID's global bounds in points
 //   probe closet              AeroSpace's closet display's global bounds, or nothing
 //   probe idle                seconds since the user last touched a key or the pointer
+//   probe touched           what the user first did with the mouse or keyboard from now on, once they do; 1 when it can't watch
 //   probe locked              1 while the screen is locked, else 0
 //   probe pixel PNG X Y       the average color of a 5x5 square, "r g b" 0-255
 //   probe span PNG Y R G B    first and last x in row Y within 40 of the color, or nothing
@@ -159,6 +160,43 @@ case "idle":
     .otherMouseDragged, .scrollWheel, .keyDown, .keyUp, .flagsChanged,
   ]
   print(Int(used.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min()!))
+case "touched":
+  // Waits for the user's mouse or keyboard, says what they did and exits.
+  // An event a process posted names it; a device's, or Universal Control's
+  // from another Mac, names none. Exits with 1 when it can't watch.
+  let watched: [CGEventType] = [
+    .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved, .leftMouseDragged,
+    .scrollWheel, .keyDown, .flagsChanged,
+  ]
+  guard let tap = CGEvent.tapCreate(
+    tap: .cghidEventTap, place: .headInsertEventTap, options: .listenOnly,
+    eventsOfInterest: watched.reduce(0) { $0 | (1 << CGEventMask($1.rawValue)) },
+    callback: { _, type, event, moved in
+      guard event.getIntegerValueField(.eventSourceUnixProcessID) == 0 else {
+        return Unmanaged.passUnretained(event)
+      }
+      // A finger resting on a trackpad still reports a point or two. Only
+      // the device's own travel counts: a script moves the pointer too.
+      let travel = moved!.assumingMemoryBound(to: CGPoint.self)
+      travel.pointee.x += event.getDoubleValueField(.mouseEventDeltaX)
+      travel.pointee.y += event.getDoubleValueField(.mouseEventDeltaY)
+      if type != .mouseMoved || hypot(travel.pointee.x, travel.pointee.y) > 4 {
+        print("event type \(type.rawValue) at \(Int(event.location.x)),\(Int(event.location.y))")
+        exit(0)
+      }
+      return Unmanaged.passUnretained(event)
+    }, userInfo: {
+      let kept = UnsafeMutablePointer<CGPoint>.allocate(capacity: 1)
+      kept.initialize(to: .zero)
+      return UnsafeMutableRawPointer(kept)
+    }())
+  else { exit(1) }
+  CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+  DispatchQueue.global().async {
+    _ = FileHandle.standardInput.readDataToEndOfFile()
+    exit(0)
+  }
+  CFRunLoopRun()
 case "locked":
   let session = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
   print((session["CGSSessionScreenIsLocked"] as? Bool ?? false) ? 1 : 0)

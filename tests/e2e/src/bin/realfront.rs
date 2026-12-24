@@ -30,8 +30,8 @@ use std::time::{Duration, Instant};
 use agent_screen_tests::control::ControlCall;
 use agent_screen_tests::{
     Control, Value, aerospace_visible, allow_on_your_screen, check, cut, e2e_main, e2e_println,
-    element_center as element, fixture, front_pid, fronts_during, json, locked, out, own_input_now,
-    probe, require_electron, run, said_reply as said, sh_lenient, skip, sleep_ms, start_test_app,
+    element_center as element, fixture, front_pid, fronts_during, json, locked, out, probe,
+    require_electron, run, said_reply as said, sh_lenient, skip, sleep_ms, start_test_app,
     stop_test_app,
 };
 use anyhow::{Context, Result, bail};
@@ -167,16 +167,8 @@ fn loan_click(
     glows: &parking_lot::Mutex<Vec<String>>,
 ) -> Result<(Result<Value>, Vec<String>)> {
     fronts_during(6, None, || {
-        // The loan moves and clicks your pointer: that's the script's
-        // input, not yours.
         let loaning = std::sync::atomic::AtomicBool::new(true);
         std::thread::scope(|scope| {
-            scope.spawn(|| {
-                while loaning.load(std::sync::atomic::Ordering::Relaxed) {
-                    own_input_now();
-                    sleep_ms(100);
-                }
-            });
             // The glow's state through the loan, on a second connection.
             scope.spawn(|| {
                 let Ok(glow) = Control::connect() else {

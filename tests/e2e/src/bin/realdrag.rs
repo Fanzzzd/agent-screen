@@ -4,11 +4,12 @@
 //! button reads held, which no background route can make it do. A drag
 //! there waits for approval; Allow, as the card's button, lets it run
 //! with the pointer: the splitter follows it, the Red Glow shows on your
-//! screens meanwhile, and the drag reports route `real_input`. A move of the
-//! pointer the executor didn't make takes the approval back at once; the
-//! cursor guard then keeps the pointer off the Agent Display. A second approved drag runs, and when
-//! the session declares itself done, the pointer goes back to where it was
-//! when the approval began.
+//! screens meanwhile, and the drag reports route `real_input`. Between drags a
+//! move of the pointer the executor didn't make takes the approval back at
+//! once; the cursor guard then keeps the pointer off the Agent Display. A
+//! second approved drag runs, and when the session declares itself done, the
+//! pointer goes back to where it was when the approval began. During a drag
+//! your input is locked: a move of yours is discarded and the drag completes.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e realdrag
 //!
@@ -19,7 +20,7 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     Control, Point, Value, check, cursor, debug_pid, e2e_main, fixture, harness_window as harness,
-    json, require_electron, run, sh_lenient, sleep_ms, start_test_app, tool, windows_of,
+    json, require_electron, run, sh_lenient, sleep_ms, start_test_app, tool, windows_of, within,
 };
 use anyhow::{Context, Result};
 
@@ -41,7 +42,7 @@ unsafe extern "C" {
 }
 
 /// An untagged pointer move, as the user's own mouse makes.
-fn nudge() {
+fn nudge(dx: f64, dy: f64) {
     let at = cursor();
     // SAFETY: the event is created here, posted once and released once; a null source means the combined session state.
     unsafe {
@@ -49,8 +50,8 @@ fn nudge() {
             std::ptr::null(),
             5, // kCGEventMouseMoved
             Point {
-                x: at.x + 3.0,
-                y: at.y,
+                x: at.x + dx,
+                y: at.y + dy,
             },
             0,
         );
@@ -207,7 +208,7 @@ fn test(
     approved_drag_follows(&cx)?;
     user_move_takes_approval_back(&cx)?;
     second_drag_and_done(&cx)?;
-    user_move_stops_drag(&cx)
+    user_move_is_discarded(&cx)
 }
 
 fn approved_drag_follows(cx: &Ctx) -> Result<()> {
@@ -244,7 +245,7 @@ fn user_move_takes_approval_back(cx: &Ctx) -> Result<()> {
         pid,
         ..
     } = *cx;
-    nudge();
+    nudge(3.0, 0.0);
     sleep_ms(600);
     let state = status(control, key, id)?;
     let after = cursor();
@@ -303,7 +304,10 @@ fn second_drag_and_done(cx: &Ctx) -> Result<()> {
     Ok(())
 }
 
-fn user_move_stops_drag(cx: &Ctx) -> Result<()> {
+/// How far off the drag's line the user's move goes, in points.
+const STRAY: f64 = 120.0;
+
+fn user_move_is_discarded(cx: &Ctx) -> Result<()> {
     let Ctx {
         control,
         key,
@@ -336,9 +340,21 @@ fn user_move_stops_drag(cx: &Ctx) -> Result<()> {
             }
             None
         };
-        let held = moved_from(start).and_then(moved_from).is_some();
-        nudge();
-        held
+        // The pointer also moves before the press, as it comes back from an
+        // earlier approval: the drag is under way once the button is down.
+        // SAFETY: `CGEventSourceButtonState` only reads the session's button state.
+        let down = || unsafe { CGEventSourceButtonState(0, 0) };
+        let held = moved_from(start).is_some() && within(8, down);
+        // The drag runs level, so a pointer off its line took the move.
+        let line = cursor().y;
+        nudge(0.0, STRAY);
+        let mut strayed = 0.0_f64;
+        let nudged = std::time::Instant::now();
+        while down() && nudged.elapsed() < std::time::Duration::from_secs(5) {
+            strayed = strayed.max((cursor().y - line).abs());
+            std::thread::sleep(std::time::Duration::from_millis(1));
+        }
+        (held, strayed)
     });
     sleep_ms(600);
     control.call(
@@ -347,23 +363,22 @@ fn user_move_stops_drag(cx: &Ctx) -> Result<()> {
             "sessionKey": key, "displayId": id, "surface": "input-queue-allow",
         }),
     )?;
-    let held = watcher.join().unwrap_or(false);
-    let interrupted = pending.wait();
+    let (held, strayed) = watcher.join().unwrap_or((false, STRAY));
+    let dragged = pending.wait();
     sleep_ms(600);
-    let pressed = held && seen(&harness(control, id)?.context("window")?, "down") > before;
+    let after = harness(control, id)?.context("window")?;
+    let pressed = held && seen(&after, "down") > before;
     let state = status(control, key, id)?;
     check(
-        "a user move during the drag stops it, releases its button and never reports completed",
+        "a user move during the drag is discarded: the drag completes and releases its button",
         pressed
-            && interrupted
-                .as_ref()
-                .is_err_and(|e| e.to_string().contains("stopped partway"))
-            && state["grantActive"] == false
+            && strayed < STRAY / 2.0
+            && dragged.as_ref().is_ok_and(|r| r["route"] == "real_input")
+            && (230..=250).contains(&seen(&after, "split"))
             // SAFETY: `CGEventSourceButtonState` only reads the session's button state.
             && !unsafe { CGEventSourceButtonState(0, 0) }
-            && state["requests"][0]["state"] == "stopped"
-            && state["requests"][0]["stopReason"] == "User",
-        format!("pressed {pressed}, {interrupted:?}, {state}"),
+            && state["requests"][0]["state"] == "completed",
+        format!("pressed {pressed}, strayed {strayed}, {dragged:?}, {after}, {state}"),
     );
     Ok(())
 }
