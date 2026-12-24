@@ -63,6 +63,9 @@ fn update_under_an_agent(bench: &Bench) -> Result<()> {
         next,
     )?
     .downloaded("0.0.2");
+    // The card shows by itself once the update is ready. 0.0.2 has no grants
+    // and opens Settings.
+    allow_on_your_screen(OWNER, 60_000, "the Update card and Settings");
     let agent = McpClient::start_from(&app.app)?;
     let display = agent
         .call("create_display", json!({ "title": "Update" }))?
@@ -87,7 +90,6 @@ fn update_under_an_agent(bench: &Bench) -> Result<()> {
         launched.text(),
     );
 
-    allow_on_your_screen(OWNER, 60_000, "the Update card");
     app.press_restart("update-menu-restart")?;
     let pressed = Instant::now();
     let mut seen = Vec::new();
