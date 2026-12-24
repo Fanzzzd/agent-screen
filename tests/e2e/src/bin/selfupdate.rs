@@ -463,10 +463,12 @@ impl<'a> Debug<'a> {
 
     /// Wait up to 30 s for a download to begin.
     fn downloads(&self) {
+        let begun = || Bench::log(&self.app).contains("downloading");
         let start = Instant::now();
-        while !Bench::log(&self.app).contains("downloading") && start.elapsed().as_secs() < 30 {
+        while !begun() && start.elapsed().as_secs() < 30 {
             sleep_ms(50);
         }
+        check("a download begins", begun(), Bench::log(&self.app));
     }
 
     fn show(&self, surface: &str) -> Result<Value> {

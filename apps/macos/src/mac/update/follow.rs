@@ -160,8 +160,12 @@ pub(super) fn wait_for_tests() {
     WAITS.set(next_turn());
 }
 
-/// A made-up stage for scripts.
+/// A made-up stage for scripts. Nothing shows in an app that updates itself,
+/// whose card and Cancel belong to its real update.
 pub(crate) fn preview(stage: Stage) {
+    if available() {
+        return;
+    }
     CANCEL.replace(Some(RcBlock::new(|| {})));
     shows(stage);
 }
