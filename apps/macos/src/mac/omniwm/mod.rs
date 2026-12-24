@@ -14,10 +14,9 @@ pub(crate) use provider::PROVIDER;
 pub(crate) use publisher::{Reservation, WindowOwnerReservationGuard};
 
 use self::fs::{
-    CapabilityFile, ProducerLiveness, read_capability, read_capability_raw, remove_claim_file,
-    sweep_dead_in,
+    CapabilityFile, ProducerLiveness, read_capability, read_capability_raw, sweep_dead_in,
 };
-use self::publisher::{Desired, Publisher};
+use self::publisher::{Desired, Part, Publisher};
 use crate::mac::claims::OwnerReservationError;
 use agent_screen_model::claims::Claims;
 use agent_screen_model::omniwm_claims::{
@@ -174,8 +173,11 @@ pub(crate) fn status() -> Option<Status> {
 /// Remove `OmniWM` claim files left behind by dead Agent Screen processes
 /// (killed or crashed past the panic hook). At start.
 pub(crate) fn sweep_dead() {
-    let own_id = PUBLISHER.get().map(|p| p.state.lock().id.clone());
-    let _ = sweep_dead_in(&root(), own_id.as_deref(), producer_liveness);
+    let own = PUBLISHER.get().map_or_else(Vec::new, |publisher| {
+        let client = publisher.state.lock();
+        vec![client.displays.id.clone(), client.windows.id.clone()]
+    });
+    let _ = sweep_dead_in(&root(), &own, producer_liveness);
 }
 
 pub(crate) fn start() {
@@ -306,9 +308,11 @@ fn sync_with_inventory_and_uuids(
     if desired != client.desired {
         client.desired = desired;
     }
-    let written = publisher.write_locked(&mut client).map(|_| ());
+    // Displays first: a window's display is claimed by the time the window is.
+    let displays = publisher.write_locked(&mut client, Part::Displays);
+    let windows = publisher.write_locked(&mut client, Part::Windows);
     publisher.clear_acknowledged_withdrawals(&mut client);
-    written
+    displays.and(windows).map(|_| ())
 }
 
 pub(crate) fn reserve_display(name: &str, serial: u32) -> Result<Option<Reservation>, String> {
@@ -343,12 +347,7 @@ pub(crate) fn wait_window(window: u32) -> Result<(), String> {
 }
 
 pub(crate) fn delete() {
-    let publisher = publisher();
-    let mut client = publisher.state.lock();
-    remove_claim_file(&client.root, &client.id);
-    client.last = None;
-    client.active_window_owners.clear();
-    client.retired_windows.clear();
+    publisher().withdraw();
 }
 
 pub(crate) fn shutdown() {

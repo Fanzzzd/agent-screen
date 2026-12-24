@@ -66,9 +66,12 @@ acknowledgement rule.
 - `AeroSpaceClaims` in `mac/aerospace/claims.rs` writes the maintainer fork's
   per-process claim file. It needs no acknowledgement.
 - `OmniWMClaims` in `mac/omniwm/provider.rs` publishes OmniWM's versioned
-  external-claims protocol. Its `requires_confirmation` is true only while
-  OmniWM advertises its capability. OmniWM is therefore an optional provider,
-  not a dependency of the shared claim path.
+  external-claims protocol. OmniWM acknowledges a file as a whole, so displays
+  and windows are two producers, and an unsettled window holds up no display.
+  Owner reservations stay in the windows file with the claims that replace
+  them. Its `requires_confirmation` is true only while OmniWM advertises its
+  capability. OmniWM is therefore an optional provider, not a dependency of the
+  shared claim path.
 - Display creation uses the same interface. `reserve_display` runs before the
   display is created and returns a `DisplayClaim` the provider can later
   confirm. After creating the display, the shared code adds the display to its

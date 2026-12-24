@@ -46,6 +46,31 @@ fn new_session_recovery_allows_pid_reuse_immediately() {
     assert_eq!(document.windows, vec![window(7, 200)]);
 }
 
+#[test]
+fn recovery_resolves_uuid_for_reused_display_id() {
+    let temp = root();
+    let (publisher, mut claims) = recover_after(temp.path(), |claims| {
+        claims.remove_display(5);
+    });
+    claims.add_display(5);
+    sync_from_claims_with(
+        &publisher,
+        &claims,
+        || Some(std::collections::HashMap::new()),
+        |_| Some("NEW".into()),
+    )
+    .unwrap();
+    let document = display_file(temp.path(), &publisher);
+    assert_eq!(document.session, "SESSION-B");
+    assert_eq!(
+        document.displays,
+        vec![DisplayClaim {
+            id: 5,
+            uuid: Some("NEW".into())
+        }]
+    );
+}
+
 fn stale_publisher(path: &Path) -> Arc<Publisher> {
     Arc::new(Publisher::with_running(
         path.to_owned(),
@@ -95,10 +120,16 @@ fn stale_capability_skips_inventory() {
 fn stale_capability_skips_publication_and_reservations() {
     let temp = root();
     let publisher = stale_publisher(temp.path());
-    assert!(publisher.publish().unwrap().is_none());
+    for part in [Part::Displays, Part::Windows] {
+        assert!(publisher.publish(part).unwrap().is_none());
+    }
     assert!(publisher.reserve_display("Agent", 1).unwrap().is_none());
     assert!(matches!(publisher.reserve_window_owner(99), Ok(None)));
-    assert_eq!(publisher.state.lock().generation, 0);
+    let client = publisher.state.lock();
+    assert_eq!(
+        (client.displays.generation, client.windows.generation),
+        (0, 0)
+    );
 }
 
 #[test]
@@ -117,7 +148,7 @@ fn stale_capability_after_restart_ends_wait() {
         }),
     );
     publisher.state.lock().desired.windows.push(window(9, 99));
-    publisher.publish().unwrap().unwrap();
+    publisher.publish(Part::Windows).unwrap().unwrap();
     let error = publisher
         .wait_window(9, || restart.store(true, Ordering::Release))
         .unwrap_err();
