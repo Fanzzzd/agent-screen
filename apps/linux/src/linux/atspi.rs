@@ -18,12 +18,15 @@ use agent_screen_model::{model::Rect, numbers::Face};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 mod action;
+mod find;
 mod patience;
 pub(crate) use action::LiveElement;
+use find::find_window_accessible;
+#[cfg(test)]
+pub(crate) use find::{frame_among, registered};
 pub(crate) use patience::NoAnswer;
-use patience::{call_timed_out, timed_out, within};
+use patience::{call_timed_out, timed_out, until, within};
 use std::time::Duration;
-use tokio::task::JoinSet;
 use zbus::zvariant::OwnedObjectPath;
 use zbus::{Connection, Proxy};
 
@@ -116,14 +119,17 @@ pub(crate) async fn snapshot_window(
                 window.id, window.pid, window.app_id
             )
         })?;
+    let mut walk_ends = deadline;
     if let Some(root) = subtree_root {
-        belongs(&conn, root, &frame).await?;
+        until(deadline, belongs(&conn, root, &frame)).await?;
+        // Leaves time to look again after the walk.
+        walk_ends -= patience::CALL;
     }
     let root_ref = subtree_root.unwrap_or(&frame).clone();
 
     let mut read = TreeRead::default();
     let walk = read.walk(&conn, root_ref, window, max_depth, shot_scale);
-    if tokio::time::timeout_at(deadline, walk).await.is_err() {
+    if tokio::time::timeout_at(walk_ends, walk).await.is_err() {
         read.truncation |= TruncationReasons::TIME_BUDGET;
         read.stalled = true;
     }
@@ -133,7 +139,7 @@ pub(crate) async fn snapshot_window(
 
     // The app may have moved the root to another window during the walk.
     if let Some(root) = subtree_root {
-        belongs(&conn, root, &frame).await?;
+        until(deadline, belongs(&conn, root, &frame)).await?;
     }
 
     Ok(AtspiSnapshot {
@@ -415,176 +421,6 @@ async fn read_node_value(conn: &Connection, node: &AtspiRef, role_id: u32) -> Op
     None
 }
 
-#[derive(Default)]
-struct WindowMatchCandidates {
-    saw_pid_match: bool,
-    pid_title: Vec<AtspiRef>,
-    pid_any: Vec<AtspiRef>,
-    name_title: Vec<AtspiRef>,
-}
-
-impl WindowMatchCandidates {
-    fn select(mut self) -> Option<AtspiRef> {
-        if !self.pid_title.is_empty() {
-            return (self.pid_title.len() == 1).then(|| self.pid_title.remove(0));
-        }
-        if !self.pid_any.is_empty() {
-            return (self.pid_any.len() == 1).then(|| self.pid_any.remove(0));
-        }
-        // When the target PID is present in AT-SPI2, never fall back to a
-        // different process.
-        if self.saw_pid_match {
-            return None;
-        }
-        if self.name_title.len() == 1 {
-            return Some(self.name_title.remove(0));
-        }
-        None
-    }
-}
-
-fn atspi_app_matches_window(app_name: &str, window_app_id: &str) -> bool {
-    let norm = |s: &str| s.trim().trim_end_matches(".desktop").to_ascii_lowercase();
-    let (a, w) = (norm(app_name), norm(window_app_id));
-    if a.is_empty() || w.is_empty() || w == "unknown" {
-        return false;
-    }
-    if a == w {
-        return true;
-    }
-    if a.contains('.') && w.contains('.') {
-        return false;
-    }
-    a.rsplit('.').next() == w.rsplit('.').next()
-}
-
-/// The AT-SPI2 root of `window`. Only apps that can own it are asked, so one
-/// that hangs elsewhere on the display holds up nothing.
-async fn find_window_accessible(
-    conn: &Connection,
-    window: &SwayWindow,
-) -> Result<Option<AtspiRef>> {
-    within(patience::LOOK, find_frame(conn, window)).await
-}
-
-async fn find_frame(conn: &Connection, window: &SwayWindow) -> Result<Option<AtspiRef>> {
-    let root = AtspiRef {
-        bus_name: ATSPI_REGISTRY_BUS.to_string(),
-        path: ATSPI_ROOT_PATH.to_string(),
-    };
-    let apps = get_children(conn, &root)
-        .await
-        .map(|(v, _)| v)
-        .unwrap_or_default();
-    // The bus itself knows each app's process.
-    let target_pid = u32::try_from(window.pid).ok();
-    let (mut ours, mut others) = (Vec::new(), Vec::new());
-    for app in apps {
-        let pid = connection_pid(conn, &app.bus_name).await;
-        if target_pid.is_some() && pid == target_pid {
-            ours.push(app);
-        } else {
-            others.push(app);
-        }
-    }
-    let (ours_seen, others_seen) = (ours.len(), others.len());
-
-    let mut candidates = WindowMatchCandidates {
-        saw_pid_match: !ours.is_empty(),
-        ..Default::default()
-    };
-    let mut silent = false;
-    for app in ours {
-        silent |= add_frames_by_pid(conn, &app, window, &mut candidates).await;
-    }
-    if !candidates.saw_pid_match {
-        candidates.name_title = frames_by_name(conn, others, window).await;
-    }
-
-    if let Some(found) = candidates.select() {
-        return Ok(Some(found));
-    }
-    if silent {
-        return Err(NoAnswer.into());
-    }
-    tracing::debug!(
-        "AT-SPI2 no unambiguous match for win {} (pid={}, app={}, title={:?}); registry apps: {ours_seen} of its pid, {others_seen} others",
-        window.id,
-        window.pid,
-        window.app_id,
-        window.title,
-    );
-    Ok(None)
-}
-
-/// Add the windows of `app`, whose process is that of `window`. True if it
-/// did not answer in time.
-async fn add_frames_by_pid(
-    conn: &Connection,
-    app: &AtspiRef,
-    window: &SwayWindow,
-    candidates: &mut WindowMatchCandidates,
-) -> bool {
-    let frames = match get_children(conn, app).await {
-        Ok((frames, _)) => frames,
-        Err(why) => return timed_out(&why),
-    };
-    let mut silent = false;
-    for frame in frames {
-        match get_name(conn, &frame).await {
-            Ok(title) if !window.title.is_empty() && title == window.title => {
-                candidates.pid_title.push(frame.clone());
-            }
-            Ok(_) => {}
-            Err(why) => silent |= timed_out(&why),
-        }
-        candidates.pid_any.push(frame);
-    }
-    silent
-}
-
-/// The windows titled as `window` in those of `apps` with the name of its
-/// app. All are asked at once, and one that hangs is left out.
-async fn frames_by_name(
-    conn: &Connection,
-    apps: Vec<AtspiRef>,
-    window: &SwayWindow,
-) -> Vec<AtspiRef> {
-    if window.title.is_empty() {
-        return Vec::new();
-    }
-    let mut asks = JoinSet::new();
-    for app in apps {
-        let (conn, window) = (conn.clone(), window.clone());
-        asks.spawn(async move {
-            within(patience::CALL, app_frames_by_name(&conn, &app, &window))
-                .await
-                .unwrap_or_default()
-        });
-    }
-    asks.join_all().await.into_iter().flatten().collect()
-}
-
-async fn app_frames_by_name(
-    conn: &Connection,
-    app: &AtspiRef,
-    window: &SwayWindow,
-) -> Result<Vec<AtspiRef>> {
-    if !atspi_app_matches_window(&get_name(conn, app).await?, &window.app_id) {
-        return Ok(Vec::new());
-    }
-    let mut titled = Vec::new();
-    for frame in get_children(conn, app).await?.0 {
-        if get_name(conn, &frame)
-            .await
-            .is_ok_and(|title| title == window.title)
-        {
-            titled.push(frame);
-        }
-    }
-    Ok(titled)
-}
-
 /// Whether `node` is in the window whose AT-SPI2 root is `frame`. An app can
 /// move an element to another window or drop it, and its reference still
 /// answers, so only its ancestors tell.
@@ -612,21 +448,6 @@ async fn get_parent(conn: &Connection, node: &AtspiRef) -> Result<AtspiRef> {
         bus_name,
         path: path.to_string(),
     })
-}
-
-async fn connection_pid(conn: &Connection, bus_name: &str) -> Option<u32> {
-    let proxy = uncached_proxy(
-        conn,
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-    )
-    .await
-    .ok()?;
-    proxy
-        .call::<_, _, u32>("GetConnectionUnixProcessID", &(bus_name,))
-        .await
-        .ok()
 }
 
 async fn get_role(conn: &Connection, node: &AtspiRef) -> Result<u32> {
@@ -745,41 +566,4 @@ async fn get_bounds(
         return Some(center);
     }
     None
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk(path: &str) -> AtspiRef {
-        AtspiRef {
-            bus_name: ":1.1".into(),
-            path: path.into(),
-        }
-    }
-
-    #[test]
-    fn pid_match_beats_name_and_rejects_ambiguous_fallbacks() {
-        let mut c = WindowMatchCandidates {
-            saw_pid_match: true,
-            ..Default::default()
-        };
-        c.name_title.push(mk("/other"));
-        c.pid_any.push(mk("/pid"));
-        assert_eq!(c.select().map(|r| r.path), Some("/pid".into()));
-
-        let amb_pid = WindowMatchCandidates {
-            saw_pid_match: true,
-            pid_any: vec![mk("/a"), mk("/b")],
-            name_title: vec![mk("/other")],
-            ..Default::default()
-        };
-        assert!(amb_pid.select().is_none());
-
-        let amb_name = WindowMatchCandidates {
-            name_title: vec![mk("/x"), mk("/y")],
-            ..Default::default()
-        };
-        assert!(amb_name.select().is_none());
-    }
 }

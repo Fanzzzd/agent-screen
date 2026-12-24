@@ -3,6 +3,7 @@
 
 mod app;
 mod delivery;
+mod identity;
 mod session;
 mod silence;
 mod takeover;
@@ -16,7 +17,7 @@ use crate::linux::capture::CaptureHandle;
 use crate::linux::compositor::HeadlessCompositor;
 use crate::linux::dbus::PrivateBus;
 use crate::linux::elements::Elements;
-use crate::linux::input::{Device, InputCommand, InputHandle, TaskCancel};
+use crate::linux::input::{Device, Held, InputCommand, InputHandle, MouseButton, TaskCancel};
 use crate::linux::sway_ipc::{encode_frame, read_frame};
 use agent_screen_mcp::ledger::Ledger;
 use parking_lot::Mutex;
@@ -47,7 +48,7 @@ struct Recorder {
     fail: Arc<Mutex<Option<Failure>>>,
     releases: Arc<Semaphore>,
     sent_any: bool,
-    button_down: bool,
+    held: Arc<Mutex<Held>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -59,6 +60,7 @@ enum Failure {
 impl Device for Recorder {
     fn execute(&mut self, cmd: InputCommand, cancel: &TaskCancel<'_>) -> anyhow::Result<()> {
         self.sent_any = false;
+        self.held.lock().begin();
         let hold = self.hold.lock().take();
         if let Some(until) = hold {
             self.began.send(())?;
@@ -72,8 +74,8 @@ impl Device for Recorder {
         }
         match cmd {
             InputCommand::Click { x, y, .. } => self.clicks.lock().push((x, y)),
-            InputCommand::MouseDown { .. } => self.button_down = true,
-            InputCommand::MouseUp { .. } => self.button_down = false,
+            InputCommand::MouseDown { .. } => self.held.lock().button(MouseButton::Left, true),
+            InputCommand::MouseUp { .. } => self.held.lock().button(MouseButton::Left, false),
             _ => {}
         }
         Ok(())
@@ -83,8 +85,17 @@ impl Device for Recorder {
         self.sent_any
     }
 
+    fn roll_back(&mut self) {
+        let mut held = self.held.lock();
+        for button in held.own() {
+            held.button(button, false);
+            self.sent_any = true;
+        }
+    }
+
     fn release_held_state(&mut self) {
-        self.sent_any |= std::mem::take(&mut self.button_down);
+        self.held.lock().keep_nothing();
+        self.roll_back();
         self.releases.add_permits(1);
     }
 }
@@ -193,8 +204,9 @@ struct Desk {
     began: tokio::sync::Mutex<UnboundedReceiver<()>>,
     hold: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     fail: Arc<Mutex<Option<Failure>>>,
-    /// Each time the device was told to let go of what it holds.
+    /// Each time the device was told to let go of all it holds.
     releases: Arc<Semaphore>,
+    held: Arc<Mutex<Held>>,
     app: zbus::Connection,
 }
 
@@ -226,6 +238,7 @@ impl Desk {
         let hold = Arc::<Mutex<_>>::default();
         let fail = Arc::<Mutex<_>>::default();
         let releases = Arc::new(Semaphore::new(0));
+        let held = Arc::<Mutex<_>>::default();
         let (began_tx, began) = unbounded_channel();
         let recorder = Recorder {
             clicks: clicks.clone(),
@@ -234,7 +247,7 @@ impl Desk {
             fail: fail.clone(),
             releases: releases.clone(),
             sent_any: false,
-            button_down: false,
+            held: held.clone(),
         };
         let elements = Elements::default();
         let in_takeover = Arc::new(AtomicBool::new(false));
@@ -291,6 +304,7 @@ impl Desk {
             hold,
             fail,
             releases,
+            held,
             app,
         })
     }
@@ -357,6 +371,11 @@ impl Desk {
         let (go, until) = mpsc::channel();
         *self.hold.lock() = Some(until);
         go
+    }
+
+    /// Whether the left button is down.
+    fn button_down(&self) -> bool {
+        self.held.lock().is_down(MouseButton::Left)
     }
 
     async fn input_began(&self) {

@@ -99,16 +99,24 @@ async fn a_cancelled_input_call_ends_alone() {
     for hangs_up in [false, true] {
         let host = Host::open().await;
         let desk = &host.desk;
-        let tile = desk.number(SECOND, "Tile").await;
         let mut session = host.stream(None);
         let wait = json!({
             "windowId": FIRST, "waitId": 1, "timeoutSeconds": 20,
             "conditions": { "appears": { "text": "Sent" } },
         });
         session.send("waitForChange", wait).await;
-        session.send("listWindows", json!({})).await;
-        let listed = session.reply().await.unwrap();
-        assert!(listed["result"]["windows"].is_array(), "{listed}");
+        soon(async {
+            while !desk.core.is_waiting(SESSION, 1) {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+            }
+        })
+        .await;
+        let (x, y) = FIELDS;
+        let mut down = host.stream(Some(CancellationToken::new()));
+        down.send("mouseDown", json!({ "x": x, "y": y })).await;
+        assert_eq!(down.reply().await.unwrap()["result"]["ok"], true);
+        down.hang_up().await;
+        let tile = desk.number(SECOND, "Tile").await;
 
         let cancel = CancellationToken::new();
         let mut input = host.stalled_click(tile, &cancel).await;
@@ -119,18 +127,17 @@ async fn a_cancelled_input_call_ends_alone() {
             let cancelled = input.reply().await.unwrap();
             assert_eq!(cancelled["error"]["code"], "failed", "{cancelled}");
         }
-        // The input thread lets go of what the call held.
-        soon(desk.releases.acquire()).await.unwrap().forget();
         assert!(desk.clicks.lock().is_empty());
         assert!(host.has_session());
 
-        let (x, y) = FIELDS;
         let mut next = host.stream(Some(CancellationToken::new()));
         next.send("click", json!({ "x": x, "y": y })).await;
         assert_eq!(next.reply().await.unwrap()["result"]["ok"], true);
         assert_eq!(*desk.clicks.lock(), [FIELDS]);
         next.hang_up().await;
         assert!(host.has_session());
+        // The button of the first call stayed down all along.
+        assert!(desk.button_down());
         assert_eq!(desk.releases.available_permits(), 0);
 
         // The session still waits for its change.
@@ -152,7 +159,7 @@ async fn the_end_of_its_stream_ends_the_session_and_its_input() {
     assert_eq!(down.reply().await.unwrap()["result"]["ok"], true);
     down.hang_up().await;
     // The button stays down for the calls after it.
-    assert_eq!(desk.releases.available_permits(), 0);
+    assert!(desk.button_down());
 
     let tile = desk.number(SECOND, "Tile").await;
     let mut input = host.stalled_click(tile, &CancellationToken::new()).await;
@@ -160,8 +167,8 @@ async fn the_end_of_its_stream_ends_the_session_and_its_input() {
     assert_ne!(wait, 0);
     session.hang_up().await;
     assert_eq!(input.reply().await, None);
-    // Once as the click ends, and once for the session.
-    soon(desk.releases.acquire_many(2)).await.unwrap().forget();
+    soon(desk.releases.acquire()).await.unwrap().forget();
+    assert!(!desk.button_down());
     soon(waits.cancelled()).await;
     assert!(!host.has_session());
     assert!(desk.clicks.lock().is_empty());

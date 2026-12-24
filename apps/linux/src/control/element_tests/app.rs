@@ -43,6 +43,12 @@ pub(super) struct World {
     pub press_answer: Mutex<Result<bool, &'static str>>,
     /// The calls that no longer get an answer, by D-Bus name.
     pub stuck: Mutex<&'static [&'static str]>,
+    /// What `stuck` becomes once the app said how long a text is.
+    pub stuck_next: Mutex<Option<&'static [&'static str]>>,
+    /// The calls that fail, and the interface the app says it has not.
+    pub broken: Mutex<&'static [&'static str]>,
+    pub lacks: Mutex<&'static str>,
+    pub selection: Mutex<Option<(i32, i32)>>,
     /// The element whose next press waits before it hears of any action.
     pub undecided: Mutex<Option<&'static str>>,
     /// The element that no longer says where it is, and each time it was
@@ -60,6 +66,10 @@ impl World {
             press_may_end: Semaphore::new(0),
             press_answer: Mutex::new(Ok(true)),
             stuck: Mutex::default(),
+            stuck_next: Mutex::default(),
+            broken: Mutex::default(),
+            lacks: Mutex::default(),
+            selection: Mutex::default(),
             undecided: Mutex::default(),
             silent: Mutex::default(),
             asked: Semaphore::new(0),
@@ -103,6 +113,15 @@ impl Element {
         }
     }
 
+    /// As [`Self::answers`], or fails if `call` is broken.
+    async fn works(&self, call: &str) -> zbus::fdo::Result<()> {
+        self.answers(call).await;
+        if self.world.broken.lock().contains(&call) {
+            return Err(zbus::fdo::Error::Failed(format!("{call} is broken")));
+        }
+        Ok(())
+    }
+
     fn reference(&self, path: &str) -> Ref {
         (self.app.clone(), ObjectPath::try_from(path).unwrap().into())
     }
@@ -113,7 +132,8 @@ struct Accessible(Element);
 #[zbus::interface(name = "org.a11y.atspi.Accessible")]
 impl Accessible {
     #[zbus(property)]
-    fn name(&self) -> String {
+    async fn name(&self) -> String {
+        self.0.answers("Name").await;
         self.0.node().name
     }
 
@@ -138,9 +158,15 @@ impl Accessible {
         self.0.node().role
     }
 
-    #[expect(clippy::unused_self, reason = "zbus methods take self")]
-    fn get_state(&self) -> Vec<u32> {
+    async fn get_state(&self) -> Vec<u32> {
+        self.0.answers("GetState").await;
         vec![1 << 8 | 1 << 24, 0]
+    }
+
+    fn get_interfaces(&self) -> Vec<String> {
+        let mut all = vec!["org.a11y.atspi.Component", "org.a11y.atspi.Text"];
+        all.retain(|name| *name != *self.0.world.lacks.lock());
+        all.into_iter().map(Into::into).collect()
     }
 }
 
@@ -154,6 +180,7 @@ impl Component {
             self.0.world.asked.add_permits(1);
             std::future::pending::<()>().await;
         }
+        self.0.answers("GetExtents").await;
         self.0.node().extents
     }
 
@@ -194,9 +221,12 @@ struct Text(Element);
 #[zbus::interface(name = "org.a11y.atspi.Text")]
 impl Text {
     #[zbus(property)]
-    async fn character_count(&self) -> i32 {
-        self.0.answers("CharacterCount").await;
-        self.caret_offset()
+    async fn character_count(&self) -> zbus::fdo::Result<i32> {
+        self.0.works("CharacterCount").await?;
+        if let Some(next) = self.0.world.stuck_next.lock().take() {
+            *self.0.world.stuck.lock() = next;
+        }
+        Ok(self.caret_offset())
     }
 
     #[zbus(property)]
@@ -204,18 +234,24 @@ impl Text {
         i32::try_from(self.0.node().text.chars().count()).unwrap()
     }
 
-    fn get_text(&self, start: i32, end: i32) -> String {
+    async fn get_text(&self, start: i32, end: i32) -> zbus::fdo::Result<String> {
+        self.0.works("GetText").await?;
         let (start, end) = (
             usize::try_from(start).unwrap(),
             usize::try_from(end).unwrap(),
         );
         let text = self.0.node().text;
-        text.chars().take(end).skip(start).collect()
+        Ok(text.chars().take(end).skip(start).collect())
     }
 
-    #[expect(clippy::unused_self, reason = "zbus methods take self")]
-    fn get_n_selections(&self) -> i32 {
-        0
+    async fn get_n_selections(&self) -> zbus::fdo::Result<i32> {
+        self.0.works("GetNSelections").await?;
+        Ok(self.0.world.selection.lock().map_or(0, |_| 1))
+    }
+
+    async fn get_selection(&self, _index: i32) -> zbus::fdo::Result<(i32, i32)> {
+        self.0.works("GetSelection").await?;
+        Ok(self.0.world.selection.lock().unwrap_or_default())
     }
 }
 

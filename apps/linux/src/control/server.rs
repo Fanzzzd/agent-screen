@@ -206,12 +206,15 @@ impl serve::App for Requests {
         let input_wait = input_wait.clone();
         Some(async move {
             // Dropping the request drops its input, which the input thread
-            // then stops, letting go of any key or button it holds.
-            input_wait
-                .run_until_cancelled(handle_request(core, ledger, connection, &method, params))
-                .await
-                .unwrap_or_else(|| Err(ControlError::cancelled()))
-                .map_err(ControlError::into_wire)
+            // then stops, letting go of any key or button it pressed. The
+            // cancellation comes first: a request that ends at the same time
+            // must not keep a button down for a caller who hears otherwise.
+            let reply = tokio::select! {
+                biased;
+                () = input_wait.cancelled() => Err(ControlError::cancelled()),
+                reply = handle_request(core, ledger, connection, &method, params) => reply,
+            };
+            reply.map_err(ControlError::into_wire)
         })
     }
 

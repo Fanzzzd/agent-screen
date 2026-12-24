@@ -63,7 +63,7 @@ async fn a_press_the_app_did_not_take_becomes_a_click() {
 async fn an_app_that_hangs_holds_up_no_other_window() {
     let desk = Desk::open().await;
     let atspi = &desk.core.get_display(1).unwrap().env.atspi_address;
-    let _hung = app::hang_beside(atspi, &desk.app).await;
+    let mut hung = app::hang_beside(atspi, &desk.app).await;
     let field = desk.number(FIRST, "Message").await;
     let began = Instant::now();
     desk.read(FIRST, None).await.unwrap();
@@ -74,8 +74,12 @@ async fn an_app_that_hangs_holds_up_no_other_window() {
     assert_eq!(desk.world.text("/first/field"), "hi ");
 
     // A window whose process the bus does not know is found by its app's
-    // name, which every app is asked for.
+    // name. The hung app could be the one, so nobody else stands in for it.
     desk.tree.lock()["nodes"][0]["nodes"][0]["pid"] = json!(1);
+    let state = promptly(desk.read(FIRST, None)).await.unwrap();
+    let why = state["treeError"].as_str().unwrap();
+    assert!(why.contains("did not answer"), "{why}");
+    hung.kill().await.unwrap();
     let state = promptly(desk.read(FIRST, None)).await.unwrap();
     let tree = state["tree"].as_str().unwrap();
     assert!(tree.contains("Message"), "{tree}");
@@ -135,4 +139,66 @@ async fn a_read_of_a_silent_app_ends_soon() {
     }
     *desk.world.stuck.lock() = &[];
     desk.read(FIRST, None).await.unwrap();
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_text_that_could_not_be_read_is_an_error() {
+    let desk = Desk::open().await;
+    let field = desk.number(FIRST, "Message").await;
+    let read = async || promptly(desk.act(FIRST, field, "read_text")).await;
+    assert_eq!(read().await.unwrap()["text"], "Message");
+    *desk.world.stuck_next.lock() = Some(&["Name"]);
+    let why = read().await.unwrap_err();
+    assert!(why.message.contains("did not answer"), "{why}");
+    *desk.world.stuck.lock() = &[];
+
+    desk.world
+        .change("/first/field", |n| n.text = "hi all".into());
+    *desk.world.selection.lock() = Some((3, 6));
+    let whole = read().await.unwrap();
+    assert_eq!(whole["text"], "hi all");
+    assert_eq!(whole["selected"], "all");
+    for call in [
+        "CharacterCount",
+        "GetText",
+        "GetNSelections",
+        "GetSelection",
+    ] {
+        let calls: &'static [&'static str] = Vec::leak(vec![call]);
+        *desk.world.broken.lock() = calls;
+        let why = read().await.unwrap_err();
+        assert!(why.message.contains("is broken"), "{call}: {why}");
+        *desk.world.broken.lock() = &[];
+        *desk.world.stuck.lock() = calls;
+        let why = read().await.unwrap_err();
+        assert!(why.message.contains("did not answer"), "{call}: {why}");
+        *desk.world.stuck.lock() = &[];
+    }
+
+    // GTK 3 answers so for an element that has no text.
+    *desk.world.broken.lock() = &["CharacterCount", "GetNSelections"];
+    *desk.world.lacks.lock() = "org.a11y.atspi.Text";
+    let named = read().await.unwrap();
+    assert_eq!(named["text"], "Message");
+    assert!(named.get("selected").is_none(), "{named:?}");
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_slow_tree_is_cut_short_and_says_so() {
+    let desk = Desk::open().await;
+    let frame = desk.number(FIRST, "First chat").await;
+    // Three seconds for each element.
+    *desk.world.stuck.lock() = &["GetState", "GetExtents"];
+    let began = Instant::now();
+    let (whole, part) = tokio::join!(desk.read(FIRST, None), desk.read(FIRST, Some(frame)));
+    let took = began.elapsed();
+    assert!(took < Duration::from_millis(6800), "{took:?}");
+    for state in [whole.unwrap(), part.unwrap()] {
+        let tree = state["tree"].as_str().unwrap();
+        assert!(tree.contains("First chat"), "{tree}");
+        assert!(!tree.contains("More"), "{tree}");
+        assert_eq!(state["truncated"], true, "{state:?}");
+        let reasons = state["truncationReasons"].as_array().unwrap();
+        assert!(reasons.contains(&json!("time_budget")), "{state:?}");
+    }
 }

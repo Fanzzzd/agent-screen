@@ -1,6 +1,8 @@
 //! Input that fails, stalls or is cancelled on its way out.
 
 use super::*;
+use std::pin::Pin;
+use std::task::{Context, Waker};
 use std::time::Instant;
 
 /// Well under what a click waits for an app that does not answer.
@@ -38,6 +40,25 @@ impl Desk {
         self.world.asked.acquire().await.unwrap().forget();
         press
     }
+
+    /// A press that is out and has its result, which the caller has not
+    /// looked at yet.
+    async fn press_with_a_waiting_reply(&self) -> Pin<Box<impl Future<Output = Reply>>> {
+        let go = self.hold_input();
+        let mut down = Box::pin(self.call("mouseDown", at_fields()));
+        asks_only(down.as_mut());
+        self.input_began().await;
+        go.send(()).unwrap();
+        tokio::time::sleep(Duration::from_millis(200)).await;
+        assert!(self.button_down());
+        down
+    }
+}
+
+/// Let `call` send its input and no more.
+fn asks_only(call: Pin<&mut impl Future<Output = Reply>>) {
+    let mut once = Context::from_waker(Waker::noop());
+    assert!(call.poll(&mut once).is_pending());
 }
 
 #[tokio::test(flavor = "multi_thread")]
@@ -308,26 +329,63 @@ async fn input_cancelled_before_it_went_out_keeps_the_numbers() {
     key.abort();
     assert!(key.await.unwrap_err().is_cancelled());
     go.send(()).unwrap();
-    soon(desk.releases.acquire()).await.unwrap().forget();
     // The command after it finds the numbers settled.
     desk.call("type", json!({ "text": "draft" })).await.unwrap();
     desk.type_in(FIRST, field).await.unwrap();
 }
 
 #[tokio::test(flavor = "multi_thread")]
-async fn a_cancelled_command_that_let_go_of_a_button_retires_the_numbers() {
+async fn a_cancelled_command_keeps_the_button_an_earlier_one_holds() {
+    for method in ["mouseUp", "mouseDown", "click"] {
+        let desk = Desk::open().await;
+        desk.call("mouseDown", at_fields()).await.unwrap();
+        let field = desk.number(FIRST, "Message").await;
+        let go = desk.hold_input();
+        let running = desk.start(method, at_fields());
+        desk.input_began().await;
+        // Sent, but still behind the other one.
+        let mut queued = Box::pin(desk.call(method, at_fields()));
+        asks_only(queued.as_mut());
+        drop(queued);
+        running.abort();
+        assert!(running.await.unwrap_err().is_cancelled());
+        go.send(()).unwrap();
+        desk.call("type", json!({ "text": "draft" })).await.unwrap();
+        assert!(desk.button_down(), "{method}");
+        // Neither sent anything, so the numbers still hold.
+        desk.type_in(FIRST, field).await.unwrap();
+        assert!(desk.clicks.lock().is_empty());
+
+        desk.call("mouseUp", at_fields()).await.unwrap();
+        assert!(!desk.button_down(), "{method}");
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_press_whose_caller_left_before_its_reply_is_undone_alone() {
+    for held_before in [false, true] {
+        let desk = Desk::open().await;
+        if held_before {
+            desk.call("mouseDown", at_fields()).await.unwrap();
+        }
+        let down = desk.press_with_a_waiting_reply().await;
+        let field = desk.number(FIRST, "Message").await;
+        drop(down);
+        desk.call("type", json!({ "text": "draft" })).await.unwrap();
+        assert_eq!(desk.button_down(), held_before);
+        // The app saw the button come up.
+        refused(desk.type_in(FIRST, field).await);
+        assert_eq!(desk.releases.available_permits(), 0);
+    }
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_takeover_releases_a_press_whose_reply_nobody_took_yet() {
     let desk = Desk::open().await;
-    desk.call("mouseDown", at_fields()).await.unwrap();
-    let field = desk.number(FIRST, "Message").await;
-    let go = desk.hold_input();
-    let up = desk.start("mouseUp", at_fields());
-    desk.input_began().await;
-    up.abort();
-    assert!(up.await.unwrap_err().is_cancelled());
-    go.send(()).unwrap();
+    let _down = desk.press_with_a_waiting_reply().await;
+    desk.cancel_input();
     soon(desk.releases.acquire()).await.unwrap().forget();
-    desk.call("type", json!({ "text": "draft" })).await.unwrap();
-    refused(desk.type_in(FIRST, field).await);
+    assert!(!desk.button_down());
 }
 
 #[tokio::test(flavor = "multi_thread")]

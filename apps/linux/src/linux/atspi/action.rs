@@ -2,10 +2,12 @@ use super::{
     AtspiRef, Connection, Context, ElementOutcome, Face, Result, StaleElement, SwayWindow, belongs,
     connect_atspi, find_window_accessible, get_bounds, get_name, get_role, gone, is_password_role,
     map_atspi_role, node_proxy,
-    patience::{LOOK, said_or, within},
+    patience::{LOOK, call_timed_out, heard, is_error, said, unsupported, within},
 };
 use crate::linux::elements::Outgoing;
 use std::pin::Pin;
+
+const TEXT: &str = "org.a11y.atspi.Text";
 
 /// The last look before an action goes out: whether the element, with the
 /// face it has now, may still be acted on. It also counts the action as on
@@ -92,7 +94,12 @@ impl LiveElement {
     /// Whether the element took its own action. One without any takes a click.
     async fn do_action(&self, go: &Go<'_>) -> Result<bool> {
         let proxy = self.proxy("org.a11y.atspi.Action").await?;
-        let n: i32 = said_or(proxy.get_property("NActions").await, 0)?;
+        // GTK 3, Firefox and Electron answer with a plain failure where an
+        // element has no actions. Nothing went out yet, so a click is safe.
+        let n: i32 = match proxy.get_property("NActions").await {
+            Err(why) if !call_timed_out(&why) => 0,
+            n => n.map_err(|why| heard(why.into()))?,
+        };
         if n <= 0 {
             return Ok(false);
         }
@@ -124,8 +131,8 @@ impl LiveElement {
     }
 
     async fn insert_text(&self, text: &str, go: &Go<'_>) -> Result<()> {
-        let text_proxy = self.proxy("org.a11y.atspi.Text").await?;
-        let caret: i32 = said_or(text_proxy.get_property("CaretOffset").await, 0)?;
+        let text_proxy = self.proxy(TEXT).await?;
+        let caret: i32 = said(text_proxy.get_property("CaretOffset").await)?.unwrap_or(0);
         let edit_proxy = self.proxy("org.a11y.atspi.EditableText").await?;
         let len = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
         let _out = go(self.face().await?).await?;
@@ -164,29 +171,54 @@ async fn read_element_text(conn: &Connection, target: &AtspiRef) -> Result<Eleme
             selected: None,
         });
     }
-    let proxy = node_proxy(conn, target, "org.a11y.atspi.Text").await?;
-    let count: i32 = said_or(proxy.get_property("CharacterCount").await, 0)?;
-    let text = if count > 0 {
-        let text = proxy.call("GetText", &(0_i32, count)).await;
-        said_or(text, String::new())?
-    } else {
-        get_name(conn, target).await.unwrap_or_default()
+    let proxy = node_proxy(conn, target, TEXT).await?;
+    let count = match proxy.get_property::<i32>("CharacterCount").await {
+        Err(why) if unsupported(&why) || lacks_text(conn, target, &why).await => None,
+        count => Some(count.map_err(|why| heard(why.into()))?),
     };
-    let n_sel: i32 = said_or(proxy.call("GetNSelections", &()).await, 0)?;
-    let selected = if n_sel > 0
-        && let Ok((start, end)) = proxy
-            .call::<_, _, (i32, i32)>("GetSelection", &(0_i32,))
-            .await
-        && end > start
-    {
-        proxy
-            .call::<_, _, String>("GetText", &(start, end))
-            .await
-            .ok()
-    } else {
-        None
+    let text = match count {
+        Some(count) if count > 0 => text_between(&proxy, 0, count).await?,
+        _ => get_name(conn, target).await.map_err(heard)?,
+    };
+    let selected = match count {
+        Some(_) => selected_text(&proxy).await?,
+        None => None,
     };
     Ok(ElementOutcome::ReadText { text, selected })
+}
+
+/// Whether `why` only says that the element has no text of its own. GTK 3,
+/// Firefox and Electron answer with a plain failure then.
+async fn lacks_text(conn: &Connection, target: &AtspiRef, why: &zbus::Error) -> bool {
+    if call_timed_out(why) {
+        return false;
+    }
+    let Ok(proxy) = node_proxy(conn, target, "org.a11y.atspi.Accessible").await else {
+        return false;
+    };
+    let has: zbus::Result<Vec<String>> = proxy.call("GetInterfaces", &()).await;
+    has.is_ok_and(|has| !has.iter().any(|name| name == TEXT))
+}
+
+async fn text_between(proxy: &zbus::Proxy<'_>, start: i32, end: i32) -> Result<String> {
+    let text = proxy.call("GetText", &(start, end)).await;
+    text.map_err(|why: zbus::Error| heard(why.into()))
+}
+
+async fn selected_text(proxy: &zbus::Proxy<'_>) -> Result<Option<String>> {
+    let count: Option<i32> = said(proxy.call("GetNSelections", &()).await)?;
+    if count.unwrap_or(0) <= 0 {
+        return Ok(None);
+    }
+    let selection: Option<(i32, i32)> = match proxy.call("GetSelection", &(0_i32,)).await {
+        // The selection went away since.
+        Err(why) if is_error(&why, "InvalidArgs") => None,
+        selection => said(selection)?,
+    };
+    match selection {
+        Some((start, end)) if end > start => Ok(Some(text_between(proxy, start, end).await?)),
+        _ => Ok(None),
+    }
 }
 
 #[cfg(test)]
