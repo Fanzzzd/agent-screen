@@ -153,7 +153,7 @@ impl WindowProbe {
     fn sample(self, mut hit_at: impl FnMut((f64, f64)) -> Option<u32>) -> Vec<Rect> {
         let bounds = self.bounds;
         let mut occluders = Vec::new();
-        for (id, b, is_dock) in self.above {
+        for &(id, b, is_dock) in &self.above {
             if is_dock {
                 continue;
             }
@@ -169,7 +169,14 @@ impl WindowProbe {
             ];
             let clickable = match hit_at(samples[0]) {
                 None => true,
-                Some(hit) => hit == id || samples[1..].iter().any(|&p| hit_at(p) == Some(id)),
+                Some(hit) if hit == id => true,
+                // macOS shows banners in a full-screen click-through window.
+                // Its rect says nothing about where it takes a press, so the
+                // live hit check decides at the pointer.
+                Some(hit) => {
+                    self.above.iter().any(|&(above, _, _)| above == hit)
+                        && samples[1..].iter().any(|&p| hit_at(p) == Some(id))
+                }
             };
             if clickable {
                 occluders.push(b);
@@ -231,6 +238,14 @@ mod above_tests {
         let probe = probe_under(OVER, |_| Some(BAR), 9);
         assert!(probe.covered && !probe.menu);
         assert_eq!(probe.sample(|_| Some(9)), [OVER]);
+    }
+
+    #[test]
+    fn a_notification_banner_blocks_only_itself() {
+        let banner = Rect::new(400., 100., 200., 80.);
+        let probe = probe_under(Rect::new(0., 0., 1280., 800.), |_| Some(BAR), 77);
+        let hit = |at| Some(if banner.contains(at) { 9 } else { 999 });
+        assert!(!probe.covered && probe.sample(hit).is_empty());
     }
 
     #[test]
