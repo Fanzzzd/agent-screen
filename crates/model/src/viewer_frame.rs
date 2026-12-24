@@ -91,6 +91,48 @@ impl ResizeEdge {
     }
 }
 
+/// The visible part of the screen that holds the card's center. Each
+/// screen is its whole frame, then its visible part.
+pub fn visible_around(card: Rect, screens: &[(Rect, Rect)]) -> Option<Rect> {
+    let center = (card.x + card.width / 2., card.y + card.height / 2.);
+    screens
+        .iter()
+        .find(|(frame, _)| frame.contains(center))
+        .map(|&(_, visible)| visible)
+}
+
+/// Where the card opens: around the center of its `last` place, on that
+/// screen, or in the middle of `host` when it has none. The sidebar got
+/// `grown` wider since then. `size` gives the card's size for the room on
+/// the screen it opens on.
+pub fn opening(
+    last: Option<Rect>,
+    grown: f64,
+    screens: &[(Rect, Rect)],
+    host: Rect,
+    size: impl FnOnce((f64, f64)) -> (f64, f64),
+) -> Rect {
+    let last = last.and_then(|card| Some((card, visible_around(card, screens)?)));
+    let visible = last.map_or(host, |(_, visible)| visible);
+    let (width, height) = size((visible.width, visible.height));
+    let width = width.min(visible.width);
+    let (x, y) = last.map_or_else(
+        || {
+            (
+                (host.x + (host.width - width) / 2.).round(),
+                (host.y + (host.height - height) / 2.).round(),
+            )
+        },
+        |(card, _)| {
+            (
+                card.x + (card.width + grown - width) / 2.,
+                card.y + card.height - height,
+            )
+        },
+    );
+    Rect::new(x, y, width, height).kept_inside(&visible)
+}
+
 /// The card once the sidebar on its right got `grown` wider, or narrower
 /// when negative. The left edge stays, so the picture does too unless the
 /// screen has no room on the right.
@@ -224,6 +266,42 @@ mod tests {
         assert_eq!(
             with_sidebar_change(card, small, 184.),
             Rect::new(0., 100., 900., 560.)
+        );
+    }
+
+    #[test]
+    fn a_card_opens_with_the_room_of_the_screen_it_was_last_on() {
+        let laptop = (
+            Rect::new(0., 0., 1280., 800.),
+            Rect::new(0., 0., 1280., 775.),
+        );
+        let external = (
+            Rect::new(1280., 0., 2560., 1440.),
+            Rect::new(1280., 0., 2560., 1415.),
+        );
+        let screens = [laptop, external];
+        let last = Rect::new(1500., 200., 1600., 1000.);
+        assert_eq!(
+            opening(Some(last), 0., &screens, laptop.1, |_| (1600., 1000.)),
+            last
+        );
+        assert_eq!(
+            opening(Some(last), 0., &screens, laptop.1, |(w, h)| (
+                w / 2.,
+                h - 415.
+            )),
+            Rect::new(1660., 200., 1280., 1000.)
+        );
+        let beside = Rect::new(800., 100., 900., 600.);
+        assert_eq!(
+            opening(Some(beside), 184., &screens, laptop.1, |_| (1084., 600.)),
+            Rect::new(196., 100., 1084., 600.)
+        );
+        let unplugged = opening(Some(last), 0., &screens[..1], laptop.1, |_| (1600., 700.));
+        assert_eq!(unplugged, Rect::new(0., 38., 1280., 700.));
+        assert_eq!(
+            opening(None, 0., &screens, laptop.1, |_| (800., 575.)),
+            Rect::new(240., 100., 800., 575.)
         );
     }
 

@@ -1,14 +1,19 @@
-use super::{By, Shell, contains, differs, fit_into, keep_inside, rect};
+use super::{By, Shell, differs, fit_into, rect};
 use crate::mac::native;
 use crate::mac::viewer_input;
 use crate::model::{DisplayId, Rect};
 use crate::phone::stream::PhoneSurface;
 use crate::ui::viewer::{HEADER, INSET, Viewer};
+use agent_screen_model::viewer_frame;
 use gpui::{App, Context};
 use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
 use objc2_foundation::NSRect;
 use std::time::{Duration, Instant};
+
+fn bounds(r: NSRect) -> Rect {
+    Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height)
+}
 
 // Retain Retina detail even if the card moves between displays. Chroma
 // samples in a 420f frame cover two pixels in each direction.
@@ -46,6 +51,22 @@ impl Shell {
         native::post_mouse_event(window, NSEventType::LeftMouseDown, (x, y), 1.)?;
         native::post_mouse_event(window, NSEventType::LeftMouseDragged, to, 1.)?;
         native::post_mouse_event(window, NSEventType::LeftMouseUp, to, 0.)
+    }
+
+    /// Queue a click on a display's sidebar tile without moving the pointer.
+    pub(crate) fn debug_viewer_pick(&self, id: DisplayId, cx: &App) -> Result<(), String> {
+        let Some((viewer, window)) = &self.viewer else {
+            return Err("no Viewer".into());
+        };
+        if !self.viewer_open || Instant::now() < self.viewer_settled_at {
+            return Err("the Viewer is not open and settled".into());
+        }
+        let at = viewer
+            .read(cx)
+            .map_err(|error| error.to_string())?
+            .sidebar_tile(id)
+            .ok_or("the sidebar shows no such display")?;
+        native::post_click(window, at)
     }
 
     pub(super) fn viewer_resized(&mut self, cx: &mut Context<Self>) {
@@ -109,7 +130,6 @@ impl Shell {
             let Some((_, window)) = &shell.viewer else {
                 return;
             };
-            let bounds = |r: NSRect| Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height);
             let card = bounds(native::frame(window));
             // A new Agent Display or Spare may not be in shell.known yet.
             let visible = native::screens().into_iter().filter_map(|(id, _, area)| {
@@ -119,8 +139,7 @@ impl Shell {
                 };
                 user.then(|| bounds(area))
             });
-            if let Some(fit) = agent_screen_model::viewer_frame::after_screen_change(card, visible)
-            {
+            if let Some(fit) = viewer_frame::after_screen_change(card, visible) {
                 let frame = rect(fit.x, fit.y, fit.width, fit.height);
                 shell.resting = Some(frame);
                 native::set_frame_later(window, frame);
@@ -153,59 +172,25 @@ impl Shell {
         if !differs(grown, 0.) {
             return;
         }
-        let card = native::frame(&window);
-        let Some(visible) = self
-            .visible_around(card)
-            .or_else(|| self.host_screen().map(|(_, visible)| visible))
+        let card = bounds(native::frame(&window));
+        let Some(visible) = viewer_frame::visible_around(card, &self.viewer_screens())
+            .or_else(|| self.host_screen().map(|(_, visible)| bounds(visible)))
         else {
             return;
         };
         viewer_input::finish_resize();
-        let bounds = |r: NSRect| Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height);
-        let fit = agent_screen_model::viewer_frame::with_sidebar_change(
-            bounds(card),
-            bounds(visible),
-            grown,
-        );
+        let fit = viewer_frame::with_sidebar_change(card, visible, grown);
         let frame = rect(fit.x, fit.y, fit.width, fit.height);
         self.resting = Some(frame);
         native::set_frame_later(&window, frame);
     }
 
-    /// The visible part of the user's screen that holds the card's center.
-    fn visible_around(&self, card: NSRect) -> Option<NSRect> {
-        let center = (
-            card.origin.x + card.size.width / 2.0,
-            card.origin.y + card.size.height / 2.0,
-        );
+    /// The user's screens as `viewer_frame` takes them.
+    fn viewer_screens(&self) -> Vec<(Rect, Rect)> {
         self.user_screens()
             .into_iter()
-            .find(|(frame, _)| contains(*frame, center))
-            .map(|(_, visible)| visible)
-    }
-
-    /// Where a card of this size opens: around the picture's last center.
-    /// `grown` is how much wider the sidebar got since then.
-    fn viewer_card_frame(&self, w: f64, h: f64, grown: f64, visible: NSRect) -> NSRect {
-        let resting = self.resting.and_then(|r| {
-            let card = rect(
-                r.origin.x + (r.size.width + grown - w) / 2.0,
-                r.origin.y + r.size.height - h,
-                w,
-                h,
-            );
-            self.visible_around(r)
-                .map(|visible| keep_inside(card, visible))
-        });
-        match resting {
-            Some(frame) => frame,
-            None => rect(
-                (visible.origin.x + (visible.size.width - w) / 2.0).round(),
-                (visible.origin.y + (visible.size.height - h) / 2.0).round(),
-                w,
-                h,
-            ),
-        }
+            .map(|(frame, visible)| (bounds(frame), bounds(visible)))
+            .collect()
     }
 
     /// Open the Viewer on a display. It grows out of `from`, or out of the
@@ -260,7 +245,7 @@ impl Shell {
         show_display(&viewer, id, count, cx);
         viewer_input::show(Some((id, forwarder)));
 
-        let Some((_, visible)) = self.host_screen() else {
+        let Some((_, host)) = self.host_screen() else {
             return;
         };
         let grown = viewer
@@ -268,15 +253,18 @@ impl Shell {
             .unwrap_or_default();
         let sidebar = self.sidebar_width(cx);
         self.remember_resting(&window);
-        let (w, h) = if let Some(card) = self.resting.filter(|_| same_shape) {
-            (card.size.width + grown, card.size.height)
-        } else {
-            let room = (visible.size.width, visible.size.height);
-            let (w, h) = Viewer::card_size(size, room);
-            (w + sidebar, h)
-        };
-        let w = w.min(visible.size.width);
-        let frame = self.viewer_card_frame(w, h, grown, visible);
+        let last = self.resting.map(bounds);
+        let kept = last
+            .filter(|_| same_shape)
+            .map(|card| (card.width + grown, card.height));
+        let screens = self.viewer_screens();
+        let card = viewer_frame::opening(last, grown, &screens, bounds(host), |room| {
+            kept.unwrap_or_else(|| {
+                let (w, h) = Viewer::card_size(size, room);
+                (w + sidebar, h)
+            })
+        });
+        let frame = rect(card.x, card.y, card.width, card.height);
         self.present_viewer(window, frame, from, cx);
         self.refresh_counts(cx);
         self.streams.update(cx, |s, cx| {
@@ -284,7 +272,7 @@ impl Shell {
                 id,
                 "viewer",
                 crate::mac::display::viewer_fps(),
-                viewer_pixels(size, (w - sidebar, h)),
+                viewer_pixels(size, (card.width - sidebar, card.height)),
                 cx,
             );
         });

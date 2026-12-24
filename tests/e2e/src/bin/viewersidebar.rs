@@ -62,12 +62,12 @@ fn test() -> Result<()> {
         serde_json::from_value(open["frame"].clone())?,
     )?;
 
-    show("select", second)?;
+    control.call("debugViewerPick", json!({"displayId":second}))?;
     let switched = within(5, || read()["display"] == second);
     sleep_ms(900);
     let after = read();
     check(
-        "picking the other display switches the Viewer in place, with no Takeover",
+        "a click on the other display switches the Viewer in place, with no Takeover",
         switched && both(&after) && after["takeover"] == false && after["frame"] == open["frame"],
         after.to_string(),
     );

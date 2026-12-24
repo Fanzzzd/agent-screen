@@ -30,6 +30,20 @@ impl Viewer {
         serde_json::json!({ "displays": self.sidebar.displays })
     }
 
+    /// The center of a display's tile as last painted, in points from the
+    /// window's top-left corner, while it is scrolled into view.
+    pub(crate) fn sidebar_tile(&self, id: DisplayId) -> Option<(f64, f64)> {
+        let Sidebar {
+            displays, scroll, ..
+        } = &self.sidebar;
+        let index = displays.iter().position(|&listed| listed == id)?;
+        let at = scroll.bounds_for_item(index)?.center() + scroll.offset();
+        scroll
+            .bounds()
+            .contains(&at)
+            .then(|| (f64::from(at.x), f64::from(at.y)))
+    }
+
     pub(crate) fn sidebar_width(&self) -> f64 {
         if self.sidebar.displays.is_empty() {
             0.
