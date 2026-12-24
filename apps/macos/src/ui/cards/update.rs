@@ -170,7 +170,7 @@ impl UpdateCard {
                 .into_any_element(),
             None => note(
                 t(
-                    "Restart now and Agent Displays stay open, or it installs by itself once none is in use or waiting for review.",
+                    "Restart now and Agent Displays stay open, or it installs once none is in use or waiting for review.",
                     "现在重启即可更新，Agent 显示器会保留。否则会在没有显示器使用中或待查看时自动安装。",
                 )
                 .into(),

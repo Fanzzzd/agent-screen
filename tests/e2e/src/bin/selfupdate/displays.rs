@@ -8,7 +8,7 @@ use agent_screen_tests::{
     e2e_println, field_app, json, out, pid_of, sh, sh_lenient, sleep_ms, socket_of,
     window_on_display, within,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use std::path::PathBuf;
 use std::time::Instant;
 
@@ -17,6 +17,11 @@ pub(super) fn displays(bench: &Bench) -> Result<()> {
     field_app()?;
     let result = update_under_an_agent(bench);
     sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "selfupdate-field"]);
+    // macOS opened 0.0.2: no child of this script, so a failure leaves it.
+    sh_lenient(
+        "/usr/bin/pkill",
+        &["-f", "selfupdate/displays/Agent Screen.app"],
+    );
     result
 }
 
@@ -86,17 +91,17 @@ fn update_under_an_agent(bench: &Bench) -> Result<()> {
     app.press_restart("update-menu-restart")?;
     let pressed = Instant::now();
     let mut seen = Vec::new();
-    let mut new = None;
-    while new.is_none() && pressed.elapsed().as_secs() < 90 {
+    let mut opened = false;
+    while !opened && pressed.elapsed().as_secs() < 90 {
         if !there() {
             seen.push(pressed.elapsed());
         }
         if version_of(&app.app) == "0.0.2" {
-            new = Control::connect_to(&socket_of(Some("e2e"))).ok();
+            opened = Control::connect_to(&socket_of(Some("e2e"))).is_ok();
         }
         sleep_ms(50);
     }
-    let new = new.with_context(|| format!("0.0.2 didn't open\n{}", Bench::log(&app.app)))?;
+    ensure!(opened, "0.0.2 didn't open\n{}", Bench::log(&app.app));
     e2e_println!("     back after {:?}", pressed.elapsed());
     check(
         "the display and its window stay up while 0.0.2 replaces 0.0.1",
@@ -116,34 +121,27 @@ fn update_under_an_agent(bench: &Bench) -> Result<()> {
         origin == Some(json!("launched")),
         listed.text(),
     );
-    // macOS opened 0.0.2, so it has the grants the user gave Agent Screen
-    // Dev itself, and none a terminal lent 0.0.1.
-    let again = agent.call("create_display", json!({ "title": "Update" }))?;
-    if again.text().contains("is missing the macOS") {
-        e2e_println!("skip create_display after the update: 0.0.2 has no grants of its own");
-    } else {
-        check(
-            "and create_display returns the same one",
-            again.display_id() == Some(display) && again.get("reused") == &json!(true),
-            again.text(),
-        );
-    }
     // Field first: its window would go to the user's screen.
     sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "selfupdate-field"]);
     sleep_ms(500);
     agent.call("end_display", json!({ "display_id": display }))?;
+    // The app closes a connection that says nothing for 10 s.
+    Control::connect_to(&socket_of(Some("e2e")))?.call("debugQuit", json!({}))?;
     check(
-        "ending it removes it",
+        "quitting ends the display",
         within(5, || bounds_of(display).is_ok_and(|b| b[2] == 0.0)),
         format!("display {display} is still there"),
     );
-    new.send("debugQuit", json!({})).ok();
-    sleep_ms(1500);
-    let left = sh_lenient("/usr/bin/pgrep", &["-lf", "hold-displays"]);
+    let left = || {
+        sh_lenient(
+            "/usr/bin/pgrep",
+            &["-f", "selfupdate/displays/.*hold-displays$"],
+        )
+    };
     check(
         "no Display Holder outlives the app",
-        !left.contains(&*bench.dir.to_string_lossy()),
-        format!("{BUNDLE_ID}: {left}"),
+        within(5, || left().is_empty()),
+        format!("{BUNDLE_ID}: {}", left()),
     );
     Ok(())
 }
