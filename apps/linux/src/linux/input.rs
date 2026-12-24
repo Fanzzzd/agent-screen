@@ -416,6 +416,9 @@ impl WaylandInputWorker {
         let size = u32::try_from(text.len() + 1).context("keymap exceeds u32")?;
         self.keyboard
             .keymap(wl_keyboard::KeymapFormat::XkbV1.into(), file.as_fd(), size);
+        // Some compositors keep the modifiers under a new keymap, some do not.
+        self.keyboard.modifiers(0, 0, 0, 0);
+        self.held.mods = 0;
         self.flush()
     }
 
@@ -654,8 +657,6 @@ impl WaylandInputWorker {
             cancel.check()?;
             self.us_keymap_active = false;
             self.install_keymap(&batch.keymap)?;
-            self.keyboard.modifiers(0, 0, 0, 0);
-            self.held.mods = 0;
             for evdev in batch.evdev_keys {
                 cancel.check()?;
                 self.press_key(evdev, None, true)?;
