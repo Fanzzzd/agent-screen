@@ -6,7 +6,7 @@ use crate::i18n::t;
 use crate::model::DisplayId;
 use crate::num::to_f32;
 use crate::ui::theme::Theme;
-pub(crate) use agent_screen_ui::card::{button_row, dialog, label_row, reason_text};
+pub(crate) use agent_screen_ui::card::{button_row, dialog, label_row, progress_bar, reason_text};
 use gpui::{
     Bounds, IntoElement, ObjectFit, ParentElement, Pixels, SharedString, Styled, canvas, div,
     prelude::FluentBuilder, px, surface,

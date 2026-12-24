@@ -519,7 +519,6 @@ impl Shell {
             // the app, and its buttons as a click presses them.
             "update-card" => self.preview_update("0.2.0", cx),
             "update-card-restart" => self.update_restart(cx),
-            "update-card-later" => self.update_later(cx),
             // Restart to Update in the menu, as a click picks it.
             "update-menu-restart" => self.install_update(cx),
             "add-device" => self.open_device_card(cx),
@@ -721,7 +720,7 @@ impl Shell {
             }
             "select" => self.select(id, cx),
             "quit" => self.quit(cx),
-            _ => return Ok(false),
+            surface => return Ok(self.debug_update_surface(surface, cx)),
         }
         Ok(true)
     }

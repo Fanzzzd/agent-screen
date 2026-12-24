@@ -104,8 +104,13 @@ pub(crate) enum Native {
         x: f64,
         y: f64,
     },
-    /// Sparkle downloaded an update, which waits to be installed.
-    UpdateReady,
+    /// Sparkle downloaded an update, which waits to be installed. The user
+    /// `followed` it on the Update card, or it came by itself.
+    UpdateReady {
+        followed: bool,
+    },
+    /// The update the user follows moved on, or the one that waited is gone.
+    UpdateChanged,
     /// App `pid` became the front app, after `previous`. `at` is when the
     /// main thread ran `NSWorkspace`'s notification, so it measures the wait
     /// for the Shell to handle it, not a stall before the notification.

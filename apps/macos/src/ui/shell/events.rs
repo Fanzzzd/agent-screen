@@ -95,7 +95,8 @@ impl Shell {
             Native::LauncherTyped => self.launcher_typed(cx),
             Native::Activated { pid, previous, at } => self.activated(pid, previous, at, cx),
             Native::UserClicked { x, y } => self.user_clicked((x, y), cx).detach(),
-            Native::UpdateReady => self.update_ready(cx),
+            Native::UpdateReady { followed } => self.update_ready(followed, cx),
+            Native::UpdateChanged => self.update_changed(cx),
             Native::ViewerResized => self.viewer_resized(cx),
             Native::MenuBarClick { display, x } => self.menu_bar(display, x, cx),
             // A press in the Viewer: it takes the keyboard, as a click there
@@ -345,7 +346,7 @@ impl Shell {
                 handle.update(cx, |d, _, cx| d.set_park(park, cx)).ok();
             }
         }
-        // Sparkle's Install and Relaunch asks this count on the main thread,
+        // Sparkle's delegate asks this count on the main thread,
         // whenever the user clicks it: keep it current, not only while an
         // update waits (ADR 0012).
         let uses = self.display_uses(cx);
@@ -547,7 +548,7 @@ impl Shell {
         while let Some(display) = self.notices.front().map(|n| n.display) {
             self.notices.dismiss(display);
         }
-        self.update_later(cx);
+        self.update_close(cx);
         if !self.dock_windows_open() {
             leave_dock(cx);
         }

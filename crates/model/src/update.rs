@@ -34,6 +34,10 @@
 //! 11. The displays the user agreed to end don't warn a second time. Any
 //!     other does, also when an agent opens it while the feed is read, or
 //!     in place of one that closed.
+//! 12. An update the user asked for shows on the Update card from the check
+//!     to the restart. Only the user closes the card; a download goes on
+//!     without it, and the ready card or a failure shows again. An update
+//!     that comes by itself shows only once it is ready.
 
 #[cfg(not(test))]
 use crate::prelude::*;
@@ -41,10 +45,12 @@ use alloc::collections::BTreeSet;
 
 mod feed;
 mod fetch;
+mod follow;
 mod refresh;
 
 pub use feed::{Build, Version, newest_offer};
 pub use fetch::Fetch;
+pub use follow::{Follow, Stage};
 pub use refresh::{
     By, DISARM_CHECKS, Found, Next, PEEK_FRESH_SECS, Peeked, Phase, QUIT_END_WAIT, QUIT_WAIT, Quit,
     Refresh,
@@ -118,6 +124,16 @@ impl Channel {
             Self::Nightly => &[NIGHTLY_TAG],
         }
     }
+}
+
+/// The page that says what changed in `version`.
+pub fn release_url(version: &str) -> String {
+    let tag = if is_nightly_version(version) {
+        NIGHTLY_TAG.to_string()
+    } else {
+        format!("v{version}")
+    };
+    format!("https://github.com/{REPO}/releases/tag/{tag}")
 }
 
 /// The version of a Nightly build (rule 8): the next patch of the crate's
@@ -343,6 +359,18 @@ mod tests {
         viewed: false,
         review: false,
     };
+
+    #[test]
+    fn each_version_has_its_release_page() {
+        assert_eq!(
+            release_url("0.1.62"),
+            "https://github.com/Fanzzzd/agent-screen/releases/tag/v0.1.62"
+        );
+        assert_eq!(
+            release_url("0.1.63-nightly.20261223.270"),
+            "https://github.com/Fanzzzd/agent-screen/releases/tag/nightly"
+        );
+    }
 
     #[test]
     fn channels_name_themselves_and_their_feeds() {

@@ -15,11 +15,15 @@
 //! feed itself (`peek`) and replaces the update once a newer one is out
 //! (`supersede`).
 //!
+//! An update the user asked for shows on the Update card all the way
+//! (`follow`); Sparkle's own windows never open (`user_driver`).
+//!
 //! The framework loads at run time, so a build without it, such as the
 //! development bundle, runs without updates.
 
 mod channels;
 mod fetch;
+pub(crate) mod follow;
 mod installer;
 mod job;
 mod peek;
@@ -29,10 +33,11 @@ mod tests;
 mod user_driver;
 
 pub(crate) use channels::{channel, set_channel};
+pub(crate) use follow::check;
 pub(crate) use quit::begin_quit;
 
 use super::native::{self, MenuAction, Native};
-use agent_screen_model::update::{Agents, By, Channel, Next, Peeked, Refresh};
+use agent_screen_model::update::{Agents, By, Channel, Follow, Next, Peeked, Refresh};
 use block2::{DynBlock, RcBlock};
 use fetch::FETCH;
 use objc2::rc::{Allocated, Retained};
@@ -168,13 +173,20 @@ define_class!(
             refuse(error, "Agent Screen quits.")
         }
 
-        /// Sparkle's window may offer a version from before the channel
+        /// The Update card links to what's new, so Sparkle needn't get it.
+        #[unsafe(method(updater:shouldDownloadReleaseNotesForUpdate:))]
+        fn wants_release_notes(&self, _updater: &AnyObject, _item: &AnyObject) -> Bool {
+            Bool::NO
+        }
+
+        /// The Update card may offer a version from before the channel
         /// changed. Sparkle starts the download after this returns, so one
         /// the channel refuses ends in the main thread's next turn.
         #[unsafe(method(updater:willDownloadUpdate:withRequest:))]
         fn will_download(&self, _updater: &AnyObject, item: &AnyObject, _request: &AnyObject) {
             let version = channel_version(item);
             tracing::info!("update: downloading {version}");
+            follow::change(|follow| follow.downloads(version.clone()));
             FETCH.lock().downloads(version);
             fetch::end_refused_soon();
         }
@@ -182,7 +194,9 @@ define_class!(
         /// Sparkle starts the installer right after this, which extracts.
         #[unsafe(method(updater:willExtractUpdate:))]
         fn will_extract(&self, _updater: &AnyObject, item: &AnyObject) {
-            fetch::launches(channel_version(item));
+            let version = channel_version(item);
+            follow::change(|follow| follow.prepares(version.clone()));
+            fetch::launches(version);
         }
 
         /// Sparkle calls this once launchd has taken the installer's job, in
@@ -237,17 +251,19 @@ define_class!(
             }
             let running = disarming() && installer::may_run();
             match refresh(|r| r.cycle_done(running)) {
-                Next::Nothing if running => {
-                    tracing::warn!("update: the cancelled installer still runs");
+                Next::Nothing => {
+                    if running {
+                        tracing::warn!("update: the cancelled installer still runs");
+                    }
+                    follow::session_over(running);
                 }
-                Next::Nothing => {}
                 next => check_soon(next),
             }
         }
 
-        /// The user chose Install and Relaunch in Sparkle's own window.
-        /// While agents use displays the user hasn't agreed to end, the
-        /// ready card warns first.
+        /// Sparkle is about to install what the user agreed to. While agents
+        /// use displays the user hasn't agreed to end, the ready card warns
+        /// first.
         #[unsafe(method(updater:shouldPostponeRelaunchForUpdate:untilInvokingBlock:))]
         fn postpone_relaunch(
             &self,
@@ -267,6 +283,7 @@ define_class!(
                 return Bool::NO;
             }
             refresh(Refresh::reset);
+            follow::change(Follow::ends);
             let version = display_version(item);
             let install = sparkle_install(install);
             PENDING.with(|p| *p.borrow_mut() = Some((version, install)));
@@ -316,17 +333,23 @@ fn ready(version: String, install: Box<dyn Fn()>) {
     // Sparkle ends the installer before when it launches this one's.
     refresh(Refresh::reset);
     PENDING.with(|p| *p.borrow_mut() = Some((version, install)));
-    native::send(Native::UpdateReady);
+    let followed = follow::change(Follow::ready);
+    native::send(Native::UpdateReady { followed });
 }
 
 /// A made-up downloaded update for scripts, as Sparkle hands one over.
-/// Its install only counts (`debug_installs`); nothing restarts.
+/// Its install only counts (`debug_installs`); nothing restarts. An app that
+/// updates itself takes none, so its real update stays.
 pub(crate) fn debug_ready(version: String) {
+    if available() {
+        return;
+    }
     ready(
         version,
         Box::new(|| {
             if !disarming() {
                 DEBUG_INSTALLS.fetch_add(1, Ordering::Relaxed);
+                follow::change(Follow::ends);
             }
         }),
     );
@@ -422,7 +445,7 @@ fn cancel_staged(next: Next) {
     }
     if let Some((version, _)) = staged {
         tracing::info!("update: dropped {version}, which waited to be installed");
-        native::send(Native::UpdateReady);
+        native::send(Native::UpdateChanged);
     }
 }
 
@@ -438,7 +461,7 @@ fn check_soon(next: Next) {
         if session_in_progress() {
             check_soon(next);
         } else if next == Next::CheckVisibly {
-            check();
+            check_with_sparkle();
         } else {
             check_in_background();
         }
@@ -472,31 +495,11 @@ fn start_updater() -> bool {
         tracing::warn!("update: Sparkle has no SPUUpdater");
         return false;
     };
-    let Some(driver_class) = AnyClass::get(c"SPUStandardUserDriver") else {
-        tracing::warn!("update: Sparkle has no SPUStandardUserDriver");
-        return false;
-    };
     let host = NSBundle::mainBundle();
-    // SAFETY: `+alloc` gives an uninitialised SPUStandardUserDriver, which `-initWithHostBundle:delegate:` consumes
-    // with an NSBundle and a nil delegate and returns initialised, or nil.
-    let standard: Option<Retained<AnyObject>> = unsafe {
-        let allocated: Allocated<AnyObject> = msg_send![driver_class, alloc];
-        msg_send![
-            allocated,
-            initWithHostBundle: &*host,
-            delegate: std::ptr::null::<AnyObject>()
-        ]
-    };
-    let Some(standard) = standard else {
-        return false;
-    };
     // SAFETY: `UserDriver` is defined in this file and inherits `NSObject`, whose `-init` takes no arguments.
     let user_driver: Retained<UserDriver> = unsafe { msg_send![UserDriver::alloc(), init] };
     // SAFETY: as for `UserDriver`, with `Delegate`.
     let delegate: Retained<Delegate> = unsafe { msg_send![Delegate::alloc(), init] };
-    // Store the standard driver before initializing SPUUpdater so any
-    // forwarded protocol checks during init see it.
-    user_driver::set_standard(Some(standard));
     // SAFETY: `+alloc` gives an uninitialised SPUUpdater, which
     // `-initWithHostBundle:applicationBundle:userDriver:delegate:` consumes with two NSBundles, an SPUUserDriver and an
     // SPUUpdaterDelegate object, and returns initialised, or nil.
@@ -511,7 +514,6 @@ fn start_updater() -> bool {
         ]
     };
     let Some(updater) = updater else {
-        user_driver::set_standard(None);
         return false;
     };
     // SAFETY: `-startUpdater:` takes an optional NSError** (null here) and returns BOOL.
@@ -519,7 +521,6 @@ fn start_updater() -> bool {
         unsafe { msg_send![&*updater, startUpdater: std::ptr::null_mut::<*mut NSError>()] };
     if !started.as_bool() {
         tracing::warn!("update: Sparkle failed to start");
-        user_driver::set_standard(None);
         return false;
     }
     tracing::info!(
@@ -550,8 +551,9 @@ pub(crate) fn available() -> bool {
     UPDATER.with(|u| u.borrow().is_some())
 }
 
-/// Check now, with Sparkle's window: Check for Updates… in the menu.
-pub(crate) fn check() {
+/// Check now as the user's own check, which the Update card shows. Sparkle
+/// ignores it while a session is in progress; `check` waits for its end.
+fn check_with_sparkle() {
     UPDATER.with(|u| {
         if let Some(updater) = u.borrow().as_ref() {
             // SAFETY: `-checkForUpdates` takes no arguments and returns void.
@@ -600,6 +602,9 @@ pub(crate) fn restart(agents: Agents) {
         }
         _ => false,
     });
+    if let Some(version) = pending() {
+        follow::change(|follow| follow.restarts(version));
+    }
     if reading {
         return;
     }
@@ -725,7 +730,7 @@ fn install(by: By) {
                 "update: dropping pending {version} because channel is {}",
                 active.as_str()
             );
-            native::send(Native::UpdateReady);
+            follow::change(Follow::ends);
             return;
         }
         let agents = agents_using();
@@ -734,6 +739,7 @@ fn install(by: By) {
             tracing::info!("update: {version} waits, agents use {agents:?} by now");
             PENDING.with(|p| *p.borrow_mut() = Some((version, block)));
             if !watch {
+                follow::change(Follow::ends);
                 native::send(Native::Menu(MenuAction::InstallUpdate));
             }
             return;
@@ -751,7 +757,7 @@ pub(crate) fn set_agents_using(agents: Agents) {
     }
 }
 
-/// What Install and Relaunch reads, also for scripts.
+/// What Sparkle's delegate reads before a relaunch, also for scripts.
 pub(crate) fn agents_using() -> Agents {
     AGENTS_USING.lock().clone()
 }

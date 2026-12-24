@@ -6,9 +6,9 @@
 
 use super::fetch::{self, FETCH};
 use super::installer::{self, Presence, Process};
-use super::{PEEK, channel, check_soon, disarming, refresh, user_driver};
+use super::{PEEK, channel, check_soon, disarming, follow, refresh, user_driver};
 use crate::mac::native;
-use agent_screen_model::update::{Next, Refresh};
+use agent_screen_model::update::{Follow, Next, Refresh};
 use std::cell::RefCell;
 
 type Decided = Box<dyn FnOnce(bool)>;
@@ -115,6 +115,7 @@ pub(super) fn decide(goes: bool) {
         refresh(Refresh::quit_goes);
     } else {
         refresh(Refresh::quit_called_off);
+        follow::change(Follow::ends);
         check_soon(Next::CheckSilently);
     }
     if let Some(decided) = decided {

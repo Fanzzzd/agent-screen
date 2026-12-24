@@ -466,7 +466,7 @@ async fn window_methods(
                 "phase": phase,
                 "target": target,
                 "pending": crate::mac::update::pending(),
-                // What Install and Relaunch in Sparkle's window reads.
+                // What Sparkle's delegate reads before a relaunch.
                 "agentDisplays": crate::mac::update::agents_using().len(),
                 "installs": crate::mac::update::debug_installs(),
                 "card": card,

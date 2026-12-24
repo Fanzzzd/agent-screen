@@ -111,7 +111,7 @@ pub enum Peeked {
 /// The answer to an update Sparkle found or has ready.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Found {
-    /// Leave it to Sparkle's window.
+    /// The user answers on the Update card.
     Show,
     Cancel,
     /// Not now: one that is staged installs when the app quits.
@@ -291,8 +291,13 @@ impl Refresh {
     /// Whether an error only means that the cancelled installer hasn't
     /// exited yet, and another check follows, or comes too late to matter.
     pub fn hides_errors(&self) -> bool {
-        self.quitting()
-            || matches!(self.phase, Phase::Disarming { checks, .. } if checks < DISARM_CHECKS)
+        self.quitting() || self.retries()
+    }
+
+    /// Whether another check follows by itself until the cancelled installer
+    /// is gone.
+    pub fn retries(&self) -> bool {
+        matches!(self.phase, Phase::Disarming { checks, .. } if checks < DISARM_CHECKS)
     }
 
     /// Whether the user pressed Restart to Update and waits for the newer
@@ -485,6 +490,7 @@ mod tests {
         assert!(!refresh.hides_errors(), "the last one tells the user");
         assert_eq!(refresh.cycle_done(true), Next::Nothing, "it stops checking");
         assert!(refresh.disarming(), "but nothing installs what it holds");
+        assert!(!refresh.retries(), "a check the user asks for needn't wait");
         assert!(!refresh.user_waits(), "nobody waits for it any more");
         // Sparkle's next scheduled check resumes the installer.
         assert_eq!(refresh.found(true), Found::Cancel);
@@ -540,7 +546,7 @@ mod tests {
     }
 
     #[test]
-    fn only_a_waiting_user_skips_sparkles_checking_window() {
+    fn only_a_waiting_user_skips_the_checking_card() {
         assert!(!Refresh::default().user_waits());
         assert!(!superseding(By::Watch).user_waits());
         let mut refresh = superseding(user());

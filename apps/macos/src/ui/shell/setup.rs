@@ -290,6 +290,7 @@ impl Shell {
             } else {
                 update::pending()
             },
+            stage: update::follow::stage(),
             agents_using: agent_screen_model::update::agents_using(&self.display_uses(cx)).len(),
         };
         if update_state.pending.is_none()

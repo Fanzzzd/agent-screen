@@ -1,10 +1,14 @@
+//! The update's callbacks and quits against stand-ins for Sparkle.
+
+mod card;
+
 use super::channels::CHANNEL;
 use super::installer::{Installer, Presence, Process, Seen, wait_until_gone};
 use super::job::Job;
 use super::quit::{Begun, begin, decide, settled};
-use super::user_driver::{CHOICE_DISMISS, CHOICE_INSTALL, CHOICE_SKIP, ask};
+use super::user_driver::{CHOICE_DISMISS, CHOICE_INSTALL, CHOICE_SKIP, answer_offer, ask};
 use super::*;
-use agent_screen_model::update::{Agent, Fetch, QUIT_END_WAIT, QUIT_WAIT};
+use agent_screen_model::update::{Agent, Fetch, QUIT_END_WAIT, QUIT_WAIT, Stage};
 use objc2_foundation::{NSArray, NSNumber};
 use std::io;
 use std::path::{Path, PathBuf};
@@ -402,34 +406,35 @@ fn a_quit_leaves_a_download_the_channel_takes() {
 
 type Replies = Rc<RefCell<Vec<isize>>>;
 
-/// Sparkle's window offers `version`. The block is its buttons, and the list
-/// what Sparkle hears.
-fn offer(version: &str, staged: bool) -> (RcBlock<dyn Fn(isize)>, Replies) {
+/// The Update card offers `version`. The list is what Sparkle hears of the
+/// user's answer.
+fn offer(version: &str, downloaded: bool) -> Replies {
     let replies = Replies::default();
     let heard = replies.clone();
     let reply = RcBlock::new(move |choice| heard.borrow_mut().push(choice));
-    (ask(version.into(), staged, reply), replies)
+    ask(version.into(), downloaded, reply);
+    replies
 }
 
 #[test]
 fn leaving_nightly_withdraws_an_open_offer() {
     let _shared = SHARED.lock();
-    for staged in [false, true] {
+    for downloaded in [false, true] {
         on(Channel::Nightly);
-        let (press, replies) = offer(NIGHTLY, staged);
+        let replies = offer(NIGHTLY, downloaded);
         *CHANNEL.lock() = Some(Channel::Stable);
         channels::leave_nightly();
         assert_eq!(*replies.borrow(), [CHOICE_SKIP], "without a press");
-        press.call((CHOICE_INSTALL,));
+        answer_offer(CHOICE_INSTALL);
         assert_eq!(*replies.borrow(), [CHOICE_SKIP], "too late");
         assert!(!FETCH.lock().downloads_refused(Channel::Stable));
     }
     // One of this channel's stays open.
-    let (press, replies) = offer("0.0.3", false);
+    let replies = offer("0.0.3", false);
     channels::leave_nightly();
     assert!(replies.borrow().is_empty());
     refresh(Refresh::reset);
-    press.call((CHOICE_INSTALL,));
+    answer_offer(CHOICE_INSTALL);
     assert_eq!(*replies.borrow(), [CHOICE_INSTALL]);
     on(Channel::Stable);
 }
@@ -439,9 +444,9 @@ fn an_offer_the_channel_refuses_by_now_starts_nothing() {
     let _shared = SHARED.lock();
     for choice in [CHOICE_INSTALL, CHOICE_DISMISS] {
         on(Channel::Nightly);
-        let (press, replies) = offer(NIGHTLY, false);
+        let replies = offer(NIGHTLY, false);
         *CHANNEL.lock() = Some(Channel::Stable);
-        press.call((choice,));
+        answer_offer(choice);
         assert_eq!(*replies.borrow(), [CHOICE_SKIP]);
         assert!(disarming() && !FETCH.lock().downloads_refused(Channel::Stable));
     }
@@ -458,19 +463,19 @@ fn a_quit_that_settles_takes_no_install() {
     refresh(|r| r.cycle_done(false));
     refresh(|r| r.feed_loaded(false));
     assert!(settled(absent, ends_nothing, asks_nothing));
-    let (press, replies) = offer("0.0.3", false);
-    press.call((CHOICE_INSTALL,));
+    let replies = offer("0.0.3", false);
+    answer_offer(CHOICE_INSTALL);
     assert!(!replies.borrow().contains(&CHOICE_INSTALL));
 
     // Nor does an offer of a refused version survive the start of one.
     decide(false);
     refresh(Refresh::reset);
     on(Channel::Nightly);
-    let (press, replies) = offer(NIGHTLY, false);
+    let replies = offer(NIGHTLY, false);
     *CHANNEL.lock() = Some(Channel::Stable);
     assert_eq!(quit(&answers), Begun::Settles);
     assert_eq!(*replies.borrow(), [CHOICE_SKIP]);
-    press.call((CHOICE_INSTALL,));
+    answer_offer(CHOICE_INSTALL);
     assert_eq!(*replies.borrow(), [CHOICE_SKIP]);
 }
 
@@ -478,8 +483,8 @@ fn a_quit_that_settles_takes_no_install() {
 fn a_quit_right_after_an_install_was_agreed_to_waits_for_its_download() {
     let _shared = SHARED.lock();
     on(Channel::Nightly);
-    let (press, replies) = offer(NIGHTLY, false);
-    press.call((CHOICE_INSTALL,));
+    let replies = offer(NIGHTLY, false);
+    answer_offer(CHOICE_INSTALL);
     assert_eq!(*replies.borrow(), [CHOICE_INSTALL]);
     // Sparkle's block that starts the download hasn't run yet.
     *CHANNEL.lock() = Some(Channel::Stable);
