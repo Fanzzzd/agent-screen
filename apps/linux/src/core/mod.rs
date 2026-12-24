@@ -423,6 +423,13 @@ impl Core {
         (seq, token)
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_waiting(&self, connection: u64, wait_id: u64) -> bool {
+        let inner = self.inner.lock();
+        let wait = inner.waits.get(&(connection, wait_id));
+        matches!(wait, Some(WaitSlot::Running(..)))
+    }
+
     pub(crate) fn cancel_wait(&self, connection: u64, wait_id: u64) -> bool {
         let mut inner = self.inner.lock();
         prune_early_cancels(&mut inner.waits);

@@ -4,11 +4,12 @@
 use parking_lot::Mutex;
 use std::collections::BTreeMap;
 use std::sync::Arc;
+use std::time::Duration;
 use tokio::sync::Semaphore;
 use zbus::zvariant::{ObjectPath, OwnedObjectPath};
 
 pub(super) const APP: &str = "/app";
-const NOWHERE: &str = "/org/a11y/atspi/null";
+pub(super) const NOWHERE: &str = "/org/a11y/atspi/null";
 const REGISTRY: (&str, &str) = ("org.a11y.atspi.Registry", "/org/a11y/atspi/accessible/root");
 
 pub(super) const FRAME: u32 = 23;
@@ -38,6 +39,17 @@ pub(super) struct World {
     /// A press arrived, and may go on.
     pub press_began: Semaphore,
     pub press_may_end: Semaphore,
+    /// What the app says once a press ran.
+    pub press_answer: Mutex<Result<bool, &'static str>>,
+    /// The calls that no longer get an answer, by D-Bus name, and the
+    /// elements that answer none.
+    pub stuck: Mutex<&'static [&'static str]>,
+    /// What `stuck` becomes once the app said how long a text is.
+    pub stuck_next: Mutex<Option<&'static [&'static str]>>,
+    /// The calls that fail, and the interface the app says it has not.
+    pub broken: Mutex<&'static [&'static str]>,
+    pub lacks: Mutex<&'static str>,
+    pub selection: Mutex<Option<(i32, i32)>>,
     /// The element whose next press waits before it hears of any action.
     pub undecided: Mutex<Option<&'static str>>,
     /// The element that no longer says where it is, and each time it was
@@ -53,6 +65,12 @@ impl World {
             pressed: Mutex::default(),
             press_began: Semaphore::new(0),
             press_may_end: Semaphore::new(0),
+            press_answer: Mutex::new(Ok(true)),
+            stuck: Mutex::default(),
+            stuck_next: Mutex::default(),
+            broken: Mutex::default(),
+            lacks: Mutex::default(),
+            selection: Mutex::default(),
             undecided: Mutex::default(),
             silent: Mutex::default(),
             asked: Semaphore::new(0),
@@ -88,8 +106,26 @@ impl Element {
         self.world.nodes.lock()[self.path].clone()
     }
 
+    /// Never returns while the app leaves `call` without an answer.
+    async fn answers(&self, call: &str) {
+        let stuck = *self.world.stuck.lock();
+        if stuck.contains(&call) || stuck.contains(&self.path) {
+            std::future::pending::<()>().await;
+        }
+    }
+
+    /// As [`Self::answers`], or fails if `call` is broken.
+    async fn works(&self, call: &str) -> zbus::fdo::Result<()> {
+        self.answers(call).await;
+        if self.world.broken.lock().contains(&call) {
+            return Err(zbus::fdo::Error::Failed(format!("{call} is broken")));
+        }
+        Ok(())
+    }
+
     fn reference(&self, path: &str) -> Ref {
-        (self.app.clone(), ObjectPath::try_from(path).unwrap().into())
+        let app = if path == NOWHERE { "" } else { &self.app };
+        (app.into(), ObjectPath::try_from(path).unwrap().into())
     }
 }
 
@@ -98,7 +134,8 @@ struct Accessible(Element);
 #[zbus::interface(name = "org.a11y.atspi.Accessible")]
 impl Accessible {
     #[zbus(property)]
-    fn name(&self) -> String {
+    async fn name(&self) -> String {
+        self.0.answers("Name").await;
         self.0.node().name
     }
 
@@ -112,18 +149,26 @@ impl Accessible {
         i32::try_from(self.0.world.children(self.0.path).len()).unwrap()
     }
 
-    fn get_children(&self) -> Vec<Ref> {
+    async fn get_children(&self) -> Vec<Ref> {
+        self.0.answers("GetChildren").await;
         let children = self.0.world.children(self.0.path);
         children.into_iter().map(|c| self.0.reference(c)).collect()
     }
 
-    fn get_role(&self) -> u32 {
+    async fn get_role(&self) -> u32 {
+        self.0.answers("GetRole").await;
         self.0.node().role
     }
 
-    #[expect(clippy::unused_self, reason = "zbus methods take self")]
-    fn get_state(&self) -> Vec<u32> {
+    async fn get_state(&self) -> Vec<u32> {
+        self.0.answers("GetState").await;
         vec![1 << 8 | 1 << 24, 0]
+    }
+
+    fn get_interfaces(&self) -> Vec<String> {
+        let mut all = vec!["org.a11y.atspi.Component", "org.a11y.atspi.Text"];
+        all.retain(|name| *name != *self.0.world.lacks.lock());
+        all.into_iter().map(Into::into).collect()
     }
 }
 
@@ -137,7 +182,13 @@ impl Component {
             self.0.world.asked.add_permits(1);
             std::future::pending::<()>().await;
         }
+        self.0.answers("GetExtents").await;
         self.0.node().extents
+    }
+
+    async fn grab_focus(&self) -> bool {
+        self.0.answers("GrabFocus").await;
+        true
     }
 }
 
@@ -157,11 +208,13 @@ impl Action {
         self.0.node().actions
     }
 
-    async fn do_action(&self, _index: i32) -> bool {
+    async fn do_action(&self, _index: i32) -> zbus::fdo::Result<bool> {
         self.0.world.press_began.add_permits(1);
         self.0.world.press_may_end.acquire().await.unwrap().forget();
         self.0.world.pressed.lock().push(self.0.path);
-        true
+        self.0.answers("DoAction").await;
+        let answer = *self.0.world.press_answer.lock();
+        answer.map_err(|why| zbus::fdo::Error::Failed(why.into()))
     }
 }
 
@@ -170,27 +223,37 @@ struct Text(Element);
 #[zbus::interface(name = "org.a11y.atspi.Text")]
 impl Text {
     #[zbus(property)]
-    fn character_count(&self) -> i32 {
-        i32::try_from(self.0.node().text.chars().count()).unwrap()
+    async fn character_count(&self) -> zbus::fdo::Result<i32> {
+        self.0.works("CharacterCount").await?;
+        if let Some(next) = self.0.world.stuck_next.lock().take() {
+            *self.0.world.stuck.lock() = next;
+        }
+        Ok(self.caret_offset())
     }
 
     #[zbus(property)]
     fn caret_offset(&self) -> i32 {
-        self.character_count()
+        i32::try_from(self.0.node().text.chars().count()).unwrap()
     }
 
-    fn get_text(&self, start: i32, end: i32) -> String {
+    async fn get_text(&self, start: i32, end: i32) -> zbus::fdo::Result<String> {
+        self.0.works("GetText").await?;
         let (start, end) = (
             usize::try_from(start).unwrap(),
             usize::try_from(end).unwrap(),
         );
         let text = self.0.node().text;
-        text.chars().take(end).skip(start).collect()
+        Ok(text.chars().take(end).skip(start).collect())
     }
 
-    #[expect(clippy::unused_self, reason = "zbus methods take self")]
-    fn get_n_selections(&self) -> i32 {
-        0
+    async fn get_n_selections(&self) -> zbus::fdo::Result<i32> {
+        self.0.works("GetNSelections").await?;
+        Ok(self.0.world.selection.lock().map_or(0, |_| 1))
+    }
+
+    async fn get_selection(&self, _index: i32) -> zbus::fdo::Result<(i32, i32)> {
+        self.0.works("GetSelection").await?;
+        Ok(self.0.world.selection.lock().unwrap_or_default())
     }
 }
 
@@ -198,10 +261,19 @@ struct EditableText(Element);
 
 #[zbus::interface(name = "org.a11y.atspi.EditableText")]
 impl EditableText {
-    fn insert_text(&self, _at: i32, text: &str, _length: i32) -> bool {
+    async fn insert_text(&self, _at: i32, text: &str, _length: i32) -> bool {
+        self.0.answers("InsertText").await;
         self.0
             .world
             .change(self.0.path, |node| node.text.push_str(text));
+        true
+    }
+
+    async fn set_text_contents(&self, text: &str) -> bool {
+        self.0.answers("SetTextContents").await;
+        self.0
+            .world
+            .change(self.0.path, |node| node.text = text.into());
         true
     }
 }
@@ -210,6 +282,8 @@ impl EditableText {
 pub(super) async fn serve(atspi_address: &str, world: &Arc<World>) -> zbus::Connection {
     let connection = zbus::connection::Builder::address(atspi_address)
         .unwrap()
+        // As the reader's own, for a test that asks over this one.
+        .method_timeout(Duration::from_millis(1500))
         .build()
         .await
         .unwrap();
@@ -228,7 +302,13 @@ pub(super) async fn serve(atspi_address: &str, world: &Arc<World>) -> zbus::Conn
         server.at(path, Text(element.clone())).await.unwrap();
         server.at(path, EditableText(element)).await.unwrap();
     }
-    let plug = (app.as_str(), ObjectPath::try_from(APP).unwrap());
+    register(&connection).await;
+    connection
+}
+
+async fn register(connection: &zbus::Connection) {
+    let app = connection.unique_name().unwrap().as_str();
+    let plug = (app, ObjectPath::try_from(APP).unwrap());
     connection
         .call_method(
             Some(REGISTRY.0),
@@ -239,5 +319,57 @@ pub(super) async fn serve(atspi_address: &str, world: &Arc<World>) -> zbus::Conn
         )
         .await
         .unwrap();
-    connection
+}
+
+/// The bus address of the app that [`hung_app`] is to play.
+const HUNG_ON: &str = "AGENT_SCREEN_TEST_HUNG_ON";
+
+/// Register an app of another process that never answers anything. It ends
+/// once the process it gives is dropped.
+pub(super) async fn hang_beside(
+    atspi_address: &str,
+    connection: &zbus::Connection,
+) -> tokio::process::Child {
+    let hung = tokio::process::Command::new(std::env::current_exe().unwrap())
+        .args(["--exact", "control::element_tests::app::hung_app"])
+        .env(HUNG_ON, atspi_address)
+        .stdout(std::process::Stdio::null())
+        .kill_on_drop(true)
+        .spawn()
+        .unwrap();
+    tokio::time::timeout(Duration::from_secs(10), async {
+        while registered(connection).await < 2 {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+    })
+    .await
+    .expect("the hung app registers");
+    hung
+}
+
+/// How many apps the registry knows.
+async fn registered(connection: &zbus::Connection) -> usize {
+    let accessible = Some("org.a11y.atspi.Accessible");
+    let reply = connection
+        .call_method(Some(REGISTRY.0), REGISTRY.1, accessible, "GetChildren", &())
+        .await
+        .unwrap();
+    reply.body().deserialize::<Vec<Ref>>().unwrap().len()
+}
+
+/// The process [`hang_beside`] starts. Its connection serves no object, so
+/// zbus leaves every call without an answer. A run of the tests skips it.
+#[tokio::test]
+async fn hung_app() {
+    let Ok(address) = std::env::var(HUNG_ON) else {
+        return;
+    };
+    let connection = zbus::connection::Builder::address(address.as_str())
+        .unwrap()
+        .build()
+        .await
+        .unwrap();
+    register(&connection).await;
+    // Longer than any test, in case its parent could not end it.
+    tokio::time::sleep(Duration::from_mins(1)).await;
 }
