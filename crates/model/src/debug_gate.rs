@@ -96,6 +96,7 @@ pub const METHODS: &[(&str, Reach)] = &[
     ("debugSnapshot", Reach::E2e),
     ("debugTransit", Reach::E2e),
     ("debugTurn", Reach::E2e),
+    ("debugViewerPick", Reach::E2e),
     ("debugViewerResize", Reach::E2e),
 ];
 

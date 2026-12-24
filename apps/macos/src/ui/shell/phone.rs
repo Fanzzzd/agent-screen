@@ -208,6 +208,7 @@ impl Shell {
             .update(cx, |viewer, _, cx| {
                 viewer.sheet = None;
                 viewer.display = None;
+                viewer.sync_sidebar(cx);
                 viewer.menu_bar = None;
                 if viewer.phone.as_ref() != Some(&id) {
                     viewer.clear_phone_notice();

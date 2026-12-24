@@ -22,6 +22,14 @@ use agent_screen_model::wallpaper::Choice;
 use gpui::Context;
 
 impl Shell {
+    pub(crate) fn sidebar_debug(&self, cx: &gpui::App) -> Option<serde_json::Value> {
+        self.viewer
+            .as_ref()?
+            .0
+            .read_with(cx, |viewer, _| viewer.sidebar_debug())
+            .ok()
+    }
+
     /// Drive the UI from the control socket in debug builds, the way a
     /// click would.
     pub(crate) fn debug_show(

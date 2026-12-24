@@ -18,6 +18,19 @@ pub(super) fn debug_viewer_resize(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Val
     .map_err(ControlError::failed)
 }
 
+pub(super) fn debug_viewer_pick(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
+    let id = crate::control::server::cast::display_id(p.require_int("displayId")?);
+    cx.update(|cx| {
+        crate::ui::shell::current()
+            .and_then(|shell| shell.upgrade())
+            .ok_or_else(|| "no shell".to_string())?
+            .read(cx)
+            .debug_viewer_pick(id, cx)
+    })
+    .map(|()| json!({ "posted": true }))
+    .map_err(ControlError::failed)
+}
+
 pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
     let (frame, image, key) = crate::mac::viewer_input::debug_layout()
         .ok_or_else(|| ControlError::not_found("the Viewer shows no display"))?;
@@ -69,10 +82,16 @@ pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Val
         ]
     });
     // The Give menu: its rows, which match the search, the selection.
-    let give_menu = cx.update(|cx| {
+    let (give_menu, sidebar) = cx.update(|cx| {
         crate::ui::shell::current()
             .and_then(|shell| shell.upgrade())
-            .map(|shell| shell.read(cx).picker_debug(cx))
+            .map(|shell| {
+                (
+                    shell.read(cx).picker_debug(cx),
+                    shell.read(cx).sidebar_debug(cx),
+                )
+            })
+            .unzip()
     });
     let (portal_active, portal_display, portal_mode, portal_surrogate) =
         crate::mac::viewer_input::portal::debug_state();
@@ -83,6 +102,7 @@ pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Val
         "takeover": state.map(|(takeover, _)| takeover),
         "ended": state.and_then(|(_, ended)| ended),
         "giveMenu": give_menu,
+        "sidebar": sidebar.flatten(),
         "portalActive": portal_active,
         "portalDisplay": portal_display,
         "portalMode": portal_mode,
