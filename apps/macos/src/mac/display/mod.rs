@@ -117,11 +117,14 @@ pub(crate) struct Serial(u32, u32);
 
 impl Serial {
     /// The serial from `first` for a display of `size`, in points, that no
-    /// display of this app holds: the one last leased at that size where
+    /// display of this app holds and no online one has, as another instance's
+    /// may: macOS refuses a second one. The one last leased at that size where
     /// it can (`SerialSizes::serial_for`). The sizes are the instance's
     /// `serials` record.
     pub(crate) fn lease(first: u32, size: (u32, u32)) -> Self {
-        let mut taken = SERIALS.lock();
+        let online = cg::online().into_iter().filter(|&d| cg::is_agent_screen(d));
+        let mut held = SERIALS.lock();
+        let taken = held.iter().copied().chain(online.map(cg::serial)).collect();
         // Only this instance writes its `serials`, so the copy in memory is
         // the record. The main thread leases, so the save never waits
         // here for the disk (`update_later`).
@@ -133,7 +136,7 @@ impl Serial {
             stored.leased(serial, size, at);
             Some(stored)
         });
-        taken.insert(serial);
+        held.insert(serial);
         Self(serial, first)
     }
 
@@ -208,8 +211,10 @@ impl VirtualDisplay {
                 ));
             }
             let number = lease.get();
-            let mut display =
-                Self::create_once(name, width, height, number).ok_or(NotMade::MacRefused)?;
+            let Some(mut display) = Self::create_once(name, width, height, number) else {
+                tracing::warn!("macOS refused {name}, serial {number}");
+                return Err(NotMade::MacRefused);
+            };
             display.serial = Some(lease);
             let display_id = display.id;
             // Claim it before any provider wait, then recover a display that
