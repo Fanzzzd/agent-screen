@@ -1,5 +1,5 @@
 use super::*;
-use crate::transit::{Front, Source};
+use crate::transit::{Front, InTransit, Source};
 use crate::window_turn::Intent;
 
 fn home() -> Home {
@@ -223,4 +223,47 @@ fn rechecks_ownership_turns_and_slot_after_the_probe() {
         assert_eq!(d.recorded_serials(), before);
         assert_eq!(d.transit.count(), 0);
     }
+}
+
+#[test]
+fn an_update_keeps_the_windows_in_transit_and_their_homes() {
+    let mut d = returning();
+    d.transit.arrive(
+        9,
+        InTransit {
+            target: users(70),
+            home: Some(home()),
+            from_label: "Claude Code · Build".into(),
+            since_ms: 42,
+        },
+    );
+    d.add(9, "Transit".into(), DEFAULT_SIZE, None, ());
+    let text = serde_json::to_string(&d.kept()).unwrap();
+    let next = |gone| {
+        let mut next = Displays::<()>::default();
+        next.transit.enabled = true;
+        next.restore(
+            serde_json::from_str(&text).unwrap(),
+            |id| (Some(id) != gone).then_some(()),
+            1_000,
+        );
+        next
+    };
+
+    let kept = next(None);
+    assert_eq!(kept.transit.display, Some(9));
+    let waiting: Vec<_> = kept.transit.windows().cloned().collect();
+    assert_eq!(
+        waiting,
+        [InTransit {
+            target: users(70),
+            home: Some(home()),
+            from_label: "Claude Code · Build".into(),
+            since_ms: 1_000,
+        }]
+    );
+    assert!(kept.transit.busy());
+
+    let lost = next(Some(9));
+    assert!(lost.transit.vacant());
 }

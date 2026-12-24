@@ -28,7 +28,7 @@ static SHARED: Mutex<()> = Mutex::new(());
 /// `accepted` end, for whom the feed is being read.
 fn reading_the_feed_for(accepted: Agents) -> u64 {
     *CHANNEL.lock() = Some(Channel::Stable);
-    set_agents_using(accepted.clone());
+    set_agents_lose(accepted.clone());
     debug_ready("0.0.2".into());
     let turn = next_turn();
     PEEK.set(Some((turn, By::User { agents: accepted })));
@@ -47,7 +47,7 @@ fn a_display_opened_while_the_feed_is_read_stops_the_restart() {
     // One more, and one for one: the user agreed to end neither.
     for now in [agents([1, 2]), agents([2])] {
         let turn = reading_the_feed_for(agents([1]));
-        set_agents_using(now);
+        set_agents_lose(now);
         peeked(turn, Channel::Stable, None);
         assert_eq!(debug_installs(), installs);
         assert_eq!(pending().as_deref(), Some("0.0.2"), "it goes on waiting");

@@ -25,6 +25,25 @@ pub(crate) fn filler_ids() -> Vec<u32> {
     FILLERS.lock().iter().map(|d| d.id).collect()
 }
 
+/// The fillers, each with its serial and the first of its range.
+pub(crate) fn fillers() -> Vec<(u32, (u32, u32))> {
+    let fillers = FILLERS.lock();
+    fillers
+        .iter()
+        .filter_map(|d| Some((d.id, d.lease()?)))
+        .collect()
+}
+
+/// They went, whatever the old side says.
+pub(crate) fn drop_fillers() {
+    let gone = std::mem::take(&mut *FILLERS.lock());
+    drop(gone);
+}
+
+pub(crate) fn add_filler(display: VirtualDisplay) {
+    FILLERS.lock().push(display);
+}
+
 /// Whether `id` shares its unit number with a display of Agent Screen's,
 /// any instance's. Capture refuses both of a pair, so a filler like that
 /// would leave a display in use with no picture for as long as it stays.

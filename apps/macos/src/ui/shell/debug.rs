@@ -724,7 +724,7 @@ impl Shell {
                 }
                 self.stage = (id != 0).then_some(id);
                 let uses = self.display_uses(cx);
-                update::set_agents_using(agent_screen_model::update::agents_using(&uses));
+                update::set_agents_lose(agent_screen_model::update::agents_lose(&uses));
             }
             "select" => self.select(id, cx),
             "quit" => self.quit(cx),

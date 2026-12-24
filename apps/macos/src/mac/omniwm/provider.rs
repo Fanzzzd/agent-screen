@@ -51,6 +51,16 @@ impl ClaimProvider for OmniWMClaims {
         super::publisher().withdraw();
     }
 
+    fn hand_over(&self, _claims: &Claims, holder: u32) -> Vec<String> {
+        super::publisher().hand_over(holder)
+    }
+
+    fn take_back(&self, handed: &[String]) {
+        for producer in handed {
+            super::fs::remove_claim_file(&super::root(), producer);
+        }
+    }
+
     fn close(&self, deadline: Instant) {
         super::publisher().close(deadline);
     }

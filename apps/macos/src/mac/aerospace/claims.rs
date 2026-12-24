@@ -15,10 +15,14 @@ pub(crate) static PROVIDER: AeroSpaceClaims = AeroSpaceClaims;
 static GATE: Gate = Gate::new();
 
 fn path() -> PathBuf {
+    path_of(std::process::id())
+}
+
+fn path_of(pid: u32) -> PathBuf {
     dirs::data_dir()
         .unwrap_or_default()
         .join("AeroSpace/claims")
-        .join(format!("{}.json", std::process::id()))
+        .join(format!("{pid}.json"))
 }
 
 fn disabled() -> bool {
@@ -41,6 +45,22 @@ impl ClaimProvider for AeroSpaceClaims {
 
     fn withdraw_all(&self) {
         remove_or_warn(&path());
+    }
+
+    fn hand_over(&self, claims: &Claims, holder: u32) -> Vec<String> {
+        match Self::publish_at(claims, &path_of(holder), &GATE, disabled()) {
+            Ok(()) => vec![holder.to_string()],
+            Err(error) => {
+                tracing::warn!("claims: could not hand over: {error}");
+                Vec::new()
+            }
+        }
+    }
+
+    fn take_back(&self, handed: &[String]) {
+        for pid in handed.iter().filter_map(|pid| pid.parse().ok()) {
+            remove_or_warn(&path_of(pid));
+        }
     }
 
     fn close(&self, deadline: Instant) {

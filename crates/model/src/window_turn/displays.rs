@@ -4,9 +4,10 @@ use super::{
     peer,
 };
 use crate::held::Transfer;
-use crate::model::{Displays, Disposition, WindowTarget};
+use crate::model::{Display, Displays, Disposition, WindowTarget};
 #[cfg(not(test))]
 use crate::prelude::*;
+use alloc::collections::BTreeMap;
 
 impl<H> Displays<H> {
     /// Display `id`'s label for `peer` and `from`.
@@ -61,7 +62,7 @@ impl<H> Displays<H> {
         let d = self.get(id);
         Holder {
             takeover: d.is_some_and(|d| d.takeover),
-            grace: d.is_some_and(|d| d.disconnected_at_ms.is_some()),
+            grace: d.is_some_and(|d| d.grace_since_ms().is_some()),
         }
     }
 
@@ -85,7 +86,7 @@ impl<H> Displays<H> {
     /// (`expect_seconds <= 30`) unless the earliest waiter has already waited
     /// past [`SHORT_VISIT_STARVATION_MS`] (#412).
     fn pick_waiter(&self, slot: &Slot, now_ms: u64) -> Option<DisplayId> {
-        let live = |id: DisplayId| self.get(id).is_some_and(crate::model::Display::is_live);
+        let live = |id: DisplayId| self.get(id).is_some_and(Display::is_live);
         let eligible: Vec<&Waiter> = slot
             .waiters
             .iter()
@@ -108,7 +109,7 @@ impl<H> Displays<H> {
     /// in-flight waiters (matching [`Self::pick_waiter`]) and falls back to
     /// queued live waiters when none is currently in flight.
     pub fn next_waiter<'a>(&self, slot: &'a Slot, now_ms: u64) -> Option<&'a Waiter> {
-        let live = |id: DisplayId| self.get(id).is_some_and(crate::model::Display::is_live);
+        let live = |id: DisplayId| self.get(id).is_some_and(Display::is_live);
         let in_flight: Vec<&'a Waiter> = slot
             .waiters
             .iter()
@@ -128,7 +129,7 @@ impl<H> Displays<H> {
     /// The first live waiter with a call in flight, and the live session
     /// the window goes back to.
     fn turn_parties(&self, slot: &Slot, now_ms: u64) -> (Option<DisplayId>, Option<DisplayId>) {
-        let live = |id: DisplayId| self.get(id).is_some_and(crate::model::Display::is_live);
+        let live = |id: DisplayId| self.get(id).is_some_and(Display::is_live);
         let first = self.pick_waiter(slot, now_ms);
         let from = slot.away.as_ref().map(|a| a.from).filter(|&f| live(f));
         (first, from)
@@ -160,10 +161,7 @@ impl<H> Displays<H> {
         if slot.moving {
             return Next::Stay;
         }
-        if !self
-            .get(slot.holder)
-            .is_some_and(crate::model::Display::is_live)
-        {
+        if !self.get(slot.holder).is_some_and(Display::is_live) {
             return self.turn_on_end(window, slot, now_ms);
         }
         let (first, from) = self.turn_parties(slot, now_ms);
@@ -418,6 +416,35 @@ impl<H> Displays<H> {
                 purpose: s.purpose.clone(),
             })
             .collect()
+    }
+
+    /// The turns `kept` has, on displays that stayed through a restart with
+    /// their windows. A visit goes back to the very display it came from, or
+    /// stays when that one is gone. As in rule 21, the holder counts as
+    /// having just used the window.
+    pub(crate) fn turn_resume(&mut self, kept: BTreeMap<WindowId, Slot>, now_ms: u64) {
+        for (window, slot) in kept {
+            if !self.get(slot.holder).is_some_and(Display::is_live) {
+                continue;
+            }
+            self.turns.next_slot_id += 1;
+            let usage = self.turns.usage.entry((slot.holder, window)).or_default();
+            usage.last_touch_ms = Some(now_ms);
+            usage.last_input_ms = Some(now_ms);
+            let away = slot
+                .away
+                .filter(|a| self.get(a.from).is_some_and(Display::is_live))
+                .map(|a| Away {
+                    since_ms: now_ms,
+                    ..a
+                });
+            let slot = Slot {
+                slot_id: self.turns.next_slot_id,
+                away,
+                ..slot
+            };
+            self.turns.slots.insert(window, slot);
+        }
     }
 
     /// Rule 21: session `key`'s saved turns back after a restart. Each

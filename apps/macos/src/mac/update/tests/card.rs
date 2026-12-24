@@ -56,11 +56,11 @@ fn a_restart_that_agents_hold_up_takes_its_card_back() {
     let _shared = SHARED.lock();
     let turn = reading_the_feed_for(agents([1]));
     follow::change(|follow| follow.restarts("0.0.2".into()));
-    set_agents_using(agents([1, 2]));
+    set_agents_lose(agents([1, 2]));
     peeked(turn, Channel::Stable, None);
     assert_eq!(stage(), None, "the ready card warns");
     PENDING.set(None);
-    set_agents_using(agents([]));
+    set_agents_lose(agents([]));
 }
 
 #[test]

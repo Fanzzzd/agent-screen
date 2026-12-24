@@ -60,6 +60,7 @@ impl<H> Displays<H> {
             purpose: None,
             expect_secs: None,
             disconnected_at_ms: None,
+            awaits_client: false,
             ended: None,
             records: BTreeMap::new(),
             started: BTreeSet::new(),
@@ -110,6 +111,7 @@ impl<H> Displays<H> {
             purpose: None,
             expect_secs: None,
             disconnected_at_ms: None,
+            awaits_client: false,
             ended: None,
             records: BTreeMap::new(),
             started: BTreeSet::new(),
@@ -374,9 +376,13 @@ impl<H> Displays<H> {
         use crate::session::{HolderStatus, Liveness};
         let d = self.get(id).filter(|d| d.is_live())?;
         let owner = d.owner.as_ref()?;
-        let liveness = if let Some(at) = d.disconnected_at_ms {
+        let liveness = if let Some(at) = d.grace_since_ms() {
             Liveness::Disconnected {
                 disconnected_secs: now_ms.saturating_sub(at) / 1000,
+            }
+        } else if let Some(at) = d.disconnected_at_ms {
+            Liveness::Idle {
+                idle_secs: now_ms.saturating_sub(at) / 1000,
             }
         } else if let Some(s) = self.sessions.get(&owner.session_key) {
             if s.in_flight > 0 {
@@ -477,6 +483,7 @@ impl<H> Displays<H> {
             {
                 owner.connection = connection;
                 d.disconnected_at_ms = None;
+                d.awaits_client = false;
                 rebound.push(d.id);
             }
         }
@@ -497,7 +504,7 @@ impl<H> Displays<H> {
             .iter()
             .filter(|d| {
                 d.is_live()
-                    && d.disconnected_at_ms
+                    && d.grace_since_ms()
                         .is_some_and(|at| now_ms.saturating_sub(at) >= grace_ms)
             })
             .map(|d| d.id)

@@ -430,7 +430,11 @@ impl Shell {
             .iter()
             .filter(|d| Some(d.id) != stage)
             .map(|d| agent_screen_model::update::DisplayUse {
-                agent: d.is_live().then_some(Agent::Display(d.lifetime)),
+                agent: d.is_live().then_some(if d.is_virtual() {
+                    Agent::Display(d.lifetime)
+                } else {
+                    Agent::Screen(d.lifetime)
+                }),
                 user_made: d.owner.is_none() && !d.is_ended(),
                 viewed: viewing == Some(d.id),
                 review: d.is_ended(),

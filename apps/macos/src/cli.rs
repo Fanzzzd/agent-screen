@@ -39,6 +39,9 @@ enum Command {
         #[command(subcommand)]
         command: PermissionsCommand,
     },
+    /// Own the virtual displays for a running app (`mac::display::holder`)
+    #[command(hide = true)]
+    HoldDisplays,
     /// Inspect saved local state
     State {
         #[command(subcommand)]
@@ -250,6 +253,7 @@ pub(crate) fn run() -> Launch {
         }
     };
     match parsed.command {
+        Some(Command::HoldDisplays) => Launch::Exit(mac::display::holder::serve()),
         Some(Command::Diagnostics { json }) => {
             match agent_screen_mcp::diagnostics::run_cli(json, env!("CARGO_PKG_VERSION")) {
                 Ok(report) => Launch::Exit(cli_out!("{report}").map_or_else(|c| c, |()| 0)),

@@ -12,10 +12,12 @@ pub struct Identity {
     pub executable: String,
 }
 
-/// The identity of the process that has `pid` now; `None` when none runs
-/// or macOS won't say.
+/// Microseconds since 1970 when the process that has `pid` now started;
+/// `None` when none runs. Unlike `identity`, it still answers once the
+/// process's executable is replaced or gone, which macOS then has no path
+/// for: an app update does that to the app's own MCP processes.
 #[cfg(target_os = "macos")]
-pub fn identity(pid: i64) -> Option<Identity> {
+pub fn start_us(pid: i64) -> Option<u64> {
     let pid = i32::try_from(pid).ok().filter(|p| *p > 0)?;
     // SAFETY: proc_bsdinfo is plain C data, for which all-zero bytes are a valid value.
     let mut info: libc::proc_bsdinfo = unsafe { std::mem::zeroed() };
@@ -23,16 +25,22 @@ pub fn identity(pid: i64) -> Option<Identity> {
     // SAFETY: proc_pidinfo writes at most `size` bytes into `info`, which is exactly `size` bytes long, and the pointer stays valid for the call.
     let read =
         unsafe { libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size) };
-    if read != size {
-        return None;
-    }
+    (read == size).then(|| info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec)
+}
+
+/// The identity of the process that has `pid` now; `None` when none runs
+/// or macOS won't say.
+#[cfg(target_os = "macos")]
+pub fn identity(pid: i64) -> Option<Identity> {
+    let start_us = start_us(pid)?;
+    let pid = i32::try_from(pid).ok()?;
     let mut path = vec![0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
     let capacity = u32::try_from(path.len()).ok()?;
     // SAFETY: proc_pidpath writes at most `capacity` bytes into `path`, which holds that many, and the pointer stays valid for the call.
     let length = unsafe { libc::proc_pidpath(pid, path.as_mut_ptr().cast(), capacity) };
     let length = usize::try_from(length).ok().filter(|n| *n > 0)?;
     Some(Identity {
-        start_us: info.pbi_start_tvsec * 1_000_000 + info.pbi_start_tvusec,
+        start_us,
         executable: String::from_utf8_lossy(&path[..length]).into_owned(),
     })
 }

@@ -64,7 +64,7 @@ const DISARM_RETRY: Duration = Duration::from_millis(300);
 
 /// The displays agents use now, kept current by the Shell on every change
 /// of the model, for Sparkle's callbacks.
-static AGENTS_USING: Mutex<Agents> = Mutex::new(Agents::new());
+static AGENTS_LOSE: Mutex<Agents> = Mutex::new(Agents::new());
 
 /// Installs a script's made-up update ran instead of restarting.
 static DEBUG_INSTALLS: AtomicUsize = AtomicUsize::new(0);
@@ -89,6 +89,8 @@ thread_local! {
     static NEXT_CHECK: Cell<u64> = const { Cell::new(0) };
     /// The channel Sparkle last asked the feed of.
     static CHECKED: Cell<Channel> = const { Cell::new(Channel::Stable) };
+    /// Sparkle installs and opens the new version once this app quits.
+    static RELAUNCHES: Cell<bool> = const { Cell::new(false) };
 }
 
 define_class!(
@@ -133,6 +135,12 @@ define_class!(
         #[unsafe(method(updaterShouldRelaunchApplication:))]
         fn should_relaunch(&self, _updater: &AnyObject) -> Bool {
             Bool::new(!disarming() && !quitting())
+        }
+
+        /// Sparkle asks this app to quit next, and opens the new version.
+        #[unsafe(method(updaterWillRelaunchApplication:))]
+        fn will_relaunch(&self, _updater: &AnyObject) {
+            RELAUNCHES.set(true);
         }
 
         /// Reject a Nightly update before downloading if the user switched
@@ -241,6 +249,7 @@ define_class!(
             _error: Option<&NSError>,
         ) {
             FETCH.lock().session_over();
+            RELAUNCHES.set(false);
             user_driver::forget_offer();
             // The channel changed during the check, so the new one's is due.
             if CHECKED.get() != channel() {
@@ -279,7 +288,7 @@ define_class!(
                 );
                 return Bool::YES;
             }
-            if !refresh(|r| r.warns(&AGENTS_USING.lock())) {
+            if !refresh(|r| r.warns(&AGENTS_LOSE.lock())) {
                 return Bool::NO;
             }
             refresh(Refresh::reset);
@@ -294,6 +303,12 @@ define_class!(
         }
     }
 );
+
+/// Whether the quit under way is an update's, with the new version opening
+/// right after it.
+pub(crate) fn relaunches() -> bool {
+    RELAUNCHES.get()
+}
 
 /// NO to a question Sparkle takes `error` with.
 fn refuse(error: *mut *mut NSError, why: &str) -> Bool {
@@ -714,8 +729,10 @@ fn macos_version() -> (u32, u32, u32) {
     )
 }
 
-/// Install the waiting update and restart Agent Screen. Ends every Agent
-/// Display, so agents' displays that `by` didn't agree to end stop it here:
+/// Install the waiting update and restart Agent Screen. Agent Displays stay,
+/// and agents lose a phone or one of the user's screens they use: those `by`
+/// didn't agree to disconnect stop it here, as an agent's display stops an
+/// automatic install.
 /// Sparkle asks `postpone_relaunch` once per update, and not again when the
 /// block it was given then runs.
 fn install(by: By) {
@@ -733,7 +750,7 @@ fn install(by: By) {
             follow::change(Follow::ends);
             return;
         }
-        let agents = agents_using();
+        let agents = agents_lose();
         let watch = by == By::Watch;
         if !refresh(|r| r.install(by, &agents)) {
             tracing::info!("update: {version} waits, agents use {agents:?} by now");
@@ -749,8 +766,8 @@ fn install(by: By) {
     }
 }
 
-pub(crate) fn set_agents_using(agents: Agents) {
-    let mut using = AGENTS_USING.lock();
+pub(crate) fn set_agents_lose(agents: Agents) {
+    let mut using = AGENTS_LOSE.lock();
     if *using != agents {
         tracing::debug!("update: agents use {agents:?}");
         *using = agents;
@@ -758,8 +775,8 @@ pub(crate) fn set_agents_using(agents: Agents) {
 }
 
 /// What Sparkle's delegate reads before a relaunch, also for scripts.
-pub(crate) fn agents_using() -> Agents {
-    AGENTS_USING.lock().clone()
+pub(crate) fn agents_lose() -> Agents {
+    AGENTS_LOSE.lock().clone()
 }
 
 /// The last version the Update card told the user about, in the

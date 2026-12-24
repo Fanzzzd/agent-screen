@@ -90,6 +90,10 @@ pub(crate) fn is_agents(pid: i32) -> bool {
     agents().contains_key(&pid)
 }
 
+pub(super) fn profile_of(pid: i32) -> Option<String> {
+    agents().get(&pid).map(|(_, argument)| argument.clone())
+}
+
 /// Whether any agents' browser instance Agent Screen started may run.
 pub(crate) fn any_agents() -> bool {
     !agents().is_empty()
@@ -132,6 +136,15 @@ pub(crate) fn quit_agents(pid: i32) -> bool {
 fn kill_failed(pid: i32, signal: libc::c_int) -> bool {
     // SAFETY: `kill` takes a pid and a signal number by value and touches no memory of ours.
     unsafe { libc::kill(pid, signal) != 0 }
+}
+
+/// End the agents' browser instance `pid` at once: it answers nothing, and
+/// left running it would hold the agents' profile.
+pub(super) fn kill(pid: i32) {
+    if still_agents(pid) {
+        kill_failed(pid, libc::SIGKILL);
+        agents().remove(&pid);
+    }
 }
 
 fn quit_now(pid: i32) -> bool {

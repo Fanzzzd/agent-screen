@@ -41,7 +41,7 @@ pub struct Look {
 
 /// One saved turn: the holder, the window, its state and the session key
 /// of the session it goes back to, for the ledger.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Debug, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 pub struct Saved {
     pub holder: DisplayId,
     pub window: WindowId,

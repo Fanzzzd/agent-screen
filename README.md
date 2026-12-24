@@ -90,7 +90,7 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 ## Install
 
-1. **Install.** Requires macOS 15 or later. You can use the Homebrew commands above (`brew trust` authorizes third-party taps), or you can [download the notarized DMG](https://agentscreen.app/download) into `/Applications`. Sparkle updates the app by itself when the app is idle, straight to the newest version. If you choose **Nightly** in Settings (Updates), the app gets each build of `main` a few hours after it changes, the builds releases are promoted from; choose **Stable** there to go back at the next release.
+1. **Install.** Requires macOS 15 or later. You can use the Homebrew commands above (`brew trust` authorizes third-party taps), or you can [download the notarized DMG](https://agentscreen.app/download) into `/Applications`. Sparkle updates the app by itself when the app is idle, straight to the newest version. Restart to Update works at any time: Agent Displays and their windows stay as they are, and agents go on with them. If you choose **Nightly** in Settings (Updates), the app gets each build of `main` a few hours after it changes, the builds releases are promoted from; choose **Stable** there to go back at the next release.
 
 2. **Grant permissions.** Open Agent Screen and allow **Accessibility** and **Screen & System Audio Recording**. macOS may separately ask about direct screen and audio access when capture starts. Agent Screen selects the Agent Display automatically, without the system window picker. Review that prompt yourself. If both permissions are on, leave them on.
 

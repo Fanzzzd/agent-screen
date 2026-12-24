@@ -30,17 +30,20 @@
 //! - `nightly`: leaving Nightly cancels a downloaded nightly and gets the
 //!   release below it, which a quit installs. Shows the Update card once.
 //! - `late`: a quit ends the download of a nightly the user left.
-//! - `agents`: Restart Anyway with an agent's display up restarts on that
-//!   press. 2 displays, one a stage for the card.
+//! - `displays`: an agent's display, its window and its session go on
+//!   through the update (`selfupdate/displays.rs`). 1 display.
 //! - `asked`, `joined`, `cancelled`: the Update card follows an update the
 //!   user asks for (`selfupdate/asked.rs`).
 //!
 //! All but `idle` play the user through `debugShow`, which only a debug
 //! build answers: the `e2e` instance, from a debug bundle with Sparkle put
-//! in. Their updates are stand-ins that do nothing when Sparkle opens them.
+//! in. But for `displays`, their updates are stand-ins that do nothing when
+//! Sparkle opens them.
 
 #[path = "selfupdate/asked.rs"]
 mod asked;
+#[path = "selfupdate/displays.rs"]
+mod displays;
 #[path = "selfupdate/server.rs"]
 mod server;
 
@@ -52,9 +55,8 @@ use std::time::{Duration, Instant};
 use agent_screen_model::update::Channel;
 use agent_screen_store::records::UpdateTold;
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, bundle_debug, check, debug_app, e2e_println, json,
-    open_stage, out, put_back_record, root, run_e2e_only, sh, sh_lenient, skip, sleep_ms,
-    socket_of, swap_record,
+    Control, Value, allow_on_your_screen, bundle_debug, check, debug_app, e2e_println, json, out,
+    put_back_record, root, run_e2e_only, sh, sh_lenient, skip, sleep_ms, socket_of, swap_record,
 };
 use anyhow::{Context, Result, bail};
 use server::Server;
@@ -75,7 +77,7 @@ const CASES: &[Case] = &[
     ("stuck", stuck),
     ("nightly", nightly),
     ("late", late),
-    ("agents", agents),
+    ("displays", displays::displays),
     ("asked", asked::asked),
     ("joined", asked::joined),
     ("cancelled", asked::cancelled),
@@ -403,7 +405,7 @@ struct Debug<'a> {
     app: PathBuf,
     child: Child,
     control: Control,
-    stand_in: PathBuf,
+    payload: PathBuf,
     _channel: Saved<Channel>,
     _told: Saved<UpdateTold>,
 }
@@ -436,12 +438,23 @@ impl<'a> Debug<'a> {
         watch: &str,
     ) -> Result<Self> {
         bundle_debug()?;
-        let stand_in = bench.stand_in()?;
+        Self::launch_to(bench, name, channel, versions, watch, bench.stand_in()?)
+    }
+
+    /// As `launch`, with `payload` as each version instead of the stand-in.
+    fn launch_to(
+        bench: &'a Bench,
+        name: &str,
+        channel: Channel,
+        versions: &[&str],
+        watch: &str,
+        payload: PathBuf,
+    ) -> Result<Self> {
         for version in versions {
-            bench.item(version, &stand_in)?;
+            bench.item(version, &payload)?;
         }
         let staged = *versions.first().context("a version to download")?;
-        bench.publish(staged, &stand_in)?;
+        bench.publish(staged, &payload)?;
         let app = bench.old(name, &debug_app())?;
         let channel = Saved::swap(&channel)?;
         // Told already, so the Update card stays away.
@@ -452,14 +465,14 @@ impl<'a> Debug<'a> {
             app,
             child,
             control,
-            stand_in,
+            payload,
             _channel: channel,
             _told: told,
         })
     }
 
     fn publish(&self, version: &str) -> Result<()> {
-        self.bench.publish(version, &self.stand_in)
+        self.bench.publish(version, &self.payload)
     }
 
     /// Wait up to 30 s for a download to begin.
@@ -774,26 +787,5 @@ fn late(bench: &Bench) -> Result<()> {
         took.is_some_and(|t| t.as_secs() < 3) && log.contains("ending a download"),
         format!("{took:?}\n{log}"),
     );
-    Ok(())
-}
-
-fn agents(bench: &Bench) -> Result<()> {
-    let server = bench.serve()?;
-    let app = Debug::start(bench, "agents", Channel::Stable, &["0.0.2"])?;
-    open_stage(&app.control)?;
-    app.control.call(
-        "createDisplay",
-        json!({ "sessionKey": "selfupdate", "title": "Update", "width": 1024, "height": 640 }),
-    )?;
-    drop(server);
-    app.show("update-menu-restart")?;
-    let state = wait_state(&app.control, |s| s["card"]["warned"] == true);
-    check(
-        "Restart to Update warns of the agent's display and installs nothing",
-        state["card"]["warned"] == true && state["pending"] == "0.0.2",
-        state.to_string(),
-    );
-    app.press_restart("update-card-restart")?;
-    app.installs("Restart Anyway restarts on the first press", "0.0.2");
     Ok(())
 }
