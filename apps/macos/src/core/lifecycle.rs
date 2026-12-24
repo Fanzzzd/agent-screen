@@ -111,7 +111,8 @@ impl Core {
         self.last_used = Some(Instant::now());
         // Its record is new and has all 39 names.
         self.reclaim_soon(cx);
-        self.settled_in(id, None, cx);
+        self.open_preview(id, None);
+        self.settled_in(id, cx);
         Some(id)
     }
 

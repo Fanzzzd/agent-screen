@@ -243,10 +243,8 @@ impl<N> Resumed<N> {
     pub(in crate::mac::display) fn held(&mut self, id: u32) -> Option<Held> {
         let at = self.displays.iter().position(|&d| d == id)?;
         self.displays.swap_remove(at);
-        LINKS.lock().is_current(self.epoch).then_some(Held {
-            id,
-            epoch: self.epoch,
-        })
+        let epoch = self.epoch;
+        LINKS.lock().is_current(epoch).then(|| Held { id, epoch })
     }
 }
 
@@ -317,5 +315,20 @@ mod tests {
         assert!(links.ask(&Ask::Release { id: 40 }).is_err());
         links.clear();
         assert!(links.current.is_none());
+    }
+
+    #[test]
+    fn a_display_whose_holder_went_before_it_was_resumed_blocks_nothing() {
+        let (done, finished) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let mut resumed = Resumed {
+                note: (),
+                fds: Vec::new(),
+                displays: vec![7],
+                epoch: u64::MAX,
+            };
+            done.send(resumed.held(7).is_none()).ok();
+        });
+        assert_eq!(finished.recv_timeout(Duration::from_secs(5)), Ok(true));
     }
 }

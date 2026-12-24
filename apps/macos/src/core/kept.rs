@@ -181,8 +181,11 @@ impl Core {
             .map(|d| (d.id, d.is_live().then(|| d.started.clone())))
             .collect();
         for (id, started) in restored {
-            let preview = previews.remove(&id).flatten();
-            self.settled_in(id, preview.as_deref(), cx);
+            // A preview the user stopped stays stopped.
+            if let Some(token) = previews.remove(&id).flatten() {
+                self.open_preview(id, Some(&token));
+            }
+            self.settled_in(id, cx);
             let running = started
                 .into_iter()
                 .flatten()
@@ -193,19 +196,18 @@ impl Core {
         self.hold_modes(cx);
     }
 
-    /// What follows a display's place in the model, new or kept: its
-    /// preview, at its old link when it has one, its label and the place it
-    /// is parked at.
-    pub(super) fn settled_in(
-        &mut self,
-        id: DisplayId,
-        preview: Option<&str>,
-        cx: &mut Context<Self>,
-    ) {
+    /// Share a display's preview, at the link of `token` from the last run
+    /// or at a new one.
+    pub(super) fn open_preview(&self, id: DisplayId, token: Option<&str>) {
         if let Some(display) = self.displays.get(id) {
             let size = (display.width, display.height);
-            let _ = crate::web::register_display(id, display.label(), size, preview);
+            let _ = crate::web::register_display(id, display.label(), size, token);
         }
+    }
+
+    /// What follows a display's place in the model, new or kept: its label
+    /// and the place it is parked at.
+    pub(super) fn settled_in(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         label_soon(id, cx);
         self.tucked.insert(id);
         self.repark_state
