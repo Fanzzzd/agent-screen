@@ -14,8 +14,8 @@ pub(super) static FILLERS: parking_lot::Mutex<Vec<VirtualDisplay>> =
 pub(super) const MAX_FILLERS: usize = 2;
 
 /// Whether `id` is one of this instance's displays, Spares included: an
-/// Agent Screen display whose serial this app holds. Serial ranges differ
-/// per instance.
+/// Agent Screen display whose serial this app holds. `Serial::lease` skips
+/// the serials of other instances' displays.
 pub(crate) fn is_ours(id: u32) -> bool {
     cg::is_agent_screen(id) && SERIALS.lock().contains(&cg::serial(id))
 }
