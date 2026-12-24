@@ -593,26 +593,42 @@ pub(crate) struct KeptPipe {
     agents: Option<String>,
 }
 
-/// The two ends of a pipe, in the order `resume` takes them. None when a
-/// write on it is stuck past `until`: the app reads no more, and half a
-/// message is in the pipe.
-pub(super) fn ends(writer: &Mutex<File>, reader: &File, until: Instant) -> Option<[OwnedFd; 2]> {
-    let writer = writer.try_lock_until(until)?.try_clone().ok()?;
-    Some([writer.into(), reader.try_clone().ok()?.into()])
+/// The two ends of each pipe, in the order `resume` takes them. None for
+/// one with a write stuck for all of `wait`: its app reads no more, and half
+/// a message is in it. They wait side by side, so one holds up no other.
+pub(super) fn ends(pipes: &[(&Mutex<File>, &File)], wait: Duration) -> Vec<Option<[OwnedFd; 2]>> {
+    let ends = |writer: &Mutex<File>, reader: &File| {
+        let writer = writer.try_lock_for(wait)?.try_clone().ok()?;
+        Some([writer.into(), reader.try_clone().ok()?.into()])
+    };
+    std::thread::scope(|scope| {
+        #[expect(
+            clippy::needless_collect,
+            reason = "each thread starts before the first is waited for"
+        )]
+        let waits: Vec<_> = pipes
+            .iter()
+            .map(|&(writer, reader)| scope.spawn(move || ends(writer, reader)))
+            .collect();
+        waits.into_iter().map(|w| w.join().ok().flatten()).collect()
+    })
 }
 
-/// Every live pipe, with its ends. Blocking, for `wait` at most.
-pub(crate) fn pipes(wait: Duration) -> Vec<(KeptPipe, [OwnedFd; 2])> {
-    let until = Instant::now() + wait;
+/// Every live pipe, with its ends, for the next run. An agents' browser
+/// whose pipe is stuck ends here. Blocking, for about `wait` at most.
+pub(crate) fn hand_over(wait: Duration) -> Vec<(KeptPipe, [OwnedFd; 2])> {
     let live: Vec<_> = channels()
         .values()
         .filter(|c| *c.state.lock() != State::Dead)
         .cloned()
         .collect();
+    let pipes: Vec<_> = live.iter().map(|c| (&c.writer, &c.reader)).collect();
     live.iter()
-        .filter_map(|c| {
-            let Some(ends) = ends(&c.writer, &c.reader, until) else {
+        .zip(ends(&pipes, wait))
+        .filter_map(|(c, ends)| {
+            let Some(ends) = ends else {
                 tracing::warn!("devtools: pid {}'s pipe is stuck and stays behind", c.pid);
+                super::agents::kill(c.pid);
                 return None;
             };
             let pipe = KeptPipe {

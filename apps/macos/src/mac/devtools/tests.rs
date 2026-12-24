@@ -305,24 +305,46 @@ mod pipe_tests {
     use super::super::channel::ends;
     use parking_lot::Mutex;
     use std::fs::File;
-    use std::io::{Read as _, Write as _};
+    use std::io::{PipeReader, Read as _, Write as _};
     use std::os::fd::OwnedFd;
-    use std::time::{Duration, Instant};
+    use std::time::Duration;
+
+    fn pipe() -> (PipeReader, Mutex<File>, File) {
+        let (far, writer) = std::io::pipe().unwrap();
+        let reader = far.try_clone().unwrap();
+        (
+            far,
+            Mutex::new(OwnedFd::from(writer).into()),
+            OwnedFd::from(reader).into(),
+        )
+    }
 
     #[test]
-    fn a_pipe_the_browser_stopped_reading_holds_up_no_restart() {
+    fn a_browser_that_stopped_reading_holds_up_neither_the_restart_nor_the_others() {
         const MORE_THAN_A_PIPE_HOLDS: usize = 1 << 20;
-        let (mut far, writer) = std::io::pipe().unwrap();
-        let writer = Mutex::new(File::from(OwnedFd::from(writer)));
-        let reader = File::from(OwnedFd::from(far.try_clone().unwrap()));
+        let (mut far, stuck, stuck_reader) = pipe();
+        let (_far, healthy, healthy_reader) = pipe();
+        let pipes = [(&stuck, &stuck_reader), (&healthy, &healthy_reader)];
+        let kept = |wait| {
+            ends(&pipes, wait)
+                .iter()
+                .map(Option::is_some)
+                .collect::<Vec<_>>()
+        };
         std::thread::scope(|scope| {
-            let writes = scope.spawn(|| writer.lock().write_all(&vec![1; MORE_THAN_A_PIPE_HOLDS]));
+            let writes = scope.spawn(|| stuck.lock().write_all(&vec![1; MORE_THAN_A_PIPE_HOLDS]));
             far.read_exact(&mut [0]).unwrap();
-            assert!(ends(&writer, &reader, Instant::now() + Duration::from_millis(20)).is_none());
+            assert_eq!(kept(Duration::from_millis(20)), [false, true]);
+            // The other one is in the middle of a message, and gets there.
+            let busy = healthy.lock();
+            let waits = scope.spawn(|| kept(Duration::from_secs(2)));
+            std::thread::sleep(Duration::from_millis(20));
+            drop(busy);
+            assert_eq!(waits.join().unwrap(), [false, true]);
             far.read_exact(&mut vec![0; MORE_THAN_A_PIPE_HOLDS - 1])
                 .unwrap();
             writes.join().unwrap().unwrap();
         });
-        assert!(ends(&writer, &reader, Instant::now()).is_some());
+        assert_eq!(kept(Duration::from_secs(20)), [true, true]);
     }
 }

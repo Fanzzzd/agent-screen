@@ -284,7 +284,7 @@ pub(crate) struct Offer {
 /// window manager. None without a holder.
 pub(crate) fn offer() -> Option<Offer> {
     let holder = holder::pid()?;
-    let (pipes, ends): (Vec<_>, Vec<_>) = devtools::pipes(PIPES_WAIT).into_iter().unzip();
+    let (pipes, ends): (Vec<_>, Vec<_>) = devtools::hand_over(PIPES_WAIT).into_iter().unzip();
     Some(Offer {
         claims: claims::hand_over(holder),
         pipes,

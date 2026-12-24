@@ -138,6 +138,15 @@ fn kill_failed(pid: i32, signal: libc::c_int) -> bool {
     unsafe { libc::kill(pid, signal) != 0 }
 }
 
+/// End the agents' browser instance `pid` at once: it answers nothing, and
+/// left running it would hold the agents' profile.
+pub(super) fn kill(pid: i32) {
+    if still_agents(pid) {
+        kill_failed(pid, libc::SIGKILL);
+        agents().remove(&pid);
+    }
+}
+
 fn quit_now(pid: i32) -> bool {
     if !still_agents(pid) {
         return false;
