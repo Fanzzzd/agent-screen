@@ -131,15 +131,18 @@ pub(super) fn check_once_free() {
     });
 }
 
-/// Update on the card: download the version it offers.
+/// Update on the card: download the version it offers. A second click finds
+/// no offer.
 pub(crate) fn accept() {
-    if !user_driver::answer_offer(user_driver::CHOICE_INSTALL) {
-        change(Follow::ends);
-    }
+    user_driver::answer_offer(user_driver::CHOICE_INSTALL);
 }
 
-/// Cancel on the card: end the check or the download.
+/// Cancel on the card: end the check or the download. A click that comes
+/// after the card moved on, as to an offer, ends nothing.
 pub(crate) fn cancel() {
+    if !shown().is_some_and(|followed| followed.cancels) {
+        return;
+    }
     let cancel = CANCEL.take();
     change(Follow::ends);
     if let Some(cancel) = cancel {

@@ -74,15 +74,11 @@ pub(super) fn ask(version: String, downloaded: bool, reply: RcBlock<dyn Fn(isize
     shows(Stage::Available { version });
 }
 
-/// The user's answer to the update the card asks about. False when it asks
-/// about none any more.
-pub(super) fn answer_offer(choice: isize) -> bool {
-    let offer = OFFER.take();
-    let asked = offer.is_some();
-    if let Some(offer) = offer {
+/// The user's answer to the update the card asks about, if it still does.
+pub(super) fn answer_offer(choice: isize) {
+    if let Some(offer) = OFFER.take() {
         offer.answer(choice);
     }
-    asked
 }
 
 /// Answer an open question for the user when the channel refuses its update.
