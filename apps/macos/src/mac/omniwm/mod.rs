@@ -304,6 +304,7 @@ fn sync_with_inventory_and_uuids(
 
     let claimed: BTreeSet<u32> = claims.windows().map(|(id, _)| id).collect();
     client.aside.retain(|id| claimed.contains(id));
+    client.refused.retain(|id| claimed.contains(id));
     let mut windows = Vec::new();
     for id in &claimed {
         let Some(&owner_pid) = owners.get(id) else {

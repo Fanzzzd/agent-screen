@@ -79,6 +79,9 @@ pub(super) struct Published {
     /// When the first generation still without an acknowledgement was written,
     /// or the latest wait took its turn with the file.
     waiting_since: Instant,
+    /// `OmniWM` left it unacknowledged for a whole turn. It looks at a window
+    /// that wasn't ready again only as it reads a new generation.
+    ask_again: bool,
 }
 
 pub(super) struct Producer {
@@ -95,6 +98,16 @@ impl Producer {
             last: None,
         }
     }
+
+    /// The producers of the window file and of the held one. `OmniWM` reads the
+    /// files in the order of their ids. Once a window closes and opens again
+    /// under its number, `OmniWM` gives up its hold at the first file that names
+    /// it, which gets no acknowledgement, and refuses it in the next. A wait
+    /// hears the refusal at once if the window file comes second.
+    fn for_windows() -> (Self, Self) {
+        let (a, b) = (Self::new(), Self::new());
+        if a.id > b.id { (a, b) } else { (b, a) }
+    }
 }
 
 pub(super) struct Client {
@@ -106,6 +119,9 @@ pub(super) struct Client {
     pub(super) held: Producer,
     /// Claimed windows that `Part::Windows` leaves out.
     pub(super) aside: BTreeSet<u32>,
+    /// Those of them `OmniWM` refused, which `Part::Held` leaves out too. They
+    /// come back once it has acknowledged a file without them.
+    pub(super) refused: BTreeSet<u32>,
     pub(super) desired: Desired,
     pub(super) display_uuids: BTreeMap<u32, String>,
     pub(super) active_window_owners: BTreeMap<u32, i32>,
@@ -127,14 +143,16 @@ pub(super) struct Publisher {
 impl Client {
     pub(super) fn new(root: PathBuf) -> Self {
         let pid = i32::try_from(std::process::id()).expect("pid fits i32");
+        let (windows, held) = Producer::for_windows();
         Self {
             root,
             pid,
             start_time: own_start_time(),
             displays: Producer::new(),
-            windows: Producer::new(),
-            held: Producer::new(),
+            windows,
+            held,
             aside: BTreeSet::new(),
+            refused: BTreeSet::new(),
             desired: Desired::default(),
             display_uuids: BTreeMap::default(),
             active_window_owners: BTreeMap::default(),
@@ -174,6 +192,7 @@ impl Client {
         self.active_window_owners.clear();
         self.retired_windows.clear();
         self.aside.clear();
+        self.refused.clear();
     }
 
     pub(super) fn producer_ids(&self) -> [String; 3] {
@@ -194,9 +213,9 @@ impl Client {
         capability: Capability,
         gate: &Gate,
     ) -> Result<Option<(String, u64)>, String> {
-        let desired = self.desired.part(part, &self.aside);
+        let desired = self.desired.part(part, &self.aside, &self.refused);
         match self.published(part, &capability.session) {
-            Some(last) if last.desired == desired => {
+            Some(last) if last.desired == desired && !last.ask_again => {
                 return Ok(Some((last.session.clone(), last.generation)));
             }
             // Nothing to withdraw in this session. An empty file would still cost
@@ -248,6 +267,7 @@ impl Client {
             generation,
             desired,
             waiting_since,
+            ask_again: false,
         });
         Ok(Some((capability.session, generation)))
     }
@@ -286,9 +306,13 @@ impl Client {
         *turns += 1;
         if late {
             last.waiting_since = Instant::now();
+            last.ask_again = true;
             self.aside = self.desired.windows.iter().map(|w| w.id).collect();
         }
-        if let Claim::Window(id) = claim {
+        if let Claim::Window(id) = claim
+            && !(late && self.refused.contains(&id))
+        {
+            self.refused.remove(&id);
             self.aside.remove(&id);
         }
     }
@@ -397,8 +421,7 @@ impl Publisher {
         client.pid = holder;
         client.start_time = start_time;
         client.displays = Producer::new();
-        client.windows = Producer::new();
-        client.held = Producer::new();
+        (client.windows, client.held) = Producer::for_windows();
         for part in [Part::Displays, Part::Windows] {
             if let Err(error) = self.write_locked(&mut client, part) {
                 tracing::warn!("omniwm: could not hand over: {error}");
@@ -430,10 +453,14 @@ impl Publisher {
         };
         // A reservation may be the first write in a new session, before inventory sync.
         client.clear_old_session_pins(&capability);
+        // The window file goes first: `OmniWM` may read one before the other
+        // is there, and refuses a reopened window in the file it read then. A
+        // wait watches the window file.
+        let written = client.write_if_changed(part, capability.clone(), &self.gate)?;
         if part == Part::Windows {
-            client.write_if_changed(Part::Held, capability.clone(), &self.gate)?;
+            client.write_if_changed(Part::Held, capability, &self.gate)?;
         }
-        client.write_if_changed(part, capability, &self.gate)
+        Ok(written)
     }
 
     #[cfg(test)]
@@ -467,6 +494,7 @@ impl Publisher {
             .map_or(default_deadline, |cap| cap.min(default_deadline));
         let budget = deadline.saturating_duration_since(started);
         let mut turns = 0;
+        let mut asked_anew = false;
         loop {
             self.ensure_omniwm_running()?;
             refresh();
@@ -488,7 +516,19 @@ impl Publisher {
                             .into(),
                     ));
                 }
-                let progress = client.progress(claim, &capability)?;
+                let progress = match (client.progress(claim, &capability), claim) {
+                    // OmniWM refuses a window that closed and opened again until
+                    // a generation of the file leaves it out.
+                    (Err(WaitError::Refused(_)), Claim::Window(id)) if !asked_anew => {
+                        asked_anew = true;
+                        client.aside.insert(id);
+                        client.refused.insert(id);
+                        self.write_locked(&mut client, part)
+                            .map_err(WaitError::Unavailable)?;
+                        Progress::Pending
+                    }
+                    (progress, _) => progress?,
+                };
                 if matches!(progress, Progress::Pending) && part == Part::Windows {
                     client.take_turn(claim, &capability, &mut turns);
                 }

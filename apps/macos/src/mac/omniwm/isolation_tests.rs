@@ -3,14 +3,23 @@
 //! as `OmniWM` does: one slow pass at a time, dropped when a newer file lands.
 
 use super::*;
+use crate::mac::omniwm::fs::read_ack;
 use std::collections::{BTreeMap, HashMap};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Unsettled {
-    /// `OmniWM` writes no acknowledgement for the producer.
+    /// `OmniWM` writes no acknowledgement for the producer, and looks at the
+    /// window again only as it reads a new file.
     Silent,
     /// `OmniWM` acknowledges the generation and skips the window for now.
     Reported,
+    /// `OmniWM` acknowledges the generation and refuses the window.
+    Refused,
+    /// The app closed the window and opened it again under the same number.
+    /// `OmniWM` gives up its hold as it reads the first file that names it, in
+    /// the order of their ids, and refuses the window in each file until that
+    /// file has left it out.
+    Reopened,
 }
 
 struct FakeOmniWM {
@@ -28,11 +37,13 @@ impl FakeOmniWM {
         let root = root.to_path_buf();
         let thread = std::thread::spawn(move || {
             // OmniWM does no work while no producer has a file.
-            let mut applied = Some((BTreeMap::new(), unsettled.is_some()));
+            let watches = |hold| matches!(hold, Some((_, how)) if how != Unsettled::Silent);
+            let mut applied = Some((BTreeMap::new(), watches(unsettled)));
+            let mut retired: Option<BTreeSet<String>> = None;
             while !stopping.load(Ordering::Acquire) {
                 std::thread::sleep(Duration::from_millis(5));
                 let hold = unsettled.filter(|_| !settling.load(Ordering::Acquire));
-                let pass = (documents(&root), hold.is_some());
+                let pass = (documents(&root), watches(hold));
                 if applied.as_ref() == Some(&pass) {
                     continue;
                 }
@@ -40,7 +51,36 @@ impl FakeOmniWM {
                 if documents(&root) != pass.0 {
                     continue;
                 }
+                let naming = |window| {
+                    let names = move |document: &ClaimDocument| {
+                        document.windows.iter().any(|claim| claim.id == window)
+                    };
+                    let ids = pass.0.iter().filter(move |(_, d)| names(d));
+                    ids.map(|(id, _)| id.clone()).collect::<BTreeSet<_>>()
+                };
+                let mut gives_up = None;
+                if let Some((window, Unsettled::Reopened)) = hold {
+                    let naming = naming(window);
+                    if let Some(retired) = &mut retired {
+                        retired.retain(|id| naming.contains(id));
+                    } else if !naming.is_empty() {
+                        gives_up = naming.first().cloned();
+                        retired = Some(naming);
+                    }
+                }
                 for (id, document) in &pass.0 {
+                    let hold = match hold {
+                        Some((window, Unsettled::Reopened)) => {
+                            let refused = retired.as_ref().is_some_and(|ids| ids.contains(id));
+                            let silent = gives_up.as_ref() == Some(id);
+                            refused.then_some(if silent {
+                                (window, Unsettled::Silent)
+                            } else {
+                                (window, Unsettled::Refused)
+                            })
+                        }
+                        hold => hold,
+                    };
                     acknowledge(&root, id, document, hold);
                 }
                 applied = Some(pass);
@@ -82,12 +122,16 @@ fn acknowledge(root: &Path, id: &str, document: &ClaimDocument, hold: Option<(u3
         hold.and_then(|(id, how)| Some((document.windows.iter().find(|w| w.id == id)?, how)));
     let skipped = match held {
         Some((_, Unsettled::Silent)) => return,
-        Some((window, Unsettled::Reported)) => vec![SkippedResource {
+        Some((window, how)) => vec![SkippedResource {
             kind: "window".into(),
             id: Some(window.id),
             owner_pid: Some(window.owner_pid),
             token: None,
-            reason: "windowNotSettled".into(),
+            reason: match how {
+                Unsettled::Reported => "windowNotSettled",
+                _ => "windowNotPresent",
+            }
+            .into(),
         }],
         None => Vec::new(),
     };
@@ -225,6 +269,20 @@ fn a_window_not_settled_keeps_waiting_until_it_settles() {
     // Its neighbour in the same acknowledgement is free to move.
     publisher.wait_window(8, || {}).unwrap();
 
+    let waiting = Arc::clone(&publisher);
+    let wait = std::thread::spawn(move || waiting.wait_window(7, || {}));
+    std::thread::sleep(Duration::from_millis(200));
+    assert!(!wait.is_finished());
+    omniwm.settle();
+    wait.join().unwrap().unwrap();
+}
+
+#[test]
+fn a_window_that_settles_unseen_is_asked_about_again() {
+    let temp = root();
+    let publisher = publisher(temp.path());
+    let omniwm = FakeOmniWM::start(temp.path(), Duration::ZERO, Some((7, Unsettled::Silent)));
+    sync(&publisher, &claims());
     let waiting = Arc::clone(&publisher);
     let wait = std::thread::spawn(move || waiting.wait_window(7, || {}));
     std::thread::sleep(Duration::from_millis(200));
@@ -427,28 +485,65 @@ fn waits_for_a_window_that_never_settles_let_the_others_through() {
     });
 }
 
-/// `OmniWM` keeps refusing a window it saw close until a file omits it, and
-/// another file's acknowledgement doesn't speak for the refused claim.
 #[test]
-fn a_refused_window_stays_refused() {
+fn a_reopened_window_is_claimed_anew_and_the_other_one_stays_claimed() {
     let temp = root();
     let publisher = publisher(temp.path());
+    let _omniwm = FakeOmniWM::start(temp.path(), Duration::ZERO, Some((7, Unsettled::Reopened)));
+    sync(&publisher, &beside_a_hidden_popup());
+    let _deadline = within(Duration::from_secs(3));
+    publisher.wait_window(7, || {}).unwrap();
+    publisher.wait_window(8, || {}).unwrap();
+}
+
+/// `OmniWM` has refused the window before the wait, and drops a pass when a
+/// newer file lands: the wait's first turn comes before this one ends.
+#[test]
+fn a_reopened_window_is_claimed_anew_by_a_slow_omniwm() {
+    let temp = root();
+    let publisher = publisher(temp.path());
+    let slow = publisher::TURN + Duration::from_millis(100);
+    let _omniwm = FakeOmniWM::start(temp.path(), slow, Some((7, Unsettled::Reopened)));
     sync(&publisher, &claims());
-    let documents = documents(temp.path());
-    let id = &publisher.state.lock().windows.id.clone();
-    let document = &documents[id];
-    let skipped = SkippedResource {
-        kind: "window".into(),
-        id: Some(7),
-        owner_pid: Some(99),
-        token: None,
-        reason: "windowNotPresent".into(),
-    };
-    write_ack(temp.path(), id, document, vec![skipped]);
-    std::thread::sleep(Duration::from_millis(300));
+    let windows = publisher.state.lock().windows.id.clone();
+    eventually(|| read_ack(temp.path(), &windows).is_some());
+    publisher.wait_window(7, || {}).unwrap();
+}
+
+/// Another window's late turn leaves this one to the held file alone.
+#[test]
+fn a_reopened_window_is_claimed_anew_in_the_held_file_too() {
+    let temp = root();
+    let publisher = publisher(temp.path());
+    let _omniwm = FakeOmniWM::start(temp.path(), Duration::ZERO, Some((7, Unsettled::Reopened)));
+    sync(&publisher, &claims());
+    publisher.wait_window(7, || {}).unwrap();
+    let held = publisher.state.lock().held.id.clone();
+    eventually(|| {
+        let names = documents(temp.path())[&held]
+            .windows
+            .iter()
+            .any(|w| w.id == 7);
+        names && read_ack(temp.path(), &held).is_some_and(|ack| ack.window_skip(7).is_none())
+    });
+}
+
+fn eventually(holds: impl Fn() -> bool) {
+    let end = Instant::now() + Duration::from_secs(5);
+    while !holds() {
+        assert!(Instant::now() < end, "not within 5 s");
+        std::thread::sleep(Duration::from_millis(5));
+    }
+}
+
+#[test]
+fn a_window_refused_twice_stays_refused() {
+    let temp = root();
+    let publisher = publisher(temp.path());
+    let _omniwm = FakeOmniWM::start(temp.path(), Duration::ZERO, Some((7, Unsettled::Refused)));
+    sync(&publisher, &claims());
     let error = publisher.wait_window(7, || {}).unwrap_err();
     assert!(error.contains("refused the claim for window 7: windowNotPresent"));
-    assert_eq!(self::documents(temp.path()).len(), 3);
 }
 
 /// A launch beside the hidden pop-up set every window aside. What claimed

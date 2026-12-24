@@ -443,19 +443,24 @@ pub const LAST_LOOK_AFTER: Duration = Duration::from_millis(250);
 /// and makes an app show its window late. So the window ids are also read
 /// off the main thread from the action through the whole `ACTION_WINDOW`
 /// (`next_reading`), each reading dated where it is read: a look that
-/// comes late still knows what showed in time (`absorb`).
+/// comes late still knows what showed in time.
 #[derive(Clone, Debug)]
 pub struct LateScan {
     acted: Instant,
+    before: FxHashSet<u32>,
     seen: FxHashSet<u32>,
+    decided: FxHashSet<u32>,
     last_look: bool,
 }
 
 impl LateScan {
-    pub fn new(acted: Instant) -> Self {
+    /// `before`: the window ids that existed as the action started.
+    pub fn new(acted: Instant, before: impl IntoIterator<Item = u32>) -> Self {
         Self {
             acted,
+            before: before.into_iter().collect(),
             seen: FxHashSet::default(),
+            decided: FxHashSet::default(),
             last_look: false,
         }
     }
@@ -504,17 +509,28 @@ impl LateScan {
         (looked < at && !core::mem::replace(&mut self.last_look, true)).then_some(at)
     }
 
-    /// Take in what the same action's readings off the main thread have
-    /// seen by the deadline. Another action's readings add nothing.
-    pub fn absorb(&mut self, readings: &Self) {
-        if readings.acted == self.acted {
-            self.seen.extend(&readings.seen);
-        }
+    /// Whether the action may have opened window `id`: it wasn't there
+    /// before, and was seen by the deadline.
+    pub fn may_have_opened(&self, id: u32) -> bool {
+        self.seen.contains(&id) && !self.before.contains(&id)
     }
 
-    /// Whether a look may adopt window `id`: it was seen by the deadline.
+    /// Whether a look may adopt window `id`.
     pub fn may_adopt(&self, id: u32) -> bool {
-        self.seen.contains(&id)
+        self.may_have_opened(id) && !self.decided.contains(&id)
+    }
+
+    /// Of the windows `shown`, those made since the action that no look
+    /// has decided, whether seen by the deadline or not.
+    pub fn undecided(&self, shown: impl IntoIterator<Item = u32>) -> Vec<u32> {
+        let known = |id: &u32| self.before.contains(id) || self.decided.contains(id);
+        shown.into_iter().filter(|id| !known(id)).collect()
+    }
+
+    /// A look decided these windows, so the action's later looks pass
+    /// them by.
+    pub fn decide(&mut self, ids: impl IntoIterator<Item = u32>) {
+        self.decided.extend(ids);
     }
 
     /// Whether this scan's action is still the display's latest, which

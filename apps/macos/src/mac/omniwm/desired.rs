@@ -30,8 +30,16 @@ pub(super) enum Part {
 }
 
 impl Desired {
-    /// What `part` names, with the windows in `aside` left out of `Windows`.
-    pub(super) fn part(&self, part: Part, aside: &BTreeSet<u32>) -> Self {
+    /// What `part` names. `Windows` leaves out those in `aside`, and `Held`
+    /// those in `refused`.
+    pub(super) fn part(&self, part: Part, aside: &BTreeSet<u32>, refused: &BTreeSet<u32>) -> Self {
+        let without = |left_out: &BTreeSet<u32>| {
+            let windows = self.windows.iter();
+            windows
+                .filter(|w| !left_out.contains(&w.id))
+                .cloned()
+                .collect()
+        };
         match part {
             Part::Displays => Self {
                 reservations: self.reservations.clone(),
@@ -39,17 +47,12 @@ impl Desired {
                 ..Self::default()
             },
             Part::Windows => Self {
-                windows: self
-                    .windows
-                    .iter()
-                    .filter(|w| !aside.contains(&w.id))
-                    .cloned()
-                    .collect(),
+                windows: without(aside),
                 window_owner_reservations: self.window_owner_reservations.clone(),
                 ..Self::default()
             },
             Part::Held => Self {
-                windows: self.windows.clone(),
+                windows: without(refused),
                 ..Self::default()
             },
         }

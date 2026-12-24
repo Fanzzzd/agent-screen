@@ -261,9 +261,10 @@ async fn reopen_windowless(
             may_reopen,
         );
         if reopen {
-            // A stale record's window may come back as the
-            // reopened one; every other record is an old one.
-            before.retain(|w| !stale_wids.contains(w));
+            // A window the reopen may show again is no old one,
+            // with a stale record or with one that went as its
+            // display ended.
+            before.retain(|w| !reshow.contains(w));
             before.extend(recorded_after.difference(&stale_wids).copied());
         } else {
             before.extend(recorded_after);

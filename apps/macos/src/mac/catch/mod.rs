@@ -35,6 +35,21 @@ pub(crate) fn set_reopen_user_input_hook(hook: fn(Towards)) {
 /// start's first window.
 static ACTED: Mutex<Vec<(DisplayId, Option<i32>, std::time::Instant)>> = Mutex::new(Vec::new());
 
+/// What a display's latest agent action may have opened.
+pub(crate) type Scan = std::sync::Arc<Mutex<new_window::LateScan>>;
+
+/// Each display's latest `Scan`, for as long as its owner keeps it.
+static SCANS: Mutex<Vec<(DisplayId, std::sync::Weak<Mutex<new_window::LateScan>>)>> =
+    Mutex::new(Vec::new());
+
+/// `scan` is what display `display`'s latest agent action may have opened,
+/// in place of the action before.
+pub(crate) fn note_scan(display: DisplayId, scan: &Scan) {
+    let mut scans = SCANS.lock();
+    scans.retain(|(d, s)| *d != display && s.strong_count() > 0);
+    scans.push((display, std::sync::Arc::downgrade(scan)));
+}
+
 /// The user's clicks and key presses outside Agent Screen in the last few
 /// seconds, and where each went. Events Agent Screen posts to an app's pid
 /// never reach the global monitors that note these.
@@ -298,6 +313,13 @@ pub(crate) fn agent_drove(pid: i32) -> bool {
 /// have made the new window: it shows a window of `pid`, or it is
 /// launching `pid` (`new_window::another_may_have_made`).
 pub(crate) fn others_acted_recently(display: DisplayId, pid: i32) -> bool {
+    others_may_have_made(display, pid, None)
+}
+
+/// The same for the window `new`, which another display's latest action
+/// may also have opened if it showed within the action's 3 s
+/// (`LateScan`), however late this display asks.
+pub(crate) fn others_may_have_made(display: DisplayId, pid: i32, new: Option<u32>) -> bool {
     let now = std::time::Instant::now();
     let mut others: Vec<(DisplayId, bool)> = ACTED
         .lock()
@@ -313,6 +335,18 @@ pub(crate) fn others_acted_recently(display: DisplayId, pid: i32) -> bool {
             .filter(|(d, p)| *d != display && *p == pid)
             .map(|(d, _)| (d, true)),
     );
+    if let Some(new) = new {
+        others.extend(
+            SCANS
+                .lock()
+                .iter()
+                .filter(|(d, scan)| {
+                    let opened = |s: Scan| s.lock().may_have_opened(new);
+                    *d != display && scan.upgrade().is_some_and(opened)
+                })
+                .map(|(d, _)| (*d, false)),
+        );
+    }
     if others.is_empty() {
         return false;
     }
@@ -558,11 +592,11 @@ fn user_acted_where(pid: i32, when: impl Fn(std::time::Instant) -> bool, openers
 /// What is known as `pid` makes the window `new` while its catch targets
 /// `display` at `bounds`: whose it is follows (ADR 0007).
 pub(crate) fn seen(display: DisplayId, pid: i32, bounds: Rect, new: Option<u32>) -> Seen {
-    // Another session with a window of this app, driving its display just
-    // now, may have made it: then it's nobody's for sure.
+    // Another session with a window of this app, driving its display as
+    // the window showed, may have made it: then it's nobody's for sure.
     Seen::from(
         acted_recently(display, pid),
-        others_acted_recently(display, pid),
+        others_may_have_made(display, pid, new),
         user_acted_recently(pid),
         || only_on(pid, bounds, new),
     )
