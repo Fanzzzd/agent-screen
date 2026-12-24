@@ -10,6 +10,7 @@ mod phone_card;
 mod resize;
 mod setup_view;
 mod sheet;
+mod sidebar;
 
 pub(crate) use controls::{WindowMenu, let_continue_button};
 
@@ -168,6 +169,9 @@ pub(crate) struct Viewer {
     pub(crate) phone_retrying: bool,
     /// Windows on the display, refreshed by the shell.
     pub(crate) count: usize,
+    sidebar: sidebar::Sidebar,
+    /// Size of the display it last showed.
+    pub(crate) last_size: (f64, f64),
     pub(crate) sheet: Option<Sheet>,
     /// An answered sheet, fading out.
     pub(crate) leaving: Option<Sheet>,
@@ -222,7 +226,7 @@ impl Viewer {
         })
         .detach();
         cx.subscribe(&streams, |viewer: &mut Self, _, frame: &NewFrame, cx| {
-            if viewer.display == Some(frame.0) {
+            if viewer.display == Some(frame.0) || viewer.sidebar.lists(frame.0) {
                 cx.notify();
             }
         })
@@ -255,6 +259,8 @@ impl Viewer {
             phone_rect: Rc::new(Cell::new(None)),
             menu_bar: None,
             count: 0,
+            sidebar: sidebar::Sidebar::default(),
+            last_size: (0., 0.),
             sheet: None,
             leaving: None,
             morphing: false,

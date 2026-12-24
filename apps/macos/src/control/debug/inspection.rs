@@ -69,10 +69,16 @@ pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Val
         ]
     });
     // The Give menu: its rows, which match the search, the selection.
-    let give_menu = cx.update(|cx| {
+    let (give_menu, sidebar) = cx.update(|cx| {
         crate::ui::shell::current()
             .and_then(|shell| shell.upgrade())
-            .map(|shell| shell.read(cx).picker_debug(cx))
+            .map(|shell| {
+                (
+                    shell.read(cx).picker_debug(cx),
+                    shell.read(cx).sidebar_debug(cx),
+                )
+            })
+            .unzip()
     });
     let (portal_active, portal_display, portal_mode, portal_surrogate) =
         crate::mac::viewer_input::portal::debug_state();
@@ -83,6 +89,7 @@ pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Val
         "takeover": state.map(|(takeover, _)| takeover),
         "ended": state.and_then(|(_, ended)| ended),
         "giveMenu": give_menu,
+        "sidebar": sidebar.flatten(),
         "portalActive": portal_active,
         "portalDisplay": portal_display,
         "portalMode": portal_mode,

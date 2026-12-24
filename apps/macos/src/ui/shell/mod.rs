@@ -402,7 +402,7 @@ pub(crate) fn differs(a: f64, b: f64) -> bool {
 }
 
 /// Pixel size a thumbnail needs: twice its width in points, for Retina.
-fn thumbnail_pixels(display: (f64, f64)) -> (u32, u32) {
+pub(super) fn thumbnail_pixels(display: (f64, f64)) -> (u32, u32) {
     let width = f64::from(peek_ui::TILE_WIDTH) * 2.0;
     (
         crate::num::trunc_u32(width),

@@ -381,6 +381,7 @@ AGENTSCREEN_INSTANCE=e2e cargo e2e statusicon     # the menu bar icon's front sc
 AGENTSCREEN_INSTANCE=e2e cargo e2e displaychange  # a display comes and goes while Peek is open: Peek draws at its new size at once, with no draw GPUI skipped (AGENTSCREEN_LOG_ALL=1 logs GPUI's own errors), keeps drawing, and the new display gets its wallpaper; 2 displays
 
 # viewer: the Viewer's picture, header and Agent Pointer
+AGENTSCREEN_INSTANCE=e2e cargo e2e viewersidebar  # one display: the Viewer has no sidebar; a second display brings it without moving the picture; picking a display there switches the Viewer at the size it was dragged to, with no Takeover; closing one takes the sidebar away; 2 displays
 AGENTSCREEN_INSTANCE=e2e cargo e2e viewerpicture  # new displays get unit numbers of their own, and the Viewer shows each
 AGENTSCREEN_INSTANCE=e2e cargo e2e givesearch  # Field minimized to the Dock outside launch_app: a real click on the Viewer's Give button opens the menu with the keyboard, listing it as minimized; keys posted to the app's process filter by its title, a search with no match shows no row, Escape closes and leaves the keyboard where it was, Return picks it, it lands on the display out of the Dock, and Take Back returns it to the Dock at its old frame; 1 display, clicks Give twice with your pointer, Field sits in your Dock for a moment
 AGENTSCREEN_INSTANCE=e2e cargo e2e viewerheader  # the Viewer at its narrowest, on a 640×1600 display: the header's buttons fit for an agent, a Help Request and a Takeover; captures each, per AGENTSCREEN_LANG; 1 display
@@ -776,7 +777,7 @@ The control socket accepts these methods in debug builds. `crates/model/src/debu
 | --- | --- |
 | `peek`, `click`, `menu`, `hide` | Open Peek held, click the menu bar icon, open its menu, or hide Peek. |
 | `icon-hover`, `card-hover` | Simulate pointer entry with `displayId` 1, or exit with 0. |
-| `select`, `viewer`, `collapse`, `focus` | Select a display, open or close its Viewer, or take the keyboard. |
+| `select`, `viewer`, `collapse`, `focus` | Select a display, open or close its Viewer, or take the keyboard. `debugViewer.sidebar` reports the displays the Viewer's sidebar lists, none while it is hidden. |
 | `collapse-card` | Open the Viewer on `displayId`, take the display over and collapse the Viewer, which shows the Control Request card Agent Screen opens when you leave the Viewer during a Takeover. |
 | `marked` | Open the display's Viewer with "nǐ hǎo" marked by the input method, drawn at the target's caret, or at the last press in the Viewer. |
 | `create`, `dismiss`, `dismiss-confirm` | Create a display, open Dismissal, or confirm the Dismiss sheet's current plan. |

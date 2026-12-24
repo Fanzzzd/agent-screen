@@ -1,4 +1,4 @@
-use super::{By, Shell, contains, fit_into, keep_inside, rect};
+use super::{By, Shell, contains, differs, fit_into, keep_inside, rect};
 use crate::mac::native;
 use crate::mac::viewer_input;
 use crate::model::{DisplayId, Rect};
@@ -62,7 +62,7 @@ impl Shell {
         {
             let pixels = viewer_pixels(
                 (display.width, display.height),
-                (frame.size.width, frame.size.height),
+                (frame.size.width - self.sidebar_width(cx), frame.size.height),
             );
             self.streams.update(cx, |s, cx| {
                 s.want(id, "viewer", crate::mac::display::viewer_fps(), pixels, cx);
@@ -128,22 +128,74 @@ impl Shell {
         });
     }
 
-    fn viewer_card_frame(&self, w: f64, h: f64, visible: NSRect) -> NSRect {
+    fn sidebar_width(&self, cx: &App) -> f64 {
+        self.viewer
+            .as_ref()
+            .and_then(|(viewer, _)| viewer.read(cx).ok())
+            .map_or(0., Viewer::sidebar_width)
+    }
+
+    /// Show the sidebar while the open Viewer has another display to switch
+    /// to. A change during the opening animation waits for the next recount.
+    pub(super) fn sync_sidebar(&mut self, cx: &mut Context<Self>) {
+        let Some((viewer, window)) = self.viewer.clone() else {
+            return;
+        };
+        if !self.viewer_open
+            || self.viewer_display.is_none()
+            || Instant::now() < self.viewer_settled_at
+        {
+            return;
+        }
+        let Ok(grown) = viewer.update(cx, |viewer, _, cx| viewer.sync_sidebar(cx)) else {
+            return;
+        };
+        if !differs(grown, 0.) {
+            return;
+        }
+        let card = native::frame(&window);
+        let Some(visible) = self
+            .visible_around(card)
+            .or_else(|| self.host_screen().map(|(_, visible)| visible))
+        else {
+            return;
+        };
+        viewer_input::finish_resize();
+        let bounds = |r: NSRect| Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height);
+        let fit = agent_screen_model::viewer_frame::with_sidebar_change(
+            bounds(card),
+            bounds(visible),
+            grown,
+        );
+        let frame = rect(fit.x, fit.y, fit.width, fit.height);
+        self.resting = Some(frame);
+        native::set_frame_later(&window, frame);
+    }
+
+    /// The visible part of the user's screen that holds the card's center.
+    fn visible_around(&self, card: NSRect) -> Option<NSRect> {
+        let center = (
+            card.origin.x + card.size.width / 2.0,
+            card.origin.y + card.size.height / 2.0,
+        );
+        self.user_screens()
+            .into_iter()
+            .find(|(frame, _)| contains(*frame, center))
+            .map(|(_, visible)| visible)
+    }
+
+    /// Where a card of this size opens: around the picture's last center.
+    /// `grown` is how much wider the sidebar got since then.
+    fn viewer_card_frame(&self, w: f64, h: f64, grown: f64, visible: NSRect) -> NSRect {
         let resting = self.resting.and_then(|r| {
             let card = rect(
-                r.origin.x + r.size.width / 2.0 - w / 2.0,
+                r.origin.x + (r.size.width + grown - w) / 2.0,
                 r.origin.y + r.size.height - h,
                 w,
                 h,
             );
-            let center = (
-                r.origin.x + r.size.width / 2.0,
-                r.origin.y + r.size.height / 2.0,
-            );
-            self.user_screens()
-                .into_iter()
-                .find(|(frame, _)| contains(*frame, center))
-                .map(|(_, visible)| keep_inside(card, visible))
+            self.visible_around(r)
+                .map(|visible| keep_inside(card, visible))
         });
         match resting {
             Some(frame) => frame,
@@ -183,6 +235,14 @@ impl Shell {
             native::order_front(&window);
             return;
         }
+        let last = viewer
+            .update(cx, |viewer, _, _| {
+                std::mem::replace(&mut viewer.last_size, size)
+            })
+            .unwrap_or_default();
+        let same_shape = self.viewer_open
+            && self.viewer_phone.is_none()
+            && !differs(last.0 * size.1, last.1 * size.0);
         self.switch_viewer(&viewer, Some(id), by, cx);
         self.core.update(cx, |core, cx| {
             if core.displays.note_viewer_back(id, Instant::now()) {
@@ -203,9 +263,20 @@ impl Shell {
         let Some((_, visible)) = self.host_screen() else {
             return;
         };
-        let (w, h) = Viewer::card_size(size, (visible.size.width, visible.size.height));
+        let grown = viewer
+            .update(cx, |viewer, _, cx| viewer.sync_sidebar(cx))
+            .unwrap_or_default();
+        let sidebar = self.sidebar_width(cx);
         self.remember_resting(&window);
-        let frame = self.viewer_card_frame(w, h, visible);
+        let (w, h) = if let Some(card) = self.resting.filter(|_| same_shape) {
+            (card.size.width + grown, card.size.height)
+        } else {
+            let room = (visible.size.width, visible.size.height);
+            let (w, h) = Viewer::card_size(size, room);
+            (w + sidebar, h)
+        };
+        let w = w.min(visible.size.width);
+        let frame = self.viewer_card_frame(w, h, grown, visible);
         self.present_viewer(window, frame, from, cx);
         self.refresh_counts(cx);
         self.streams.update(cx, |s, cx| {
@@ -213,7 +284,7 @@ impl Shell {
                 id,
                 "viewer",
                 crate::mac::display::viewer_fps(),
-                viewer_pixels(size, (w, h)),
+                viewer_pixels(size, (w - sidebar, h)),
                 cx,
             );
         });
@@ -437,14 +508,18 @@ impl Shell {
                 native::order_out(&window);
                 // The display stays, so reopening it keeps its menu bar and
                 // skips the switch crossfade.
-                viewer
+                let grown = viewer
                     .update(cx, |viewer, _, cx| {
                         viewer.collapsing = false;
                         viewer.phone = None;
                         viewer.clear_phone_setup_preview();
                         cx.notify();
+                        viewer.hide_sidebar(cx)
                     })
-                    .ok();
+                    .unwrap_or_default();
+                if let Some(resting) = &mut shell.resting {
+                    resting.size.width += grown;
+                }
             }
         });
     }

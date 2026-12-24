@@ -222,6 +222,7 @@ impl Shell {
         if !self.peek.shown() && !self.viewer_open {
             return;
         }
+        self.sync_sidebar(cx);
         let ids: Vec<DisplayId> = self.known.iter().copied().collect();
         // The window list can wait on WindowServer; count off the UI thread.
         cx.spawn(async move |shell, cx| {
@@ -262,6 +263,7 @@ impl Shell {
         if let Some((viewer, _)) = &self.viewer {
             viewer
                 .update(cx, |viewer, _, cx| {
+                    viewer.count_sidebar(&self.window_counts, cx);
                     if viewer.count != viewer_count {
                         viewer.count = viewer_count;
                         cx.notify();

@@ -91,6 +91,17 @@ impl ResizeEdge {
     }
 }
 
+/// The card once the sidebar on its right got `grown` wider, or narrower
+/// when negative. The left edge stays, so the picture does too unless the
+/// screen has no room on the right.
+pub fn with_sidebar_change(card: Rect, visible: Rect, grown: f64) -> Rect {
+    Rect {
+        width: card.width + grown,
+        ..card
+    }
+    .kept_inside(&visible)
+}
+
 /// The smallest correction to the card (without its shadow) that fits
 /// it on one of the user's visible screens. Leave an on-screen card
 /// alone, including one the user dragged to another screen.
@@ -196,6 +207,24 @@ mod tests {
         }
         assert_eq!(card.width, start.width + 160.);
         assert_eq!(card.height, start.height + 100.);
+    }
+
+    #[test]
+    fn the_sidebar_comes_and_goes_right_of_a_picture_that_stays() {
+        let card = Rect::new(100., 100., 816., 560.);
+        let wide = Rect::new(100., 100., 1000., 560.);
+        assert_eq!(with_sidebar_change(card, MAIN, 184.), wide);
+        assert_eq!(with_sidebar_change(wide, MAIN, -184.), card);
+        let at_right = card.offset(364., 0.);
+        assert_eq!(
+            with_sidebar_change(at_right, MAIN, 184.),
+            wide.offset(180., 0.)
+        );
+        let small = Rect::new(0., 0., 900., 700.);
+        assert_eq!(
+            with_sidebar_change(card, small, 184.),
+            Rect::new(0., 100., 900., 560.)
+        );
     }
 
     #[test]

@@ -94,11 +94,17 @@ impl Viewer {
             .map(IntoElement::into_any_element);
         let screen = div().relative().size_full()
                     // Switching displays crossfades instead of swapping.
-                    .child(div().size_full().child(screen).with_animation(
-                        gpui::ElementId::NamedInteger("screen-in".into(), self.switches),
-                        Animation::new(std::time::Duration::from_millis(200)),
-                        Styled::opacity,
-                    ))
+                    .child(
+                        div()
+                            .size_full()
+                            .flex()
+                            .child(div().min_w_0().flex_1().child(screen).with_animation(
+                                gpui::ElementId::NamedInteger("screen-in".into(), self.switches),
+                                Animation::new(std::time::Duration::from_millis(200)),
+                                Styled::opacity,
+                            ))
+                            .children(self.sidebar_view(id, &theme, cx)),
+                    )
                     .when_some(self.sheet.as_ref(), |d, sheet| {
                         d.child(self.sheet_view(sheet, &theme, cx).with_animation(
                             "sheet-in",
@@ -126,7 +132,7 @@ impl Viewer {
         let card = card.when(!self.morphing && !self.collapsing, |d| {
             d.child(super::resize::handles(
                 agent_screen_model::viewer_frame::ResizeLimits {
-                    minimum: (super::MIN_WIDTH, 360.),
+                    minimum: (super::MIN_WIDTH + self.sidebar_width(), 360.),
                     aspect: size.0 / size.1,
                 },
             ))
