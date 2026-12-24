@@ -712,10 +712,13 @@ impl Drop for WindowsCore {
         let (state_lock, cvar) = &*self.watchdog_state;
         state_lock.lock().stop = true;
         cvar.notify_all();
+        // Input borrows the core and stops its own moves as it returns. Should one still wait, it
+        // must not start while the watchdog ends or once its display has left the registry.
+        let ending: Vec<u64> = self.registry.lock().displays.keys().copied().collect();
+        stop_moves(&self.backend, &self.registry, &ending);
         if let Some(handle) = self.watchdog_thread.lock().take() {
             handle.join().ok();
         }
-        // Input borrows the core, so none is under way and no window move waits any more.
         let displays = std::mem::take(&mut self.registry.lock().displays);
         release_displays(&self.backend, &self.registry, displays.values());
         let mut guids: Vec<_> = displays

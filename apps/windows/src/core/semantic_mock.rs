@@ -61,6 +61,8 @@ pub(crate) struct SemanticState {
     pub(crate) holding: BTreeMap<u64, Press>,
     /// The windows whose waiting moves were stopped.
     pub(crate) stopped_moves: Vec<u64>,
+    /// What the end of a display did, in order.
+    pub(crate) ending: Vec<&'static str>,
     pub(crate) post_drags: Vec<(u64, i32, i32, i32, i32)>,
     pub(crate) post_texts: Vec<(u64, String)>,
     pub(crate) post_keys: Vec<(u64, KeyChord)>,
@@ -220,6 +222,7 @@ impl HostBackend for SemanticMockBackend {
             .map(|(_, target)| target)
             .collect();
         st.ccd_displays.retain(|d| !removed.contains(&d.target_id));
+        st.ending.push("remove display");
         Ok(())
     }
 
@@ -439,7 +442,9 @@ impl HostBackend for SemanticMockBackend {
     }
 
     fn stop_moves(&self, hwnd: u64) {
-        self.state.lock().stopped_moves.push(hwnd);
+        let mut state = self.state.lock();
+        state.stopped_moves.push(hwnd);
+        state.ending.push("stop moves");
     }
 
     fn cancel_press(&self, hwnd: u64, press: Press) {
@@ -449,6 +454,7 @@ impl HostBackend for SemanticMockBackend {
         if state.holding.get(&hwnd) == Some(&press) {
             state.holding.remove(&hwnd);
             state.cancelled_presses.push(hwnd);
+            state.ending.push("let go");
         }
     }
 

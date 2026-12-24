@@ -156,6 +156,21 @@ fn a_display_that_ends_first_stops_the_moves_of_input_that_is_under_way() {
     }
 }
 
+/// Input borrows the core, so the test itself records some that is still under way.
+#[test]
+fn quitting_stops_the_moves_before_it_lets_go_and_removes_the_display() {
+    let desk = Desk::open();
+    desk.press_and_read();
+    let under_way = (desk.id(), FRONT);
+    desk.core.registry.lock().posting.push(under_way);
+    let Desk { backend, core, .. } = Arc::into_inner(desk).unwrap();
+    assert!(backend.state.lock().ending.is_empty());
+    drop(Arc::into_inner(core).unwrap());
+    let state = backend.state.lock();
+    assert_eq!(state.stopped_moves, [FRONT]);
+    assert_eq!(state.ending, ["stop moves", "let go", "remove display"]);
+}
+
 /// The app takes its time over posted input, and a user who came and left in that time may have
 /// changed what is there.
 #[test]
