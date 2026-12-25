@@ -94,22 +94,24 @@ fn test(electron: &std::path::Path, pids: &mut Vec<i64>) -> Result<()> {
         again.as_ref().is_ok_and(|a| !a["window"].is_null()) || error.contains("already running"),
         format!("{again:?}"),
     );
-    let quits = control.call(
-        "launchApp",
-        json!({
-            "sessionKey": "launchagain",
-            "displayId": id,
-            "app": menu_choice_app()?,
-            "environment": { "MENU_QUIT": "1" },
-        }),
-    );
-    check(
-        "an app that quits as it starts fails saying so",
-        quits
-            .as_ref()
-            .is_err_and(|e| format!("{e:#}").contains("quit as it started")),
-        format!("{quits:?}"),
-    );
+    for seconds in ["1", "6"] {
+        let quits = control.call(
+            "launchApp",
+            json!({
+                "sessionKey": "launchagain",
+                "displayId": id,
+                "app": menu_choice_app()?,
+                "environment": { "MENU_QUIT": seconds },
+            }),
+        );
+        check(
+            &format!("an app that quits {seconds} s after it starts fails saying so"),
+            quits
+                .as_ref()
+                .is_err_and(|e| format!("{e:#}").contains("quit as it started")),
+            format!("{quits:?}"),
+        );
+    }
     control
         .call(
             "endDisplay",

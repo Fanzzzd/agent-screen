@@ -491,8 +491,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 let app = NSApplication.shared
 let env = ProcessInfo.processInfo.environment
-if env["MENU_QUIT"] == "1" {
-  DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(0) }
+if let seconds = env["MENU_QUIT"].flatMap(Double.init) {
+  DispatchQueue.main.asyncAfter(deadline: .now() + seconds) { exit(0) }
   app.setActivationPolicy(.regular)
   app.run()
 } else if env["MENU_PANE_MODE"] == "1" {

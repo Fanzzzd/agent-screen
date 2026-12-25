@@ -11,7 +11,7 @@ use super::first_window::{
 use super::late_document::{Catcher, Catching};
 use super::open_window::open_window;
 use super::running::{
-    Found, OpenOutcome, PidSearch, ProcessOrigin, claim_cold_start, note_launching, quit_at_start,
+    Found, OpenOutcome, PidSearch, ProcessOrigin, claim_cold_start, note_launching,
     spawn_piped_browser, unclaim_and_already_running,
 };
 use super::{LaunchAttempt, Start};
@@ -260,13 +260,6 @@ pub(super) async fn launch_now(
         drop(catch);
         return Ok(intervened);
     }
-    if !s.was_running && off(cx, move || app::process_identity(pid)).await.is_none() {
-        drop(catch);
-        if single_instance_risk {
-            return unclaim_and_already_running(core, id, pid, name, &s.instances_before, cx).await;
-        }
-        return Err(quit_at_start(core, launch_id, id, pid, name, cx));
-    }
 
     open_window(
         LaunchAttempt {
@@ -293,7 +286,6 @@ pub(super) async fn launch_now(
             requested_at,
             user_window,
             windowless,
-            process_origin,
             single_instance_risk,
             pid,
             launched_at,

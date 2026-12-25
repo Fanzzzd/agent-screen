@@ -17,8 +17,8 @@ use super::find_ours::FindOurs;
 use super::late_document::document_catch;
 use super::reply::{classify_no_window_outcome, too_busy_to_describe, url_not_opened};
 use super::running::{
-    finish_key_hold, open_url_in_new_window, raise_agents_window, spawn_url_handback,
-    start_key_hold, unclaim_and_already_running, waited_long_enough,
+    answer_if_quit, finish_key_hold, open_url_in_new_window, raise_agents_window,
+    spawn_url_handback, start_key_hold, waited_long_enough,
 };
 use super::watch::{
     LATE_WINDOW_WAIT, UNDESCRIBED_ADOPT, UNDESCRIBED_WAIT, adopt_undescribed, find_undescribed,
@@ -47,20 +47,10 @@ pub(super) async fn settle_window(
         cx.background_executor()
             .timer(Duration::from_millis(25))
             .await;
-        if a.single_instance_risk
-            && tick % 8 == 0
-            && off(cx, a.process_origin.quit_check(a.pid)).await
+        if tick % 8 == 0
+            && let Some(answer) = answer_if_quit(a, cx).await
         {
-            drop(pending.catch.take());
-            return unclaim_and_already_running(
-                a.core,
-                a.id,
-                a.pid,
-                a.name,
-                &a.instances_before,
-                cx,
-            )
-            .await;
+            return answer;
         }
         if a.tabs.blocked().is_some() {
             break;
@@ -599,6 +589,9 @@ async fn no_window(
         attempt.name,
         waiting.gave_up
     );
+    if let Some(answer) = answer_if_quit(&attempt, cx).await {
+        return answer;
+    }
     // A locked screen or a stuck lock-screen shield makes Accessibility
     // hide every window, which reads as a busy or still-starting app
     // (#423): say so instead. The watches below still adopt a late window.
