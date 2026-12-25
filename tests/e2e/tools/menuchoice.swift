@@ -43,6 +43,12 @@ final class CustomDragWindow: NSWindow {
   override func accessibilityFullScreenButton() -> Any? { nil }
   var stageOrigin: NSPoint?
   var dragged = false
+  override func becomeKey() {
+    super.becomeKey()
+    guard let path = ProcessInfo.processInfo.environment["MENU_CUSTOM_STATE"],
+          (try? String(contentsOfFile: path, encoding: .utf8)) == "ready" else { return }
+    try? "active".write(toFile: path, atomically: true, encoding: .utf8)
+  }
   override func sendEvent(_ event: NSEvent) {
     switch event.type {
     case .leftMouseDown:
@@ -347,6 +353,9 @@ final class DragDelegate: NSObject, NSApplicationDelegate {
 
     if let statePath = ProcessInfo.processInfo.environment["MENU_PANE_STATE"] {
       if let (host, proc) = spawnAppexPane(screen: screen, frame: paneFrame, statePath: statePath) {
+        // WindowServer gives a real press to any window with a painted
+        // pixel there, and passes it through a clear one.
+        host.backgroundColor = .clear
         paneHost = host
         paneProc = proc
       }
@@ -458,6 +467,8 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
     if let (host, proc) = spawnAppexPane(screen: hostScreen, frame: paneFrame, statePath: statePath) {
       paneHost = host
       paneProc = proc
+      // Agent Screen centers the new host; a real view follows its host.
+      DispatchQueue.main.asyncAfter(deadline: .now() + 0.6) { host.setFrame(paneFrame, display: true) }
     }
   }
   @objc func changed() {
@@ -480,7 +491,11 @@ final class Delegate: NSObject, NSApplicationDelegate, NSMenuDelegate {
 }
 let app = NSApplication.shared
 let env = ProcessInfo.processInfo.environment
-if env["MENU_PANE_MODE"] == "1" {
+if env["MENU_QUIT"] == "1" {
+  DispatchQueue.main.asyncAfter(deadline: .now() + 1) { exit(0) }
+  app.setActivationPolicy(.regular)
+  app.run()
+} else if env["MENU_PANE_MODE"] == "1" {
   app.setActivationPolicy(.accessory)
   let delegate = PaneDelegate()
   app.delegate = delegate

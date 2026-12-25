@@ -141,12 +141,7 @@ pub(super) fn verify_recovery_unhide(
         allowed,
         moved,
         || ax::windows_quick_status(pid),
-        || {
-            cg::windows_of(pid)
-                .into_iter()
-                .map(|w| (w.target.window_id, w.layer, w.bounds))
-                .collect()
-        },
+        || cg::frames_of(pid),
     )
 }
 
@@ -262,6 +257,7 @@ pub(super) async fn recover_hidden_app(
             display: id,
             before: seen,
             only_windows: Some(allowed),
+            reserved: false,
             tabs: crate::mac::catch::TabGuard::default(),
             attempts: super::first_window::RECOVERY_PLACEMENT_ATTEMPTS,
             budget: super::first_window::RECOVERY_PLACEMENT_BUDGET,

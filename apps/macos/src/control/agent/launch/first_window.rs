@@ -168,17 +168,19 @@ pub(super) enum Placement {
 }
 
 /// Whether `launch_now` should unhide the app after `show_on_display` finishes
-/// without a confirmed placement. Keeps the app hidden whenever a confirmation
-/// provider is active, any attempt observed a window (moved, failed, or
-/// undescribed), or WindowServer already lists a normal window for the app.
+/// without a confirmed placement. `AppKit` makes a deferred window only once
+/// its app shows. Keeps the app hidden whenever a confirmation provider may
+/// take its new windows (`unreserved`), any attempt observed a window (moved,
+/// failed, or undescribed), or the app doesn't answer that it has none
+/// (`windows`).
 pub(super) fn should_unhide_after_incomplete(
     placement: &Placement,
-    provider_confirmation: bool,
-    has_normal_window: bool,
+    unreserved: bool,
+    windows: Option<&ax::QuickWindows>,
 ) -> bool {
     matches!(placement, Placement::Incomplete { saw_window: false })
-        && !provider_confirmation
-        && !has_normal_window
+        && !unreserved
+        && windows.is_some_and(|w| !w.incomplete && w.windows.is_empty())
 }
 
 pub(super) const PLACEMENT_ATTEMPTS: u32 = 150;
@@ -195,6 +197,9 @@ pub(super) struct ShowOnDisplay {
     /// strictly to these verified window IDs so newly appearing windows cannot
     /// bypass coordinator approval.
     pub(super) only_windows: Option<HashSet<u32>>,
+    /// Whether the launch holds the app's new windows with the confirmation
+    /// provider. A deferred window has no ID to claim before its app shows.
+    pub(super) reserved: bool,
     pub(super) tabs: TabGuard,
     pub(super) attempts: u32,
     pub(super) budget: Duration,
@@ -209,6 +214,7 @@ enum AttemptOutcome {
 
 fn evaluate_move_outcome(
     outcome: &ax::MoveAllOutcome,
+    may_make: bool,
     bounds: Rect,
     only_windows: Option<&HashSet<u32>>,
     frames: impl FnOnce() -> Vec<(u32, i64, Rect)>,
@@ -217,25 +223,32 @@ fn evaluate_move_outcome(
     if outcome.cancelled {
         return AttemptOutcome::Cancelled;
     }
-    if !outcome.is_complete() {
+    let made = ax::MoveAllOutcome {
+        unmade: 0,
+        ..outcome.clone()
+    };
+    let only_unmade = made == ax::MoveAllOutcome::default() && outcome.unmade > 0;
+    if !(only_unmade || made.is_complete()) || (outcome.unmade > 0 && !may_make) {
         return AttemptOutcome::Retry {
             saw_window: outcome.saw_window(),
         };
     }
-    let covered = match only_windows {
-        Some(allowed) => {
-            // Query AX first, then refresh WindowServer frames immediately after.
-            let status = ax_status();
-            let frames = frames();
-            super::hidden_recovery::recovery_unhide_allowed(
-                outcome,
-                allowed,
-                &frames,
-                bounds,
-                status.as_ref(),
-            )
-        }
-        None => cg::all_windows_in_frames(&outcome.moved, &frames(), bounds),
+    let covered = if let Some(allowed) = only_windows {
+        // Query AX first, then refresh WindowServer frames immediately after.
+        let status = ax_status();
+        super::hidden_recovery::recovery_unhide_allowed(
+            outcome,
+            allowed,
+            &frames(),
+            bounds,
+            status.as_ref(),
+        )
+    } else {
+        let (moved, others): (Vec<_>, Vec<_>) = frames()
+            .into_iter()
+            .partition(|(id, ..)| outcome.moved.contains(id));
+        (outcome.unmade == 0 || !cg::any_normal_window(&others))
+            && (only_unmade || cg::all_windows_in_frames(&outcome.moved, &moved, bounds))
     };
     if covered {
         AttemptOutcome::Placed(outcome.moved.clone())
@@ -342,6 +355,7 @@ pub(super) async fn show_on_display(
         display,
         before,
         only_windows,
+        reserved,
         tabs,
         attempts,
         budget,
@@ -411,14 +425,10 @@ pub(super) async fn show_on_display(
                     // Keep the app hidden until every eligible window is on the display.
                     evaluate_move_outcome(
                         &outcome,
+                        reserved || !crate::mac::claims::requires_confirmation(),
                         bounds,
                         only_windows.as_ref(),
-                        || {
-                            cg::windows_of(pid)
-                                .into_iter()
-                                .map(|w| (w.target.window_id, w.layer, w.bounds))
-                                .collect()
-                        },
+                        || cg::frames_of(pid),
                         || ax::windows_quick_status(pid),
                     )
                 })
@@ -437,6 +447,13 @@ pub(super) async fn show_on_display(
                 }
                 if let Some(allowed) = unhide_allowed.as_ref()
                     && !super::hidden_recovery::verify_recovery_unhide(pid, bounds, allowed, &moved)
+                {
+                    return false;
+                }
+                // The provider may have started since the last attempt.
+                if !reserved
+                    && crate::mac::claims::requires_confirmation()
+                    && ax::windows_quick_status(pid).is_none_or(|w| w.incomplete)
                 {
                     return false;
                 }
@@ -473,8 +490,13 @@ pub(super) async fn place_hidden_cold_start(
     cx: &mut AsyncApp,
 ) -> Result<Option<Launched>, ControlError> {
     let pid = h.show.pid;
+    let reserved = h.show.reserved;
     let placement = show_on_display(h.show, h.hide_guard, Arc::clone(&h.still_valid), cx).await;
     if placement == Placement::Cancelled {
+        // Nobody intervened when the app quit, as a second instance does.
+        if off(cx, move || app::process_identity(pid)).await.is_none() {
+            return Ok(None);
+        }
         let intervention =
             classify_cancellation(h.core, h.launch_id, h.id, h.display_lifetime, cx)?;
         note_user_intervened_on_core(h.core, h.launch_id, intervention, cx);
@@ -483,10 +505,10 @@ pub(super) async fn place_hidden_cold_start(
     if matches!(placement, Placement::Incomplete { .. }) {
         let check = h.still_valid;
         off(cx, move || {
-            let confirm = crate::mac::claims::requires_confirmation();
-            if should_unhide_after_incomplete(&placement, confirm, cg::has_normal_window(pid))
-                && check()
-            {
+            let windows = ax::windows_quick_status(pid)
+                .filter(|_| !cg::any_normal_window(&cg::frames_of(pid)));
+            let unreserved = !reserved && crate::mac::claims::requires_confirmation();
+            if should_unhide_after_incomplete(&placement, unreserved, windows.as_ref()) && check() {
                 app::unhide(pid);
             }
         })
@@ -500,268 +522,4 @@ pub(super) async fn place_hidden_cold_start(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use std::cell::Cell;
-
-    fn display_bounds() -> Rect {
-        Rect::new(1728.0, 0.0, 1280.0, 800.0)
-    }
-
-    fn on_display() -> Rect {
-        Rect::new(1900.0, 100.0, 800.0, 600.0)
-    }
-
-    fn on_user_screen() -> Rect {
-        Rect::new(100.0, 100.0, 800.0, 600.0)
-    }
-
-    #[test]
-    fn reservation_decision_fails_only_on_explicit_omniwm_refusal() {
-        let refused = reservation_decision(
-            LaunchReservation::Refused("ownerInstanceUnavailable".into()),
-            "Notes",
-            true,
-        );
-        assert!(
-            matches!(refused, ReservationOutcome::Fail(ref msg) if msg.contains("ownerInstanceUnavailable") && msg.contains("remains hidden")),
-            "explicit OmniWM refusal must hard-fail the launch"
-        );
-
-        assert!(matches!(
-            reservation_decision(
-                LaunchReservation::Unavailable("OmniWM stopped running".into()),
-                "Notes",
-                true,
-            ),
-            ReservationOutcome::Continue(None)
-        ));
-        assert!(matches!(
-            reservation_decision(LaunchReservation::NotNeeded, "Notes", true),
-            ReservationOutcome::Continue(None)
-        ));
-
-        // Without OmniWM and with no windows seen (slow >3s or window-less app),
-        // incomplete placement restores main's non-OmniWM unhide behavior.
-        assert!(should_unhide_after_incomplete(
-            &Placement::Incomplete { saw_window: false },
-            false,
-            false,
-        ));
-        // With OmniWM still active, incomplete placement stays hidden for recovery.
-        assert!(!should_unhide_after_incomplete(
-            &Placement::Incomplete { saw_window: false },
-            true,
-            false,
-        ));
-        // Any observed/failed/undescribed window or WindowServer window stays hidden.
-        assert!(!should_unhide_after_incomplete(
-            &Placement::Incomplete { saw_window: true },
-            false,
-            false,
-        ));
-        assert!(!should_unhide_after_incomplete(
-            &Placement::Incomplete { saw_window: false },
-            false,
-            true,
-        ));
-        assert!(!should_unhide_after_incomplete(
-            &Placement::Cancelled,
-            false,
-            false
-        ));
-    }
-
-    #[test]
-    fn mixed_success_and_undescribed_ax_windows_never_unhide_app() {
-        let bounds = display_bounds();
-        let frames = vec![(1, 0, on_display()), (2, 0, on_user_screen())];
-
-        let mixed = ax::MoveAllOutcome {
-            moved: vec![1],
-            failed: 1,
-            ..ax::MoveAllOutcome::default()
-        };
-        assert_eq!(
-            evaluate_move_outcome(&mixed, bounds, None, || frames.clone(), || None),
-            AttemptOutcome::Retry { saw_window: true }
-        );
-
-        let with_undescribed = ax::MoveAllOutcome {
-            moved: vec![1],
-            undescribed: 1,
-            ..ax::MoveAllOutcome::default()
-        };
-        assert_eq!(
-            evaluate_move_outcome(
-                &with_undescribed,
-                bounds,
-                None,
-                || vec![(1, 0, on_display())],
-                || None,
-            ),
-            AttemptOutcome::Retry { saw_window: true }
-        );
-
-        // Both reported moved, but window 2 has not landed inside display bounds yet.
-        let unconfirmed = ax::MoveAllOutcome {
-            moved: vec![1, 2],
-            failed: 0,
-            undescribed: 0,
-            unapproved: 0,
-            cancelled: false,
-        };
-        assert_eq!(
-            evaluate_move_outcome(&unconfirmed, bounds, None, || frames.clone(), || None),
-            AttemptOutcome::Retry { saw_window: true }
-        );
-
-        // Window 2 missing from WindowServer frames also stays unconfirmed.
-        assert_eq!(
-            evaluate_move_outcome(
-                &unconfirmed,
-                bounds,
-                None,
-                || vec![(1, 0, on_display())],
-                || None,
-            ),
-            AttemptOutcome::Retry { saw_window: true }
-        );
-
-        // Only once every eligible window moved, none is undescribed, AND all sit in bounds.
-        assert_eq!(
-            evaluate_move_outcome(
-                &unconfirmed,
-                bounds,
-                None,
-                || vec![(1, 0, on_display()), (2, 0, on_display())],
-                || None,
-            ),
-            AttemptOutcome::Placed(vec![1, 2])
-        );
-
-        for outcome in [&mixed, &with_undescribed] {
-            let unhid = Cell::new(false);
-            let start = Instant::now();
-            let placement = futures::executor::block_on(run_show_on_display(PlacementRun {
-                attempts: 3,
-                deadline: start + Duration::from_secs(5),
-                still_valid: &|| true,
-                attempt_place: |_| {
-                    let step =
-                        evaluate_move_outcome(outcome, bounds, None, || frames.clone(), || None);
-                    async move { step }
-                },
-                stop_hide: || async {},
-                unhide: |_| {
-                    unhid.set(true);
-                    async { true }
-                },
-                now: || start,
-                sleep: |_| async {},
-            }));
-            assert_eq!(placement, Placement::Incomplete { saw_window: true });
-            assert!(!unhid.get(), "incomplete AX placement must never unhide");
-            assert!(!should_unhide_after_incomplete(&placement, false, false));
-        }
-    }
-
-    #[test]
-    fn overall_deadline_bounds_retries_across_attempts() {
-        let start = Instant::now();
-        let clock = Cell::new(start);
-        let attempts_run = Cell::new(0u32);
-        let unhid = Cell::new(false);
-        let placement = futures::executor::block_on(run_show_on_display(PlacementRun {
-            attempts: PLACEMENT_ATTEMPTS,
-            deadline: start + Duration::from_secs(5),
-            still_valid: &|| true,
-            attempt_place: |_| {
-                attempts_run.set(attempts_run.get() + 1);
-                clock.set(clock.get() + Duration::from_secs(2));
-                async { AttemptOutcome::Retry { saw_window: false } }
-            },
-            stop_hide: || async {},
-            unhide: |_| {
-                unhid.set(true);
-                async { true }
-            },
-            now: || clock.get(),
-            sleep: |d| {
-                clock.set(clock.get() + d);
-                async {}
-            },
-        }));
-        assert_eq!(placement, Placement::Incomplete { saw_window: false });
-        assert_eq!(attempts_run.get(), 3);
-        assert!(!unhid.get());
-    }
-
-    #[test]
-    fn validity_guard_trips_on_user_action_takeover_or_display_end() {
-        let live = Arc::new(AtomicBool::new(true));
-        let stopped = Arc::new(AtomicBool::new(false));
-        let acted = Arc::new(AtomicBool::new(false));
-        let guard = build_validity_guard(
-            Arc::clone(&live),
-            {
-                let stopped = Arc::clone(&stopped);
-                move || stopped.load(Ordering::Acquire)
-            },
-            {
-                let acted = Arc::clone(&acted);
-                move || acted.load(Ordering::Acquire)
-            },
-        );
-        assert!(guard());
-
-        // User action during async waits trips the guard and cancels before move/unhide.
-        acted.store(true, Ordering::Release);
-        assert!(!guard());
-        let start = Instant::now();
-        let moved = Cell::new(false);
-        let unhid = Cell::new(false);
-        let placement = futures::executor::block_on(run_show_on_display(PlacementRun {
-            attempts: 5,
-            deadline: start + Duration::from_secs(5),
-            still_valid: &*guard,
-            attempt_place: |_| {
-                moved.set(true);
-                async { AttemptOutcome::Placed(vec![1]) }
-            },
-            stop_hide: || async {},
-            unhide: |_| {
-                unhid.set(true);
-                async { true }
-            },
-            now: || start,
-            sleep: |_| async {},
-        }));
-        assert_eq!(placement, Placement::Cancelled);
-        assert!(!moved.get());
-        assert!(!unhid.get());
-
-        // Reset user action; Takeover during stop_hide suppresses unhide.
-        acted.store(false, Ordering::Release);
-        assert!(guard());
-        let unhid = Cell::new(false);
-        let placement = futures::executor::block_on(run_show_on_display(PlacementRun {
-            attempts: 5,
-            deadline: start + Duration::from_secs(5),
-            still_valid: &*guard,
-            attempt_place: |_| async { AttemptOutcome::Placed(vec![1]) },
-            stop_hide: || {
-                stopped.store(true, Ordering::Release);
-                async {}
-            },
-            unhide: |_| {
-                unhid.set(true);
-                async { true }
-            },
-            now: || start,
-            sleep: |_| async {},
-        }));
-        assert_eq!(placement, Placement::Cancelled);
-        assert!(!unhid.get());
-    }
-}
+mod tests;

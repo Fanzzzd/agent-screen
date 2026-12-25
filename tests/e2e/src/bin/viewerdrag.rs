@@ -225,6 +225,9 @@ fn check_custom_drag_window(ctx: &Ctx, custom_state: &Path) -> Result<()> {
         (before_custom.y + before_custom.height - 10.0) / h,
     );
     let c_by = (0.10, 0.14);
+    agent_screen_tests::viewer_pointer(control, ctx.id, c_from, None)?;
+    sleep_ms(600);
+    let first = fs_err::read_to_string(custom_state)?;
     agent_screen_tests::viewer_pointer(
         control,
         ctx.id,
@@ -253,9 +256,9 @@ fn check_custom_drag_window(ctx: &Ctx, custom_state: &Path) -> Result<()> {
     }
     let reached = fs_err::read_to_string(custom_state).unwrap_or_default();
     check(
-        "the first press on a background window's own drag view reaches it, and the drag follows",
-        reached.starts_with("downs=1 ") && !reached.ends_with("drags=0"),
-        &reached,
+        "as on a real screen, the first click on a background window only activates it, and the next press drags its own drag view",
+        first == "active" && reached.starts_with("downs=1 ") && !reached.ends_with("drags=0"),
+        format!("{first} -> {reached}"),
     );
     check(
         "a custom-title-bar window yanked off the display after mouseUp returns at its dragged position, at its size",

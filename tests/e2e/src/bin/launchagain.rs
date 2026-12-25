@@ -2,14 +2,15 @@
 //! arguments, as an agent that lost track of its window does (issue #29).
 //! The Electron fixture allows one instance, as packaged Electron apps do:
 //! the second one quits at once. The call must not answer "did not start".
+//! An app that quits as it starts, with no other instance, fails saying so.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e launchagain
 
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, e2e_main, e2e_println, fixture, json, require_electron,
-    run, sleep_ms, start_test_app, stop_test_app,
+    Control, allow_on_your_screen, check, e2e_main, e2e_println, fixture, json, menu_choice_app,
+    require_electron, run, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::Result;
 use serde_json::Value;
@@ -92,6 +93,22 @@ fn test(electron: &std::path::Path, pids: &mut Vec<i64>) -> Result<()> {
         "launching it again answers with the running app's window, or says it is already running",
         again.as_ref().is_ok_and(|a| !a["window"].is_null()) || error.contains("already running"),
         format!("{again:?}"),
+    );
+    let quits = control.call(
+        "launchApp",
+        json!({
+            "sessionKey": "launchagain",
+            "displayId": id,
+            "app": menu_choice_app()?,
+            "environment": { "MENU_QUIT": "1" },
+        }),
+    );
+    check(
+        "an app that quits as it starts fails saying so",
+        quits
+            .as_ref()
+            .is_err_and(|e| format!("{e:#}").contains("quit as it started")),
+        format!("{quits:?}"),
     );
     control
         .call(

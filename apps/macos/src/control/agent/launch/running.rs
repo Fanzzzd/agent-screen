@@ -101,12 +101,31 @@ pub(in crate::control::agent) async fn unclaim_and_already_running(
     instances_before: &[i32],
     cx: &mut AsyncApp,
 ) -> Result<Launched, ControlError> {
+    unclaim(core, id, pid, cx);
+    already_running(core, id, name, instances_before, cx).await
+}
+
+fn unclaim(core: &Entity<Core>, id: DisplayId, pid: i32, cx: &mut AsyncApp) {
     core.update(cx, |c, _| {
         if let Some(d) = c.displays.get_mut(id) {
             d.started.remove(&pid);
         }
     });
-    already_running(core, id, name, instances_before, cx).await
+}
+
+/// Fail the launch of `name`, whose process `pid` is gone.
+pub(super) fn quit_at_start(
+    core: &Entity<Core>,
+    launch_id: LaunchId,
+    id: DisplayId,
+    pid: i32,
+    name: &str,
+    cx: &mut AsyncApp,
+) -> ControlError {
+    unclaim(core, id, pid, cx);
+    let message = format!("{name} quit as it started");
+    record_pid_start_failure(core, launch_id, false, &message, cx);
+    ControlError::failed(message)
 }
 
 /// Start a Chromium or Electron app with a private DevTools pipe (ADR 0010,

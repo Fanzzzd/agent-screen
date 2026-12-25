@@ -17,8 +17,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, json, kill_ours, menu_choice_app, our_binary, out, run_e2e, sh, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, Window, check, json, kill_ours, menu_choice_app, our_binary, out, run_e2e, sh,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -97,10 +97,10 @@ fn test(fixture: &std::path::Path) -> Result<()> {
                 .with_context(|| format!("no {name} in {tree}"))?;
             Ok(found[1].parse()?)
         };
-        let set = |index: u64, value: &str| {
+        let set = |role: &str, name: &str, value: &str| {
             call(
                 "elementAction",
-                json!({ "element": index, "action": "set_value", "value": value }),
+                json!({ "element": element(role, name)?, "action": "set_value", "value": value }),
             )
         };
 
@@ -109,7 +109,7 @@ fn test(fixture: &std::path::Path) -> Result<()> {
             ("popupbutton", "Fruit", "Banana", "fruit=Banana"),
             ("combobox", "Color", "Blue", "color=Blue"),
         ] {
-            let result = set(element(role, name)?, value);
+            let result = set(role, name, value);
             let mut shown = String::new();
             for _ in 0..20 {
                 shown = title()?;
@@ -127,7 +127,6 @@ fn test(fixture: &std::path::Path) -> Result<()> {
 
         // A title with a space, which is never typed, a repeated key, CJK,
         // and a title an earlier item starts with.
-        let fruit = element("popupbutton", "Fruit")?;
         for (value, outcome) in [
             ("Dragon fruit", Outcome::Refused("never types one")),
             ("10", Outcome::Chosen),
@@ -139,7 +138,7 @@ fn test(fixture: &std::path::Path) -> Result<()> {
             ("Banana", Outcome::Chosen),
         ] {
             let before = title()?;
-            let result = set(fruit, value);
+            let result = set("popupbutton", "Fruit", value);
             let mut shown = String::new();
             for _ in 0..20 {
                 shown = title()?;
@@ -174,7 +173,7 @@ fn test(fixture: &std::path::Path) -> Result<()> {
         }
 
         // Keys go out only once the pop-up is the app's focused element.
-        let locked = set(element("popupbutton", "Locked")?, "Kiwi");
+        let locked = set("popupbutton", "Locked", "Kiwi");
         let shown = title()?;
         check(
             "a pop-up that takes no focus gets no key",
@@ -189,7 +188,7 @@ fn test(fixture: &std::path::Path) -> Result<()> {
         // The note field takes focus once the pop-up has taken its first
         // key: the rest must not land there, no menu may open, and the
         // call must not succeed.
-        let jump = set(element("popupbutton", "Jump")?, "Blueberry");
+        let jump = set("popupbutton", "Jump", "Blueberry");
         sleep_ms(300);
         let shown = title()?;
         check(
@@ -202,7 +201,7 @@ fn test(fixture: &std::path::Path) -> Result<()> {
             format!("{jump:?}; {shown}"),
         );
         // A WebKit page's select may open its menu on a key: none is sent.
-        let web = set(element("popupbutton", "Web fruit")?, "Kiwi");
+        let web = set("popupbutton", "Web fruit", "Kiwi");
         check(
             "a WebKit page's select is refused before any key",
             web.as_ref().err().is_some_and(|e| {
@@ -212,8 +211,7 @@ fn test(fixture: &std::path::Path) -> Result<()> {
             format!("{web:?}"),
         );
 
-        let color = element("combobox", "Color")?;
-        let wrong_case = set(fruit, "banana");
+        let wrong_case = set("popupbutton", "Fruit", "banana");
         check(
             "a wrong-case item title fails and names what the pop-up shows",
             wrong_case
@@ -222,7 +220,7 @@ fn test(fixture: &std::path::Path) -> Result<()> {
                 .is_some_and(|e| format!("{e:#}").contains("shows \"Banana\"")),
             format!("{wrong_case:?}"),
         );
-        let commit = set(color, "Reject");
+        let commit = set("combobox", "Color", "Reject");
         check(
             "a combo commit the app rejects fails and names the value it restored",
             commit
@@ -232,7 +230,7 @@ fn test(fixture: &std::path::Path) -> Result<()> {
             format!("{commit:?}"),
         );
         for value in ["Cherry\n", " Banana", "\u{f701}Banana"] {
-            let rejected = set(fruit, value);
+            let rejected = set("popupbutton", "Fruit", value);
             check(
                 &format!("the title {value:?} is refused before any key"),
                 rejected
@@ -248,7 +246,7 @@ fn test(fixture: &std::path::Path) -> Result<()> {
         let pending = c.begin(
             "elementAction",
             json!({ "sessionKey": KEY, "displayId": id, "windowId": window,
-                "element": color, "action": "set_value", "value": "Slow" }),
+                "element": element("combobox", "Color")?, "action": "set_value", "value": "Slow" }),
         )?;
         for _ in 0..100 {
             if marker.exists() {
@@ -275,7 +273,7 @@ fn test(fixture: &std::path::Path) -> Result<()> {
         let pending = c.begin(
             "elementAction",
             json!({ "sessionKey": KEY, "displayId": id, "windowId": window,
-                "element": fruit, "action": "set_value", "value": "Cherry" }),
+                "element": element("popupbutton", "Fruit")?, "action": "set_value", "value": "Cherry" }),
         )?;
         sleep_ms(100);
         call("debugTakeover", json!({ "active": true }))?;
@@ -331,12 +329,22 @@ for w in list {{
             "elementAction",
             json!({ "element": open_pane, "action": "press" }),
         )?;
-        for _ in 0..30 {
-            if pane_state.exists() {
+        let pane_at = |starts: &str| -> Result<Option<[f64; 2]>> {
+            let listed = c.call("listWindows", json!({ "displayId": id }))?;
+            let windows: Vec<Window> = serde_json::from_value(listed["windows"].clone())?;
+            let window = windows.iter().find(|w| w.title.starts_with(starts));
+            Ok(window.map(|w| [w.x, w.y]))
+        };
+        let mut under_host = false;
+        for _ in 0..40 {
+            sleep_ms(50);
+            let pane = pane_at("pane=")?;
+            under_host = pane.is_some() && pane == pane_at("PaneHost")?;
+            if under_host {
                 break;
             }
-            sleep_ms(50);
         }
+        anyhow::ensure!(under_host, "the .appex pane never sat under its host");
         c.call(
             "click",
             json!({ "sessionKey": KEY, "displayId": id, "x": 635, "y": 194 }),

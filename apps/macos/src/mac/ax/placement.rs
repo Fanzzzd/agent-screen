@@ -111,8 +111,11 @@ pub(crate) fn move_into_if(
 pub(crate) struct MoveAllOutcome {
     /// Window IDs of eligible `AXWindow` elements that moved successfully.
     pub(crate) moved: Vec<u32>,
-    /// Eligible `AXWindow` elements whose move failed or lacked a window ID.
+    /// Eligible `AXWindow` elements whose move failed.
     pub(crate) failed: usize,
+    /// Eligible `AXWindow` elements that sit in `bounds` but have no window ID:
+    /// `AppKit` makes a deferred window only once its app shows.
+    pub(crate) unmade: usize,
     /// Elements in `AXWindows` whose `AXRole` could not be read yet.
     pub(crate) undescribed: usize,
     /// Eligible or unidentified `AXWindow` elements outside the verified
@@ -125,20 +128,25 @@ pub(crate) struct MoveAllOutcome {
 
 impl MoveAllOutcome {
     /// True only when at least one eligible window moved and no window failed,
-    /// stayed undescribed, sat outside the verified allowed set, or was
+    /// is still to be made, stayed undescribed, sat outside the verified allowed set, or was
     /// cancelled.
     pub(crate) fn is_complete(&self) -> bool {
         !self.cancelled
             && self.failed == 0
+            && self.unmade == 0
             && self.undescribed == 0
             && self.unapproved == 0
             && !self.moved.is_empty()
     }
 
-    /// True when `AXWindows` exposed any moved, failed, undescribed, or
-    /// unapproved window.
+    /// True when `AXWindows` exposed any moved, failed, unmade, undescribed,
+    /// or unapproved window.
     pub(crate) fn saw_window(&self) -> bool {
-        self.failed > 0 || self.undescribed > 0 || self.unapproved > 0 || !self.moved.is_empty()
+        self.failed > 0
+            || self.unmade > 0
+            || self.undescribed > 0
+            || self.unapproved > 0
+            || !self.moved.is_empty()
     }
 }
 
@@ -264,6 +272,10 @@ fn move_filtered_into_if(
         match move_element_into_if(&w, bounds, still_valid) {
             Ok(()) => match window_id(&w) {
                 Some(id) => outcome.moved.push(id),
+                // An app may take the write and clamp or ignore it.
+                None if super::frame(&w).is_some_and(|f| bounds.contains(f.mid())) => {
+                    outcome.unmade += 1;
+                }
                 None => outcome.failed += 1,
             },
             Err(MoveError::Cancelled) => {
@@ -719,6 +731,7 @@ mod allowed_filter_tests {
         let partial = MoveAllOutcome {
             moved: vec![101],
             failed: 0,
+            unmade: 0,
             undescribed: 0,
             unapproved: 1,
             cancelled: false,
