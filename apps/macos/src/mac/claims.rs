@@ -4,8 +4,8 @@
 //! it is off every claimed display.
 
 use agent_screen_model::claims::{
-    AfterLeaving, Claims, MoveClaim, MoveFor, Publication, WorkspaceReturn, after_leaving,
-    move_claim,
+    AfterLeaving, AfterRelease, Claims, MoveClaim, MoveFor, Publication, WorkspaceReturn,
+    after_leaving, move_claim,
 };
 use agent_screen_model::stranding::{Held, Sighting, stranded};
 use parking_lot::Mutex;
@@ -372,6 +372,44 @@ pub(crate) fn is_off_or_filed(window: u32, moved: bool, mut filed: impl FnMut() 
             AfterLeaving::Keep => std::thread::sleep(Duration::from_millis(50)),
         }
     }
+}
+
+/// Check both sides of publication, outside the lock. An app can show
+/// its window again without changing the generation of our claim.
+pub(crate) fn release_if_closed(
+    display: u32,
+    window: u32,
+    closed: impl FnOnce() -> bool,
+    after_release: impl FnOnce() -> AfterRelease,
+) -> Option<bool> {
+    let observed = with_desired(|c| c.generation_of(window));
+    if !closed() {
+        return None;
+    }
+    let mut released = false;
+    change(|c| {
+        released = c.closed_before_return(display, window, observed);
+        released && observed.is_some()
+    });
+    if !released {
+        return Some(false);
+    }
+    let after = after_release();
+    let generation = {
+        let mut claims = CLAIMS.lock();
+        match claims.reconcile_return(display, window, after, write) {
+            Err(error) => {
+                tracing::warn!("claims: could not reconcile window {window}: {error}");
+                return Some(false);
+            }
+            Ok(Some(done)) => return Some(done),
+            Ok(None) => claims.published().generation_of(window),
+        }
+    };
+    let ready = generation.is_some()
+        && window_confirmed(window)
+        && with_desired(|c| c.generation_of(window) == generation);
+    (!ready).then_some(false)
 }
 
 /// After a move meant to take a window off the claimed displays: release it

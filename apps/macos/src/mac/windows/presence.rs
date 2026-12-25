@@ -489,6 +489,9 @@ pub(crate) enum LeftWhen {
     /// It is off the display, wherever it is: an ordinary window may sit in
     /// `AeroSpace`'s closet, which no display list has.
     OffDisplay,
+    /// An ordinary window after a failed Transit move. Its disappearance
+    /// can be a side effect of the move.
+    AfterTransit,
     /// It is on another listed display, for a Hosted Panel.
     OnAnother,
 }
@@ -507,7 +510,7 @@ pub(super) fn left_when(
 ) -> bool {
     match placed(display, target, windows, online) {
         Some(Departure::Left) => true,
-        Some(Departure::Unknown) => when == LeftWhen::OffDisplay,
+        Some(Departure::Unknown) => when != LeftWhen::OnAnother,
         Some(Departure::Here) | None => false,
     }
 }

@@ -389,6 +389,41 @@ fn user_desktops() -> Vec<u64> {
     agent_screen_model::spaces::user_desktops(&all, &active)
 }
 
+/// Before attempting a move, an app can have closed a window but retained
+/// its old frame. A failed move itself can temporarily hide a live window.
+pub(crate) fn ordered_out(target: WindowTarget) -> bool {
+    agent_screen_model::stranding::ordered_out_before_return(
+        || cg::space_count(target.window_id),
+        || ax::omits_window(target) && !crate::mac::app::is_hidden(target.pid),
+        || cg::retained_off_screen(target),
+    )
+}
+
+/// Reconcile a window its app may have shown during claim publication.
+/// Only the same owner can resume a move, and never from another screen.
+pub(crate) fn release_ordered_out(display: u32, target: WindowTarget) -> Option<bool> {
+    use agent_screen_model::claims::AfterRelease;
+    claims::release_if_closed(
+        display,
+        target.window_id,
+        || ordered_out(target),
+        || {
+            if ordered_out(target)
+                || window_gone(target)
+                || windows::already_left(display, target, windows::LeftWhen::OffDisplay)
+            {
+                AfterRelease::GoneOrElsewhere
+            } else if cg::window_owners().and_then(|m| m.get(&target.window_id).copied())
+                == Some(target.pid)
+            {
+                AfterRelease::SameWindow
+            } else {
+                AfterRelease::UnknownOwner
+            }
+        },
+    )
+}
+
 /// Whether the window closed: a window on a hidden Space can have no listed
 /// frame, and one its app ordered out no Space either. Blocking.
 pub(crate) fn window_gone(target: WindowTarget) -> bool {

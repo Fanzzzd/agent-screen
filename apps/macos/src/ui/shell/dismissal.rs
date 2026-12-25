@@ -419,9 +419,12 @@ impl Shell {
                         return (true, screen);
                     }
                     let left = windows::return_home(target.window_id, || {
-                        dismissal::give_back(target, home.as_ref(), main_name.as_deref())
+                        return_or_release(
+                            only_from_display,
+                            || dismissal::release_ordered_out(id, target),
+                            || dismissal::give_back(target, home.as_ref(), main_name.as_deref()),
+                        )
                     });
-                    // A live window on a hidden Space may have no bounds.
                     let left = left || dismissal::window_gone(target);
                     (left, screen)
                 })
@@ -472,4 +475,45 @@ impl Shell {
             left
         })
     }
+}
+
+fn return_or_release(
+    when: Option<LeftWhen>,
+    release_closed: impl FnOnce() -> Option<bool>,
+    give_back: impl FnOnce() -> bool,
+) -> bool {
+    if when == Some(LeftWhen::OffDisplay)
+        && let Some(released) = release_closed()
+    {
+        return released;
+    }
+    give_back()
+}
+
+#[test]
+fn a_failed_transit_move_cannot_turn_a_live_window_into_a_closed_one() {
+    let released = || Some(true);
+    let stayed = || false;
+    assert!(return_or_release(
+        Some(LeftWhen::OffDisplay),
+        released,
+        stayed
+    ));
+    for when in [
+        Some(LeftWhen::AfterTransit),
+        Some(LeftWhen::OnAnother),
+        None,
+    ] {
+        assert!(!return_or_release(when, released, stayed));
+    }
+    assert!(return_or_release(
+        Some(LeftWhen::OffDisplay),
+        || None,
+        || true
+    ));
+    assert!(!return_or_release(
+        Some(LeftWhen::OffDisplay),
+        || Some(false),
+        || true
+    ));
 }

@@ -25,6 +25,7 @@ pub(crate) enum EndRequestPlan {
     VirtualStart {
         binding: DisplayBinding,
         recorded: Vec<WindowTarget>,
+        handovers: Vec<WindowTarget>,
         not_its: HashSet<u32>,
     },
     JoinTransaction {
@@ -74,6 +75,13 @@ pub(crate) fn classify_end_request<H>(
             return EndRequestPlan::VirtualStart {
                 binding,
                 recorded,
+                handovers: d
+                    .records
+                    .values()
+                    .chain(d.returned_records.values())
+                    .filter(|r| r.origin == Origin::HandedOver)
+                    .map(|r| r.target)
+                    .collect(),
                 not_its,
             };
         }
@@ -159,13 +167,15 @@ pub(in crate::control::agent) async fn end_display(
         EndRequestPlan::VirtualStart {
             binding,
             recorded,
+            handovers,
             not_its: pre_not_its,
         } => {
-            let (shown, away) = off(cx, move || {
+            let (shown, away, owners) = off(cx, move || {
                 let shown = windows::on_display(id);
-                let ids = shown.iter().map(|w| w.target.window_id).collect();
+                let ids: HashSet<_> = shown.iter().map(|w| w.target.window_id).collect();
+                let owners = handover_names(id, handovers, &ids);
                 let away = windows::held_off_screen(id, &recorded, &ids, &pre_not_its);
-                (shown, away)
+                (shown, away, owners)
             })
             .await;
             let lifetime = core.update(cx, |core, cx| {
@@ -173,31 +183,41 @@ pub(in crate::control::agent) async fn end_display(
                     && let Some(not_its) = ends_here(d, &binding)
                 {
                     let lt = d.lifetime;
-                    let mut in_flight_handovers: FxHashSet<u32> = core
+                    let mut in_flight_handovers: FxHashMap<u32, i32> = core
                         .in_flight_returning_handovers(id, lt)
                         .into_iter()
-                        .filter(|w| {
+                        .filter_map(|w| {
                             d.returned_records
-                                .get(w)
-                                .is_some_and(|r| r.origin == Origin::HandedOver)
+                                .get(&w)
+                                .filter(|r| r.origin == Origin::HandedOver)
+                                .map(|r| (w, r.target.pid))
                         })
                         .collect();
                     for w in core.displays.turn_leaving(id) {
-                        if core.displays.turns.slot(w).is_some_and(|s| {
+                        if let Some(slot) = core.displays.turns.slot(w).filter(|s| {
                             s.moving
                                 && s.holder == id
                                 && s.moving_origin == Some(Origin::HandedOver)
                         }) {
-                            in_flight_handovers.insert(w);
+                            in_flight_handovers.insert(w, slot.pid);
                         }
                     }
-                    let seed = build_end_seed(
+                    let mut seed = build_end_seed(
                         &shown,
                         &away,
                         &d.records,
                         &d.started,
                         &not_its,
                         &in_flight_handovers,
+                    );
+                    seed_owners(
+                        &mut seed,
+                        d.records
+                            .values()
+                            .chain(d.returned_records.values().filter(|r| {
+                                in_flight_handovers.get(&r.target.window_id) == Some(&r.target.pid)
+                            })),
+                        &owners,
                     );
                     core.end_with_seed(id, EndReason::Finished, Some(seed), cx);
                     return Ok(binding.lifetime);
@@ -223,20 +243,55 @@ pub(in crate::control::agent) async fn end_display(
     }
 }
 
+fn handover_names(
+    id: DisplayId,
+    handovers: Vec<WindowTarget>,
+    shown: &HashSet<u32>,
+) -> std::collections::HashMap<WindowTarget, String> {
+    let mut names = std::collections::HashMap::new();
+    let mut missing = HashSet::new();
+    for target in handovers {
+        if let Some(w) = windows::seen_on(id, target.window_id)
+            && w.target == target
+            && !w.app.is_empty()
+        {
+            names.insert(target, w.app);
+        } else if !shown.contains(&target.window_id) {
+            missing.insert(target);
+        }
+    }
+    names.extend(cg::owner_names(&missing));
+    names
+}
+
+fn seed_owners<'a>(
+    seed: &mut EndSeed,
+    records: impl Iterator<Item = &'a crate::model::Record>,
+    owners: &std::collections::HashMap<WindowTarget, String>,
+) {
+    for r in records.filter(|r| r.origin == Origin::HandedOver) {
+        if let Some(name) = owners.get(&r.target) {
+            seed.handover_apps.insert(r.target.window_id, name.clone());
+        }
+    }
+}
+
 pub(crate) fn build_end_seed(
     shown: &[windows::Window],
     away: &[(windows::Window, agent_screen_model::presence::Presence)],
     records: &std::collections::BTreeMap<u32, crate::model::Record>,
     started: &std::collections::BTreeSet<i32>,
     not_its: &HashSet<u32>,
-    in_flight_handovers: &FxHashSet<u32>,
+    in_flight_handovers: &FxHashMap<u32, i32>,
 ) -> EndSeed {
     let mut seed = EndSeed::default();
     let mut seen_review = FxHashSet::default();
     let mut push_window = |w: &windows::Window, off_screen: Option<&str>| {
         let wid = w.target.window_id;
-        if in_flight_handovers.contains(&wid) {
-            seed.handover_apps.insert(wid, w.app.clone());
+        if let Some(&pid) = in_flight_handovers.get(&wid) {
+            if pid == w.target.pid && off_screen.is_none() && !w.app.is_empty() {
+                seed.handover_apps.insert(wid, w.app.clone());
+            }
             return;
         }
         if not_its.contains(&wid) {
@@ -251,7 +306,12 @@ pub(crate) fn build_end_seed(
         let origin = record.map_or(unrecorded, |r| r.origin.as_str());
         let disposition = record.and_then(|r| r.disposition);
         if record.is_some_and(|r| r.origin == Origin::HandedOver) {
-            seed.handover_apps.insert(wid, w.app.clone());
+            if off_screen.is_none()
+                && !w.app.is_empty()
+                && record.is_some_and(|r| r.target == w.target)
+            {
+                seed.handover_apps.insert(wid, w.app.clone());
+            }
             return;
         }
         if (off_screen.is_some() || !w.off_display) && seen_review.insert(wid) {
@@ -414,7 +474,7 @@ mod tests {
         // Window 23 is already in `not_its` (its Take Back removed its record)
         // AND in `in_flight_handovers` while placement is still running.
         let not_its = HashSet::from([23]);
-        let in_flight = FxHashSet::from_iter([23]);
+        let in_flight = FxHashMap::from_iter([(23, 6)]);
         let seed = build_end_seed(&shown, &away, &records, &started, &not_its, &in_flight);
         assert_eq!(
             seed.handover_apps.get(&23).map(String::as_str),
@@ -495,6 +555,70 @@ mod tests {
     }
 
     #[test]
+    fn an_in_flight_return_does_not_take_a_replacement_windows_name() {
+        let seed = build_end_seed(
+            &[win(23, 9, "Replacement", "", 0, false)],
+            &[],
+            &BTreeMap::new(),
+            &BTreeSet::new(),
+            &HashSet::from([23]),
+            &FxHashMap::from_iter([(23, 6)]),
+        );
+        assert!(!seed.handover_apps.contains_key(&23));
+    }
+
+    #[test]
+    fn failed_replies_keep_the_owner_captured_for_the_exact_window() {
+        let records = [
+            rec(20, 3, Origin::HandedOver, None),
+            rec(21, 4, Origin::HandedOver, None),
+            rec(22, 5, Origin::HandedOver, None),
+        ];
+        let mut seed = EndSeed::default();
+        let mut owners = std::collections::HashMap::from([
+            (records[0].target, "Notes".into()),
+            (
+                WindowTarget {
+                    window_id: 21,
+                    pid: 9,
+                },
+                "Other owner".into(),
+            ),
+            (
+                WindowTarget {
+                    window_id: 23,
+                    pid: 5,
+                },
+                "Reused PID".into(),
+            ),
+        ]);
+        seed_owners(&mut seed, records.iter(), &owners);
+        let mut tx = EndDisplayTransaction::new(
+            7,
+            1,
+            EndReason::Finished,
+            None,
+            vec![],
+            records.iter().map(|r| {
+                (
+                    r.target,
+                    seed.handover_apps.get(&r.target.window_id).cloned(),
+                    false,
+                )
+            }),
+        );
+        for record in &records {
+            tx.fail(record.target.window_id, "stayed").unwrap();
+        }
+        let reply = end_transaction_reply(&tx);
+        assert_eq!(reply["failed"][0]["app"], "Notes");
+        assert!(reply["failed"][1]["app"].is_null());
+        assert!(reply["failed"][2]["app"].is_null());
+        owners.insert(records[0].target, "Replacement".into());
+        assert_eq!(end_transaction_reply(&tx), reply);
+    }
+
+    #[test]
     fn a_claimed_panel_is_listed_once_it_returned() {
         let shown = vec![
             win(20, 3, "Preview", "Photo", 0, false),
@@ -507,7 +631,7 @@ mod tests {
             &records,
             &BTreeSet::new(),
             &HashSet::new(),
-            &FxHashSet::default(),
+            &FxHashMap::default(),
         );
         let target = |window_id| WindowTarget { pid: 3, window_id };
         let mut tx = EndDisplayTransaction::new(
@@ -554,7 +678,7 @@ mod tests {
             &BTreeMap::from([handed_over(20), handed_over(24)]),
             &BTreeSet::new(),
             &HashSet::new(),
-            &FxHashSet::default(),
+            &FxHashMap::default(),
         );
         assert!(seed.review_windows.is_empty());
         let handover = |window_id| {
