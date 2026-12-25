@@ -1,6 +1,27 @@
 use super::*;
 
 #[test]
+fn an_ordered_out_window_releases_only_its_unchanged_claim() {
+    let mut claims = Claims::new();
+    claims.add_display(3);
+    claims.add_display(4);
+    claims.claim(7, 3);
+    claims.claim(8, 3);
+    let before = claims.generation_of(7);
+    claims.claim(7, 3);
+    assert!(!claims.closed_before_return(3, 7, before));
+    claims.begin_move(7);
+    assert!(!claims.closed_before_return(3, 7, claims.generation_of(7)));
+    claims.end_move(7);
+    assert!(!claims.closed_before_return(4, 7, claims.generation_of(7)));
+    assert_eq!(claims.display_of(7), Some(3));
+    assert!(claims.closed_before_return(3, 7, claims.generation_of(7)));
+    assert_eq!(claims.display_of(7), None);
+    assert_eq!(claims.display_of(8), Some(3));
+    assert!(claims.closed_before_return(3, 7, None));
+}
+
+#[test]
 fn transit_needs_the_same_exclusive_claims_across_the_probe() {
     let mut claims = Claims::new();
     claims.add_display(3);

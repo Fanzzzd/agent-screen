@@ -389,6 +389,16 @@ fn user_desktops() -> Vec<u64> {
     agent_screen_model::spaces::user_desktops(&all, &active)
 }
 
+/// Before attempting a move, an app can have closed a window but retained
+/// its old frame. A failed move itself can temporarily hide a live window.
+pub(crate) fn ordered_out(target: WindowTarget) -> bool {
+    agent_screen_model::stranding::ordered_out_before_return(
+        || cg::space_count(target.window_id),
+        || ax::omits_window(target) && !crate::mac::app::is_hidden(target.pid),
+        || cg::retained_off_screen(target),
+    )
+}
+
 /// Whether the window closed: a window on a hidden Space can have no listed
 /// frame, and one its app ordered out no Space either. Blocking.
 pub(crate) fn window_gone(target: WindowTarget) -> bool {

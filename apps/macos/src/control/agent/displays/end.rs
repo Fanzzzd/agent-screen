@@ -154,7 +154,7 @@ pub(in crate::control::agent) async fn end_display(
         EndRequestPlan::User(binding) => Ok(end_user_display(core, id, &binding, cx)),
         EndRequestPlan::JoinTransaction { lifetime } => {
             wait_end_transaction(core, id, lifetime, cx).await;
-            transaction_reply_or_ended(core, id, lifetime, cx)
+            transaction_reply_or_ended(core, id, lifetime, cx).await
         }
         EndRequestPlan::VirtualStart {
             binding,
@@ -218,7 +218,7 @@ pub(in crate::control::agent) async fn end_display(
                 ))
             })?;
             wait_end_transaction(core, id, lifetime, cx).await;
-            transaction_reply_or_ended(core, id, lifetime, cx)
+            transaction_reply_or_ended(core, id, lifetime, cx).await
         }
     }
 }
@@ -295,23 +295,44 @@ async fn wait_end_transaction(
     }
 }
 
-fn transaction_reply_or_ended(
+async fn transaction_reply_or_ended(
     core: &Entity<Core>,
     id: DisplayId,
     lifetime: u64,
-    cx: &AsyncApp,
+    cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    core.read_with(cx, |c, _| {
+    let tx = core.read_with(cx, |c, _| {
         c.end_transactions
             .get(id, lifetime)
-            .map(end_transaction_reply)
+            .cloned()
             .ok_or_else(|| ended_during_lifetime_in(c, id, Some((DisplayKind::Virtual, lifetime))))
+    })?;
+    if !tx.has_failed() {
+        return Ok(end_transaction_reply(&tx));
+    }
+    Ok(off(cx, move || {
+        reply_with_owners(&tx, |pid| {
+            crate::mac::app::name(pid).or_else(|| crate::mac::app::executable_name(pid))
+        })
     })
+    .await)
 }
 
 /// The `endDisplay` reply for a virtual display: its transaction's summary (ADR 0005).
 pub(crate) fn end_transaction_reply(tx: &EndDisplayTransaction) -> Value {
-    let mut reply = json!(tx.summary());
+    reply_with_owners(tx, |_| None)
+}
+
+fn reply_with_owners(tx: &EndDisplayTransaction, name: impl Fn(i32) -> Option<String>) -> Value {
+    let mut summary = tx.summary();
+    for failed in &mut summary.failed {
+        if failed.app.as_deref().is_none_or(str::is_empty)
+            && let Some(entry) = tx.handovers.get(&failed.window_id)
+        {
+            failed.app = name(entry.target.pid);
+        }
+    }
+    let mut reply = json!(summary);
     reply["ended"] = json!(true);
     reply["displayKind"] = json!("virtual");
     reply
@@ -492,6 +513,20 @@ mod tests {
         assert_eq!(settled["transit"], json!([21]));
         assert_eq!(settled["transitDisplayId"], json!(9));
         assert_eq!(settled["failed"][0]["windowId"], json!(22));
+    }
+
+    #[test]
+    fn a_failed_off_screen_handover_uses_its_recorded_owner() {
+        let mut tx = fixture();
+        tx.handovers.get_mut(&20).unwrap().app = None;
+        tx.handovers.get_mut(&21).unwrap().app = Some(String::new());
+        for window in [20, 21, 22] {
+            tx.fail(window, "stayed").unwrap();
+        }
+        let reply = reply_with_owners(&tx, |pid| Some(format!("app-{pid}")));
+        assert_eq!(reply["failed"][0]["app"], "app-3");
+        assert_eq!(reply["failed"][1]["app"], "app-4");
+        assert_eq!(reply["failed"][2]["app"], "Slack");
     }
 
     #[test]

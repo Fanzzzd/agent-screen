@@ -298,6 +298,24 @@ pub(crate) fn windows_quick(pid: i32) -> Option<Vec<QuickWindow>> {
     windows_quick_status(pid).map(|status| status.windows)
 }
 
+/// Only a complete `AXWindows` reply can establish that the app omitted a window.
+pub(crate) fn omits_window(target: WindowTarget) -> bool {
+    let app = application(target.pid);
+    input_timeout(&app);
+    let Ok(Some(value)) = try_attribute(&app, "AXWindows") else {
+        return false;
+    };
+    let Some(array) = value.downcast_ref::<objc2_core_foundation::CFArray>() else {
+        return false;
+    };
+    let windows = super::ffi::elements(&value);
+    windows.len() == array.len()
+        && windows.iter().all(|window| {
+            input_timeout(window);
+            window_id(window).is_some_and(|id| id != 0 && id != target.window_id)
+        })
+}
+
 pub(crate) fn window_element(target: WindowTarget) -> Option<Element> {
     elements_attribute(&application(target.pid), "AXWindows")
         .into_iter()

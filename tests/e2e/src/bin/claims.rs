@@ -16,8 +16,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, debug_pid, e2e_eprintln, e2e_main, json,
-    kill_ours, our_binary, out, run, sh_lenient, sleep_ms, start_test_app, stop_test_app,
+    Control, Value, allow_on_your_screen, check, claim_path, debug_pid, e2e_eprintln, e2e_main,
+    json, kill_ours, our_binary, out, run, sh_lenient, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -42,12 +42,6 @@ fn main() -> ExitCode {
             result
         })
     })
-}
-
-fn claim_path(pid: u32) -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("Library/Application Support/AeroSpace/claims")
-        .join(format!("{pid}.json"))
 }
 
 /// The claimed display and window ids.

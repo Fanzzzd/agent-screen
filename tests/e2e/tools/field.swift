@@ -226,6 +226,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
     if away != "close" {
       signal(SIGHUP, SIG_IGN)
       hup.setEventHandler { [unowned self] in
+        if env["FIELD_HUP"] == "orderOut" {
+          self.window.orderOut(nil)
+          return
+        }
         self.window.styleMask.insert(.miniaturizable)
         self.window.miniaturize(nil)
       }

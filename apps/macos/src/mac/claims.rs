@@ -374,6 +374,25 @@ pub(crate) fn is_off_or_filed(window: u32, moved: bool, mut filed: impl FnMut() 
     }
 }
 
+/// Check for closure outside the lock. If another move or claim intervened,
+/// leave that claim alone and report a failed return.
+pub(crate) fn release_if_closed(
+    display: u32,
+    window: u32,
+    closed: impl FnOnce() -> bool,
+) -> Option<bool> {
+    let observed = with_desired(|c| c.generation_of(window));
+    if !closed() {
+        return None;
+    }
+    let mut released = false;
+    change(|c| {
+        released = c.closed_before_return(display, window, observed);
+        released && observed.is_some()
+    });
+    Some(released)
+}
+
 /// After a move meant to take a window off the claimed displays: release it
 /// once it is off all of them, and say whether it is. A failed move, or a
 /// window still on one, keeps its claim. Blocking.

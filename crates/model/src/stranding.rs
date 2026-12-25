@@ -388,6 +388,17 @@ pub fn landed(frame: Option<Rect>, screens: &[Screen]) -> bool {
         .is_some_and(|frame| users_only_at(frame.mid(), screens))
 }
 
+/// Before a Handover moves, its app may have closed the window while
+/// retaining its window number and old frame. Check for a reappearance
+/// after the app answers. Never infer closure from a failed lookup.
+pub fn ordered_out_before_return(
+    spaces: impl Fn() -> i32,
+    omitted_by_app: impl FnOnce() -> bool,
+    off_screen: impl FnOnce() -> bool,
+) -> bool {
+    spaces() == 0 && omitted_by_app() && off_screen() && spaces() == 0
+}
+
 /// Give-back and the Transit sweep keep a window missing from the list
 /// unless the window server confirms that no Space holds it and that it has
 /// no such window (`exists`). One its app ordered out is on no Space either,

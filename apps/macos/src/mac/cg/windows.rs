@@ -161,6 +161,22 @@ pub(crate) fn listed(window: u32) -> Option<agent_screen_model::open_menu::Liste
     out
 }
 
+/// Confirm both the owner of a retained window and its absence on screen.
+pub(crate) fn retained_off_screen(target: WindowTarget) -> bool {
+    if window_owners().and_then(|owners| owners.get(&target.window_id).copied()) != Some(target.pid)
+    {
+        return false;
+    }
+    let mut shown = false;
+    list_raw(
+        CGWindowListOption::OptionOnScreenOnly,
+        0,
+        |_, id, _, _, _| {
+            shown |= id == target.window_id;
+        },
+    ) && !shown
+}
+
 /// The app that owns each window in the entire window list. Unlike the
 /// targeted lookup, this includes an app whose window the window manager hid.
 pub(crate) fn window_owners() -> Option<std::collections::HashMap<u32, i32>> {
