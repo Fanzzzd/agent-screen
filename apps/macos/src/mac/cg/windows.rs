@@ -177,6 +177,26 @@ pub(crate) fn retained_off_screen(target: WindowTarget) -> bool {
     ) && !shown
 }
 
+/// Capture owner names from the same window entries as their IDs and PIDs,
+/// including windows that have been ordered out.
+pub(crate) fn owner_names(
+    targets: &std::collections::HashSet<WindowTarget>,
+) -> std::collections::HashMap<WindowTarget, String> {
+    let mut names = std::collections::HashMap::new();
+    if !targets.is_empty() {
+        list_raw(ALL_BUT_DESKTOP, 0, |pid, window_id, _, _, info| {
+            let target = WindowTarget { pid, window_id };
+            if targets.contains(&target) {
+                let name = owner_of(info);
+                if !name.is_empty() {
+                    names.insert(target, name);
+                }
+            }
+        });
+    }
+    names
+}
+
 /// The app that owns each window in the entire window list. Unlike the
 /// targeted lookup, this includes an app whose window the window manager hid.
 pub(crate) fn window_owners() -> Option<std::collections::HashMap<u32, i32>> {

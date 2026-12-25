@@ -15,6 +15,9 @@ use crate::stranding::{Sighting, Strandings, usable_frame};
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::time::Duration;
 
+mod closed;
+pub use closed::AfterRelease;
+
 pub(crate) const STRANDED_GRACE: Duration = Duration::from_secs(3);
 
 /// A reservation alone never claims a user's window. Once claimed, a
@@ -208,19 +211,6 @@ impl Claims {
         !self.is_moving(window)
             && self.generation_of(window) == Some(generation)
             && self.release(window)
-    }
-
-    /// An app closed the window before the return started. Never release
-    /// another display's claim or a claim changed during the lookup.
-    pub fn closed_before_return(
-        &mut self,
-        display: u32,
-        window: u32,
-        observed: Option<u64>,
-    ) -> bool {
-        self.display_of(window).is_none_or(|id| id == display)
-            && !self.is_moving(window)
-            && self.returned(window, observed)
     }
 
     /// A return confirmed off every Agent Display can finish its own move,

@@ -421,7 +421,7 @@ impl Shell {
                     let left = windows::return_home(target.window_id, || {
                         return_or_release(
                             only_from_display,
-                            || crate::mac::claims::release_if_closed(id, target.window_id, || dismissal::ordered_out(target)),
+                            || dismissal::release_ordered_out(id, target),
                             || dismissal::give_back(target, home.as_ref(), main_name.as_deref()),
                         )
                     });

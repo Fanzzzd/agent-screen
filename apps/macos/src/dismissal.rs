@@ -399,6 +399,31 @@ pub(crate) fn ordered_out(target: WindowTarget) -> bool {
     )
 }
 
+/// Reconcile a window its app may have shown during claim publication.
+/// Only the same owner can resume a move, and never from another screen.
+pub(crate) fn release_ordered_out(display: u32, target: WindowTarget) -> Option<bool> {
+    use agent_screen_model::claims::AfterRelease;
+    claims::release_if_closed(
+        display,
+        target.window_id,
+        || ordered_out(target),
+        || {
+            if ordered_out(target)
+                || window_gone(target)
+                || windows::already_left(display, target, windows::LeftWhen::OffDisplay)
+            {
+                AfterRelease::GoneOrElsewhere
+            } else if cg::window_owners().and_then(|m| m.get(&target.window_id).copied())
+                == Some(target.pid)
+            {
+                AfterRelease::SameWindow
+            } else {
+                AfterRelease::UnknownOwner
+            }
+        },
+    )
+}
+
 /// Whether the window closed: a window on a hidden Space can have no listed
 /// frame, and one its app ordered out no Space either. Blocking.
 pub(crate) fn window_gone(target: WindowTarget) -> bool {
