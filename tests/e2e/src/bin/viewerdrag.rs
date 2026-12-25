@@ -226,8 +226,15 @@ fn check_custom_drag_window(ctx: &Ctx, custom_state: &Path) -> Result<()> {
     );
     let c_by = (0.10, 0.14);
     agent_screen_tests::viewer_pointer(control, ctx.id, c_from, None)?;
-    sleep_ms(600);
-    let first = fs_err::read_to_string(custom_state)?;
+    let mut first = String::new();
+    for _ in 0..40 {
+        sleep_ms(50);
+        first = fs_err::read_to_string(custom_state)?;
+        if first == "active" {
+            break;
+        }
+    }
+    sleep_ms(300);
     agent_screen_tests::viewer_pointer(
         control,
         ctx.id,

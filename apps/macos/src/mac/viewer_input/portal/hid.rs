@@ -259,7 +259,9 @@ fn route_event(
         if rt.visit != visit || rt.model.surrogate() != Some(at) {
             return Some(true);
         }
-        rt.last_occluder_refresh = Some(Instant::now());
+        if kind == PortalEventKind::Scroll && rt.last_occluder_refresh.take().is_some() {
+            spawn_occluder_refresh(visit, window, at, None);
+        }
     }
     if let Some((exited, swallow)) = recover_retry_on_hid_locked(&mut rt, cg, event.raw) {
         drop(rt);

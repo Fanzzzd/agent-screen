@@ -350,7 +350,8 @@ pub(crate) fn locked_now() -> bool {
 }
 
 /// Live `(locked, system_prompt, secure_input)` read directly from the OS,
-/// honoring any `debugActivity` override set in tests.
+/// honoring any `debugActivity` override set in tests. A prompt parked out of
+/// view counts: input on a User Display could still answer it.
 pub(crate) fn live_guards() -> (bool, bool, bool) {
     let over = state().over.clone();
     let flag = |key: &str| {
@@ -359,7 +360,7 @@ pub(crate) fn live_guards() -> (bool, bool, bool) {
             .and_then(Value::as_bool)
     };
     let locked = flag("locked").unwrap_or_else(super::cg::screen_locked);
-    let prompt = flag("systemPrompt").unwrap_or_else(system_prompt);
+    let prompt = flag("systemPrompt").unwrap_or_else(|| !prompts().is_empty());
     let secure = flag("secureInput").unwrap_or_else(super::ime::secure_input);
     (locked, prompt, secure)
 }
@@ -436,7 +437,7 @@ fn sample() -> (Sample, u64) {
         composing: flag("composing").unwrap_or_else(composing),
         secure_input: flag("secureInput").unwrap_or_else(super::ime::secure_input),
         locked,
-        system_prompt: flag("systemPrompt").unwrap_or_else(system_prompt),
+        system_prompt: flag("systemPrompt").unwrap_or_else(prompt_shows),
         media_windows,
     };
     (sample, serial)
@@ -466,18 +467,24 @@ fn window_under_pointer() -> Option<u32> {
         .map(|(target, _, _)| target.window_id)
 }
 
-/// A macOS prompt shows on a display. A window manager parks the windows of
-/// a workspace out of view past a screen's edge, a pixel of each still on
-/// it, or in the closet: a prompt left there waits for nobody.
-fn system_prompt() -> bool {
-    use crate::model::DisplayRole::{Agent, User};
-    let prompts: Vec<_> = super::cg::on_screen_windows()
+/// The frames of the macOS prompts on any screen, in view or not.
+fn prompts() -> Vec<crate::model::Rect> {
+    super::cg::on_screen_windows()
         .into_iter()
         .filter(|w| {
             (0..1000).contains(&w.layer)
                 && agent_screen_model::alerts::is_prompt_owner(&w.owner_name)
         })
-        .collect();
+        .map(|w| w.bounds)
+        .collect()
+}
+
+/// A macOS prompt shows on a display. A window manager parks the windows of
+/// a workspace out of view past a screen's edge, a pixel of each still on
+/// it, or in the closet: a prompt left there waits for nobody.
+fn prompt_shows() -> bool {
+    use crate::model::DisplayRole::{Agent, User};
+    let prompts = prompts();
     if prompts.is_empty() {
         return false;
     }
@@ -488,7 +495,7 @@ fn system_prompt() -> bool {
         .collect();
     prompts
         .iter()
-        .any(|w| !agent_screen_model::regather::stranded(w.bounds, &displays))
+        .any(|&frame| !agent_screen_model::regather::stranded(frame, &displays))
 }
 
 /// An input method composes: it is the current source and its process

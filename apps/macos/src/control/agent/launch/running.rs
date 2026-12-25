@@ -126,9 +126,10 @@ pub(super) async fn answer_if_quit(
     if a.single_instance_risk {
         return Some(already_running(a.core, a.id, a.name, &a.instances_before, cx).await);
     }
-    let message = format!("{} quit as it started", a.name);
-    record_pid_start_failure(a.core, a.launch_id, false, &message, cx);
-    Some(Err(ControlError::failed(message)))
+    Some(Err(ControlError::failed(format!(
+        "{} quit as it started",
+        a.name
+    ))))
 }
 
 /// Start a Chromium or Electron app with a private DevTools pipe (ADR 0010,
