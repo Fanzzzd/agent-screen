@@ -340,6 +340,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The debug assertions step compares a pull request with its base.
+          fetch-depth: 2
       # Build for the macOS that Info.plist says the app needs, as
       # bundle.sh does. Unset, rustc writes minos 11.0 and the cc crate
       # builds the native shims for the runner's SDK (26.5).
@@ -381,15 +383,14 @@ jobs:
         # The quick check turns debug assertions off for our crates, the
         # vendored renderer and GPUI, whose debug-only styles a view could
         # call, and reuses what clippy checked of the rest. Dependencies,
-        # build scripts and native code also see the profile, so a pull
-        # request that changes one checks the release profile.
-        env:
-          BASE_REF: ${{ github.base_ref }}
+        # build scripts and native code also see the profile, so only a pull
+        # request that changes nothing but our Rust code and docs takes it.
         run: |
           set -euo pipefail
-          git fetch --no-tags --depth=1 origin "$BASE_REF"
-          changed="$(git diff --name-only --no-renames FETCH_HEAD HEAD)"
-          if grep -E '(^|/)(Cargo\.(toml|lock)|build\.rs|rust-toolchain\.toml)$|^\.cargo/|^vendor/|/native/' <<<"$changed"; then
+          changed="$(git diff --name-only --no-renames HEAD^1 HEAD)"
+          others="$(awk '/(^|\/)build\.rs$/ || !/^(apps|crates|tests)\/.*\.rs$|\.md$|^\.github\//' <<<"$changed")"
+          if [[ -n "$others" ]]; then
+            printf 'Full release check, for:\n%s\n' "$others"
             cargo check --release --locked -p agent-screen
           else
             cargo check --locked -p agent-screen \
