@@ -164,15 +164,14 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
     let name = script_name();
     // The sign says the user can keep working until the countdown, which
     // comes right before the script acts: the build, the app's start and
-    // the script's setup come first. A failed build fails the script when
-    // it starts the app.
+    // the script's setup come first.
     open_sign();
-    let built = manifest::needs_app(&name)
-        && bundle_debug()
-            .inspect_err(|e| {
-                e2e_eprintln!("bundle_debug failed, the app start will report it: {e:#}");
-            })
-            .is_ok();
+    let needs_app = manifest::needs_app(&name);
+    if needs_app && let Err(e) = bundle_debug() {
+        check("the app builds", false, format!("{e:#}"));
+        finish_sign(Outcome::Failed);
+        return ExitCode::FAILURE;
+    }
     // The Swift helpers and fixture apps too: built on first use, they
     // compiled after the countdown and kept a hands-off user waiting.
     prebuild_tools();
@@ -186,7 +185,7 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
             return ExitCode::FAILURE;
         }
         close_sign();
-        return start_over(built);
+        return start_over(needs_app);
     }
     start_sighting();
     sign_step("preparing, you can keep working", "准备中，可以继续操作");
@@ -225,7 +224,7 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
 /// Run this script again from its first line, now that the user was asked.
 /// The card can wait for hours, so what the script looked at before it (whose
 /// `TextEdit` is open, which displays there are) no longer holds.
-fn start_over(built: bool) -> ExitCode {
+fn start_over(prebuilt: bool) -> ExitCode {
     use std::os::unix::process::CommandExt;
     let failed = match std::env::current_exe() {
         Ok(exe) => {
@@ -233,7 +232,7 @@ fn start_over(built: bool) -> ExitCode {
             again
                 .args(std::env::args_os().skip(1))
                 .env(ASKED_AT, now_ms().to_string());
-            if built {
+            if prebuilt {
                 again.env("AGENTSCREEN_E2E_PREBUILT", "1");
             }
             again.exec()

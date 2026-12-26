@@ -348,7 +348,7 @@ func badge(_ text: String) {
 /// Seconds since the user last clicked, dragged, pressed a key or scrolled; 0
 /// while they hold a mouse button. Pointer moves don't count: some utilities move it on a timer to keep the Mac awake.
 func still() -> Double {
-  let buttons: [CGMouseButton] = [.left, .right, .center]
+  let buttons = (0..<32).compactMap { CGMouseButton(rawValue: $0) }
   if buttons.contains(where: { CGEventSource.buttonState(.hidSystemState, button: $0) }) { return 0 }
   let acts: [CGEventType] = [
     .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp,

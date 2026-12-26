@@ -13,7 +13,8 @@
 //! - the Viewer opens while the list is up, and leaves it up;
 //! - the agent opens the results and the user clicks one while their own
 //!   app is in front, which leaves the list's app in front for their keys;
-//! - the user clicks a result while the Viewer is already in front.
+//! - the user clicks a result again, once Let Continue handed the display
+//!   back.
 //!
 //!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e viewerqt
 //!

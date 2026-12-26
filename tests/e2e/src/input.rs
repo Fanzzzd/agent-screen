@@ -220,13 +220,15 @@ pub(crate) fn open_sign() -> bool {
 /// pass it to the process that acts.
 pub const ASKED_AT: &str = "E2E_ASKED_AT";
 
-/// Whether the user was asked within the last minute. A script that waited
+/// Whether the script may start: `E2E_NOW=1`, or the user was asked within
+/// the last minute. A script that waited
 /// longer since, as for a display to close, asks again.
 pub(crate) fn asked() -> bool {
-    std::env::var(ASKED_AT)
-        .ok()
-        .and_then(|at| at.parse::<u128>().ok())
-        .is_some_and(|at| now_ms().abs_diff(at) < 60_000)
+    env_is("E2E_NOW", "1")
+        || std::env::var(ASKED_AT)
+            .ok()
+            .and_then(|at| at.parse::<u128>().ok())
+            .is_some_and(|at| now_ms().abs_diff(at) < 60_000)
 }
 
 /// Ask on the user's screen to start `scripts`, which need their Mac for
