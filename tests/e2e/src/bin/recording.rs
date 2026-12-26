@@ -115,11 +115,8 @@ fn test(made: &mut Vec<String>) -> Result<()> {
     );
     check(
         "a click keeps its coordinates and typing records char count without plaintext",
-        lines[0]["x"] == 640
-            && lines[0]["y"] == 400
-            && lines[1]["chars"] == 2
-            && lines[1].get("text").is_none(),
-        format!("{} {}", lines[0], lines[1]),
+        click_and_type_kept(&lines),
+        format!("{lines:?}"),
     );
     let info = probe(&["video", &video])?;
     let parts: Vec<f64> = info
@@ -151,4 +148,35 @@ fn test(made: &mut Vec<String>) -> Result<()> {
         info,
     );
     Ok(())
+}
+
+fn click_and_type_kept(lines: &[Value]) -> bool {
+    let (click, typed) = (
+        lines.first().unwrap_or(&Value::Null),
+        lines.get(1).unwrap_or(&Value::Null),
+    );
+    click["x"] == 640 && click["y"] == 400 && typed["chars"] == 2 && typed.get("text").is_none()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::click_and_type_kept;
+    use serde_json::json;
+
+    #[test]
+    fn a_short_timeline_fails_the_check_instead_of_panicking() {
+        assert!(!click_and_type_kept(&[]));
+        assert!(!click_and_type_kept(&[
+            json!({ "action": "click", "x": 640, "y": 400 })
+        ]));
+    }
+
+    #[test]
+    fn a_click_and_typing_line_pass() {
+        let lines = [
+            json!({ "action": "click", "x": 640, "y": 400 }),
+            json!({ "action": "type", "chars": 2 }),
+        ];
+        assert!(click_and_type_kept(&lines));
+    }
 }
