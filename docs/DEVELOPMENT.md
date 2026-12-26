@@ -14,6 +14,7 @@ crates/colorsync/  the root helper that keeps ColorSync's display registry short
 crates/store/      the SQLite state store and sealed records
 tests/e2e/         macOS MCP scripts, user-side e2e tests and the README demo recorder
 tests/linux-e2e/   automated Linux Beta headless E2E and GPUI lavapipe UI smoke suite
+tests/agent-evals/ `claude -p` against the real MCP server and a simulated app, to score tool text and the skill
 fuzz/              standalone cargo-fuzz targets for parsers and control wire input (offline)
 vendor/            GPUI's Metal renderer (`gpui_renderer_metal`), patched for continuous corners
 docs/              the agent snippet, client setup, Linux and Windows feasibility notes
@@ -174,6 +175,10 @@ cargo build -p agent-screen-linux --locked
 python3 tests/linux-e2e/run_e2e.py --tier ci --with-ui-smoke     # what Linux CI runs (GTK4 + GPUI lavapipe smoke)
 python3 tests/linux-e2e/run_e2e.py --tier full --require-all-apps # full matrix (+ kwrite, code, firefox)
 ```
+
+### Agent evals
+
+When you change a tool description, the server instructions, an error agents read or the skill, run the agent evals before and after. They use Claude Code and its quota, and no display or app: see [tests/agent-evals/README.md](../tests/agent-evals/README.md).
 
 ### Offline verification, benchmarks, and analysis
 
