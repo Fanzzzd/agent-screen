@@ -245,7 +245,9 @@ async fn handle_screenshot(core: &Arc<Core>, connection: u64, args: &Params) -> 
         .transpose()?
         .map(|zoom| zoom.region);
     let scale = display.shot_scale();
-    let inv = if scale > 0.0 { 1.0 / scale } else { 1.0 };
+    let crop = region
+        .map(|region| zoom_crop(region, scale, (display.width.into(), display.height.into())))
+        .transpose()?;
     let cap = display.capture.clone();
 
     let img = tokio::task::spawn_blocking(move || {
@@ -254,18 +256,7 @@ async fn handle_screenshot(core: &Arc<Core>, connection: u64, args: &Params) -> 
         } else {
             cap.capture_now()?
         };
-        if let Some([x1, y1, x2, y2]) = region {
-            #[expect(
-                clippy::cast_possible_truncation,
-                clippy::cast_sign_loss,
-                reason = "zoom coordinates are clamped non-negative pixel coordinates"
-            )]
-            let (rx1, ry1, rx2, ry2) = (
-                (x1.max(0.0) * inv).round() as u32,
-                (y1.max(0.0) * inv).round() as u32,
-                (x2.max(1.0) * inv).round() as u32,
-                (y2.max(1.0) * inv).round() as u32,
-            );
+        if let Some([rx1, ry1, rx2, ry2]) = crop {
             capture::encode_crop_png(&frame, rx1, ry1, rx2, ry2)
         } else {
             capture::encode_screenshot_png(&frame)
@@ -284,6 +275,32 @@ async fn handle_screenshot(core: &Arc<Core>, connection: u64, args: &Params) -> 
         "mimeType": img.mime_type,
         "data": img.data_base64,
     })))
+}
+
+/// A zoom `region` in screenshot pixels as a crop of the captured frame.
+fn zoom_crop(region: [f64; 4], scale: f64, frame: (f64, f64)) -> Result<[u32; 4], ControlError> {
+    let [x0, y0, x1, y1] = region;
+    let (w, h) = if scale < 0.999 {
+        (
+            (frame.0 * scale).round().max(1.0),
+            (frame.1 * scale).round().max(1.0),
+        )
+    } else {
+        frame
+    };
+    if !(0.0 <= x0 && x0 < x1 && x1 <= w && 0.0 <= y0 && y0 < y1 && y1 <= h) {
+        return Err(ControlError::invalid(format!(
+            "region must lie within the {w}×{h} screenshot, x0 < x1 and y0 < y1"
+        )));
+    }
+    let inv = if scale > 0.0 { 1.0 / scale } else { 1.0 };
+    #[expect(
+        clippy::cast_possible_truncation,
+        clippy::cast_sign_loss,
+        reason = "the region is checked to lie inside the screenshot, so it is a non-negative pixel coordinate"
+    )]
+    let px = |v: f64| (v * inv).round() as u32;
+    Ok([px(x0), px(y0), px(x1), px(y1)])
 }
 
 async fn handle_settle(core: &Arc<Core>, connection: u64, args: &Params) -> Reply {
@@ -542,5 +559,35 @@ mod tests {
                 .unwrap_err();
             assert_eq!(refused.code, "invalid", "{refused}");
         }
+    }
+
+    #[test]
+    fn a_zoom_region_must_lie_inside_the_screenshot() {
+        let frame = (1920.0, 1080.0);
+        for region in [
+            [100.0, 100.0, 50.0, 50.0],
+            [0.0, 0.0, 9999.0, 9999.0],
+            [-1.0, 0.0, 10.0, 10.0],
+            [5.0, 5.0, 5.0, 9.0],
+            [0.0, 0.0, f64::NAN, 9.0],
+        ] {
+            let refused = zoom_crop(region, 1.0, frame).unwrap_err();
+            assert_eq!(refused.code, "invalid", "{region:?}");
+            assert!(refused.message.contains("1920×1080"), "{refused}");
+        }
+        assert_eq!(
+            zoom_crop([0.0, 0.0, 1920.0, 1080.0], 1.0, frame).unwrap(),
+            [0, 0, 1920, 1080]
+        );
+    }
+
+    #[test]
+    fn a_zoom_region_is_in_downscaled_screenshot_pixels() {
+        let frame = (3840.0, 2160.0);
+        assert_eq!(
+            zoom_crop([10.0, 20.0, 960.0, 540.0], 0.5, frame).unwrap(),
+            [20, 40, 1920, 1080]
+        );
+        assert!(zoom_crop([0.0, 0.0, 1921.0, 1080.0], 0.5, frame).is_err());
     }
 }

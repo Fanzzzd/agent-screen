@@ -1,4 +1,5 @@
-//! The Viewer's collapse into the menu bar icon. `Shell::close_viewer` sets
+//! The Viewer's collapse animation (into the menu bar icon on the same screen,
+//! or shrinking in place on another display). `Shell::close_viewer` sets
 //! `collapsing` for a display and a phone alike and clears it, with the
 //! phone it showed, once the card has shrunk away. Meanwhile the card keeps
 //! drawing what it showed under a mask that takes every click and scroll.
