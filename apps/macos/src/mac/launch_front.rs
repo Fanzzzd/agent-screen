@@ -656,10 +656,16 @@ fn give_back_for(pid: i32, to: i32, since: Instant, generation: ArmGen) -> bool 
     };
     let window = super::ax::focused_window_id(to);
     // On its own thread: the write can wait on the app's turn or its answer
-    // for longer than the give-back may take.
+    // for longer than the give-back may take. Nothing is sent once this
+    // give-back returned, which drops `giving`.
+    let giving = Arc::new(());
+    let given = Arc::downgrade(&giving);
     std::thread::spawn(move || {
         super::app::ask_front_if(to, || {
-            asked.elapsed() < ACTIVATE_AFTER && !stop() && super::input::server_front() == pid
+            asked.elapsed() < ACTIVATE_AFTER
+                && !stop()
+                && super::input::server_front() == pid
+                && given.strong_count() > 0
         })
     });
     let mut activated = false;

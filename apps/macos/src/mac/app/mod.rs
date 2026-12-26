@@ -218,7 +218,8 @@ pub(crate) fn activate_if(pid: i32, allowed: impl FnOnce() -> bool) -> bool {
 /// and stay behind. Setting WindowServer's front process instead
 /// (`input::give_front`) can leave the windows of the app that had the
 /// front above every other app's on their display, whatever is raised
-/// there. `None` when nothing was sent. Blocking, up to the AX timeout.
+/// there. `None` when nothing was sent. Blocking: the app's turn, then up
+/// to the AX timeout.
 pub(crate) fn ask_front_if(pid: i32, allowed: impl FnOnce() -> bool) -> Option<bool> {
     super::catch::note_ours(pid);
     super::ax::set_attribute_if(
