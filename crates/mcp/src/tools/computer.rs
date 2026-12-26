@@ -3,7 +3,7 @@ use super::feedback::Feedback;
 use super::schema::computer::{ComputerActionParam, ComputerParams, ScrollDirectionParam};
 use super::windows::strayed_note;
 use super::{Answer, Output, reply_image, text};
-use crate::control::{Control, ControlError, Object};
+use crate::control::{Control, ControlError, ErrorCode, Object};
 use crate::protocol::{
     ClickRequest, ControlMethod, DisplayOnlyRequest, DragRequest, HoldKeyRequest, KeyRequest,
     MouseButtonRequest, MoveRequest, ScrollRequest, TypeRequest, ZoomScreenshotRequest,
@@ -77,7 +77,7 @@ impl<'a> Request<'a> {
         use ComputerActionParam as A;
         let reply = match self.p.action {
             A::Screenshot => {
-                return Feedback::Screenshot
+                return Feedback::Screenshot { settle: false }
                     .read(self.control, self.display(), self.cancel)
                     .await;
             }
@@ -356,7 +356,7 @@ impl<'a> Request<'a> {
         if !self.p.screenshot.unwrap_or(true) {
             return Ok((Output::Content(vec![waited]), None));
         }
-        let shot = Feedback::Screenshot
+        let shot = Feedback::Screenshot { settle: true }
             .read(self.control, self.display(), self.cancel)
             .await;
         match shot {
@@ -366,6 +366,7 @@ impl<'a> Request<'a> {
             }
             Ok(answer) => Ok(answer),
             Err(_) if self.cancel.is_cancelled() => Err(ControlError::cancelled()),
+            Err(e) if matches!(e.code_kind(), ErrorCode::NotFound | ErrorCode::Ended) => Err(e),
             Err(e) => {
                 let note = text(format!("No screenshot: {}.", e.message));
                 Ok((Output::Content(vec![waited, note]), None))

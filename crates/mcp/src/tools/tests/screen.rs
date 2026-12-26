@@ -423,6 +423,8 @@ async fn a_wait_ends_with_a_screenshot_unless_turned_off() {
     assert_eq!(first_text(&content), "Waited 0 s.");
     assert_eq!(content.last().unwrap()["type"], "image");
     assert_eq!(methods(&calls), ["screenshot"]);
+    // Only a settled picture is refused while the user operates the display.
+    assert_eq!(calls.lock()[0].1["settle"], true);
 
     let quiet = json!({ "display_id": 7, "action": "wait", "duration": 0, "screenshot": false });
     let Ok(Output::Content(content)) = call("computer", &object(quiet), &control).await else {
@@ -434,7 +436,7 @@ async fn a_wait_ends_with_a_screenshot_unless_turned_off() {
 
 #[tokio::test]
 async fn a_wait_on_a_display_it_cannot_picture_says_why() {
-    let (control, _) = scripted(vec![("screenshot", Err("the user took over"))]);
+    let (control, _) = scripted(vec![("screenshot", Err("takeover|the user took over"))]);
     let wait = object(json!({ "display_id": 7, "action": "wait", "duration": 0 }));
     let Ok(Output::Content(content)) = call("computer", &wait, &control).await else {
         panic!("a wait answers with content");
