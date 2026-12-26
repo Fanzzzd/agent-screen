@@ -340,6 +340,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # The debug assertions step compares a pull request with its base.
+          fetch-depth: 2
       # Build for the macOS that Info.plist says the app needs, as
       # bundle.sh does. Unset, rustc writes minos 11.0 and the cc crate
       # builds the native shims for the runner's SDK (26.5).
@@ -378,7 +380,26 @@ jobs:
       # builds; #455 broke the release build and only the push run caught it.
       - name: Does the app compile without debug assertions?
         if: github.event_name == 'pull_request'
-        run: cargo check --release --locked -p agent-screen
+        # The quick check turns debug assertions off for our crates, the
+        # vendored renderer and GPUI, whose debug-only styles a view could
+        # call, and reuses what clippy checked of the rest. Dependencies,
+        # build scripts and native code also see the profile, so only a pull
+        # request that changes nothing but our Rust code and docs takes it.
+        run: |
+          set -euo pipefail
+          changed="$(git diff --name-only --no-renames HEAD^1 HEAD)"
+          others="$(awk '/(^|\/)build\.rs$/ || !/^(apps|crates|tests)\/.*\.rs$|\.md$|^\.github\//' <<<"$changed")"
+          if [[ -n "$others" ]]; then
+            printf 'Full release check, for:\n%s\n' "$others"
+            cargo check --release --locked -p agent-screen
+          else
+            cargo check --locked -p agent-screen \
+              --config profile.dev.debug-assertions=false \
+              --config 'profile.dev.package."*".debug-assertions=true' \
+              --config profile.dev.package.gpui.debug-assertions=false \
+              --config profile.dev.package.gpui_renderer_metal.debug-assertions=false \
+              --config profile.dev.build-override.debug-assertions=true
+          fi
       # The app says it needs macOS 15. It builds only with the macOS 26
       # SDK, so build the release binary here and start it on 15 below, as
       # release.sh builds it. Pushes only: a pull request's merge runs it.

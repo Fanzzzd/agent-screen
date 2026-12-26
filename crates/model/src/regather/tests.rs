@@ -508,3 +508,15 @@ fn passes_stop_at_the_cap() {
     assert_eq!(wait_before(0), PASSES_MS[0]);
     assert_eq!(wait_before(PASSES_MS.len()), EXTRA_PASS_MS);
 }
+
+#[test]
+fn a_window_the_user_may_have_dragged_as_the_displays_changed_stays_there() {
+    let mut r = Regather::new();
+    r.user_may_have_moved(7, D);
+    assert_eq!(r.step(7, D, Place::Users, false), Step::Stay);
+    assert_eq!(r.step(7, D, Place::Users, false), Step::Left);
+    // One that fell where no one sees it is put back all the same.
+    let mut r = Regather::new();
+    r.user_may_have_moved(7, D);
+    assert_eq!(r.step(7, D, Place::Off, false), Step::PutBack);
+}

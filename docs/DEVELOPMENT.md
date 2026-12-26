@@ -11,6 +11,7 @@ crates/mcp/        the pipe (`AgentScreen mcp`) and the MCP host with the tools 
                    and `install/`, the client registry behind `mcp status | install | uninstall` and Settings' Connect
 crates/model/      domain rules with no OS calls: displays, windows, key chords
 crates/colorsync/  the root helper that keeps ColorSync's display registry short
+crates/revision/   the git commit a build comes from, for diagnostics
 crates/store/      the SQLite state store and sealed records
 tests/e2e/         macOS MCP scripts, user-side e2e tests and the README demo recorder
 tests/linux-e2e/   automated Linux Beta headless E2E and GPUI lavapipe UI smoke suite
@@ -62,7 +63,7 @@ Development switches for the Rust app:
 - `AGENTSCREEN_TEST_TRANSIT_PLACE=fail_after_move`, only in a debug build with `AGENTSCREEN_INSTANCE=e2e`, fails the app run's first move onto the Transit Display after the window got there, so `transit` takes the path of a move that failed partway (#454). Release builds ignore it.
 - `AGENTSCREEN_KEEP_CONNECT_POLICY=1` leaves WindowServer's TV-connect policy as it is while the app makes a display, so a Mac that mirrors new displays mirrors them and `unmirror` tests the unmirror.
 
-For build identities, stale MCP clients and evidence to attach to a bug, follow [Reporting bugs](REPORTING_BUGS.md). The build embeds a full source revision when git is available, dirty state, Cargo profile and target. Cargo watches the worktree gitfile, git HEAD/index/refs, tracked files and source directories. Source archives have unknown git metadata. A dirty build never counts as a verified metadata match.
+For build identities, stale MCP clients and evidence to attach to a bug, follow [Reporting bugs](REPORTING_BUGS.md). The build embeds a full source revision when git is available, dirty state, Cargo profile and target. `crates/revision` reads the revision and dirty state, and the apps hand them to `crates/mcp`. The standalone `agent-screen-mcp`, which only tests and development run, reports both as unknown. Cargo watches the worktree gitfile, git HEAD and its log, the index, tracked files and source directories. Source archives have unknown git metadata. A dirty build never counts as a verified metadata match.
 
 ## Debug log in a release build
 
@@ -292,6 +293,7 @@ AGENTSCREEN_INSTANCE=e2e cargo e2e mcpclients # real MCP clients installed on th
 AGENTSCREEN_INSTANCE=e2e cargo e2e lastapp    # the only app on a display quits, and the display stays: a screenshot and the next launch_app on it work (needs Field.app from `ime`)
 AGENTSCREEN_INSTANCE=e2e cargo e2e holdmode       # an active or spare display macOS switches to 800×600 by itself is back at the size it was made with, and the display log says so; 1 display
 AGENTSCREEN_INSTANCE=e2e cargo e2e spares         # an ended display comes back as the next one, with no display change, and the display log records the app start and each display released at quit
+AGENTSCREEN_INSTANCE=e2e cargo e2e monitorbounce # attaching a monitor moves the Agent Display, and windows whose app answers by shrinking them onto the main screen, at once or 250 ms later, recorded or not, are back at their place and size (#785); one that was on the main screen before, or turns up there while the user drags or presses shortcuts, stays; run it in a VM: it attaches a virtual monitor 4 times; 4 displays
 AGENTSCREEN_INSTANCE=e2e cargo e2e sparerepark # a spare macOS moved against the main screen's right edge, with no Agent Display live, is parked off it again within 5 s (#286); the spare touches your screen meanwhile; 1 display
 AGENTSCREEN_INSTANCE=e2e cargo e2e warmspare      # while you are idle the app makes two spares, and the next two displays take them with no display change; 3 displays
 AGENTSCREEN_INSTANCE=e2e cargo e2e idlespare      # while your input keeps coming (an untagged mouse move to where the pointer is, every 2 s) the tidy makes no spare, and once it stops the spare comes after the 4 s threshold (AGENTSCREEN_IDLE_SECS=4, AGENTSCREEN_TIDY_SECS=1); the tap is checked once per tidy (#505); posts HID events for about 12 s, hands off; skips with E2E_ABORT_ON_INPUT=1; up to 3 displays
@@ -332,7 +334,7 @@ AGENTSCREEN_INSTANCE=e2e cargo e2e inputfront     # an agent's Command-N makes F
 AGENTSCREEN_INSTANCE=e2e cargo e2e secondwindow   # an Electron app on the display that brings itself to the front to show a window, at launch and for a window.open: your front app is back within 300 ms; shows the sign first; needs target/e2e/Electron.app
 AGENTSCREEN_INSTANCE=e2e cargo e2e samebundle     # launch_app with arguments takes the instance it started, not a copy of the same Electron.app started from a shell meanwhile; needs target/e2e/Electron.app and a quit e2e app
 AGENTSCREEN_INSTANCE=e2e cargo e2e alerts      # a system alert put on an agent display moves to the main display: a UserNotificationCenter alert, then a stand-in for FollowUpUI's Apple Account sign-in alert; counts down on your screen first, where each shows for a moment
-AGENTSCREEN_INSTANCE=e2e cargo e2e promptshome # an app's web sign-in consent (ASWebAuthenticationSession) goes home from an agent display and AeroSpace's closet, the agent's click on it is refused, and Let the agent continue runs a key that waits on an app whose focus can't be read; real click on the Viewer, E2E_NO_POINTER=1 skips it (#356); the consent is cancelled at the end, checked gone; skips while a macOS prompt is the front app (#358)
+AGENTSCREEN_INSTANCE=e2e cargo e2e promptshome # an app's web sign-in consent (ASWebAuthenticationSession) goes home from an agent display and AeroSpace's closet, the agent's click on it is refused, with No restrictions on the agent answers it on your screen through use_display, even parked past the edge, and Let the agent continue runs a key that waits on an app whose focus can't be read; real click on the Viewer, E2E_NO_POINTER=1 skips it (#356); the consent is cancelled at the end, checked gone; skips while a macOS prompt is the front app (#358)
 AGENTSCREEN_INSTANCE=e2e cargo e2e coldflash   # Chrome started by launch_app RUNS times (20) on one display, each on a new throwaway profile: its first window never shows on your screen, which the run's screen watch checks at every frame (#123); 1 display
 AGENTSCREEN_INSTANCE=e2e cargo e2e popupanchor    # a Qt completer's pop-up stays under its field (#702): on the display its app started on, after place_window moves the window to the session's second display, where it once opened in the middle of the first, and after it moves back; an ordinary window the app opens after each move lands on the display it moved to; all open by themselves, with no input, inside the app's cold start; no pointer
 

@@ -155,9 +155,11 @@ fn negotiation_secs(p: &Args<'_>, key: &str) -> Result<Option<u64>, ControlError
     match p.raw().get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(raw) => {
-            let secs = raw.as_u64().ok_or_else(|| {
-                ControlError::invalid(format!("{key} must be a positive integer"))
-            })?;
+            let secs = int_gate::whole(raw)
+                .and_then(|secs| u64::try_from(secs).ok())
+                .ok_or_else(|| {
+                    ControlError::invalid(format!("{key} must be a positive integer"))
+                })?;
             window_turn::clean_expect_secs(secs)
                 .map(Some)
                 .ok_or_else(|| {

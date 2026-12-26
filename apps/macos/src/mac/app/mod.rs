@@ -213,6 +213,23 @@ pub(crate) fn activate_if(pid: i32, allowed: impl FnOnce() -> bool) -> bool {
     app.activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::empty())
 }
 
+/// Ask app `pid` to come to the front, through Accessibility, so that it
+/// activates itself. Some apps, Electron ones and Dia, may take the write
+/// and stay behind. Setting WindowServer's front process instead
+/// (`input::give_front`) can leave the windows of the app that had the
+/// front above every other app's on their display, whatever is raised
+/// there. `None` when nothing was sent. Blocking: the app's turn, then up
+/// to the AX timeout.
+pub(crate) fn ask_front_if(pid: i32, allowed: impl FnOnce() -> bool) -> Option<bool> {
+    super::catch::note_ours(pid);
+    super::ax::set_attribute_if(
+        &super::ax::application(pid),
+        "AXFrontmost",
+        objc2_core_foundation::CFBoolean::new(true),
+        allowed,
+    )
+}
+
 /// The frontmost app's pid.
 pub(crate) fn frontmost_pid() -> Option<i32> {
     NSWorkspace::sharedWorkspace()

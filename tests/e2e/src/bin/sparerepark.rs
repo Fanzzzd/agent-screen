@@ -1,7 +1,6 @@
 //! A spare that macOS reattaches next to the user's screen is parked out
-//! of the way again (#286). With no Agent Display live, Agent Screen used
-//! to check only live displays after a display change, so a spare could
-//! stay beside the user's screen for up to an hour and take their pointer.
+//! of the way again (#286). Beside the user's screen, a spare could take
+//! their pointer, also with no Agent Display live.
 //! The script makes a display, ends it so it stays as a spare, moves the
 //! spare against the main display's right edge with `tools/origin.swift`,
 //! and waits for Agent Screen to move it off that edge.

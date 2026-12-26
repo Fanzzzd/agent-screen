@@ -5,11 +5,12 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e openpanel
 
+use std::path::Path;
 use std::process::{Command, ExitCode};
 
 use agent_screen_tests::{
-    McpClient, Value, Window, check, cut, in_test_app, instance, json, now_ms, quit_app, run,
-    running, sh, skip, sleep_ms, wait_for_unlocked,
+    McpClient, Value, Window, check, cut, in_test_app, instance, json, now_ms, out, quit_app, run,
+    running, skip, sleep_ms, wait_for_unlocked, write_picture,
 };
 use anyhow::{Context, Result};
 
@@ -26,15 +27,16 @@ fn main() -> ExitCode {
 fn test() -> Result<()> {
     let session = format!("openpanel-{}", now_ms());
     let client = McpClient::start(&[("CLAUDE_CODE_SESSION_ID", &session)])?;
-    sh(
-        "/bin/cp",
-        &["/tmp/openpanel.png", "/tmp/openpanel-pick.png"],
-    )?;
+    fs_err::create_dir_all(out())?;
+    let picture = out().join("openpanel.png");
+    let pick = out().join("openpanel-pick.png");
+    write_picture(&picture)?;
+    fs_err::copy(&picture, &pick)?;
     let display_id = client
         .tool("create_display", json!({ "title": "Open panel" }))?
         .display_id()
         .context("create_display gave no display_id")?;
-    let result = panel(&client, display_id);
+    let result = panel(&client, display_id, &picture, &pick);
     client
         .tool("end_display", json!({ "display_id": display_id }))
         .ok();
@@ -52,7 +54,7 @@ fn test() -> Result<()> {
     clippy::cast_possible_truncation,
     reason = "screen points scaled to pixels are far inside i64"
 )]
-fn panel(client: &McpClient, display_id: u64) -> Result<()> {
+fn panel(client: &McpClient, display_id: u64, picture: &Path, pick: &Path) -> Result<()> {
     let computer = |mut args: Value| {
         args["display_id"] = json!(display_id);
         client.tool("computer", args)
@@ -77,7 +79,7 @@ fn panel(client: &McpClient, display_id: u64) -> Result<()> {
 
     let launched = client.tool(
         "launch_app",
-        json!({ "display_id": display_id, "app": "Preview", "open": "/tmp/openpanel.png" }),
+        json!({ "display_id": display_id, "app": "Preview", "open": picture.to_str() }),
     )?;
     check(
         "Preview opens a window",
@@ -140,7 +142,7 @@ fn panel(client: &McpClient, display_id: u64) -> Result<()> {
     computer(json!({ "action": "key", "text": "cmd+shift+g" }))?;
     sleep_ms(600);
     snap("1-goto")?;
-    computer(json!({ "action": "type", "text": "/tmp/openpanel-pick.png" }))?;
+    computer(json!({ "action": "type", "text": pick.to_str() }))?;
     sleep_ms(400);
     snap("2-typed")?;
     computer(json!({ "action": "key", "text": "return" }))?;

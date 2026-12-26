@@ -116,6 +116,7 @@ dependencies = [
  "agent-screen-colorsync",
  "agent-screen-mcp",
  "agent-screen-model",
+ "agent-screen-revision",
  "agent-screen-store",
  "agent-screen-ui",
  "anyhow",
@@ -184,6 +185,7 @@ version = "0.1.0"
 dependencies = [
  "agent-screen-mcp",
  "agent-screen-model",
+ "agent-screen-revision",
  "agent-screen-store",
  "agent-screen-ui",
  "anyhow",
@@ -272,6 +274,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "agent-screen-revision"
+version = "0.0.0"
+
+[[package]]
 name = "agent-screen-store"
 version = "0.0.0"
 dependencies = [
@@ -332,6 +338,7 @@ version = "0.1.59"
 dependencies = [
  "agent-screen-mcp",
  "agent-screen-model",
+ "agent-screen-revision",
  "agent-screen-store",
  "agent-screen-ui",
  "base64 0.22.1",

@@ -1,5 +1,6 @@
 //! App windows as the agent sees them, and moving them between displays.
 
+mod before_change;
 mod lanes;
 mod placement;
 mod presence;
@@ -8,6 +9,10 @@ mod restore;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use before_change::{
+    apps_may_answer, before_change, change_begins, may_be_users_by_now, may_be_users_move,
+    note_at_rest, user_touched,
+};
 #[cfg(test)]
 pub(crate) use lanes::Lanes;
 pub(crate) use lanes::{

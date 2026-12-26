@@ -89,7 +89,9 @@ impl ActivePortal {
                 && (p.1 - target.1).abs() < 1.
         };
         let required = match kind {
-            PortalEventKind::Move => !g.display_bounds.contains(raw) && !g.entry.contains(raw),
+            PortalEventKind::Move => {
+                !g.display_bounds.contains(raw) && !g.active_entry().contains(raw)
+            }
             // AppKit can track the hardware pointer between deliveries of
             // the rewritten drag event. Absolute devices own their origin.
             PortalEventKind::Drag(button) => match motion {

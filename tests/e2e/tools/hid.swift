@@ -9,6 +9,7 @@
 //   hid key CODE [FLAGS [PID]] press and release a key, the pointer untouched; with PID, only while that app is in front
 //   hid type TEXT MS           type ASCII TEXT with real key codes, MS between characters
 //   hid source [ID]            print the keyboard input source, or select ID
+//   hid sweep X Y MS          press the left button there and drag around it for MS, then release; in a VM it only counts as a drag
 //   hid where                  print the pointer's location "x y"
 //   hid warp X Y               put the pointer there
 //
@@ -19,7 +20,7 @@ import CoreGraphics
 import Foundation
 
 let args = CommandLine.arguments
-if !["where", "source", "type", "key"].contains(args[1]) {
+if !["where", "source", "type", "key", "sweep"].contains(args[1]) {
   var guest: Int32 = 0
   var length = MemoryLayout.size(ofValue: guest)
   if sysctlbyname("kern.hv_vmm_present", &guest, &length, nil, 0) != 0 || guest != 0 {
@@ -61,6 +62,21 @@ func field(_ line: Substring, _ key: String) -> String {
 // key <keycode> [flags]: flags, as CGEventFlags' raw value, ride on both
 // events, as a chord pressed with its modifiers held. With a PID, a key
 // macOS would give to any other app is not pressed.
+if args[1] == "sweep" {
+  let x = Double(args[2])!, y = Double(args[3])!
+  let until = Date() + Double(args[4])! / 1000
+  post(.leftMouseDown, CGPoint(x: x, y: y))
+  var step = 0.0
+  while Date() < until {
+    step += 0.3
+    post(.leftMouseDragged, CGPoint(x: x + 20 * cos(step), y: y + 20 * sin(step)))
+    usleep(30_000)
+  }
+  post(.leftMouseUp, CGPoint(x: x, y: y))
+  CGWarpMouseCursorPosition(saved)
+  exit(0)
+}
+
 if args[1] == "key" {
   let code = CGKeyCode(Int(args[2])!)
   let flags = args.count > 3 && args[3] != "0" ? CGEventFlags(rawValue: UInt64(args[3])!) : nil

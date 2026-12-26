@@ -32,10 +32,12 @@ use crate::model::Rect;
 #[cfg(not(test))]
 use crate::prelude::*;
 
+mod before_change;
 mod grid;
 mod repark;
 mod window_owner;
 
+pub use before_change::{BeforeChange, Bounced, MAX_PUT_BACKS, Seen};
 pub use grid::{
     STAND_IN, attached, connected, out_of_the_way, parked_safely, plan, put_back, with_stand_in,
 };

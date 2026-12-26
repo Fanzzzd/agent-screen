@@ -2,6 +2,7 @@ use super::grid::{facing, flip, forced, mirror, shares_edge, touches, with_origi
 use super::*;
 use crate::model::WindowTarget;
 
+mod before_change;
 mod display_holding;
 mod grid;
 mod old_side;

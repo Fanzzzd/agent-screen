@@ -18,12 +18,12 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, e2e_eprintln, e2e_main, fixture, json, kill_ours,
-    our_binary, out, plain_keyboard, press_key_in, probe, require_electron, restore_input_source,
-    run, sh_lenient, sign_step, sleep_ms, start_test_app, stop_test_app,
+    Control, activate_bundle, allow_on_your_screen, check, e2e_eprintln, e2e_main, fixture,
+    front_bundle_id, json, kill_ours, login_title as title, login_window as login, our_binary, out,
+    plain_keyboard, press_key_in, probe, require_electron, restore_input_source, run, sign_step,
+    sleep_ms, start_test_app, stop_test_app, wait_login_window,
 };
 use anyhow::{Context, Result};
-use serde_json::Value;
 
 fn main() -> ExitCode {
     e2e_main(|| {
@@ -33,7 +33,7 @@ fn main() -> ExitCode {
             e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
             return ExitCode::FAILURE;
         }
-        let front = front_app();
+        let front = front_bundle_id();
         run(|| {
             allow_on_your_screen(
                 "Electron",
@@ -54,58 +54,11 @@ fn main() -> ExitCode {
             kill_ours(our_binary("Field"));
             stop_test_app();
             if let Some(front) = &front {
-                let _ = sh_lenient(
-                    "/usr/bin/osascript",
-                    &[
-                        "-e",
-                        &format!("tell application id \"{front}\" to activate"),
-                    ],
-                );
+                activate_bundle(front);
             }
             result
         })
     })
-}
-
-/// The bundle id of the app in front, to bring it back afterwards.
-fn front_app() -> Option<String> {
-    let asn = sh_lenient("/usr/bin/lsappinfo", &["front"]);
-    let info = sh_lenient(
-        "/usr/bin/lsappinfo",
-        &["info", "-only", "bundleid", asn.trim()],
-    );
-    info.split('"').nth(3).map(String::from)
-}
-
-/// The login window, whose title says which field has focus and what
-/// each holds: "login focus=user|password|none text=USER|PASSWORD".
-fn login(control: &Control, id: u64) -> Result<Option<Value>> {
-    let listed = control.call("listWindows", json!({ "displayId": id }))?;
-    Ok(listed["windows"].as_array().and_then(|w| {
-        w.iter()
-            .find(|w| w["title"].as_str().is_some_and(|t| t.starts_with("login")))
-            .cloned()
-    }))
-}
-
-fn title(control: &Control, id: u64) -> String {
-    login(control, id)
-        .ok()
-        .flatten()
-        .and_then(|w| w["title"].as_str().map(String::from))
-        .unwrap_or_default()
-}
-
-fn wait_login_window(control: &Control, id: u64) -> Result<Value> {
-    let mut window = None;
-    for _ in 0..50 {
-        window = login(control, id)?.filter(|w| w["title"] != "login");
-        if window.is_some() {
-            break;
-        }
-        sleep_ms(100);
-    }
-    window.context("no login window")
 }
 
 fn click_password_field(

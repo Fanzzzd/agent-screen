@@ -154,6 +154,16 @@ pub fn card_of(pid: u32, width: f64) -> Option<Frame> {
         .map(|w| w.card())
 }
 
+/// Capture `card` under target/e2e as `name`, and print where as `label`;
+/// nothing without a card.
+pub fn capture_card(name: &str, label: &str, card: Option<&Frame>) -> anyhow::Result<()> {
+    if let Some(c) = card {
+        let file = crate::capture(name, [c.x, c.y, c.width, c.height])?;
+        crate::e2e_println!("     {label}: {}", file.display());
+    }
+    Ok(())
+}
+
 pub fn windows_of(pid: u32) -> Vec<Frame> {
     probe(&["windows", &pid.to_string()])
         .unwrap_or_default()

@@ -5,6 +5,7 @@
 mod aerospace;
 mod autonomy;
 mod bootstrap;
+mod card_placement;
 mod cards;
 mod cards_status;
 mod debug;
@@ -225,7 +226,7 @@ pub(crate) struct Shell {
     reply_draft: Option<(DisplayId, RequestId, String)>,
     card_input: bool,
     /// Where the card's window goes, last time it was placed or fitted.
-    card_frame: Option<NSRect>,
+    card_placement: Option<card_placement::CardPlacement>,
     /// The Bug Report Card (ADR 0024), and the report it shows.
     report_card: Option<(WindowHandle<ReportCard>, Retained<NSWindow>)>,
     report_shown: Option<report::Shown>,
@@ -427,19 +428,6 @@ fn intersects(a: NSRect, b: NSRect) -> bool {
         && b.origin.x < a.origin.x + a.size.width
         && a.origin.y < b.origin.y + b.size.height
         && b.origin.y < a.origin.y + a.size.height
-}
-
-/// `card` scaled down to fit inside `target`, centered on it: where a
-/// morph starts or ends.
-fn fit_into(card: NSRect, target: NSRect) -> NSRect {
-    let scale = (target.size.width / card.size.width).min(target.size.height / card.size.height);
-    let (w, h) = (card.size.width * scale, card.size.height * scale);
-    rect(
-        target.origin.x + (target.size.width - w) / 2.0,
-        target.origin.y + (target.size.height - h) / 2.0,
-        w,
-        h,
-    )
 }
 
 /// `card` moved into `screen` as far as it fits. A card taller than the

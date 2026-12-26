@@ -193,6 +193,133 @@ fn resizing_the_display_preserves_the_menu_in_display_points() {
 }
 
 #[test]
+fn visible_clip_blocks_clipped_displays_and_keeps_projection_scale() {
+    let laptop = Rect::new(0., 0., 500., 800.);
+    let external = Rect::new(500., 0., 1200., 800.);
+    let users = [laptop, external];
+
+    // Window stranded on laptop Space while its card is wholly on the external display.
+    let stranded = PortalGeometry::new(
+        1,
+        2,
+        Rect::new(520., 100., 640., 400.),
+        AGENT_BOUNDS,
+        24.,
+        true,
+    )
+    .with_visible_clip(Some(laptop));
+    assert!(!stranded.is_valid());
+    assert!(!stranded.can_enter());
+    let mut portal = ViewerPortal::new();
+    portal.set_geometry(Some(stranded), &users);
+    assert_eq!(portal.send(mv((700., 300.), STILL, 1)), PassThrough);
+
+    // Window straddling the seam (x=100..740), clipped to laptop (x=0..500):
+    // visible half enters with unclipped picture scaling, crossing x=500 exits cleanly.
+    let straddling = geom().with_visible_clip(Some(laptop));
+    assert_eq!(straddling.active_entry(), Rect::new(100., 112., 400., 388.));
+    assert_eq!(
+        straddling
+            .with_display_bounds(Rect::new(1280., -1600., 2560., 1600.))
+            .active_entry(),
+        Rect::new(100., 106., 400., 394.)
+    );
+    portal.set_geometry(Some(straddling), &users);
+    assert_eq!(portal.send(mv((600., 300.), STILL, 2)), PassThrough);
+    let inside = (490., 300.);
+    assert_eq!(
+        portal.send(mv(inside, STILL, 3)),
+        ProbeEntry {
+            geometry: straddling,
+            at: inside
+        }
+    );
+    let target = portal
+        .activate(straddling, Move, inside, t(3), &users, vec![])
+        .expect("visible half activates");
+    // Unclipped picture x=100..740 maps x=490 -> 1280 + (390/640)*1280 = 2060.
+    assert_close(target, (2060., -400.), 1e-9);
+    // Moving 20 pt right across the seam exits at x=510 on the external display.
+    assert_eq!(
+        portal.send(mv(target, (20., 0.), 4)),
+        Exit {
+            to: (510., 300.),
+            rewrite: true
+        }
+    );
+
+    // Clip tightening past the active cursor forces exit when unheld, and clamps when held.
+    let inside = (490., 300.);
+    let _ = portal
+        .activate(straddling, Move, inside, t(5), &users, vec![])
+        .expect("re-enters on visible half");
+    let tighter = geom().with_visible_clip(Some(Rect::new(0., 0., 400., 800.)));
+    assert_eq!(portal.set_geometry(Some(tighter), &users), Some(inside));
+    assert!(!portal.is_active());
+
+    portal.set_geometry(Some(straddling), &users);
+    let held_target = portal
+        .activate(straddling, Down(0), inside, t(6), &users, vec![])
+        .expect("enters with primary button held");
+    let _ = held_target;
+    assert_eq!(portal.set_geometry(Some(tighter), &users), None);
+    assert!(portal.is_active());
+}
+
+#[test]
+fn a_held_button_is_released_on_the_agent_display_after_the_picture_disappears() {
+    let laptop = Rect::new(0., 0., 500., 720.);
+    let shown = geom().with_visible_clip(Some(laptop));
+    let gone = geom().with_visible_clip(Some(Rect::default()));
+    let inside = (300., 300.);
+    let from = (1680., -400.);
+
+    // Hovering ends the visit at once.
+    let (mut p, _) = visit(shown, inside, 0);
+    assert_eq!(p.set_geometry(Some(gone), USERS), Some(inside));
+
+    // A click.
+    enter_at(&mut p, shown, inside, 10);
+    p.send(down(0, from, 20));
+    assert_eq!(p.set_geometry(Some(gone), USERS), None);
+    let released = DeliverThenExit {
+        target: from,
+        exit_to: inside,
+    };
+    assert_eq!(p.send(up(0, from, 30)), released);
+    assert_eq!(p.send(mv(inside, STILL, 40)), PassThrough);
+
+    // A drag goes on in the part last shown.
+    enter_at(&mut p, shown, inside, 50);
+    p.send(down(0, from, 60));
+    assert_eq!(p.set_geometry(Some(gone), USERS), None);
+    let (at, _) = routed(p.send(drag(0, from, (50., 0.), 70)));
+    assert_eq!(at, (1780., -400.));
+    let released = DeliverThenExit {
+        target: at,
+        exit_to: (350., 300.),
+    };
+    assert_eq!(p.send(up(0, at, 80)), released);
+
+    // An Agent window's drag keeps its recovery.
+    enter_at(&mut p, shown, inside, 90);
+    p.send(down(0, from, 100));
+    let press = p.title(title_frame(from));
+    p.send(drag(0, from, (50., 0.), 110));
+    assert_eq!(p.set_geometry(Some(gone), USERS), None);
+    let at = p.target().unwrap();
+    assert!(matches!(p.send(up(0, at, 120)), DeliverThenExit { .. }));
+    assert!(press.released(&p) && !p.is_active());
+
+    // Shown again before the release, the visit goes on.
+    enter_at(&mut p, shown, inside, 130);
+    p.send(down(0, from, 140));
+    p.set_geometry(Some(gone), USERS);
+    p.set_geometry(Some(shown), USERS);
+    assert_eq!(p.send(up(0, from, 150)), route(from, inside, false));
+}
+
+#[test]
 fn viewer_agent_coordinate_round_trip_stays_strictly_inside_bounds() {
     let project = |at| viewer_to_agent(at, PICTURE, AGENT_BOUNDS);
     for (at, expected) in [

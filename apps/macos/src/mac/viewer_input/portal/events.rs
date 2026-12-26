@@ -63,11 +63,14 @@ fn small_window_movement_rebases_picture_once_even_inside_margins() {
         Rect::new(1000., 0., 1200., 800.),
         24.,
         true,
-    );
+    )
+    .with_visible_clip(Some(Rect::new(0., 0., 500., 800.)));
     g.window_origin = (100., 100.);
     let live = Rect::new(110., 105., 640., 440.);
     let moved = rebase_geometry_to_window(g, live);
     assert_eq!(moved.picture, g.picture.offset(10., 5.));
     assert_eq!(moved.entry, g.entry.offset(10., 5.));
+    // Rebase moves the window, while the display clip stays anchored to the display.
+    assert_eq!(moved.active_entry().max_x(), 500.);
     assert_eq!(rebase_geometry_to_window(moved, live), moved);
 }

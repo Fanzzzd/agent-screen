@@ -1,8 +1,7 @@
 //! `launch_app` into a running app whose new window Accessibility can't
 //! describe as it shows (#270). Dia, building a window, keeps its main
-//! thread busy: the catch's look at the window times out, and the launch
-//! used to give up, saying no window came, while the window stayed on the
-//! user's screen.
+//! thread busy: the catch's look at the window times out, while the window
+//! shows on the user's screen.
 //!
 //! The Electron harness stands in, started with `open` as an app the user
 //! runs, with no window (`HARNESS_IDLE`). Its File > New Window opens a

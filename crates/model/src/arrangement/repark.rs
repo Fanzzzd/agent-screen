@@ -1,4 +1,4 @@
-use super::window_belongs_to_area;
+use super::{Bounced, window_belongs_to_area};
 use crate::model::{DisplayId, Rect, WindowTarget};
 #[cfg(not(test))]
 use crate::prelude::*;
@@ -119,16 +119,9 @@ impl ReparkState {
 
         // Rebase any pending failed shifts whose display moved again.
         for &(id, old, now) in &active_moves {
-            let resized =
-                (now.width - old.width).abs() > 0.5 || (now.height - old.height).abs() > 0.5;
             for ps in self.pending_shifts.values_mut() {
                 if ps.display == id {
-                    let shifted = ps.dest.offset(now.x - old.x, now.y - old.y);
-                    ps.dest = if resized {
-                        shifted.kept_inside(&now)
-                    } else {
-                        shifted
-                    };
+                    ps.dest = carried(&ps.dest, &old, &now);
                 }
             }
         }
@@ -186,6 +179,27 @@ impl ReparkState {
     /// Complete `generation` when every planned shift succeeded.
     pub fn finish(&mut self, generation: u64) -> bool {
         self.finish_with_failures(generation, &[]).0
+    }
+
+    /// Add the put backs of `bounced` to `generation`'s pass, in place of any
+    /// shift it planned for them. One that fails is retried as a shift is.
+    pub fn plan_put_backs(&mut self, generation: u64, bounced: &[Bounced]) -> Vec<WindowShift> {
+        if !self.in_flight || generation != self.generation {
+            return Vec::new();
+        }
+        bounced
+            .iter()
+            .map(|b| {
+                self.planned_in_pass
+                    .insert(b.target.window_id, (b.display, b.from, b.dest));
+                (b.target, b.dest)
+            })
+            .collect()
+    }
+
+    /// Whether a failed move of `window` waits for its retry.
+    pub fn is_pending(&self, window: u32) -> bool {
+        self.pending_shifts.contains_key(&window)
     }
 
     /// Complete `generation`, recording `failed` targets so the next pass
@@ -281,7 +295,6 @@ pub(super) fn window_shifts_with_owner(
             .filter(|&&(oid, _)| oid != Some(id))
             .map(|&(_, r)| r)
             .collect();
-        let resized = (new.width - old.width).abs() > 0.5 || (new.height - old.height).abs() > 0.5;
         for &(target, bounds, recorded_owner) in windows {
             if shifts.iter().any(|&(t, _, _)| t == target) {
                 continue;
@@ -291,15 +304,21 @@ pub(super) fn window_shifts_with_owner(
                 None => window_belongs_to_area(&bounds, &old, &others),
             };
             if belongs {
-                let shifted = bounds.offset(new.x - old.x, new.y - old.y);
-                let next = if resized {
-                    shifted.kept_inside(&new)
-                } else {
-                    shifted
-                };
-                shifts.push((target, id, next));
+                shifts.push((target, id, carried(&bounds, &old, &new)));
             }
         }
     }
     shifts
+}
+
+/// Where a window at `frame` belongs once its display went from `old` to
+/// `new`: the same place on it, kept inside only if the display's size changed.
+pub(super) fn carried(frame: &Rect, old: &Rect, new: &Rect) -> Rect {
+    let moved = frame.offset(new.x - old.x, new.y - old.y);
+    let resized = (new.width - old.width).abs() > 0.5 || (new.height - old.height).abs() > 0.5;
+    if resized {
+        moved.kept_inside(new)
+    } else {
+        moved
+    }
 }

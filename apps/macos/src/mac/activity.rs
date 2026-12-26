@@ -448,7 +448,7 @@ unsafe extern "C" {
 }
 
 /// A modifier key is held.
-fn modifier_held() -> bool {
+pub(super) fn modifier_held() -> bool {
     use agent_screen_model::autonomy::{FLAG_COMMAND, FLAG_CONTROL, FLAG_OPTION, FLAG_SHIFT};
     // kCGEventSourceStateHIDSystemState.
     // SAFETY: `CGEventSourceFlagsState` takes a state ID by value and returns the current modifier flags; it has no pointer arguments.
@@ -478,20 +478,25 @@ fn prompts() -> Vec<crate::model::Rect> {
         .collect()
 }
 
+/// The bounds of the displays a window shows on: the user's and the agents'.
+pub(super) fn displays_in_view() -> Vec<crate::model::Rect> {
+    use crate::model::DisplayRole::{Agent, User};
+    super::cg::active_displays()
+        .into_iter()
+        .filter(|&id| matches!(super::cg::window_display_role(id), User | Agent))
+        .map(super::cg::display_bounds)
+        .collect()
+}
+
 /// A macOS prompt shows on a display. A window manager parks the windows of
 /// a workspace out of view past a screen's edge, a pixel of each still on
 /// it, or in the closet: a prompt left there waits for nobody.
 fn prompt_shows() -> bool {
-    use crate::model::DisplayRole::{Agent, User};
     let prompts = prompts();
     if prompts.is_empty() {
         return false;
     }
-    let displays: Vec<_> = super::cg::active_displays()
-        .into_iter()
-        .filter(|&id| matches!(super::cg::window_display_role(id), User | Agent))
-        .map(super::cg::display_bounds)
-        .collect();
+    let displays = displays_in_view();
     prompts
         .iter()
         .any(|&frame| !agent_screen_model::regather::stranded(frame, &displays))

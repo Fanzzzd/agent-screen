@@ -248,14 +248,10 @@ impl HelpCard {
         reply: Option<Entity<ReplyField>>,
         theme: &Theme,
         cx: &Context<Self>,
-    ) -> gpui::AnyElement {
+    ) -> Option<gpui::AnyElement> {
         let id = display.id;
         let agent = display.agent_name();
-        let reason = display
-            .requests
-            .help()
-            .map(|(reason, _)| reason.to_string())
-            .unwrap_or_default();
+        let (reason, _) = display.requests.help()?;
         let caps = display.kind.capabilities();
         let answers = display.requests.help_answers();
         let over = reply
@@ -263,9 +259,9 @@ impl HelpCard {
             .map(|f| f.read(cx).content.chars().count())
             .filter(|&n| n > REPLY_CHARS);
         let (give, later) = (self.shell.clone(), self.shell.clone());
-        card(
+        let content = card(
             tf!("{agent} needs your help", "{agent} 需要你的协助"),
-            reason,
+            reason.to_owned(),
             Badge::Waiting,
             theme,
         )
@@ -285,7 +281,8 @@ impl HelpCard {
                 ),
             })
         })
-        .into_any_element()
+        .into_any_element();
+        Some(content)
     }
 
     /// The display's live picture; with Take Over a click opens the Viewer.

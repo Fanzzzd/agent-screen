@@ -9,7 +9,7 @@ use std::fs::File;
 use std::io::{Read, Write};
 use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// How long a starting app has to answer on its pipe before it counts as
@@ -29,6 +29,8 @@ type Answer = Result<Value, String>;
 
 pub(crate) struct Channel {
     pid: i32,
+    /// The `--user-data-dir=` switch of an agents' browser instance.
+    agents: OnceLock<String>,
     writer: Mutex<File>,
     /// The other end of the reader thread's pipe, for `KeptPipe`.
     reader: File,
@@ -65,6 +67,30 @@ pub(crate) fn has_pipe(pid: i32) -> bool {
     channels()
         .get(&pid)
         .is_some_and(|c| *c.state.lock() != State::Dead)
+}
+
+pub(super) fn note_agents(pid: i32, profile_argument: &str) {
+    if let Some(c) = channels().get(&pid) {
+        c.agents.get_or_init(|| profile_argument.to_string());
+    }
+}
+
+/// Whether `pid` is an agents' browser instance whose pipe is open. The pipe
+/// closes as the process ends, so this needs no look at the process table.
+pub(crate) fn is_piped_agents(pid: i32) -> bool {
+    channels()
+        .get(&pid)
+        .is_some_and(|c| c.agents.get().is_some() && *c.state.lock() != State::Dead)
+}
+
+/// The agents' browser instance on `profile` whose pipe is open, with the
+/// switch that names its profile.
+pub(crate) fn piped_agents(profile: &std::path::Path) -> Option<(i32, Vec<String>)> {
+    channels()
+        .values()
+        .filter(|c| *c.state.lock() != State::Dead)
+        .filter_map(|c| Some((c.pid, vec![c.agents.get()?.clone()])))
+        .find(|(_, argv)| agent_screen_model::agent_browser::is_agents(argv, profile))
 }
 
 /// The app's pipe, once it answers on it; waits up to `wait` for a pipe
@@ -639,7 +665,7 @@ pub(crate) fn hand_over(wait: Duration) -> Vec<(KeptPipe, [OwnedFd; 2])> {
             };
             let pipe = KeptPipe {
                 pid: c.pid,
-                agents: super::agents::profile_of(c.pid),
+                agents: c.agents.get().cloned(),
                 next_id: c.next_id.load(Ordering::SeqCst) + IDS_LEFT,
             };
             Some((pipe, ends))
@@ -654,7 +680,7 @@ pub(crate) fn resume(pipes: Vec<KeptPipe>, ends: Vec<OwnedFd>) {
         let (Some(writer), Some(reader)) = (ends.next(), ends.next()) else {
             return;
         };
-        if let Err(error) = attach(pipe.pid, writer, reader, Some(pipe.next_id)) {
+        if let Err(error) = attach(pipe.pid, writer, reader, pipe.next_id) {
             tracing::warn!("devtools: pid {}'s pipe didn't go on: {error}", pipe.pid);
         } else if let Some(argument) = pipe.agents {
             super::mark_agents(pipe.pid, &argument);
@@ -662,19 +688,15 @@ pub(crate) fn resume(pipes: Vec<KeptPipe>, ends: Vec<OwnedFd>) {
     }
 }
 
-/// `kept`: the first request id on a pipe from the last run. Without it,
-/// this run started the app, and so reaps it.
-pub(super) fn attach(
-    pid: i32,
-    writer: File,
-    reader: File,
-    kept: Option<u64>,
-) -> std::io::Result<()> {
+/// `next_id`: the first request id, past every one the last run used on a
+/// pipe it handed over.
+pub(super) fn attach(pid: i32, writer: File, reader: File, next_id: u64) -> std::io::Result<()> {
     let channel = Arc::new(Channel {
         pid,
+        agents: OnceLock::new(),
         writer: Mutex::new(writer),
         reader: reader.try_clone()?,
-        next_id: AtomicU64::new(kept.unwrap_or(1)),
+        next_id: AtomicU64::new(next_id),
         pending: Mutex::new(HashMap::new()),
         events: Mutex::new(VecDeque::new()),
         state: Mutex::new(State::Starting),
@@ -693,18 +715,6 @@ pub(super) fn attach(
         std::thread::Builder::new()
             .name("agent-screen-devtools".into())
             .spawn(move || channel.read(reader))?;
-    }
-    // Reap the app when it quits; its pipe goes with it.
-    if kept.is_none() {
-        std::thread::Builder::new()
-            .name("agent-screen-reap".into())
-            .spawn(move || {
-                let mut status = 0;
-                // SAFETY: `status` is a valid out-pointer; `pid` is the child this module spawned, and nothing else reaps it.
-                unsafe { libc::waitpid(pid, &raw mut status, 0) };
-                tracing::debug!("devtools: pid {pid} exited");
-                channels().remove(&pid);
-            })?;
     }
     // Chromium answers once its browser process is up, in about a second;
     // one that ignores the switch never does.

@@ -104,11 +104,14 @@ def check(
     return errors
 
 
-def check_base(current: Dict[Key, int], base: Dict[Key, int]) -> List[str]:
-    """Entries may only shrink. A rule the base does not ratchet yet may come
-    in with all its entries: adding a rule makes the set stricter."""
+def check_base(
+    current: Dict[Key, int], base: Dict[Key, int], known_rules: Iterable[str] = ()
+) -> List[str]:
+    """Entries may only shrink. A rule new to the base may come in with all its
+    entries: adding a rule makes the set stricter. `known_rules` are the rules
+    the base checks with no entry left to show for them."""
     errors = []
-    base_rules = {rule for rule, _rel in base}
+    base_rules = {rule for rule, _rel in base} | set(known_rules)
     for (rule, rel), count in sorted(current.items()):
         if rule not in base_rules:
             continue
