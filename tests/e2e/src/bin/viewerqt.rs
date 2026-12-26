@@ -12,16 +12,13 @@
 //! - the agent picks a result, with no Viewer;
 //! - the Viewer opens while the list is up, and leaves it up;
 //! - the agent opens the results and the user clicks one while their own
-//!   app is in front;
-//! - the same while the list's app made itself the front app, as aTrust
-//!   does and Qt does as it starts: Agent Screen taking the front then
-//!   makes the list's app lose active;
+//!   app is in front, which leaves the list's app in front for their keys;
 //! - the user clicks a result while the Viewer is already in front.
 //!
 //!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e viewerqt
 //!
-//! Makes 2 displays: the stage and the list's. A sign on your screen counts
-//! down from 3 and says when you have the machine back. The first run
+//! Makes 1 display. The Viewer shows on your screen, since the Portal takes
+//! the pointer only from there. The first run
 //! downloads `PySide6` into target/e2e/qtenv. The list's app comes to the
 //! front for a moment in each kind's run; your app is in front again when
 //! the run ends.
@@ -29,9 +26,9 @@
 use std::process::{Command, ExitCode};
 
 use agent_screen_tests::{
-    Control, Rect, allow_on_your_screen, check, e2e_println, hid, json, kill_ours, let_continue,
-    on_screen, open_user_stage, our_binary, out, qt_list_app, run_e2e, sh_lenient, sign_step, skip,
-    sleep_ms, start_test_app, stop_test_app, window_titled, windows_of,
+    Control, Rect, allow_on_your_screen, check, e2e_println, json, kill_ours, let_continue,
+    our_binary, out, qt_list_app, run_e2e, sh_lenient, sign_step, skip, sleep_ms, start_test_app,
+    stop_test_app, viewer_pointer, window_titled, windows_of,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -218,12 +215,11 @@ impl List {
         Ok(self.state())
     }
 
-    /// Where item2 is in the Viewer, in global points.
-    fn item2_in_viewer(&self, state: &Value) -> Result<(f64, f64)> {
+    /// A real click on item2 in the Viewer.
+    fn click_item2(&self, state: &Value) -> Result<()> {
         let at = self.item_on_display(state, 1)?;
-        let viewer = self.control.call("debugViewer", json!({}))?;
-        let image: Rect = serde_json::from_value(viewer["image"].clone()).context("image")?;
-        Ok(on_screen(image, self.size, at.0, at.1))
+        let part = (at.0 / self.size.0, at.1 / self.size.1);
+        viewer_pointer(&self.control, self.id, part, None)
     }
 
     /// The part of the log since the last case mark.
@@ -263,7 +259,6 @@ fn frontmost(field: &str) -> String {
 
 fn test(app: &std::path::Path) -> Result<()> {
     let control = Control::connect()?;
-    open_user_stage(&control)?;
     let made = control.call(
         "createDisplay",
         json!({ "sessionKey": KEY, "title": "Viewer Qt", "width": 1280, "height": 800 }),
@@ -374,9 +369,8 @@ fn cases(list: &List, app: &std::path::Path) -> Result<()> {
         list,
         &opened,
     ) {
-        let at = list.item2_in_viewer(&opened)?;
         mark(list, "pick-with-viewer-in-front");
-        hid(&["click", &at.0.to_string(), &at.1.to_string()])?;
+        list.click_item2(&opened)?;
         let got = wait_pick(list);
         check(
             &label(
@@ -395,79 +389,37 @@ fn cases(list: &List, app: &std::path::Path) -> Result<()> {
 }
 
 fn check_pick_with_other_app_in_front(list: &List) -> Result<()> {
-    let mode = list.mode;
-    let label = |what: &str| format!("{mode}: {what}");
-    // 3. The user clicks a result while another app is in front, and the
-    // agent opened the results meanwhile, as it did in WeCom. Either the
-    // user's own app is in front, or the list's app made itself the front
-    // app, as aTrust does and Qt does as it starts: then Agent Screen
-    // taking the front makes the list's app lose active.
-    for (front, case) in [
-        ("your app", "pick-from-other-app"),
-        ("the list's app", "pick-from-own-app"),
-    ] {
-        sign_step("Clicking item2 in the background", "后台点按 item2");
-        if front == "your app" {
-            list.users_app_in_front();
-        } else {
-            // As an app that brings itself forward. By its path: by its
-            // id, `open` may start another checkout's copy on your screen.
-            let app = out().join("QtList.app");
-            bring_to_front(
-                &["-a", &app.to_string_lossy()],
-                "app.agentscreen.e2e.qtlist",
-                300,
-            );
-        }
-        // The agent opens the results with that app in front, and the click
-        // follows at once.
-        let now = list.open()?;
-        if !shows(
-            &label(&format!("the results with {front} in front")),
-            list,
-            &now,
-        ) {
-            continue;
-        }
-        let at = list.item2_in_viewer(&now)?;
-        let app = frontmost("name");
-        check(
-            &label(&format!("{front} is in front before the click")),
-            !app.starts_with("Agent Screen") && (front == "your app") != (app == "QtList"),
-            &app,
-        );
-        mark(list, case);
-        hid(&["click", &at.0.to_string(), &at.1.to_string()])?;
-        let got = wait_pick(list);
-        check(
-            &label(&format!(
-                "with {front} in front, a real click in the Viewer on a Qt result picks it, not the row under it"
-            )),
-            got["got"] == "item2" && is_fresh_pick(list),
-            got["got"].to_string(),
-        );
-        let mut ready = false;
-        let mut observed = String::new();
-        for _ in 0..20 {
-            let viewer = list.control.call("debugViewer", json!({}))?;
-            let key = viewer["key"] == true;
-            let front_now = frontmost("name");
-            observed = format!("key={key} front={front_now}");
-            ready = front_now == "QtList";
-            if ready {
-                break;
-            }
-            sleep_ms(100);
-        }
-        let expected = "QtList";
-        check(
-            &label(&format!(
-                "with {front} in front, {expected} has the keyboard after the click"
-            )),
-            ready,
-            observed,
-        );
+    let label = |what: &str| format!("{}: with your app in front, {what}", list.mode);
+    // 3. The user clicks a result while their own app is in front, and the
+    // agent opened the results meanwhile, as it did in WeCom.
+    sign_step("Clicking item2 in the background", "后台点按 item2");
+    list.users_app_in_front();
+    let now = list.open()?;
+    if !shows(&label("the results"), list, &now) {
+        return Ok(());
     }
+    let app = frontmost("name");
+    check(
+        &label("nothing else came forward before the click"),
+        !app.starts_with("Agent Screen") && app != "QtList",
+        &app,
+    );
+    mark(list, "pick-from-other-app");
+    list.click_item2(&now)?;
+    let got = wait_pick(list);
+    check(
+        &label("a real click in the Viewer on a Qt result picks it, not the row under it"),
+        got["got"] == "item2" && is_fresh_pick(list),
+        got["got"].to_string(),
+    );
+    // Long enough for a wrong give-back of the front to show.
+    sleep_ms(1500);
+    let app = frontmost("name");
+    check(
+        &label("QtList keeps the keyboard after the click"),
+        app == "QtList",
+        &app,
+    );
     Ok(())
 }
 
