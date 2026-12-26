@@ -75,4 +75,41 @@ expect "a ratchet that grew fails" fail env STUB_FAIL=check-lint-ratchet.py RATC
 expect "an unknown base fails" fail run no-such-branch
 expect "no base argument fails" fail run
 
+# The real architecture check, with a base whose ratchet is empty.
+cat > "$tmp/meta.json" <<'JSON'
+{"packages": []}
+JSON
+arch="$tmp/arch"
+mkdir -p "$arch/.github/scripts" "$arch/.config" "$arch/apps/macos/src/mac"
+cp "$here"/check-architecture.py "$here"/ratchet_lib.py "$arch/.github/scripts/"
+cat > "$arch/.github/scripts/architecture.sh" <<EOF
+#!/usr/bin/env bash
+exec "$arch/.github/scripts/check-architecture.py" --metadata "$tmp/meta.json" "\$@"
+EOF
+chmod +x "$arch/.github/scripts/architecture.sh"
+git init -q "$arch"
+cd "$arch"
+git config user.email test@example.com
+git config user.name test
+: > .config/architecture-ratchet.txt
+printf 'fn f() {}\n' > apps/macos/src/mac/c.rs
+git add .
+git commit -qm empty
+
+mkdir "$tmp/real"
+ln -s "$arch/.github/scripts/architecture.sh" "$tmp/real/check-architecture.py"
+shrinks() { RATCHET_CHECKERS="$tmp/real" "$check" HEAD; }
+
+expect "an unchanged empty architecture ratchet passes" pass shrinks
+
+printf 'fn f() { crate::ui::show(); }\n' > apps/macos/src/mac/c.rs
+printf '1 mac->ui apps/macos/src/mac/c.rs\n' > .config/architecture-ratchet.txt
+expect "a known rule can't gain its first entry" fail shrinks
+
+sed -i.bak 's/^    "mac": .*/    "mac": {"web"},/' .github/scripts/check-architecture.py
+git add .github/scripts/check-architecture.py
+git commit -qm "no mac->ui rule yet" -- .github/scripts/check-architecture.py
+cp "$here/check-architecture.py" .github/scripts/
+expect "a rule new to the check may bring its entries" pass shrinks
+
 exit "$failed"

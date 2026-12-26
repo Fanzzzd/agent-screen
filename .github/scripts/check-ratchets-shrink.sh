@@ -37,4 +37,10 @@ compare() {
 
 compare .github/scripts/file-lines-ratchet.txt check-file-lines.py
 compare .config/lint-ratchet.txt check-lint-ratchet.py --base-only
-compare .config/architecture-ratchet.txt check-architecture.py
+
+architecture=.github/scripts/check-architecture.py
+if git show "$base_rev:$architecture" > "$tmp/base-architecture.py" 2>/dev/null; then
+  compare .config/architecture-ratchet.txt check-architecture.py --base-script "$tmp/base-architecture.py"
+else
+  compare .config/architecture-ratchet.txt check-architecture.py
+fi
