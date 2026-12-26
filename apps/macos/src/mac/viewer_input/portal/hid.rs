@@ -84,7 +84,7 @@ impl PointerIo for SystemPointer {
     }
 
     fn warp(&self, at: Point) -> Option<Stamp> {
-        let _turn = real_input::lock_turn_for_portal();
+        let _turn = real_input::lock_turn();
         real_input::warp_cursor_raw(at).then(crate::mac::clock::now)
     }
 }
@@ -300,7 +300,7 @@ fn route_event(
             Some(swallow_if_preempted(visit, cg, PortalEventKind::Move))
         }
         PortalStep::Exit { to, rewrite } => {
-            let mut turn = real_input::lock_turn_for_portal();
+            let mut turn = real_input::lock_turn();
             let cause = if rewrite { Return::Exit } else { Return::Home };
             let (final_to, retry) = complete_exit_locked(&mut rt, &mut turn, to, cause, "boundary");
             if rewrite {
@@ -312,8 +312,7 @@ fn route_event(
             Some(false)
         }
         PortalStep::DeliverThenExit { exit_to, .. } => {
-            rt.pointer
-                .defer(&mut real_input::lock_turn_for_portal(), exit_to);
+            rt.pointer.defer(&mut real_input::lock_turn(), exit_to);
             publish_panic_home(true, exit_to);
             let visit = rt.visit;
             if !discarded && let Some(g) = rt.model.geometry() {
@@ -340,7 +339,7 @@ fn recover_retry_on_hid_locked(
     let on_user = users.iter().any(|r| r.contains(raw));
     let desired = if on_user { raw } else { retry.target };
     let target = agent_screen_model::pointer_turn::visible(desired, &users).unwrap_or(desired);
-    let mut turn = real_input::lock_turn_for_portal();
+    let mut turn = real_input::lock_turn();
     let cause = if on_user { Return::Home } else { Return::Input };
     if rt
         .pointer
@@ -378,7 +377,7 @@ fn revalidate_occlusion(
             return None;
         }
         if let Some(to) = rt.model.force_exit(users) {
-            let mut turn = real_input::lock_turn_for_portal();
+            let mut turn = real_input::lock_turn();
             let (final_to, retry) =
                 complete_exit_locked(&mut rt, &mut turn, to, Return::Exit, "input_occluded");
             CGEvent::set_location(Some(cg), CGPoint::new(final_to.0, final_to.1));
@@ -553,7 +552,7 @@ fn activate_portal_locked(
     {
         return None;
     }
-    let mut turn = real_input::lock_turn_for_portal();
+    let mut turn = real_input::lock_turn();
     let (serial, target) = with_pointer_layout(|layout| {
         if generation != layout.generation || layout.users.is_empty() {
             return None;
@@ -661,7 +660,7 @@ fn spawn_occluder_refresh(
                 }
             };
             if let Some(to) = exit_to {
-                let mut turn = real_input::lock_turn_for_portal();
+                let mut turn = real_input::lock_turn();
                 Some(complete_exit_locked(
                     &mut rt,
                     &mut turn,

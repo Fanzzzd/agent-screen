@@ -349,12 +349,6 @@ pub(crate) fn takeover_changed(display: u32, active: bool) {
     }
 }
 
-/// Tests: press and release a key on the Viewer, as if the user typed it,
-/// with Shift and Command held as asked, typing `characters`. `source`,
-/// when given, stands in for the input source selected, and `script` for
-/// what the input method does with the key. What the key came to: "raw"
-/// for the key itself, "text" for composed text, "inputMethod" for
-/// nothing yet, "held" for waiting on the focus lookup.
 /// A key a test types in the Viewer.
 #[derive(Clone, Copy)]
 pub(crate) struct TestKey<'a> {
@@ -633,6 +627,6 @@ pub(crate) fn install() {
     // SAFETY: the block takes and returns what AppKit's local-monitor handler signature requires, and runs on the main thread; AppKit copies the block.
     let monitor = unsafe { NSEvent::addLocalMonitorForEventsMatchingMask_handler(mask, &block) };
     if let Some(monitor) = monitor {
-        native::keep_monitor(monitor);
+        native::keep(monitor);
     }
 }

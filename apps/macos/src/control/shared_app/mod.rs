@@ -211,16 +211,21 @@ thread_local! {
     static PICKED: RefCell<HashMap<DisplayId, Picked>> = RefCell::new(HashMap::new());
 }
 
-/// A click posted at `point` in `window`: what keys beside the user's
+/// A click or an element picked at `point` in `window`: what keys beside the user's
 /// window would go to later.
-pub(crate) fn note_click(id: DisplayId, window: WindowTarget, point: (f64, f64)) {
+pub(crate) fn note_click(
+    id: DisplayId,
+    window: WindowTarget,
+    point: (f64, f64),
+    element: Option<ax::Element>,
+) {
     PICKED.with(|p| {
         p.borrow_mut().insert(
             id,
             Picked {
                 window,
                 point,
-                element: None,
+                element,
                 selection: None,
             },
         )

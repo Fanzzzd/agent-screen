@@ -206,8 +206,9 @@ impl<R> Shared<R> {
         guard.as_mut().map(f)
     }
 
-    pub(super) fn take(&self, id: DisplayId) -> Option<Finishing<'_, R>> {
-        let mut all = self.lock();
+    /// Take the active recording of `id` out to finalize, or mark a start still
+    /// in progress as cancelled.
+    fn take_slot(&self, all: &mut Registry<R>, id: DisplayId) -> Option<Finishing<'_, R>> {
         match all.slots.remove(&id)? {
             Slot::Active { token, recording } => {
                 all.in_flight += 1;
@@ -231,6 +232,10 @@ impl<R> Shared<R> {
                 None
             }
         }
+    }
+
+    pub(super) fn take(&self, id: DisplayId) -> Option<Finishing<'_, R>> {
+        self.take_slot(&mut self.lock(), id)
     }
 
     #[cfg(test)]
@@ -240,29 +245,9 @@ impl<R> Shared<R> {
         on_take: impl FnOnce(u64) -> Option<String>,
     ) -> Option<Finishing<'_, R>> {
         let mut all = self.lock();
-        match all.slots.remove(&id)? {
-            Slot::Active { token, recording } => {
-                let privacy_failure = on_take(token);
-                all.in_flight += 1;
-                Some(Finishing {
-                    shared: self,
-                    id,
-                    token,
-                    recording: Some(recording),
-                    privacy_failure,
-                })
-            }
-            Slot::Starting { token, .. } => {
-                all.slots.insert(
-                    id,
-                    Slot::Starting {
-                        token,
-                        cancelled: true,
-                    },
-                );
-                None
-            }
-        }
+        let mut taken = self.take_slot(&mut all, id)?;
+        taken.privacy_failure = on_take(taken.token);
+        Some(taken)
     }
 
     /// Take the active recording of `id` out, if it is still the one with
@@ -270,21 +255,7 @@ impl<R> Shared<R> {
     pub(super) fn take_token(&self, id: DisplayId, token: u64) -> Option<Finishing<'_, R>> {
         let mut all = self.lock();
         match all.slots.get(&id) {
-            Some(Slot::Active { token: t, .. }) if *t == token => {}
-            _ => return None,
-        }
-        match all.slots.remove(&id) {
-            Some(Slot::Active { token, recording }) => {
-                all.in_flight += 1;
-                Some(Finishing {
-                    shared: self,
-                    id,
-                    token,
-                    recording: Some(recording),
-                    #[cfg(test)]
-                    privacy_failure: None,
-                })
-            }
+            Some(Slot::Active { token: t, .. }) if *t == token => self.take_slot(&mut all, id),
             _ => None,
         }
     }
@@ -298,29 +269,7 @@ impl<R> Shared<R> {
         let mut taken = Vec::new();
         let ids: Vec<DisplayId> = all.slots.keys().copied().collect();
         for id in ids {
-            match all.slots.remove(&id) {
-                Some(Slot::Active { token, recording }) => {
-                    all.in_flight += 1;
-                    taken.push(Finishing {
-                        shared: self,
-                        id,
-                        token,
-                        recording: Some(recording),
-                        #[cfg(test)]
-                        privacy_failure: None,
-                    });
-                }
-                Some(Slot::Starting { token, .. }) => {
-                    all.slots.insert(
-                        id,
-                        Slot::Starting {
-                            token,
-                            cancelled: true,
-                        },
-                    );
-                }
-                None => {}
-            }
+            taken.extend(self.take_slot(&mut all, id));
         }
         (taken, deadline)
     }

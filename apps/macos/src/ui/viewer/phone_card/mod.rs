@@ -12,7 +12,7 @@ use super::{PHONE_CONTROLS, PHONE_INSET, PHONE_RADIUS, Viewer, measure};
 use crate::ui::theme::{self, Theme};
 use gpui::{
     Context, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
-    StatefulInteractiveElement, Styled, Window, div, prelude::FluentBuilder, px,
+    StatefulInteractiveElement, Styled, div, prelude::FluentBuilder, px,
 };
 
 impl Viewer {
@@ -20,7 +20,6 @@ impl Viewer {
         &mut self,
         phone_id: &str,
         theme: &Theme,
-        _window: &mut Window,
         cx: &mut Context<Self>,
     ) -> gpui::AnyElement {
         PHONE_CONTROLS.with(|c| c.borrow_mut().clear());

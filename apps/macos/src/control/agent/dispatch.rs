@@ -225,7 +225,7 @@ async fn before_action(
         let op = if m == ControlMethod::ElementAction {
             wire::element_operation(p)
         } else {
-            crate::control::front_queue::operation(m, p)
+            wire::front_queue_operation(m, p)
         };
         if let Some(reply) =
             crate::control::front_queue::rejoin(core, connection, id, &op, p, cx).await

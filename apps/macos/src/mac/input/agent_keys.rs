@@ -191,7 +191,6 @@ impl Forwarder {
         self.run(move |w| w.remember(window, TakenBy::Agent)).await;
     }
 
-    /// Send keys to `target` from now on, as a click on it would.
     /// Make the first window of an app just started in the background
     /// take clicks: see `Worker::wake`.
     /// Spend the click a new window drops, without waiting for it: finding

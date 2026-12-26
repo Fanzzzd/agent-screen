@@ -323,12 +323,8 @@ pub(in crate::control::agent) async fn ask_from_now(
                 seq: Some(seq),
             })
         }
-        Now::Unheld => Err(ControlError::failed(format!(
-            "the {app} window moved to another display while waiting, so nothing moved. Call list_windows on your displays, then place_window again"
-        ))),
-        Now::Gone => Err(ControlError::failed(format!(
-            "the {app} window closed while waiting"
-        ))),
+        Now::Unheld => Err(super::moved_error(app, "waiting")),
+        Now::Gone => Err(super::closed_error(app, "waiting")),
     }
 }
 
@@ -338,41 +334,9 @@ pub(in crate::control::agent) async fn ask_from_now(
 /// holder, and Hand Over moves it from there as a Placement (ADR 0017).
 #[expect(
     clippy::too_many_arguments,
-    reason = "window request entrypoint threads display, session, window, and request inputs"
-)]
-pub(in crate::control::agent) async fn request_window(
-    core: &Entity<Core>,
-    id: DisplayId,
-    initial: Option<crate::model::Lifetime>,
-    window: windows::Window,
-    held: Option<Held>,
-    initial_note: Option<crate::autonomy::CardNote>,
-    existing_seq: Option<u64>,
-    timeout: Option<f64>,
-    intent: window_turn::Intent,
-    cx: &mut AsyncApp,
-) -> Result<Map<String, Value>, ControlError> {
-    request_window_with(
-        core,
-        id,
-        initial,
-        window,
-        held,
-        initial_note,
-        existing_seq,
-        timeout,
-        intent,
-        None,
-        cx,
-    )
-    .await
-}
-
-#[expect(
-    clippy::too_many_arguments,
     reason = "window request helper threads display, session, window, and optional prompt inputs"
 )]
-pub(in crate::control::agent) async fn request_window_with(
+pub(in crate::control::agent) async fn request_window(
     core: &Entity<Core>,
     id: DisplayId,
     initial: Option<crate::model::Lifetime>,

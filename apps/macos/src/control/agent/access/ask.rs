@@ -4,7 +4,7 @@ use super::super::displays::lifetime::{
     ended_during_lifetime, ended_during_lifetime_in, still_live_in,
 };
 use super::current_window::{
-    Now, WindowReading, read_window_activity, where_now, window_subject, window_timed_out,
+    WindowReading, read_window_activity, where_now, window_subject, window_timed_out,
 };
 use super::handover::hand_over;
 use super::mode_grant::after_mode_grant;
@@ -79,13 +79,7 @@ async fn after_hand_over(
     if !still_current(cx) {
         return Err(replaced_err());
     }
-    let state = match where_now(core, id, target, cx).await {
-        Now::Here => held::NowState::Here,
-        Now::Held(now) => held::NowState::Held(now),
-        Now::Users(window) => held::NowState::Users(window),
-        Now::Unheld => held::NowState::Unheld,
-        Now::Gone => held::NowState::Gone,
-    };
+    let state = where_now(core, id, target, cx).await;
     if !same_live(cx) {
         return Err(ended_during_lifetime(core, id, initial, cx));
     }
@@ -123,12 +117,8 @@ async fn after_hand_over(
         )
         .await
         .map(Asked::Done),
-        held::HandOverAction::MovedUnheld => Err(ControlError::failed(format!(
-            "the {app} window moved to another display while the user decided, so nothing moved. Call list_windows on your displays, then place_window again"
-        ))),
-        held::HandOverAction::Closed => Err(ControlError::failed(format!(
-            "the {app} window closed while the user decided"
-        ))),
+        held::HandOverAction::MovedUnheld => Err(super::moved_error(app, "the user decided")),
+        held::HandOverAction::Closed => Err(super::closed_error(app, "the user decided")),
     };
     if !same_live(cx) {
         return Err(ended_during_lifetime(core, id, initial, cx));

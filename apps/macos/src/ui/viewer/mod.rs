@@ -364,7 +364,7 @@ impl Viewer {
             }
         }
         if let Some(phone_id) = self.phone.clone() {
-            return self.render_phone(&phone_id, &theme, window, cx);
+            return self.render_phone(&phone_id, &theme, cx);
         }
         self.render_display(&theme, window, cx)
     }

@@ -102,7 +102,7 @@ pub fn tile(
         .child(label_row(badge, label, group, status, theme))
 }
 
-fn label_row(
+pub fn label_row(
     recording: Option<AnyElement>,
     label: String,
     group: String,

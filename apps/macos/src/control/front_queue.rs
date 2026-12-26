@@ -80,14 +80,6 @@ fn wait_limit() -> Duration {
     }
 }
 
-/// Canonical operation identity for a front-queueable `click`, `key`, or `type`
-/// call: strips Agent Screen's internal popup marker and structured negotiation
-/// metadata so retries with or without intent fields rejoin the exact same
-/// queued request instead of sending input twice.
-pub(super) fn operation(method: ControlMethod, p: &Args<'_>) -> String {
-    wire::front_queue_operation(method, p)
-}
-
 /// `first`, the reply of a click, key or type call: unless the user's
 /// front app refused it before anything was sent, as it is. Else the
 /// action is queued, and this waits for it to run. `operation` names the
@@ -144,7 +136,7 @@ pub(super) async fn queue_if_blocked(
     let intent = wire::turn_intent_arg(p)?;
     let (operation, named) = match asked {
         Some((operation, named)) => (operation, Some(named)),
-        None => (operation(control, p), None),
+        None => (wire::front_queue_operation(control, p), None),
     };
     let reason = format!(
         "{} in {app} once the user's window there no longer has focus",

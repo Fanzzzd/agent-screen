@@ -7,7 +7,6 @@
 //! Also here: the e2e instance's override of the sample (`debugActivity`),
 //! and the lock, sleep and session observers that end a grant or a
 //! Keyboard Borrow. They leave the Autonomy Mode alone.
-// The crossings that read it arrive in the next commits.
 
 use agent_screen_model::user_activity::{Hands, SAMPLE_MS, Sample, Tracker, WAITING_SAMPLE_MS};
 use parking_lot::Mutex;
@@ -594,11 +593,9 @@ fn display_sleep_pids() -> BTreeSet<i32> {
 /// a Keyboard Borrow. The Autonomy Mode stays as it is. Runs whatever the
 /// mode, so a grant the user approved in Ask ends too.
 pub(crate) fn watch_session() {
-    use super::native::{Native, send};
+    use super::native::{Native, observe, send};
     use agent_screen_model::pointer_turn::Pause;
     use block2::RcBlock;
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
     use objc2_foundation::{NSNotification, NSOperationQueue, NSString};
     use std::ptr::NonNull;
     let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
@@ -634,17 +631,15 @@ pub(crate) fn watch_session() {
                 send(Native::SessionPaused(why));
             }
         });
-        // SAFETY: the center copies the notification block, which captures only values with static lifetime.
-        let observer = unsafe {
-            workspace.addObserverForName_object_queue_usingBlock(
-                Some(name),
-                None,
+        // SAFETY: `block` runs on the main thread and captures only values with static lifetime.
+        unsafe {
+            observe(
+                &workspace,
+                name,
                 Some(&NSOperationQueue::mainQueue()),
                 &block,
-            )
+            );
         };
-        let observer: Retained<AnyObject> = observer.into();
-        super::native::keep(observer);
     }
     let distributed = objc2_foundation::NSDistributedNotificationCenter::defaultCenter();
     for (name, locked) in [
@@ -658,16 +653,14 @@ pub(crate) fn watch_session() {
                 send(Native::SessionPaused("the screen locked"));
             }
         });
-        // SAFETY: the center copies the notification block, which captures only a bool.
-        let observer = unsafe {
-            distributed.addObserverForName_object_queue_usingBlock(
-                Some(&name),
-                None,
+        // SAFETY: `block` runs on the main thread and captures only a bool.
+        unsafe {
+            observe(
+                &distributed,
+                &name,
                 Some(&NSOperationQueue::mainQueue()),
                 &block,
-            )
+            );
         };
-        let observer: Retained<AnyObject> = observer.into();
-        super::native::keep(observer);
     }
 }

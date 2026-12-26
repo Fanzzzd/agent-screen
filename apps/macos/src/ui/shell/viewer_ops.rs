@@ -390,8 +390,6 @@ impl Shell {
         });
     }
 
-    /// For `debugPhones`: the phone the Viewer shows, Peek's display tile
-    /// width and each phone tile's width as Peek lays them out.
     /// Tests: each floating panel, by name, with its whole window and its
     /// card in global top-left points, whether it shows, and whether
     /// WindowServer draws its shadow and outline.

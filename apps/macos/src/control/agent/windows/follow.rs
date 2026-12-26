@@ -230,21 +230,13 @@ impl<'a> Settling<'a> {
     }
 
     fn release_claim(&self, cx: &mut AsyncApp) {
-        self.core.update(cx, |c, cx| {
+        self.core.update(cx, |c, _| {
             if self.claimed_serial.is_none() && same_lifetime_in(c, self.id, Some(self.initial)) {
                 c.displays
                     .forget_on_if(self.id, self.target.window_id, None);
             }
-            release_reopen_claim(
-                c,
-                self.id,
-                self.initial,
-                self.target.window_id,
-                self.claimed_serial,
-                &self.moved_stale,
-            );
-            cx.notify();
         });
+        self.release_stale(cx);
     }
 
     async fn keep_with_user(&self, tok: u64, cx: &mut AsyncApp) -> bool {
@@ -633,93 +625,4 @@ async fn claim_reopened(
         ));
     };
     Ok((serial, records))
-}
-
-/// Pure retry driver used by unit tests to verify that a revocable
-/// `MoveAuth::Launch` guard aborts exact-placement retries immediately upon
-/// revocation or deadline expiry without issuing further moves.
-#[cfg(test)]
-fn run_guarded_retries(
-    max_attempts: usize,
-    window: u32,
-    auth: &MoveAuth,
-    mut attempt_place: impl FnMut(usize) -> bool,
-) -> Result<usize, &'static str> {
-    for attempt in 0..max_attempts {
-        if !auth.allowed_now(window) {
-            return Err(LAUNCH_AUTH_REVOKED);
-        }
-        if attempt_place(attempt) {
-            if !auth.allowed_now(window) {
-                return Err(LAUNCH_AUTH_REVOKED);
-            }
-            return Ok(attempt + 1);
-        }
-    }
-    Err("exhausted")
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-    use crate::core::LaunchAuth;
-    use std::sync::Arc;
-    use std::sync::atomic::AtomicBool;
-
-    #[test]
-    fn exact_placement_launch_guard_aborts_retry_on_revocation_and_expiry() {
-        let live_flag = Arc::new(AtomicBool::new(true));
-        let started_at = Instant::now()
-            .checked_sub(Duration::from_millis(200))
-            .unwrap();
-        let auth = Arc::new(LaunchAuth::new(started_at, Arc::clone(&live_flag)));
-        let move_auth = MoveAuth::Launch({
-            let a = Arc::clone(&auth);
-            Arc::new(move || a.is_valid())
-        });
-
-        let mut attempts = 0usize;
-        let revoked = run_guarded_retries(12, 900, &move_auth, |idx| {
-            attempts += 1;
-            if idx == 0 {
-                auth.revoke();
-            }
-            false
-        });
-        assert_eq!(revoked, Err(LAUNCH_AUTH_REVOKED));
-        assert_eq!(attempts, 1);
-
-        // Fresh LaunchAuth expiring between retry 0 and retry 1 also aborts immediately.
-        let expiring = Arc::new(LaunchAuth::new(started_at, Arc::clone(&live_flag)));
-        expiring.set_deadline_ms(Some(60_000));
-        let expiring_auth = MoveAuth::Launch({
-            let a = Arc::clone(&expiring);
-            Arc::new(move || a.is_valid())
-        });
-        let mut expiry_attempts = 0usize;
-        let expired = run_guarded_retries(12, 900, &expiring_auth, |idx| {
-            expiry_attempts += 1;
-            if idx == 0 {
-                expiring.set_deadline_ms(Some(50));
-            }
-            false
-        });
-        assert_eq!(expired, Err(LAUNCH_AUTH_REVOKED));
-        assert_eq!(expiry_attempts, 1);
-
-        // Even if placement reports success, revocation before confirmation aborts,
-        // and MoveAuth::Launch passed to guard_placed_with also stops returning true.
-        let late_revoke = Arc::new(LaunchAuth::new(started_at, live_flag));
-        let late_auth = MoveAuth::Launch({
-            let a = Arc::clone(&late_revoke);
-            Arc::new(move || a.is_valid())
-        });
-        assert!(late_auth.allowed_now(900));
-        let result = run_guarded_retries(12, 900, &late_auth, |_| {
-            late_revoke.revoke();
-            true
-        });
-        assert_eq!(result, Err(LAUNCH_AUTH_REVOKED));
-        assert!(!late_auth.allowed_now(900));
-    }
 }

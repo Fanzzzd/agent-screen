@@ -310,7 +310,7 @@ pub(crate) fn names(pid: i32) -> Vec<String> {
     names
 }
 
-/// Show a hidden app's windows, where they are now.
+/// Whether an app is hidden.
 pub(crate) fn is_hidden(pid: i32) -> bool {
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
         .is_some_and(|app| app.isHidden())

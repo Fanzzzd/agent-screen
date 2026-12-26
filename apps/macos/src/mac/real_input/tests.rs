@@ -63,17 +63,8 @@ fn only_an_allowed_source_can_receive_a_pid_only_release() {
 }
 
 #[test]
-fn a_user_event_is_counted() {
-    // Other tests note events too: the shared count only ever grows.
-    let seq = user_input_seq();
-    let here = noted_here();
-    note_user_input();
-    assert!(user_input_seq() > seq);
-    assert_eq!(noted_here(), here + 1);
-}
-
-#[test]
 fn user_event_counts_every_kind() {
+    // Other tests note events too: the shared count only ever grows.
     // A move changes no button and ends no grant, and still counts.
     for kind in [CGEventType::MouseMoved, CGEventType::KeyDown] {
         let seq = user_input_seq();

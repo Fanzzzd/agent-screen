@@ -35,6 +35,12 @@ pub(crate) fn prepare_keyboard_fixture(
     Ok(())
 }
 
+/// Tests: press and release a key on the Viewer, as if the user typed it,
+/// with Shift and Command held as asked, typing `characters`. `source`,
+/// when given, stands in for the input source selected, and `script` for
+/// what the input method does with the key. What the key came to: "raw"
+/// for the key itself, "text" for composed text, "inputMethod" for
+/// nothing yet, "held" for waiting on the focus lookup.
 pub(crate) fn inject_key(
     key: TestKey,
     source: Option<Source>,

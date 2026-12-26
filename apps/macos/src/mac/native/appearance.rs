@@ -1,8 +1,6 @@
-use super::{Native, keep, send};
+use super::{Native, observe, send};
 use block2::RcBlock;
 use objc2::MainThreadMarker;
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
 use objc2_app_kit::NSApplication;
 use objc2_foundation::NSString;
 use std::ptr::NonNull;
@@ -77,23 +75,20 @@ pub(crate) fn backing_scale(id: u32) -> Option<f64> {
         })
 }
 
-/// Report screens being added, removed or rearranged.
+/// Report the system colors changing.
 pub(crate) fn watch_colors() {
     let center = objc2_foundation::NSNotificationCenter::defaultCenter();
     let block =
         RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| send(Native::ColorsChanged));
-    // SAFETY: the handler `block` has the `void (^)(NSNotification *)` shape this API expects, the
-    // center retains it, and the observer it returns is kept alive by `keep`.
-    let observer = unsafe {
-        center.addObserverForName_object_queue_usingBlock(
-            Some(objc2_app_kit::NSSystemColorsDidChangeNotification),
-            None,
+    // SAFETY: `block` captures nothing, so it may run on the main thread.
+    unsafe {
+        observe(
+            &center,
+            objc2_app_kit::NSSystemColorsDidChangeNotification,
             Some(&objc2_foundation::NSOperationQueue::mainQueue()),
             &block,
-        )
+        );
     };
-    let observer: Retained<AnyObject> = observer.into();
-    keep(observer);
 }
 
 /// The user's accent color as sRGB, for light and for dark.

@@ -122,7 +122,7 @@ impl Lanes {
         f: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
         self.in_lane(window, || {
-            if self.state().count.get(&window).copied().unwrap_or(0) != seen {
+            if self.times_returned(window) != seen {
                 return Err("the user took the window back meanwhile".into());
             }
             let result = f()?;
@@ -256,11 +256,6 @@ pub(crate) fn put_back_unless_returned_if(
     })
 }
 
-/// If a partially-placed reopened window landed on `from_display` before
-/// `AXSize` cancelled, move it back to the user's main display inside the
-/// per-window move lane while `still_ours()` holds (so a newer Hand Over is
-/// never disturbed). Returns `true` when `still_ours()` holds and the window
-/// is confirmed off `from_display` (#413). Blocking.
 /// Run `f` serialized on `window`'s per-window move lane so background frame
 /// writes (such as repark shifts) never race Take Back or `keep_reopened_with_user`
 /// commits (#413). Blocking.
@@ -446,9 +441,7 @@ pub(crate) fn recover_own_if(
 ) -> Result<Recovered, String> {
     let window = target.window_id;
     LANES.in_lane(window, || {
-        if LANES.state().count.get(&window).copied().unwrap_or(0) != seen
-            || LANES.taken_back(window)
-        {
+        if LANES.times_returned(window) != seen || LANES.taken_back(window) {
             return Err("the user took the window back meanwhile".into());
         }
         if crate::autonomy::is_kept_now(window) {
@@ -498,14 +491,7 @@ pub(crate) fn place_handed_over_if(
     still_valid: impl Fn() -> bool,
 ) -> Result<Recovered, String> {
     LANES.in_lane(target.window_id, || {
-        if LANES
-            .state()
-            .count
-            .get(&target.window_id)
-            .copied()
-            .unwrap_or(0)
-            != seen
-        {
+        if LANES.times_returned(target.window_id) != seen {
             return Err("the user took the window back meanwhile".into());
         }
         if !still_valid() {

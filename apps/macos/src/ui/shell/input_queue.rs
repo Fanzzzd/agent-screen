@@ -335,6 +335,12 @@ impl Shell {
             .is_some_and(|seq| crate::mac::armed_hold::emergency_seq() != seq)
     }
 
+    pub(super) fn release_loan_lock(&mut self) {
+        if let Some(id) = self.loan_lock_id.take() {
+            crate::mac::armed_hold::unlock_id(id);
+        }
+    }
+
     fn abort_if_emergency_stopped(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.grant_emergency_stopped() {
             return false;
@@ -342,9 +348,7 @@ impl Shell {
         tracing::warn!(
             "input queue: emergency unlock fired before main-thread notification; stopping grant"
         );
-        if let Some(id) = self.loan_lock_id.take() {
-            crate::mac::armed_hold::unlock_id(id);
-        }
+        self.release_loan_lock();
         self.core.update(cx, |core, cx| {
             core.input_queue.stop();
             cx.notify();
@@ -391,17 +395,11 @@ impl Shell {
             Some(mode) if self.mode_opened => mode,
             _ => agent_screen_model::autonomy::Mode::Ask,
         };
-        let lock_id = match super::input_grants::acquire_loan_lock(
-            grant_emg_seq,
+        let lock_id = match crate::mac::armed_hold::ensure_grant_lock(
             self.loan_lock_id,
-            |existing, expected_seq| {
-                crate::mac::armed_hold::ensure_grant_lock(
-                    existing,
-                    lock_mode,
-                    saved_ptr,
-                    expected_seq,
-                )
-            },
+            lock_mode,
+            saved_ptr,
+            grant_emg_seq,
         ) {
             Ok(lock_id) => {
                 self.loan_lock_id = Some(lock_id);
@@ -439,9 +437,7 @@ impl Shell {
         let shown = self.sync_glow_result(cx);
         if !shown.covered || (is_auto && shown.fresh) {
             self.loan_running = false;
-            if let Some(lock_id) = self.loan_lock_id.take() {
-                crate::mac::armed_hold::unlock_id(lock_id);
-            }
+            self.release_loan_lock();
             let why = if !shown.covered {
                 "the Red Glow could not cover every user screen"
             } else {

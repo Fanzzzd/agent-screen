@@ -288,7 +288,7 @@ impl Writer {
             return;
         }
         let (lock, work_cv, _) = &*self.state;
-        let alive = {
+        {
             let mut s = lock.lock();
             if s.alive {
                 if !critical && s.pending.len() >= QUEUE {
@@ -300,9 +300,7 @@ impl Writer {
                 work_cv.notify_one();
                 return;
             }
-            false
-        };
-        debug_assert!(!alive);
+        }
         let _fallback = self.fallback_lock.lock();
         let seq = {
             let mut s = lock.lock();

@@ -106,7 +106,7 @@ impl Core {
                     |w| attempted.contains(&(id, lifetime, w)),
                 ) {
                     AfterLook::Replan(moving) => {
-                        return core.return_handovers_with(id, &moving, panels, cx);
+                        return core.return_handovers(id, &moving, panels, cx);
                     }
                     AfterLook::PanelsOnly(claimed) => {
                         for target in &targets {

@@ -220,7 +220,7 @@ fn mid_borrow_mode_change_stops_yolo_and_auto_borrow() {
 
 #[test]
 fn its_own_keys_and_other_agents_posts_never_stop_a_borrow() {
-    for others_post_every in [None, Some(ms(10)), Some(ms(7))] {
+    for others_post_every in [None, Some(ms(10)), Some(ms(7)), Some(ms(1))] {
         let mut script = Script {
             watching: true,
             others_post_every,

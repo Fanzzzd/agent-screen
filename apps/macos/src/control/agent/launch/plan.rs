@@ -167,12 +167,6 @@ pub(in crate::control::agent) fn record_refusal(
     }
 }
 
-/// Ask the agents' instance for a new window on the display at `bounds`,
-/// showing `url` if given, through its DevTools pipe, which opens it
-/// without activating the browser. The page's target, and whether it went
-/// into a window that was open already, as Dia puts it, which then is on
-/// this display. A tab in a window elsewhere, such as another agent's
-/// display, is closed, and so is the launch.
 /// Where the page the agents' instance's pipe opened for a launch went.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PageWindow {
@@ -186,6 +180,12 @@ pub(super) enum PageWindow {
     Frameless,
 }
 
+/// Ask the agents' instance for a new window on the display at `bounds`,
+/// showing `url` if given, through its DevTools pipe, which opens it
+/// without activating the browser. The page's target, and whether it went
+/// into a window that was open already, as Dia puts it, which then is on
+/// this display. A tab in a window elsewhere, such as another agent's
+/// display, is closed, and so is the launch.
 pub(super) fn new_window_in(
     agents: &AgentsInstance,
     url: Option<&str>,

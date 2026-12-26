@@ -2,7 +2,7 @@
 //! frame per phone, and one supervisor per wanted phone.
 
 use super::entry::PhoneEntry;
-use super::{PhoneFrame, PhoneSurface, supervisor, tiers};
+use super::{PhoneFrame, PhoneSurface, supervisor};
 use agent_screen_model::phone::{PhoneId, PhoneInfo};
 use futures::StreamExt;
 use futures::channel::mpsc;
@@ -69,22 +69,15 @@ impl PhoneStreams {
         self.entries.get(id).and_then(|e| e.latest.get())
     }
 
-    /// Each phone stream for `debugPhones`: backward-compatible `transport`,
-    /// canonical `tier`, liveness, frames received and subscribers.
+    /// Each phone stream for `debugPhones`: `tier`, liveness, frames received
+    /// and subscribers.
     pub(crate) fn debug(&self) -> serde_json::Value {
         let map: serde_json::Map<String, serde_json::Value> = self
             .entries
             .iter()
             .map(|(id, e)| {
-                let tier = e.active_tier;
-                let transport = match tier {
-                    Some(name) => tiers::transport_label(name),
-                    None if e.signal_tx.is_some() && e.unavailable => "unavailable",
-                    None => "none",
-                };
                 let value = serde_json::json!({
-                    "transport": transport,
-                    "tier": tier,
+                    "tier": e.active_tier,
                     "live": e.active_live,
                     "frames": e.latest.count(),
                     "wants": e.wants,
@@ -200,6 +193,7 @@ impl PhoneStreams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::phone::stream::tiers::SurfaceMode;
     use agent_screen_model::phone::PhoneRoute;
 
     fn sample_info(id: &str, route: PhoneRoute, available: bool) -> PhoneInfo {
@@ -239,7 +233,7 @@ mod tests {
         streams.stop_subscriber(PhoneSurface::Peek);
         assert!(streams.wanted(id));
         let entry = &streams.entries[id];
-        assert_eq!(entry.surface_mode(), tiers::SurfaceMode::Peek);
+        assert_eq!(entry.surface_mode(), SurfaceMode::Peek);
         assert!(entry.snapshot(generation).is_some());
 
         streams.stop_subscriber(PhoneSurface::Card);
@@ -250,7 +244,7 @@ mod tests {
     }
 
     #[test]
-    fn retry_preserves_wants_and_debug_exposes_both_transport_and_tier() {
+    fn retry_preserves_wants_and_debug_exposes_the_tier() {
         let mut streams = PhoneStreams::new();
         let id = "ios-usb:udid-1".to_string();
         let mut entry = PhoneEntry::new(sample_info(&id, PhoneRoute::IosCoreDevice, true));
@@ -263,7 +257,6 @@ mod tests {
         streams.entries.insert(id.clone(), entry);
 
         let dbg = streams.debug();
-        assert_eq!(dbg[&id]["transport"], "cd-hevc");
         assert_eq!(dbg[&id]["tier"], "cd-hevc");
         assert_eq!(dbg[&id]["live"], true);
 

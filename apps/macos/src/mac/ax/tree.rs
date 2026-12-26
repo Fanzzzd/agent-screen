@@ -1,4 +1,4 @@
-use super::actions::actions;
+use super::actions::{actions, element_at};
 use super::ffi::{
     FACE_NAMES, FACE_NAMES_ARRAY, application, ask_for_web_tree, attribute, children_from_slot,
     element_attribute, elements, elements_attribute, face_from, multiple_values,
@@ -89,21 +89,7 @@ pub(crate) fn web_area(window: &AXUIElement) -> Option<Element> {
 pub(crate) fn web_area_at(target: WindowTarget, at: (f64, f64)) -> Option<Rect> {
     let window = window_element(target)?;
     ask_for_web_tree(target.pid, &window);
-    let mut raw: *const AXUIElement = std::ptr::null();
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
-    let error = unsafe {
-        application(target.pid).copy_element_at_position(
-            crate::num::to_f32(at.0),
-            crate::num::to_f32(at.1),
-            NonNull::from(&mut raw),
-        )
-    };
-    let raw = NonNull::new(raw.cast_mut())?;
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
-    let mut element = unsafe { CFRetained::from_raw(raw) };
-    if error != AXError::Success {
-        return None;
-    }
+    let mut element = element_at(target.pid, at)?;
     let mut outermost = None;
     for _ in 0..200 {
         match string_attribute(&element, "AXRole").as_deref() {

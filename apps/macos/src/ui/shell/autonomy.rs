@@ -362,9 +362,7 @@ impl Shell {
     ) {
         let _ = crate::mac::viewer_input::portal::force_exit("stop_autonomy");
         crate::mac::ime::stop_typing();
-        if let Some(id) = self.loan_lock_id.take() {
-            crate::mac::armed_hold::unlock_id(id);
-        }
+        self.release_loan_lock();
         let switched = self.core.update(cx, |core, cx| {
             if core.input_queue.hold().is_some() {
                 core.input_queue.end_hold();
@@ -409,9 +407,7 @@ impl Shell {
             "input lock: dead-man timeout reached; ending active grant or borrow and restoring"
         );
         crate::mac::ime::stop_typing();
-        if let Some(id) = self.loan_lock_id.take() {
-            crate::mac::armed_hold::unlock_id(id);
-        }
+        self.release_loan_lock();
         let had_grant = self.core.update(cx, |core, cx| {
             let had = core.input_queue.queue.grant().is_some();
             if had {
