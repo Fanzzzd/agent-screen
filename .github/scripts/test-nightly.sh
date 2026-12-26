@@ -115,7 +115,8 @@ else
 fi
 
 for script in "$root/apps/macos/scripts/release.sh" "$root/apps/macos/scripts/bundle.sh" \
-  "$appcast_sh" "$version_sh" "$root/apps/macos/scripts/check-sparkle-order.sh" "$root/.github/scripts/nightly-gap.sh"; do
+  "$appcast_sh" "$version_sh" "$root/apps/macos/scripts/check-sparkle-order.sh" "$root/.github/scripts/nightly-gap.sh" \
+  "$root/.github/scripts/nightly-status.sh"; do
   if bash -n "$script"; then ok "bash -n ${script#"$root"/}"; else fail "bash -n ${script#"$root"/}"; fi
 done
 
@@ -200,6 +201,21 @@ expect "a fork's CI: evicts no waiting nightly" "nightly-skip-7 skips" "$(queue 
 expect "the schedule: waits in the queue" "nightly-run runs" "$(queue schedule null "")"
 expect "a dispatch without force: waits in the queue" "nightly-run runs" "$(queue workflow_dispatch null false)"
 expect "a forced dispatch: skips the queue" "nightly-forced-7 runs" "$(queue workflow_dispatch null true)"
+
+# The status the report job leaves on main's commit.
+status() { "$root/.github/scripts/nightly-status.sh" "$@"; }
+expect "published: green" success "$(status success success success success true)"
+expect "another nightly published first: no mark" none "$(status success success success success "")"
+for bad in failure cancelled; do
+  expect "decide $bad: red" failure "$(status "$bad" skipped skipped skipped "")"
+  expect "build $bad: red" failure "$(status success "$bad" skipped skipped "")"
+  expect "macOS 15 $bad: red" failure "$(status success success "$bad" skipped "")"
+  expect "publish $bad: red" failure "$(status success success success "$bad" "")"
+done
+report_if="$(sed -n '/^  report:/,/runs-on:/p' "$root/.github/workflows/nightly.yml")"
+for part in "always()" "needs.decide.result == 'failure'" "needs.decide.result == 'cancelled'" "needs.decide.outputs.build == 'true'"; do
+  if [[ "$report_if" == *"$part"* ]]; then ok "report runs on $part"; else fail "report runs on $part"; fi
+done
 
 if ((failed)); then
   echo "test-nightly: failed"
