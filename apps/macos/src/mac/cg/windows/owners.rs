@@ -49,12 +49,7 @@ impl Owners {
         {
             return Some(take(&listing.owners));
         }
-        let mut owners = HashMap::new();
-        if !list_raw(self.option, 0, |pid, id, _, _, _| {
-            owners.insert(id, pid);
-        }) {
-            return None;
-        }
+        let mut owners = read_owners(self.option)?;
         // One that opened after the ids were listed may be gone by the next look,
         // which would then find the same ids.
         owners.retain(|id, _| ids.binary_search(id).is_ok());
@@ -62,6 +57,14 @@ impl Owners {
         *self.last.lock() = Some(Listing { ids, at, owners });
         Some(taken)
     }
+}
+
+fn read_owners(option: CGWindowListOption) -> Option<HashMap<u32, i32>> {
+    let mut owners = HashMap::new();
+    list_raw(option, 0, |pid, id, _, _, _| {
+        owners.insert(id, pid);
+    })
+    .then_some(owners)
 }
 
 /// Every window of `pid`, on screen or not, sorted.
@@ -81,6 +84,12 @@ pub(crate) fn window_ids_of(pid: i32) -> Vec<u32> {
 /// The app that owns each window in the entire window list. Unlike the
 /// targeted lookup, this includes an app whose window the window manager hid.
 pub(crate) fn window_owners() -> Option<HashMap<u32, i32>> {
+    read_owners(ALL_BUT_DESKTOP)
+}
+
+/// `window_owners` for looking often: read again when a window opened or
+/// closed, or after `OWNERS_AGE`.
+pub(crate) fn recent_window_owners() -> Option<HashMap<u32, i32>> {
     BUT_DESKTOP.read(Clone::clone)
 }
 

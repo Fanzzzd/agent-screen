@@ -1,6 +1,6 @@
 mod owners;
 
-pub(crate) use self::owners::{window_ids_of, window_owners};
+pub(crate) use self::owners::{recent_window_owners, window_ids_of, window_owners};
 use super::{cf, rect};
 use crate::model::{Rect, WindowTarget};
 use crate::num::{buffer_len_u32, nonneg, own_pid};
