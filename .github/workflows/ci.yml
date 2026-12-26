@@ -378,16 +378,27 @@ jobs:
       # builds; #455 broke the release build and only the push run caught it.
       - name: Does the app compile without debug assertions?
         if: github.event_name == 'pull_request'
-        # Turns debug assertions off for our crates, the vendored renderer and
-        # GPUI, whose debug-only styles a view could call. Other dependencies keep them,
-        # so what clippy checked is reused. A push builds the release profile.
+        # The quick check turns debug assertions off for our crates, the
+        # vendored renderer and GPUI, whose debug-only styles a view could
+        # call, and reuses what clippy checked of the rest. Dependencies,
+        # build scripts and native code also see the profile, so a pull
+        # request that changes one checks the release profile.
+        env:
+          BASE_REF: ${{ github.base_ref }}
         run: |
-          cargo check --locked -p agent-screen \
-            --config profile.dev.debug-assertions=false \
-            --config 'profile.dev.package."*".debug-assertions=true' \
-            --config profile.dev.package.gpui.debug-assertions=false \
-            --config profile.dev.package.gpui_renderer_metal.debug-assertions=false \
-            --config profile.dev.build-override.debug-assertions=true
+          set -euo pipefail
+          git fetch --no-tags --depth=1 origin "$BASE_REF"
+          changed="$(git diff --name-only --no-renames FETCH_HEAD HEAD)"
+          if grep -E '(^|/)(Cargo\.(toml|lock)|build\.rs|rust-toolchain\.toml)$|^\.cargo/|^vendor/|/native/' <<<"$changed"; then
+            cargo check --release --locked -p agent-screen
+          else
+            cargo check --locked -p agent-screen \
+              --config profile.dev.debug-assertions=false \
+              --config 'profile.dev.package."*".debug-assertions=true' \
+              --config profile.dev.package.gpui.debug-assertions=false \
+              --config profile.dev.package.gpui_renderer_metal.debug-assertions=false \
+              --config profile.dev.build-override.debug-assertions=true
+          fi
       # The app says it needs macOS 15. It builds only with the macOS 26
       # SDK, so build the release binary here and start it on 15 below, as
       # release.sh builds it. Pushes only: a pull request's merge runs it.
