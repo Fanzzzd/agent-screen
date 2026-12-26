@@ -87,7 +87,7 @@ pub(crate) fn watch_colors() {
             objc2_app_kit::NSSystemColorsDidChangeNotification,
             Some(&objc2_foundation::NSOperationQueue::mainQueue()),
             &block,
-        )
+        );
     };
 }
 

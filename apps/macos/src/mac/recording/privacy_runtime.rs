@@ -437,7 +437,7 @@ pub(super) fn fail_closed_privacy(id: DisplayId, token: u64, reason: &str) {
     // teardown to the shared background worker so synchronous
     // fail-closed paths (including `wait_for_blackout`) never block
     // Takeover past the 2 s budget, even if spawning fails.
-    enqueue_fail_closed_stop(id, video.stream.clone(), sound.clone());
+    enqueue_fail_closed_stop(id, video.stream, sound);
 }
 
 fn apply_privacy(id: DisplayId, token: u64, mode: PrivacyMode) -> ApplyOutcome {

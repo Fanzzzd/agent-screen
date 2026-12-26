@@ -193,6 +193,7 @@ impl PhoneStreams {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::phone::stream::tiers::SurfaceMode;
     use agent_screen_model::phone::PhoneRoute;
 
     fn sample_info(id: &str, route: PhoneRoute, available: bool) -> PhoneInfo {
@@ -232,7 +233,7 @@ mod tests {
         streams.stop_subscriber(PhoneSurface::Peek);
         assert!(streams.wanted(id));
         let entry = &streams.entries[id];
-        assert_eq!(entry.surface_mode(), tiers::SurfaceMode::Peek);
+        assert_eq!(entry.surface_mode(), SurfaceMode::Peek);
         assert!(entry.snapshot(generation).is_some());
 
         streams.stop_subscriber(PhoneSurface::Card);

@@ -638,7 +638,7 @@ pub(crate) fn watch_session() {
                 name,
                 Some(&NSOperationQueue::mainQueue()),
                 &block,
-            )
+            );
         };
     }
     let distributed = objc2_foundation::NSDistributedNotificationCenter::defaultCenter();
@@ -660,7 +660,7 @@ pub(crate) fn watch_session() {
                 &name,
                 Some(&NSOperationQueue::mainQueue()),
                 &block,
-            )
+            );
         };
     }
 }

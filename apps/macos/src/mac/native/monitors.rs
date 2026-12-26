@@ -244,7 +244,7 @@ pub(crate) fn watch_screens() {
             objc2_app_kit::NSApplicationDidChangeScreenParametersNotification,
             Some(&objc2_foundation::NSOperationQueue::mainQueue()),
             &block,
-        )
+        );
     };
     // Unlocking and waking the screens can leave streams showing another
     // display with no screen parameter change after it: look again then.
@@ -262,7 +262,7 @@ pub(crate) fn watch_screens() {
             objc2_app_kit::NSWorkspaceScreensDidWakeNotification,
             Some(&objc2_foundation::NSOperationQueue::mainQueue()),
             &again,
-        )
+        );
     };
     let space =
         RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| send(Native::SpaceChanged));
@@ -273,7 +273,7 @@ pub(crate) fn watch_screens() {
             objc2_app_kit::NSWorkspaceActiveSpaceDidChangeNotification,
             Some(&objc2_foundation::NSOperationQueue::mainQueue()),
             &space,
-        )
+        );
     };
     let distributed = objc2_foundation::NSDistributedNotificationCenter::defaultCenter();
     let unlocked = NSString::from_str("com.apple.screenIsUnlocked");
@@ -284,7 +284,7 @@ pub(crate) fn watch_screens() {
             &unlocked,
             Some(&objc2_foundation::NSOperationQueue::mainQueue()),
             &again,
-        )
+        );
     };
 }
 
@@ -337,6 +337,6 @@ pub(crate) fn watch_activations() {
             objc2_app_kit::NSWorkspaceDidActivateApplicationNotification,
             None,
             &block,
-        )
+        );
     };
 }
