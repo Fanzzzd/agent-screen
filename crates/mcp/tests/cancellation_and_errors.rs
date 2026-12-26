@@ -450,3 +450,56 @@ async fn notifications_cancelled_stops_request_help_and_wait_for_control_over_js
         ]
     );
 }
+
+#[tokio::test]
+async fn a_wait_on_a_display_that_ended_with_the_app_says_so() {
+    let (_guard, home, listener) = temp_socket();
+    let server = tokio::spawn(async move {
+        for restarted in [false, true] {
+            let (stream, _) = listener.accept().await.expect("accept mock socket");
+            let (read, mut write) = stream.into_split();
+            let mut lines = BufReader::new(read).lines();
+            while let Some(line) = lines.next_line().await.expect("read control line") {
+                let req: Value = serde_json::from_str(&line).expect("control request json");
+                let reply = match req["method"].as_str().expect("method") {
+                    "createDisplay" => {
+                        json!({"id": req["id"], "result": {"displayId": 7, "width": 800, "height": 600}})
+                    }
+                    "screenshot" if restarted => json!({"id": req["id"], "error": {
+                        "code": "not_found",
+                        "message": "display 7 does not exist; call create_display again"
+                    }}),
+                    _ => json!({"id": req["id"], "result": {}}),
+                };
+                write
+                    .write_all(format!("{reply}\n").as_bytes())
+                    .await
+                    .expect("write control reply");
+                if !restarted && req["method"] == "createDisplay" {
+                    break;
+                }
+            }
+        }
+    });
+
+    tokio::task::spawn_blocking(move || {
+        let (mut child, mut mcp) = spawn_mcp(&home);
+        mcp.call("create_display", &json!({}));
+        std::thread::sleep(Duration::from_millis(200));
+        let reply = mcp.call(
+            "computer",
+            &json!({"display_id": 7, "action": "wait", "duration": 0}),
+        );
+        assert!(
+            reply
+                .to_string()
+                .contains("ended when the Agent Screen app quit"),
+            "{reply}"
+        );
+        drop(mcp);
+        assert!(child.0.wait().expect("wait mcp").success());
+    })
+    .await
+    .expect("client task");
+    server.await.expect("server task");
+}

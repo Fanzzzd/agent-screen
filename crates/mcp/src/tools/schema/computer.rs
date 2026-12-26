@@ -81,7 +81,7 @@ pub(super) fn tools() -> Vec<Value> {
         "Operate the display",
         &[
             "See and operate your Agent Display. Coordinates are screenshot pixels from the display's top-left corner.",
-            "Each action returns a fresh screenshot, unless screenshot is false; wait and cursor_position return text only,",
+            "Each action returns a fresh screenshot, unless screenshot is false; cursor_position returns text only,",
             "and zoom returns a region at up to twice the detail, to read small text (aim with the full screenshot).",
             "type sends about 200 characters a second: for long text in a field, use act_on_element insert_text.",
             "Keys go to the window you last clicked; after a shortcut opens a window, click in it before typing.",
