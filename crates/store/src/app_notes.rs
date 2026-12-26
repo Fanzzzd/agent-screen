@@ -1,24 +1,24 @@
 //! One App Notes cache per Store. Window reads use the in-memory copy.
 //! The instance's app is the only writer of this record.
 
-use crate::Store;
+use crate::{Store, Unreadable};
 use agent_screen_model::app_notes::{AppNote, AppNotes, NoteError};
 use parking_lot::{Mutex, MutexGuard};
-use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 #[derive(Default)]
 pub(super) struct Notes {
-    cache: OnceLock<Mutex<AppNotes>>,
+    cache: Mutex<Option<AppNotes>>,
     revision: AtomicU64,
 }
 
 impl Store {
-    fn notes_cache(&self) -> MutexGuard<'_, AppNotes> {
-        self.notes
-            .cache
-            .get_or_init(|| Mutex::new(self.get().unwrap_or_default()))
-            .lock()
+    fn notes_cache(&self) -> MutexGuard<'_, Option<AppNotes>> {
+        let mut cache = self.notes.cache.lock();
+        if cache.is_none() {
+            *cache = self.try_get().ok().map(Option::unwrap_or_default);
+        }
+        cache
     }
 
     pub fn app_notes_revision(&self) -> u64 {
@@ -26,11 +26,14 @@ impl Store {
     }
 
     pub fn app_note(&self, id: &str) -> Option<AppNote> {
-        self.notes_cache().get(id)
+        match &*self.notes_cache() {
+            Some(notes) => notes.get(id),
+            None => AppNotes::default().get(id),
+        }
     }
 
     pub fn app_notes(&self) -> AppNotes {
-        self.notes_cache().clone()
+        self.notes_cache().clone().unwrap_or_default()
     }
 
     pub fn write_app_note(
@@ -50,7 +53,11 @@ impl Store {
         })
     }
 
-    pub fn remove_app_note(&self, id: &str, reset: bool) -> (bool, Option<AppNote>) {
+    pub fn remove_app_note(
+        &self,
+        id: &str,
+        reset: bool,
+    ) -> Result<(bool, Option<AppNote>), Unreadable> {
         self.update_app_notes(|notes| {
             let removed = if reset {
                 notes.reset(id)
@@ -61,18 +68,20 @@ impl Store {
         })
     }
 
-    pub fn update_app_notes<T>(&self, edit: impl FnOnce(&mut AppNotes) -> T) -> T {
-        let Ok(result) =
-            self.change_app_notes::<_, std::convert::Infallible>(|notes| Ok(edit(notes)));
-        result
+    pub fn update_app_notes<T>(
+        &self,
+        edit: impl FnOnce(&mut AppNotes) -> T,
+    ) -> Result<T, Unreadable> {
+        self.change_app_notes(|notes| Ok(edit(notes)))
     }
 
     /// Only publish a successful edit. Keep it in memory if storage is unavailable.
-    pub(crate) fn change_app_notes<T, E>(
+    pub(crate) fn change_app_notes<T, E: From<Unreadable>>(
         &self,
         edit: impl FnOnce(&mut AppNotes) -> Result<T, E>,
     ) -> Result<T, E> {
         let mut cache = self.notes_cache();
+        let cache = cache.as_mut().ok_or(Unreadable)?;
         let mut notes = cache.clone();
         let result = edit(&mut notes)?;
         if notes != *cache {
