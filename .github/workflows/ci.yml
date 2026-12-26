@@ -291,6 +291,8 @@ jobs:
   # push's run tests its changes too. Not part of `CI passed`.
   supersede:
     name: Cancel superseded runs
+    # A nightly needs the whole run to pass; housekeeping never decides that.
+    continue-on-error: true
     if: github.event_name == 'push' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
@@ -483,6 +485,8 @@ jobs:
   # GitHub's 10 GB. Not part of `CI passed`.
   prune:
     name: Prune old caches
+    # A nightly needs the whole run to pass; housekeeping never decides that.
+    continue-on-error: true
     needs: [linux, windows, rust]
     if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
     runs-on: ubuntu-latest
