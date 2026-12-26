@@ -162,6 +162,8 @@ pub fn hold_e2e_lock() -> Result<Option<std::fs::File>> {
 /// turns green whatever the result, a panic too.
 pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
     let name = script_name();
+    // Before the builds, so a slow one can't outlast the answer.
+    let may_start = !counts_down() || asked();
     // The sign says the user can keep working until the countdown, which
     // comes right before the script acts: the build, the app's start and
     // the script's setup come first.
@@ -177,7 +179,7 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
     prebuild_tools();
     // Before the script starts the app or takes the e2e lock, so a snoozed
     // run keeps nothing from other runs.
-    if counts_down() && !asked() {
+    if !may_start {
         if !ask_to_start(&[&name], None) {
             e2e_println!(
                 "nothing ran: nobody could be asked to start; E2E_NOW=1 starts without asking"
