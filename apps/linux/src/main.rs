@@ -45,6 +45,10 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
+    agent_screen_mcp::diagnostics::set_revision(
+        agent_screen_revision::REVISION,
+        agent_screen_revision::DIRTY,
+    );
     let cli = Cli::parse();
 
     match cli.command {

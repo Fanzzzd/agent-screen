@@ -11,6 +11,7 @@ crates/mcp/        the pipe (`AgentScreen mcp`) and the MCP host with the tools 
                    and `install/`, the client registry behind `mcp status | install | uninstall` and Settings' Connect
 crates/model/      domain rules with no OS calls: displays, windows, key chords
 crates/colorsync/  the root helper that keeps ColorSync's display registry short
+crates/revision/   the git commit a build comes from, for diagnostics
 crates/store/      the SQLite state store and sealed records
 tests/e2e/         macOS MCP scripts, user-side e2e tests and the README demo recorder
 tests/linux-e2e/   automated Linux Beta headless E2E and GPUI lavapipe UI smoke suite
@@ -62,7 +63,7 @@ Development switches for the Rust app:
 - `AGENTSCREEN_TEST_TRANSIT_PLACE=fail_after_move`, only in a debug build with `AGENTSCREEN_INSTANCE=e2e`, fails the app run's first move onto the Transit Display after the window got there, so `transit` takes the path of a move that failed partway (#454). Release builds ignore it.
 - `AGENTSCREEN_KEEP_CONNECT_POLICY=1` leaves WindowServer's TV-connect policy as it is while the app makes a display, so a Mac that mirrors new displays mirrors them and `unmirror` tests the unmirror.
 
-For build identities, stale MCP clients and evidence to attach to a bug, follow [Reporting bugs](REPORTING_BUGS.md). The build embeds a full source revision when git is available, dirty state, Cargo profile and target. Cargo watches the worktree gitfile, git HEAD/index/refs, tracked files and source directories. Source archives have unknown git metadata. A dirty build never counts as a verified metadata match.
+For build identities, stale MCP clients and evidence to attach to a bug, follow [Reporting bugs](REPORTING_BUGS.md). The build embeds a full source revision when git is available, dirty state, Cargo profile and target. `crates/revision` reads the revision and dirty state, and the apps hand them to `crates/mcp`. The standalone `agent-screen-mcp`, which only tests and development run, reports both as unknown. Cargo watches the worktree gitfile, git HEAD and its log, the index, tracked files and source directories. Source archives have unknown git metadata. A dirty build never counts as a verified metadata match.
 
 ## Debug log in a release build
 

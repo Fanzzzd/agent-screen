@@ -40,6 +40,7 @@ log.workspace = true
 regex.workspace = true
 agent-screen-mcp.workspace = true
 agent-screen-colorsync.workspace = true
+agent-screen-revision.workspace = true
 agent-screen-store.workspace = true
 agent-screen-ui.workspace = true
 
