@@ -319,12 +319,6 @@ pub fn queued(
     queued_clicks(control, id, window_id, log, pid, your_front)
 }
 
-/// A rect from a debug answer: [x, y, width, height].
-pub fn rect(v: &Value) -> Option<[f64; 4]> {
-    let at = |i: usize| v.get(i).and_then(Value::as_f64);
-    Some([at(0)?, at(1)?, at(2)?, at(3)?])
-}
-
 /// Bring the harness back to the front, as the user switching back to it,
 /// without raising a window: the title of the window that then has focus.
 fn switch_back(pid: &str) -> String {

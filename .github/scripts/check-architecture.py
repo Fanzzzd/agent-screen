@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -273,6 +274,17 @@ def scan_app_modules(
     return sites
 
 
+def module_rules(script: Path) -> Set[str]:
+    """Every `<from>-><to>` rule the copy of this script at `script` checks."""
+    scope = runpy.run_path(str(script))
+    return {
+        f"{source}->{target}"
+        for name in ("FORBIDDEN", "WINDOWS_FORBIDDEN", "LINUX_FORBIDDEN")
+        for source, targets in scope.get(name, {}).items()
+        for target in targets
+    }
+
+
 def scan_modules(root: Path) -> Set[Site]:
     return (
         scan_app_modules(root, APP_SRC, FORBIDDEN, allow_debug_ui=True)
@@ -484,6 +496,12 @@ def main() -> int:
     parser.add_argument("--root", type=Path, default=default_root)
     parser.add_argument("--ratchet", type=Path, default=None)
     parser.add_argument("--base-ratchet", type=Path, default=None)
+    parser.add_argument(
+        "--base-script",
+        type=Path,
+        default=None,
+        help="With --base-ratchet: the base's copy of this script, whose rules gain no entries.",
+    )
     parser.add_argument("--metadata", type=Path, default=None, help="cargo metadata JSON")
     parser.add_argument("--tighten", action="store_true")
     parser.add_argument("--bootstrap", action="store_true", help="Record a newly added rule.")
@@ -496,7 +514,8 @@ def main() -> int:
     crate_errors = check_crates(root, args.metadata) + check_model_no_std(root) + check_viewer_motion(root)
     if args.base_ratchet is not None:
         base, base_errors = load_ratchet(args.base_ratchet)
-        parse_errors += base_errors + check_base(ratchet, base)
+        known = module_rules(args.base_script) if args.base_script else set()
+        parse_errors += base_errors + check_base(ratchet, base, known)
     if parse_errors or crate_errors:
         for err in parse_errors + crate_errors:
             emit_error(None, None, err)

@@ -1,7 +1,9 @@
-use crate::{Control, Rect, Value, json, probe, sh, sleep_ms};
+use crate::{Control, Rect, Value, e2e_println, hid, json, probe, sh, sleep_ms};
 use anyhow::{Context, Result, bail};
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, Instant};
 
 /// Open the stage: a display the size of a laptop screen, where the Viewer
 /// opens out of the user's sight.
@@ -271,7 +273,7 @@ pub fn viewer_pointer(
     let (dx, dy) = to.map_or((0., 0.), |end| {
         ((end.0 - from.0) * width, (end.1 - from.1) * height)
     });
-    let timing = crate::hid(&[
+    let timing = hid(&[
         "viewer",
         &display.to_string(),
         &x.to_string(),
@@ -293,5 +295,56 @@ pub fn viewer_pointer(
 /// app, so this fails unless that is `pid`: the key may not reach an app
 /// of the user's.
 pub fn press_key_in(pid: i64, code: u16) -> Result<()> {
-    crate::hid(&["key", &code.to_string(), "0", &pid.to_string()]).map(drop)
+    hid(&["key", &code.to_string(), "0", &pid.to_string()]).map(drop)
+}
+
+/// A rect from a debug answer: [x, y, width, height].
+pub fn rect(v: &Value) -> Option<[f64; 4]> {
+    let at = |i: usize| v.get(i).and_then(Value::as_f64);
+    Some([at(0)?, at(1)?, at(2)?, at(3)?])
+}
+
+/// How long an action waits for your app to leave the front in
+/// `press_let_continue`; the button shows halfway through.
+const FRONT_WAIT_MS: u64 = 8000;
+
+/// Run `call`, an action that waits for your app to leave the front, and
+/// press the Viewer's Let the agent continue once it shows: one real click,
+/// and none after the call answered. The button shows only while a call
+/// waits. The error says what the Viewer showed instead.
+pub fn press_let_continue<T>(
+    control: &Control,
+    call: impl FnOnce() -> T,
+) -> Result<(T, Result<()>)> {
+    control.call("debugFrontWait", json!({ "ms": FRONT_WAIT_MS }))?;
+    let answered = AtomicBool::new(false);
+    Ok(std::thread::scope(|scope| {
+        let presser = scope.spawn(|| press_while_waiting(&answered));
+        let reply = call();
+        answered.store(true, Ordering::Release);
+        let pressed = presser
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("the presser panicked")));
+        (reply, pressed)
+    }))
+}
+
+fn press_while_waiting(answered: &AtomicBool) -> Result<()> {
+    let control = Control::connect()?;
+    let until = Instant::now() + Duration::from_millis(FRONT_WAIT_MS);
+    loop {
+        let viewer = control.call("debugViewer", json!({}))?;
+        if answered.load(Ordering::Acquire) || Instant::now() >= until {
+            bail!("no Let the agent continue: {viewer}");
+        }
+        if let (Some(frame), Some(button)) = (rect(&viewer["frame"]), rect(&viewer["letContinue"]))
+        {
+            let x = frame[0] + button[0] + button[2] / 2.0;
+            let y = frame[1] + button[1] + button[3] / 2.0;
+            e2e_println!("     actual HID click Let the agent continue at ({x}, {y})");
+            hid(&["click", &x.to_string(), &y.to_string()])?;
+            return Ok(());
+        }
+        sleep_ms(100);
+    }
 }

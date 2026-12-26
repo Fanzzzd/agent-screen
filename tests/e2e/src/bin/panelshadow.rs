@@ -13,9 +13,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, card_margin, check, check_card_drawn, debug_pid, e2e_println, json, out,
-    run_e2e_only, sh, sharedbrowser_cases::rect, sleep_ms, start_test_app, stop_test_app,
-    windows_of,
+    Control, Value, card_margin, check, check_card_drawn, debug_pid, e2e_println, json, out, rect,
+    run_e2e_only, sh, sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 

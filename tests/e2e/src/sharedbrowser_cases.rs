@@ -2,7 +2,7 @@ use crate::{Control, Value, check, cut, json, probe, sh_lenient, sleep_ms, windo
 use anyhow::{Context, Result};
 
 pub use crate::sharedbrowser_queue::{
-    agent_key, harness_in_front, queued, rect, request_number, user_input,
+    agent_key, harness_in_front, queued, request_number, user_input,
 };
 pub use crate::{element_line as element, said_reply as said};
 

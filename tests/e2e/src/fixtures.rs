@@ -348,8 +348,33 @@ pub fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// A small opaque PNG at `path`, for a script that opens a picture in an
+/// app.
+pub fn write_picture(path: &Path) -> Result<()> {
+    let file = fs_err::File::create(path)?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 64, 64);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&[0x80; 64 * 64 * 3])?;
+    writer.finish()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn write_picture_makes_a_png_that_decodes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("picture.png");
+        super::write_picture(&path).expect("write");
+        let decoder = png::Decoder::new(std::io::BufReader::new(
+            fs_err::File::open(&path).expect("open"),
+        ));
+        let reader = decoder.read_info().expect("a PNG");
+        assert_eq!((reader.info().width, reader.info().height), (64, 64));
+    }
+
     #[test]
     fn swift_app_up_to_date_requires_fresh_binary_signature_and_matching_plist() {
         let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);

@@ -302,8 +302,7 @@ pub(in crate::control::agent) async fn restore_reopen_front(
     };
     let started = cascade.started;
     // Keys typed to the app since don't count: they went to it because it
-    // came to the front. NSRunningApplication's activate from a background
-    // app is only a request: WindowServer's front process goes back first.
+    // came to the front.
     let restored = off(cx, move || {
         app::frontmost_pid() == Some(pid)
             && !crate::mac::catch::user_brought_forward(pid, started)

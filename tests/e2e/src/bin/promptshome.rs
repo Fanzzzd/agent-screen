@@ -45,12 +45,12 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     Control, Frame, McpClient, ToolResult, allow_on_your_screen, check, command, cut, e2e_main,
-    e2e_println, env_is, hid, json, kill_ours, osa, our_binary, pid_of, probe, put_back_autonomy,
-    quit_app, run, running, set_autonomy_file, skip, sleep_ms, start_test_app, stop_test_app,
-    system_alert_in_front, wait_for_unlocked, web_session_app, windows_of as windows,
+    e2e_println, env_is, json, kill_ours, osa, our_binary, pid_of, press_let_continue, probe,
+    put_back_autonomy, quit_app, run, running, set_autonomy_file, skip, sleep_ms, start_test_app,
+    stop_test_app, system_alert_in_front, wait_for_unlocked, web_session_app,
+    windows_of as windows,
 };
 use anyhow::{Context, Result};
-use serde_json::Value;
 
 const CONSENT: &str = "This allows the app and website to share information about you.";
 
@@ -516,10 +516,12 @@ fn let_continue(control: &Control, client: &McpClient, id: u64, window: u64) -> 
         json!({ "display_id": id, "action": "left_click", "coordinate": [800, 400] }),
     )?;
     let web = pid_of(&our_binary("WebSession").to_string_lossy()).context("WebSession's pid")?;
-    // The user brings WebSession forward, as from the Dock or Spotlight.
-    // Without the user's press Agent Screen gives the front back to their
-    // app: one on an Agent Display may not take it by itself.
-    control.call("debugUserKey", json!({ "pid": web }))?;
+    // The user brings WebSession forward from Spotlight. Without the user's
+    // key there Agent Screen gives the front back to their app: one on an
+    // Agent Display may not take it by itself.
+    let spotlight = pid_of("/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight")
+        .context("Spotlight's pid")?;
+    control.call("debugUserKey", json!({ "pid": spotlight }))?;
     command("/bin/kill")
         .args(["-USR1", &web.to_string()])
         .status()?;
@@ -545,26 +547,6 @@ fn let_continue(control: &Control, client: &McpClient, id: u64, window: u64) -> 
         let Some(n) = n else {
             return Ok(());
         };
-        control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
-        sleep_ms(1500);
-        let viewer = control.call("debugViewer", json!({}))?;
-        let rect = |v: &Value| -> Option<Vec<f64>> {
-            let r: Vec<f64> = (0..4).filter_map(|i| v[i].as_f64()).collect();
-            (r.len() == 4).then_some(r)
-        };
-        let (Some(frame), Some(button)) = (rect(&viewer["frame"]), rect(&viewer["letContinue"]))
-        else {
-            check(
-                "the Viewer shows Let the agent continue beside the waiting line",
-                false,
-                viewer.to_string(),
-            );
-            return Ok(());
-        };
-        let (x, y) = (
-            frame[0] + button[0] + button[2] / 2.0,
-            frame[1] + button[1] + button[3] / 2.0,
-        );
         if env_is("E2E_NO_POINTER", "1") {
             e2e_println!("     E2E_NO_POINTER=1: the click with your pointer is skipped");
             return Ok(());
@@ -572,12 +554,20 @@ fn let_continue(control: &Control, client: &McpClient, id: u64, window: u64) -> 
         if !wait_for_unlocked() {
             return Ok(());
         }
-        e2e_println!("     actual HID click Let the agent continue at ({x}, {y})");
-        hid(&["click", &x.to_string(), &y.to_string()])?;
-        let waited = client.call(
-            "input_queue",
-            json!({ "display_id": id, "action": "wait", "request_id": n }),
-        )?;
+        control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
+        sleep_ms(1500);
+        let (waited, pressed) = press_let_continue(control, || {
+            client.call(
+                "input_queue",
+                json!({ "display_id": id, "action": "wait", "request_id": n }),
+            )
+        })?;
+        let waited = waited?;
+        check(
+            "the Viewer shows Let the agent continue while a call waits",
+            pressed.is_ok(),
+            format!("{pressed:?}"),
+        );
         check(
             "the press runs the waiting key: input_queue says completed",
             waited.text().contains("\"completed\""),

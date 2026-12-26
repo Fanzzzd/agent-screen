@@ -13,7 +13,7 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     Control, McpClient, capture, card_rect, check, e2e_eprintln, e2e_println, instance, json,
-    now_ms, run, sharedbrowser_cases::rect, sleep_ms, start_test_app,
+    now_ms, rect, run, sleep_ms, start_test_app,
 };
 use anyhow::{Context, Result};
 

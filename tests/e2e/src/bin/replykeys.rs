@@ -21,8 +21,7 @@ use std::process::ExitCode;
 use agent_screen_tests::{
     Control, activate_bundle, card_of, check, click_card_button, debug_pid, e2e_eprintln,
     field_app, front_bundle_id, hid, instance, json, kill_ours, open_user_stage, our_binary, out,
-    probe, run, sh_lenient, sharedbrowser_cases::rect, sign_step, sleep_ms, start_test_app,
-    stop_test_app,
+    probe, rect, run, sh_lenient, sign_step, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
