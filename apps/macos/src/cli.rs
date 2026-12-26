@@ -245,6 +245,10 @@ fn permissions_reset(yes: bool) -> i32 {
 }
 
 pub(crate) fn run() -> Launch {
+    agent_screen_mcp::diagnostics::set_revision(
+        agent_screen_revision::REVISION,
+        agent_screen_revision::DIRTY,
+    );
     let parsed = match parse_args(std::env::args_os()) {
         Ok(cli) => cli,
         Err(err) => {
