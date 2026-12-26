@@ -621,14 +621,22 @@ pub fn test(
     // links. The sighting watch fails the script if a window reached your
     // screen meanwhile.
     stop_test_app();
-    // Chromium takes a moment to quit after Agent Screen asks.
-    let mut left = profile_pids(profile);
+    // Chromium takes a moment to quit after Agent Screen asks. Its helper
+    // processes may outlive it on a busy Mac, and take no click or link.
+    let running = || -> Vec<i32> {
+        let browsers = pids(b.process);
+        profile_pids(profile)
+            .into_iter()
+            .filter(|&p| u32::try_from(p).is_ok_and(|p| browsers.contains(&p)))
+            .collect()
+    };
+    let mut left = running();
     for _ in 0..50 {
         if left.is_empty() {
             break;
         }
         sleep_ms(100);
-        left = profile_pids(profile);
+        left = running();
     }
     check(
         "Agent Screen quit the agents' instance as it quit",

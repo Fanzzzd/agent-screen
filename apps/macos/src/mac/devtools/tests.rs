@@ -347,4 +347,28 @@ mod pipe_tests {
         });
         assert_eq!(kept(Duration::from_secs(20)), [true, true]);
     }
+
+    #[test]
+    fn a_live_pipe_alone_finds_the_agents_browser_on_its_own_profile() {
+        use super::super::{channel::attach, mark_agents, piped_agents};
+        // No process has this pid, so no process list can name it.
+        const NO_PROCESS: i32 = i32::MAX - 1;
+        let profile = std::path::Path::new("/tmp/agents profile");
+        let argument = format!("--user-data-dir={}", profile.display());
+        let (_far, writer, _) = pipe();
+        let (browser, answers) = {
+            let (far, near) = std::io::pipe().unwrap();
+            (near, File::from(OwnedFd::from(far)))
+        };
+        attach(NO_PROCESS, writer.into_inner(), answers, 1).unwrap();
+        mark_agents(NO_PROCESS, &argument);
+        assert_eq!(piped_agents(profile), Some((NO_PROCESS, vec![argument])));
+        assert_eq!(piped_agents(std::path::Path::new("/tmp/agents")), None);
+        drop(browser);
+        let closed = (0..100).any(|_| {
+            std::thread::sleep(Duration::from_millis(10));
+            piped_agents(profile).is_none()
+        });
+        assert!(closed, "an ended browser is still found");
+    }
 }
