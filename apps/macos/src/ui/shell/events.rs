@@ -185,7 +185,7 @@ impl Shell {
             self.revoke_input(cx);
         }
         self.core.update(cx, |core, cx| {
-            core.repark(cx);
+            core.displays_changed(cx);
             core.hold_modes(cx);
             core.relabel();
             core.read_uc(cx);

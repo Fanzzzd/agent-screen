@@ -236,7 +236,7 @@ pub(crate) fn put_back_unless_returned(
     bounds: Rect,
     seen: u64,
 ) -> Result<(), String> {
-    put_back_unless_returned_if(target, bounds, seen, || true)
+    put_back_unless_returned_if(target, bounds, None, seen, || true)
 }
 
 /// `put_back_unless_returned`, aborting inside the move lane before any AX
@@ -245,12 +245,19 @@ pub(crate) fn put_back_unless_returned(
 pub(crate) fn put_back_unless_returned_if(
     target: WindowTarget,
     bounds: Rect,
+    frame: Option<Rect>,
     seen: u64,
     still_valid: impl Fn() -> bool,
 ) -> Result<(), String> {
     LANES.unless_returned_since(target.window_id, seen, false, || {
         if !still_valid() {
             return Err("cancelled".into());
+        }
+        if let Some(frame) = frame
+            && ax::set_frame_repark_if(target, frame, 0.25, &still_valid).is_ok()
+            && cg::routing_window_bounds(target).is_some_and(|b| bounds.contains(b.mid()))
+        {
+            return Ok(());
         }
         ax::move_into_if(target, bounds, &still_valid).map_err(|e| format!("{e:?}"))
     })

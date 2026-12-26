@@ -328,6 +328,12 @@ impl Regather {
         }
     }
 
+    /// The user may have moved `window` off `display`, where it was as the
+    /// displays began to change: on a user's screen it is there on its own.
+    pub fn user_may_have_moved(&mut self, window: WindowId, display: DisplayId) {
+        self.home.insert((window, display));
+    }
+
     /// `window`'s return to the user's screen ended, `returned` when the
     /// window is confirmed off every Agent Display. Whether to forget its
     /// record. One that didn't leave keeps its record and the place to
