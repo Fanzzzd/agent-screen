@@ -42,9 +42,9 @@ fn main() -> ExitCode {
     run(|| {
         stop_test_app();
         kill_ours(our_binary("Field"));
-        let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
         field_app()?;
         tool_app_as("field", "Panel", "panel")?;
+        let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
         let result = start_test_app(&[
             ("AGENTSCREEN_LANG", "en"),
             ("AGENTSCREEN_TEST_PANEL", PANEL_ID),

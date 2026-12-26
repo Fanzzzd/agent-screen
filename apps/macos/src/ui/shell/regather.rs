@@ -99,8 +99,11 @@ impl Shell {
                         RegatherRecord::Gone => continue,
                         RegatherRecord::Recorded { left } => left,
                     };
-                    let place = regather::place(look.frame, look.own, &look.users);
+                    let place = look.place;
                     let window = target.window_id;
+                    if look.may_be_users_move {
+                        state.user_may_have_moved(window, id);
+                    }
                     let flow = match state.step(window, id, place, marked) {
                         Step::Stay => Flow::Next,
                         Step::Back => {

@@ -20,7 +20,7 @@
 //! the stage and the Agent Display.
 
 use parking_lot::Mutex;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -45,11 +45,6 @@ fn pids() -> Vec<u32> {
         .lines()
         .filter_map(|l| l.trim().parse().ok())
         .collect()
-}
-
-/// The test instance's profile for the agents' instance (ADR 0022).
-fn agents_profile() -> PathBuf {
-    agents_profile_dir(BUNDLE)
 }
 
 fn serve() -> Result<u16> {
@@ -134,7 +129,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let profile = agents_profile();
+        let profile = agents_profile_dir(BUNDLE);
         let user_profile = out().join("chrometakeover-user-profile");
         run(|| {
             start_test_app(&[

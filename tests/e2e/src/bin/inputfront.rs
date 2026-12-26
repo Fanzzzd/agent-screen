@@ -58,8 +58,8 @@ fn main() -> ExitCode {
     }
     run(|| {
         stop_test_app();
-        let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
         field_app()?;
+        let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
         let mut pid = None;
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test(&mut pid));
         if let Some(pid) = pid {

@@ -14,8 +14,8 @@ use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, McpClient, check, cut, debug_app, e2e_println, instance, json, pid_i32, run_e2e_en,
-    sleep_ms,
+    Control, McpClient, check, cut, debug_app, e2e_log_text as log_text, e2e_println, json,
+    pid_i32, run_e2e_en, sleep_ms,
 };
 use anyhow::{Context, Result, anyhow};
 
@@ -176,10 +176,4 @@ fn test() -> Result<()> {
     );
     staying.close();
     Ok(())
-}
-
-fn log_text() -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let name = format!("displays-{}.log", instance().unwrap_or_default());
-    fs_err::read_to_string(format!("{home}/Library/Logs/Agent Screen/{name}")).unwrap_or_default()
 }

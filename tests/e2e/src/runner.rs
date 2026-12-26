@@ -282,16 +282,6 @@ pub fn with_test_app(env: &[(&str, &str)], body: impl FnOnce() -> Result<()>) ->
     result
 }
 
-/// Start the test app with `env`, run `body` under `run`, and stop the app.
-pub fn run_app(env: &[(&str, &str)], body: impl FnOnce() -> Result<()>) -> ExitCode {
-    run(|| with_test_app(env, body))
-}
-
-/// Start the English test app under `run` and stop it afterwards.
-pub fn run_en(body: impl FnOnce() -> Result<()>) -> ExitCode {
-    run_app(&[("AGENTSCREEN_LANG", "en")], body)
-}
-
 /// Require `AGENTSCREEN_INSTANCE`, start the test app with `env`, run `body`, and stop it.
 pub fn run_e2e_app(env: &[(&str, &str)], body: impl FnOnce() -> Result<()>) -> ExitCode {
     run_e2e(|| with_test_app(env, body))

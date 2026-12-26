@@ -15,6 +15,18 @@ fn params(value: Value) -> Params {
 }
 
 #[test]
+fn declining_real_input_is_fine_for_every_element_action() {
+    let asked = |real: bool, action| {
+        let sent = params(json!({ "realInput": real }));
+        real_input_param(&Args::new(&sent), action)
+    };
+    assert_eq!(asked(false, "focus").unwrap(), Some(false));
+    assert_eq!(asked(false, "press").unwrap(), Some(false));
+    assert_eq!(asked(true, "press").unwrap(), Some(true));
+    assert_eq!(asked(true, "focus").unwrap_err().code, "invalid");
+}
+
+#[test]
 fn request_help_rejects_blank_reason_and_excess_steps() {
     let blank = params(json!({ "reason": "   ", "steps": ["Sign in"] }));
     let err = request_help_params(&Args::new(&blank)).unwrap_err();
@@ -280,5 +292,18 @@ fn scope_accepts_integers_and_whole_floats_and_rejects_malformed() {
     ] {
         let p = params(bad);
         assert_eq!(read_scope(&Args::new(&p)).unwrap_err().code, "invalid");
+    }
+}
+
+#[test]
+fn whole_float_seconds_read_like_other_integers() {
+    let whole = params(json!({ "expectSeconds": 30.0, "inSeconds": 45.0 }));
+    let args = Args::new(&whole);
+    assert_eq!(expect_seconds_arg(&args).unwrap(), Some(30));
+    let promise = promise_arg(&args, Some(Turn::Free)).unwrap();
+    assert_eq!(promise.in_seconds, Some(45));
+    for bad in [json!(1.5), json!(-1.0), json!("30"), json!(0.0)] {
+        let refused = params(json!({ "expectSeconds": bad }));
+        assert!(expect_seconds_arg(&Args::new(&refused)).is_err());
     }
 }

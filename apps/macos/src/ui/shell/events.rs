@@ -110,6 +110,7 @@ impl Shell {
             Native::SpaceChanged => {
                 self.space_epoch
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::mac::viewer_input::refresh_spaces();
                 self.gather_stray_spaces(cx);
             }
             Native::ColorsChanged => {
@@ -170,6 +171,7 @@ impl Shell {
 
     fn screens_changed(&mut self, cx: &mut Context<Self>) {
         crate::mac::viewer_input::finish_resize();
+        crate::mac::viewer_input::refresh_spaces();
         self.refit_viewer(cx);
         self.space_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -183,7 +185,7 @@ impl Shell {
             self.revoke_input(cx);
         }
         self.core.update(cx, |core, cx| {
-            core.repark(cx);
+            core.displays_changed(cx);
             core.hold_modes(cx);
             core.relabel();
             core.read_uc(cx);

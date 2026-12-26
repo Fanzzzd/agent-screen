@@ -13,7 +13,7 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     Control, McpClient, capture, card_rect, check, e2e_eprintln, e2e_println, instance, json,
-    now_ms, run, sleep_ms, start_test_app,
+    now_ms, rect, run, sleep_ms, start_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -83,19 +83,4 @@ fn test(control: &Control, client: &McpClient, id: u64) -> Result<()> {
     control.call("debugTakeover", json!({ "displayId": id, "active": true }))?;
     shoot("takeover")?;
     Ok(())
-}
-
-/// `[x, y, w, h]` from an array or an object with those keys.
-fn rect(v: &serde_json::Value) -> Option<[f64; 4]> {
-    let at = |i: usize, k: &str| {
-        v.get(i)
-            .or_else(|| v.get(k))
-            .and_then(agent_screen_tests::Value::as_f64)
-    };
-    Some([
-        at(0, "x")?,
-        at(1, "y")?,
-        at(2, "width").or_else(|| at(2, "w"))?,
-        at(3, "height").or_else(|| at(3, "h"))?,
-    ])
 }

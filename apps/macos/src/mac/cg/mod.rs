@@ -81,8 +81,6 @@ fn unpack_display_state(raw: u64) -> DisplayChangeState {
 }
 
 extern "C" fn display_changed(_: u32, flags: u32, _: *mut std::ffi::c_void) {
-    let now = millis(SINCE.elapsed());
-    CHANGED.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
     let begin = (flags & DISPLAY_BEGIN_CONFIGURATION_FLAG) != 0;
     let prev = DISPLAY_STATE
         .try_update(
@@ -91,13 +89,13 @@ extern "C" fn display_changed(_: u32, flags: u32, _: *mut std::ffi::c_void) {
             |raw| Some(pack_display_state((raw >> 1).wrapping_add(1), begin)),
         )
         .unwrap_or(0);
-    let next = DisplayChangeState {
-        generation: (prev >> 1).wrapping_add(1),
-        reconfiguring: begin,
-    };
+    let next = unpack_display_state(pack_display_state((prev >> 1).wrapping_add(1), begin));
     if begin {
+        super::windows::change_begins();
         super::viewer_input::portal::on_display_reconfiguring();
     }
+    let now = millis(SINCE.elapsed());
+    CHANGED.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
     super::cursor_guard::notify_displays_changed(next);
 }
 

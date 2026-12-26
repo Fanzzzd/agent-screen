@@ -15,8 +15,9 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, field_app, json, kill_ours, login_app, our_binary, plain_keyboard,
-    press_key_in, probe, restore_input_source, run_e2e, sleep_ms, start_test_app, stop_test_app,
+    Control, check, field_app, find_window_titled as titled, json, kill_ours, login_app,
+    login_title as title, our_binary, plain_keyboard, press_key_in, probe, restore_input_source,
+    run_e2e, sleep_ms, start_test_app, stop_test_app, wait_login_window,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -34,41 +35,6 @@ fn main() -> ExitCode {
         stop_test_app();
         result
     })
-}
-
-/// The login window, whose title says which field has focus and what
-/// each holds: "login focus=user|password|none text=USER|PASSWORD key=0|1".
-fn login(control: &Control, id: u64) -> Result<Option<Value>> {
-    titled(control, id, "login")
-}
-
-fn titled(control: &Control, id: u64, prefix: &str) -> Result<Option<Value>> {
-    let listed = control.call("listWindows", json!({ "displayId": id }))?;
-    Ok(listed["windows"].as_array().and_then(|w| {
-        w.iter()
-            .find(|w| w["title"].as_str().is_some_and(|t| t.starts_with(prefix)))
-            .cloned()
-    }))
-}
-
-fn title(control: &Control, id: u64) -> String {
-    login(control, id)
-        .ok()
-        .flatten()
-        .and_then(|w| w["title"].as_str().map(String::from))
-        .unwrap_or_default()
-}
-
-fn wait_login_window(control: &Control, id: u64) -> Result<Value> {
-    let mut window = None;
-    for _ in 0..50 {
-        window = login(control, id)?.filter(|w| w["title"] != "login");
-        if window.is_some() {
-            break;
-        }
-        sleep_ms(100);
-    }
-    window.context("no login window")
 }
 
 fn move_field_below(control: &Control, id: u64, field: &Value) -> Result<Vec<f64>> {

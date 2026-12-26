@@ -21,6 +21,10 @@
 //!   refused and answers nothing: no Safari opens, and the consent stays
 //!   on the main display. On v0.1.47 the click answered it, and Safari
 //!   opened the sign-in.
+//! - With YOLO, Allow agents on your screens and No restrictions on, the
+//!   refusal sends the agent to `use_display`. That brings back the consent
+//!   parked past the screen's edge, as a window manager parks it, and the
+//!   agent's click on its Cancel there answers it.
 //!
 //! The consent is cancelled at the end, and the script checks that none
 //! is left on your screen. Safari opens only if the consent is answered,
@@ -33,20 +37,20 @@
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e promptshome
 //!
 //! Makes 1 display. The consent and the Viewer show on your screen, and
-//! the first part clicks with your pointer; `E2E_NO_POINTER=1` skips that
-//! click.
+//! the script clicks twice with your pointer; `E2E_NO_POINTER=1` skips
+//! those clicks.
 
 use std::io::{Read, Write};
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, ToolResult, allow_on_your_screen, check, command, cut, e2e_main,
-    e2e_println, env_is, hid, json, kill_ours, osa, our_binary, pid_of, probe, quit_app, run,
-    running, skip, sleep_ms, start_test_app, stop_test_app, system_alert_in_front,
-    wait_for_unlocked, web_session_app,
+    Control, Frame, McpClient, ToolResult, allow_on_your_screen, check, command, cut, e2e_main,
+    e2e_println, env_is, json, kill_ours, osa, our_binary, pid_of, press_let_continue, probe,
+    put_back_autonomy, quit_app, run, running, set_autonomy_file, skip, sleep_ms, start_test_app,
+    stop_test_app, system_alert_in_front, wait_for_unlocked, web_session_app,
+    windows_of as windows,
 };
 use anyhow::{Context, Result};
-use serde_json::Value;
 
 const CONSENT: &str = "This allows the app and website to share information about you.";
 
@@ -69,9 +73,12 @@ fn main() -> ExitCode {
                 "the consent shows there by design: Agent Screen sends macOS's prompts to your screen",
             );
             let app = web_session_app()?;
-            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
-            kill_ours(our_binary("WebSession"));
-            let result = test(app.to_str().context("app path")?);
+            stop_test_app();
+            let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
+            let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
+                kill_ours(our_binary("WebSession"));
+                test(app.to_str().context("app path")?)
+            });
             press_consent("Cancel");
             let mut left = consent_count();
             for _ in 0..20 {
@@ -91,6 +98,7 @@ fn main() -> ExitCode {
                 quit_app("Safari");
             }
             stop_test_app();
+            put_back_autonomy(before);
             result
         })
     })
@@ -127,43 +135,13 @@ n"#
     .unwrap_or(0)
 }
 
-/// A window as `probe windows` lists it.
-#[derive(Clone, Copy, Debug)]
-struct Frame {
-    id: u64,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-impl Frame {
-    fn mid(&self) -> (f64, f64) {
-        (self.x + self.width / 2.0, self.y + self.height / 2.0)
-    }
-
-    fn within(&self, area: &[f64]) -> bool {
-        let (x, y) = self.mid();
-        x >= area[0] && x < area[0] + area[2] && y >= area[1] && y < area[1] + area[3]
-    }
-}
-
-fn windows(pid: u32) -> Vec<Frame> {
-    probe(&["windows", &pid.to_string()])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .map(|w| {
-            let n = |k: &str| w[k].as_f64().unwrap_or(0.0);
-            Frame {
-                id: w["id"].as_u64().unwrap_or(0),
-                x: n("x"),
-                y: n("y"),
-                width: n("width"),
-                height: n("height"),
-            }
-        })
-        .collect()
+/// Whether the middle of `window` is in `area`.
+fn within(window: &Frame, area: &[f64]) -> bool {
+    let (x, y) = (
+        window.x + window.width / 2.0,
+        window.y + window.height / 2.0,
+    );
+    x >= area[0] && x < area[0] + area[2] && y >= area[1] && y < area[1] + area[3]
 }
 
 fn numbers(text: &str) -> Vec<f64> {
@@ -215,11 +193,34 @@ impl Run {
         Ok(moved["moved"] == true)
     }
 
+    /// Where the consent is out of view but for a point, past an edge of the
+    /// main display with no other display beyond it.
+    fn open_edge(&self) -> Result<Option<(f64, f64)>> {
+        let consent = self.consent().context("the consent")?;
+        let (width, height) = (consent.width, consent.height);
+        let others: Vec<Vec<f64>> = probe(&["screens"])?
+            .lines()
+            .map(numbers)
+            .filter(|s| s.len() >= 4 && s[..4] != self.main[..])
+            .collect();
+        Ok([
+            (self.main[2] - 1.0, 300.0),
+            (1.0 - width, 300.0),
+            (300.0, self.main[3] - 1.0),
+        ]
+        .into_iter()
+        .find(|&(x, y)| {
+            others.iter().all(|s| {
+                x >= s[0] + s[2] || x + width <= s[0] || y >= s[1] + s[3] || y + height <= s[1]
+            })
+        }))
+    }
+
     /// Whether the consent is on the main display within `ms`.
     fn home_within(&self, ms: u64) -> Option<Frame> {
         for _ in 0..ms / 100 {
             sleep_ms(100);
-            if let Some(w) = self.consent().filter(|w| w.within(&self.main)) {
+            if let Some(w) = self.consent().filter(|w| within(w, &self.main)) {
                 return Some(w);
             }
         }
@@ -295,11 +296,10 @@ fn test(app: &str) -> Result<()> {
         format!("{consent:?}"),
     );
     sent_home(&run)?;
-    closet(&run)?;
-    // Last: on v0.1.47 it answered the consent.
-    agent_click_refused(&run)?;
-    run.client
-        .call("end_display", json!({ "display_id": id }))?;
+    let in_closet = closet(&run)?;
+    // On v0.1.47 it answered the consent.
+    agent_click_refused(&run, "request_help")?;
+    agent_answers(&run, in_closet)?;
     run.client.close();
     Ok(())
 }
@@ -310,7 +310,7 @@ fn sent_home(run: &Run) -> Result<()> {
     sleep_ms(100);
     check(
         "the test put the consent on the agent display",
-        put && run.consent().is_some_and(|w| w.within(&run.display)),
+        put && run.consent().is_some_and(|w| within(&w, &run.display)),
         format!("{:?}", run.consent()),
     );
     let home = run.home_within(2000);
@@ -328,7 +328,7 @@ fn sent_home(run: &Run) -> Result<()> {
 )]
 /// The agent's click on the consent's Continue answers nothing. Three
 /// times, as the watcher may move the consent before a click resolves.
-fn agent_click_refused(run: &Run) -> Result<()> {
+fn agent_click_refused(run: &Run, next: &str) -> Result<()> {
     let (x, y) = (400.0, 200.0);
     let mut refused = 0;
     for _ in 0..3 {
@@ -346,7 +346,10 @@ fn agent_click_refused(run: &Run) -> Result<()> {
             json!({ "display_id": run.id, "action": "left_click", "coordinate": at }),
         )?;
         e2e_println!("     agent click at {at:?}: {}", cut(clicked.text(), 300));
-        if clicked.is_error && clicked.text().contains("macOS prompt") {
+        if clicked.is_error
+            && clicked.text().contains("macOS prompt")
+            && clicked.text().contains(next)
+        {
             refused += 1;
         }
         sleep_ms(1500);
@@ -360,30 +363,115 @@ fn agent_click_refused(run: &Run) -> Result<()> {
         format!("Safari running: {}", running("Safari")),
     );
     check(
-        "a click that reached the consent was refused as the user's prompt",
+        &format!("a click that reached the consent was refused, and the agent sent to {next}"),
         refused > 0,
         format!("{refused} of 3 refused"),
     );
     check(
         "and the consent is on the main display",
-        run.consent().is_some_and(|w| w.within(&run.main)),
+        run.consent().is_some_and(|w| within(&w, &run.main)),
         format!("{:?}", run.consent()),
     );
     Ok(())
 }
 
-/// On AeroSpace's closet, the consent goes to the main display too.
-fn closet(run: &Run) -> Result<()> {
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "screen points are far inside i64"
+)]
+/// Once the user lets agents answer prompts, the agent answers the consent
+/// on the user's screen, with the real pointer. A prompt comes back from
+/// where a window manager parks it once, so one that was `in_closet` isn't
+/// parked past an edge.
+fn agent_answers(run: &Run, in_closet: bool) -> Result<()> {
+    for surface in [
+        "autonomy-user-displays-on",
+        "autonomy-user-displays-confirm",
+        "autonomy-unrestricted-on",
+        "autonomy-unrestricted-confirm",
+        "autonomy-yolo",
+        "autonomy-yolo-confirm",
+        "setup-close",
+    ] {
+        run.control
+            .call("debugShow", json!({ "surface": surface }))?;
+        sleep_ms(300);
+    }
+    agent_click_refused(run, "use_display")?;
+    let end = |id: u64| run.client.call("end_display", json!({ "display_id": id }));
+    // No Agent Display is left to look after prompts: use_display does it.
+    end(run.id)?;
+    let edge = if in_closet { None } else { run.open_edge()? };
+    if let Some((x, y)) = edge {
+        run.put(x, y)?;
+        sleep_ms(100);
+        check(
+            "the test parked the consent past the screen's edge",
+            run.consent().is_some_and(|w| !within(&w, &run.main)),
+            format!("{:?}", run.consent()),
+        );
+    } else {
+        e2e_println!("     the consent was in the closet, or no edge is open: not parked");
+    }
+    let screen = run.client.call("use_display", json!({}))?;
+    let id = screen.display_id().context("the user's screen")?;
+    let home = run.home_within(1000);
+    check(
+        "after use_display the consent is in view",
+        home.is_some(),
+        format!("{:?}", run.consent()),
+    );
+    if env_is("E2E_NO_POINTER", "1") {
+        e2e_println!("     E2E_NO_POINTER=1: the agent's click with your pointer is skipped");
+        end(id)?;
+        return Ok(());
+    }
+    if let Some(w) = home {
+        // Cancel is the left-hand button along the bottom.
+        let scale = screen.get("scale").as_f64().unwrap_or(1.0);
+        let at = [
+            ((w.x + w.width * 0.27) * scale).round() as i64,
+            ((w.y + w.height * 0.86) * scale).round() as i64,
+        ];
+        let clicked = run.client.call(
+            "computer",
+            json!({ "display_id": id, "action": "left_click", "coordinate": at }),
+        )?;
+        for _ in 0..20 {
+            if run.consent().is_none() {
+                break;
+            }
+            sleep_ms(100);
+        }
+        check(
+            "the agent's click on Cancel answered the consent, with no card",
+            !clicked.is_error && run.consent().is_none(),
+            cut(clicked.text(), 300),
+        );
+        sleep_ms(1500);
+        check(
+            "the answer was no: Safari didn't open the sign-in",
+            !running("Safari"),
+            format!("Safari running: {}", running("Safari")),
+        );
+    }
+    end(id)?;
+    Ok(())
+}
+
+/// On AeroSpace's closet, the consent goes to the main display too. Whether
+/// there is one.
+fn closet(run: &Run) -> Result<bool> {
     let area = numbers(&probe(&["closet"]).unwrap_or_default());
     if area.len() != 4 {
         e2e_println!("     no AeroSpace closet online: skipped");
-        return Ok(());
+        return Ok(false);
     }
     let put = run.put(area[0] + 300.0, area[1] + 300.0)?;
     sleep_ms(100);
     check(
         "the test put the consent on AeroSpace's closet",
-        put && run.consent().is_some_and(|w| w.within(&area)),
+        put && run.consent().is_some_and(|w| within(&w, &area)),
         format!("{:?}", run.consent()),
     );
     check(
@@ -391,7 +479,7 @@ fn closet(run: &Run) -> Result<()> {
         run.home_within(2000).is_some(),
         format!("{:?}", run.consent()),
     );
-    Ok(())
+    Ok(true)
 }
 
 fn request_number(reply: &ToolResult) -> Option<u64> {
@@ -428,10 +516,12 @@ fn let_continue(control: &Control, client: &McpClient, id: u64, window: u64) -> 
         json!({ "display_id": id, "action": "left_click", "coordinate": [800, 400] }),
     )?;
     let web = pid_of(&our_binary("WebSession").to_string_lossy()).context("WebSession's pid")?;
-    // The user brings WebSession forward, as from the Dock or Spotlight.
-    // Without the user's press Agent Screen gives the front back to their
-    // app: one on an Agent Display may not take it by itself.
-    control.call("debugUserKey", json!({ "pid": web }))?;
+    // The user brings WebSession forward from Spotlight. Without the user's
+    // key there Agent Screen gives the front back to their app: one on an
+    // Agent Display may not take it by itself.
+    let spotlight = pid_of("/System/Library/CoreServices/Spotlight.app/Contents/MacOS/Spotlight")
+        .context("Spotlight's pid")?;
+    control.call("debugUserKey", json!({ "pid": spotlight }))?;
     command("/bin/kill")
         .args(["-USR1", &web.to_string()])
         .status()?;
@@ -457,26 +547,6 @@ fn let_continue(control: &Control, client: &McpClient, id: u64, window: u64) -> 
         let Some(n) = n else {
             return Ok(());
         };
-        control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
-        sleep_ms(1500);
-        let viewer = control.call("debugViewer", json!({}))?;
-        let rect = |v: &Value| -> Option<Vec<f64>> {
-            let r: Vec<f64> = (0..4).filter_map(|i| v[i].as_f64()).collect();
-            (r.len() == 4).then_some(r)
-        };
-        let (Some(frame), Some(button)) = (rect(&viewer["frame"]), rect(&viewer["letContinue"]))
-        else {
-            check(
-                "the Viewer shows Let the agent continue beside the waiting line",
-                false,
-                viewer.to_string(),
-            );
-            return Ok(());
-        };
-        let (x, y) = (
-            frame[0] + button[0] + button[2] / 2.0,
-            frame[1] + button[1] + button[3] / 2.0,
-        );
         if env_is("E2E_NO_POINTER", "1") {
             e2e_println!("     E2E_NO_POINTER=1: the click with your pointer is skipped");
             return Ok(());
@@ -484,12 +554,20 @@ fn let_continue(control: &Control, client: &McpClient, id: u64, window: u64) -> 
         if !wait_for_unlocked() {
             return Ok(());
         }
-        e2e_println!("     actual HID click Let the agent continue at ({x}, {y})");
-        hid(&["click", &x.to_string(), &y.to_string()])?;
-        let waited = client.call(
-            "input_queue",
-            json!({ "display_id": id, "action": "wait", "request_id": n }),
-        )?;
+        control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
+        sleep_ms(1500);
+        let (waited, pressed) = press_let_continue(control, || {
+            client.call(
+                "input_queue",
+                json!({ "display_id": id, "action": "wait", "request_id": n }),
+            )
+        })?;
+        let waited = waited?;
+        check(
+            "the Viewer shows Let the agent continue while a call waits",
+            pressed.is_ok(),
+            format!("{pressed:?}"),
+        );
         check(
             "the press runs the waiting key: input_queue says completed",
             waited.text().contains("\"completed\""),

@@ -14,7 +14,11 @@ pub(super) fn support_folder() -> Option<std::path::PathBuf> {
 /// The picture the user chose for Agent Displays, if any: a copy, so moving
 /// or deleting the original changes nothing.
 pub(crate) fn custom_wallpaper() -> Option<std::path::PathBuf> {
-    fs_err::read_dir(support_folder()?)
+    kept_picture(&support_folder()?)
+}
+
+fn kept_picture(folder: &Path) -> Option<std::path::PathBuf> {
+    fs_err::read_dir(folder)
         .ok()?
         .flatten()
         .map(|entry| entry.path())
@@ -29,11 +33,12 @@ pub(crate) fn custom_wallpaper() -> Option<std::path::PathBuf> {
 /// choose it. Each copy gets a new name: macOS skips setting a picture
 /// whose URL it already shows.
 pub(crate) fn set_custom_wallpaper(picture: &Path) -> Result<(), String> {
-    let folder = support_folder().ok_or("no home folder")?;
-    if let Some(old) = custom_wallpaper() {
-        fs_err::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
-    }
-    fs_err::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    keep_picture(&support_folder().ok_or("no home folder")?, picture)?;
+    choose_wallpaper(Choice::Custom)
+}
+
+pub(super) fn keep_picture(folder: &Path, picture: &Path) -> Result<(), String> {
+    fs_err::create_dir_all(folder).map_err(|e| e.to_string())?;
     let extension = picture
         .extension()
         .and_then(|e| e.to_str())
@@ -44,8 +49,16 @@ pub(crate) fn set_custom_wallpaper(picture: &Path) -> Result<(), String> {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let copy = folder.join(format!("wallpaper-{stamp}.{extension}"));
-    fs_err::copy(picture, &copy).map_err(|e| format!("{}: {e}", picture.display()))?;
-    choose_wallpaper(Choice::Custom)
+    let old = kept_picture(folder);
+    fs_err::copy(picture, &copy)
+        .map_err(|e| format!("{}: {e}", picture.display()))
+        .and_then(|_| match &old {
+            Some(old) => fs_err::remove_file(old).map_err(|e| format!("{}: {e}", old.display())),
+            None => Ok(()),
+        })
+        .inspect_err(|_| {
+            fs_err::remove_file(&copy).ok();
+        })
 }
 
 /// The built-in pictures, `wallpaper::BUILT_IN`'s ids with each picture and

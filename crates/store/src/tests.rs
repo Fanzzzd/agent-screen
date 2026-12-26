@@ -25,8 +25,45 @@ fn app_notes_publish_successful_edits_only_in_their_instance() {
     assert_eq!(store.app_note(app).unwrap().text, "Use Tab");
     assert_eq!(open().app_notes(), store.app_notes());
     assert!(Store::open(dir.path(), None).app_note(app).is_none());
-    assert_eq!(store.remove_app_note(app, false), (true, None));
+    assert_eq!(store.remove_app_note(app, false), Ok((true, None)));
     assert!(open().app_note(app).is_none());
+}
+
+#[test]
+fn a_failed_first_read_never_replaces_the_saved_app_notes() {
+    use agent_screen_model::{app_notes::NoteError, display_drag::Layouts};
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Store::open(dir.path(), Some("e2e"));
+    let saved = open();
+    saved.write_app_note("test.one", "Use Tab", false).unwrap();
+    saved
+        .write_app_note("test.two", "Use Return", false)
+        .unwrap();
+    drop(saved);
+
+    let store = open();
+    assert!(store.get::<Layouts>().is_none());
+    let other = rusqlite::Connection::open(dir.path().join("state-e2e.sqlite3")).unwrap();
+    other
+        .execute_batch("ALTER TABLE record RENAME TO away")
+        .unwrap();
+    assert!(store.app_note("test.one").is_none());
+    assert_eq!(
+        store.write_app_note("test.three", "Use Esc", false),
+        Err(NoteError::Unreadable)
+    );
+    assert_eq!(store.remove_app_note("test.one", false), Err(Unreadable));
+    other
+        .execute_batch("ALTER TABLE away RENAME TO record")
+        .unwrap();
+
+    store
+        .write_app_note("test.three", "Use Esc", false)
+        .unwrap();
+    let after = open();
+    assert_eq!(after.app_note("test.one").unwrap().text, "Use Tab");
+    assert_eq!(after.app_note("test.two").unwrap().text, "Use Return");
 }
 
 #[test]

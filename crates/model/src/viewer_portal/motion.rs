@@ -8,7 +8,11 @@ impl ActivePortal {
         let screen = users
             .iter()
             .find(|r| r.contains(self.virtual_pos))
-            .or_else(|| users.iter().find(|r| r.contains(self.geometry.entry.mid())))
+            .or_else(|| {
+                users
+                    .iter()
+                    .find(|r| r.contains(self.geometry.active_entry().mid()))
+            })
             .copied()
             .or(self.origin_screen);
         if screen.is_some() {

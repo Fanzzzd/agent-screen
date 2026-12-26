@@ -87,14 +87,7 @@ impl Page<'_> {
     }
 
     fn select(&self) -> Result<i64> {
-        let tree = self.call("windowState", json!({}))?["tree"]
-            .as_str()
-            .unwrap_or_default()
-            .to_string();
-        let found = Regex::new(r#"\[(\d+)\] popupbutton "City""#)?
-            .captures(&tree)
-            .with_context(|| format!("no select in\n{tree}"))?;
-        Ok(found[1].parse()?)
+        self.framed("City")
     }
 
     fn title(&self) -> Result<String> {

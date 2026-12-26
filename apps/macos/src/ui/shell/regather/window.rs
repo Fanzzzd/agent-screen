@@ -33,6 +33,10 @@ pub(super) struct Look {
     pub(super) own: Rect,
     pub(super) users: Vec<Rect>,
     pub(super) frame: Option<Rect>,
+    /// `Users` too for a window that shows only in part on a user's screen,
+    /// once it may be the user's move.
+    pub(super) place: Place,
+    pub(super) may_be_users_move: bool,
     exposed: Option<Rect>,
     /// Absent from the frame lookup while alive on a Space its display
     /// doesn't show.
@@ -99,6 +103,12 @@ impl Subject<'_> {
                         (cg::on_screen_window_frame(target.window_id) == Some((target.pid, 0, f)))
                             .then_some(strip)
                     });
+                let may_be_users_move = frame.is_some() && windows::may_be_users_by_now(target);
+                let place = if may_be_users_move {
+                    Place::Users
+                } else {
+                    regather::place(frame, own, &users)
+                };
                 // A window on a hidden Space can be absent from the frame
                 // lookup while still alive in SkyLight; never let regather
                 // count it as vanished.
@@ -110,6 +120,8 @@ impl Subject<'_> {
                     own,
                     users,
                     frame,
+                    place,
+                    may_be_users_move,
                     exposed,
                     on_hidden_space,
                 }
@@ -296,9 +308,13 @@ impl Subject<'_> {
         let users_for_lane = look.users.clone();
         cx.background_executor()
             .spawn(async move {
-                let moved = windows::put_back_unless_returned_if(target, own, seen, move || {
-                    may_put_back(id, target, window, reopen, &users_for_lane)
-                });
+                let frame =
+                    windows::before_change(|before| before.put_back(target, id, &own)).flatten();
+                let moved =
+                    windows::put_back_unless_returned_if(target, own, frame, seen, move || {
+                        !windows::may_be_users_by_now(target)
+                            && may_put_back(id, target, window, reopen, &users_for_lane)
+                    });
                 let after = regather::place(
                     cg::routing_window_bounds(target),
                     cg::display_bounds(id),
@@ -377,6 +393,7 @@ impl Subject<'_> {
             tracing::info!(
                 "window {window} left display {id} on its own after the displays changed, now at {frame:?}: its app or the user moved it, and it stays there as a stray"
             );
+            windows::before_change(|before| before.leave_with_user(self.target));
             self.this
                 .update(cx, |shell, cx| shell.regather_mark(id, window, true, cx))
                 .ok();
@@ -418,7 +435,10 @@ impl Subject<'_> {
         };
         let returned = cx
             .background_executor()
-            .spawn(async move { dismissal::give_back(target, home.as_ref(), main_name.as_deref()) })
+            .spawn(async move {
+                !windows::may_be_users_by_now(target)
+                    && dismissal::give_back(target, home.as_ref(), main_name.as_deref())
+            })
             .await;
         let forget = state.handed(window, id, returned);
         tracing::warn!(

@@ -79,6 +79,32 @@ struct LayoutKey {
     interactive: bool,
 }
 
+struct SpaceSnapshot {
+    display_stamp: u64,
+    displays: Vec<agent_screen_model::spaces::DisplaySpaces>,
+    online: Vec<(String, crate::model::Rect)>,
+}
+
+impl SpaceSnapshot {
+    fn read(display_stamp: u64) -> Option<Self> {
+        let displays = crate::mac::cg::display_spaces()?;
+        let online = crate::mac::cg::active_displays()
+            .into_iter()
+            .filter_map(|id| {
+                Some((
+                    crate::mac::cg::display_uuid(id)?,
+                    crate::mac::cg::display_bounds(id),
+                ))
+            })
+            .collect();
+        Some(Self {
+            display_stamp,
+            displays,
+            online,
+        })
+    }
+}
+
 fn interactive(window: &NSWindow) -> bool {
     window.isVisible()
         && window.alphaValue() > 0.01
@@ -99,6 +125,9 @@ struct State<F = Forwarder> {
     blocked: bool,
     portal_gate: PortalGate,
     last_layout: Option<LayoutKey>,
+    space_snapshot: Option<SpaceSnapshot>,
+    confirmed_clip: Option<agent_screen_model::spaces::ConfirmedClip>,
+    clip_recheck_pending: bool,
     /// How each key's last press went, so its release goes the same way
     /// whatever changed meanwhile.
     downs: HashMap<u16, Down>,
@@ -122,6 +151,9 @@ impl<F> Default for State<F> {
             blocked: false,
             portal_gate: PortalGate::default(),
             last_layout: None,
+            space_snapshot: None,
+            confirmed_clip: None,
+            clip_recheck_pending: false,
             downs: HashMap::new(),
             held: VecDeque::new(),
             held_since: None,
@@ -423,15 +455,112 @@ fn restore_portal_front_async(display: u32) {
     portal_focus::restore_front_async(display);
 }
 
-fn build_portal_geometry(s: &State) -> Option<agent_screen_model::viewer_portal::PortalGeometry> {
+const CLIP_RECHECK_DELAY: Duration = Duration::from_millis(150);
+
+fn schedule_clip_recheck(s: &mut State) {
+    if !s.clip_recheck_pending {
+        s.clip_recheck_pending = true;
+        native::main_after(CLIP_RECHECK_DELAY, run_clip_recheck);
+    }
+}
+
+fn run_clip_recheck() {
+    let outcome = STATE.with(|s| match s.try_borrow_mut() {
+        Ok(mut s) => {
+            if s.display.is_none() || !window_at(s.window).is_some_and(interactive) {
+                s.clip_recheck_pending = false;
+                return Ok(None);
+            }
+            if NSEvent::pressedMouseButtons() != 0 {
+                native::main_after(CLIP_RECHECK_DELAY, run_clip_recheck);
+                return Ok(None);
+            }
+            s.clip_recheck_pending = false;
+            s.space_snapshot = None;
+            Ok(Some(build_portal_geometry(&mut s, false)))
+        }
+        Err(_) => Err(()),
+    });
+    match outcome {
+        Err(()) => native::main_async(run_clip_recheck),
+        Ok(Some(geom)) => {
+            portal::publish_geometry(geom);
+            portal_cursor::refresh();
+        }
+        Ok(None) => {}
+    }
+}
+
+/// Where macOS shows the Viewer, if separate Spaces keep it to one display.
+/// While `WindowServer` can't say, the last answer that still fits stands.
+fn viewer_visible_clip(
+    s: &mut State,
+    window: &NSWindow,
+    card: crate::model::Rect,
+    allow_recheck: bool,
+) -> Option<crate::model::Rect> {
+    use agent_screen_model::spaces::{
+        ConfirmedClip, clip_covers_exclusively, is_shared_spaces, window_display_bounds,
+    };
+    let stamp = crate::mac::cg::display_change_stamp();
+    let confirmed = s
+        .confirmed_clip
+        .and_then(|confirmed| confirmed.still_holds(stamp, card));
+    let renewed = s
+        .space_snapshot
+        .as_ref()
+        .is_none_or(|snap| snap.display_stamp != stamp);
+    if renewed {
+        s.space_snapshot = SpaceSnapshot::read(stamp);
+    }
+    let (known, settled) = match &s.space_snapshot {
+        // Shared-Space mode spans all displays and the Viewer joins all Spaces, so
+        // no per-display Space clip applies.
+        Some(snap) if is_shared_spaces(&snap.displays) => return None,
+        Some(snap) => {
+            let fits =
+                |clip: &crate::model::Rect| clip_covers_exclusively(*clip, card, &snap.online);
+            if !renewed && let Some(clip) = confirmed.filter(fits) {
+                return Some(clip);
+            }
+            let spaces = crate::mac::cg::window_spaces(window_number(window)).unwrap_or_default();
+            let known = window_display_bounds(&snap.displays, &snap.online, &spaces);
+            (known, known.as_ref().is_some_and(fits))
+        }
+        None => (None, false),
+    };
+    if !settled && allow_recheck {
+        schedule_clip_recheck(s);
+    }
+    let clip = known.or(confirmed);
+    s.confirmed_clip = clip.map(|clip| ConfirmedClip {
+        display_stamp: stamp,
+        card,
+        clip,
+    });
+    clip
+}
+
+fn build_portal_geometry(
+    s: &mut State,
+    allow_recheck: bool,
+) -> Option<agent_screen_model::viewer_portal::PortalGeometry> {
     let window = window_at(s.window)?;
     let (display, _) = s.display.as_ref()?;
     let display = *display;
     let [cx, cy, cw, ch] = s.content?;
+    let primary_h = native::primary_height();
     let frame = window.frame();
     let origin = (
         frame.origin.x,
-        native::primary_height() - (frame.origin.y + frame.size.height),
+        primary_h - (frame.origin.y + frame.size.height),
+    );
+    let card_cocoa = native::frame(window);
+    let card = crate::model::Rect::new(
+        card_cocoa.origin.x,
+        primary_h - (card_cocoa.origin.y + card_cocoa.size.height),
+        card_cocoa.size.width,
+        card_cocoa.size.height,
     );
     let picture = crate::model::Rect::new(origin.0 + cx, origin.1 + cy, cw, ch);
     let bounds = crate::mac::cg::display_bounds(display);
@@ -442,6 +571,9 @@ fn build_portal_geometry(s: &State) -> Option<agent_screen_model::viewer_portal:
         && !s.portal_gate.menu_open
         && interactive(window)
         && crate::mac::cg::window_display_role(display) == crate::model::DisplayRole::Agent;
+    let visible_clip = eligible
+        .then(|| viewer_visible_clip(s, window, card, allow_recheck))
+        .flatten();
     let mut geom = agent_screen_model::viewer_portal::PortalGeometry::new(
         window_number(window),
         display,
@@ -449,7 +581,8 @@ fn build_portal_geometry(s: &State) -> Option<agent_screen_model::viewer_portal:
         bounds,
         menubar,
         eligible,
-    );
+    )
+    .with_visible_clip(visible_clip);
     geom.window_origin = origin;
     Some(geom)
 }
@@ -458,7 +591,7 @@ fn refresh_portal_geometry_from_main() {
     let snapshot = STATE.with(|s| match s.try_borrow_mut() {
         Ok(mut s) => {
             s.last_layout = None;
-            Ok(build_portal_geometry(&s))
+            Ok(build_portal_geometry(&mut s, true))
         }
         Err(_) => Err(()),
     });
@@ -470,12 +603,31 @@ fn refresh_portal_geometry_from_main() {
     portal_cursor::refresh();
 }
 
+/// Drop the cached Space snapshot and refresh Portal visibility after macOS
+/// switches Spaces or reconfigures displays.
+pub(crate) fn refresh_spaces() {
+    let snapshot = STATE.with(|s| match s.try_borrow_mut() {
+        Ok(mut s) => {
+            s.space_snapshot = None;
+            s.last_layout = None;
+            Ok(build_portal_geometry(&mut s, true))
+        }
+        Err(_) => Err(()),
+    });
+    let Ok(geom) = snapshot else {
+        native::main_async(refresh_spaces);
+        return;
+    };
+    portal::publish_geometry(geom);
+    portal_cursor::refresh();
+}
+
 pub(super) fn refresh_portal_menu(open: bool) {
     let snapshot = STATE.with(|s| match s.try_borrow_mut() {
         Ok(mut s) => {
             s.portal_gate.menu_open = open;
             s.last_layout = None;
-            Ok(build_portal_geometry(&s))
+            Ok(build_portal_geometry(&mut s, true))
         }
         Err(_) => Err(()),
     });
@@ -494,7 +646,8 @@ pub(crate) fn attach(window: &NSWindow) {
         let mut s = s.borrow_mut();
         s.window = std::ptr::from_ref::<NSWindow>(window) as usize;
         s.last_layout = None;
-        build_portal_geometry(&s)
+        s.confirmed_clip = None;
+        build_portal_geometry(&mut s, true)
     });
     portal::publish_geometry(geom);
     native::observe_viewer_geometry(window, refresh_portal_geometry_from_main);
@@ -514,8 +667,12 @@ pub(crate) fn show(display: Option<(u32, Forwarder)>) {
         };
         let plan = apply_show_plan(&mut s, display, &dropped);
         s.last_layout = None;
+        // The open window keeps its Space when it shows another display.
+        if old.is_none() || s.display.is_none() {
+            s.confirmed_clip = None;
+        }
         let inspect = s.display.clone();
-        let geom = build_portal_geometry(&s);
+        let geom = build_portal_geometry(&mut s, true);
         (old, plan, inspect, geom)
     });
     portal::publish_geometry(geom);
@@ -555,6 +712,9 @@ pub(crate) fn layout(content: Option<[f64; 4]>, blocked: bool, portal_blocked: b
             {
                 return Ok(None);
             }
+            if s.portal_gate.blocked != portal_blocked {
+                s.space_snapshot = None;
+            }
             s.last_layout = key;
             s.portal_gate.blocked = portal_blocked;
             let newly_blocked = !s.blocked && blocked;
@@ -564,7 +724,7 @@ pub(crate) fn layout(content: Option<[f64; 4]>, blocked: bool, portal_blocked: b
                 Vec::new()
             };
             let (blocked_now, plan) = apply_layout_plan(&mut s, content, blocked, &dropped);
-            let geom = build_portal_geometry(&s);
+            let geom = build_portal_geometry(&mut s, true);
             Ok(Some((blocked_now, plan, geom)))
         }
         Err(_) => Err(()),

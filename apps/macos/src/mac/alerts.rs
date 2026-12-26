@@ -24,27 +24,37 @@ fn is_prompt(pid: i32, owner: &str) -> bool {
     agent_screen_model::alerts::is_prompt(super::app::bundle_id(pid).as_deref(), owner)
 }
 
-/// Prompt windows moved off the closet already (`alerts::sends_home`).
-static FROM_CLOSET: parking_lot::Mutex<BTreeSet<u32>> = parking_lot::Mutex::new(BTreeSet::new());
+/// Open prompt windows brought back from where a window manager parked
+/// them (`alerts::sends_home`). `send_home` holds it while it moves windows.
+static UNPARKED: parking_lot::Mutex<BTreeSet<u32>> = parking_lot::Mutex::new(BTreeSet::new());
 
 /// Move prompts off `displays` and AeroSpace's closet to the middle of the
-/// main display, or another of the user's while an Agent Display is main. The ones moved, as "owner window" for the log. Blocking.
+/// main display, or another of the user's while an Agent Display is main.
+/// While agents may answer prompts, one a window manager parked past a
+/// screen's edge comes back too. The ones moved, as "owner window" for the
+/// log. Blocking.
 pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
+    let mut unparked = UNPARKED.lock();
     let agents: Vec<Rect> = displays.iter().copied().map(cg::display_bounds).collect();
     let closet: Vec<Rect> = closets().into_iter().map(cg::display_bounds).collect();
-    if agents.is_empty() && closet.is_empty() {
+    let in_view = crate::autonomy::agents_answer_prompts().then(super::activity::displays_in_view);
+    if agents.is_empty() && closet.is_empty() && in_view.is_none() {
         return Vec::new();
     }
     let mut moved = Vec::new();
+    unparked.retain(|&id| cg::window_exists(id) != Some(false));
     for window in cg::on_screen_windows() {
         let mid = window.bounds.mid();
-        let on_closet = closet.iter().any(|a| a.contains(mid));
-        if !on_closet && !agents.iter().any(|a| a.contains(mid)) {
+        let parked = closet.iter().any(|a| a.contains(mid))
+            || in_view
+                .as_ref()
+                .is_some_and(|displays| past_an_edge(&window, displays));
+        if !parked && !agents.iter().any(|a| a.contains(mid)) {
             continue;
         }
         let id = window.target.window_id;
-        let before = on_closet && FROM_CLOSET.lock().contains(&id);
-        if !agent_screen_model::alerts::sends_home(on_closet, before) {
+        let before = parked && unparked.contains(&id);
+        if !agent_screen_model::alerts::sends_home(parked, before) {
             continue;
         }
         if !is_prompt(window.target.pid, &window.owner_name) {
@@ -72,13 +82,23 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
         let placed = super::ax::set_position(&element, frame.x, frame.y);
         drop(moving);
         if placed {
-            if on_closet {
-                FROM_CLOSET.lock().insert(id);
+            if parked {
+                unparked.insert(id);
             }
             moved.push(format!("{} {}", window.owner_name, window.target.window_id));
         }
     }
     moved
+}
+
+/// Whether a window large enough to use is out of view of `displays`.
+fn past_an_edge(window: &cg::WindowInfo, displays: &[Rect]) -> bool {
+    use agent_screen_model::regather::{MIN_VISIBLE_HEIGHT, MIN_VISIBLE_WIDTH, stranded};
+    let frame = window.bounds;
+    (0..1000).contains(&window.layer)
+        && frame.width >= MIN_VISIBLE_WIDTH
+        && frame.height >= MIN_VISIBLE_HEIGHT
+        && stranded(frame, displays)
 }
 
 /// Whether `target` is a macOS prompt's window, as "owner window".

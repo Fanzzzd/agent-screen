@@ -7,6 +7,7 @@ Agent Screen is a Cargo workspace:
 - `crates/mcp/`: the stdio pipe (`AgentScreen mcp`), MCP host, wire protocol (`src/protocol/`), the app's end of a control connection (`src/serve.rs`), Web Preview's HTTP (`src/preview_http.rs`), tool schemas and dispatch (`src/tools/`), and client installer (`src/install/`).
 - `crates/ui/`: OS-agnostic GPUI 0.3 design system shared by macOS, Windows, and Linux (canonical SVG `Assets`, Light/Dark `Theme`, elevation shadows, AppKit-measured button metrics, keyboard-accessible buttons, floating card anatomy, and Settings/Shell widgets). `viewer.rs` and `peek.rs` own the Viewer page, primary action, controls and thumbnail strip across all three desktops. `desktop.rs` adapts CPU frames for Windows and Linux. `transfer.rs` supplies the Give and Take Back controls for window-capable hosts. macOS supplies CoreVideo surfaces and transitions. Platform shells own window placement and execute display actions.
 - `crates/colorsync/`: the root helper that keeps ColorSync's display registry short.
+- `crates/revision/`: the git commit a build comes from. Every edit rebuilds it, so only the apps depend on it.
 - `vendor/gpui_renderer_metal/`: Agent Screen's patched copy of GPUI's Metal renderer (continuous superellipse corners).
 - `apps/macos/`: the macOS GPUI app:
   - `src/core/`: the shared `Core` entity (display handles, spares, reparking, handover returns, phones).

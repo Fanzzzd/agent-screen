@@ -93,9 +93,13 @@ pub(in crate::control::agent) fn browser_plan(
     let Some(profile) = profile else {
         return (Plan::AsAsked, None);
     };
-    let running: Vec<(i32, Vec<String>)> = app::running_pids(path)
+    let running: Vec<(i32, Vec<String>)> = devtools::piped_agents(&profile)
         .into_iter()
-        .map(|pid| (pid, app::arguments(pid).unwrap_or_default()))
+        .chain(
+            app::running_pids(path)
+                .into_iter()
+                .map(|pid| (pid, app::arguments(pid).unwrap_or_default())),
+        )
         .collect();
     let piped: Vec<i32> = running
         .iter()

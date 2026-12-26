@@ -144,7 +144,12 @@ impl<'a> PointerEvent<'a> {
     fn step(self, rt: &mut PortalRuntime, discarded: bool, io: &impl PointerIo) -> PortalStep {
         let Self { cg, kind, raw, .. } = self;
         let active = rt.model.is_active();
-        if !active && !rt.model.geometry().is_some_and(|g| g.entry.contains(raw)) {
+        if !active
+            && !rt
+                .model
+                .geometry()
+                .is_some_and(|g| g.active_entry().contains(raw))
+        {
             return PortalStep::PassThrough;
         }
         let was_held = rt.model.has_buttons_held();
@@ -515,7 +520,7 @@ fn try_enter_and_route(
         return None;
     }
     let live_geom = live_geom.with_display_bounds(cg::display_bounds(live_geom.display));
-    if !live_geom.can_enter() || !live_geom.entry.contains(at) {
+    if !live_geom.can_enter() || !live_geom.active_entry().contains(at) {
         return None;
     }
     let (visit, target) =
