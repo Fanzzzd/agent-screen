@@ -47,6 +47,15 @@ def wait_for_viewer_count(sock: Path, expected: int) -> None:
     fail(f"expected {expected} Viewer window(s) after desktop launch or close")
 
 
+def wait_for_peek(daemon_log: Path) -> None:
+    deadline = time.monotonic() + 15.0
+    while time.monotonic() < deadline:
+        if "zwlr_layer_shell_v1 Peek overlay opened" in daemon_log.read_text(errors="replace"):
+            return
+        time.sleep(0.1)
+    fail(f"Peek did not open within 15 s:\n{daemon_log.read_text(errors='replace')}")
+
+
 def run_ui_smoke(binary: Path) -> None:
     lavapipe = find_lavapipe_icd()
     if not lavapipe:
@@ -228,6 +237,7 @@ def run_ui_smoke(binary: Path) -> None:
         if "result" not in help_resp:
             fail(f"requestHelp failed: {help_resp}")
 
+        wait_for_peek(daemon_log)
         time.sleep(1.5)
         focused_after = find_focused_app(run_swaymsg(host_sway_sock, "-t", "get_tree"))
         if focused_after != focused:
