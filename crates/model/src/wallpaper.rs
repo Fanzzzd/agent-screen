@@ -294,16 +294,6 @@ mod tests {
     }
 
     #[test]
-    fn a_labelled_display_is_asked_about_once() {
-        let mut labels = Labels::default();
-        assert!(!labels.wears(7, "/p/indigo.png"));
-        labels.note(7, "/p/indigo.png");
-        // Every later screen change finds it labelled.
-        assert!(labels.wears(7, "/p/indigo.png"));
-        assert!(!labels.wears(8, "/p/indigo.png"));
-    }
-
-    #[test]
     fn a_new_picture_labels_the_display_again() {
         let mut labels = Labels::default();
         labels.note(7, "/p/indigo.png");

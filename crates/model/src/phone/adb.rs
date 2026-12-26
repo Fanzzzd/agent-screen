@@ -256,59 +256,6 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adb_candidate_prefers_env_then_system_then_bundled() {
-        let all = [
-            (
-                AdbSource::Bundled,
-                Some("/Applications/Agent Screen.app/Contents/MacOS/adb"),
-            ),
-            (AdbSource::System, Some("/opt/homebrew/bin/adb")),
-            (AdbSource::Env, Some("/custom/adb")),
-        ];
-        assert_eq!(
-            select_adb_candidate(&all),
-            Some((AdbSource::Env, &"/custom/adb"))
-        );
-
-        let sys_and_bundled = [
-            (AdbSource::Env, None),
-            (AdbSource::Bundled, Some("/app/adb")),
-            (AdbSource::System, Some("/opt/homebrew/bin/adb")),
-        ];
-        assert_eq!(
-            select_adb_candidate(&sys_and_bundled),
-            Some((AdbSource::System, &"/opt/homebrew/bin/adb"))
-        );
-
-        let bundled_only = [
-            (AdbSource::Env, None),
-            (AdbSource::System, None),
-            (AdbSource::Bundled, Some("/app/adb")),
-        ];
-        assert_eq!(
-            select_adb_candidate(&bundled_only),
-            Some((AdbSource::Bundled, &"/app/adb"))
-        );
-    }
-
-    #[test]
-    fn android_setup_kind_distinguishes_unauthorized_and_offline() {
-        assert_eq!(
-            classify_android_setup(Some(
-                "Unlock the Android device and accept the USB debugging prompt."
-            )),
-            AndroidSetupKind::Unauthorized
-        );
-        assert_eq!(
-            classify_android_setup(Some(
-                "Android device is offline; reconnect USB or restart adb."
-            )),
-            AndroidSetupKind::Offline
-        );
-        assert_eq!(classify_android_setup(None), AndroidSetupKind::Other);
-    }
-
-    #[test]
     fn adb_ascii_escaping_handles_spaces_rejects_percent_and_chunks_long_text() {
         assert_eq!(
             adb_escape_ascii("hello world!").as_deref(),

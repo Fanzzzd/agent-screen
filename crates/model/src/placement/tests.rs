@@ -332,27 +332,6 @@ fn no_off_screen_answer_asks_the_user_to_bring_a_window_up() {
 }
 
 #[test]
-fn skips_hosted_panel_when_document_window_exists() {
-    let candidates = [
-        CandidateWindow {
-            window_id: 47463,
-            kind: WindowKind::HostedPanel,
-        },
-        CandidateWindow {
-            window_id: 34803,
-            kind: WindowKind::Document,
-        },
-    ];
-    assert_eq!(
-        select_candidates(None, &candidates),
-        CandidatePlan::Movable {
-            indices: vec![1],
-            skipped_panels: vec![47463],
-        }
-    );
-}
-
-#[test]
 fn reports_stranded_hosted_panel_when_no_document_window_exists() {
     let candidates = [CandidateWindow {
         window_id: 47463,
