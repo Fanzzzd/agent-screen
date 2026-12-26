@@ -45,3 +45,19 @@ impl AssetSource for Assets {
         Ok(Vec::new())
     }
 }
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn every_icon_file_loads_as_svg() {
+        let icons = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons");
+        for file in std::fs::read_dir(icons).unwrap() {
+            let name = file.unwrap().file_name().into_string().unwrap();
+            let bytes = Assets.load(&format!("icons/{name}")).unwrap();
+            let bytes = bytes.unwrap_or_else(|| panic!("{name} isn't embedded"));
+            assert!(String::from_utf8_lossy(&bytes).contains("<svg"), "{name}");
+        }
+    }
+}
