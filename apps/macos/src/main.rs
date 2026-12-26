@@ -77,6 +77,7 @@ fn register_layer_hooks() {
         forget_reopened: control::agent::forget_reopened,
         reopened_token: control::agent::reopened_token,
         reopened_can_return: control::agent::reopened_can_return,
+        reopened_user_took_for: control::agent::reopened_user_took_for,
     });
 
     core::hooks::set_ui_hooks(core::hooks::UiHooks {

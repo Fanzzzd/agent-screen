@@ -20,6 +20,7 @@ pub(crate) struct ControlHooks {
     pub(crate) forget_reopened: fn(WindowId),
     pub(crate) reopened_token: fn(WindowTarget) -> Option<u64>,
     pub(crate) reopened_can_return: fn(WindowTarget, u64) -> bool,
+    pub(crate) reopened_user_took_for: fn(WindowTarget, Option<u64>) -> bool,
 }
 
 pub(crate) type SendHomeHook =
@@ -102,6 +103,12 @@ pub(super) fn reopened_can_return(target: WindowTarget, token: u64) -> bool {
     CONTROL
         .get()
         .is_none_or(|h| (h.reopened_can_return)(target, token))
+}
+
+pub(super) fn reopened_user_took_for(target: WindowTarget, expected_token: Option<u64>) -> bool {
+    CONTROL
+        .get()
+        .is_some_and(|h| (h.reopened_user_took_for)(target, expected_token))
 }
 
 pub(super) fn ui_ready() -> bool {

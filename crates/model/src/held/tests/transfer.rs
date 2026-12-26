@@ -298,22 +298,31 @@ fn takeover_blocks_session_moves_and_grants_while_shifting_windows_once() {
     let (gen1, _) = repark.begin(&[7]).unwrap();
     assert_eq!(repark.begin(&[7]), None);
 
+    let mk = |target, bounds, recorded_owner| crate::arrangement::WindowSample {
+        target,
+        bounds,
+        recorded_owner,
+        recover_if_bounced: recorded_owner.is_some(),
+        pre_move_bounds: None,
+    };
     let (shifts, _) = repark.plan_shifts(
         gen1,
         &[7],
         &[(7, new_7)],
         &[user_rect],
+        &[],
         &[
-            (rec_win, rec_frame, owners.get(&rec_win.window_id).copied()),
-            (
+            mk(rec_win, rec_frame, owners.get(&rec_win.window_id).copied()),
+            mk(
                 sheet_win,
                 sheet_frame,
                 owners.get(&sheet_win.window_id).copied(),
             ),
         ],
     );
+    let pairs: Vec<_> = shifts.into_iter().map(|s| (s.target, s.next)).collect();
     assert_eq!(
-        shifts,
+        pairs,
         vec![
             (rec_win, Rect::new(3940.0, -700.0, 500.0, 400.0)),
             (sheet_win, Rect::new(4020.0, -640.0, 320.0, 200.0)),
@@ -327,9 +336,10 @@ fn takeover_blocks_session_moves_and_grants_while_shifting_windows_once() {
         &[7],
         &[(7, new_7)],
         &[user_rect],
+        &[],
         &[
-            (rec_win, Rect::new(3940.0, -700.0, 500.0, 400.0), Some(7)),
-            (sheet_win, Rect::new(4020.0, -640.0, 320.0, 200.0), None),
+            mk(rec_win, Rect::new(3940.0, -700.0, 500.0, 400.0), Some(7)),
+            mk(sheet_win, Rect::new(4020.0, -640.0, 320.0, 200.0), None),
         ],
     );
     assert!(shifts2.is_empty());

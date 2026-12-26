@@ -8,6 +8,7 @@ mod old_side;
 mod packed_grid;
 mod park_setting;
 mod repark;
+mod repark_bounce;
 mod stand_in;
 
 const R: Side = Side::Right;

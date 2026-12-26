@@ -49,6 +49,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ),
     ("apps/macos/src/core/phones.rs", &[Phones, Takeover]),
     ("apps/macos/src/core/repark.rs", &[Windows, Settings]),
+    ("apps/macos/src/core/repark/**", &[Windows]),
     ("apps/macos/src/core/spares.rs", &[Windows]),
     ("apps/macos/src/crash.rs", &[Settings]),
     ("apps/macos/src/lifecycle.rs", &[Displays]),

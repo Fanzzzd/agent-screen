@@ -11,9 +11,9 @@ use alloc::collections::BTreeMap;
 pub type SpaceEligibleMap = BTreeMap<WindowId, (DisplayId, i32)>;
 
 /// Snapshot of active records per `(display, window)`: `(display_lifetime,
-/// record_serial, handing_over_serial)` so off-thread move lanes can reject
-/// stale ownership or newer Hand Overs atomically (#413).
-pub type RecordSerialsMap = BTreeMap<(DisplayId, WindowId), (u64, u64, Option<u64>)>;
+/// record_serial, handing_over_serial, left)` so off-thread move lanes can
+/// reject stale ownership, newer Hand Overs, or `left` marks atomically (#413).
+pub type RecordSerialsMap = BTreeMap<(DisplayId, WindowId), (u64, u64, Option<u64>, bool)>;
 
 /// Live unheld Agent Displays and their creation lifetimes.
 pub type UnheldMap = BTreeMap<DisplayId, u64>;
