@@ -1,4 +1,6 @@
-use crate::input::{Outcome, RUNNING, YOU_ACTED, finish_sign, open_sign, script_name};
+use crate::input::{
+    Outcome, RUNNING, YOU_ACTED, ask_to_start, counts_down, finish_sign, open_sign, script_name,
+};
 use crate::screen::{finish_sighting, start_sighting};
 use crate::{
     bundle_debug, instance, manifest, out, prebuild_tools, sign_step, start_test_app, stop_test_app,
@@ -157,7 +159,6 @@ pub fn hold_e2e_lock() -> Result<Option<std::fs::File>> {
 /// failure count. An error from the body counts as a failure. The sign
 /// turns green whatever the result, a panic too.
 pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
-    start_sighting();
     let name = script_name();
     // The sign says the user can keep working until the countdown, which
     // comes right before the script acts: the build, the app's start and
@@ -172,6 +173,15 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
     // The Swift helpers and fixture apps too: built on first use, they
     // compiled after the countdown and kept a hands-off user waiting.
     prebuild_tools();
+    // Before the script starts the app or takes the e2e lock, so a snoozed
+    // run keeps nothing from other runs.
+    if counts_down() && !ask_to_start(&[&name], None) {
+        e2e_println!(
+            "nothing ran: nobody could be asked to start; E2E_NOW=1 starts without asking"
+        );
+        return ExitCode::FAILURE;
+    }
+    start_sighting();
     sign_step("preparing, you can keep working", "准备中，可以继续操作");
     RUNNING.store(true, Ordering::SeqCst);
     match std::panic::catch_unwind(std::panic::AssertUnwindSafe(body)) {

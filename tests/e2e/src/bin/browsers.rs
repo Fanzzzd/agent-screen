@@ -19,7 +19,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_screen_tests::{
     McpClient, Window, allow_on_your_screen, check, cut, in_test_app, instance, json, now_ms,
-    quit_app, round_i64, run, running, skip, sleep_ms, wait_for_idle,
+    quit_app, round_i64, run, running, skip, sleep_ms, wait_for_unlocked,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -108,7 +108,7 @@ fn main() -> ExitCode {
     if running("Safari") {
         skip("Safari is the user's");
     }
-    if instance().is_some() && !wait_for_idle() {
+    if instance().is_some() && !wait_for_unlocked() {
         return ExitCode::FAILURE;
     }
     run(|| {

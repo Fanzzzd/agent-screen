@@ -8,7 +8,6 @@
 //   probe displays            how many Agent Screen virtual displays are active
 //   probe bounds ID           display ID's global bounds in points
 //   probe closet              AeroSpace's closet display's global bounds, or nothing
-//   probe idle                seconds since the user last touched a key or the pointer
 //   probe touched           what the user first did with the mouse or keyboard from now on, once they do; 1 when it can't watch
 //   probe locked              1 while the screen is locked, else 0
 //   probe pixel PNG X Y       the average color of a 5x5 square, "r g b" 0-255
@@ -150,16 +149,6 @@ case "closet":
     print("\(b.origin.x) \(b.origin.y) \(b.size.width) \(b.size.height)")
     break
   }
-case "idle":
-  // Seconds since the user last used the mouse, scroll or keys. Not any
-  // event: a trackpad sends gesture events about once a second while a
-  // finger or palm only rests on it, and the user then never reads idle.
-  let used: [CGEventType] = [
-    .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .mouseMoved,
-    .leftMouseDragged, .rightMouseDragged, .otherMouseDown, .otherMouseUp,
-    .otherMouseDragged, .scrollWheel, .keyDown, .keyUp, .flagsChanged,
-  ]
-  print(Int(used.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min()!))
 case "touched":
   // Waits for the user's mouse or keyboard, says what they did and exits.
   // An event a process posted names it; a device's, or Universal Control's

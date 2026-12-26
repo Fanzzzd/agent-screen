@@ -33,7 +33,7 @@ use std::process::{Child, ExitCode, Stdio};
 use agent_screen_tests::{
     Control, Value, allow_on_your_screen, check, cut, e2e_main, e2e_println, fixture, json, out,
     quit_electron_harness, require_electron, restore, run, said_reply as said, sh_lenient,
-    sleep_ms, snapshot, start_test_app, stop_test_app, tool, wait_for_idle,
+    sleep_ms, snapshot, start_test_app, stop_test_app, tool, wait_for_unlocked,
 };
 use anyhow::{Context, Result, bail};
 
@@ -42,7 +42,7 @@ const KEY: &str = "electronfront";
 fn main() -> ExitCode {
     e2e_main(|| {
         let electron = require_electron();
-        if !wait_for_idle() {
+        if !wait_for_unlocked() {
             return ExitCode::FAILURE;
         }
         run(|| {

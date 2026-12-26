@@ -473,7 +473,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    e2e_println!("waiting for an idle user with no Agent Display open…");
+    e2e_println!("waiting until no Agent Display is open…");
     if !wait_for_quiet() {
         e2e_println!("never quiet; nothing ran");
         return ExitCode::SUCCESS;

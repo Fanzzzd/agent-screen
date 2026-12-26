@@ -42,8 +42,8 @@ use std::process::ExitCode;
 use agent_screen_tests::{
     Control, McpClient, ToolResult, allow_on_your_screen, check, command, cut, e2e_main,
     e2e_println, env_is, hid, json, kill_ours, osa, our_binary, pid_of, probe, quit_app, run,
-    running, skip, sleep_ms, start_test_app, stop_test_app, system_alert_in_front, wait_for_idle,
-    web_session_app,
+    running, skip, sleep_ms, start_test_app, stop_test_app, system_alert_in_front,
+    wait_for_unlocked, web_session_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -481,7 +481,7 @@ fn let_continue(control: &Control, client: &McpClient, id: u64, window: u64) -> 
             e2e_println!("     E2E_NO_POINTER=1: the click with your pointer is skipped");
             return Ok(());
         }
-        if !wait_for_idle() {
+        if !wait_for_unlocked() {
             return Ok(());
         }
         e2e_println!("     actual HID click Let the agent continue at ({x}, {y})");
