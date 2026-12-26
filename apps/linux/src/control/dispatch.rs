@@ -278,17 +278,29 @@ async fn handle_screenshot(core: &Arc<Core>, connection: u64, args: &Params) -> 
 }
 
 /// A zoom `region` in screenshot pixels as a crop of the captured frame.
-#[expect(clippy::unnecessary_wraps, reason = "the next commit refuses regions")]
-fn zoom_crop(region: [f64; 4], scale: f64, _frame: (f64, f64)) -> Result<[u32; 4], ControlError> {
+fn zoom_crop(region: [f64; 4], scale: f64, frame: (f64, f64)) -> Result<[u32; 4], ControlError> {
     let [x0, y0, x1, y1] = region;
+    let (w, h) = if scale < 0.999 {
+        (
+            (frame.0 * scale).round().max(1.0),
+            (frame.1 * scale).round().max(1.0),
+        )
+    } else {
+        frame
+    };
+    if !(0.0 <= x0 && x0 < x1 && x1 <= w && 0.0 <= y0 && y0 < y1 && y1 <= h) {
+        return Err(ControlError::invalid(format!(
+            "region must lie within the {w}×{h} screenshot, x0 < x1 and y0 < y1"
+        )));
+    }
     let inv = if scale > 0.0 { 1.0 / scale } else { 1.0 };
     #[expect(
         clippy::cast_possible_truncation,
         clippy::cast_sign_loss,
-        reason = "zoom coordinates are clamped non-negative pixel coordinates"
+        reason = "the region is checked to lie inside the screenshot, so it is a non-negative pixel coordinate"
     )]
-    let px = |v: f64, least: f64| (v.max(least) * inv).round() as u32;
-    Ok([px(x0, 0.0), px(y0, 0.0), px(x1, 1.0), px(y1, 1.0)])
+    let px = |v: f64| (v * inv).round() as u32;
+    Ok([px(x0), px(y0), px(x1), px(y1)])
 }
 
 async fn handle_settle(core: &Arc<Core>, connection: u64, args: &Params) -> Reply {
