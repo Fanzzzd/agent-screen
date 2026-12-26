@@ -20,7 +20,8 @@
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::devtools::{self as rules, DragRoute, Engine, PageView, Viewport};
 use serde_json::{Value, json};
-use std::os::fd::{FromRawFd, RawFd};
+use std::io::Read as _;
+use std::os::fd::{AsRawFd as _, FromRawFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -126,6 +127,61 @@ unsafe extern "C" {
     ) -> libc::c_int;
 }
 
+/// Start a process as launchd's child, not Agent Screen's: while the parent of
+/// an app lives, `ScreenCaptureKit` leaves the sound of the app's helper
+/// processes out of a capture of that app, and Chromium plays from a helper.
+/// A fork starts it and exits at once.
+///
+/// # Safety
+/// `actions` and `attrs` are initialised, and `argv` and `envp` are
+/// NULL-terminated arrays of C strings.
+unsafe fn spawn_orphan(
+    executable: &std::ffi::CStr,
+    actions: *const libc::posix_spawn_file_actions_t,
+    attrs: *const libc::posix_spawnattr_t,
+    argv: *const *mut libc::c_char,
+    envp: *const *mut libc::c_char,
+) -> std::io::Result<libc::pid_t> {
+    let (mut reader, writer) = std::io::pipe()?;
+    let report = writer.as_raw_fd();
+    // SAFETY: the fork only calls `posix_spawn`, `write` and `_exit`, on memory made before it. The caller vouches for
+    // the spawn's arguments, and `started` is as long as the `write` says.
+    let fork = unsafe {
+        let fork = libc::fork();
+        if fork == 0 {
+            let mut started: [libc::c_int; 2] = [0; 2];
+            started[0] = libc::posix_spawn(
+                &raw mut started[1],
+                executable.as_ptr(),
+                actions,
+                attrs,
+                argv,
+                envp,
+            );
+            libc::write(report, started.as_ptr().cast(), size_of_val(&started));
+            libc::_exit(0);
+        }
+        fork
+    };
+    if fork < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    drop(writer);
+    let (mut error, mut pid) = ([0; 4], [0; 4]);
+    let read = reader
+        .read_exact(&mut error)
+        .and_then(|()| reader.read_exact(&mut pid));
+    // SAFETY: `fork` is this function's own child, reaped once here; a null status is allowed.
+    while unsafe { libc::waitpid(fork, std::ptr::null_mut(), 0) } < 0
+        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+    {}
+    read?;
+    match i32::from_ne_bytes(error) {
+        0 => Ok(i32::from_ne_bytes(pid)),
+        error => Err(std::io::Error::from_raw_os_error(error)),
+    }
+}
+
 fn c_string(s: &str) -> std::io::Result<std::ffi::CString> {
     std::ffi::CString::new(s).map_err(|_| std::io::Error::other("a NUL in an argument"))
 }
@@ -204,12 +260,11 @@ pub(crate) fn spawn(
     };
     let null = c"/dev/null";
     let root = c"/";
-    let mut pid: libc::pid_t = 0;
-    // SAFETY: `actions` and `attrs` are valid locals initialised before use and destroyed once after `posix_spawn`;
+    // SAFETY: `actions` and `attrs` are valid locals initialised before use and destroyed once after the spawn;
     // every path string is a NUL-terminated C string, and `argv_ptrs` and `envp_ptrs` are NULL-terminated arrays of
     // pointers into `argv` and `envp`, all outliving the call. The descriptors duped into the child are valid, and the
     // parent's child-side ends are closed exactly once here.
-    let result = unsafe {
+    let started = unsafe {
         let mut actions: libc::posix_spawn_file_actions_t = std::ptr::null_mut();
         let mut attrs: libc::posix_spawnattr_t = std::ptr::null_mut();
         libc::posix_spawn_file_actions_init(&raw mut actions);
@@ -255,9 +310,8 @@ pub(crate) fn spawn(
                 | POSIX_SPAWN_SETSID,
         );
         responsibility_spawnattrs_setdisclaim(&raw mut attrs, 1);
-        let r = libc::posix_spawn(
-            &raw mut pid,
-            executable.as_ptr(),
+        let started = spawn_orphan(
+            &executable,
             &raw const actions,
             &raw const attrs,
             argv_ptrs.as_ptr(),
@@ -267,21 +321,24 @@ pub(crate) fn spawn(
         libc::posix_spawnattr_destroy(&raw mut attrs);
         libc::close(to_app.0);
         libc::close(from_app.1);
-        r
+        started
     };
-    if result != 0 {
-        // SAFETY: the parent's ends of both pipes are valid and not used again.
-        unsafe {
-            libc::close(to_app.1);
-            libc::close(from_app.0);
+    let pid = match started {
+        Ok(pid) => pid,
+        Err(error) => {
+            // SAFETY: the parent's ends of both pipes are valid and not used again.
+            unsafe {
+                libc::close(to_app.1);
+                libc::close(from_app.0);
+            }
+            return Err(error);
         }
-        return Err(std::io::Error::from_raw_os_error(result));
-    }
+    };
     // SAFETY: `to_app.1` is the parent's open write end of a pipe made here, and this `File` becomes its only owner.
     let writer = unsafe { std::fs::File::from_raw_fd(to_app.1) };
     // SAFETY: `from_app.0` is the parent's open read end of a pipe made here, and this `File` becomes its only owner.
     let reader = unsafe { std::fs::File::from_raw_fd(from_app.0) };
-    channel::attach(pid, writer, reader, None)?;
+    channel::attach(pid, writer, reader, 1)?;
     tracing::info!("devtools: started pid {pid} with a pipe");
     Ok(pid)
 }

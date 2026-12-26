@@ -654,7 +654,7 @@ pub(crate) fn resume(pipes: Vec<KeptPipe>, ends: Vec<OwnedFd>) {
         let (Some(writer), Some(reader)) = (ends.next(), ends.next()) else {
             return;
         };
-        if let Err(error) = attach(pipe.pid, writer, reader, Some(pipe.next_id)) {
+        if let Err(error) = attach(pipe.pid, writer, reader, pipe.next_id) {
             tracing::warn!("devtools: pid {}'s pipe didn't go on: {error}", pipe.pid);
         } else if let Some(argument) = pipe.agents {
             super::mark_agents(pipe.pid, &argument);
@@ -662,19 +662,14 @@ pub(crate) fn resume(pipes: Vec<KeptPipe>, ends: Vec<OwnedFd>) {
     }
 }
 
-/// `kept`: the first request id on a pipe from the last run. Without it,
-/// this run started the app, and so reaps it.
-pub(super) fn attach(
-    pid: i32,
-    writer: File,
-    reader: File,
-    kept: Option<u64>,
-) -> std::io::Result<()> {
+/// `next_id`: the first request id, past every one the last run used on a
+/// pipe it handed over.
+pub(super) fn attach(pid: i32, writer: File, reader: File, next_id: u64) -> std::io::Result<()> {
     let channel = Arc::new(Channel {
         pid,
         writer: Mutex::new(writer),
         reader: reader.try_clone()?,
-        next_id: AtomicU64::new(kept.unwrap_or(1)),
+        next_id: AtomicU64::new(next_id),
         pending: Mutex::new(HashMap::new()),
         events: Mutex::new(VecDeque::new()),
         state: Mutex::new(State::Starting),
@@ -693,18 +688,6 @@ pub(super) fn attach(
         std::thread::Builder::new()
             .name("agent-screen-devtools".into())
             .spawn(move || channel.read(reader))?;
-    }
-    // Reap the app when it quits; its pipe goes with it.
-    if kept.is_none() {
-        std::thread::Builder::new()
-            .name("agent-screen-reap".into())
-            .spawn(move || {
-                let mut status = 0;
-                // SAFETY: `status` is a valid out-pointer; `pid` is the child this module spawned, and nothing else reaps it.
-                unsafe { libc::waitpid(pid, &raw mut status, 0) };
-                tracing::debug!("devtools: pid {pid} exited");
-                channels().remove(&pid);
-            })?;
     }
     // Chromium answers once its browser process is up, in about a second;
     // one that ignores the switch never does.
