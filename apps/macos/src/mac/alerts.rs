@@ -24,8 +24,8 @@ fn is_prompt(pid: i32, owner: &str) -> bool {
     agent_screen_model::alerts::is_prompt(super::app::bundle_id(pid).as_deref(), owner)
 }
 
-/// Prompt windows brought back from where a window manager parked them
-/// (`alerts::sends_home`).
+/// Prompt windows on screen, brought back from where a window manager parked
+/// them (`alerts::sends_home`). `send_home` holds it while it moves windows.
 static UNPARKED: parking_lot::Mutex<BTreeSet<u32>> = parking_lot::Mutex::new(BTreeSet::new());
 
 /// Move prompts off `displays` and AeroSpace's closet to the middle of the
@@ -41,7 +41,10 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
         return Vec::new();
     }
     let mut moved = Vec::new();
-    for window in cg::on_screen_windows() {
+    let mut unparked = UNPARKED.lock();
+    let windows = cg::on_screen_windows();
+    unparked.retain(|&id| windows.iter().any(|w| w.target.window_id == id));
+    for window in windows {
         let mid = window.bounds.mid();
         let parked = closet.iter().any(|a| a.contains(mid))
             || in_view
@@ -51,7 +54,7 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
             continue;
         }
         let id = window.target.window_id;
-        let before = parked && UNPARKED.lock().contains(&id);
+        let before = parked && unparked.contains(&id);
         if !agent_screen_model::alerts::sends_home(parked, before) {
             continue;
         }
@@ -81,7 +84,7 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
         drop(moving);
         if placed {
             if parked {
-                UNPARKED.lock().insert(id);
+                unparked.insert(id);
             }
             moved.push(format!("{} {}", window.owner_name, window.target.window_id));
         }

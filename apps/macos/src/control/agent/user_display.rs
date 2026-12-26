@@ -365,7 +365,9 @@ pub(super) async fn use_display(
         })
         .map_err(ControlError::failed)?;
     // A prompt the agent came to answer may be parked out of view.
-    off(cx, || crate::mac::alerts::send_home(&[])).await;
+    if crate::autonomy::agents_answer_prompts() {
+        off(cx, || crate::mac::alerts::send_home(&[])).await;
+    }
     let updated_screens = collect_physical_screens(core, cx);
     let mode = crate::autonomy::mode();
     Ok(json!({

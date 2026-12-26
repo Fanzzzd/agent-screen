@@ -106,7 +106,7 @@ pub(super) async fn guard_prompt_point(
 
 fn prompt_refused(what: &str) -> ControlError {
     let next = if crate::autonomy::agents_answer_prompts() {
-        "Nothing was sent. Agent Screen moved the prompt to the user's screen, and the user lets agents answer prompts there: if your task needs it answered, call use_display, take a screenshot and click the prompt."
+        "Nothing was sent. The prompt goes to the user's screen, and the user lets agents answer prompts there: if your task needs it answered, call use_display, take a screenshot and click the prompt."
     } else {
         "macOS's prompts belong to the user, so nothing was sent, and Agent Screen moved it to the user's screen. If your task needs it answered, call request_help and ask the user to answer it."
     };
