@@ -152,6 +152,27 @@ pub fn clip_covers_exclusively(clip: Rect, rect: Rect, online: &[(String, Rect)]
     })
 }
 
+/// What `window_display_bounds` last said of a window at `card`, for when it
+/// can't say.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConfirmedClip {
+    /// Counts the display changes so far.
+    pub display_stamp: u64,
+    pub card: Rect,
+    pub clip: Rect,
+}
+
+impl ConfirmedClip {
+    /// The clip for the window at `card` now. It holds for a window that
+    /// didn't move, shown or not, and for one still in part on its display.
+    pub fn still_holds(&self, display_stamp: u64, card: Rect) -> Option<Rect> {
+        let shown = self.clip.width > 0.0 && self.clip.height > 0.0;
+        (self.display_stamp == display_stamp
+            && (self.card == card || shown && self.clip.intersects(&card)))
+        .then_some(self.clip)
+    }
+}
+
 /// The bounds of the online display(s) whose current Space holds a window,
 /// in global top-left coordinates.
 ///
@@ -162,7 +183,9 @@ pub fn clip_covers_exclusively(clip: Rect, rect: Rect, online: &[(String, Rect)]
 ///   on the current Space, missing Space info, or an empty `window_spaces` list
 ///   before `WindowServer` finishes assigning a freshly ordered window).
 /// - `Some(Rect::default())` when the window's Spaces match no currently shown
-///   Space (for example, on an inactive desktop Space).
+///   Space (for example, on an inactive desktop Space). `WindowServer` leaves a
+///   display out of its list for a moment as displays change; until every online
+///   display is in it, no match means `None`.
 /// - `Some(bounds)` when separate Spaces restrict the window to the matched
 ///   online display(s).
 pub fn window_display_bounds(
@@ -190,11 +213,15 @@ pub fn window_display_bounds(
             visible = Some(visible.map_or(*bounds, |acc| acc.union(bounds)));
         }
     }
-    if !any_shown {
-        Some(Rect::default())
-    } else {
-        visible
+    if any_shown {
+        return visible;
     }
+    let complete = online.iter().all(|(uuid, _)| {
+        displays
+            .iter()
+            .any(|display| display.uuid.eq_ignore_ascii_case(uuid))
+    });
+    complete.then(Rect::default)
 }
 
 /// The moves asked of the window server, so that a window macOS won't
@@ -446,6 +473,11 @@ mod tests {
             window_display_bounds(&displays, &online, &[2]),
             Some(Rect::default())
         );
+        // The window's display isn't listed yet: unknown, not hidden.
+        assert_eq!(
+            window_display_bounds(&displays[..1], &online, &[3187]),
+            None
+        );
         // Freshly ordered window with no Space list yet: do not clip falsely.
         assert_eq!(window_display_bounds(&displays, &online, &[]), None);
         // Shared Spaces ("Main"): spans all displays when on the current Space.
@@ -457,6 +489,31 @@ mod tests {
             window_display_bounds(&shared, &online, &[2]),
             Some(Rect::default())
         );
+    }
+
+    #[test]
+    fn a_confirmed_clip_stands_until_the_window_or_the_displays_move() {
+        let laptop = Rect::new(0., 0., 1512., 982.);
+        let beyond = Rect::new(1528., 200., 900., 600.);
+        let across = Rect::new(1400., 200., 900., 600.);
+        let hidden = ConfirmedClip {
+            display_stamp: 3,
+            card: beyond,
+            clip: laptop,
+        };
+        // Wholly past the display that shows it, the window stays hidden.
+        assert_eq!(hidden.still_holds(3, beyond), Some(laptop));
+        assert_eq!(hidden.still_holds(3, across), Some(laptop));
+        assert_eq!(hidden.still_holds(3, beyond.offset(40., 0.)), None);
+        assert_eq!(hidden.still_holds(4, beyond), None);
+        // On a Space no display shows, likewise.
+        let nowhere = ConfirmedClip {
+            clip: Rect::default(),
+            ..hidden
+        };
+        assert_eq!(nowhere.still_holds(3, beyond), Some(Rect::default()));
+        assert_eq!(nowhere.still_holds(3, across), None);
+        assert_eq!(nowhere.still_holds(3, beyond.offset(-1600., -300.)), None);
     }
 
     #[test]

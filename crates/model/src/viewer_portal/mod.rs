@@ -289,6 +289,9 @@ struct ActivePortal {
     window_drag: Option<window::WindowDrag>,
     occluders: Vec<Rect>,
     origin_screen: Option<Rect>,
+    /// No part of the picture shows any more; the visit lasts until the
+    /// buttons are up, projecting as it last did.
+    hidden: bool,
 }
 
 impl ActivePortal {
@@ -420,6 +423,7 @@ impl ViewerPortal {
             window_drag: None,
             occluders,
             origin_screen,
+            hidden: false,
         });
         Some(target)
     }
@@ -455,16 +459,24 @@ impl ViewerPortal {
     /// Update live Viewer geometry. Force-exits to `visible(surrogate, users)`
     /// if the Portal becomes ineligible, changes display or window, or has no
     /// held buttons while `virtual_pos` falls outside `next.active_entry()`.
+    /// A visit with a button held outlasts a clip that hides the whole picture,
+    /// so the Agent Display still gets the release.
     pub fn set_geometry(&mut self, next: Option<PortalGeometry>, users: &[Rect]) -> Option<Point> {
         self.geometry = next;
         let active = self.active.as_mut()?;
         let Some(g) = next.filter(|g| {
-            g.can_enter()
+            g.with_visible_clip(None).can_enter()
                 && g.display == active.geometry.display
                 && g.window == active.geometry.window
                 && (active.held() || g.active_entry().contains(active.virtual_pos))
         }) else {
             return self.force_exit(users);
+        };
+        active.hidden = !g.is_valid();
+        let g = if active.hidden {
+            active.geometry.with_display_bounds(g.display_bounds)
+        } else {
+            g
         };
         if active.geometry != g {
             active.projection_dirty = true;
@@ -675,7 +687,7 @@ impl ActivePortal {
     }
 
     fn boundary(&self, at: &mut Point, users: &[Rect]) -> Option<Point> {
-        if self.is_occluded(*at) {
+        if self.hidden || self.is_occluded(*at) {
             return Some(visible_or_fallback(*at, users, self.origin_screen));
         }
         let active_entry = self.geometry.active_entry();

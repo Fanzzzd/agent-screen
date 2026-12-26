@@ -264,10 +264,59 @@ fn visible_clip_blocks_clipped_displays_and_keeps_projection_scale() {
     let _ = held_target;
     assert_eq!(portal.set_geometry(Some(tighter), &users), None);
     assert!(portal.is_active());
-    // Shrinking the clip to empty forces exit even while a button is held.
-    let empty_clip = geom().with_visible_clip(Some(Rect::default()));
-    assert!(portal.set_geometry(Some(empty_clip), &users).is_some());
-    assert!(!portal.is_active());
+}
+
+#[test]
+fn a_held_button_is_released_on_the_agent_display_after_the_picture_disappears() {
+    let laptop = Rect::new(0., 0., 500., 720.);
+    let shown = geom().with_visible_clip(Some(laptop));
+    let gone = geom().with_visible_clip(Some(Rect::default()));
+    let inside = (300., 300.);
+    let from = (1680., -400.);
+
+    // Hovering ends the visit at once.
+    let (mut p, _) = visit(shown, inside, 0);
+    assert_eq!(p.set_geometry(Some(gone), USERS), Some(inside));
+
+    // A click.
+    enter_at(&mut p, shown, inside, 10);
+    p.send(down(0, from, 20));
+    assert_eq!(p.set_geometry(Some(gone), USERS), None);
+    let released = DeliverThenExit {
+        target: from,
+        exit_to: inside,
+    };
+    assert_eq!(p.send(up(0, from, 30)), released);
+    assert_eq!(p.send(mv(inside, STILL, 40)), PassThrough);
+
+    // A drag goes on in the part last shown.
+    enter_at(&mut p, shown, inside, 50);
+    p.send(down(0, from, 60));
+    assert_eq!(p.set_geometry(Some(gone), USERS), None);
+    let (at, _) = routed(p.send(drag(0, from, (50., 0.), 70)));
+    assert_eq!(at, (1780., -400.));
+    let released = DeliverThenExit {
+        target: at,
+        exit_to: (350., 300.),
+    };
+    assert_eq!(p.send(up(0, at, 80)), released);
+
+    // An Agent window's drag keeps its recovery.
+    enter_at(&mut p, shown, inside, 90);
+    p.send(down(0, from, 100));
+    let press = p.title(title_frame(from));
+    p.send(drag(0, from, (50., 0.), 110));
+    assert_eq!(p.set_geometry(Some(gone), USERS), None);
+    let at = p.target().unwrap();
+    assert!(matches!(p.send(up(0, at, 120)), DeliverThenExit { .. }));
+    assert!(press.released(&p) && !p.is_active());
+
+    // Shown again before the release, the visit goes on.
+    enter_at(&mut p, shown, inside, 130);
+    p.send(down(0, from, 140));
+    p.set_geometry(Some(gone), USERS);
+    p.set_geometry(Some(shown), USERS);
+    assert_eq!(p.send(up(0, from, 150)), route(from, inside, false));
 }
 
 #[test]
