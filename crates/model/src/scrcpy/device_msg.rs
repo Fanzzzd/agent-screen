@@ -90,17 +90,6 @@ pub fn deserialize_device_msg(buf: &[u8]) -> DeviceMsgParse {
     }
 }
 
-/// Deserialize an `ACK_CLIPBOARD` message (type `1` + 8-byte BE sequence).
-pub fn deserialize_ack_clipboard(buf: &[u8]) -> Option<u64> {
-    match deserialize_device_msg(buf) {
-        DeviceMsgParse::Message {
-            msg: DeviceMsg::AckClipboard(seq),
-            ..
-        } => Some(seq),
-        _ => None,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -109,10 +98,6 @@ mod tests {
     fn deserialize_ack_clipboard() {
         let mut ack = vec![DEVICE_MSG_TYPE_ACK_CLIPBOARD];
         ack.extend_from_slice(&0x0102_0304_0506_0708u64.to_be_bytes());
-        assert_eq!(
-            super::deserialize_ack_clipboard(&ack),
-            Some(0x0102_0304_0506_0708)
-        );
         assert_eq!(
             deserialize_device_msg(&ack),
             DeviceMsgParse::Message {
@@ -125,7 +110,6 @@ mod tests {
             deserialize_device_msg(&ack[..8]),
             DeviceMsgParse::Incomplete
         );
-        assert_eq!(super::deserialize_ack_clipboard(&ack[..8]), None);
 
         // Clipboard device message (type 0) followed by ACK_CLIPBOARD in one buffer.
         let mut stream = vec![DEVICE_MSG_TYPE_CLIPBOARD];

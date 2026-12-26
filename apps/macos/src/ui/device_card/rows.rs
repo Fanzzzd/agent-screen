@@ -24,7 +24,10 @@ impl PhoneRowData {
         Self {
             id: p.info.id.clone(),
             label: p.label(),
-            platform: t(p.info.platform_label_en(), p.info.platform_label_zh()),
+            platform: t(
+                p.info.platform.display_name_en(),
+                p.info.platform.display_name_zh(),
+            ),
             available: p.info.available,
         }
     }

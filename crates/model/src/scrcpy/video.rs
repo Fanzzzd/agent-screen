@@ -122,36 +122,6 @@ fn for_each_annex_b_nal<'a>(data: &'a [u8], mut f: impl FnMut(&'a [u8])) {
     }
 }
 
-/// Split an Annex B byte stream at its `00 00 01` / `00 00 00 01` start
-/// codes. Bytes before the first start code and empty units are dropped;
-/// trailing zero bytes of each unit belong to the next start code.
-pub fn split_annex_b(data: &[u8]) -> Vec<&[u8]> {
-    let mut units = Vec::new();
-    for_each_annex_b_nal(data, |nal| units.push(nal));
-    units
-}
-
-/// The last SPS and PPS in an Annex B packet, if it carries both.
-pub fn parameter_sets(data: &[u8]) -> Option<(&[u8], &[u8])> {
-    let mut sps = None;
-    let mut pps = None;
-    for nal in split_annex_b(data) {
-        match nal_type(nal) {
-            Some(NAL_SPS) => sps = Some(nal),
-            Some(NAL_PPS) => pps = Some(nal),
-            _ => {}
-        }
-    }
-    Some((sps?, pps?))
-}
-
-/// Whether an Annex B packet carries an H.264 IDR (key frame) slice.
-pub fn contains_idr(data: &[u8]) -> bool {
-    split_annex_b(data)
-        .into_iter()
-        .any(|nal| nal_type(nal) == Some(NAL_IDR))
-}
-
 /// Accumulates H.264 SPS and PPS across Annex B packets (some hardware encoders
 /// deliver SPS and PPS in separate config packets) and resets on a new
 /// `Header::Session` so stale parameter sets from a prior orientation are never
@@ -171,30 +141,6 @@ impl ParameterSets {
     pub fn reset(&mut self) {
         self.sps = None;
         self.pps = None;
-    }
-
-    /// Inspect an Annex B packet for SPS/PPS NAL units. Returns `Some((sps, pps))`
-    /// whenever the packet carried at least one parameter set and both SPS and PPS
-    /// are now available.
-    pub fn update(&mut self, data: &[u8]) -> Option<(&[u8], &[u8])> {
-        let mut saw_param = false;
-        for nal in split_annex_b(data) {
-            match nal_type(nal) {
-                Some(NAL_SPS) => {
-                    self.sps = Some(nal.to_vec());
-                    saw_param = true;
-                }
-                Some(NAL_PPS) => {
-                    self.pps = Some(nal.to_vec());
-                    saw_param = true;
-                }
-                _ => {}
-            }
-        }
-        if !saw_param {
-            return None;
-        }
-        self.pair()
     }
 
     /// Return the currently cached `(sps, pps)` pair, if both are known.
@@ -217,31 +163,16 @@ pub enum ResyncAction {
 
 /// Gate that skips buffered non-key frames after `kVTInvalidSessionErr`,
 /// `reset_video()`, or a new `Header::Session` until a key frame arrives
-/// (bounded by `max_skip` so a wedged encoder still triggers recovery).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// (bounded by `MAX_SKIP` so a wedged encoder still triggers recovery).
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct KeyframeResync {
     awaiting: bool,
     skipped: u32,
-    max_skip: u32,
-}
-
-impl Default for KeyframeResync {
-    fn default() -> Self {
-        Self::new(Self::DEFAULT_MAX_SKIP)
-    }
 }
 
 impl KeyframeResync {
     /// ~2 seconds of buffered 60 FPS P-frames before declaring the encoder wedged.
-    pub const DEFAULT_MAX_SKIP: u32 = 120;
-
-    pub const fn new(max_skip: u32) -> Self {
-        Self {
-            awaiting: false,
-            skipped: 0,
-            max_skip,
-        }
-    }
+    const MAX_SKIP: u32 = 120;
 
     /// Arm the gate so buffered P-frames are skipped until the next key frame.
     pub fn arm(&mut self) {
@@ -268,7 +199,7 @@ impl KeyframeResync {
             return ResyncAction::Decode;
         }
         self.skipped = self.skipped.saturating_add(1);
-        if self.skipped > self.max_skip {
+        if self.skipped > Self::MAX_SKIP {
             self.awaiting = false;
             return ResyncAction::Exhausted;
         }
@@ -276,28 +207,11 @@ impl KeyframeResync {
     }
 }
 
-/// Re-frame an Annex B packet as AVCC (each unit prefixed with its 4-byte
-/// big-endian length), the form a `CMSampleBuffer` carries. Parameter sets
-/// and access unit delimiters stay out: the format description holds the
-/// former, and `VideoToolbox` needs neither in a sample.
-#[expect(
-    clippy::cast_possible_truncation,
-    reason = "AVCC lengths are 4 bytes and a NAL unit is far below 4 GiB"
-)]
-pub fn annex_b_to_avcc(data: &[u8]) -> Vec<u8> {
-    let mut out = Vec::with_capacity(data.len() + 16);
-    for_each_annex_b_nal(data, |nal| {
-        if !matches!(nal_type(nal), Some(NAL_SPS | NAL_PPS | NAL_AUD)) {
-            out.extend_from_slice(&(nal.len() as u32).to_be_bytes());
-            out.extend_from_slice(nal);
-        }
-    });
-    out
-}
-
 /// Single-pass Annex B frame parser: updates `param_sets` (SPS/PPS), checks
 /// for H.264 IDR slices, and writes length-prefixed AVCC media NAL units into
-/// `avcc_out` while reusing `avcc_out`'s buffer allocation.
+/// `avcc_out` while reusing `avcc_out`'s buffer allocation. Parameter sets and
+/// access unit delimiters stay out: the format description holds the former,
+/// and `VideoToolbox` needs neither in a sample.
 ///
 /// Returns `(param_changed, is_idr)` where `param_changed` is `true` when SPS
 /// or PPS changed in `packet` and both SPS and PPS are now available.
@@ -413,72 +327,34 @@ mod tests {
     ];
 
     #[test]
-    fn annex_b_splits_on_both_start_codes() {
-        let units = split_annex_b(STREAM);
-        assert_eq!(
-            units,
-            vec![
-                &[0x67, 0x42, 0x00, 0x1f][..],
-                &[0x68, 0xce, 0x3c, 0x80][..],
-                &[0x65, 0x88, 0x84][..],
-                &[0x06, 0x05][..],
-            ]
-        );
-        assert_eq!(split_annex_b(&[0x12, 0x34]), Vec::<&[u8]>::new());
-        assert_eq!(nal_type(units[2]), Some(5));
-    }
-
-    #[test]
-    fn parameter_sets_need_both() {
-        let (sps, pps) = parameter_sets(STREAM).unwrap();
-        assert_eq!(sps, &[0x67, 0x42, 0x00, 0x1f]);
-        assert_eq!(pps, &[0x68, 0xce, 0x3c, 0x80]);
-        assert!(parameter_sets(&STREAM[..8]).is_none());
-    }
-
-    #[test]
-    fn avcc_drops_parameter_sets_and_prefixes_lengths() {
-        assert_eq!(
-            annex_b_to_avcc(STREAM),
-            vec![0, 0, 0, 3, 0x65, 0x88, 0x84, 0, 0, 0, 2, 0x06, 0x05]
-        );
-        assert_eq!(
-            annex_b_to_avcc(&[0, 0, 0, 1, 0x09, 0xf0, 0, 0, 0, 1, 0x41, 0x9a]),
-            vec![0, 0, 0, 2, 0x41, 0x9a]
-        );
-    }
-
-    #[test]
-    fn parameter_sets_merge_across_packets_and_reset_on_session() {
-        let sps_pkt = &[0, 0, 0, 1, 0x67, 0x42, 0x00, 0x1f];
-        let pps_pkt = &[0, 0, 0, 1, 0x68, 0xce, 0x3c, 0x80];
-        let sps2_pkt = &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28];
-        let pps2_pkt = &[0, 0, 0, 1, 0x68, 0xee, 0x38, 0x80];
-        let p_frame = &[0, 0, 0, 1, 0x41, 0x9a, 0x01];
-
+    fn a_session_reset_never_pairs_old_and_new_parameter_sets() {
         let mut sets = ParameterSets::new();
-        // Split SPS then PPS across two config packets.
-        assert_eq!(sets.update(sps_pkt), None);
-        assert_eq!(
-            sets.update(pps_pkt),
-            Some((&[0x67, 0x42, 0x00, 0x1f][..], &[0x68, 0xce, 0x3c, 0x80][..]))
-        );
-        // Non-parameter packet does not trigger reconfigure.
-        assert_eq!(sets.update(p_frame), None);
+        let mut avcc = Vec::new();
+        parse_annex_b_frame_into(&mut sets, STREAM, &mut avcc);
+        assert!(sets.pair().is_some());
 
-        // New Header::Session clears cached sets so old SPS never pairs with new PPS.
         sets.reset();
         assert_eq!(sets.pair(), None);
-        assert_eq!(sets.update(pps2_pkt), None);
+        let pps2 = &[0, 0, 0, 1, 0x68, 0xee, 0x38, 0x80];
         assert_eq!(
-            sets.update(sps2_pkt),
+            parse_annex_b_frame_into(&mut sets, pps2, &mut avcc),
+            (false, false)
+        );
+        assert_eq!(sets.pair(), None);
+        let sps2 = &[0, 0, 0, 1, 0x67, 0x64, 0x00, 0x28];
+        assert_eq!(
+            parse_annex_b_frame_into(&mut sets, sps2, &mut avcc),
+            (true, false)
+        );
+        assert_eq!(
+            sets.pair(),
             Some((&[0x67, 0x64, 0x00, 0x28][..], &[0x68, 0xee, 0x38, 0x80][..]))
         );
     }
 
     #[test]
     fn keyframe_resync_skips_buffered_p_frames_until_idr_or_cap() {
-        let mut resync = KeyframeResync::new(3);
+        let mut resync = KeyframeResync::default();
         assert_eq!(resync.on_packet(false), ResyncAction::Decode);
 
         // Arm after kVTInvalidSessionErr or reset_video(): skip buffered P-frames.
@@ -495,15 +371,11 @@ mod tests {
 
         // If no key frame ever arrives, bounded cap trips Exhausted.
         resync.arm();
-        assert_eq!(resync.on_packet(false), ResyncAction::Skip);
-        assert_eq!(resync.on_packet(false), ResyncAction::Skip);
-        assert_eq!(resync.on_packet(false), ResyncAction::Skip);
+        for _ in 0..120 {
+            assert_eq!(resync.on_packet(false), ResyncAction::Skip);
+        }
         assert_eq!(resync.on_packet(false), ResyncAction::Exhausted);
         assert!(!resync.is_awaiting());
-
-        // IDR detection in Annex B stream.
-        assert!(contains_idr(STREAM));
-        assert!(!contains_idr(&[0, 0, 0, 1, 0x41, 0x9a]));
     }
 
     #[test]
@@ -536,7 +408,10 @@ mod tests {
             parse_annex_b_frame_into(&mut sets, STREAM, &mut avcc),
             (false, true)
         );
-        assert_eq!(avcc, annex_b_to_avcc(STREAM));
+        assert_eq!(
+            avcc,
+            vec![0, 0, 0, 3, 0x65, 0x88, 0x84, 0, 0, 0, 2, 0x06, 0x05]
+        );
         assert_eq!(avcc.as_ptr(), base_ptr);
         assert_eq!(avcc.capacity(), base_cap);
 
@@ -549,6 +424,13 @@ mod tests {
         assert_eq!(avcc, vec![0, 0, 0, 2, 0x41, 0x9a]);
         assert_eq!(avcc.as_ptr(), base_ptr);
         assert_eq!(avcc.capacity(), base_cap);
+
+        // Bytes without a start code carry no unit.
+        assert_eq!(
+            parse_annex_b_frame_into(&mut sets, &[0x12, 0x34], &mut avcc),
+            (false, false)
+        );
+        assert!(avcc.is_empty());
 
         // Changed SPS triggers param_changed = true.
         let new_sps_and_idr = &[

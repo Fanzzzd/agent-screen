@@ -190,8 +190,8 @@ fn tile_status(
     theme: &Theme,
 ) -> (String, gpui::Hsla, String, gpui::Hsla) {
     let platform = t(
-        phone.info.platform_label_en(),
-        phone.info.platform_label_zh(),
+        phone.info.platform.display_name_en(),
+        phone.info.platform.display_name_zh(),
     );
     let (status_text, status_color) = if phone.takeover {
         (
