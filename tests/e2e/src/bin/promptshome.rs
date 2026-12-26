@@ -407,7 +407,7 @@ fn agent_answers(run: &Run) -> Result<()> {
     end(run.id)?;
     let parked = (run.main[2] - 1.0, 300.0);
     run.put(parked.0, parked.1)?;
-    sleep_ms(1500);
+    sleep_ms(100);
     check(
         "the test parked the consent past the screen's edge",
         run.consent().is_some_and(|w| !w.within(&run.main)),
