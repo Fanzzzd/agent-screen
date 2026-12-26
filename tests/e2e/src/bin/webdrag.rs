@@ -36,7 +36,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_screen_tests::{
-    Control, Point, Value, check, cursor, e2e_main, e2e_println, fixture,
+    Control, Point, Value, check, cursor, e2e_main, e2e_println, element_center as center, fixture,
     harness_window as harness, json, out, quit_electron_harness, quit_profile, require_electron,
     run, running_headed, sh_lenient, sleep_ms, start_test_app, stop_test_app, tool,
 };
@@ -466,21 +466,6 @@ fn unpiped(control: &Control, key: &str, id: &Value, electron: &std::path::Path)
         )
         .ok();
     Ok(())
-}
-
-/// The middle of a labelled element in a window state's tree.
-fn center(tree: &str, label: &str) -> Result<(i64, i64)> {
-    let line = tree
-        .lines()
-        .find(|l| l.contains(&format!("\"{label}\"")))
-        .with_context(|| format!("no {label} in the tree"))?;
-    let at = line
-        .split(" at (")
-        .nth(1)
-        .and_then(|rest| rest.split(')').next())
-        .with_context(|| format!("no position in {line}"))?;
-    let (x, y) = at.split_once(',').context("x,y")?;
-    Ok((x.trim().parse()?, y.trim().parse()?))
 }
 
 /// Chrome on a throwaway profile, started by `launch_app` with a pipe, below

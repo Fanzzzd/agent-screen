@@ -30,9 +30,9 @@ use std::time::{Duration, Instant};
 use agent_screen_tests::control::ControlCall;
 use agent_screen_tests::{
     Control, Value, aerospace_visible, allow_on_your_screen, check, cut, e2e_main, e2e_println,
-    element_center as element, fixture, front_pid, fronts_during, json, locked, out, probe,
-    require_electron, run, said_reply as said, sh_lenient, skip, sleep_ms, start_test_app,
-    stop_test_app,
+    element_center as element, exact_pid, fixture, front_pid, fronts_during, json, locked,
+    normal_windows as windows, out, probe, require_electron, run, said_reply as said, sh_lenient,
+    skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, bail};
 
@@ -48,11 +48,7 @@ fn main() -> ExitCode {
         let Some(original) = front_pid() else {
             skip("no front app");
         };
-        let Some(finder) = sh_lenient("/usr/bin/pgrep", &["-x", "Finder"])
-            .lines()
-            .next()
-            .and_then(|l| l.trim().parse().ok())
-        else {
+        let Some(finder) = exact_pid("Finder") else {
             skip("Finder isn't running");
         };
         run(|| {
@@ -351,18 +347,4 @@ fn agent_window(control: &Control, id: &Value) -> Result<Option<Value>> {
             .find(|w| w["app"].as_str() == Some("Electron") && w["title"] == "pair agent")
             .cloned()
     }))
-}
-
-/// The app's normal windows on screen, each with its frame.
-fn windows(pid: i32) -> Vec<(u64, String)> {
-    probe(&["windows", &pid.to_string()])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|w| w["layer"] == 0)
-        .filter_map(|w| {
-            let frame = format!("{},{},{},{}", w["x"], w["y"], w["width"], w["height"]);
-            Some((w["id"].as_u64()?, frame))
-        })
-        .collect()
 }

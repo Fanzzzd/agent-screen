@@ -101,8 +101,6 @@
         seen.overms = first ? Math.round(e.timeStamp - first) : -1;
         show();
       });
-      // Elsewhere the page refuses a drop, as most of a page does: the drag
-      // reaches the bin over a page that said no a moment before.
       // A slider an agent sets through accessibility when the page has no
       // pipe: level is its value after the last change.
       document.getElementById("level").addEventListener("input", (e) => {

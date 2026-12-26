@@ -41,7 +41,7 @@ impl Display {
     }
 }
 
-/// A display with the Viewer open on it.
+/// A display of `session`'s own.
 fn viewer_on(control: &Control, session: &str) -> Result<Display> {
     control.call_as(
         "createDisplay",

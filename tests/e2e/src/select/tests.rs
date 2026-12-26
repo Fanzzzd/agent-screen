@@ -71,20 +71,10 @@ fn a_file_lands_in_its_areas() {
 /// changes would run the core tier instead of its own scripts.
 #[test]
 fn every_glob_matches_a_file() {
-    fn walk(dir: &std::path::Path, root: &std::path::Path, files: &mut Vec<String>) {
-        for entry in fs_err::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path.is_dir() {
-                walk(&path, root, files);
-            } else if let Ok(rel) = path.strip_prefix(root) {
-                files.push(rel.to_string_lossy().into_owned());
-            }
-        }
-    }
     let root = crate::root();
     let mut files = Vec::new();
     for dir in ["apps/macos", "crates", "tests/e2e", "vendor"] {
-        walk(&root.join(dir), root, &mut files);
+        walk(&root.join(dir), root, &|_| true, &mut files);
     }
     for file in [
         "Cargo.toml",
@@ -109,28 +99,6 @@ fn every_glob_matches_a_file() {
 /// silently falling back to the full core tier.
 #[test]
 fn every_source_file_is_mapped() {
-    fn walk_sources(dir: &std::path::Path, root: &std::path::Path, files: &mut Vec<String>) {
-        for entry in fs_err::read_dir(dir).into_iter().flatten().flatten() {
-            let path = entry.path();
-            if path
-                .file_name()
-                .and_then(|n| n.to_str())
-                .is_some_and(|n| n.starts_with('.'))
-            {
-                continue;
-            }
-            if path.is_dir() {
-                walk_sources(&path, root, files);
-            } else if path
-                .extension()
-                .and_then(|e| e.to_str())
-                .is_some_and(|ext| matches!(ext, "rs" | "m" | "h"))
-                && let Ok(rel) = path.strip_prefix(root)
-            {
-                files.push(rel.to_string_lossy().into_owned());
-            }
-        }
-    }
     let root = crate::root();
     let mut files = Vec::new();
     for dir in [
@@ -145,7 +113,12 @@ fn every_source_file_is_mapped() {
     ] {
         let path = root.join(dir);
         if path.is_dir() {
-            walk_sources(&path, root, &mut files);
+            walk(
+                &path,
+                root,
+                &|p| has_extension(p, &["rs", "m", "h"]),
+                &mut files,
+            );
         }
     }
     files.sort();
@@ -383,24 +356,37 @@ fn while_you_work_keeps_only_quiet_scripts_and_reports_omitted_hands_off() {
     );
 }
 
-fn walk_rust_files(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
+/// Every file under `dir` that `keep` takes, relative to `root`. `keep`
+/// also says which folders to look in.
+fn walk(
+    dir: &std::path::Path,
+    root: &std::path::Path,
+    keep: &dyn Fn(&std::path::Path) -> bool,
+    files: &mut Vec<String>,
+) {
     for entry in fs_err::read_dir(dir).into_iter().flatten().flatten() {
         let path = entry.path();
-        if path
-            .file_name()
-            .and_then(|n| n.to_str())
-            .is_some_and(|n| n.starts_with('.'))
-        {
+        if !keep(&path) {
             continue;
         }
         if path.is_dir() {
-            walk_rust_files(&path, root, out);
-        } else if path.extension().is_some_and(|ext| ext == "rs")
-            && let Ok(rel) = path.strip_prefix(root)
-        {
-            out.push(rel.to_string_lossy().replace('\\', "/"));
+            walk(&path, root, keep, files);
+        } else if let Ok(rel) = path.strip_prefix(root) {
+            files.push(rel.to_string_lossy().into_owned());
         }
     }
+}
+
+/// A folder, or a file with one of `extensions`, that isn't hidden.
+fn has_extension(path: &std::path::Path, extensions: &[&str]) -> bool {
+    let text = |part: Option<&std::ffi::OsStr>| part.and_then(|p| p.to_str()).map(str::to_owned);
+    !text(path.file_name()).is_some_and(|n| n.starts_with('.'))
+        && (path.is_dir()
+            || text(path.extension()).is_some_and(|e| extensions.contains(&e.as_str())))
+}
+
+fn walk_rust_files(dir: &std::path::Path, root: &std::path::Path, out: &mut Vec<String>) {
+    walk(dir, root, &|path| has_extension(path, &["rs"]), out);
 }
 
 /// Reverse coverage contracts: critical runtime source files must resolve to

@@ -1,9 +1,10 @@
-use crate::{Control, Value, check, cut, json, probe, sh_lenient, sleep_ms};
+use crate::{Control, Value, check, cut, json, probe, sh_lenient, sleep_ms, window_tree};
 use anyhow::{Context, Result};
 
 pub use crate::sharedbrowser_queue::{
     agent_key, harness_in_front, queued, request_number, user_input,
 };
+pub use crate::{element_line as element, said_reply as said};
 
 pub const KEY: &str = "sharedbrowser";
 
@@ -59,28 +60,8 @@ pub fn agent_window(control: &Control, id: &Value) -> Result<Option<Value>> {
     }))
 }
 
-/// The line of a labelled element in a window state's tree, and its
-/// middle.
-pub fn element(tree: &str, label: &str) -> Result<(String, (i64, i64))> {
-    let line = tree
-        .lines()
-        .find(|l| l.contains(&format!("\"{label}\"")))
-        .with_context(|| format!("no {label} in the tree:\n{}", cut(tree, 2000)))?;
-    let at = line
-        .split(" at (")
-        .nth(1)
-        .and_then(|rest| rest.split(')').next())
-        .with_context(|| format!("no position in {line}"))?;
-    let (x, y) = at.split_once(',').context("x,y")?;
-    Ok((line.to_string(), (x.trim().parse()?, y.trim().parse()?)))
-}
-
 pub fn tree(control: &Control, id: &Value, window: u64) -> Result<String> {
-    let state = control.call(
-        "windowState",
-        json!({ "sessionKey": KEY, "displayId": id, "windowId": window }),
-    )?;
-    Ok(state["tree"].as_str().unwrap_or_default().to_string())
+    window_tree(control, KEY, id, window)
 }
 
 pub fn front_app() -> String {
@@ -93,14 +74,6 @@ pub fn front_app() -> String {
     )
     .trim()
     .to_string()
-}
-
-/// An answer, or the error's text.
-pub fn said(reply: &Result<Value>) -> String {
-    match reply {
-        Ok(v) => v.to_string(),
-        Err(e) => format!("error: {e}"),
-    }
 }
 
 /// Failed, naming the user's window.

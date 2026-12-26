@@ -12,63 +12,13 @@ use std::process::ExitCode;
 
 use agent_screen_model::model::DisplayRole;
 use agent_screen_tests::{
-    Control, check, create_display_default as create, json, run_e2e_en, same_pt, sh, sleep_ms,
-    trunc_u64,
+    Control, OnlineDisplay as Shown, check, create_display_default as create, json,
+    online_displays as online, run_e2e_en, same_pt, sleep_ms,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     run_e2e_en(test)
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Shown {
-    id: u64,
-    role: DisplayRole,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-/// Every online display, AeroSpace's closet left out.
-fn online() -> Result<Vec<Shown>> {
-    let out = sh(
-        "/usr/bin/swift",
-        &[
-            "-e",
-            "import CoreGraphics
-var ids = [CGDirectDisplayID](repeating: 0, count: 32); var n: UInt32 = 0
-CGGetOnlineDisplayList(32, &ids, &n)
-for d in ids.prefix(Int(n)) { let b = CGDisplayBounds(d)
-print(d, CGDisplayVendorNumber(d), CGDisplayModelNumber(d), b.origin.x, b.origin.y, b.width, b.height) }",
-        ],
-    )?;
-    Ok(out
-        .lines()
-        .filter_map(|l| {
-            let v: Vec<f64> = l
-                .split_whitespace()
-                .filter_map(|p| p.parse().ok())
-                .collect();
-            let [id, vendor, model, x, y, width, height] = v[..] else {
-                return None;
-            };
-            let role = DisplayRole::from_hardware(
-                u32::try_from(trunc_u64(vendor)).ok()?,
-                u32::try_from(trunc_u64(model)).ok()?,
-                false,
-            );
-            (role != DisplayRole::Closet).then_some(Shown {
-                id: trunc_u64(id),
-                role,
-                x,
-                y,
-                width,
-                height,
-            })
-        })
-        .collect())
 }
 
 fn test() -> Result<()> {

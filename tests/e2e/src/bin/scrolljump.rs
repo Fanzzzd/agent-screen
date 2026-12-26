@@ -12,10 +12,10 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, e2e_println, fixture, json, out, quit_profile, run, running_headed, skip,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, check, e2e_println, json, out, quit_profile, run, running_headed, skip, sleep_ms,
+    start_test_app, stop_test_app, throwaway_chrome, window_title,
 };
-use anyhow::{Context, Result};
+use anyhow::Result;
 
 const KEY: &str = "scrolljump";
 
@@ -34,33 +34,8 @@ fn main() -> ExitCode {
 
 fn test() -> Result<()> {
     let control = Control::connect()?;
-    let profile = out().join("scrolljump-profile");
-    fs_err::remove_dir_all(&profile).ok();
-    let display = control.call(
-        "createDisplay",
-        json!({ "sessionKey": KEY, "title": "Scroll", "width": 1100, "height": 700 }),
-    )?;
-    let id = display["displayId"].as_u64().context("display id")?;
-    let page = format!("file://{}", fixture("web/longlist.html").display());
-    let launched = control.call(
-        "launchApp",
-        json!({ "sessionKey": KEY, "displayId": id, "app": "Google Chrome", "arguments": [
-            format!("--user-data-dir={}", profile.display()),
-            "--no-first-run", "--no-default-browser-check", page,
-        ] }),
-    )?;
-    let window = launched["window"]["windowId"]
-        .as_u64()
-        .context("no window")?;
-    let title = || -> Result<String> {
-        let listed = control.call("listWindows", json!({ "sessionKey": KEY, "displayId": id }))?;
-        Ok(listed["windows"]
-            .as_array()
-            .and_then(|w| w.iter().find(|w| w["windowId"] == window))
-            .and_then(|w| w["title"].as_str())
-            .unwrap_or_default()
-            .to_string())
-    };
+    let (id, window) = throwaway_chrome(&control, KEY, "Scroll", "web/longlist.html")?;
+    let title = || window_title(&control, KEY, id, window);
     let top = |t: &str| -> f64 {
         t.split("top=")
             .nth(1)

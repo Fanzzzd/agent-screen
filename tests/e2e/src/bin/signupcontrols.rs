@@ -12,8 +12,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, fixture, json, out, quit_profile, run, running_headed, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, check, out, quit_profile, run, running_headed, skip, sleep_ms, start_test_app,
+    stop_test_app, throwaway_chrome, window_title,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -44,24 +44,7 @@ fn find(tree: &str, pattern: &str) -> Result<(i64, (f64, f64))> {
 
 fn test() -> Result<()> {
     let control = Control::connect()?;
-    let profile = out().join("signupcontrols-profile");
-    fs_err::remove_dir_all(&profile).ok();
-    let display = control.call(
-        "createDisplay",
-        json!({ "sessionKey": KEY, "title": "Signup", "width": 1100, "height": 700 }),
-    )?;
-    let id = display["displayId"].as_u64().context("display id")?;
-    let page = format!("file://{}", fixture("web/dropdowns.html").display());
-    let launched = control.call(
-        "launchApp",
-        json!({ "sessionKey": KEY, "displayId": id, "app": "Google Chrome", "arguments": [
-            format!("--user-data-dir={}", profile.display()),
-            "--no-first-run", "--no-default-browser-check", page,
-        ] }),
-    )?;
-    let window = launched["window"]["windowId"]
-        .as_u64()
-        .context("no window")?;
+    let (id, window) = throwaway_chrome(&control, KEY, "Signup", "web/dropdowns.html")?;
     sleep_ms(2000);
     let with = |mut v: Value| {
         v["sessionKey"] = j!(KEY);
@@ -76,15 +59,7 @@ fn test() -> Result<()> {
                 .to_string(),
         )
     };
-    let title = || -> Result<String> {
-        let listed = control.call("listWindows", with(j!({})))?;
-        Ok(listed["windows"]
-            .as_array()
-            .and_then(|w| w.iter().find(|w| w["windowId"] == window))
-            .and_then(|w| w["title"].as_str())
-            .unwrap_or_default()
-            .to_string())
-    };
+    let title = || window_title(&control, KEY, id, window);
     let press = |pattern: &str| -> Result<()> {
         let (n, _) = find(&tree()?, pattern)?;
         control.call(

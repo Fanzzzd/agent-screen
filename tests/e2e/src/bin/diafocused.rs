@@ -50,7 +50,7 @@ use std::time::{Duration, Instant};
 use agent_screen_tests::{
     Control, Value, agents_profile_dir as agents_profile, check, cut, e2e_eprintln, e2e_main,
     e2e_println, element_center as element, focused_window, front_pid, json, mark_log as mark,
-    percent_decode as decode, quit_profile, read_http_path, run, said_reply as said,
+    percent_decode as decode, posted, quit_profile, read_http_path, run, said_reply as said,
     serve_loopback, sh_lenient, sign_step, skip, sleep_ms, start_test_app, stop_test_app,
     write_http_ok,
 };
@@ -310,13 +310,6 @@ fn wait_for_user(log: &Log, pid: i32) -> Result<()> {
 }
 
 // MARK: The checks
-
-/// Posted: the answer names no accessibility route.
-fn posted(reply: &Result<Value>) -> bool {
-    reply
-        .as_ref()
-        .is_ok_and(|v| v.get("route").is_none_or(|r| r != "accessibility"))
-}
 
 fn test(
     control: &Control,

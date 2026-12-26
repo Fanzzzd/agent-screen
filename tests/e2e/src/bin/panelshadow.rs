@@ -13,7 +13,7 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, card_margin, check, check_card_drawn, debug_pid, e2e_println, json, out,
+    Control, Value, card_margin, check, check_card_drawn, debug_pid, e2e_println, json, out, rect,
     run_e2e_only, sh, sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
@@ -46,12 +46,6 @@ fn capture_window(name: &str, id: u64) -> Result<std::path::PathBuf> {
         &["-x", "-o", "-l", &id.to_string(), &file.to_string_lossy()],
     )?;
     Ok(file)
-}
-
-fn rect(value: &Value) -> Option<[f64; 4]> {
-    let list = value.as_array()?;
-    let v: Vec<f64> = list.iter().filter_map(Value::as_f64).collect();
-    (v.len() == 4).then(|| [v[0], v[1], v[2], v[3]])
 }
 
 fn test() -> Result<()> {

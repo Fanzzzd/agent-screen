@@ -10,36 +10,28 @@
 use std::process::{Command, ExitCode};
 
 use agent_screen_tests::{
-    Control, check, e2e_println, fixture, json, kill_ours, out, require_electron, run, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, check, e2e_println, fixture, json, kill_ours, osa, out, require_electron, run,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
     let electron = require_electron();
-    let muted = osascript("output muted of (get volume settings)") == "true";
+    let muted = osa("output muted of (get volume settings)") == "true";
     let result = run(|| {
         start_test_app(&[])?;
         let control = Control::connect()?;
         // Muting changes the user's Mac: hands off from here.
         agent_screen_tests::countdown();
-        osascript("set volume output muted true");
+        osa("set volume output muted true");
         let result = test(&control, &electron);
         stop_test_app();
         result
     });
     if !muted {
-        osascript("set volume output muted false");
+        osa("set volume output muted false");
     }
     result
-}
-
-fn osascript(script: &str) -> String {
-    Command::new("/usr/bin/osascript")
-        .args(["-e", script])
-        .output()
-        .map(|o| String::from_utf8_lossy(&o.stdout).trim().to_string())
-        .unwrap_or_default()
 }
 
 #[expect(

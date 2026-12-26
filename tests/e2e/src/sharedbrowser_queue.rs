@@ -57,6 +57,16 @@ pub fn harness_in_front(pid: &str, log: &std::path::Path) -> bool {
             .is_some_and(|l| l == "win user focus")
 }
 
+fn require_harness_in_front(pid: &str, log: &std::path::Path) -> Result<()> {
+    if !harness_in_front(pid, log) {
+        bail!(
+            "the harness didn't come back to the front with its user window key: front {}",
+            front_app()
+        );
+    }
+    Ok(())
+}
+
 /// The agent's page saw the key `k`, in its field or elsewhere on it.
 pub fn agent_key(lines: &[String], k: &str) -> bool {
     lines
@@ -142,12 +152,7 @@ fn detached(
         withdrawn_unsent(&gone) && !has(&seen, "pair agent keydown"),
         format!("{} | log {seen:?}", cut(&said(&gone), 400)),
     );
-    if !harness_in_front(pid, log) {
-        bail!(
-            "the harness didn't come back to the front with its user window key: front {}",
-            front_app()
-        );
-    }
+    require_harness_in_front(pid, log)?;
     Ok(())
 }
 
@@ -351,12 +356,7 @@ fn queued_clicks(
         reply
     };
     control.call("debugFrontWait", json!({ "ms": 1500 }))?;
-    if !harness_in_front(pid, log) {
-        bail!(
-            "the harness didn't come back to the front with its user window key: front {}",
-            front_app()
-        );
-    }
+    require_harness_in_front(pid, log)?;
     let t = tree(control, id, window_id)?;
     let (_, press) = element(&t, "agent press")?;
     let (_, later) = element(&t, "agent later")?;
@@ -399,12 +399,7 @@ fn queued_clicks(
 
     // What is under a queued click changes while it waits.
     control.call("debugFrontWait", json!({ "ms": 1500 }))?;
-    if !harness_in_front(pid, log) {
-        bail!(
-            "the harness didn't come back to the front with its user window key: front {}",
-            front_app()
-        );
-    }
+    require_harness_in_front(pid, log)?;
     let from = lines(log, 0).len();
     let armed = control.call(
         "click",

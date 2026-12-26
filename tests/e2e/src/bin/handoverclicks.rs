@@ -47,7 +47,7 @@
 //! Needs Chrome not running: it starts Chrome on its own profile in /tmp,
 //! never yours. Makes 1 display.
 
-use parking_lot::{Mutex, MutexGuard};
+use parking_lot::Mutex;
 use std::io::{BufRead, BufReader, Read, Write};
 use std::net::TcpListener;
 use std::path::PathBuf;
@@ -147,7 +147,7 @@ fn serve(log: Log) -> Result<u16> {
                 let path = first.split_whitespace().nth(1).unwrap_or("/").to_string();
                 let body = if let Some(e) = path.strip_prefix("/log?e=") {
                     let decoded = decode(e);
-                    held(&log).push(decoded);
+                    log.lock().push(decoded);
                     String::new()
                 } else {
                     PAGE.to_string()
@@ -162,10 +162,6 @@ fn serve(log: Log) -> Result<u16> {
         }
     });
     Ok(port)
-}
-
-fn held<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
-    m.lock()
 }
 
 /// The page's events since `from` once `done` says they're all in, or
@@ -253,8 +249,8 @@ impl Pipe {
             .to_string()
             .into_bytes();
         message.push(0);
-        held(&self.to).write_all(&message)?;
-        let mut from = held(&self.from);
+        self.to.lock().write_all(&message)?;
+        let mut from = self.from.lock();
         loop {
             let mut buf = Vec::new();
             if from.read_until(0, &mut buf)? == 0 {
@@ -358,14 +354,14 @@ fn test(port: u16, log: &Log) -> Result<()> {
         let stdout = fronts.stdout.take().context("probe stdout")?;
         std::thread::spawn(move || {
             for line in BufReader::new(stdout).lines().map_while(Result::ok) {
-                held(&seen).push(line);
+                seen.lock().push(line);
             }
         });
     }
     // How long the user's front app, the first one seen, was away, in ms,
     // counting a change still going on.
     let away = || -> u128 {
-        let lines = held(&seen).clone();
+        let lines = seen.lock().clone();
         let parsed: Vec<(u128, String)> = lines
             .iter()
             .filter_map(|l| {
@@ -441,7 +437,6 @@ fn test(port: u16, log: &Log) -> Result<()> {
         sleep_ms(500);
         hider.kill().ok();
         hider.wait().ok();
-        let _ = &pipe;
         // The user's front app must not have changed while the stand-in
         // started; if it did, stop before anything else happens.
         let gone = away();
@@ -508,7 +503,7 @@ fn test(port: u16, log: &Log) -> Result<()> {
         let (plain_n, plain) = element(&t, "plain button")?;
         let (trigger_n, trigger) = element(&t, "pointer trigger")?;
         let (strict_n, strict) = element(&t, "strict button")?;
-        let (field_n, field) = element(&t, "test field")?;
+        let (_, field) = element(&t, "test field")?;
         let (sel_n, sel) = element(&t, "environments")?;
         let has = |events: &[String], e: &str| events.iter().any(|x| x.starts_with(e));
         let from = mark(log);
@@ -608,7 +603,6 @@ fn test(port: u16, log: &Log) -> Result<()> {
                 }
             }
         }
-        let _ = field_n;
 
         // The native select: open it with a click, pick an item with a
         // click; then by focus and type-ahead.
@@ -746,7 +740,7 @@ fn test(port: u16, log: &Log) -> Result<()> {
     fronts.kill().ok();
     fronts.wait().ok();
     sleep_ms(100);
-    let seen = held(&seen).join("\n");
+    let seen = seen.lock().join("\n");
     e2e_println!("front changes: {:?}", seen.lines().collect::<Vec<_>>());
     let theirs: Vec<&str> = seen
         .lines()
