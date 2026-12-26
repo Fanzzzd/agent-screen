@@ -99,6 +99,7 @@ impl Setup {
                 theme.orange,
                 t("Restart to Update?", "重启以更新？"),
                 update::warning(self.update.agents_lose.max(1)),
+                t("Cancel", "取消"),
                 t("Restart Anyway", "仍然重启"),
                 true,
                 theme,

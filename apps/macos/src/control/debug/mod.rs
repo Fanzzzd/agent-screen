@@ -404,7 +404,7 @@ async fn window_methods(
                 return Some(Err(ControlError::failed("no UI")));
             };
             let agent = match shell
-                .read_with(cx, |shell, _| shell.last_agent_ready())
+                .read_with(cx, |shell, _| shell.agents_ready())
                 .map_err(|e| ControlError::failed(e.to_string()))
             {
                 Ok(agent) => agent,

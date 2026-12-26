@@ -33,15 +33,11 @@ impl Drop for TurnGuard {
         self.sync_busy();
     }
 }
-pub(super) fn lock_turn() -> TurnGuard {
+pub(in crate::mac) fn lock_turn() -> TurnGuard {
     TurnGuard(TURN.lock())
 }
 fn try_lock_turn() -> Option<TurnGuard> {
     TURN.try_lock().map(TurnGuard)
-}
-
-pub(in crate::mac) fn lock_turn_for_portal() -> TurnGuard {
-    lock_turn()
 }
 
 pub(in crate::mac) fn warp_cursor_raw(to: (f64, f64)) -> bool {

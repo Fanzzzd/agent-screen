@@ -118,10 +118,14 @@ pub(crate) struct ExecuteOutcome {
 ///
 /// `main_name` is the main screen's name, read on the main thread.
 pub(crate) fn execute(items: &[Item], main_name: Option<&str>) -> ExecuteOutcome {
-    let closing: Vec<WindowTarget> = items
+    let shut: Vec<WindowTarget> = items
         .iter()
         .filter(|i| i.fate == Fate::Close)
         .map(|i| i.target)
+        .collect();
+    let closing: Vec<WindowTarget> = shut
+        .iter()
+        .copied()
         .filter(|&target| {
             // The agents' browser instance closes its pages through its
             // pipe: Dia's close button takes no accessibility press.
@@ -139,11 +143,6 @@ pub(crate) fn execute(items: &[Item], main_name: Option<&str>) -> ExecuteOutcome
     // windows Chromium gives no frame: the instance quits when it has no
     // window beyond these, since a window left on a display that goes lands
     // on the user's screen.
-    let shut: Vec<WindowTarget> = items
-        .iter()
-        .filter(|i| i.fate == Fate::Close)
-        .map(|i| i.target)
-        .collect();
     let mut quit = Vec::new();
     for t in &shut {
         if crate::mac::devtools::is_agents(t.pid)
@@ -239,7 +238,7 @@ pub(crate) fn give_back(
             windows::unheld_lifetime,
         )
     {
-        claims::claim(target.window_id, display_id);
+        claims::claim_confirmed(target.window_id, display_id);
         if ax::set_frame(target, frame).is_ok()
             && windows::physically_on_display(display_id, target)
         {
@@ -311,7 +310,7 @@ pub(crate) fn give_back(
                 return true;
             }
             if let Some(display) = previous {
-                claims::claim(window, display);
+                claims::claim_confirmed(window, display);
             }
             tracing::info!(
                 "window {window} didn't leave its Agent Display for workspace {workspace} (moved: {moved}); moving it directly"

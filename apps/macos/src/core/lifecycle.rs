@@ -402,8 +402,8 @@ impl Core {
                 cx.spawn(async move |_, cx| super::hooks::kick_turn(&core, cx))
                     .detach();
             }
-            self.return_handovers(id, &moving, cx);
-            super::hooks::reconcile_ended_handovers(self, cx);
+            self.return_handovers(id, &moving, Vec::new(), cx);
+            self.return_deferred_end_handovers(cx);
         }
         cx.notify();
         schedule_sweep(cx);

@@ -158,7 +158,15 @@ pub(super) fn tile(
         },
         theme,
         picture,
-        Some(close_button(id, &group, dismiss).into_any_element()),
+        Some(
+            hover_close(
+                format!("close-{id}"),
+                &group,
+                t("Close Display", "关闭显示器"),
+                move |cx| tell(&dismiss, cx, move |shell, cx| shell.dismiss(id, cx)),
+            )
+            .into_any_element(),
+        ),
         move |_, cx| tell(&select, cx, move |shell, cx| shell.select(id, cx)),
     )
     .aria_label(description)
@@ -172,16 +180,17 @@ pub(super) fn tile(
     })
 }
 
-fn close_button(
-    id: DisplayId,
+pub(super) fn hover_close(
+    id: String,
     group: &str,
-    dismiss: WeakEntity<Shell>,
+    label: &'static str,
+    close: impl Fn(&mut gpui::App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     div()
-                                .id(gpui::ElementId::Name(format!("close-{id}").into()))
+                                .id(gpui::ElementId::Name(id.clone().into()))
                                 .role(Role::Button)
-                                .aria_label(t("Close Display", "关闭显示器"))
-                                .tooltip(|_, cx| kit::hint(t("Close Display", "关闭显示器"), cx))
+                                .aria_label(label)
+                                .tooltip(move |_, cx| kit::hint(label, cx))
                                 .tooltip_show_delay(kit::HINT_DELAY)
                                 // A 17 pt disc in a 22 pt hit area.
                                 .absolute()
@@ -193,11 +202,11 @@ fn close_button(
                                 .justify_center()
                                 .opacity(0.)
                                 .group_hover(group.to_owned(), |s| s.opacity(1.))
-                                .group(format!("close-{id}"))
+                                .group(id.clone())
                                 .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
                                 .on_click(move |_, _, cx| {
                                     cx.stop_propagation();
-                                    tell(&dismiss, cx, move |shell, cx| shell.dismiss(id, cx));
+                                    close(cx);
                                 })
                                 .child(
                                     div()
@@ -207,7 +216,7 @@ fn close_button(
                                         .items_center()
                                         .justify_center()
                                         .bg(gpui::black().opacity(0.55))
-                                        .group_hover(format!("close-{id}"), |s| {
+                                        .group_hover(id, |s| {
                                             s.bg(gpui::black().opacity(0.75))
                                         })
                                         .child(

@@ -146,7 +146,8 @@ pub(super) fn run_adb(args: &[&str], timeout: Duration) -> Result<Output, String
     Ok(out)
 }
 
-pub(super) fn run_adb_checked(
+/// Run `adb -s <serial> <args>`, failing on a non-zero exit.
+pub(crate) fn run_adb_checked(
     serial: &str,
     args: &[&str],
     timeout: Duration,
@@ -167,11 +168,6 @@ pub(super) fn run_adb_checked(
         });
     }
     Ok(out.stdout)
-}
-
-/// Run `adb -s <serial> <args>`, failing on a non-zero exit.
-pub(crate) fn adb(serial: &str, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
-    run_adb_checked(serial, args, timeout)
 }
 
 /// Quote an agent-supplied argument for the phone's `sh` (see `sh_single_quote`).

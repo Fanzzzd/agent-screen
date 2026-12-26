@@ -1,7 +1,7 @@
 use super::actions_pointer::{Watcher, outcome, press_check};
 use super::focus_guard::{FocusGuard, check_around, check_focus};
 use super::{
-    Beside, ControlError, PICKED, Picked, ROUTES, ax, beside, blocked, keep_selection, names, off,
+    Beside, ControlError, ROUTES, ax, beside, blocked, keep_selection, names, note_click, off,
     refusal, resolve,
 };
 use crate::keychord::KeyChord;
@@ -529,17 +529,7 @@ async fn tab(
     if forwarder.once_sent().agent_stopped() {
         return Err(Ok(stopped_err(id)));
     }
-    PICKED.with(|p| {
-        p.borrow_mut().insert(
-            id,
-            Picked {
-                window: target,
-                point,
-                element: Some(element.get().clone()),
-                selection: None,
-            },
-        )
-    });
+    note_click(id, target, point, Some(element.get().clone()));
     let n = names(b);
     Ok(format!(
         "{app} is the user's front app with their window {user} focused, so {name} was not posted: focus moved to \"{label}\", the {which} element of the page in your window that takes focus, through accessibility, and it is picked for the keys and text after. This order is an approximation of the page's tab order: elements in accessibility tree order whose focus can be set, so a page's tabindex order, and elements it keeps out of the order, can differ. The page saw no Tab key event.",

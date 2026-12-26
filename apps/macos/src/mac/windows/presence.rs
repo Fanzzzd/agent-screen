@@ -585,14 +585,7 @@ pub(crate) fn on_user_display(display: DisplayId) -> Vec<Window> {
             && bounds.height > 40.0
     })
     .into_iter()
-    .map(|w| Window {
-        target: w.target,
-        app: w.owner_name,
-        title: w.title,
-        bounds: w.bounds,
-        layer: w.layer,
-        off_display: false,
-    })
+    .map(Window::from)
     .collect();
     let online = online_display_areas();
     let owners = BTreeMap::new();

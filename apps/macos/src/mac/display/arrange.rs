@@ -102,9 +102,6 @@ pub(crate) fn release_fillers(old: &arrangement::OldSide) -> bool {
 /// WindowServer has only just added ignores the configuration, so callers
 /// try again.
 pub(crate) fn tuck_away(id: u32, virtual_ids: &[u32]) -> bool {
-    if knob("AGENTSCREEN_NO_PARK").is_some() {
-        return true;
-    }
     tuck_away_restoring(id, virtual_ids, &[], &[])
 }
 

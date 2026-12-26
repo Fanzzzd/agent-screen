@@ -10,10 +10,10 @@
 //! but waits out a loan, which moves the user's own pointer.
 
 use crate::model::DisplayId;
+use crate::num::mono_ms;
 use agent_screen_model::app_turn::{Enter, Turn, Turns, WAIT_MS, What};
 use parking_lot::{Condvar, Mutex, MutexGuard};
 use std::cell::RefCell;
-use std::sync::LazyLock;
 use std::time::{Duration, Instant};
 
 static TURNS: Mutex<Turns> = Mutex::new(Turns::new());
@@ -21,11 +21,6 @@ static FREED: Condvar = Condvar::new();
 
 fn turns() -> MutexGuard<'static, Turns> {
     TURNS.lock()
-}
-
-fn now_ms() -> u64 {
-    static START: LazyLock<Instant> = LazyLock::new(Instant::now);
-    crate::num::elapsed_ms(*START)
 }
 
 /// Why a call sent nothing.
@@ -126,10 +121,10 @@ pub(crate) fn hold_while(
             return Err(Stop::Cancelled);
         }
         let waited = since.elapsed().as_millis().try_into().unwrap_or(u64::MAX);
-        match held.enter(pid, display, what, now_ms(), waited) {
+        match held.enter(pid, display, what, mono_ms(), waited) {
             Enter::Go => return Ok(Held { pid, display }),
             Enter::Refuse { holder } => {
-                let secs = now_ms().saturating_sub(holder.since_ms) / 1000;
+                let secs = mono_ms().saturating_sub(holder.since_ms) / 1000;
                 let display_id = display;
                 tracing::info!(
                     "app turn: display {display_id} refused at pid {pid}: display {} has held it {secs} s for {:?}",
@@ -161,7 +156,7 @@ fn wait_out_loan(pid: i32, go: impl Fn() -> bool) -> bool {
         let left = Duration::from_millis(WAIT_MS).saturating_sub(start.elapsed());
         if left.is_zero() {
             tracing::info!("app turn: a loan still holds pid {pid}; nothing sent");
-            let secs = now_ms().saturating_sub(holder.since_ms) / 1000;
+            let secs = mono_ms().saturating_sub(holder.since_ms) / 1000;
             if HERE.with(|here| here.borrow().display.is_some()) {
                 note(Busy::Turn { pid, holder, secs });
             }

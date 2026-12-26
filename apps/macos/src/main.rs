@@ -73,7 +73,6 @@ fn register_layer_hooks() {
         catch_again: control::agent::catch_again,
         display_ended_turn: control::turn::display_ended,
         kick_turn: control::turn::kick,
-        reconcile_ended_handovers: control::turn::reconcile_ended_handovers,
         forget_reopened: control::agent::forget_reopened,
         reopened_token: control::agent::reopened_token,
         reopened_can_return: control::agent::reopened_can_return,
@@ -101,10 +100,10 @@ fn register_layer_hooks() {
                 tracing::debug!("put_back_stranded skipped: {error}");
             }
         },
-        hand_over_with_seq: |target, frame, display, gave, req_seq, cx| {
+        hand_over_with_seq: |target, display, req_seq, cx| {
             if let Some(shell) = ui::shell::current()
                 && let Err(error) = shell.update(cx, |_, cx| {
-                    ui::shell::Shell::hand_over_with_seq(target, frame, display, gave, req_seq, cx);
+                    ui::shell::Shell::hand_over_with_seq(target, None, display, false, req_seq, cx);
                 })
             {
                 tracing::debug!("hand_over_with_seq skipped: {error}");

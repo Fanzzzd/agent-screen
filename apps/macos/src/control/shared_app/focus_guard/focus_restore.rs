@@ -224,39 +224,6 @@ fn resolve_focus(scene: &Scene<'_>, active_user: u32, probes: &mut Probes<'_>) -
 /// Returns `Ok(Some(new_user_window))` when the user switched to another of
 /// their own windows so the caller updates its restoration target for any
 /// subsequent post-watch check.
-#[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test hook injects focus probes and restore callbacks explicitly"
-)]
-pub(super) fn check_and_restore_with(
-    user_focused: u32,
-    agent_target: u32,
-    agent_host: Option<u32>,
-    user_windows_before: &[u32],
-    capture_ambiguous: bool,
-    sample_focus: impl FnMut() -> FocusedSample,
-    window_placement: impl FnMut(u32) -> WindowPlacement,
-    make_main_if: impl FnMut(u32, &mut dyn FnMut() -> bool),
-    confirm_restored: impl FnMut(u32) -> bool,
-) -> Result<Option<u32>, FocusOutcome> {
-    let mut known_stolen_new = Vec::new();
-    let mut known_ambiguous_new = Vec::new();
-    check_and_restore_with_history(
-        user_focused,
-        agent_target,
-        agent_host,
-        user_windows_before,
-        capture_ambiguous,
-        &mut known_stolen_new,
-        &mut known_ambiguous_new,
-        sample_focus,
-        window_placement,
-        make_main_if,
-        confirm_restored,
-    )
-}
-
 #[expect(
     clippy::too_many_arguments,
     reason = "focus-restore helper injects probes, history, and restore callbacks for tests"
@@ -322,7 +289,8 @@ pub(super) fn check_and_restore_with_history(
     // Up to 2 attempts: if the user switched from A -> B before a second theft
     // occurred inside `make_main_if(A)`, abort A's write and immediately
     // retarget `make_main_if(B)` so A is never raised.
-    for attempt in 0..2 {
+    let mut retried = false;
+    loop {
         let mut resolved: Option<ResolvedFocus> = None;
         let mut retargeted = false;
         let mut allowed = || {
@@ -373,7 +341,8 @@ pub(super) fn check_and_restore_with_history(
                 if !user_windows_before.contains(&now) && !probes.known_stolen.contains(&now) {
                     probes.known_stolen.push(now);
                 }
-                if retargeted && attempt == 0 {
+                if retargeted && !retried {
+                    retried = true;
                     continue;
                 }
                 let restored = confirm_restored(restore_target);
@@ -385,10 +354,4 @@ pub(super) fn check_and_restore_with_history(
             }
         }
     }
-    let restored = confirm_restored(restore_target);
-    Err(FocusOutcome::Stolen {
-        took: pending_took,
-        restored,
-        user_window: restore_target,
-    })
 }

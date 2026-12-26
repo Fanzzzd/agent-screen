@@ -4,7 +4,7 @@ mod decoder;
 mod receiver;
 mod stats;
 
-pub(crate) use decoder::center_strip_hash_and_luma;
+pub(crate) use decoder::center_strip_hash;
 pub(crate) use stats::{StreamNegotiationMeta, VideoStats};
 
 use super::session::is_media_busy;

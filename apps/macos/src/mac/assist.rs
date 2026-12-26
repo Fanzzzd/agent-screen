@@ -641,10 +641,6 @@ fn checkbox_is_on(el: &AXUIElement) -> bool {
         .is_some_and(|n| n != 0)
 }
 
-fn rects_overlap(a: crate::model::Rect, b: crate::model::Rect) -> bool {
-    a.x < b.x + b.width && a.x + a.width > b.x && a.y < b.y + b.height && a.y + a.height > b.y
-}
-
 /// Find the Settings window and any modal or macOS auth sheet over it. Off
 /// the main thread: the window list can wait on WindowServer for a second
 /// when displays change.
@@ -664,7 +660,7 @@ pub(crate) fn look() -> Settings {
     }
     let front = pids.iter().any(|&pid| super::input::is_front(pid));
     let mut main: Option<(i32, u32, crate::model::Rect)> = None;
-    let mut sheets: Vec<(u32, crate::model::Rect, bool)> = Vec::new();
+    let mut sheets: Vec<(crate::model::Rect, bool)> = Vec::new();
     for w in cg::on_screen_windows() {
         let is_settings = pids.contains(&w.target.pid);
         if is_settings
@@ -683,21 +679,15 @@ pub(crate) fn look() -> Settings {
         // Settings, plus Touch ID / password prompts owned by coreautha or
         // SecurityAgent.
         if is_settings && matches!(w.layer, 0 | 8) {
-            sheets.push((w.target.window_id, w.bounds, false));
+            sheets.push((w.bounds, false));
         } else if matches!(w.owner_name.as_str(), "SecurityAgent" | "coreautha") {
-            sheets.push((w.target.window_id, w.bounds, true));
+            sheets.push((w.bounds, true));
         }
     }
-    let main_id = main.map(|(_, id, _)| id);
     let main_rect = main.map(|(_, _, r)| r);
-    let has_sheet = sheets.iter().any(|&(id, bounds, is_auth)| {
-        if !is_auth && Some(id) == main_id {
-            return false;
-        }
-        match main_rect {
-            Some(r) => rects_overlap(bounds, r),
-            None => !is_auth || front,
-        }
+    let has_sheet = sheets.iter().any(|&(bounds, is_auth)| match main_rect {
+        Some(r) => bounds.intersects(&r),
+        None => !is_auth || front,
     });
     Settings {
         running: true,

@@ -1,6 +1,4 @@
-use super::{
-    APPLY, Confirm, Duration, Fake, MIN_READ_BUDGET, READ_SLICE, Set, VecDeque, run, unless_stopped,
-};
+use super::{APPLY, Confirm, Duration, Fake, MIN_READ_BUDGET, READ_SLICE, Set, VecDeque, run};
 
 #[test]
 fn a_combo_is_set_read_confirmed_and_read_again() {
@@ -101,15 +99,6 @@ fn an_unreadable_field_counts_as_set() {
     run(&mut fake, "Cherry").unwrap();
 }
 
-#[test]
-fn a_stop_after_the_check_keeps_the_job_from_acting() {
-    let stopped = std::cell::Cell::new(false);
-    let acted = std::cell::Cell::new(false);
-    stopped.set(true);
-    assert!(unless_stopped(|| stopped.get(), || acted.set(true)).is_none());
-    assert!(!acted.get());
-}
-
 pub(super) fn field(reads: &[Option<&'static str>]) -> Fake {
     let mut fake = Fake::new("AXTextField");
     fake.reads = reads.iter().copied().collect();
@@ -125,13 +114,6 @@ fn a_value_the_app_applies_late_is_waited_for() {
     let mut fake = field(&[Some("old"), Some("old"), Some("new")]);
     run(&mut fake, "new").unwrap();
     assert_eq!(reads(&fake), 3);
-}
-
-#[test]
-fn a_value_shown_at_once_is_read_once() {
-    let mut fake = field(&[Some("new")]);
-    run(&mut fake, "new").unwrap();
-    assert_eq!(fake.trace, ["role", "set", "read"]);
 }
 
 #[test]

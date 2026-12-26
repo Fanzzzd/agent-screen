@@ -1,4 +1,4 @@
-use super::actions::{element_at_in, try_action, try_element_at_in};
+use super::actions::{element_at, element_at_in, try_action, try_element_at_in};
 use super::ffi::{
     Budget, DOCK_NAMES, DOCK_NAMES_ARRAY, ITEM_NAMES, ITEM_NAMES_ARRAY, MENU_NAMES_ARRAY,
     NEW_WINDOW_NAMES, NEW_WINDOW_NAMES_ARRAY, application, attribute, children_from_slot,
@@ -565,21 +565,7 @@ fn format_shortcut(key: &str, mods: i64) -> Option<String> {
 /// Dock shows it. None off the Dock and for its other items, such as
 /// folders and the Trash.
 pub(crate) fn dock_app_at(dock: i32, at: (f64, f64)) -> Option<String> {
-    let mut raw: *const AXUIElement = std::ptr::null();
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
-    let error = unsafe {
-        application(dock).copy_element_at_position(
-            crate::num::to_f32(at.0),
-            crate::num::to_f32(at.1),
-            NonNull::from(&mut raw),
-        )
-    };
-    if error != AXError::Success {
-        return None;
-    }
-    let raw = NonNull::new(raw.cast_mut())?;
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
-    let mut element = unsafe { CFRetained::from_raw(raw) };
+    let mut element = element_at(dock, at)?;
     // The icon, or a part of it, such as its running indicator.
     for _ in 0..4 {
         let values = multiple_values_with(&element, &DOCK_NAMES, &DOCK_NAMES_ARRAY)?;

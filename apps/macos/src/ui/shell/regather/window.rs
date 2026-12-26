@@ -303,7 +303,7 @@ impl Subject<'_> {
         seen: u64,
         reopen: Reopen,
     ) -> (Result<(), String>, Place) {
-        let (id, target, window, own) = (self.id, self.target, self.window(), look.own);
+        let (id, target, own) = (self.id, self.target, look.own);
         let users = look.users.clone();
         let users_for_lane = look.users.clone();
         cx.background_executor()
@@ -313,7 +313,7 @@ impl Subject<'_> {
                 let moved =
                     windows::put_back_unless_returned_if(target, own, frame, seen, move || {
                         !windows::may_be_users_by_now(target)
-                            && may_put_back(id, target, window, reopen, &users_for_lane)
+                            && may_put_back(id, target, reopen, &users_for_lane)
                     });
                 let after = regather::place(
                     cg::routing_window_bounds(target),
@@ -455,13 +455,7 @@ impl Subject<'_> {
     }
 }
 
-fn may_put_back(
-    id: DisplayId,
-    target: WindowTarget,
-    _window: u32,
-    reopen: Reopen,
-    users: &[Rect],
-) -> bool {
+fn may_put_back(id: DisplayId, target: WindowTarget, reopen: Reopen, users: &[Rect]) -> bool {
     reopen.may_return(id, target, || {
         // Live location check inside the move lane so a window that moved onto
         // the user's screen while waiting is never pulled away (#413).

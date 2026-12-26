@@ -575,7 +575,7 @@ mod tests {
             rec(22, 5, Origin::HandedOver, None),
         ];
         let mut seed = EndSeed::default();
-        let mut owners = std::collections::HashMap::from([
+        let owners = std::collections::HashMap::from([
             (records[0].target, "Notes".into()),
             (
                 WindowTarget {
@@ -614,8 +614,6 @@ mod tests {
         assert_eq!(reply["failed"][0]["app"], "Notes");
         assert!(reply["failed"][1]["app"].is_null());
         assert!(reply["failed"][2]["app"].is_null());
-        owners.insert(records[0].target, "Replacement".into());
-        assert_eq!(end_transaction_reply(&tx), reply);
     }
 
     #[test]

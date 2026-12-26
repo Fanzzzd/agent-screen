@@ -190,7 +190,7 @@ pub(super) fn switch_source_if(
 /// still the active input source, logging any TIS read/selection failure so
 /// non-zero `TISSelectInputSource` results or unreadable source IDs are never
 /// silently ignored.
-pub(super) fn restore_source_if_still(before: &Source, wanted_id: &str) -> bool {
+pub(super) fn restore_source_if_still(before: &Source, wanted_id: &str) {
     let result = on_main(|| {
         restore_source_with(
             wanted_id,
@@ -207,10 +207,9 @@ pub(super) fn restore_source_if_still(before: &Source, wanted_id: &str) -> bool 
             || unsafe { TISSelectInputSource(before.0) },
         )
     });
-    if let Err(why) = &result {
+    if let Err(why) = result {
         tracing::warn!("ime: {why}");
     }
-    result.is_ok()
 }
 
 impl Drop for Source {

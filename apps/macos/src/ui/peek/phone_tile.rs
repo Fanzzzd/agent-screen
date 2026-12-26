@@ -1,14 +1,16 @@
 //! Peek tile for a connected Phone Screen: its picture at the phone's own shape, with name and status.
 
-use super::{LABEL_HEIGHT, thumb_height};
+use super::thumb_height;
+use super::tile::hover_close;
 use crate::i18n::t;
 use crate::ui::kit;
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme::{self, Theme};
 use agent_screen_model::phone::PhoneSession;
+use agent_screen_ui::peek::label_row;
 use gpui::{
-    InteractiveElement, IntoElement, MouseButton, ParentElement, Role, StatefulInteractiveElement,
-    Styled, WeakEntity, div, prelude::FluentBuilder, px, svg,
+    InteractiveElement, IntoElement, ParentElement, Role, StatefulInteractiveElement, Styled,
+    WeakEntity, div, prelude::FluentBuilder, px, svg,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVPixelBuffer;
@@ -31,6 +33,22 @@ pub(super) fn phone_tile(
     let group = format!("phone-tile-{phone_id}");
     let label = phone.label();
     let (status_text, status_color, tooltip_text, dot_color) = tile_status(phone, &label, theme);
+    let aria_label = tf!("{label}, {status_text}", "{label}，{status_text}");
+    let status = div()
+        .min_w_0()
+        .flex()
+        .items_center()
+        .gap(px(4.))
+        .child(div().flex_none().size(px(5.5)).rounded_full().bg(dot_color))
+        .child(
+            div()
+                .min_w_0()
+                .truncate()
+                .text_size(px(10.5))
+                .text_color(status_color)
+                .child(status_text),
+        )
+        .into_any_element();
     let thumb = thumb_height(tile);
     let (fit, radius, picture) = thumbnail(phone, frame, width, thumb, theme);
     let ring = if active {
@@ -49,7 +67,7 @@ pub(super) fn phone_tile(
         .id(gpui::ElementId::Name(format!("phone-{phone_id}").into()))
         .group(group.clone())
         .role(Role::Button)
-        .aria_label(tf!("{label}, {status_text}", "{label}，{status_text}"))
+        .aria_label(aria_label)
         .tooltip(move |_, cx| kit::hint(tooltip_text.clone(), cx))
         .tooltip_show_delay(crate::ui::shell::TILE_HINT_DELAY)
         .w(px(width))
@@ -91,97 +109,18 @@ pub(super) fn phone_tile(
                                     })
                                 }),
                         )
-                        .child(
-                            div()
-                                .id(gpui::ElementId::Name(
-                                    format!("remove-phone-{phone_id}").into(),
-                                ))
-                                .role(Role::Button)
-                                .aria_label(t("Remove Device", "移除设备"))
-                                .tooltip(|_, cx| kit::hint(t("Remove Device", "移除设备"), cx))
-                                .tooltip_show_delay(kit::HINT_DELAY)
-                                // A 17 pt disc in a 22 pt hit area, matching display tiles.
-                                .absolute()
-                                .top(px(4.))
-                                .right(px(4.))
-                                .size(px(22.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .opacity(0.)
-                                .group_hover(group.clone(), |s| s.opacity(1.))
-                                .group(format!("remove-phone-{phone_id}"))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    let pid = remove_id.clone();
-                                    tell(&remove, cx, move |shell, cx| shell.remove_phone(&pid, cx));
-                                })
-                                .child(
-                                    div()
-                                        .size(px(17.))
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(gpui::black().opacity(0.55))
-                                        .group_hover(format!("remove-phone-{phone_id}"), |s| {
-                                            s.bg(gpui::black().opacity(0.75))
-                                        })
-                                        .child(
-                                            svg()
-                                                .path("icons/close.svg")
-                                                .size(px(9.))
-                                                .text_color(gpui::white()),
-                                        ),
-                                ),
-                        ),
+                        .child(hover_close(
+                            format!("remove-phone-{phone_id}"),
+                            &group,
+                            t("Remove Device", "移除设备"),
+                            move |cx| {
+                                let pid = remove_id.clone();
+                                tell(&remove, cx, move |shell, cx| shell.remove_phone(&pid, cx));
+                            },
+                        )),
                 ),
         )
-        .child(tile_label(group, label, status_text, status_color, dot_color, theme))
-}
-
-fn tile_label(
-    group: String,
-    label: String,
-    status_text: String,
-    status_color: gpui::Hsla,
-    dot_color: gpui::Hsla,
-    theme: &Theme,
-) -> impl IntoElement {
-    div()
-        .h(px(LABEL_HEIGHT))
-        .flex()
-        .flex_col()
-        .justify_center()
-        .items_center()
-        .gap(px(1.))
-        .child(
-            div()
-                .max_w_full()
-                .truncate()
-                .text_size(px(11.))
-                .font_weight(gpui::FontWeight::MEDIUM)
-                .text_color(theme.secondary)
-                .group_hover(group, |s| s.text_color(theme.label))
-                .child(label),
-        )
-        .child(
-            div()
-                .max_w_full()
-                .flex()
-                .items_center()
-                .gap(px(4.))
-                .child(div().flex_none().size(px(5.5)).rounded_full().bg(dot_color))
-                .child(
-                    div()
-                        .min_w_0()
-                        .truncate()
-                        .text_size(px(10.5))
-                        .text_color(status_color)
-                        .child(status_text),
-                ),
-        )
+        .child(label_row(None, label, group, status, theme))
 }
 
 fn tile_status(

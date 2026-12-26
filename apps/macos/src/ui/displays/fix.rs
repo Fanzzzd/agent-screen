@@ -60,14 +60,11 @@ impl Displays {
                             .items_center()
                             .gap(px(12.))
                             .py(px(11.))
-                            .child(status_icon(
-                                if park_warn {
-                                    ("icons/alert.svg", theme.orange)
-                                } else {
-                                    ("icons/display.svg", theme.secondary)
-                                },
-                                0.,
-                            ))
+                            .child(status_icon(if park_warn {
+                                ("icons/alert.svg", theme.orange)
+                            } else {
+                                ("icons/display.svg", theme.secondary)
+                            }))
                             .child(detail(
                                 t("Agent Displays", "Agent 显示器"),
                                 park_text,
@@ -96,7 +93,7 @@ impl Displays {
                             .py(px(11.))
                             .border_t_1()
                             .border_color(theme.hairline)
-                            .child(status_icon(icon, 0.))
+                            .child(status_icon(icon))
                             .child(detail(t("Universal Control", "通用控制"), text, theme))
                     })),
             )
@@ -351,13 +348,8 @@ fn detail(title: &'static str, text: String, theme: &Theme) -> impl IntoElement 
         )
 }
 
-fn status_icon((path, color): (&'static str, gpui::Hsla), top: f32) -> impl IntoElement {
-    svg()
-        .path(path)
-        .flex_none()
-        .mt(px(top))
-        .size(px(14.))
-        .text_color(color)
+fn status_icon((path, color): (&'static str, gpui::Hsla)) -> impl IntoElement {
+    svg().path(path).flex_none().size(px(14.)).text_color(color)
 }
 
 /// Open System Settings > Displays on the user's screen. Only a click

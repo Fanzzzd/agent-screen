@@ -388,14 +388,7 @@ pub(in crate::control::agent) fn no_such_window(id: i64, holders: &Holders) -> S
             // a floating window above the panel levels, a small one, or
             // Agent Screen's own.
             Some(w) => {
-                let window = windows::Window {
-                    target: w.target,
-                    app: w.owner_name,
-                    title: w.title,
-                    bounds: w.bounds,
-                    layer: w.layer,
-                    off_display: false,
-                };
+                let window = windows::Window::from(w);
                 if windows::display_role(&window).accepts_window_request() {
                     WindowSighting::NotDocument { app: window.app }
                 } else {
@@ -442,6 +435,15 @@ pub(in crate::control::agent) fn no_app_window(
         .copied()
         .filter(|w| w.layer == 0 && !windows::display_role(w).accepts_window_request())
         .collect();
+    let held_by = |seen: &[&windows::Window]| {
+        let resolved: Vec<(Holder, Option<String>)> = seen
+            .iter()
+            .map(|w| holders.at_named(w.target.window_id, &w.bounds))
+            .collect();
+        let labels =
+            placement::join_holder_labels(resolved.iter().filter_map(|(_, l)| l.as_deref()));
+        (Holder::of_all(resolved.into_iter().map(|(h, _)| h)), labels)
+    };
     let mut holder_labels: Option<(String, usize)> = None;
     let sighting = if let Some(here) = documents.iter().find(|w| {
         agent_screen_model::arrangement::effective_agent_display(
@@ -455,13 +457,9 @@ pub(in crate::control::agent) fn no_app_window(
             window_id: here.target.window_id,
         }
     } else if !documents.is_empty() {
-        let resolved: Vec<(Holder, Option<String>)> = documents
-            .iter()
-            .map(|w| holders.at_named(w.target.window_id, &w.bounds))
-            .collect();
-        holder_labels =
-            placement::join_holder_labels(resolved.iter().filter_map(|(_, l)| l.as_deref()));
-        AppSighting::OnAgentDisplay(Holder::of_all(resolved.into_iter().map(|(h, _)| h)))
+        let (holder, labels) = held_by(&documents);
+        holder_labels = labels;
+        AppSighting::OnAgentDisplay(holder)
     } else if let Some(w) = movable
         .iter()
         .find(|w| windows::display_role(w).accepts_window_request())
@@ -477,23 +475,15 @@ pub(in crate::control::agent) fn no_app_window(
         let holder = if on_user_screen {
             None
         } else {
-            let resolved: Vec<(Holder, Option<String>)> = hosted
-                .iter()
-                .map(|w| holders.at_named(w.target.window_id, &w.bounds))
-                .collect();
-            holder_labels =
-                placement::join_holder_labels(resolved.iter().filter_map(|(_, l)| l.as_deref()));
-            Some(Holder::of_all(resolved.into_iter().map(|(h, _)| h)))
+            let (holder, labels) = held_by(&hosted);
+            holder_labels = labels;
+            Some(holder)
         };
         AppSighting::OnlyHostedPanels { name, holder }
     } else if !movable.is_empty() {
-        let resolved: Vec<(Holder, Option<String>)> = movable
-            .iter()
-            .map(|w| holders.at_named(w.target.window_id, &w.bounds))
-            .collect();
-        holder_labels =
-            placement::join_holder_labels(resolved.iter().filter_map(|(_, l)| l.as_deref()));
-        AppSighting::OnAgentDisplay(Holder::of_all(resolved.into_iter().map(|(h, _)| h)))
+        let (holder, labels) = held_by(&movable);
+        holder_labels = labels;
+        AppSighting::OnAgentDisplay(holder)
     } else {
         // A window anywhere, hidden or on another Space, names its app by
         // its owner name, which the app's own name may not be.

@@ -3,6 +3,7 @@
 use objc2_foundation::NSRect;
 use std::rc::Rc;
 
+#[must_use]
 pub(super) struct CardPlacement {
     pub(super) frame: NSRect,
     lifetime: Rc<()>,

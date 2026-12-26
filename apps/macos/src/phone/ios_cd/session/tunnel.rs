@@ -19,8 +19,6 @@ pub(crate) struct TunnelConn {
     pub provider: UsbmuxdProvider,
     pub host_ip: String,
     pub peer_ip: String,
-    #[expect(dead_code, reason = "kept from the RSD handshake for diagnostics")]
-    pub rsd_port: u16,
     pub handle: AdapterHandle,
     pub handshake: RsdHandshake,
 }
@@ -72,7 +70,6 @@ pub(crate) async fn open_tunnel(udid: &str) -> Result<TunnelConn, DdiOpError> {
         provider,
         host_ip: info.client_address,
         peer_ip: info.server_address,
-        rsd_port: info.server_rsd_port,
         handle,
         handshake,
     })
