@@ -1,5 +1,14 @@
 #!/usr/bin/env bash
 
+# The 0 or 1 in the variable named $1, or $2 when it is unset or empty.
+flag() {
+  local value="${!1:-$2}"
+  case "$value" in
+    0|1) echo "$value" ;;
+    *) echo "error: $1 must be 0 or 1, not '$value'" >&2; return 1 ;;
+  esac
+}
+
 installed_app() {
   local dir
   dir="$(cd "${AGENTSCREEN_INSTALL_DIR:-/Applications}" && pwd -P)" || return 1
