@@ -5,8 +5,8 @@
 //! Invariants enforced across every input sequence:
 //! 1. Every [`TouchCmd::Down`] is matched by exactly one [`TouchCmd::Up`].
 //! 2. No [`TouchCmd::Move`] or [`TouchCmd::Up`] is ever emitted without an active contact.
-//! 3. A contact approaching a screen edge lifts and re-presses at its safe origin so
-//!    long continuous scrolling never crosses into iOS edge gestures.
+//! 3. A contact that reaches a screen edge lifts there and the next wheel event presses
+//!    again, so long continuous scrolling never crosses into iOS edge gestures.
 //! 4. Wheel events are ignored while a pointer press is active; starting a pointer
 //!    press immediately lifts any active scroll contact.
 //! 5. macOS momentum ticks are dropped so iOS runs its own native scroll inertia.
@@ -20,6 +20,11 @@ pub const DEFAULT_IDLE_LIFT_TIMEOUT: Duration = Duration::from_millis(120);
 
 /// Minimum movement magnitude (in phone screen pixels) needed to begin a scroll contact.
 const MIN_DELTA_EPSILON: f64 = 1e-4;
+
+/// Travel (in phone screen pixels) a scroll that lifted at an edge gathers before
+/// its next contact goes down. iOS takes a contact that lifts within about 10
+/// points for a tap.
+const MIN_REPRESS_TRAVEL: f64 = 30.0;
 
 /// Phase of a Viewer scroll-wheel event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -61,7 +66,6 @@ pub enum TouchCmd {
 
 #[derive(Clone, Copy, Debug)]
 struct ActiveContact {
-    origin: (f64, f64),
     pos: (f64, f64),
     last_event_at: Duration,
 }
@@ -92,10 +96,32 @@ fn clamp_point(x: f64, y: f64, bounds: (f64, f64, f64, f64)) -> (f64, f64) {
     (cx, cy)
 }
 
+/// Where a contact goes down for a step of `(dx, dy)`: the safe point nearest
+/// `(x, y)` with room to travel that way. iOS takes a contact that lifts
+/// before it has travelled about 10 points for a tap.
+fn press_point(x: f64, y: f64, dx: f64, dy: f64, bounds: (f64, f64, f64, f64)) -> (f64, f64) {
+    let with_room = |at: f64, step: f64, margin: f64, max: f64| {
+        let room = step.abs().max(margin * 2.0).min((max - margin) * 0.5);
+        if step < 0.0 {
+            at.max(margin + room)
+        } else {
+            at.min(max - room)
+        }
+    };
+    let (x, y) = clamp_point(x, y, bounds);
+    if dx.abs() > dy.abs() {
+        (with_room(x, dx, bounds.0, bounds.1), y)
+    } else {
+        (x, with_room(y, dy, bounds.2, bounds.3))
+    }
+}
+
 /// Pure state machine mapping Viewer wheel events into single-finger touch commands.
 #[derive(Clone, Debug)]
 pub struct TouchScroll {
     active: Option<ActiveContact>,
+    /// Travel since the edge lift of the scroll in progress, too short to press for yet.
+    since_edge: Option<ActiveContact>,
     pointer_active: bool,
     idle_timeout: Duration,
 }
@@ -114,6 +140,7 @@ impl TouchScroll {
     pub fn with_idle_timeout(idle_timeout: Duration) -> Self {
         Self {
             active: None,
+            since_edge: None,
             pointer_active: false,
             idle_timeout,
         }
@@ -130,6 +157,7 @@ impl TouchScroll {
     /// the real touch never collides with the synthetic scroll contact.
     pub fn on_pointer_active(&mut self, active: bool) -> Vec<TouchCmd> {
         self.pointer_active = active;
+        self.since_edge = None;
         if active {
             self.lift_active()
         } else {
@@ -139,6 +167,7 @@ impl TouchScroll {
 
     /// Lift any active synthetic scroll finger (e.g. Viewer closed or session released).
     pub fn cancel(&mut self) -> Vec<TouchCmd> {
+        self.since_edge = None;
         self.lift_active()
     }
 
@@ -166,6 +195,13 @@ impl TouchScroll {
         let bounds = safe_bounds(event.screen_size);
         let mut cmds = Vec::new();
 
+        let idle = |c: &ActiveContact| now.saturating_sub(c.last_event_at) >= self.idle_timeout;
+        if matches!(event.phase, WheelPhase::Began | WheelPhase::Ended)
+            || self.since_edge.as_ref().is_some_and(idle)
+        {
+            self.since_edge = None;
+        }
+
         if event.phase == WheelPhase::Ended {
             if let Some(contact) = self.active {
                 if has_delta {
@@ -176,7 +212,6 @@ impl TouchScroll {
                         self.active = Some(ActiveContact {
                             pos: (nx, ny),
                             last_event_at: now,
-                            ..contact
                         });
                     }
                 }
@@ -197,50 +232,46 @@ impl TouchScroll {
             return cmds;
         }
 
+        let (mut dx, mut dy) = (dx, dy);
         let contact = if let Some(c) = self.active {
             c
         } else {
-            let origin = clamp_point(event.x, event.y, bounds);
-            cmds.push(TouchCmd::Down(origin.0, origin.1));
-            let c = ActiveContact {
-                origin,
-                pos: origin,
+            if let Some(gathered) = self.since_edge.take() {
+                dx += gathered.pos.0;
+                dy += gathered.pos.1;
+                if dx.hypot(dy) <= MIN_REPRESS_TRAVEL {
+                    self.since_edge = Some(ActiveContact {
+                        pos: (dx, dy),
+                        last_event_at: now,
+                    });
+                    return cmds;
+                }
+            }
+            let pos = press_point(event.x, event.y, dx, dy, bounds);
+            cmds.push(TouchCmd::Down(pos.0, pos.1));
+            ActiveContact {
+                pos,
                 last_event_at: now,
-            };
-            self.active = Some(c);
-            c
+            }
         };
 
-        let next_x = contact.pos.0 + dx;
-        let next_y = contact.pos.1 + dy;
-        let leaves_bounds =
-            next_x < bounds.0 || next_x > bounds.1 || next_y < bounds.2 || next_y > bounds.3;
-
-        if leaves_bounds {
-            // Lift before hitting the screen edge, then re-press at the safe origin
-            // and apply this step from the origin (clamped inside safe bounds).
-            cmds.push(TouchCmd::Up(contact.pos.0, contact.pos.1));
-            let origin = clamp_point(contact.origin.0, contact.origin.1, bounds);
-            cmds.push(TouchCmd::Down(origin.0, origin.1));
-            let stepped = (
-                (origin.0 + dx).clamp(bounds.0, bounds.1),
-                (origin.1 + dy).clamp(bounds.2, bounds.3),
-            );
-            if (stepped.0 - origin.0).abs() > MIN_DELTA_EPSILON
-                || (stepped.1 - origin.1).abs() > MIN_DELTA_EPSILON
-            {
-                cmds.push(TouchCmd::Move(stepped.0, stepped.1));
-            }
-            self.active = Some(ActiveContact {
-                origin,
-                pos: stepped,
-                last_event_at: now,
-            });
+        let next = (contact.pos.0 + dx, contact.pos.1 + dy);
+        let pos = clamp_point(next.0, next.1, bounds);
+        cmds.push(TouchCmd::Move(pos.0, pos.1));
+        self.active = Some(ActiveContact {
+            pos,
+            last_event_at: now,
+        });
+        // Drift across the scroll stops at the edge; only the scroll itself lifts there.
+        let scroll_left_bounds = if dx.abs() > dy.abs() {
+            next.0 < bounds.0 || next.0 > bounds.1
         } else {
-            cmds.push(TouchCmd::Move(next_x, next_y));
-            self.active = Some(ActiveContact {
-                origin: contact.origin,
-                pos: (next_x, next_y),
+            next.1 < bounds.2 || next.1 > bounds.3
+        };
+        if scroll_left_bounds {
+            cmds.extend(self.lift_active());
+            self.since_edge = Some(ActiveContact {
+                pos: (0.0, 0.0),
                 last_event_at: now,
             });
         }
@@ -378,6 +409,68 @@ mod tests {
             };
             assert!(x >= min_x && x <= max_x, "x={x} outside [{min_x}, {max_x}]");
             assert!(y >= min_y && y <= max_y, "y={y} outside [{min_y}, {max_y}]");
+        }
+    }
+
+    #[test]
+    fn the_short_end_of_a_scroll_that_lifted_at_an_edge_never_taps() {
+        let mut ts = TouchScroll::new();
+        let scroll = |ts: &mut TouchScroll, dy, at| {
+            ts.on_wheel(ev(645.0, 1400.0, 0.0, dy, WheelPhase::Changed), ms(at))
+        };
+        scroll(&mut ts, -1000.0, 0);
+        assert_contact_protocol(
+            &[vec![TouchCmd::Down(0.0, 0.0)], scroll(&mut ts, -400.0, 16)].concat(),
+        );
+        assert!(scroll(&mut ts, -1.0, 32).is_empty());
+        assert!(scroll(&mut ts, -20.0, 48).is_empty());
+        let pressed = scroll(&mut ts, -15.0, 64);
+        assert_eq!(
+            pressed,
+            [TouchCmd::Down(645.0, 1400.0), TouchCmd::Move(645.0, 1364.0)]
+        );
+
+        scroll(&mut ts, -1400.0, 80);
+        assert!(!ts.is_active());
+        // A wheel without phases sends no end; the next notch is a new scroll.
+        assert_eq!(scroll(&mut ts, -10.0, 1000).len(), 2);
+    }
+
+    #[test]
+    fn a_scroll_near_an_edge_never_taps() {
+        let (min_x, max_x, min_y, max_y) = safe_bounds(SCREEN);
+        for (x, y, dx, dy) in [
+            (645.0, min_y + 6.0, 0.0, -25.0),
+            (645.0, max_y - 6.0, 0.0, 25.0),
+            (min_x + 6.0, 1400.0, -25.0, 0.0),
+            (max_x - 6.0, 1400.0, 25.0, 0.0),
+            (645.0, 1400.0, 0.0, 9000.0),
+            (645.0, min_y, 0.0, -25.0),
+            (645.0, max_y + 40.0, 0.0, 25.0),
+            (min_x, 1400.0, -0.4, -25.0),
+        ] {
+            let mut ts = TouchScroll::new();
+            let mut all = Vec::new();
+            for i in 0..3 {
+                all.extend(ts.on_wheel(ev(x, y, dx, dy, WheelPhase::Changed), ms(i * 16)));
+            }
+            all.extend(ts.on_wheel(ev(x, y, 0.0, 0.0, WheelPhase::Ended), ms(60)));
+
+            assert_contact_protocol(&all);
+            let mut travel = 0.0;
+            let mut last = (0.0, 0.0);
+            for &cmd in &all {
+                match cmd {
+                    TouchCmd::Down(x, y) => (travel, last) = (0.0, (x, y)),
+                    TouchCmd::Move(x, y) => {
+                        travel += (x - last.0).hypot(y - last.1);
+                        last = (x, y);
+                    }
+                    TouchCmd::Up(..) => {
+                        assert!(travel > 30.0, "({x}, {y}) by ({dx}, {dy}) taps: {all:?}");
+                    }
+                }
+            }
         }
     }
 
