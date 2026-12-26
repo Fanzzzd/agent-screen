@@ -501,7 +501,12 @@ fn viewer_visible_clip(
             }
         });
     }
-    let snap = s.space_snapshot.as_ref()?;
+    let Some(snap) = s.space_snapshot.as_ref() else {
+        if allow_recheck {
+            schedule_clip_recheck(s);
+        }
+        return None;
+    };
     // Shared-Space mode spans all displays and the Viewer joins all Spaces, so
     // no per-display Space clip applies.
     if agent_screen_model::spaces::is_shared_spaces(&snap.displays) {
@@ -512,14 +517,15 @@ fn viewer_visible_clip(
     {
         return Some(clip);
     }
-    let window_spaces = crate::mac::cg::window_spaces(window_number(window))?;
-    if window_spaces.is_empty() {
+    let Some(window_spaces) =
+        crate::mac::cg::window_spaces(window_number(window)).filter(|ws| !ws.is_empty())
+    else {
         s.cached_clip = None;
         if allow_recheck {
             schedule_clip_recheck(s);
         }
         return None;
-    }
+    };
     let clip = agent_screen_model::spaces::window_display_bounds(
         &snap.displays,
         &snap.online,
