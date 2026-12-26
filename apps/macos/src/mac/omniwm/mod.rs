@@ -236,7 +236,7 @@ pub(crate) fn sync_from_claims(claims: &Claims) -> Result<(), String> {
     sync_from_claims_with(
         publisher(),
         claims,
-        super::cg::window_owners,
+        super::cg::recent_window_owners,
         super::cg::display_uuid,
     )
 }
