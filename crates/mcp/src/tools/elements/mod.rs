@@ -125,7 +125,7 @@ pub(super) async fn act_on_element(
     let display = p.display_id.0;
     let window = p.window_id.0;
     let scope = tree_scope(p.root, p.max_depth);
-    if p.real_input.is_some()
+    if p.real_input == Some(true)
         && !matches!(
             p.action,
             ElementActionParam::Press | ElementActionParam::RightClick

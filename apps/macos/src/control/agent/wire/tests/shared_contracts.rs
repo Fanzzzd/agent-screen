@@ -15,6 +15,18 @@ fn params(value: Value) -> Params {
 }
 
 #[test]
+fn declining_real_input_is_fine_for_every_element_action() {
+    let asked = |real: bool, action| {
+        let sent = params(json!({ "realInput": real }));
+        real_input_param(&Args::new(&sent), action)
+    };
+    assert_eq!(asked(false, "focus").unwrap(), Some(false));
+    assert_eq!(asked(false, "press").unwrap(), Some(false));
+    assert_eq!(asked(true, "press").unwrap(), Some(true));
+    assert_eq!(asked(true, "focus").unwrap_err().code, "invalid");
+}
+
+#[test]
 fn request_help_rejects_blank_reason_and_excess_steps() {
     let blank = params(json!({ "reason": "   ", "steps": ["Sign in"] }));
     let err = request_help_params(&Args::new(&blank)).unwrap_err();
