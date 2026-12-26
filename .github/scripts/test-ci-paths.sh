@@ -1,6 +1,6 @@
 #!/usr/bin/env bash
-# Tests ci-paths.sh, which lets a documentation-only pull request skip the
-# macOS build, and checks that no Rust test reads a file it would skip.
+# Tests ci-paths.sh, which lets a change skip the macOS and Windows jobs,
+# and checks that neither job reads a file it would skip.
 set -euo pipefail
 
 here="$(cd "$(dirname "$0")" && pwd)"
@@ -35,21 +35,37 @@ expect "docs and website together" false "docs/REPORTING_BUGS.md
 apps/website/package.json
 SECURITY.md"
 
+# Skipped: what crates/mcp's tests compare, which Linux checks run.
+expect "README.md" false "README.md"
+expect "docs/clients.md" false "docs/clients.md"
+expect "the agent snippet" false "docs/agents/AGENTS.md"
+expect "a website page" false "apps/website/public/mcp-clients/index.html"
+expect "a release's website and registry bump" false "apps/website/public/sitemap.xml
+server.json"
+# Skipped: what only Linux checks or no build reads.
+expect "another workflow" false ".github/workflows/nightly.yml"
+expect "a script Linux runs" false ".github/scripts/check-changeset.sh"
+expect "the Linux e2e suite" false "tests/linux-e2e/run_e2e.py"
+expect "a fuzz target" false "fuzz/fuzz_targets/a.rs"
+expect "the pnpm workspace" false "package.json
+pnpm-lock.yaml
+turbo.json"
+
 # Run: files the macOS job's tests read.
-expect "README.md" true "README.md"
-expect "docs/clients.md" true "docs/clients.md"
-expect "the agent snippet" true "docs/agents/AGENTS.md"
-expect "the skill" true "skills/agent-screen/SKILL.md"
-expect "a website page" true "apps/website/public/mcp-clients/index.html"
-expect "llms.txt" true "apps/website/public/llms.txt"
 expect "the e2e script list" true "docs/DEVELOPMENT.md"
+expect "the skill the app embeds" true "skills/agent-screen/SKILL.md"
 
 # Run: code, CI and anything unknown.
 expect "app source" true "apps/macos/src/main.rs"
 expect "Markdown in the app" true "apps/macos/NOTES.md"
 expect "Markdown in a crate" true "crates/mcp/README.md"
 expect "vendored Markdown" true "vendor/gpui_renderer_metal/README.md"
-expect "a workflow" true ".github/workflows/ci.yml"
+expect "the CI workflow" true ".github/workflows/ci.yml"
+expect "the Linux app" true "apps/linux/src/main.rs"
+expect "the Windows app" true "apps/windows/src/main.rs"
+expect "the toolchain" true "rust-toolchain.toml"
+expect "nextest's settings" true ".config/nextest.toml"
+expect "the lint ratchet" true ".config/lint-ratchet.txt"
 expect "a CI script" true ".github/scripts/ci-paths.sh"
 expect "Cargo.lock" true "Cargo.lock"
 expect "an e2e script" true "tests/e2e/src/bin/robust.rs"
@@ -99,14 +115,35 @@ diff_case "a docs-only diff" macos=false 0 'docs/a.md\nCONTEXT.md\n' 0
 diff_case "a code diff" macos=true 0 'docs/a.md\ncrates/model/src/lib.rs\n' 0
 diff_case "git fails after listing docs" "" fail 'docs/a.md\n' 128
 
+# Every script the macOS and Windows jobs run, and every script or module
+# those use, must run them when it changes.
+jobs="$(awk '/^  [a-z].*:$/ { job = $1 } job == "rust:" || job == "windows:"' "$root/.github/workflows/ci.yml")"
+scripts="$(grep -oE '\.github/scripts/[a-z_-]+\.(sh|py)' <<<"$jobs" | sort -u)"
+[[ "$(wc -l <<<"$scripts")" -ge 3 ]] || { echo "FAIL found too few scripts in the macOS job: $scripts"; failed=1; }
+for path in $scripts; do
+  expect "the macOS job runs $path" true "$path"
+  while IFS= read -r used; do
+    [[ -f "$here/$used" ]] && expect "$path uses $used" true ".github/scripts/$used"
+  done < <({ grep -oE '^(from|import) [a-z_]+' "$root/$path" | sed 's/.* //; s/$/.py/'; grep -oE '[a-z_-]+\.(sh|py)' "$root/$path"; } | sort -u)
+done
+
 # A Rust test that reads a repository file outside its crate joins
 # CARGO_MANIFEST_DIR with ../.., or calls the e2e crate's root(), and names
-# the file in a string. Each such path must run the macOS build. The e2e
-# binaries under tests/e2e/src/bin read repository files only when a
+# the file in a string. Each such path must run the macOS build, except in
+# the crates Linux checks always test. The e2e binaries under tests/e2e/src/bin read repository files only when a
 # script runs, which CI never does.
+# Shipped code that embeds a file from outside its crate, in any crate.
+while IFS= read -r path; do
+  expect "shipped code embeds $path" true "$path"
+done < <(grep -rhoE --include='*.rs' 'include_(str|bytes)!\([^)]*"[^"]*(\.\./)+(skills|docs|\.github|tests/linux-e2e|fuzz)/[^"]+"' "$root/crates" "$root/apps" |
+  sed -E 's/.*(\.\.\/)+//; s/"$//' | sort -u)
+
 seen=0
 while IFS= read -r file; do
   [[ "$file" == "$root"/tests/e2e/src/bin/* ]] && continue
+  [[ "$file" =~ ^"$root"/crates/(model|store|mcp|ui)/ ]] && continue
+  # Its paths are examples it sorts by area; it opens only Rust sources.
+  [[ "$file" == "$root"/tests/e2e/src/select/* ]] && continue
   grep -qE '"\.\./\.\."|root\(\)' "$file" || continue
   while IFS= read -r path; do
     seen=$((seen + 1))
@@ -116,8 +153,8 @@ while IFS= read -r file; do
   done < <(grep -oE '"[A-Za-z0-9_.-]+(/[A-Za-z0-9_.-]+)*"' "$file" | tr -d '"' |
     grep -E '/|\.(md|txt|html|xml|json|toml)$' | grep -vE '^\.\./' | sort -u)
 done < <(grep -rlE --include='*.rs' 'CARGO_MANIFEST_DIR|root\(\)' "$root/crates" "$root/apps/macos" "$root/tests/e2e/src")
-if ((seen < 6)); then
-  echo "FAIL the scan found $seen repository paths in Rust tests; it should see at least 6"
+if ((seen < 1)); then
+  echo "FAIL the scan found no repository path in Rust tests; it should see docs/DEVELOPMENT.md"
   failed=1
 fi
 

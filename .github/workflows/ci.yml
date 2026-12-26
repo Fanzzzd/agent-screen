@@ -172,6 +172,8 @@ jobs:
         run: .github/scripts/test-ci-paths.sh
       - name: Do the rules for rerunning unassigned jobs hold?
         run: .github/scripts/test-rerun-unassigned.sh
+      - name: Do the rules for main's CI runs and caches hold?
+        run: .github/scripts/test-ci-main.sh
 
       # A reminder on main, not a gate: pr-evidence.yml gates pull requests.
       - name: Does the app change come with a changeset?
@@ -242,38 +244,68 @@ jobs:
       - name: Run headless Linux E2E and GPUI lavapipe UI smoke
         run: python3 tests/linux-e2e/run_e2e.py --tier ci --with-ui-smoke
 
-  # Whether a pull request needs the macOS build. A pull request that
-  # changes only documentation, the website or the issue forms skips it
-  # (ci-paths.sh says which paths). Pushes and manual runs always build.
+  # Whether a pull request or a push to main needs the macOS and Windows
+  # jobs: ci-paths.sh says which paths they never read. A push to main
+  # counts everything since the newest commit CI passed on. The release
+  # branch and manual runs always build.
   changes:
     name: Changed paths
     runs-on: ubuntu-latest
     timeout-minutes: 5
+    permissions:
+      contents: read
+      # CI's runs on main.
+      actions: read
     outputs:
       macos: ${{ steps.paths.outputs.macos }}
     steps:
       # A pull request checks out its merge commit: the first parent is the
-      # base, so the diff between them is the pull request's change.
+      # base, so the diff between them is the pull request's change. A push
+      # needs main's history, without its files.
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-          fetch-depth: 2
+          fetch-depth: ${{ github.event_name == 'pull_request' && 2 || 0 }}
+          filter: blob:none
           sparse-checkout: .github/scripts
       - id: paths
         name: Does the change need the macOS build?
         env:
           EVENT: ${{ github.event_name }}
+          GH_TOKEN: ${{ github.token }}
         run: |
           set -euo pipefail
-          if [[ "$EVENT" != pull_request ]]; then
-            echo "A $EVENT run always builds on macOS."
-            echo macos=true >> "$GITHUB_OUTPUT"
-            exit 0
-          fi
           # Write only a whole answer: a failed diff leaves no output, and
           # the build runs.
-          decision="$(.github/scripts/ci-paths.sh HEAD^1 HEAD)"
+          if [[ "$EVENT" == pull_request ]]; then
+            decision="$(.github/scripts/ci-paths.sh HEAD^1 HEAD)"
+          elif [[ "$EVENT" == push && "$GITHUB_REF" == refs/heads/main ]]; then
+            decision="$(.github/scripts/ci-main-paths.sh "$GITHUB_SHA")"
+          else
+            echo "A $EVENT run on $GITHUB_REF always builds on macOS."
+            decision=macos=true
+          fi
           echo "$decision" >> "$GITHUB_OUTPUT"
+
+  # An older run on main that no Mac took yet gives up its place: this
+  # push's run tests its changes too. Not part of `CI passed`.
+  supersede:
+    name: Cancel superseded runs
+    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Cancel older runs that still wait for a Mac
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/cancel-superseded.sh "$GITHUB_RUN_ID"
 
   # The shared crates build and test on Windows so cross-platform regressions
   # fail in CI before the Windows app lands.
@@ -360,7 +392,7 @@ jobs:
             [[ "$toolchain" == "$pinned" ]] || rustup toolchain uninstall "$toolchain"
           done
       # Only main saves: the repository's 10 GB of cache held pull request
-      # caches that pushed main's out. release.yml restores this one too.
+      # caches that pushed main's out. The prune job deletes main's old ones.
       - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3  # zizmor: ignore[cache-poisoning] only main saves; pull requests and the release branch only restore
         with:
           shared-key: rust
@@ -374,8 +406,22 @@ jobs:
       # only fall (.config/lint-ratchet.txt).
       - name: Do ratcheted lints stay within their budgets?
         run: .github/scripts/check-lint-ratchet.py
-      - run: cargo nextest run --profile ci --workspace --locked
-      - run: cargo test --doc --workspace --locked
+      # The model, ui, linux and windows crates have no macOS code: Linux
+      # checks and Windows shared crates run their tests on every push that
+      # changes them, and clippy above compiles them here. A nightly runs
+      # them on macOS too (nightly.yml, Check), and so does the release
+      # branch, below. test-ci-main.sh fails when one gains macOS code.
+      - name: Do the tests pass?
+        if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        run: >-
+          cargo nextest run --profile ci --workspace --locked
+          --exclude agent-screen-model --exclude agent-screen-ui
+          --exclude agent-screen-linux --exclude agent-screen-windows
+      - name: Do all tests pass on macOS?
+        if: github.event_name != 'pull_request' && github.ref != 'refs/heads/main'
+        run: |
+          cargo nextest run --profile ci --workspace --locked
+          cargo test --doc --workspace --locked
       # Debug-only code (`cfg(debug_assertions)`) must stay out of release
       # builds; #455 broke the release build and only the push run caught it.
       - name: Does the app compile without debug assertions?
@@ -402,14 +448,15 @@ jobs:
           fi
       # The app says it needs macOS 15. It builds only with the macOS 26
       # SDK, so build the release binary here and start it on 15 below, as
-      # release.sh builds it. Pushes only: a pull request's merge runs it.
+      # release.sh builds it. The release branch and manual runs only: every
+      # nightly does the same for main before it publishes (nightly.yml).
       - name: Build the release binary
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/release'
         run: cargo build --release --locked -p agent-screen -p agent-screen-colorsync
       - name: Does the binary need the macOS that Info.plist and starts-on-macos-15 name?
-        if: github.event_name != 'pull_request'
+        if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/release'
         run: .github/scripts/check-deployment-target.sh target/release/AgentScreen target/release/agent-screen-colorsync
-      - if: github.event_name != 'pull_request'
+      - if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/release'
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
           name: agent-screen-binary
@@ -417,11 +464,11 @@ jobs:
           if-no-files-found: error
           retention-days: 7
 
-  # A symbol macOS 15 lacks fails at load. Pushes to main and release run
-  # it, so it still gates the release pull request.
+  # A symbol macOS 15 lacks fails at load. The release branch runs it, and
+  # nightly.yml has the same job, which gates every nightly.
   starts-on-macos-15:
     needs: rust
-    if: github.event_name != 'pull_request'
+    if: github.event_name == 'workflow_dispatch' || github.ref == 'refs/heads/release'
     runs-on: macos-15
     timeout-minutes: 10
     steps:
@@ -431,6 +478,27 @@ jobs:
       - run: |
           chmod +x AgentScreen
           ./AgentScreen --version
+
+  # Each Cargo.lock saves 5 GB of caches on main, so two of them pass
+  # GitHub's 10 GB. Not part of `CI passed`.
+  prune:
+    name: Prune old caches
+    needs: [linux, windows, rust]
+    if: ${{ !cancelled() && github.event_name == 'push' && github.ref == 'refs/heads/main' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      actions: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          sparse-checkout: .github/scripts
+      - name: Delete caches nothing restores any more
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: .github/scripts/prune-caches.sh
 
   # The release pull request's push runs: its code ran as a nightly for 2
   # hours first (ADR 0012, Promotion). prepare-release.yml builds the
