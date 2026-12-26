@@ -4,8 +4,8 @@
 //! then stayed the active app while the user typed into it. While the
 //! launch runs and `launch_front::TAIL` after, each activation of its app
 //! that neither the user nor Agent Screen asked for gives the front back
-//! to the app before it, with that app's focused window key, as the front
-//! hold's give-back does: `NSRunningApplication.activate` from a
+//! to the app before it, with that app's focused window key. The app is
+//! asked through Accessibility: `NSRunningApplication.activate` from a
 //! background app is only a request on macOS 14 and later, and macOS may
 //! ignore it. A system panel such as autofill's, which an agent's click
 //! or focus into a background app's text field brings up, gets the same
@@ -639,9 +639,9 @@ fn decide(pid: i32, previous: Option<i32>, since: Instant) -> Option<i32> {
 
 /// Give the front back from `pid` to `to`, with `to`'s focused window key,
 /// unless the user brings `pid` forward or another app comes to the front
-/// meanwhile, and say whether `to` is in front. WindowServer's front
-/// process first (`input::give_front`), as the front hold's give-back
-/// does; after `ACTIVATE_AFTER` without it, `NSRunningApplication` too.
+/// meanwhile, and say whether `to` is in front. The app is asked first
+/// (`app::ask_front_if`); after `ACTIVATE_AFTER` without it,
+/// `NSRunningApplication` too.
 /// Once `to` is in front, its window is made key as a click would make it.
 /// Blocking, up to `GIVE_BACK`.
 pub(crate) fn give_back(pid: i32, to: i32, since: Instant) -> bool {
@@ -650,13 +650,23 @@ pub(crate) fn give_back(pid: i32, to: i32, since: Instant) -> bool {
 
 fn give_back_for(pid: i32, to: i32, since: Instant, generation: ArmGen) -> bool {
     let asked = Instant::now();
-    let stop = || {
+    let stop = move || {
         super::catch::user_brought_forward(pid, since)
             || activation_hold::user_switched(pid, generation)
     };
     let window = super::ax::focused_window_id(to);
-    let sent = window.is_some_and(|w| {
-        super::input::give_front_if(to, w, || !stop() && super::input::server_front() == pid)
+    // On its own thread: the write can wait on the app's turn or its answer
+    // for longer than the give-back may take. Nothing is sent once this
+    // give-back returned, which drops `giving`.
+    let giving = Arc::new(());
+    let given = Arc::downgrade(&giving);
+    std::thread::spawn(move || {
+        super::app::ask_front_if(to, || {
+            asked.elapsed() < ACTIVATE_AFTER
+                && !stop()
+                && super::input::server_front() == pid
+                && given.strong_count() > 0
+        })
     });
     let mut activated = false;
     loop {
@@ -695,11 +705,11 @@ fn give_back_for(pid: i32, to: i32, since: Instant, generation: ArmGen) -> bool 
         }
         if asked.elapsed() >= GIVE_BACK {
             tracing::warn!(
-                "launch: pid {to} didn't come back to the front from pid {pid} (window {window:?}, asked: {sent})"
+                "launch: pid {to} didn't come back to the front from pid {pid} (window {window:?})"
             );
             return false;
         }
-        if !activated && (!sent || asked.elapsed() >= ACTIVATE_AFTER) {
+        if !activated && asked.elapsed() >= ACTIVATE_AFTER {
             activated = true;
             super::app::activate_if(to, || !stop() && super::input::server_front() == pid);
         }
