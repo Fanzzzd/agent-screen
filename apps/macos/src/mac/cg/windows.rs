@@ -375,12 +375,23 @@ pub(crate) fn windows_of(pid: i32) -> Vec<WindowInfo> {
     window_list_where(CGWindowListOption::OptionAll, 0, |p, _, _| p == pid)
 }
 
-/// Whether `pid` currently has any normal layer-0 window larger than 40×40 points
-/// in WindowServer (hidden or on screen).
-pub(crate) fn has_normal_window(pid: i32) -> bool {
+/// The ID, layer and frame of every window of `pid`, hidden or on screen.
+pub(crate) fn frames_of(pid: i32) -> Vec<(u32, i64, Rect)> {
     windows_of(pid)
         .into_iter()
-        .any(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
+        .map(|w| (w.target.window_id, w.layer, w.bounds))
+        .collect()
+}
+
+/// Whether `windows` holds a normal layer-0 window larger than 40×40 points,
+/// apart from the hidden 500×500 one `AppKit` keeps for every app in the
+/// bottom left corner of the main display.
+pub(crate) fn any_normal_window(windows: &[(u32, i64, Rect)]) -> bool {
+    let main = super::display_bounds(super::main_display());
+    let placeholder = Rect::new(main.x, main.y + main.height - 500.0, 500.0, 500.0);
+    windows.iter().any(|&(_, layer, frame)| {
+        layer == 0 && frame.width > 40.0 && frame.height > 40.0 && frame != placeholder
+    })
 }
 
 /// Pure check that every moved Accessibility window id appears in WindowServer

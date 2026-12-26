@@ -205,6 +205,7 @@ if args[1] == "portal" || args[1] == "viewer" {
   }
   func checkWindowEdges(_ window: CGWindowID) throws {
     var reached = Set<Int>()
+    var grab: [String] = []
     func sample() throws {
       guard let row = (CGWindowListCopyWindowInfo(.optionIncludingWindow, window) as? [[String: Any]])?.first,
             let bounds = row[kCGWindowBounds as String] as? NSDictionary,
@@ -214,8 +215,21 @@ if args[1] == "portal" || args[1] == "viewer" {
       let distances = [frame.minX - display.minX, frame.minY - display.minY,
                        display.maxX - frame.maxX, display.maxY - frame.maxY]
       for (side, distance) in distances.enumerated() {
-        if distance < 0 { throw Miss(description: "window escaped at side \(side): \(frame)") }
+        if distance < 0 {
+          throw Miss(description: "window escaped at side \(side): \(frame), grab \(grab.suffix(40))")
+        }
         if distance <= (side == 1 ? 55.0 : 2.0) { reached.insert(side) }
+      }
+      let p = live()
+      let offset = "\(Int((frame.minX - p.x).rounded())),\(Int((frame.minY - p.y).rounded()))"
+      if grab.last?.hasPrefix(offset) != true { grab.append("\(offset)@\(Int(distances[0]))") }
+    }
+    // A window held a few points from an edge sticks to it.
+    func linger(_ x: Double) throws {
+      for _ in 1...14 {
+        try relative(x * image.width / display.width, 0, held: true)
+        usleep(60000)
+        try sample()
       }
     }
     for (x, y) in [(-1.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
@@ -225,7 +239,15 @@ if args[1] == "portal" || args[1] == "viewer" {
       }
       usleep(90000)
       try sample()
+      if x < 0 && y < 0 {
+        try linger(1)
+        try linger(-1)
+        try linger(1)
+        for _ in 1...4 { try relative(-image.width / display.width, 0, held: true) }
+        usleep(60000)
+      }
     }
+    print("grab \(grab)")
     if reached.count != 4 { throw Miss(description: "did not reach every edge: \(reached)") }
   }
   func runPortal() throws {

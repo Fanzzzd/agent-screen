@@ -179,7 +179,7 @@ pub(super) async fn launch_now(
     // here on, and the exact-window claim still gates moving any window. Only
     // an explicit OmniWM refusal aborts the launch; transient unavailability
     // logs and falls through so provider disappearance does not break launches.
-    let _window_owner = match reservation_decision(
+    let window_owner = match reservation_decision(
         reserve_launch_windows(pid, windowless, cx).await,
         name,
         hide,
@@ -238,6 +238,7 @@ pub(super) async fn launch_now(
                     display: s.catcher.id,
                     before: s.before.clone(),
                     only_windows: None,
+                    reserved: window_owner.is_some(),
                     tabs: s.catcher.tabs.clone(),
                     attempts: super::first_window::PLACEMENT_ATTEMPTS,
                     budget: super::first_window::PLACEMENT_BUDGET,
@@ -285,7 +286,6 @@ pub(super) async fn launch_now(
             requested_at,
             user_window,
             windowless,
-            process_origin,
             single_instance_risk,
             pid,
             launched_at,

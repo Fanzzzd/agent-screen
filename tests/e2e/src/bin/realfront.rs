@@ -238,6 +238,19 @@ fn test(
         while front_pid() != Some(front) && started.elapsed() < Duration::from_secs(3) {
             sleep_ms(100);
         }
+        if front == pid {
+            // The round before left the agent's window key: the user clicks
+            // theirs.
+            sh_lenient(
+                "/usr/bin/osascript",
+                &[
+                    "-e",
+                    &format!(
+                        "tell application \"System Events\" to set value of attribute \"AXMain\" of window \"pair user\" of (first process whose unix id is {pid}) to true"
+                    ),
+                ],
+            );
+        }
         sleep_ms(800);
         if front_pid() != Some(front) {
             bail!(

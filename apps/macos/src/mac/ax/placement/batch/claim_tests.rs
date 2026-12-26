@@ -57,6 +57,7 @@ fn released_claim_until_move_ends_blocks_batch_submission_and_resize() {
         MoveAllOutcome {
             moved: vec![2],
             failed: 1,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: false,
@@ -98,6 +99,7 @@ fn released_claim_until_move_ends_blocks_batch_submission_and_resize() {
         MoveAllOutcome {
             moved: vec![2],
             failed: 1,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: false,
@@ -136,6 +138,7 @@ fn released_claim_until_move_ends_blocks_batch_submission_and_resize() {
         MoveAllOutcome {
             moved: vec![2],
             failed: 1,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: false,
@@ -192,6 +195,7 @@ fn same_display_release_and_reclaim_rejects_stale_serial_fallback() {
         MoveAllOutcome {
             moved: vec![2],
             failed: 1,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: false,
@@ -239,6 +243,7 @@ fn same_display_release_and_reclaim_rejects_stale_serial_fallback() {
         MoveAllOutcome {
             moved: vec![2],
             failed: 1,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: false,
@@ -281,6 +286,7 @@ fn same_display_release_and_reclaim_rejects_stale_resize() {
         MoveAllOutcome {
             moved: vec![2],
             failed: 1,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: false,
@@ -326,6 +332,7 @@ fn partial_claim_failure_returns_terminal_done_instead_of_fallback() {
         ClaimedBatch::Done(MoveAllOutcome {
             moved: vec![],
             failed: 2,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: false,
@@ -354,6 +361,7 @@ fn partial_claim_failure_returns_terminal_done_instead_of_fallback() {
         ClaimedBatch::Done(MoveAllOutcome {
             moved: vec![],
             failed: 2,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: false,
@@ -386,6 +394,7 @@ fn partial_claim_failure_returns_terminal_done_instead_of_fallback() {
         ClaimedBatch::Done(MoveAllOutcome {
             moved: vec![],
             failed: 2,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: false,
@@ -405,6 +414,7 @@ fn partial_claim_failure_returns_terminal_done_instead_of_fallback() {
         ClaimedBatch::Done(MoveAllOutcome {
             moved: vec![],
             failed: 2,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: false,
@@ -490,6 +500,7 @@ fn same_display_reclaim_during_confirmation_returns_terminal_done_without_writes
         BatchResult::Done(MoveAllOutcome {
             moved: vec![],
             failed: 2,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: false,

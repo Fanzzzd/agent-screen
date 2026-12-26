@@ -234,7 +234,11 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
     activity(json!({ "idleMs": 9000 }))?;
     control.call("debugShow", json!({ "surface": "autonomy-auto" }))?;
     sleep_ms(800);
-    ensure!(at_rest(control), "setup: the hands don't read At Rest");
+    ensure!(
+        at_rest(control),
+        "setup: the hands don't read At Rest: {}",
+        control.call("debugAutonomy", json!({}))?["tracker"]["hands"]["busy"]
+    );
     let stop = AtomicBool::new(false);
     let (reply, (glow, opened)) = std::thread::scope(|scope| {
         let watcher = scope.spawn(|| watch_glow(&stop));
@@ -287,8 +291,14 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         json!({ "sessionKey": KEY, "displayId": id, "x": middle.0, "y": middle.1,
                 "button": "left", "count": 1, "realInput": true }),
     )?;
-    sleep_ms(1200);
-    let queue = status()?;
+    let mut queue = status()?;
+    for _ in 0..50 {
+        if queued(&queue)["waitingOn"] == "userActive" {
+            break;
+        }
+        sleep_ms(100);
+        queue = status()?;
+    }
     let request = queued(&queue);
     check(
         "with the hands busy the request waits for them, with no grant",

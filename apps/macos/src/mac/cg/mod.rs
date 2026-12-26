@@ -10,7 +10,7 @@ pub(crate) use windows::is_remote_view_service;
 #[cfg(test)]
 pub(super) use windows::{ALL_BUT_DESKTOP, remote_panels_in, window_bounds_using, windows_listed};
 pub(crate) use windows::{
-    WindowInfo, all_ids, all_windows, all_windows_in_frames, has_normal_window, listed,
+    WindowInfo, all_ids, all_windows, all_windows_in_frames, any_normal_window, frames_of, listed,
     listed_for_pid, on_screen_frames, on_screen_frames_with_desktop, on_screen_hit_candidates,
     on_screen_hit_listed, on_screen_ids, on_screen_ids_ordered, on_screen_ids_where,
     on_screen_listed, on_screen_where, on_screen_window_frame, on_screen_windows, own_ui_at,

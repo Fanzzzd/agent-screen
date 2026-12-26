@@ -243,7 +243,10 @@ fn route_event(
         rt = PORTAL.lock();
     }
     if (matches!(kind, PortalEventKind::Down(_))
-        || (kind == PortalEventKind::Scroll && rt.last_occluder_refresh.is_none()))
+        || (kind == PortalEventKind::Scroll
+            && rt
+                .last_occluder_refresh
+                .is_none_or(|t| t.elapsed() >= OCCLUDER_REFRESH)))
         && !rt.model.has_buttons_held()
         && let (Some(window), Some(at)) = (rt.model.active_window(), rt.model.surrogate())
     {
@@ -255,6 +258,9 @@ fn route_event(
         rt = PORTAL.lock();
         if rt.visit != visit || rt.model.surrogate() != Some(at) {
             return Some(true);
+        }
+        if kind == PortalEventKind::Scroll && rt.last_occluder_refresh.take().is_some() {
+            spawn_occluder_refresh(visit, window, at, None);
         }
     }
     if let Some((exited, swallow)) = recover_retry_on_hid_locked(&mut rt, cg, event.raw) {

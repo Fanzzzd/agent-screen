@@ -298,12 +298,11 @@ impl Rig<'_> {
             "inputQueue",
             json!({ "sessionKey": KEY, "displayId": self.id, "action": "done" }),
         )?;
-        Ok(())
+        yolo(self.control, holder)
     }
 
-    fn check_secure_input(&self, holder: &Holder) -> Result<()> {
+    fn check_secure_input(&self) -> Result<()> {
         // Secure Input: nothing goes out.
-        yolo(self.control, holder)?;
         self.control
             .call("debugActivity", json!({ "idleMs": 0, "secureInput": true }))?;
         let call = self.control.begin(
@@ -379,7 +378,7 @@ fn test(control: &Control, id: &Value, pid: &mut Option<i64>) -> Result<()> {
     rig.check_hold_timing()?;
     rig.check_loan_drag(&holder)?;
     rig.check_stop_chord(&holder)?;
-    rig.check_secure_input(&holder)?;
+    rig.check_secure_input()?;
     drop(holder);
     Ok(())
 }

@@ -45,6 +45,7 @@ fn single_window_never_submits_or_verifies() {
         MoveAllOutcome {
             moved: vec![],
             failed: 1,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: false,
@@ -181,6 +182,7 @@ fn one_submission_for_three_origins_retries_only_unconfirmed_windows() {
             MoveAllOutcome {
                 moved: vec![],
                 failed: 3,
+                unmade: 0,
                 undescribed: 0,
                 unapproved: 0,
                 cancelled: false,
@@ -195,6 +197,7 @@ fn one_submission_for_three_origins_retries_only_unconfirmed_windows() {
             MoveAllOutcome {
                 moved: vec![1, 2, 3],
                 failed: 0,
+                unmade: 0,
                 undescribed: 0,
                 unapproved: 0,
                 cancelled: false,
@@ -211,6 +214,7 @@ fn one_submission_for_three_origins_retries_only_unconfirmed_windows() {
             MoveAllOutcome {
                 moved: vec![1],
                 failed: 2,
+                unmade: 0,
                 undescribed: 0,
                 unapproved: 0,
                 cancelled: false,
@@ -225,6 +229,7 @@ fn one_submission_for_three_origins_retries_only_unconfirmed_windows() {
             MoveAllOutcome {
                 moved: vec![],
                 failed: 3,
+                unmade: 0,
                 undescribed: 0,
                 unapproved: 0,
                 cancelled: false,
@@ -285,6 +290,7 @@ fn cancellation_stops_immediately_while_internal_guard_failure_retries() {
         MoveAllOutcome {
             moved: vec![2, 3],
             failed: 1,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: false,
@@ -319,6 +325,7 @@ fn cancellation_stops_immediately_while_internal_guard_failure_retries() {
         MoveAllOutcome {
             moved: vec![1],
             failed: 0,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: true,
@@ -368,6 +375,7 @@ fn cancellation_between_ownership_checks_and_commit_discards_transaction() {
         MoveAllOutcome {
             moved: vec![],
             failed: 0,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: true,
@@ -417,6 +425,7 @@ fn claim_not_applied_stops_when_confirm_deadline_elapsed() {
         MoveAllOutcome {
             moved: vec![],
             failed: 1,
+            unmade: 0,
             undescribed: 0,
             unapproved: 0,
             cancelled: false,

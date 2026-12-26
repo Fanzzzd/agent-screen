@@ -30,6 +30,9 @@ pub(crate) struct LaunchAuth {
     /// Monotonic deadline relative to `started_at` in ms (`0` = none yet).
     deadline_ms: AtomicU64,
     expected_process: Mutex<Option<ProcessIdentity>>,
+    /// Whether the log says why the launch may move no window: the guard is
+    /// asked every few milliseconds.
+    refusal_logged: AtomicBool,
 }
 
 impl LaunchAuth {
@@ -40,6 +43,7 @@ impl LaunchAuth {
             revoked: AtomicBool::new(false),
             deadline_ms: AtomicU64::new(0),
             expected_process: Mutex::new(None),
+            refusal_logged: AtomicBool::new(false),
         }
     }
 
@@ -93,14 +97,43 @@ impl LaunchAuth {
         user_acted: bool,
         read_live: impl FnOnce(i32) -> Option<ProcessIdentity>,
     ) -> bool {
-        if !self.is_valid() || agent_stopped || user_acted {
-            return false;
+        let refusal = self.refusal(agent_stopped, user_acted, read_live);
+        if let Err(why) = &refusal
+            && !self.refusal_logged.swap(true, Ordering::Relaxed)
+        {
+            tracing::info!("launch: may move no window now: {why}");
         }
-        let Some(pid) = self.expected_process.lock().as_ref().map(|p| p.pid) else {
-            return false;
+        refusal.is_ok()
+    }
+
+    fn refusal(
+        &self,
+        agent_stopped: bool,
+        user_acted: bool,
+        read_live: impl FnOnce(i32) -> Option<ProcessIdentity>,
+    ) -> Result<(), String> {
+        let valid = || {
+            self.is_valid()
+                .then_some(())
+                .ok_or("it was revoked, its display ended or its time is over")
         };
-        let live = read_live(pid);
-        self.matches_live_process(live.as_ref()) && self.is_valid()
+        valid()?;
+        if agent_stopped {
+            return Err("the display's agent is stopped".into());
+        }
+        if user_acted {
+            return Err("the user acted in the app".into());
+        }
+        let expected = self.expected_process.lock().clone();
+        let Some(expected) = expected else {
+            return Err("its process isn't known".into());
+        };
+        let live = read_live(expected.pid);
+        if !self.matches_live_process(live.as_ref()) {
+            return Err(format!("it started {expected:?}, now {live:?}"));
+        }
+        valid()?;
+        Ok(())
     }
 
     /// Build a thread-safe [`crate::mac::catch::MoveGuard`] that checks launch
