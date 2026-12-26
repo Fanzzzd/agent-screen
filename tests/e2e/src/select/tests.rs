@@ -168,7 +168,10 @@ fn a_model_change_runs_its_area() {
         .collect();
     assert_eq!(names(&picked.scripts), displays);
     assert!(displays.contains(&"arrangement") && displays.contains(&"parksafe"));
-    assert_eq!(names(&picked.by_hand), ["changecost", "timing"]);
+    assert_eq!(
+        names(&picked.by_hand),
+        ["changecost", "monitorbounce", "timing"]
+    );
 }
 
 #[test]

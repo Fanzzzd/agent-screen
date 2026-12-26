@@ -449,7 +449,7 @@ unsafe extern "C" {
 }
 
 /// A modifier key is held.
-fn modifier_held() -> bool {
+pub(super) fn modifier_held() -> bool {
     use agent_screen_model::autonomy::{FLAG_COMMAND, FLAG_CONTROL, FLAG_OPTION, FLAG_SHIFT};
     // kCGEventSourceStateHIDSystemState.
     // SAFETY: `CGEventSourceFlagsState` takes a state ID by value and returns the current modifier flags; it has no pointer arguments.

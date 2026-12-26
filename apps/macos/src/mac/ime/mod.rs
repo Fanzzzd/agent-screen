@@ -17,7 +17,7 @@ mod idle;
 pub(crate) mod source;
 pub(crate) use borrow::{Cancel, may_borrow, type_keys};
 pub(crate) use handback::return_front_unless;
-pub(in crate::mac) use idle::{commit_posted, prepare_post_idle};
+pub(in crate::mac) use idle::{commit_posted, hid_count, prepare_post_idle};
 pub(crate) use idle::{note_posted, tidy_user_idle, user_idle};
 pub(crate) use source::{current_kind, input_method_bundle, secure_input};
 

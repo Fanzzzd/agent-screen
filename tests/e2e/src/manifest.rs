@@ -339,6 +339,9 @@ pub const SCRIPTS: &[Script] = &[
     script("menuclosed", &[Elements, Browser], Full, Agent, 1),
     script("menupress", &[Elements, InputQueue], Full, Real, 1).hands_off(),
     script("mirrorsafe", &[Displays], Full, Agent, 1),
+    script("monitorbounce", &[Displays, Windows], Full, Agent, 1)
+        .hands_off()
+        .manual("it attaches a monitor beside the main screen: run it in a VM"),
     script("nativeclick", &[ViewerInput], Full, Real, 1).hands_off(),
     script("oneclick", &[ViewerInput], Core, Real, 1).hands_off(),
     script("openpanel", &[AgentInput, Elements], Full, Agent, 1).hands_off(),

@@ -64,7 +64,12 @@ fn raw_hid_idle() -> f64 {
 /// and tablet types. Agent Screen never posts these types, so any change is
 /// genuine user input even 1 ms after an Agent Screen post.
 pub(super) fn untapped_hid_counter() -> u64 {
-    UNTAPPED_HID_TYPES.iter().fold(0u64, |acc, &kind| {
+    hid_count(&UNTAPPED_HID_TYPES)
+}
+
+/// How many events of `kinds` the hardware sent, wrapping.
+pub(in crate::mac) fn hid_count(kinds: &[u32]) -> u64 {
+    kinds.iter().fold(0u64, |acc, &kind| {
         // SAFETY: plain enum and integer arguments; the call only reads the HID system's event counter for `kind`.
         let count =
             unsafe { CGEventSourceCounterForEventType(CGEventSourceStateID::HIDSystemState, kind) };
