@@ -414,7 +414,7 @@ AGENTSCREEN_INSTANCE=e2e cargo e2e firstclick  # a page opened in a running Chro
 AGENTSCREEN_INSTANCE=e2e cargo e2e webdrag     # drags in web pages go through the DevTools pipe launch_app gives Chromium apps: the Electron harness's splitter, which follows pointermove only while buttons holds the left button, and an HTML5 drop; the same harness started with open sets its range input through accessibility, and declines a queued drag or press as Not Now does, with nothing sent; Chrome on a throwaway profile (left out while Chrome runs); the session's left button never reads down; needs target/e2e/Electron.app; 1 display
 
 # screenshots: the agent's screenshots
-AGENTSCREEN_INSTANCE=e2e cargo e2e agentshots     # a screenshot is the whole display scaled down; a zoom over all of it works
+AGENTSCREEN_INSTANCE=e2e cargo e2e agentshots     # a screenshot is the whole display scaled down; a zoom over all of it works, and one where no window is answers without waiting
 AGENTSCREEN_INSTANCE=e2e cargo e2e barleak        # screenshots right after the Electron harness quits never show your menu bar's status items; needs target/e2e/Electron.app; 1 display
 
 # phones: connected Phone Screens through use_display, their tiles, Viewer and Takeover

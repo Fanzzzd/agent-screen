@@ -1,10 +1,12 @@
 //! Screenshots agents get: a display wider than the image budget comes back
 //! scaled down whole, not cropped (issue #13), and a zoom over the whole
-//! screenshot, at its reported size, shows the same picture.
+//! screenshot, at its reported size, shows the same picture. A zoom where no
+//! window is answers without waiting.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e agentshots
 
 use std::process::ExitCode;
+use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
     Control, check, e2e_main, json, probe, quit_app, run, running, skip, sleep_ms, start_test_app,
@@ -71,6 +73,16 @@ fn test() -> Result<()> {
         "the screenshot is the whole display scaled down, as the zoom shows it",
         difference < SAME,
         format!("{width}×{height}, mean difference {difference}"),
+    );
+    let corner = json!({ "displayId": id, "region": [0, 0, 120, 60] });
+    control.call("screenshot", corner.clone())?;
+    let started = Instant::now();
+    control.call("screenshot", corner)?;
+    let took = started.elapsed();
+    check(
+        "a zoom where no window is answers without waiting",
+        took < Duration::from_millis(1000),
+        format!("{} ms", took.as_millis()),
     );
     Ok(())
 }
