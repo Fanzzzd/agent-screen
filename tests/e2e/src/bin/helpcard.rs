@@ -9,9 +9,9 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, McpClient, capture, card_of, card_window_of, check, check_card_drawn,
-    debug_pid, e2e_eprintln, e2e_println, instance, json, now_ms, run, sleep_ms, start_test_app,
-    windows_of,
+    Control, Frame, McpClient, capture, capture_card, card_of, card_window_of, check,
+    check_card_drawn, debug_pid, e2e_eprintln, e2e_println, instance, json, now_ms, run, sleep_ms,
+    start_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -74,10 +74,7 @@ fn test(control: &Control, client: &McpClient, pid: u32, display_id: u64) -> Res
         "helpcard-window",
         card_window_of(pid, 320.0).as_ref(),
     );
-    if let Some(s) = shown {
-        let file = capture("helpcard", [s.x, s.y, s.width, s.height])?;
-        e2e_println!("     card: {}", file.display());
-    }
+    capture_card("helpcard", "card", shown.as_ref())?;
 
     show("card-later")?;
     sleep_ms(300);

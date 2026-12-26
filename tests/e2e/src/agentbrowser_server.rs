@@ -6,7 +6,7 @@ use std::time::{Duration, Instant};
 
 use anyhow::{Context, Result};
 
-use crate::sleep_ms;
+use crate::{percent_decode, sleep_ms};
 
 pub type Log = Arc<Mutex<Vec<String>>>;
 
@@ -71,7 +71,7 @@ fn answer(mut stream: TcpStream, log: &Log) -> Result<()> {
     let body = match path.split_once('?') {
         Some(("/log", query)) => {
             let event = query.strip_prefix("e=").unwrap_or_default();
-            log.lock().push(decode(event));
+            log.lock().push(percent_decode(event));
             ""
         }
         _ if path.starts_with("/agent") => AGENT_PAGE,
@@ -85,27 +85,6 @@ fn answer(mut stream: TcpStream, log: &Log) -> Result<()> {
     Ok(())
 }
 
-/// Percent-decoding for the page's ASCII events.
-fn decode(s: &str) -> String {
-    let mut out = String::new();
-    let mut chars = s.chars();
-    while let Some(c) = chars.next() {
-        match c {
-            '%' => {
-                let hex: String = chars.by_ref().take(2).collect();
-                out.push(u8::from_str_radix(&hex, 16).map_or('?', char::from));
-            }
-            '+' => out.push(' '),
-            c => out.push(c),
-        }
-    }
-    out
-}
-
-pub(crate) fn mark(log: &Log) -> usize {
-    log.lock().len()
-}
-
 pub(crate) fn seen_within(log: &Log, from: usize, event: &str, ms: u64) -> bool {
     let started = Instant::now();
     while started.elapsed() < Duration::from_millis(ms) {
@@ -115,8 +94,4 @@ pub(crate) fn seen_within(log: &Log, from: usize, event: &str, ms: u64) -> bool 
         sleep_ms(100);
     }
     false
-}
-
-pub(crate) fn since(log: &Log, from: usize) -> Vec<String> {
-    log.lock().iter().skip(from).cloned().collect()
 }

@@ -40,10 +40,10 @@ use std::io::{Read, Write};
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, ToolResult, allow_on_your_screen, check, command, cut, e2e_main,
+    Control, Frame, McpClient, ToolResult, allow_on_your_screen, check, command, cut, e2e_main,
     e2e_println, env_is, hid, json, kill_ours, osa, our_binary, pid_of, probe, quit_app, run,
     running, skip, sleep_ms, start_test_app, stop_test_app, system_alert_in_front,
-    wait_for_unlocked, web_session_app,
+    wait_for_unlocked, web_session_app, windows_of as windows,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -127,43 +127,13 @@ n"#
     .unwrap_or(0)
 }
 
-/// A window as `probe windows` lists it.
-#[derive(Clone, Copy, Debug)]
-struct Frame {
-    id: u64,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-impl Frame {
-    fn mid(&self) -> (f64, f64) {
-        (self.x + self.width / 2.0, self.y + self.height / 2.0)
-    }
-
-    fn within(&self, area: &[f64]) -> bool {
-        let (x, y) = self.mid();
-        x >= area[0] && x < area[0] + area[2] && y >= area[1] && y < area[1] + area[3]
-    }
-}
-
-fn windows(pid: u32) -> Vec<Frame> {
-    probe(&["windows", &pid.to_string()])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .map(|w| {
-            let n = |k: &str| w[k].as_f64().unwrap_or(0.0);
-            Frame {
-                id: w["id"].as_u64().unwrap_or(0),
-                x: n("x"),
-                y: n("y"),
-                width: n("width"),
-                height: n("height"),
-            }
-        })
-        .collect()
+/// Whether the middle of `window` is in `area`.
+fn within(window: &Frame, area: &[f64]) -> bool {
+    let (x, y) = (
+        window.x + window.width / 2.0,
+        window.y + window.height / 2.0,
+    );
+    x >= area[0] && x < area[0] + area[2] && y >= area[1] && y < area[1] + area[3]
 }
 
 fn numbers(text: &str) -> Vec<f64> {
@@ -219,7 +189,7 @@ impl Run {
     fn home_within(&self, ms: u64) -> Option<Frame> {
         for _ in 0..ms / 100 {
             sleep_ms(100);
-            if let Some(w) = self.consent().filter(|w| w.within(&self.main)) {
+            if let Some(w) = self.consent().filter(|w| within(w, &self.main)) {
                 return Some(w);
             }
         }
@@ -310,7 +280,7 @@ fn sent_home(run: &Run) -> Result<()> {
     sleep_ms(100);
     check(
         "the test put the consent on the agent display",
-        put && run.consent().is_some_and(|w| w.within(&run.display)),
+        put && run.consent().is_some_and(|w| within(&w, &run.display)),
         format!("{:?}", run.consent()),
     );
     let home = run.home_within(2000);
@@ -366,7 +336,7 @@ fn agent_click_refused(run: &Run) -> Result<()> {
     );
     check(
         "and the consent is on the main display",
-        run.consent().is_some_and(|w| w.within(&run.main)),
+        run.consent().is_some_and(|w| within(&w, &run.main)),
         format!("{:?}", run.consent()),
     );
     Ok(())
@@ -383,7 +353,7 @@ fn closet(run: &Run) -> Result<()> {
     sleep_ms(100);
     check(
         "the test put the consent on AeroSpace's closet",
-        put && run.consent().is_some_and(|w| w.within(&area)),
+        put && run.consent().is_some_and(|w| within(&w, &area)),
         format!("{:?}", run.consent()),
     );
     check(

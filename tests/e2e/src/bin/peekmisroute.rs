@@ -19,7 +19,7 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, e2e_println, instance, json, run_e2e_app, sh_lenient, sleep_ms, tool,
+    Control, check, display_log_path, e2e_println, json, run_e2e_app, sh_lenient, sleep_ms, tool,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -88,10 +88,7 @@ fn test() -> Result<()> {
     );
     let before = wait_for_picture(&control, id)?;
     let delivered = before["delivered"].as_u64().unwrap_or(0);
-    let log = std::path::PathBuf::from(std::env::var("HOME")?).join(format!(
-        "Library/Logs/Agent Screen/displays-{}.log",
-        instance().unwrap_or_default()
-    ));
+    let log = display_log_path();
     // Only lines from this run count: display ids come back across runs.
     let logged_before = fs_err::read_to_string(&log).unwrap_or_default().len();
     let switched = sh_lenient(tool("mode")?, &[&id.to_string(), "800", "600"]);

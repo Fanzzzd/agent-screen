@@ -1,5 +1,5 @@
 use parking_lot::Mutex;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
@@ -7,12 +7,13 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 
 use crate::{
-    Control, Value, capture, check, cut, instance, json, probe, profile_pids, quit_profile,
-    sh_lenient, sleep_ms, stop_test_app, windows_of,
+    Control, bounds_of as bounds, capture, check, cut, element_center as element, json,
+    mark_log as mark, posted, probe, profile_pids, quit_profile, said_reply as said, sh_lenient,
+    since_events as since, sleep_ms, stop_test_app, windows_of,
 };
 
+use crate::agentbrowser_server::seen_within;
 pub use crate::agentbrowser_server::{Log, serve};
-use crate::agentbrowser_server::{mark, seen_within, since};
 
 const KEY: &str = "agentbrowser";
 const TOKEN: &str = "abq3m";
@@ -49,29 +50,6 @@ pub fn pids(process: &str) -> Vec<u32> {
 
 fn front_pid() -> Option<u32> {
     probe(&["frontpid"]).ok()?.trim().parse().ok()
-}
-
-/// The test instance's profile for the agents' instance (ADR 0022).
-pub fn agents_profile(bundle_id: &str) -> PathBuf {
-    let home = std::env::var("HOME").unwrap_or_default();
-    Path::new(&home)
-        .join("Library/Application Support/Agent Screen")
-        .join(format!(
-            "Browser Profiles ({})",
-            instance().unwrap_or_default()
-        ))
-        .join(bundle_id)
-}
-
-/// A display's global bounds: x, y, width, height.
-fn bounds(id: u64) -> Result<[f64; 4]> {
-    let said = probe(&["bounds", &id.to_string()])?;
-    let v: Vec<f64> = said
-        .split_whitespace()
-        .filter_map(|s| s.parse().ok())
-        .collect();
-    v.try_into()
-        .map_err(|_| anyhow::anyhow!("no bounds in {said:?}"))
 }
 
 /// Watches every new process of the browser, sampling its windows, and
@@ -125,34 +103,6 @@ impl Watcher {
     }
 }
 
-fn element(tree: &str, label: &str) -> Result<(i64, i64)> {
-    let line = tree
-        .lines()
-        .find(|l| l.contains(&format!("\"{label}\"")))
-        .with_context(|| format!("no {label} in the tree:\n{}", cut(tree, 2000)))?;
-    let at = line
-        .split(" at (")
-        .nth(1)
-        .and_then(|rest| rest.split(')').next())
-        .with_context(|| format!("no position in {line}"))?;
-    let (x, y) = at.split_once(',').context("x,y")?;
-    Ok((x.trim().parse()?, y.trim().parse()?))
-}
-
-fn said(reply: &Result<Value>) -> String {
-    match reply {
-        Ok(v) => v.to_string(),
-        Err(e) => format!("error: {e}"),
-    }
-}
-
-/// Posted: the answer names no accessibility route.
-fn posted(reply: &Result<Value>) -> bool {
-    reply
-        .as_ref()
-        .is_ok_and(|v| v.get("route").is_none_or(|r| r != "accessibility"))
-}
-
 /// Where a link from another app goes: `open -g -b` asks LaunchServices,
 /// as a link clicked in another app does, without activating anything.
 /// Only with the stand-in, never your Dia. `n` names the link in the log;
@@ -183,13 +133,13 @@ fn link(b: &Browser, port: u16, log: &Log, n: u32) -> Option<String> {
     None
 }
 
+/// Another front app, from when to when, in ms.
+type Fronts = Arc<Mutex<Vec<(Option<u32>, u128, u128)>>>;
+
 /// The user's front app, sampled every 50 ms through every launch: a new
 /// window of the agents' instance must never make it front, not even for a
 /// moment. Each time another app was front, from when to when, in ms since
 /// the watch began.
-/// Another front app, from when to when, in ms.
-type Fronts = Arc<Mutex<Vec<(Option<u32>, u128, u128)>>>;
-
 struct FrontWatch {
     stop: Arc<AtomicBool>,
     seen: Fronts,

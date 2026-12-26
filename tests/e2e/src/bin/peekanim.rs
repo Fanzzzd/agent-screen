@@ -22,8 +22,8 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, capture, check, cut_stage, debug_pid, e2e_main, e2e_println, json, now_ms,
-    open_stage, out, record_stage, run, sleep_ms, windows_of, with_test_app,
+    Control, Frame, capture, check, cut_stage, debug_pid, e2e_log_text, e2e_main, e2e_println,
+    json, now_ms, open_stage, out, record_stage, run, sleep_ms, windows_of, with_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -35,13 +35,7 @@ fn main() -> ExitCode {
         unsafe { std::env::set_var("E2E_LOG", &log) };
         run(|| {
             // No spares made meanwhile: the display "+" makes is new.
-            with_test_app(
-                &[
-                    ("AGENTSCREEN_LANG", "en"),
-                    ("AGENTSCREEN_IDLE_SECS", "1000000"),
-                ],
-                || test(&log),
-            )
+            with_test_app(&[("AGENTSCREEN_LANG", "en")], || test(&log))
         })
     })
 }
@@ -131,12 +125,8 @@ fn watch_window(pid: u32, id: u64, ms: u128) -> std::thread::JoinHandle<Vec<(u12
 }
 
 fn newest_display() -> Option<u64> {
-    let log = fs_err::read_to_string(
-        std::path::PathBuf::from(std::env::var("HOME").ok()?)
-            .join("Library/Logs/Agent Screen/displays-e2e.log"),
-    )
-    .ok()?;
-    log.lines()
+    e2e_log_text()
+        .lines()
         .rev()
         .find(|l| l.contains(" created display=") || l.contains(" reused display="))?
         .split("display=")

@@ -21,11 +21,12 @@
 //! input.
 
 use std::process::ExitCode;
-use std::time::{Duration, Instant};
+use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, McpClient, check, field_app, instance, json, out, pid_of, probe, run, sh_lenient,
-    sign_step, sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, McpClient, check, field_app, instance, json, kill_tagged, out, pid_of, run,
+    sh_lenient, sign_step, sleep_ms, start_test_app, stop_test_app, window_on_display as on,
+    within_every,
 };
 use anyhow::{Context, Result};
 
@@ -46,52 +47,15 @@ fn main() -> ExitCode {
             .and_then(|()| test(&tag));
         // Field goes before the app quits: a window left on a display the
         // quit removes would show on the user's screen until Field ends.
-        sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "--", &tag]);
-        let pattern = format!("{}-field", tag.trim_start_matches('-'));
-        for _ in 0..30 {
-            if pid_of(&pattern).is_none() {
-                break;
-            }
-            sleep_ms(100);
-        }
+        kill_tagged(&tag, &["field"]);
         stop_test_app();
         result
     })
 }
 
-/// A display's bounds in global points.
-fn bounds_of(display: u64) -> Result<[f64; 4]> {
-    let b: Vec<f64> = probe(&["bounds", &display.to_string()])?
-        .split_whitespace()
-        .filter_map(|v| v.parse().ok())
-        .collect();
-    anyhow::ensure!(b.len() == 4, "no bounds for display {display}");
-    Ok([b[0], b[1], b[2], b[3]])
-}
-
-/// Whether window `window` of `pid` has its center on display `display`.
-fn on(pid: u32, window: u64, display: u64) -> bool {
-    let Ok([x, y, w, h]) = bounds_of(display) else {
-        return false;
-    };
-    windows_of(pid).into_iter().any(|f| {
-        let (cx, cy) = (f.x + f.width / 2.0, f.y + f.height / 2.0);
-        f.id == window && cx >= x && cy >= y && cx < x + w && cy < y + h
-    })
-}
-
 /// Whether `test` turns true within `seconds`.
-fn within(seconds: u64, mut test: impl FnMut() -> bool) -> bool {
-    let until = Instant::now() + Duration::from_secs(seconds);
-    loop {
-        if test() {
-            return true;
-        }
-        if Instant::now() >= until {
-            return false;
-        }
-        sleep_ms(250);
-    }
+fn within(seconds: u64, test: impl FnMut() -> bool) -> bool {
+    within_every(250, seconds, test)
 }
 
 fn test(tag: &str) -> Result<()> {

@@ -19,9 +19,10 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, card_of, check, click_card_button, debug_pid, e2e_eprintln, field_app, hid, instance,
-    json, kill_ours, open_user_stage, our_binary, out, probe, run, sh_lenient, sign_step, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, activate_bundle, card_of, check, click_card_button, debug_pid, e2e_eprintln,
+    field_app, front_bundle_id, hid, instance, json, kill_ours, open_user_stage, our_binary, out,
+    probe, run, sh_lenient, sharedbrowser_cases::rect, sign_step, sleep_ms, start_test_app,
+    stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -30,7 +31,7 @@ fn main() -> ExitCode {
         e2e_eprintln!("set AGENTSCREEN_INSTANCE");
         return ExitCode::FAILURE;
     }
-    let front = front_app();
+    let front = front_bundle_id();
     run(|| {
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let field = field_app()?;
@@ -40,26 +41,10 @@ fn main() -> ExitCode {
         kill_ours(our_binary("Field"));
         stop_test_app();
         if let Some(front) = &front {
-            let _ = sh_lenient(
-                "/usr/bin/osascript",
-                &[
-                    "-e",
-                    &format!("tell application id \"{front}\" to activate"),
-                ],
-            );
+            activate_bundle(front);
         }
         result
     })
-}
-
-/// The bundle id of the app in front, to bring it back afterwards.
-fn front_app() -> Option<String> {
-    let asn = sh_lenient("/usr/bin/lsappinfo", &["front"]);
-    let info = sh_lenient(
-        "/usr/bin/lsappinfo",
-        &["info", "-only", "bundleid", asn.trim()],
-    );
-    info.split('"').nth(3).map(String::from)
 }
 
 /// The pid of the app in front.
@@ -67,11 +52,6 @@ fn front_pid() -> Option<i64> {
     let asn = sh_lenient("/usr/bin/lsappinfo", &["front"]);
     let info = sh_lenient("/usr/bin/lsappinfo", &["info", "-only", "pid", asn.trim()]);
     info.rsplit('=').next()?.trim().parse().ok()
-}
-
-fn rect(v: &serde_json::Value) -> Option<[f64; 4]> {
-    let r: Vec<f64> = (0..4).filter_map(|i| v[i].as_f64()).collect();
-    r.try_into().ok()
 }
 
 fn test(stage: &Control, pid: u32, field_path: &std::path::Path) -> Result<()> {

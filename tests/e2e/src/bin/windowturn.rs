@@ -31,9 +31,9 @@ use std::time::Instant;
 
 use agent_screen_tests::{
     Control, McpClient, ToolResult, Value, allow_on_your_screen, answer_window_soon as answer_soon,
-    check, e2e_only_main, field_app, json, out, pid_of, put_back_autonomy, run, set_autonomy_file,
-    sh_lenient, sign_step, sleep_ms, start_test_app, stop_test_app, tool_app_as,
-    window_on_display as on, within,
+    check, e2e_only_main, field_app, json, kill_tagged, out, pid_of, put_back_autonomy, run,
+    set_autonomy_file, sh_lenient, sign_step, sleep_ms, start_test_app, stop_test_app, tool_app_as,
+    turn_settled as settled, turns_in, window_on_display as on, within,
 };
 use anyhow::{Context, Result};
 
@@ -52,16 +52,7 @@ fn main() -> ExitCode {
                 .and_then(|()| test(&tag));
             // Field goes before the app quits: a window left on a display the
             // quit removes would show on the user's screen until Field ends.
-            sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "--", &tag]);
-            for name in ["field", "guard"] {
-                let pattern = format!("{}-{name}", tag.trim_start_matches('-'));
-                for _ in 0..30 {
-                    if pid_of(&pattern).is_none() {
-                        break;
-                    }
-                    sleep_ms(100);
-                }
-            }
+            kill_tagged(&tag, &["field", "guard"]);
             stop_test_app();
             put_back_autonomy(before);
             result
@@ -79,14 +70,7 @@ fn turns(reply: &ToolResult) -> Vec<Value> {
         .content
         .iter()
         .filter_map(|c| c.text.as_deref())
-        .find_map(|text| {
-            let at = text.rfind("turns: [")? + "turns: ".len();
-            serde_json::Deserializer::from_str(&text[at..])
-                .into_iter::<Value>()
-                .next()?
-                .ok()
-        })
-        .and_then(|v| v.as_array().cloned())
+        .find_map(turns_in)
         .unwrap_or_default()
 }
 
@@ -96,20 +80,6 @@ fn entry(reply: &ToolResult, window: u64) -> Value {
         .into_iter()
         .find(|e| e["w"] == window)
         .unwrap_or(Value::Null)
-}
-
-/// Whether display `holder` has `window` by turn, with no move under way:
-/// the move's record is written once the window has settled.
-fn settled(window: u64, holder: u64) -> bool {
-    Control::connect()
-        .and_then(|c| c.call("debugTurn", json!({})))
-        .ok()
-        .and_then(|t| t["slots"].as_array().cloned())
-        .is_some_and(|slots| {
-            slots
-                .iter()
-                .any(|s| s["windowId"] == window && s["holder"] == holder && s["moving"] == false)
-        })
 }
 
 fn slots() -> Vec<Value> {

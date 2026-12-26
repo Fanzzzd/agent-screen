@@ -34,6 +34,9 @@
 //!   through the update (`selfupdate/displays.rs`). 1 display.
 //! - `asked`, `joined`, `cancelled`: the Update card follows an update the
 //!   user asks for (`selfupdate/asked.rs`).
+//! - `held`: Check for Updates… while the installer of a cancelled update
+//!   doesn't exit.
+//! - `superseded`: a newer version replaces the one on the open ready card.
 //!
 //! All but `idle` play the user through `debugShow`, which only a debug
 //! build answers: the `e2e` instance, from a debug bundle with Sparkle put

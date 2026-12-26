@@ -31,9 +31,10 @@ use std::io::Read;
 use std::process::{Child, ExitCode, Stdio};
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, cut, e2e_main, e2e_println, fixture, json, out,
-    quit_electron_harness, require_electron, restore, run, said_reply as said, sh_lenient,
-    sleep_ms, snapshot, start_test_app, stop_test_app, tool, wait_for_unlocked,
+    Control, Value, allow_on_your_screen, check, cut, e2e_main, e2e_println,
+    element_center as point_of, fixture, json, out, quit_electron_harness, require_electron,
+    restore, run, said_reply as said, sh_lenient, sharedbrowser_cases::front_app, sleep_ms,
+    snapshot, start_test_app, stop_test_app, tool, wait_for_unlocked,
 };
 use anyhow::{Context, Result, bail};
 
@@ -165,18 +166,6 @@ fn cycle_front_app(holder_pid: &str, label: &str) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn front_app() -> String {
-    sh_lenient(
-        "/usr/bin/osascript",
-        &[
-            "-e",
-            "tell application \"System Events\" to get name of first process whose frontmost is true",
-        ],
-    )
-    .trim()
-    .to_string()
 }
 
 /// The front app as each source names it, every 5 ms, while `act` runs
@@ -538,19 +527,4 @@ fn report(
         key_window == after_window,
         format!("focused window {key_window}, the {after}'s {after_window}"),
     );
-}
-
-/// The middle of a labelled element in a window state's tree.
-fn point_of(tree: &str, label: &str) -> Result<(i64, i64)> {
-    let line = tree
-        .lines()
-        .find(|l| l.contains(&format!("\"{label}\"")))
-        .with_context(|| format!("no {label} in the tree:\n{}", cut(tree, 2000)))?;
-    let at = line
-        .split(" at (")
-        .nth(1)
-        .and_then(|rest| rest.split(')').next())
-        .with_context(|| format!("no position in {line}"))?;
-    let (x, y) = at.split_once(',').context("x,y")?;
-    Ok((x.trim().parse()?, y.trim().parse()?))
 }

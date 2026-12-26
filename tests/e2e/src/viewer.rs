@@ -53,6 +53,45 @@ pub fn window_titled(control: &Control, key: &str, id: u64, prefix: &str) -> Res
         .with_context(|| format!("no {prefix} window on the display"))
 }
 
+/// The window on display `id` whose title starts with `prefix`, when it
+/// shows, as `listWindows` lists it for no session.
+pub fn find_window_titled(control: &Control, id: u64, prefix: &str) -> Result<Option<Value>> {
+    let listed = control.call("listWindows", json!({ "displayId": id }))?;
+    Ok(listed["windows"].as_array().and_then(|w| {
+        w.iter()
+            .find(|w| w["title"].as_str().is_some_and(|t| t.starts_with(prefix)))
+            .cloned()
+    }))
+}
+
+/// tools/login.swift's window, whose title says which field has focus and
+/// what each holds: "login focus=user|password|none text=USER|PASSWORD key=0|1".
+pub fn login_window(control: &Control, id: u64) -> Result<Option<Value>> {
+    find_window_titled(control, id, "login")
+}
+
+/// [`login_window`]'s title; empty when it doesn't show.
+pub fn login_title(control: &Control, id: u64) -> String {
+    login_window(control, id)
+        .ok()
+        .flatten()
+        .and_then(|w| w["title"].as_str().map(String::from))
+        .unwrap_or_default()
+}
+
+/// Wait up to 5 s for [`login_window`] to say what its fields hold.
+pub fn wait_login_window(control: &Control, id: u64) -> Result<Value> {
+    let mut window = None;
+    for _ in 0..50 {
+        window = login_window(control, id)?.filter(|w| w["title"] != "login");
+        if window.is_some() {
+            break;
+        }
+        sleep_ms(100);
+    }
+    window.context("no login window")
+}
+
 /// Start recording the stage display, the stand-in for the user's screen,
 /// through Agent Screen's own recording. `stage` is the connection that opened
 /// it. Unlike `screencapture -R`, it lays no dimming veil over the other

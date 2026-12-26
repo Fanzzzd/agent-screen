@@ -12,8 +12,8 @@ use std::process::ExitCode;
 use std::thread;
 
 use agent_screen_tests::{
-    Control, check, create_display_default as create, cut, e2e_println, instance, json, listening,
-    probe, run_e2e, sleep_ms, start_test_app, stop_test_app,
+    Control, check, create_display_default as create, cut, e2e_log_text as log_text, e2e_println,
+    json, listening, probe, run_e2e, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -46,15 +46,6 @@ fn main() -> ExitCode {
         }
         Ok(())
     })
-}
-
-fn log_text() -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    fs_err::read_to_string(format!(
-        "{home}/Library/Logs/Agent Screen/displays-{}.log",
-        instance().unwrap_or_default()
-    ))
-    .unwrap_or_default()
 }
 
 /// Display reconfigurations while `act` runs, counted for `seconds`.

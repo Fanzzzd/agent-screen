@@ -586,7 +586,7 @@ mod tests {
     }
 
     /// The scripts' own doc comments say which need an instance or take the
-    /// pointer; these are the facts `run` used to keep in two lists.
+    /// pointer; `run` takes these facts from the manifest.
     #[test]
     fn the_sign_and_the_build_follow_the_manifest() {
         assert!(hands_off("oneclick"));

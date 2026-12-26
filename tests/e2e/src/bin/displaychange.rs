@@ -11,12 +11,12 @@
 //!
 //! Makes 2 displays: the stage and one of a size no spare has.
 
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, capture, card_margin, check, debug_pid, e2e_main, e2e_println, instance, json, now_ms,
-    open_stage, out, pixel, run, sleep_ms, windows_of, with_test_app,
+    Control, capture, card_margin, check, debug_pid, display_log_path as log_path, e2e_main,
+    e2e_println, json, now_ms, open_stage, out, pixel, run, sleep_ms, windows_of, with_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -33,13 +33,6 @@ fn main() -> ExitCode {
             )
         })
     })
-}
-
-fn log_path() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(format!(
-        "Library/Logs/Agent Screen/displays-{}.log",
-        instance().unwrap_or_default()
-    ))
 }
 
 fn read_from(file: &Path, at: u64) -> String {

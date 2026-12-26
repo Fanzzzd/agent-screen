@@ -12,8 +12,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, fixture, json, out, quit_profile, run, running_headed, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, check, json, out, quit_profile, run, running_headed, skip, sleep_ms, start_test_app,
+    stop_test_app, throwaway_chrome,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -51,24 +51,7 @@ fn center(line: &str) -> Result<(f64, f64)> {
 
 fn test() -> Result<()> {
     let control = Control::connect()?;
-    let profile = out().join("typedrops-profile");
-    fs_err::remove_dir_all(&profile).ok();
-    let page = format!("file://{}", fixture("web/autocomplete.html").display());
-    let display = control.call(
-        "createDisplay",
-        json!({ "sessionKey": KEY, "title": "Type drops", "width": 1100, "height": 700 }),
-    )?;
-    let id = display["displayId"].as_u64().context("display id")?;
-    let launched = control.call(
-        "launchApp",
-        json!({ "sessionKey": KEY, "displayId": id, "app": "Google Chrome", "arguments": [
-            format!("--user-data-dir={}", profile.display()),
-            "--no-first-run", "--no-default-browser-check", page,
-        ] }),
-    )?;
-    let window = launched["window"]["windowId"]
-        .as_u64()
-        .context("no window")?;
+    let (id, window) = throwaway_chrome(&control, KEY, "Type drops", "web/autocomplete.html")?;
     // The page's scripts, focus handling included, run once it has loaded.
     sleep_ms(1500);
     let call = |method: &str, mut params: Value| {

@@ -24,7 +24,7 @@ use std::process::{ExitCode, Stdio};
 use std::sync::Arc;
 
 use agent_screen_tests::{
-    Control, check, debug_pid, e2e_println, json, listening, now_ms,
+    Control, check, debug_pid, e2e_log_text as display_log, e2e_println, json, listening, now_ms,
     online_display_bounds as online, run_e2e_only, sh, sh_lenient, skip, sleep_ms, start_test_app,
     stop_test_app,
 };
@@ -45,18 +45,6 @@ fn main_display() -> Result<u32> {
         &["-e", "import CoreGraphics\nprint(CGMainDisplayID())"],
     )?;
     text.trim().parse().context("main display id")
-}
-
-fn display_log() -> String {
-    std::env::var("HOME")
-        .ok()
-        .and_then(|home| {
-            fs_err::read_to_string(
-                std::path::PathBuf::from(home).join("Library/Logs/Agent Screen/displays-e2e.log"),
-            )
-            .ok()
-        })
-        .unwrap_or_default()
 }
 
 /// Reads display `user`'s size and mirror state every 10 ms and prints

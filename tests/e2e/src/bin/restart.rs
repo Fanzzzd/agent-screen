@@ -12,9 +12,9 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, allow_on_your_screen, check, cut, debug_pid, e2e_eprintln, e2e_main,
-    e2e_println, instance, json, kill_ours, listening, our_binary, out, pid_of, run, running,
-    sh_lenient, sleep_ms, start_test_app, stop_test_app, windows_of,
+    Control, McpClient, allow_on_your_screen, check, cut, debug_pid, e2e_eprintln,
+    e2e_log_text as log_text, e2e_main, e2e_println, json, kill_ours, listening, our_binary, out,
+    pid_of, run, running, sh_lenient, sleep_ms, start_test_app, stop_test_app, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -148,10 +148,4 @@ fn test(field: &std::path::Path) -> Result<()> {
     client.call("end_display", json!({ "display_id": id }))?;
     client.close();
     Ok(())
-}
-
-fn log_text() -> String {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let name = format!("displays-{}.log", instance().unwrap_or_default());
-    fs_err::read_to_string(format!("{home}/Library/Logs/Agent Screen/{name}")).unwrap_or_default()
 }

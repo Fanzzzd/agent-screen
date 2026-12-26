@@ -33,10 +33,7 @@ fn test() -> Result<()> {
     let first = lines.next().context("frames ended")??;
     anyhow::ensure!(first == "capturing", "frames: {first}");
     // No tidying while measuring: displays change only when this script says.
-    start_test_app(&[
-        ("AGENTSCREEN_LANG", "en"),
-        ("AGENTSCREEN_IDLE_SECS", "1000000"),
-    ])?;
+    start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
     sleep_ms(4000);
     let control = Control::connect()?;
     let width = 1000 + 8 * (now_ms() / 1000 % 50);

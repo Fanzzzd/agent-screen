@@ -6,8 +6,8 @@ use std::process::{ExitCode, Stdio};
 
 use agent_screen_tests::{
     Control, check, command, e2e_main, e2e_println, field_app, hid, json, kill_ours, locked,
-    now_ms, our_binary, out, probe, run, sign_step, skip, sleep_ms, start_test_app, stop_test_app,
-    tool, wait_for_unlocked,
+    now_ms, our_binary, out, probe, run, sharedbrowser_cases::rect, sign_step, skip, sleep_ms,
+    start_test_app, stop_test_app, tool, wait_for_unlocked,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -69,17 +69,6 @@ fn main() -> ExitCode {
             result
         })
     })
-}
-
-/// `[x, y, width, height]` from a JSON array.
-fn rect(v: &Value) -> Option<[f64; 4]> {
-    let a = v.as_array()?;
-    Some([
-        a.first()?.as_f64()?,
-        a.get(1)?.as_f64()?,
-        a.get(2)?.as_f64()?,
-        a.get(3)?.as_f64()?,
-    ])
 }
 
 fn intersects(a: [f64; 4], b: [f64; 4]) -> bool {

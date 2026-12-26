@@ -11,8 +11,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, e2e_println, json, kill_ours, our_binary, out, pid_of, probe, run_e2e, sh,
-    sleep_ms, start_test_app, stop_test_app, tool, try_osa,
+    Control, check, display_log_path as log_path, e2e_println, json, kill_ours, our_binary, out,
+    pid_of, probe, run_e2e, sh, sleep_ms, start_test_app, stop_test_app, tool, try_osa,
 };
 use anyhow::{Context, Result};
 
@@ -52,11 +52,6 @@ fn ask_app() -> Result<PathBuf> {
         ],
     )?;
     Ok(app)
-}
-
-fn log_path() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("Library/Logs/Agent Screen/displays-e2e.log")
 }
 
 /// Whether the display log says display `id` went, as a spare or for good,
