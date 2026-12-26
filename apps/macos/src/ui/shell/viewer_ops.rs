@@ -1,4 +1,4 @@
-use super::{By, Shell, differs, fit_into, rect};
+use super::{By, Shell, differs, rect};
 use crate::mac::native;
 use crate::mac::viewer_input;
 use crate::model::{DisplayId, Rect};
@@ -331,15 +331,31 @@ impl Shell {
             // Watching only: the keyboard stays with the user's app until
             // they click into the display.
             let from = from.unwrap_or_else(|| self.anchor());
+            let start = viewer_frame::morph_frame(
+                bounds(frame),
+                bounds(from),
+                &self.viewer_screens(),
+                native::margin(&window),
+            );
+            let start = rect(start.x, start.y, start.width, start.height);
             tracing::debug!(
-                "viewer opens at {frame:?} from {from:?}, resting {:?}",
+                "viewer opens at {frame:?} from {from:?} (start {start:?}), resting {:?}",
                 self.resting
             );
             let shown = window;
             native::later(move || {
                 native::set_alpha(&shown, 0.0);
-                native::set_frame(&shown, fit_into(frame, from));
+                // Ordering out before placing prevents a rapid reopen that
+                // interrupts a closing morph from keeping the prior Space.
+                let was_key = native::is_key(&shown);
+                if native::is_visible(&shown) {
+                    native::order_out(&shown);
+                }
+                native::set_frame(&shown, start);
                 native::order_front(&shown);
+                if was_key {
+                    native::make_key(&shown);
+                }
                 native::animate_frame(&shown, frame, 0.45, native::Curve::Spring);
                 native::animate_alpha(&shown, 1.0, 0.16, native::Curve::Settle);
             });
@@ -480,9 +496,16 @@ impl Shell {
         }
         self.viewer_generation += 1;
         let generation = self.viewer_generation;
-        // It shrinks back into the menu bar icon, fading on the way.
-        // The fade waits 140 ms, so the card is seen shrinking first.
-        let into = fit_into(native::frame(&window), self.anchor());
+        // It shrinks back into the menu bar icon (or in place on another
+        // display), fading on the way. The fade waits 140 ms, so the card is
+        // seen shrinking first.
+        let into = viewer_frame::morph_frame(
+            bounds(native::frame(&window)),
+            bounds(self.anchor()),
+            &self.viewer_screens(),
+            native::margin(&window),
+        );
+        let into = rect(into.x, into.y, into.width, into.height);
         self.set_morphing(true, cx);
         native::animate_frame(&window, into, 0.34, native::Curve::Settle);
         let fading = window.clone();

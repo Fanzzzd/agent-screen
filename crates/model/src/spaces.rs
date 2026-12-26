@@ -7,6 +7,7 @@
 //! now shown (`stray_moves`). It never changes the setting, which takes a
 //! logout, and never switches a Space.
 
+use crate::model::Rect;
 #[cfg(not(test))]
 use crate::prelude::*;
 /// What macOS says of its Spaces, read without changing anything: the
@@ -116,6 +117,111 @@ pub fn target_space(displays: &[DisplaySpaces], display_uuid: &str) -> Option<u6
         .user_spaces
         .contains(&target.current)
         .then_some(target.current)
+}
+
+/// Whether macOS reports a single shared Space list (`"Main"`) spanning all
+/// displays.
+pub fn is_shared_spaces(displays: &[DisplaySpaces]) -> bool {
+    matches!(displays, [only] if only.uuid.eq_ignore_ascii_case("main"))
+}
+
+fn contains_rect(outer: Rect, inner: Rect) -> bool {
+    outer.width > 0.0
+        && outer.height > 0.0
+        && inner.x >= outer.x
+        && inner.y >= outer.y
+        && inner.max_x() <= outer.max_x()
+        && inner.max_y() <= outer.max_y()
+}
+
+/// Whether a cached per-display `clip` unambiguously covers `rect` without
+/// re-querying the window's Space: `rect` intersects `clip` and does not
+/// intersect any other online display whose bounds fall outside `clip`.
+pub fn clip_covers_exclusively(clip: Rect, rect: Rect, online: &[(String, Rect)]) -> bool {
+    if clip.width <= 0.0 || clip.height <= 0.0 || rect.width <= 0.0 || rect.height <= 0.0 {
+        return false;
+    }
+    if !clip.intersects(&rect) {
+        return false;
+    }
+    !online.iter().any(|(_, bounds)| {
+        bounds.width > 0.0
+            && bounds.height > 0.0
+            && !contains_rect(clip, *bounds)
+            && bounds.intersects(&rect)
+    })
+}
+
+/// What `window_display_bounds` last said of a window at `card`, for when it
+/// can't say.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct ConfirmedClip {
+    /// Counts the display changes so far.
+    pub display_stamp: u64,
+    pub card: Rect,
+    pub clip: Rect,
+}
+
+impl ConfirmedClip {
+    /// The clip for the window at `card` now. It holds for a window that
+    /// didn't move, shown or not, and for one still in part on its display.
+    pub fn still_holds(&self, display_stamp: u64, card: Rect) -> Option<Rect> {
+        let shown = self.clip.width > 0.0 && self.clip.height > 0.0;
+        (self.display_stamp == display_stamp
+            && (self.card == card || shown && self.clip.intersects(&card)))
+        .then_some(self.clip)
+    }
+}
+
+/// The bounds of the online display(s) whose current Space holds a window,
+/// in global top-left coordinates.
+///
+/// Under separate Spaces per display, macOS clips a window to the display whose
+/// Space it lives on even when the window's frame overhangs an adjacent display.
+/// Returns:
+/// - `None` when no per-display clip applies (shared-Space mode with the window
+///   on the current Space, missing Space info, or an empty `window_spaces` list
+///   before `WindowServer` finishes assigning a freshly ordered window).
+/// - `Some(Rect::default())` when the window's Spaces match no currently shown
+///   Space (for example, on an inactive desktop Space). `WindowServer` leaves a
+///   display out of its list for a moment as displays change; until every online
+///   display is in it, no match means `None`.
+/// - `Some(bounds)` when separate Spaces restrict the window to the matched
+///   online display(s).
+pub fn window_display_bounds(
+    displays: &[DisplaySpaces],
+    online: &[(String, Rect)],
+    window_spaces: &[u64],
+) -> Option<Rect> {
+    if displays.is_empty() || window_spaces.is_empty() {
+        return None;
+    }
+    if is_shared_spaces(displays) {
+        return (!window_spaces.contains(&displays[0].current)).then(Rect::default);
+    }
+    let mut any_shown = false;
+    let mut visible: Option<Rect> = None;
+    for display in displays {
+        if !window_spaces.contains(&display.current) {
+            continue;
+        }
+        any_shown = true;
+        if let Some((_, bounds)) = online
+            .iter()
+            .find(|(uuid, _)| uuid.eq_ignore_ascii_case(&display.uuid))
+        {
+            visible = Some(visible.map_or(*bounds, |acc| acc.union(bounds)));
+        }
+    }
+    if any_shown {
+        return visible;
+    }
+    let complete = online.iter().all(|(uuid, _)| {
+        displays
+            .iter()
+            .any(|display| display.uuid.eq_ignore_ascii_case(uuid))
+    });
+    complete.then(Rect::default)
 }
 
 /// The moves asked of the window server, so that a window macOS won't
@@ -334,5 +440,128 @@ mod tests {
         assert!(!facts(None, None, Some(false)).shared());
         assert!(!facts(None, None, None).shared());
         assert!(!Facts::default().shared());
+    }
+
+    #[test]
+    fn separate_spaces_clip_a_window_to_its_shown_displays_bounds() {
+        let builtin = Rect::new(0., 0., 1512., 982.);
+        let external = Rect::new(1512., 0., 2560., 1440.);
+        let online = [
+            ("builtin-uuid".into(), builtin),
+            ("external-uuid".into(), external),
+        ];
+        let displays = [
+            display("BUILTIN-UUID", 1, &[1, 2]),
+            display("EXTERNAL-UUID", 3187, &[3187]),
+        ];
+        assert_eq!(
+            window_display_bounds(&displays, &online, &[1]),
+            Some(builtin)
+        );
+        assert_eq!(
+            window_display_bounds(&displays, &online, &[3187]),
+            Some(external)
+        );
+        // Fullscreen space (99) is still `current` for the built-in display.
+        let fs = [
+            display("BUILTIN-UUID", 99, &[1]),
+            display("EXTERNAL-UUID", 3187, &[3187]),
+        ];
+        assert_eq!(window_display_bounds(&fs, &online, &[1, 99]), Some(builtin));
+        // On an inactive Space only: empty clip disables visibility.
+        assert_eq!(
+            window_display_bounds(&displays, &online, &[2]),
+            Some(Rect::default())
+        );
+        // The window's display isn't listed yet: unknown, not hidden.
+        assert_eq!(
+            window_display_bounds(&displays[..1], &online, &[3187]),
+            None
+        );
+        // Freshly ordered window with no Space list yet: do not clip falsely.
+        assert_eq!(window_display_bounds(&displays, &online, &[]), None);
+        // Shared Spaces ("Main"): spans all displays when on the current Space.
+        let shared = [display("Main", 1, &[1, 2])];
+        assert!(is_shared_spaces(&shared));
+        assert!(!is_shared_spaces(&displays));
+        assert_eq!(window_display_bounds(&shared, &online, &[1]), None);
+        assert_eq!(
+            window_display_bounds(&shared, &online, &[2]),
+            Some(Rect::default())
+        );
+    }
+
+    #[test]
+    fn a_confirmed_clip_stands_until_the_window_or_the_displays_move() {
+        let laptop = Rect::new(0., 0., 1512., 982.);
+        let beyond = Rect::new(1528., 200., 900., 600.);
+        let across = Rect::new(1400., 200., 900., 600.);
+        let hidden = ConfirmedClip {
+            display_stamp: 3,
+            card: beyond,
+            clip: laptop,
+        };
+        // Wholly past the display that shows it, the window stays hidden.
+        assert_eq!(hidden.still_holds(3, beyond), Some(laptop));
+        assert_eq!(hidden.still_holds(3, across), Some(laptop));
+        assert_eq!(hidden.still_holds(3, beyond.offset(40., 0.)), None);
+        assert_eq!(hidden.still_holds(4, beyond), None);
+        // On a Space no display shows, likewise.
+        let nowhere = ConfirmedClip {
+            clip: Rect::default(),
+            ..hidden
+        };
+        assert_eq!(nowhere.still_holds(3, beyond), Some(Rect::default()));
+        assert_eq!(nowhere.still_holds(3, across), None);
+        assert_eq!(nowhere.still_holds(3, beyond.offset(-1600., -300.)), None);
+    }
+
+    #[test]
+    fn clip_cache_holds_single_display_edge_drags_and_invalidates_cross_display_overlap() {
+        let laptop = Rect::new(0., 0., 1512., 982.);
+        let external = Rect::new(1512., 0., 2560., 1440.);
+        let agent = Rect::new(1512., -800., 1280., 800.);
+        let single_with_agent = [("laptop".into(), laptop), ("agent".into(), agent)];
+        // Dragging partially off the outer left edge of a single physical display still hits cache.
+        let off_left = Rect::new(-120., 200., 700., 500.);
+        assert!(clip_covers_exclusively(
+            laptop,
+            off_left,
+            &single_with_agent
+        ));
+
+        // Dual displays side by side: card wholly on external hits cache, straddling misses.
+        let dual = [
+            ("laptop".into(), laptop),
+            ("external".into(), external),
+            ("agent".into(), agent),
+        ];
+        let on_external = Rect::new(1528., 200., 900., 600.);
+        assert!(clip_covers_exclusively(external, on_external, &dual));
+        assert!(!clip_covers_exclusively(laptop, on_external, &dual));
+        let straddling = Rect::new(1400., 200., 900., 600.);
+        assert!(!clip_covers_exclusively(external, straddling, &dual));
+        assert!(!clip_covers_exclusively(laptop, straddling, &dual));
+
+        // Stacked monitors: title bar on top screen and picture on bottom screen invalidates cache.
+        let top = Rect::new(0., -1080., 1920., 1080.);
+        let stacked = [("top".into(), top), ("bottom".into(), laptop)];
+        let title_on_top = Rect::new(200., -24., 800., 500.);
+        assert!(!clip_covers_exclusively(laptop, title_on_top, &stacked));
+
+        // Mirrored displays share bounds and do not cause false cache misses.
+        let mirrored = [("primary".into(), laptop), ("mirror".into(), laptop)];
+        assert!(clip_covers_exclusively(
+            laptop,
+            Rect::new(100., 100., 800., 500.),
+            &mirrored
+        ));
+
+        // Empty clip never validates even when the card straddles (0, 0).
+        assert!(!clip_covers_exclusively(
+            Rect::default(),
+            Rect::new(-100., -100., 400., 400.),
+            &dual
+        ));
     }
 }

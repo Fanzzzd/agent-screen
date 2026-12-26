@@ -429,19 +429,6 @@ fn intersects(a: NSRect, b: NSRect) -> bool {
         && b.origin.y < a.origin.y + a.size.height
 }
 
-/// `card` scaled down to fit inside `target`, centered on it: where a
-/// morph starts or ends.
-fn fit_into(card: NSRect, target: NSRect) -> NSRect {
-    let scale = (target.size.width / card.size.width).min(target.size.height / card.size.height);
-    let (w, h) = (card.size.width * scale, card.size.height * scale);
-    rect(
-        target.origin.x + (target.size.width - w) / 2.0,
-        target.origin.y + (target.size.height - h) / 2.0,
-        w,
-        h,
-    )
-}
-
 /// `card` moved into `screen` as far as it fits. A card taller than the
 /// screen keeps its header, at the top, in view.
 fn keep_inside(card: NSRect, screen: NSRect) -> NSRect {

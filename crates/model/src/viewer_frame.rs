@@ -162,6 +162,72 @@ pub fn after_screen_change(card: Rect, visible: impl Iterator<Item = Rect>) -> O
         .filter(|r| *r != card)
 }
 
+/// `card` scaled to fit inside `target`, centered on it.
+fn fit_into(card: Rect, target: Rect) -> Rect {
+    if card.width <= 0. || card.height <= 0. || target.width <= 0. || target.height <= 0. {
+        return target;
+    }
+    let scale = (target.width / card.width).min(target.height / card.height);
+    let (width, height) = (card.width * scale, card.height * scale);
+    Rect::new(
+        target.x + (target.width - width) / 2.,
+        target.y + (target.height - height) / 2.,
+        width,
+        height,
+    )
+}
+
+/// Where the Viewer's open or close morph starts or ends, in Cocoa screen
+/// points (y increasing up). `screens` holds `(frame, visible)` pairs and
+/// `margin` is `[top, left, bottom, right]` of the window's transparent shadow.
+///
+/// On the same screen as `anchor`, the card morphs to or from `anchor`. When
+/// `anchor` lies on another screen, morphing across the display seam lets macOS
+/// keep the panel pinned to `anchor`'s Space whenever the resting window's
+/// shadow margin still overlaps that screen; morphing in place on `card`'s own
+/// screen inside its shadow-safe interior orders the panel in on the target
+/// display's Space from the first frame.
+pub fn morph_frame(card: Rect, anchor: Rect, screens: &[(Rect, Rect)], margin: [f64; 4]) -> Rect {
+    const IN_PLACE_SCALE: f64 = 0.82;
+    let screen_of = |r: Rect| {
+        screens
+            .iter()
+            .find(|(frame, _)| frame.contains(r.mid()))
+            .map(|&(frame, _)| frame)
+    };
+    let Some(target) = screen_of(card) else {
+        return fit_into(card, anchor);
+    };
+    if screen_of(anchor) == Some(target) {
+        return fit_into(card, anchor);
+    }
+    let [top, left, bottom, right] = margin;
+    let safe = Rect::new(
+        target.x + left,
+        target.y + bottom,
+        (target.width - left - right).max(0.),
+        (target.height - top - bottom).max(0.),
+    );
+    let container = if safe.width >= 1. && safe.height >= 1. {
+        safe
+    } else {
+        target
+    };
+    let scale = IN_PLACE_SCALE
+        .min(container.width / card.width.max(1.))
+        .min(container.height / card.height.max(1.));
+    let width = (card.width * scale).round().max(1.).min(container.width);
+    let height = (card.height * scale).round().max(1.).min(container.height);
+    let (mid_x, mid_y) = card.mid();
+    Rect::new(
+        (mid_x - width / 2.).round(),
+        (mid_y - height / 2.).round(),
+        width,
+        height,
+    )
+    .kept_inside(&container)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -336,5 +402,65 @@ mod tests {
         assert_eq!(after_screen_change(CARD, core::iter::empty()), None);
         let small = Rect::new(0.0, 0.0, 700.0, 500.0);
         assert_eq!(after_screen_change(CARD, [small].into_iter()), Some(small));
+    }
+
+    #[test]
+    fn cross_display_morph_starts_inside_target_screens_shadow_safe_area() {
+        let laptop = (
+            Rect::new(0., 0., 1512., 982.),
+            Rect::new(0., 0., 1512., 949.),
+        );
+        let external = (
+            Rect::new(1512., -458., 2560., 1440.),
+            Rect::new(1512., -458., 2560., 1410.),
+        );
+        let screens = [laptop, external];
+        let margin = [48., 60., 72., 60.];
+        let icon_on_laptop = Rect::new(885., 950., 24., 24.);
+        // Resting card 16 pt inside the external monitor so its 60 pt left shadow overhangs the laptop.
+        let near_seam = Rect::new(1528., -12., 937., 636.);
+        let start = morph_frame(near_seam, icon_on_laptop, &screens, margin);
+        assert!(start.x - margin[1] >= external.0.x);
+        assert!(start.max_x() + margin[3] <= external.0.max_x());
+        assert!(start.y - margin[2] >= external.0.y);
+        assert!(start.max_y() + margin[0] <= external.0.max_y());
+
+        // Even flush against every seam, the outer window starts strictly inside the target display.
+        let flush_left_bottom = Rect::new(1512., -458., 640., 450.);
+        let start_flush = morph_frame(flush_left_bottom, icon_on_laptop, &screens, margin);
+        assert!(start_flush.x - margin[1] >= external.0.x);
+        assert!(start_flush.y - margin[2] >= external.0.y);
+
+        // Same-screen anchor preserves the icon/tile morph.
+        let on_laptop = Rect::new(300., 200., 800., 500.);
+        let same = morph_frame(on_laptop, icon_on_laptop, &screens, margin);
+        assert_eq!(same, Rect::new(885., 954.5, 24., 15.));
+
+        // Vertically stacked display (above laptop): morph stays inside upper display's shadow-safe area.
+        let upper = (
+            Rect::new(0., 982., 1920., 1080.),
+            Rect::new(0., 982., 1920., 1050.),
+        );
+        let stacked = [laptop, upper];
+        let near_bottom_seam = Rect::new(200., 990., 900., 600.);
+        let start_upper = morph_frame(near_bottom_seam, icon_on_laptop, &stacked, margin);
+        assert!(start_upper.y - margin[2] >= upper.0.y);
+        assert!(start_upper.max_y() + margin[0] <= upper.0.max_y());
+
+        // Tiny screen smaller than the shadow margin falls back cleanly inside the screen bounds.
+        let tiny = (
+            Rect::new(2000., 0., 100., 100.),
+            Rect::new(2000., 0., 100., 100.),
+        );
+        let on_tiny = Rect::new(2010., 10., 80., 80.);
+        let start_tiny = morph_frame(on_tiny, icon_on_laptop, &[laptop, tiny], margin);
+        assert!(start_tiny.x >= tiny.0.x && start_tiny.max_x() <= tiny.0.max_x());
+        assert!(start_tiny.y >= tiny.0.y && start_tiny.max_y() <= tiny.0.max_y());
+
+        // Anchor off every screen still morphs in place on the card's display.
+        let off_screen_anchor = Rect::new(-5000., -5000., 24., 24.);
+        let start_off = morph_frame(near_seam, off_screen_anchor, &screens, margin);
+        assert!(start_off.x - margin[1] >= external.0.x);
+        assert!(start_off.max_x() + margin[3] <= external.0.max_x());
     }
 }
