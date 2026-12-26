@@ -5,7 +5,7 @@
 import AppKit
 
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
+app.setActivationPolicy(.prohibited)
 
 /// Not one of Agent Screen's displays (vendor 0x5353, as
 /// `mac::cg::is_agent_screen`) or AeroSpace's closet (vendor 0x4145,
@@ -32,10 +32,9 @@ final class Pill: NSButton {
     layer?.cornerCurve = .continuous
     layer?.cornerRadius = 16
     rest = primary ? .controlAccentColor : .quaternaryLabelColor
-    attributedTitle = NSAttributedString(string: text, attributes: [
-      .font: NSFont.systemFont(ofSize: 13, weight: primary ? .semibold : .medium),
-      .foregroundColor: primary ? NSColor.white : NSColor.labelColor,
-    ])
+    font = .monospacedDigitSystemFont(ofSize: 13, weight: primary ? .semibold : .medium)
+    contentTintColor = primary ? .white : .labelColor
+    say(text)
     target = self
     action = #selector(clicked)
     paint(rest)
@@ -44,6 +43,12 @@ final class Pill: NSButton {
   }
 
   required init?(coder: NSCoder) { nil }
+
+  func say(_ text: String) {
+    attributedTitle = NSAttributedString(string: text, attributes: [
+      .font: font as Any, .foregroundColor: contentTintColor as Any,
+    ])
+  }
 
   private func paint(_ color: NSColor) {
     effectiveAppearance.performAsCurrentDrawingAppearance {
@@ -340,8 +345,25 @@ func badge(_ text: String) {
   if !hidden { show() }
 }
 
-/// Ask to start on the user's screen until they click Start, then print
-/// "start". A snooze button takes the card away and brings it back later.
+/// Seconds since the user last clicked, pressed a key or scrolled. Pointer
+/// moves don't count: some utilities move it on a timer to keep the Mac awake.
+func still() -> Double {
+  let acts: [CGEventType] = [
+    .leftMouseDown, .rightMouseDown, .otherMouseDown, .keyDown, .flagsChanged, .scrollWheel,
+  ]
+  return acts.map {
+    CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0)
+  }.min() ?? 0
+}
+
+func locked() -> Bool {
+  let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+  return session?["CGSSessionScreenIsLocked"] as? Bool ?? false
+}
+
+/// Ask to start on the user's screen, then print "start": when they click
+/// Start, or once the card was up and the unlocked Mac unused for 60 s. A
+/// snooze button takes the card away and brings it back later.
 func ask(_ words: [String]) {
   guard words.count == 6 else { return }
   counting += 1
@@ -349,9 +371,11 @@ func ask(_ words: [String]) {
   wide = false
   home = yours()
   let snooze = { (minutes: Double) in
+    counting += 1
+    let snoozed = counting
     copies.forEach { $0.panel.orderOut(nil) }
     DispatchQueue.main.asyncAfter(wallDeadline: .now() + minutes * 60) {
-      if mine == counting { ask(words) }
+      if snoozed == counting { ask(words) }
     }
   }
   let start = {
@@ -362,6 +386,17 @@ func ask(_ words: [String]) {
   home.ask(words[0], words[1], words[2], start: (words[3], start),
            later: [(words[4], { snooze(10) }), (words[5], { snooze(60) })])
   show()
+  var since = ProcessInfo.processInfo.systemUptime
+  func tick() {
+    guard mine == counting else { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    if locked() { since = now }
+    let left = Int(ceil(60 - min(now - since, still())))
+    if left <= 0 { return start() }
+    home.pills.last?.say("\(words[3]) (\(left))")
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: tick)
+  }
+  tick()
 }
 
 /// Off the screen, then "hidden" on stdout once WindowServer stops listing

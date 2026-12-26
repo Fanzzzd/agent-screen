@@ -215,9 +215,9 @@ pub(crate) fn open_sign() -> bool {
 }
 
 /// Ask on the user's screen to start `scripts`, which need their Mac for
-/// about `secs`, and return once they click Start. The card's snooze buttons take
-/// it away and bring it back later. No answer starts nothing. `E2E_NOW=1`
-/// starts without asking. False when the card can't show.
+/// about `secs`, and return once they click Start or leave the Mac unused for
+/// 60 s. The card's snooze buttons take it away and bring it back later.
+/// `E2E_NOW=1` starts without asking. False when the card can't show.
 pub fn ask_to_start(scripts: &[&str], secs: Option<u64>) -> bool {
     use std::io::BufRead;
     if env_is("E2E_NOW", "1") {
@@ -251,7 +251,9 @@ pub fn ask_to_start(scripts: &[&str], secs: Option<u64>) -> bool {
         t("In 10 min", "10 分钟后"),
         t("In 1 hour", "1 小时后"),
     ));
-    crate::e2e_println!("waiting: click Start on the card on your screen");
+    crate::e2e_println!(
+        "waiting: starts when you click Start on the card, or leave the Mac unused for 60 s"
+    );
     let mut answer = String::new();
     let started = sign.acks.read_line(&mut answer).is_ok() && answer.trim() == "start";
     *self::sign() = Some(sign);

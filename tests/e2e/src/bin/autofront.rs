@@ -195,16 +195,26 @@ fn agent_key(lines: &[String], k: &str) -> bool {
         .any(|l| l.starts_with("pair agent keydown") && l.ends_with(&format!("\"{k}\"")))
 }
 
+/// The harness's agent window, as it is on the display now.
+fn agent_window(control: &Control, id: &Value) -> Result<Option<Value>> {
+    let list = control.call("listWindows", json!({ "displayId": id }))?;
+    Ok(list["windows"].as_array().and_then(|w| {
+        w.iter()
+            .find(|w| w["app"] == "Electron" && w["title"] == "pair agent")
+            .cloned()
+    }))
+}
+
 /// Keys went to Field, which closed: the agent names its next window with a
-/// click, on the page's empty foot.
-fn click_foot(control: &Control, id: &Value, window: &Value) -> Result<()> {
-    let edge = |at: &str, size: &str, part: f64| {
-        window[at].as_f64().unwrap_or(0.0) + window[size].as_f64().unwrap_or(0.0) * part
-    };
+/// click, in the page's left margin, which no control reaches.
+fn click_margin(control: &Control, id: &Value) -> Result<()> {
+    // The handover moved the window.
+    let window = agent_window(control, id)?.context("the harness's agent window left")?;
+    let px = |key: &str| window[key].as_f64().unwrap_or(0.0);
     control.call(
         "click",
         json!({ "sessionKey": KEY, "displayId": id,
-                "x": edge("x", "width", 0.5), "y": edge("y", "height", 0.95) }),
+                "x": px("x") + 10.0, "y": px("y") + px("height") / 2.0 }),
     )?;
     Ok(())
 }
@@ -242,12 +252,7 @@ fn front_request(control: &Control, id: &Value) -> Result<()> {
     let mut window = None;
     for _ in 0..60 {
         if lines(&log).iter().any(|l| l.starts_with("ready")) {
-            let list = control.call("listWindows", json!({ "displayId": id }))?;
-            window = list["windows"].as_array().and_then(|w| {
-                w.iter()
-                    .find(|w| w["app"] == "Electron" && w["title"] == "pair agent")
-                    .cloned()
-            });
+            window = agent_window(control, id)?;
             if window.is_some() {
                 break;
             }
@@ -261,7 +266,7 @@ fn front_request(control: &Control, id: &Value) -> Result<()> {
         json!({ "displayId": id, "windowId": window_id }),
     )?;
     sleep_ms(800);
-    click_foot(control, id, &window)?;
+    click_margin(control, id)?;
     let pid = lines(&log)
         .iter()
         .find_map(|l| l.strip_prefix("ready ").map(str::to_string))
