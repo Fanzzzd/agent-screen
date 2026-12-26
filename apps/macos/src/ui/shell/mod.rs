@@ -5,6 +5,7 @@
 mod aerospace;
 mod autonomy;
 mod bootstrap;
+mod card_placement;
 mod cards;
 mod cards_status;
 mod debug;
@@ -225,7 +226,7 @@ pub(crate) struct Shell {
     reply_draft: Option<(DisplayId, RequestId, String)>,
     card_input: bool,
     /// Where the card's window goes, last time it was placed or fitted.
-    card_frame: Option<NSRect>,
+    card_placement: Option<card_placement::CardPlacement>,
     /// The Bug Report Card (ADR 0024), and the report it shows.
     report_card: Option<(WindowHandle<ReportCard>, Retained<NSWindow>)>,
     report_shown: Option<report::Shown>,
