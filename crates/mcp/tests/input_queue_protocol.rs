@@ -280,6 +280,26 @@ async fn a_real_element_right_click_shows_the_display_including_the_context_menu
     assert_eq!(calls[2]["params"]["settle"], true);
 }
 
+#[tokio::test]
+async fn declining_a_real_click_is_fine_for_every_element_action() {
+    let calls = run_session(
+        "nofocusclick",
+        |method, _| match method {
+            "elementAction" => Ok(json!({"route":"ax"})),
+            _ => Ok(json!({"tree":"[9] button"})),
+        },
+        |mcp| {
+            let result = mcp.call(
+                "act_on_element",
+                &json!({"display_id":7,"window_id":8,"element":9,"action":"focus","real_input":false}),
+            );
+            assert_ne!(result["result"]["isError"], true, "{result}");
+        },
+    )
+    .await;
+    assert_eq!(calls[0]["method"], "elementAction");
+}
+
 /// A menu press that waits for a real click and comes back `input_pending`
 /// reports it and stops: no window state, no second press. The same applies
 /// to a real right click at an element's center.
