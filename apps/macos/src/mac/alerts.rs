@@ -34,6 +34,7 @@ static UNPARKED: parking_lot::Mutex<BTreeSet<u32>> = parking_lot::Mutex::new(BTr
 /// screen's edge comes back too. The ones moved, as "owner window" for the
 /// log. Blocking.
 pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
+    let mut unparked = UNPARKED.lock();
     let agents: Vec<Rect> = displays.iter().copied().map(cg::display_bounds).collect();
     let closet: Vec<Rect> = closets().into_iter().map(cg::display_bounds).collect();
     let in_view = crate::autonomy::agents_answer_prompts().then(super::activity::displays_in_view);
@@ -41,7 +42,6 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
         return Vec::new();
     }
     let mut moved = Vec::new();
-    let mut unparked = UNPARKED.lock();
     unparked.retain(|&id| cg::window_exists(id) != Some(false));
     for window in cg::on_screen_windows() {
         let mid = window.bounds.mid();
