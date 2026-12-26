@@ -20,7 +20,8 @@
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::devtools::{self as rules, DragRoute, Engine, PageView, Viewport};
 use serde_json::{Value, json};
-use std::os::fd::{FromRawFd, RawFd};
+use std::io::Read as _;
+use std::os::fd::{AsRawFd as _, FromRawFd, RawFd};
 use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -141,14 +142,14 @@ unsafe fn spawn_orphan(
     argv: *const *mut libc::c_char,
     envp: *const *mut libc::c_char,
 ) -> std::io::Result<libc::pid_t> {
-    let report = pipe()?;
-    let mut started: [libc::c_int; 2] = [0; 2];
-    let size = size_of_val(&started);
+    let (mut reader, writer) = std::io::pipe()?;
+    let report = writer.as_raw_fd();
     // SAFETY: the fork only calls `posix_spawn`, `write` and `_exit`, on memory made before it. The caller vouches for
-    // the spawn's arguments; `started` is `size` bytes, and each end of `report` is closed once here.
-    unsafe {
+    // the spawn's arguments, and `started` is as long as the `write` says.
+    let fork = unsafe {
         let fork = libc::fork();
         if fork == 0 {
+            let mut started: [libc::c_int; 2] = [0; 2];
             started[0] = libc::posix_spawn(
                 &raw mut started[1],
                 executable.as_ptr(),
@@ -157,24 +158,27 @@ unsafe fn spawn_orphan(
                 argv,
                 envp,
             );
-            libc::write(report.1, started.as_ptr().cast(), size);
+            libc::write(report, started.as_ptr().cast(), size_of_val(&started));
             libc::_exit(0);
         }
-        let forked = if fork < 0 {
-            Err(std::io::Error::last_os_error())
-        } else {
-            Ok(())
-        };
-        libc::close(report.1);
-        let read = libc::read(report.0, started.as_mut_ptr().cast(), size);
-        libc::close(report.0);
-        forked?;
-        libc::waitpid(fork, std::ptr::null_mut(), 0);
-        match started {
-            _ if read != size.cast_signed() => Err(std::io::Error::other("the fork ended early")),
-            [0, pid] => Ok(pid),
-            [error, _] => Err(std::io::Error::from_raw_os_error(error)),
-        }
+        fork
+    };
+    if fork < 0 {
+        return Err(std::io::Error::last_os_error());
+    }
+    drop(writer);
+    let (mut error, mut pid) = ([0; 4], [0; 4]);
+    let read = reader
+        .read_exact(&mut error)
+        .and_then(|()| reader.read_exact(&mut pid));
+    // SAFETY: `fork` is this function's own child, reaped once here; a null status is allowed.
+    while unsafe { libc::waitpid(fork, std::ptr::null_mut(), 0) } < 0
+        && std::io::Error::last_os_error().kind() == std::io::ErrorKind::Interrupted
+    {}
+    read?;
+    match i32::from_ne_bytes(error) {
+        0 => Ok(i32::from_ne_bytes(pid)),
+        error => Err(std::io::Error::from_raw_os_error(error)),
     }
 }
 
