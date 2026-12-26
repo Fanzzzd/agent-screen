@@ -24,7 +24,7 @@ fn is_prompt(pid: i32, owner: &str) -> bool {
     agent_screen_model::alerts::is_prompt(super::app::bundle_id(pid).as_deref(), owner)
 }
 
-/// Prompt windows on screen, brought back from where a window manager parked
+/// Open prompt windows brought back from where a window manager parked
 /// them (`alerts::sends_home`). `send_home` holds it while it moves windows.
 static UNPARKED: parking_lot::Mutex<BTreeSet<u32>> = parking_lot::Mutex::new(BTreeSet::new());
 
@@ -42,9 +42,8 @@ pub(crate) fn send_home(displays: &[DisplayId]) -> Vec<String> {
     }
     let mut moved = Vec::new();
     let mut unparked = UNPARKED.lock();
-    let windows = cg::on_screen_windows();
-    unparked.retain(|&id| windows.iter().any(|w| w.target.window_id == id));
-    for window in windows {
+    unparked.retain(|&id| cg::window_exists(id) != Some(false));
+    for window in cg::on_screen_windows() {
         let mid = window.bounds.mid();
         let parked = closet.iter().any(|a| a.contains(mid))
             || in_view
