@@ -339,12 +339,6 @@ pub fn unconfirmed(app: &str) -> String {
     )
 }
 
-/// Rule 7: whether the Viewer opens on a panel that stayed. An open one
-/// shows what the user is looking at, or working in, and is left alone.
-pub fn opens_viewer(viewer_open: bool) -> bool {
-    !viewer_open
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -669,11 +663,5 @@ mod tests {
             unconfirmed("Preview"),
             "Agent Screen could not confirm that the Open or Save panel of Preview left the ended display."
         );
-    }
-
-    #[test]
-    fn leaves_an_open_viewer_alone() {
-        assert!(opens_viewer(false));
-        assert!(!opens_viewer(true));
     }
 }

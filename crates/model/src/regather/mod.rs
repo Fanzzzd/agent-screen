@@ -6,14 +6,7 @@
 //! regather looks at each window recorded on a live Agent Display a few
 //! times while the displays settle and puts back each one that is off.
 //!
-//! It used to look twice and believe the move's answer. A window whose move
-//! failed once stayed off its display. One that landed on a spare or a
-//! unit twin counted as on an Agent Display and stayed there: no session
-//! shows a spare, and its recorded owner (ADR 0018) kept the window listed
-//! on its own display all the same. A window that vanished left no log
-//! line.
-//!
-//! Now each pass reads where the window really is. Home is only the display
+//! Each pass reads where the window really is. Home is only the display
 //! the window is recorded on: a move between displays that the agent asks
 //! for moves the record too (ADR 0018), so a window on any other display
 //! was dropped there. Each window gets `MAX_TRIES` put backs of its own,
@@ -26,9 +19,8 @@
 //! A regather puts back only what the display change moved. The passes go
 //! on for 12 s and more, and in that time an app moves its own window: UTM
 //! puts a VM window back on the user's screen, and `placeheld`'s Field does
-//! the same (#47). The regather took that for a fall and moved the window
-//! onto the display again, up to `MAX_TRIES` times, against its app. Two
-//! rules tell the two apart:
+//! the same (#47). That is no fall, and putting it back would work against
+//! its app. Two rules tell the two apart:
 //!
 //! - A window seen home since the change, at a pass or right after a put
 //!   back, that is on a user's screen at a later look was moved there by

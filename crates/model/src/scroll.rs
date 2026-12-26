@@ -56,7 +56,7 @@ mod tests {
         assert_eq!(both.len(), 3);
         assert_eq!(both.iter().map(|c| c.0).sum::<f64>(), 7.0);
         assert_eq!(both.iter().map(|c| c.1).sum::<f64>(), -12.0);
-        // A few clicks stay one event, as before.
+        // A few clicks stay one event.
         assert_eq!(wheel_chunks((0.0, 3.0)), vec![(0.0, 3.0)]);
         assert!(wheel_chunks((0.0, 0.0)).is_empty());
     }

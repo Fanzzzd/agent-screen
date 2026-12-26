@@ -10,9 +10,6 @@ fn held_keys_go_out_only_to_the_saved_front_even_with_no_loan() {
     // The grant ended before its first loan: nothing to put back, but
     // the keys held meanwhile go only to the saved front.
     assert_eq!(grant_close(Some(7), false), GrantClose::Verify);
-    assert!(replay_confirmed(7, Some(3), Some(7), Some(3)));
-    assert!(!replay_confirmed(7, Some(3), Some(9), Some(3)));
-    assert!(!replay_confirmed(7, Some(3), Some(7), Some(4)));
     // No front saved: nothing to check the keys against.
     assert_eq!(grant_close(None, false), GrantClose::Drop);
     assert_eq!(grant_close(None, true), GrantClose::Drop);
@@ -110,19 +107,8 @@ fn no_mode_takes_a_window_while_the_screen_is_locked() {
     let locked = hands_with(60_000, |s| s.locked = true);
     for mode in [Mode::Auto, Mode::Yolo] {
         for crossing in [Crossing::UserWindow, Crossing::ReviewWindow] {
-            let d = decide(mode, crossing, free(), &locked);
-            assert!(
-                d == wait(Busy::Locked) || d == Decision::AskPath,
-                "{mode:?} {crossing:?}: {d:?}"
-            );
+            check(mode, crossing, free(), &locked, wait(Busy::Locked));
         }
-        check(
-            mode,
-            Crossing::UserWindow,
-            free(),
-            &locked,
-            wait(Busy::Locked),
-        );
     }
 }
 

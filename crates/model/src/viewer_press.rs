@@ -66,13 +66,7 @@ pub fn sibling_apron_title_bar(bounds: Rect, sibling: Option<Rect>, at: (f64, f6
     let Some(frame) = sibling else {
         return false;
     };
-    let valid_sibling = frame.x.is_finite()
-        && frame.y.is_finite()
-        && frame.width.is_finite()
-        && frame.height.is_finite()
-        && frame.width > 0.0
-        && frame.height > 0.0;
-    if !valid_sibling || frame.contains(at) {
+    if !frame.has_finite_area() || frame.contains(at) {
         return false;
     }
     let dx = if at.0 < frame.x {

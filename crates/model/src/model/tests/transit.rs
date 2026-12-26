@@ -1,5 +1,5 @@
 use super::*;
-use crate::transit::{Front, InTransit, Source};
+use crate::transit::{Front, InTransit};
 use crate::window_turn::Intent;
 
 fn home() -> Home {
@@ -45,7 +45,7 @@ fn same_handle_fresh_lifetime_and_original_home_without_a_spare_or_budget() {
     assert!(d.transit_candidate(7, &targets).is_none());
     assert!(d.end(7, EndReason::Disconnected));
     let candidate = d.transit_candidate(7, &targets).unwrap();
-    assert_eq!(d.transit.source(false, false), None);
+    assert_eq!(d.transit.display, None);
     assert!(d.park_in_transit(&candidate, &[users(71), users(70)], 42));
     let display = d.get(7).unwrap();
     assert!(std::ptr::eq(identity, display.handle.as_ref()));
@@ -60,7 +60,7 @@ fn same_handle_fresh_lifetime_and_original_home_without_a_spare_or_budget() {
     );
     assert!(d.unheld_ids().is_empty());
     assert!(d.space_eligible().is_empty());
-    assert_eq!(d.transit.source(false, false), Some(Source::Reuse(7)));
+    assert_eq!(d.transit.display, Some(7));
     check_recall(&mut d, &label);
 }
 
@@ -114,7 +114,7 @@ fn simultaneous_returns_cannot_replace_the_winning_display() {
     let second = d.transit_candidate(9, &[users(71)]).unwrap();
     assert!(d.park_in_transit(&second, &[users(71)], 1));
     assert!(!d.park_in_transit(&first, &[users(70)], 2));
-    assert_eq!(d.transit.source(true, true), Some(Source::Reuse(9)));
+    assert_eq!(d.transit.display, Some(9));
     assert_eq!(d.transit.count(), 1);
     assert!(d.transit.holds(71));
     assert_eq!(d.handovers_at_end(7), [users(70)]);
@@ -193,11 +193,11 @@ fn rechecks_ownership_turns_and_slot_after_the_probe() {
         },
         |d| {
             d.turns.ensure_slot(70, 7, 60, "Field");
-            d.turns.start_moving_to(70, 8).unwrap();
+            d.turns.start_moving_to_with_origin(70, 8, None).unwrap();
         },
         |d| {
             d.turns.ensure_slot(71, 8, 60, "Field");
-            d.turns.start_moving_to(71, 7).unwrap();
+            d.turns.start_moving_to_with_origin(71, 7, None).unwrap();
         },
         |d| {
             d.turns
@@ -262,7 +262,6 @@ fn an_update_keeps_the_windows_in_transit_and_their_homes() {
             since_ms: 1_000,
         }]
     );
-    assert!(kept.transit.busy());
 
     let lost = next(Some(9));
     assert!(lost.transit.vacant());

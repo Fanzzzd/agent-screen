@@ -275,29 +275,6 @@ fn restoring_usb_while_mirroring_closed_is_not_rehidden_when_mirroring_reopens()
     assert!(!restarted_after_restore.is_dismissed(&mirroring_open.id));
     assert_eq!(restarted_after_restore.shown().len(), 1);
 
-    // Legacy array JSON (both IDs without saved names): even if USB is
-    // backfilled first while Mirroring is closed and saved across a restart,
-    // Mirroring keeps its pending legacy backfill marker so opening
-    // Mirroring later backfills its name and closing + restoring USB clears
-    // both transports cleanly.
-    let mut legacy = Phones::default();
-    legacy.load_dismissed_json(&serde_json::json!([mirroring_open.id, usb.id]).to_string());
-    legacy.sync(vec![mirroring_closed.clone(), usb.clone()]);
-    let legacy_partial = legacy.dismissed_to_json().to_string();
-    let mut legacy_mid = Phones::default();
-    legacy_mid.load_dismissed_json(&legacy_partial);
-    legacy_mid.sync(vec![mirroring_open.clone(), usb.clone()]);
-    legacy_mid.sync(vec![mirroring_closed.clone(), usb.clone()]);
-    assert!(legacy_mid.restore(&usb.id));
-    assert!(!legacy_mid.is_dismissed(&mirroring_open.id));
-    let legacy_saved = legacy_mid.dismissed_to_json().to_string();
-    let mut legacy_restarted = Phones::default();
-    legacy_restarted.load_dismissed_json(&legacy_saved);
-    legacy_restarted.sync(vec![mirroring_open.clone(), usb.clone()]);
-    assert!(!legacy_restarted.is_dismissed(&usb.id));
-    assert!(!legacy_restarted.is_dismissed(&mirroring_open.id));
-    assert_eq!(legacy_restarted.shown().len(), 1);
-
     // Two USB iPhones sharing the same name with Mirroring closed: restoring
     // one USB iPhone must NOT clear a saved Mirroring dismissal (ambiguous).
     // Even if the second USB iPhone later disconnects and Mirroring reopens

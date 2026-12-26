@@ -373,28 +373,17 @@ mod tests {
     }
 
     #[test]
-    fn a_chromium_select_never_gets_a_space() {
+    fn a_space_is_never_typed() {
+        assert_eq!(keys_for("Banana", PopupKind::AppKit), Ok("Banana".into()));
+        assert_eq!(keys_for("11", PopupKind::AppKit), Ok("11".into()));
         assert_eq!(
             keys_for("Preview", PopupKind::ChromiumSelect),
             Ok("Preview".into())
         );
-        for title in ["Dragon fruit", "United States", "A\u{a0}B"] {
-            assert!(matches!(
-                keys_for(title, PopupKind::ChromiumSelect),
-                Err(Refusal::Space { .. })
-            ));
-        }
-    }
-
-    #[test]
-    fn a_space_is_never_typed() {
-        assert_eq!(keys_for("Banana", PopupKind::AppKit), Ok("Banana".into()));
-        assert_eq!(keys_for("11", PopupKind::AppKit), Ok("11".into()));
-        for title in ["Dragon fruit", "United States", "A\u{a0}B"] {
-            assert!(matches!(
-                keys_for(title, PopupKind::AppKit),
-                Err(Refusal::Space { .. })
-            ));
+        for kind in [PopupKind::AppKit, PopupKind::ChromiumSelect] {
+            for title in ["Dragon fruit", "United States", "A\u{a0}B"] {
+                assert!(matches!(keys_for(title, kind), Err(Refusal::Space { .. })));
+            }
         }
     }
 }

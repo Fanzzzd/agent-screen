@@ -94,7 +94,7 @@ fn mac() -> Mac {
 }
 
 fn find(app: &str) -> Option<PathBuf> {
-    find_app(app, "/Users/me", &mac())
+    resolve_app(app, "/Users/me", &mac()).ok()
 }
 
 #[test]

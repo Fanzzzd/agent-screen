@@ -416,12 +416,6 @@ fn backspace_deletes_the_selection_or_the_character_before_the_caret() {
     assert_eq!(delete_backward("a😀", None), ("a".into(), 1));
 }
 
-#[test]
-fn a_press_goes_in_only_on_an_element_that_lists_it() {
-    assert!(press_goes_in(true));
-    assert!(!press_goes_in(false));
-}
-
 const FRONTS: [Front; 5] = [
     Front::No,
     Front::TargetFocused,

@@ -1,6 +1,4 @@
-use super::lookup::{
-    AppCandidate, AppLookup, AppLookupError, InstalledBundle, find_app, resolve_app,
-};
+use super::lookup::{AppCandidate, AppLookup, AppLookupError, InstalledBundle, resolve_app};
 use crate::host::{Path, PathBuf};
 
 fn path_key(path: &Path) -> String {
@@ -290,7 +288,6 @@ fn ambiguous_normalized_matches_return_candidates_instead_of_guessing() {
             },
         ])
     );
-    assert_eq!(find_app("foo_bar", "/Users/me", &mac), None);
 }
 
 #[test]

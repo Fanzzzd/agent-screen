@@ -168,17 +168,12 @@ impl Queue {
     }
 
     /// `owner` acted on its display another way: what it queued earlier no
-    /// longer applies, as when a newer action replaces it.
+    /// longer applies, as when a newer action replaces it. Forgets its front
+    /// requests still waiting, and those that ended. One that ended stays
+    /// while a call has yet to read how, a withdrawn one too: it may have
+    /// sent something. Those of an owner that is gone go here once read, as
+    /// no action of its own follows.
     pub fn replace_fronts(&mut self, owner: &Owner) {
-        self.drop_fronts(owner);
-    }
-
-    /// Forget `owner`'s front requests still waiting, and those that ended:
-    /// a newer action replaced them. One that ended stays while a call has
-    /// yet to read how, a withdrawn one too: it may have sent something.
-    /// Those of an owner that is gone go here once read, as no action of
-    /// its own follows.
-    pub(super) fn drop_fronts(&mut self, owner: &Owner) {
         let owners = &self.owners;
         self.requests.retain(|_, r| {
             let ended = r.status.terminal() && !r.unread();

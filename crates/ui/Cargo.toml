@@ -10,5 +10,8 @@ description = "Shared GPUI 0.3 design system, tokens, SVG icon assets, and cross
 agent-screen-model.workspace = true
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "0905f884a690af7dd70e260767bad81ec3d8c862", default-features = false }
 
+[dev-dependencies]
+fs-err.workspace = true
+
 [lints]
 workspace = true

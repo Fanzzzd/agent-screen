@@ -289,7 +289,8 @@ impl Notice {
         self.warned = false;
     }
 
-    /// Later: the card goes. The menu still offers the update.
+    /// Later, or no update waits any more: the card goes. The menu still
+    /// offers an update that waits.
     pub fn dismiss(&mut self) {
         self.showing = None;
         self.warned = false;
@@ -325,12 +326,6 @@ impl Notice {
         self.show(version);
         self.warned = true;
         false
-    }
-
-    /// No update waits any more: the card goes.
-    pub fn clear(&mut self) {
-        self.showing = None;
-        self.warned = false;
     }
 
     pub fn showing(&self) -> Option<&str> {

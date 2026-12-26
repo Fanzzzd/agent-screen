@@ -85,11 +85,6 @@ pub struct Phones {
     /// keyed by lowercased device name (since Mirroring reuses one shared ID
     /// across different physical iPhones).
     restored_mirroring_seq: BTreeMap<String, u64>,
-    /// Dismissed IDs loaded from a legacy array JSON file (pre-metadata schema)
-    /// that have not yet been backfilled from a live scan. Only these IDs are
-    /// eligible for one-time name backfill on `sync`; an explicit dismissal of
-    /// an unnamed Mirroring window is never backfilled onto another iPhone.
-    legacy_dismissed: BTreeSet<PhoneId>,
     pub requests: VecDeque<PhoneAccessRequest>,
     next_request_id: u64,
     next_attachment_id: u64,
@@ -201,20 +196,6 @@ impl Phones {
     }
 
     fn sync_dismissals(&mut self) {
-        // Backfill device-name metadata ONLY for IDs loaded from a legacy array
-        // JSON file (never for an explicit dismissal of an unnamed Mirroring
-        // window, which must not later bind to whichever iPhone Mirroring opens).
-        let legacy_online: Vec<PhoneId> = self
-            .devices
-            .keys()
-            .filter(|id| self.dismissed.contains(*id) && self.legacy_dismissed.contains(*id))
-            .cloned()
-            .collect();
-        for id in legacy_online {
-            if self.note_dismissed_name_if_missing(&id) {
-                self.legacy_dismissed.remove(&id);
-            }
-        }
         // Propagate dismissal across an active, explicitly named iPhone
         // Mirroring + USB pair (never for unnamed "iPhone Mirroring" or iPads),
         // UNLESS the visible side was explicitly restored more recently than

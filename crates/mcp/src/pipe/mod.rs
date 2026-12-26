@@ -144,7 +144,7 @@ pub(crate) fn reply_line(value: &Value) -> Vec<u8> {
 }
 
 /// Only the parts of a JSON-RPC line the pipe looks at.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Head {
     #[serde(default)]
     id: Option<Value>,
@@ -162,11 +162,7 @@ struct HeadParams {
 }
 
 fn head(line: &[u8]) -> Head {
-    serde_json::from_slice(line).unwrap_or(Head {
-        id: None,
-        method: None,
-        params: None,
-    })
+    serde_json::from_slice(line).unwrap_or_default()
 }
 
 /// A request the app hasn't answered: its id, its method and, for a tool

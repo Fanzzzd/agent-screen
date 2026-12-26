@@ -698,19 +698,6 @@ fn an_instance_named_default_in_another_case_never_imports_the_users_grant() {
     );
 }
 
-/// A file that fell back to memory keeps the write for this launch, yet
-/// says it isn't saved, so the caller saves it again.
-#[test]
-fn volatile_put_is_not_durable() {
-    let dir = folder("volatile-put");
-    // A folder where the database goes: SQLite can't open it.
-    fs_err::create_dir(dir.join("state.sqlite3")).unwrap();
-    let store = Store::open(&dir, None);
-    assert!(!store.put(&Count(5)));
-    assert_eq!(store.get::<Count>(), Some(Count(5)));
-    assert!(Store::open_in_memory().put(&Count(5)));
-}
-
 #[test]
 fn permissions_seen_round_trips() {
     let seen = PermissionsSeen {

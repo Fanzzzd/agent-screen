@@ -86,7 +86,7 @@ fn stale_transfer_cleanup_never_mutates_replaced_source_or_newer_turn_moving() {
     // Take Back forgets the old turn slot; a new turn starts moving for the same window.
     d.turns.forget(123);
     d.turn_join(123, 8, 30, "WeCom", 7, 200);
-    let new_tok = d.turns.start_moving_to(123, 7).unwrap();
+    let new_tok = d.turns.start_moving_to_with_origin(123, 7, None).unwrap();
     assert_ne!(old_tok, new_tok);
     assert!(d.turns.slot(123).unwrap().moving);
 
@@ -278,28 +278,28 @@ fn ending_destination_during_inflight_short_visit_preserves_return_priority() {
 fn at_the_timeout_a_window_moving_to_the_call_is_arriving() {
     let mut d = sessions();
     d.turn_join(123, 7, 30, "WeCom", 8, 0);
-    assert!(!d.turns.arriving(123, 8));
+    assert!(!d.turns.moving_to(123, 8));
     // A move to another display leaves display 8 in line.
     let other = transfer(&mut d, 7, 9, wecom(), "WeCom", 100).unwrap();
-    assert!(!d.turns.arriving(123, 8));
+    assert!(!d.turns.moving_to(123, 8));
     let tok = other.move_token.unwrap();
     d.undo_transfer(other);
     d.turns.stop_moving(123, tok);
     assert!(!d.turns.slot(123).unwrap().moving);
     // The move to display 8 runs: the window is arriving.
     let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 200).unwrap();
-    assert!(d.turns.arriving(123, 8));
-    assert!(!d.turns.arriving(123, 9));
+    assert!(d.turns.moving_to(123, 8));
+    assert!(!d.turns.moving_to(123, 9));
     // It rolls back: in line again.
     let tok = moved.move_token.unwrap();
     d.undo_transfer(moved);
     d.turns.stop_moving(123, tok);
-    assert!(!d.turns.arriving(123, 8));
+    assert!(!d.turns.moving_to(123, 8));
     // It lands by the call's last check: the call has it, no timeout.
     let moved = transfer(&mut d, 7, 8, wecom(), "WeCom", 300).unwrap();
     assert!(d.turn_moved_if(123, 8, Why::Done, None, 400, moved.move_token, None));
     d.finish_transfer(&moved);
-    assert!(!d.turns.arriving(123, 8));
+    assert!(!d.turns.moving_to(123, 8));
     assert!(d.turn_landed(123, 8));
     assert!(!d.turn_landed(123, 7));
 }

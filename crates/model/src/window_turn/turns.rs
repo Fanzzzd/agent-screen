@@ -173,6 +173,19 @@ impl Turns {
         self.set_turn_with(display, window, pid, app, turn, Promise::default(), None, 0)
     }
 
+    /// `window`'s slot, a new one held by `holder` when it has none.
+    fn slot_for(&mut self, window: WindowId, holder: DisplayId, pid: i32, app: &str) -> &mut Slot {
+        let next_slot_id = &mut self.next_slot_id;
+        let slot = self.slots.entry(window).or_insert_with(|| {
+            *next_slot_id += 1;
+            Slot::new(*next_slot_id, holder, pid, app)
+        });
+        if slot.app.is_empty() {
+            slot.app = app.to_string();
+        }
+        slot
+    }
+
     /// Like [`Turns::set_turn`], recording an optional holder `purpose` and
     /// structured yield [`Promise`] (`in_seconds` / `at_step_end`) (#412).
     #[expect(
@@ -190,56 +203,24 @@ impl Turns {
         purpose: Option<&str>,
         now_ms: u64,
     ) -> bool {
-        let next_slot_id = &mut self.next_slot_id;
-        let slot = self.slots.entry(window).or_insert_with(|| {
-            *next_slot_id += 1;
-            Slot::new(*next_slot_id, display, pid, app)
-        });
-        if slot.app.is_empty() {
-            slot.app = app.to_string();
-        }
+        let slot = self.slot_for(window, display, pid, app);
         if slot.holder == display {
             if let Some(clean) = purpose.and_then(clean_purpose) {
                 slot.purpose = Some(clean);
             }
-            match turn {
-                Turn::Free if promise.in_seconds.is_some() && !promise.at_step_end => {
+            let after = |s: u64| now_ms.saturating_add(s.min(MAX_NEGOTIATION_SECS) * 1000);
+            (slot.turn, slot.released, slot.yield_at_ms, slot.at_step_end) = match turn {
+                Turn::Free if promise.at_step_end => {
+                    (Turn::Free, true, promise.in_seconds.map(after), true)
+                }
+                Turn::Free => match promise.in_seconds.filter(|&s| s > 0) {
                     // `turn: "free"` with `in_seconds: N`: keep using until
                     // the promised deadline (unless already idle), then yield.
-                    let secs = promise.in_seconds.unwrap_or(0).min(MAX_NEGOTIATION_SECS);
-                    if secs == 0 {
-                        slot.turn = Turn::Free;
-                        slot.released = true;
-                        slot.yield_at_ms = None;
-                        slot.at_step_end = false;
-                    } else {
-                        slot.turn = Turn::Use;
-                        slot.released = false;
-                        slot.yield_at_ms = Some(now_ms.saturating_add(secs * 1000));
-                        slot.at_step_end = false;
-                    }
-                }
-                Turn::Free if promise.at_step_end => {
-                    slot.turn = Turn::Free;
-                    slot.released = true;
-                    slot.at_step_end = true;
-                    slot.yield_at_ms = promise
-                        .in_seconds
-                        .map(|s| now_ms.saturating_add(s.min(MAX_NEGOTIATION_SECS) * 1000));
-                }
-                Turn::Free => {
-                    slot.turn = Turn::Free;
-                    slot.released = true;
-                    slot.yield_at_ms = None;
-                    slot.at_step_end = false;
-                }
-                Turn::Use | Turn::Done => {
-                    slot.turn = turn;
-                    slot.released = false;
-                    slot.yield_at_ms = None;
-                    slot.at_step_end = false;
-                }
-            }
+                    Some(s) => (Turn::Use, false, Some(after(s)), false),
+                    None => (Turn::Free, true, None, false),
+                },
+                Turn::Use | Turn::Done => (turn, false, None, false),
+            };
             true
         } else if slot.away.as_ref().is_some_and(|a| a.from == display) {
             if turn == Turn::Done {
@@ -264,14 +245,7 @@ impl Turns {
         let Some(clean) = clean_purpose(purpose) else {
             return false;
         };
-        let next_slot_id = &mut self.next_slot_id;
-        let slot = self.slots.entry(window).or_insert_with(|| {
-            *next_slot_id += 1;
-            Slot::new(*next_slot_id, display, pid, app)
-        });
-        if slot.app.is_empty() {
-            slot.app = app.to_string();
-        }
+        let slot = self.slot_for(window, display, pid, app);
         if slot.holder == display {
             slot.purpose = Some(clean);
             true
@@ -285,16 +259,9 @@ impl Turns {
     /// `turn_transfer_on_review` starts a move for a waiter that already called
     /// `join_with_intent`, or for a return move where `to` is not a waiter).
     pub fn ensure_slot(&mut self, window: WindowId, holder: DisplayId, pid: i32, app: &str) {
-        let next_slot_id = &mut self.next_slot_id;
-        let slot = self.slots.entry(window).or_insert_with(|| {
-            *next_slot_id += 1;
-            Slot::new(*next_slot_id, holder, pid, app)
-        });
+        let slot = self.slot_for(window, holder, pid, app);
         if !slot.moving {
             slot.holder = holder;
-        }
-        if slot.app.is_empty() {
-            slot.app = app.to_string();
         }
     }
 
@@ -317,22 +284,15 @@ impl Turns {
         intent: Intent,
         now_ms: u64,
     ) -> u64 {
-        let next_slot_id = &mut self.next_slot_id;
-        let slot = self.slots.entry(window).or_insert_with(|| {
-            *next_slot_id += 1;
-            Slot::new(*next_slot_id, holder, pid, app)
-        });
+        self.next_call_token += 1;
+        let call_token = self.next_call_token;
+        let slot = self.slot_for(window, holder, pid, app);
         if !slot.moving {
             slot.holder = holder;
-        }
-        if slot.app.is_empty() {
-            slot.app = app.to_string();
         }
         // An expired place is not kept: the call joins at the back with a
         // fresh `since_ms`, so it inherits none of its old wait (#481).
         slot.waiters.retain(|w| !w.expired(now_ms));
-        self.next_call_token += 1;
-        let call_token = self.next_call_token;
         match slot.waiters.iter_mut().find(|w| w.display == waiter) {
             Some(w) => {
                 w.in_flight = true;
@@ -400,6 +360,10 @@ impl Turns {
     }
 
     /// A move of `window` to `display` runs: the window is arriving there.
+    /// A call of `display`'s for it that times out then (ADR 0030) answers
+    /// `window_pending` and applies no frame; the repeat by `window_id` does.
+    /// A move that already finished is judged by its commit time
+    /// ([`crate::model::Displays::turn_landed_by`]).
     pub fn moving_to(&self, window: WindowId, display: DisplayId) -> bool {
         self.slot(window)
             .is_some_and(|s| s.moving && s.moving_to == Some(display))
@@ -412,15 +376,6 @@ impl Turns {
             .iter()
             .find(|w| w.display == waiter)
             .map(|w| w.call_token)
-    }
-
-    /// Whether display `waiter`'s call for `window`, at its timeout, says
-    /// the window is arriving (ADR 0030): the mover is moving it to
-    /// `waiter`. The call answers `window_pending` and applies no frame;
-    /// the repeat by `window_id` does. A move that already finished is
-    /// judged by its commit time ([`crate::model::Displays::turn_landed_by`]).
-    pub fn arriving(&self, window: WindowId, waiter: DisplayId) -> bool {
-        self.moving_to(window, waiter)
     }
 
     pub fn slot_id(&self, window: WindowId) -> Option<u64> {
@@ -440,12 +395,7 @@ impl Turns {
 
     /// Mark `window` as moving to `to` and return a unique token so only this
     /// transfer's cleanup can clear its `moving` flag. Recording `to` also
-    /// blocks overlapping input replay on `to` (#412).
-    pub fn start_moving_to(&mut self, window: WindowId, to: DisplayId) -> Option<u64> {
-        self.start_moving_to_with_origin(window, to, None)
-    }
-
-    /// Like [`Turns::start_moving_to`], preserving the source window's
+    /// blocks overlapping input replay on `to` (#412). Preserves the source window's
     /// [`crate::model::Origin`] while the transfer is in flight so
     /// `end_display` on the source display defers Handover settlement until
     /// commit or rollback even on a first transfer.

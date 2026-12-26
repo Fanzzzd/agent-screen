@@ -183,11 +183,6 @@ impl ReparkState {
         (shifts, active_moves)
     }
 
-    /// Complete `generation` when every planned shift succeeded.
-    pub fn finish(&mut self, generation: u64) -> bool {
-        self.finish_with_failures(generation, &[]).0
-    }
-
     /// Complete `generation`, recording `failed` targets so the next pass
     /// retries them up to [`MAX_PENDING_SHIFT_FAILURES`] failures. Returns
     /// `(rerun, first_failures)` where `first_failures` lists targets failing
