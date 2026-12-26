@@ -9,7 +9,15 @@ use crate::ui::peek;
 use crate::ui::viewer::{self, WindowMenu};
 use crate::ui::window_picker;
 use gpui::{App, Context};
+use objc2_foundation::NSRect;
 use std::time::{Duration, Instant};
+
+pub(super) fn below_button(b: gpui::Bounds<gpui::Pixels>, frame: NSRect) -> (f64, f64) {
+    (
+        frame.origin.x + f64::from(f32::from(b.origin.x)),
+        frame.origin.y + frame.size.height - f64::from(f32::from(b.origin.y + b.size.height)) - 4.0,
+    )
+}
 
 impl Shell {
     pub(super) fn build_display_menu(core: &Core, id: DisplayId) -> Option<native::Menu> {
@@ -35,18 +43,22 @@ impl Shell {
         Some(menu)
     }
 
-    pub(crate) fn display_menu(&mut self, id: DisplayId, at: Option<(f64, f64)>, cx: &App) {
-        let Some(menu) = Self::build_display_menu(self.core.read(cx), id) else {
-            return;
-        };
+    fn menu_point(&mut self, at: Option<(f64, f64)>) -> (f64, f64) {
         let debug_at = self
             .debug_menu_at
             .take()
             .map(|(x, y)| (x, native::primary_height() - y));
-        let (x, y) = at.or(debug_at).unwrap_or_else(|| {
+        at.or(debug_at).unwrap_or_else(|| {
             let (x, y) = native::mouse_location();
             (x - 12.0, y - 14.0)
-        });
+        })
+    }
+
+    pub(crate) fn display_menu(&mut self, id: DisplayId, at: Option<(f64, f64)>, cx: &App) {
+        let Some(menu) = Self::build_display_menu(self.core.read(cx), id) else {
+            return;
+        };
+        let (x, y) = self.menu_point(at);
         menu.pop_up_at(x, y);
     }
 
@@ -61,15 +73,9 @@ impl Shell {
         button: Option<gpui::Bounds<gpui::Pixels>>,
         cx: &mut Context<Self>,
     ) {
-        let at = button.zip(self.viewer.as_ref()).map(|(b, (_, window))| {
-            let frame = native::window_frame(window);
-            (
-                frame.origin.x + f64::from(f32::from(b.origin.x)),
-                frame.origin.y + frame.size.height
-                    - f64::from(f32::from(b.origin.y + b.size.height))
-                    - 4.0,
-            )
-        });
+        let at = button
+            .zip(self.viewer.as_ref())
+            .map(|(b, (_, window))| below_button(b, native::window_frame(window)));
         // The click on the button made the Viewer key: whether it was
         // before.
         let viewer_key = button.and_then(|_| viewer_input::key_before_press());
@@ -92,14 +98,7 @@ impl Shell {
         if core.displays.get(id).is_none() {
             return;
         }
-        let debug_at = self
-            .debug_menu_at
-            .take()
-            .map(|(x, y)| (x, native::primary_height() - y));
-        let (x, y) = at.or(debug_at).unwrap_or_else(|| {
-            let (x, y) = native::mouse_location();
-            (x - 12.0, y - 14.0)
-        });
+        let (x, y) = self.menu_point(at);
         let menu = native::Menu::new("");
         match which {
             WindowMenu::Give => {

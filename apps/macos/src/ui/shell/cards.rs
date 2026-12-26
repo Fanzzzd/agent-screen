@@ -120,22 +120,12 @@ impl Shell {
             self.resumed_card_shown = false;
             return;
         };
-        let (w, h) = (f64::from(help::WIDTH), f64::from(resumed::height()));
-        let anchor = self.anchor();
-        let (mid, top) = (
-            anchor.origin.x + anchor.size.width / 2.0,
-            anchor.origin.y - 6.0,
+        self.drop_card(
+            window,
+            screen,
+            f64::from(help::WIDTH),
+            f64::from(resumed::height()),
         );
-        let x = (mid - w / 2.0)
-            .min(screen.origin.x + screen.size.width - w - 8.0)
-            .max(screen.origin.x + 8.0);
-        let frame = rect(x.round(), (top - h).round(), w, h);
-        native::later(move || {
-            native::set_alpha(&window, 0.0);
-            native::set_frame(&window, offset(frame, 10.0));
-            native::order_front(&window);
-            native::animate(&window, frame, 1.0, 0.24);
-        });
     }
 
     /// The Resumed card for `debugCard`.
@@ -190,16 +180,8 @@ impl Shell {
             && !self.crash_card_shown
             && !self.update_card_shown
             && !self.peek.shown();
-        if !want {
-            if self.device_card_shown {
-                self.device_card_shown = false;
-                native::hide_giving_back(&window);
-            } else {
-                native::card_keys_for(&window, false);
-            }
-            return;
-        }
-        let Some((screen, visible)) = self.host_screen() else {
+        let host = if want { self.host_screen() } else { None };
+        let Some((screen, visible)) = host else {
             if self.device_card_shown {
                 self.device_card_shown = false;
                 native::hide_giving_back(&window);
@@ -232,10 +214,7 @@ impl Shell {
             reason = "a screen's height in points fits f32"
         )]
         let max_h = (visible.size.height - 16.0).max(f64::from(device_card::MIN_HEIGHT)) as f32;
-        let (w, h) = (
-            f64::from(device_card::WIDTH),
-            f64::from(device_card::clamped_height(raw_h, max_h)),
-        );
+        let (w, h) = (f64::from(device_card::WIDTH), f64::from(raw_h.min(max_h)));
         let anchor = self.anchor();
         let (mid, top) = (
             anchor.origin.x + anchor.size.width / 2.0,
@@ -358,7 +337,13 @@ impl Shell {
         self.open_reply_draft(cx);
     }
 
-    fn drop_card(&self, window: Retained<NSWindow>, screen: NSRect, w: f64, h: f64) -> NSRect {
+    pub(super) fn drop_card(
+        &self,
+        window: Retained<NSWindow>,
+        screen: NSRect,
+        w: f64,
+        h: f64,
+    ) -> NSRect {
         let anchor = self.anchor();
         let (mid, top) = (
             anchor.origin.x + anchor.size.width / 2.0,

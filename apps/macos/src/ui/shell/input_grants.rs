@@ -401,47 +401,10 @@ fn prepare_mode_grant_lock(
     Ok((lock_id, grant_emg_seq))
 }
 
-pub(super) fn acquire_loan_lock(
-    grant_emergency_seq: u64,
-    existing: Option<crate::mac::armed_hold::LockId>,
-    ensure_lock: impl FnOnce(
-        Option<crate::mac::armed_hold::LockId>,
-        u64,
-    ) -> Result<
-        crate::mac::armed_hold::LockId,
-        crate::mac::armed_hold::AcquireError,
-    >,
-) -> Result<crate::mac::armed_hold::LockId, crate::mac::armed_hold::AcquireError> {
-    ensure_lock(existing, grant_emergency_seq)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::acquire_loan_lock;
-    use crate::mac::armed_hold::{self, AcquireError, LockId};
+    use crate::mac::armed_hold::{self, AcquireError};
     use agent_screen_model::autonomy::Mode;
-
-    #[test]
-    fn loan_lock_fails_closed_when_acquisition_fails() {
-        let err = acquire_loan_lock(5, None, |_, _| Err(AcquireError::Unavailable)).unwrap_err();
-        assert_eq!(err, AcquireError::Unavailable);
-        assert!(err.reason().contains("input lock could not start"));
-
-        let stale = LockId::for_test(1);
-        assert_eq!(
-            acquire_loan_lock(5, Some(stale), |_, _| Err(AcquireError::Unavailable)),
-            Err(AcquireError::Unavailable)
-        );
-
-        let fresh = LockId::for_test(2);
-        assert_eq!(
-            acquire_loan_lock(5, Some(stale), |_, seq| {
-                assert_eq!(seq, 5);
-                Ok(fresh)
-            }),
-            Ok(fresh)
-        );
-    }
 
     #[test]
     fn stale_grant_never_reacquires_when_emergency_seq_advances_before_state_acquire() {
@@ -449,10 +412,8 @@ mod tests {
         let grant_seq = armed_hold::emergency_seq();
         let initial = armed_hold::test_start_lock(Mode::Auto);
         assert_eq!(
-            acquire_loan_lock(grant_seq, Some(initial), |existing, seq| {
-                armed_hold::test_ensure_lock_with(existing, seq, || {
-                    panic!("active lock must be reused under STATE")
-                })
+            armed_hold::test_ensure_lock_with(Some(initial), grant_seq, || {
+                panic!("active lock must be reused under STATE")
             }),
             Ok(initial)
         );
@@ -462,14 +423,17 @@ mod tests {
         armed_hold::unlock_id(initial);
         assert!(!armed_hold::locked());
         let race_lock = armed_hold::test_start_lock(Mode::Yolo);
-        let err = acquire_loan_lock(grant_seq, None, |existing, seq| {
-            armed_hold::test_ensure_lock_with(existing, seq, || {
-                assert!(armed_hold::test_emergency_unlock(race_lock));
-            })
+        let err = armed_hold::test_ensure_lock_with(None, grant_seq, || {
+            assert!(armed_hold::test_emergency_unlock(race_lock));
         })
         .unwrap_err();
         assert_eq!(err, AcquireError::EmergencyStopped);
         assert!(err.reason().contains("emergency unlock"));
+        assert!(
+            AcquireError::Unavailable
+                .reason()
+                .contains("input lock could not start")
+        );
         assert!(!armed_hold::locked());
     }
 }
