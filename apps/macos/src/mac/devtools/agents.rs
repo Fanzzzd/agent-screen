@@ -66,6 +66,7 @@ fn quitting<T>(force: bool, quit: impl FnOnce() -> T) -> Option<T> {
 pub(crate) fn mark_agents(pid: i32, profile_argument: &str) {
     static WATCH: std::sync::Once = std::sync::Once::new();
     agents().insert(pid, (Instant::now(), profile_argument.to_string()));
+    channel::note_agents(pid, profile_argument);
     std::thread::spawn(move || {
         if let Some(c) = channel(pid, Duration::from_secs(15)) {
             c.discover();
@@ -88,10 +89,6 @@ pub(crate) fn mark_agents(pid: i32, profile_argument: &str) {
 /// Whether `pid` is an agents' browser instance Agent Screen started.
 pub(crate) fn is_agents(pid: i32) -> bool {
     agents().contains_key(&pid)
-}
-
-pub(super) fn profile_of(pid: i32) -> Option<String> {
-    agents().get(&pid).map(|(_, argument)| argument.clone())
 }
 
 /// Whether any agents' browser instance Agent Screen started may run.
