@@ -45,9 +45,9 @@ fn main() -> ExitCode {
                 "the harness's user window stands in for your own browser window, on your screen on purpose",
             );
             stop_test_app();
-            let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
             let front = probe(&["frontpid"])?;
             let source = probe(&["source"])?;
+            let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
             let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| {
                 let control = Control::connect()?;
                 let made = control.call(
