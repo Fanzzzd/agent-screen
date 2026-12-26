@@ -18,18 +18,10 @@ const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 /// Callback returning a JPEG-encoded frame for a live display.
 pub(crate) type FrameSource = Arc<dyn Fn() -> anyhow::Result<Vec<u8>> + Send + Sync>;
 
+#[derive(Default)]
 pub(super) struct Registry {
     pub(super) tokens: PreviewTokens,
     pub(super) sources: HashMap<DisplayId, FrameSource>,
-}
-
-impl Default for Registry {
-    fn default() -> Self {
-        Self {
-            tokens: PreviewTokens::new(),
-            sources: HashMap::new(),
-        }
-    }
 }
 
 pub(super) struct ServerState {

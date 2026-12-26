@@ -14,8 +14,6 @@ reviews:
   path_filters:
     - "!**/target/**"
     - "!vendor/**"
-    - "!rust/**"
-    - "!bench/**"
   path_instructions:
     - path: "apps/macos/src/mac/**"
       instructions: >-

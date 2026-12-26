@@ -73,7 +73,6 @@ struct Origin {
     client: String,
     profile_token: String,
     saved_pids: HashMap<u32, u64>,
-    in_takeover: bool,
     user_takeover: bool,
     help_reason: Option<String>,
 }
@@ -140,7 +139,6 @@ impl LinuxDisplay {
         if let Some(meta) = saved_meta.filter(|m| m.sway_pid.is_some() && m.sway_pid == sway_pid) {
             from.pending_owner = Some(meta.session_key.clone());
             from.profile_token.clone_from(&meta.profile_token);
-            from.in_takeover = meta.in_takeover;
             from.user_takeover = meta.user_takeover;
             from.help_reason.clone_from(&meta.help_reason);
         } else {
@@ -157,7 +155,7 @@ impl LinuxDisplay {
     ) -> Result<Arc<Self>> {
         let (width, height) = (compositor.width, compositor.height);
         let in_takeover = Arc::new(AtomicBool::new(
-            from.in_takeover || from.user_takeover || from.help_reason.is_some(),
+            from.user_takeover || from.help_reason.is_some(),
         ));
         let capture = CaptureHandle::new(compositor.env.wayland_socket.clone());
         let elements = Elements::default();
@@ -237,20 +235,15 @@ impl LinuxDisplay {
         let session_key = self
             .owner_session()
             .or_else(|| self.pending_owner_session())?;
-        let (in_takeover, user_takeover, help_reason) = {
+        let (user_takeover, help_reason) = {
             let state = self.takeover.lock();
-            (
-                self.in_takeover.load(Ordering::Acquire),
-                state.user_takeover,
-                state.help_reason.clone(),
-            )
+            (state.user_takeover, state.help_reason.clone())
         };
         Some(crate::state::SavedDisplayMeta {
             display_id: self.id,
             session_key,
             profile_token: self.profile_token.clone(),
             sway_pid: self.sway_pid,
-            in_takeover,
             user_takeover,
             help_reason,
         })
@@ -298,11 +291,6 @@ impl LinuxDisplay {
 
     pub(crate) fn client_name(&self) -> String {
         self.client.lock().clone()
-    }
-
-    /// Takes no lock, so nobody who asks waits for Sway.
-    pub(crate) fn display_env(&self) -> &DisplayEnv {
-        &self.env
     }
 
     /// Atomically snapshot `(in_takeover, has_open_help, last_resolution)` under the Takeover lock.
@@ -465,7 +453,7 @@ impl LinuxDisplay {
 
     pub(crate) fn windows(&self) -> Result<Vec<SwayWindow>> {
         // Sway may take seconds, so nobody waits for the compositor meanwhile.
-        let windows = read_windows(&self.display_env().sway_socket)?;
+        let windows = read_windows(&self.env.sway_socket)?;
         self.saw_windows(&windows);
         Ok(windows)
     }

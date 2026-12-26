@@ -31,14 +31,7 @@ config="${1:-release}"
 installed="$(installed_app "$config")"
 built="$ROOT/target/${installed##*/}"
 
-local_install="${AGENTSCREEN_LOCAL_INSTALL:-1}"
-case "$local_install" in
-  0|1) ;;
-  *)
-    echo "error: AGENTSCREEN_LOCAL_INSTALL must be 0 or 1, not '$local_install'" >&2
-    exit 1
-    ;;
-esac
+local_install="$(flag AGENTSCREEN_LOCAL_INSTALL 1)"
 
 if [[ "$config" == release ]]; then
   if [[ "$local_install" == 1 ]]; then

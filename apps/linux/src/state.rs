@@ -16,8 +16,6 @@ pub(crate) struct SavedDisplayMeta {
     pub profile_token: String,
     pub sway_pid: Option<(u32, u64)>,
     #[serde(default)]
-    pub in_takeover: bool,
-    #[serde(default)]
     pub user_takeover: bool,
     #[serde(default)]
     pub help_reason: Option<String>,
@@ -166,7 +164,6 @@ mod tests {
                 session_key: "sess-a".into(),
                 profile_token: "deadbeef".into(),
                 sway_pid: Some((4242, 999_111)),
-                in_takeover: true,
                 user_takeover: true,
                 help_reason: Some("solve login".into()),
             }],
