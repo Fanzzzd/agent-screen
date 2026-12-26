@@ -93,7 +93,7 @@ pub(super) fn tools() -> Vec<Value> {
             "When the app is also the user's front app, with another of its windows focused, a single left click and type",
             "go in through accessibility. Other input waits up to 30 s for that window to lose focus, then returns",
             "input_pending with a request_id. It runs only while a call waits, so after any input_pending call input_queue",
-            "wait with that request_id before any other action on this display, and repeat it while the state is queued or waiting_for_app.",
+            "wait with that request_id before any other action on this display, and repeat it while the state is queued, approved, waiting_for_app or running.",
             "If wait answers ready true, repeat the same action: that runs it.",
             "It runs once the user leaves, or at once if they press Let the agent continue. Another action of yours on the display",
             "replaces it, and end_display drops it.",
