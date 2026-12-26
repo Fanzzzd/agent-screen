@@ -41,7 +41,15 @@ impl Owners {
     }
 
     fn read<R>(&self, take: impl FnOnce(&HashMap<u32, i32>) -> R) -> Option<R> {
-        let mut ids = ordered_ids(self.option);
+        self.read_with(ordered_ids(self.option), || read_owners(self.option), take)
+    }
+
+    fn read_with<R>(
+        &self,
+        mut ids: Vec<u32>,
+        describe: impl FnOnce() -> Option<HashMap<u32, i32>>,
+        take: impl FnOnce(&HashMap<u32, i32>) -> R,
+    ) -> Option<R> {
         ids.sort_unstable();
         let at = Instant::now();
         if let Some(listing) = &*self.last.lock()
@@ -49,10 +57,13 @@ impl Owners {
         {
             return Some(take(&listing.owners));
         }
-        let mut owners = read_owners(self.option)?;
+        let mut owners = describe()?;
         // One that opened after the ids were listed may be gone by the next look,
         // which would then find the same ids.
-        owners.retain(|id, _| ids.binary_search(id).is_ok());
+        // No ids means that listing failed, which says nothing about the owners.
+        if !ids.is_empty() {
+            owners.retain(|id, _| ids.binary_search(id).is_ok());
+        }
         let taken = take(&owners);
         *self.last.lock() = Some(Listing { ids, at, owners });
         Some(taken)
@@ -121,5 +132,15 @@ mod tests {
             owners: HashMap::new(),
         };
         assert!(!listing.serves(&[], at), "a failed listing has no ids");
+    }
+
+    #[test]
+    fn a_failed_id_listing_keeps_the_described_owners() {
+        let owners = Owners::new(ALL_BUT_DESKTOP);
+        let described = HashMap::from([(7, 99)]);
+        assert_eq!(
+            owners.read_with(Vec::new(), || Some(described.clone()), Clone::clone),
+            Some(described)
+        );
     }
 }
