@@ -21,6 +21,11 @@ pub const DEFAULT_IDLE_LIFT_TIMEOUT: Duration = Duration::from_millis(120);
 /// Minimum movement magnitude (in phone screen pixels) needed to begin a scroll contact.
 const MIN_DELTA_EPSILON: f64 = 1e-4;
 
+/// Travel (in phone screen pixels) a scroll that lifted at an edge gathers before
+/// its next contact goes down. iOS takes a contact that lifts within about 10
+/// points for a tap.
+const MIN_REPRESS_TRAVEL: f64 = 30.0;
+
 /// Phase of a Viewer scroll-wheel event.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum WheelPhase {
@@ -115,6 +120,8 @@ fn press_point(x: f64, y: f64, dx: f64, dy: f64, bounds: (f64, f64, f64, f64)) -
 #[derive(Clone, Debug)]
 pub struct TouchScroll {
     active: Option<ActiveContact>,
+    /// Travel since the edge lift of the scroll in progress, too short to press for yet.
+    since_edge: Option<ActiveContact>,
     pointer_active: bool,
     idle_timeout: Duration,
 }
@@ -133,6 +140,7 @@ impl TouchScroll {
     pub fn with_idle_timeout(idle_timeout: Duration) -> Self {
         Self {
             active: None,
+            since_edge: None,
             pointer_active: false,
             idle_timeout,
         }
@@ -149,6 +157,7 @@ impl TouchScroll {
     /// the real touch never collides with the synthetic scroll contact.
     pub fn on_pointer_active(&mut self, active: bool) -> Vec<TouchCmd> {
         self.pointer_active = active;
+        self.since_edge = None;
         if active {
             self.lift_active()
         } else {
@@ -158,6 +167,7 @@ impl TouchScroll {
 
     /// Lift any active synthetic scroll finger (e.g. Viewer closed or session released).
     pub fn cancel(&mut self) -> Vec<TouchCmd> {
+        self.since_edge = None;
         self.lift_active()
     }
 
@@ -184,6 +194,13 @@ impl TouchScroll {
         let has_delta = dx.abs() > MIN_DELTA_EPSILON || dy.abs() > MIN_DELTA_EPSILON;
         let bounds = safe_bounds(event.screen_size);
         let mut cmds = Vec::new();
+
+        let idle = |c: &ActiveContact| now.saturating_sub(c.last_event_at) >= self.idle_timeout;
+        if matches!(event.phase, WheelPhase::Began | WheelPhase::Ended)
+            || self.since_edge.as_ref().is_some_and(idle)
+        {
+            self.since_edge = None;
+        }
 
         if event.phase == WheelPhase::Ended {
             if let Some(contact) = self.active {
@@ -215,9 +232,21 @@ impl TouchScroll {
             return cmds;
         }
 
+        let (mut dx, mut dy) = (dx, dy);
         let contact = if let Some(c) = self.active {
             c
         } else {
+            if let Some(gathered) = self.since_edge.take() {
+                dx += gathered.pos.0;
+                dy += gathered.pos.1;
+                if dx.hypot(dy) <= MIN_REPRESS_TRAVEL {
+                    self.since_edge = Some(ActiveContact {
+                        pos: (dx, dy),
+                        last_event_at: now,
+                    });
+                    return cmds;
+                }
+            }
             let pos = press_point(event.x, event.y, dx, dy, bounds);
             cmds.push(TouchCmd::Down(pos.0, pos.1));
             ActiveContact {
@@ -241,6 +270,10 @@ impl TouchScroll {
         };
         if scroll_left_bounds {
             cmds.extend(self.lift_active());
+            self.since_edge = Some(ActiveContact {
+                pos: (0.0, 0.0),
+                last_event_at: now,
+            });
         }
 
         cmds
@@ -377,6 +410,30 @@ mod tests {
             assert!(x >= min_x && x <= max_x, "x={x} outside [{min_x}, {max_x}]");
             assert!(y >= min_y && y <= max_y, "y={y} outside [{min_y}, {max_y}]");
         }
+    }
+
+    #[test]
+    fn the_short_end_of_a_scroll_that_lifted_at_an_edge_never_taps() {
+        let mut ts = TouchScroll::new();
+        let scroll = |ts: &mut TouchScroll, dy, at| {
+            ts.on_wheel(ev(645.0, 1400.0, 0.0, dy, WheelPhase::Changed), ms(at))
+        };
+        scroll(&mut ts, -1000.0, 0);
+        assert_contact_protocol(
+            &[vec![TouchCmd::Down(0.0, 0.0)], scroll(&mut ts, -400.0, 16)].concat(),
+        );
+        assert!(scroll(&mut ts, -1.0, 32).is_empty());
+        assert!(scroll(&mut ts, -20.0, 48).is_empty());
+        let pressed = scroll(&mut ts, -15.0, 64);
+        assert_eq!(
+            pressed,
+            [TouchCmd::Down(645.0, 1400.0), TouchCmd::Move(645.0, 1364.0)]
+        );
+
+        scroll(&mut ts, -1400.0, 80);
+        assert!(!ts.is_active());
+        // A wheel without phases sends no end; the next notch is a new scroll.
+        assert_eq!(scroll(&mut ts, -10.0, 1000).len(), 2);
     }
 
     #[test]
