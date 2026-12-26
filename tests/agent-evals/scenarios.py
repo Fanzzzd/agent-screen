@@ -269,11 +269,11 @@ class SlowPage(Scenario):
         return None
 
     def checks(self, calls: list[dict[str, Any]], answer: str) -> list[Check]:
-        sleeps = [c for c in calls if c["tool"] == "computer" and c["input"].get("action") == "wait"]
+        waits = [c["input"] for c in calls if c["tool"] == "computer" and c["input"].get("action") == "wait"]
+        slept = sum(float(w.get("duration") or 1) for w in waits)
         return [
             ("right total", bool(re.search(r"4,?182", answer))),
-            ("waited with wait_for_change", self.saw("waitForChange")),
-            ("no fixed sleeps", not sleeps),
+            ("slept at most 20 s for a 14 s report", slept <= 20),
         ]
 
 

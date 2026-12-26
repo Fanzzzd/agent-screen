@@ -451,6 +451,12 @@ class App:
     def do_appNotesGet(self, p: dict[str, Any]) -> dict[str, Any]:
         return {"notes": [], "bundleId": p.get("bundleId"), "note": None, "source": None}
 
+    def do_appNotesSet(self, p: dict[str, Any]) -> dict[str, Any]:
+        return {"bundleId": p.get("bundleId"), "note": p.get("note"), "source": "agent", "changed": True}
+
+    def do_getDiagnostics(self, p: dict[str, Any]) -> dict[str, Any]:
+        return {"app": {"version": "eval"}}
+
 
 def matches(row: str, want: dict[str, str]) -> bool:
     role, text = want.get("role"), want.get("text")

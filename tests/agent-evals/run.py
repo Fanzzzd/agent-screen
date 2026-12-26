@@ -37,7 +37,7 @@ def workspace(root: Path, args: argparse.Namespace) -> Path:
         shutil.copy(args.skill, skill / "SKILL.md")
     if args.claude_md:
         shutil.copy(args.claude_md, project / "CLAUDE.md")
-    hook = {"type": "command", "command": f"/usr/bin/python3 {HERE / 'guard.py'}"}
+    hook = {"type": "command", "command": f"/usr/bin/python3 {HERE / 'guard.py'} || exit 2"}
     settings = {"hooks": {"PreToolUse": [{"matcher": "Bash", "hooks": [hook]}]}}
     (project / ".claude/settings.json").write_text(json.dumps(settings))
     server_command = [str(Path(args.binary).resolve()), "--v1"]

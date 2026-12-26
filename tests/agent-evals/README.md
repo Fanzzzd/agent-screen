@@ -19,7 +19,7 @@ tests/agent-evals/run.py slow_page queued_click --skin 0 --model claude-sonnet-5
 ```
 
 It uses your Claude Code login and its quota. A full pass at `--reps 4` is 72 sessions and takes about
-six minutes with `--jobs 8`. Results go to `target/agent-evals/<time>/`: `summary.md`, and one JSON per
+ten minutes with `--jobs 4`. Results go to `target/agent-evals/<time>/`: `summary.md`, and one JSON per
 session with every call, the app's log and the answer. Read the failing ones before you believe a score.
 
 ## Change something
@@ -35,6 +35,10 @@ session with every call, the app's log and the answer. Read the failing ones bef
 
 Tune on `--skin 0`. Skin 1 has other apps, wording and language: run it once, to confirm.
 Most real sessions never load the skill, so check a change to tool text with `--skill none`.
+
+`dispositions` and `broken_tool` check that an agent follows a rule the tools state, not that its task worked.
+Held input in `mock_app.py` runs after a set number of waits, so these evals don't say how long an agent
+would wait for a real user.
 
 The errors in `mock_app.py` and `scenarios.py` repeat the app's own. When one changes in
 `apps/macos/src/control`, change it here too.
