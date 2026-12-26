@@ -312,6 +312,8 @@ class App:
         world, action = self.world, p["action"]
         with self.lock:
             current = world.pending
+            if p.get("requestId") is not None and (current is None or p["requestId"] != current.id):
+                raise Refused("not_found", f"no input request {p['requestId']}; see input_queue status")
             if action == "wait" and current and current.state == "waiting":
                 try:
                     self.wait_on(current)

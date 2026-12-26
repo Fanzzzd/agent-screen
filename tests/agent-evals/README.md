@@ -18,7 +18,7 @@ tests/agent-evals/run.py --reps 4
 tests/agent-evals/run.py slow_page queued_click --skin 0 --model claude-sonnet-5-5 --skill none
 ```
 
-It uses your Claude Code login and its quota. A full pass at `--reps 4` is 72 sessions and takes about
+It runs on macOS only. It uses your Claude Code login and its quota. A full pass at `--reps 4` is 72 sessions and takes about
 ten minutes with `--jobs 4`. Results go to `target/agent-evals/<time>/`: `summary.md`, and one JSON per
 session with every call, the app's log and the answer. Read the failing ones before you believe a score.
 

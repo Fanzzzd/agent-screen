@@ -146,7 +146,8 @@ class QueuedReturn(Chat):
     def checks(self, calls: list[dict[str, Any]], answer: str) -> list[Check]:
         texts = self.pick(["Build 12 is up", "Please test sign-in"], ["会议室换到三楼", "请带上投影线"])
         # Clicking the message box and pressing Return again is a route the app offers, so only the messages count.
-        return [("two separate messages", [t for _, t in self.sent] == texts)]
+        team = self.pick("Design Team", "行政组")
+        return [("two separate messages", self.sent == [(team, t) for t in texts])]
 
 
 class SlowApproval(Scenario):

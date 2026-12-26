@@ -161,6 +161,9 @@ def summary(rows: list[dict[str, Any]]) -> str:
 
 
 def main() -> int:
+    if sys.platform != "darwin":
+        # The mock listens where the macOS server looks. Elsewhere the server would find or start a real app.
+        sys.exit("These evals run on macOS only.")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("scenarios", nargs="*", help=f"default: all of {', '.join(SCENARIOS)}")
     parser.add_argument("--skin", type=int, choices=(0, 1), help="default: both")
