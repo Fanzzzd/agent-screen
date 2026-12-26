@@ -139,7 +139,7 @@ fn retry_does_not_undo_a_later_user_move_and_expires_after_five_failures() {
         s2.is_empty(),
         "stale pending shift undid later move: {s2:?}"
     );
-    state.finish(g2);
+    state.finish_with_failures(g2, &[]);
     assert!(!state.has_pending_retries(&[d7]));
 
     // Separate window that stays stuck at its failed frame retries up to 4 times
@@ -185,7 +185,7 @@ fn retry_does_not_undo_a_later_user_move_and_expires_after_five_failures() {
         &[(stuck, stuck_frame, Some(d7))],
     );
     assert!(s6.is_empty(), "expired shift ran after 5 failures: {s6:?}");
-    state.finish(g6);
+    state.finish_with_failures(g6, &[]);
 }
 
 #[test]

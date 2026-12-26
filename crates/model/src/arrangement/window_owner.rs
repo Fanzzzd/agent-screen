@@ -2,22 +2,6 @@ use crate::model::{DisplayId, Rect};
 #[cfg(not(test))]
 use crate::prelude::*;
 
-/// Reconciles geometric display placement with explicit placement/handover
-/// records (#204). While a window sits on any virtual display (`on_virtual`),
-/// its active `recorded_owner` wins over transient viewport shifts; once the
-/// window returns to the user's physical screen (`!on_virtual`), geometry wins
-/// so strays and user-returned windows behave normally.
-pub fn resolve_display_owner(
-    geom_display: Option<DisplayId>,
-    on_virtual: bool,
-    recorded_owner: Option<DisplayId>,
-) -> Option<DisplayId> {
-    if !on_virtual {
-        return None;
-    }
-    recorded_owner.or(geom_display)
-}
-
 /// Whether a window with global `bounds` belongs to `area` when the other
 /// online displays cover `others`: it intersects `area`, and no other display
 /// contains its center instead.
@@ -81,7 +65,10 @@ pub fn effective_agent_display(
         }
     }
     let (geom_id, geom_area, on_virtual) = geom?;
-    let owner = resolve_display_owner(on_virtual.then_some(geom_id), on_virtual, recorded_owner)?;
+    if !on_virtual {
+        return None;
+    }
+    let owner = recorded_owner.unwrap_or(geom_id);
     let base = if owner == geom_id {
         geom_area
     } else {

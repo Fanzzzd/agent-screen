@@ -74,7 +74,7 @@ mod tests {
 mod peek_input_tests {
     use super::peek::{peek_activation, peek_outside_press, peek_timer_effect};
     use crate::mac::native::status_icon_event;
-    use agent_screen_model::peek::{Effect, Intent, Mode, OPEN_DELAY_MS, Pointer, Timing};
+    use agent_screen_model::peek::{Effect, Intent, Mode, OPEN_DELAY_MS, Pointer};
     use objc2_app_kit::NSEventType;
 
     const ICON: Pointer = Pointer {
@@ -87,7 +87,7 @@ mod peek_input_tests {
     };
     fn hover() -> Intent {
         let mut intent = Intent::default();
-        intent.pointer(ICON, 0, Timing::default());
+        intent.pointer(ICON, 0);
         let timer = intent.pending().unwrap();
         assert_eq!(
             peek_timer_effect(&mut intent, timer, ICON, OPEN_DELAY_MS, true),
@@ -104,7 +104,7 @@ mod peek_input_tests {
         if let Some(down) = status_icon_event(Some(NSEventType::RightMouseDown), 9) {
             peek_activation(&mut intent, &down, ICON, 301);
         }
-        intent.pointer(OUT, 302, Timing::default());
+        intent.pointer(OUT, 302);
         let close = intent
             .pending()
             .expect("right down must not freeze hover departure");
@@ -144,7 +144,7 @@ mod peek_input_tests {
     #[test]
     fn peek_shell_press_crosses_hover_deadline_without_timer_activation() {
         let mut intent = Intent::default();
-        intent.pointer(ICON, 0, Timing::default());
+        intent.pointer(ICON, 0);
         let timer = intent.pending().unwrap();
         let down = status_icon_event(Some(NSEventType::LeftMouseDown), 1).unwrap();
         let up = status_icon_event(Some(NSEventType::LeftMouseUp), 2).unwrap();
@@ -180,7 +180,7 @@ mod peek_input_tests {
     #[test]
     fn peek_shell_timer_rechecks_permission_and_stale_close_after_pin() {
         let mut intent = Intent::default();
-        intent.pointer(ICON, 0, Timing::default());
+        intent.pointer(ICON, 0);
         let open = intent.pending().unwrap();
         assert_eq!(
             peek_timer_effect(&mut intent, open, ICON, 300, false),
@@ -191,7 +191,7 @@ mod peek_input_tests {
             Effect::None
         );
         let mut intent = hover();
-        intent.pointer(OUT, 400, Timing::default());
+        intent.pointer(OUT, 400);
         let close = intent.pending().unwrap();
         let activate = status_icon_event(None, 0).unwrap();
         assert_eq!(

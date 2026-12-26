@@ -19,7 +19,6 @@ pub struct MeshPeer {
     pub name: String,
     pub host: String,
     pub dns_name: Option<String>,
-    pub os: Option<String>,
     pub online: bool,
     pub suggests_adb: bool,
 }
@@ -231,7 +230,6 @@ pub fn parse_eramesh_status(json: &Value, out: &mut MeshSnapshot) {
                 name,
                 host,
                 dns_name,
-                os: None,
                 online,
                 suggests_adb,
             });
@@ -308,10 +306,9 @@ pub fn parse_tailscale_status(json: &Value, out: &mut MeshSnapshot) {
             let os = peer
                 .get("OS")
                 .and_then(Value::as_str)
-                .filter(|s| !s.is_empty())
-                .map(ToOwned::to_owned);
+                .filter(|s| !s.is_empty());
             let online = peer.get("Online").and_then(Value::as_bool).unwrap_or(false);
-            let suggests_adb = match os.as_deref() {
+            let suggests_adb = match os {
                 Some(os) if os.eq_ignore_ascii_case("android") => true,
                 Some(os) if os.eq_ignore_ascii_case("ios") || os.eq_ignore_ascii_case("ipados") => {
                     false
@@ -323,7 +320,6 @@ pub fn parse_tailscale_status(json: &Value, out: &mut MeshSnapshot) {
                 name,
                 host,
                 dns_name,
-                os,
                 online,
                 suggests_adb,
             });

@@ -319,7 +319,7 @@ fn takeover_blocks_session_moves_and_grants_while_shifting_windows_once() {
             (sheet_win, Rect::new(4020.0, -640.0, 320.0, 200.0)),
         ]
     );
-    assert!(repark.finish(gen1));
+    assert!(repark.finish_with_failures(gen1, &[]).0);
 
     let (gen2, _) = repark.begin(&[7]).unwrap();
     let (shifts2, _) = repark.plan_shifts(
@@ -333,7 +333,7 @@ fn takeover_blocks_session_moves_and_grants_while_shifting_windows_once() {
         ],
     );
     assert!(shifts2.is_empty());
-    assert!(!repark.finish(gen2));
+    assert!(!repark.finish_with_failures(gen2, &[]).0);
     assert_eq!(
         d.may_hand_over(7, user_win, &Authority::Grant { bundle_id: None }),
         Err(Refusal::Takeover)

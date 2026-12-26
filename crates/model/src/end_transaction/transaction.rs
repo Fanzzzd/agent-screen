@@ -98,12 +98,6 @@ impl EndDisplayTransaction {
         self.state().is_terminal()
     }
 
-    /// An ended display must not be swept empty while handover returns or
-    /// transit probes are still in flight.
-    pub fn allows_sweep(&self) -> bool {
-        !self.has_returning()
-    }
-
     pub fn returning_ids(&self) -> Vec<WindowId> {
         self.handovers
             .iter()
@@ -212,7 +206,7 @@ impl EndDisplayTransaction {
     /// Stop waiting for a returning window that stays where it is, for
     /// `review`.
     pub fn release(&mut self, review: ReviewWindow) -> Result<(), TransitionError> {
-        self.returning_entry(review.window_id)?;
+        self.returning_entry_mut(review.window_id)?;
         self.handovers.remove(&review.window_id);
         self.add_review(review);
         Ok(())
@@ -271,7 +265,7 @@ impl EndDisplayTransaction {
         transit_display: DisplayId,
     ) -> Result<(), TransitionError> {
         for target in targets {
-            let _ = self.returning_entry(target.window_id)?;
+            let _ = self.returning_entry_mut(target.window_id)?;
         }
         for target in targets {
             if let Some(entry) = self.handovers.get_mut(&target.window_id) {
@@ -321,20 +315,6 @@ impl EndDisplayTransaction {
             }
         }
         Ok(count)
-    }
-
-    fn returning_entry(&self, window: WindowId) -> Result<&HandoverEntry, TransitionError> {
-        let entry = self
-            .handovers
-            .get(&window)
-            .ok_or(TransitionError::UnknownWindow { window })?;
-        if entry.state.is_terminal() {
-            return Err(TransitionError::AlreadyTerminal {
-                window,
-                current: entry.state.clone(),
-            });
-        }
-        Ok(entry)
     }
 
     fn returning_entry_mut(

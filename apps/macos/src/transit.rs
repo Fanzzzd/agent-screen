@@ -9,7 +9,7 @@
 use crate::core::Core;
 use crate::core::handover::in_flight::owed;
 use crate::model::{DEFAULT_SIZE, DisplayId, GivenBack, Home, Origin, WindowTarget};
-use agent_screen_model::transit::{AfterSend, InTransit, Source, after_send};
+use agent_screen_model::transit::{AfterSend, InTransit, after_send};
 use agent_screen_store::records::Transit as Setting;
 use gpui::{AsyncApp, Entity};
 use std::time::Duration;
@@ -66,7 +66,7 @@ pub(crate) async fn open(core: &Entity<Core>, cx: &mut AsyncApp) -> Option<Displ
         let next = core.update(cx, |c, _| {
             if !c.displays.transit.enabled {
                 Next::Home
-            } else if let Some(Source::Reuse(id)) = c.displays.transit.source(false, false) {
+            } else if let Some(id) = c.displays.transit.display {
                 c.displays.transit.begin_arrival();
                 Next::Reuse(id)
             } else if Opening::Making.reserve(&mut c.transit_opening) {

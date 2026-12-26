@@ -67,19 +67,6 @@ fn yolo_is_stored_and_survives_a_restart() {
 }
 
 #[test]
-fn a_record_with_the_old_yolo_ended_field_still_loads() {
-    for text in [
-        r#"{"mode":"auto","protected":["com.example.bank"],"yoloEnded":"restarted"}"#,
-        r#"{"mode":"auto","protected":["com.example.bank"],"yoloEnded":null}"#,
-        r#"{"mode":"auto","protected":["com.example.bank"],"yoloEnded":"later"}"#,
-    ] {
-        let s = Setting::from_json(text);
-        assert_eq!(s.mode(), Mode::Auto, "{text}");
-        assert!(s.protected.contains("com.example.bank"), "{text}");
-    }
-}
-
-#[test]
 fn unknown_modes_load_as_ask() {
     for text in [
         r#"{"mode":"turbo","protected":["com.example.bank"]}"#,

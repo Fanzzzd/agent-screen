@@ -18,9 +18,7 @@ pub use coordinator::{
     LaunchTransitionError, LaunchedKind, PendingReason, ProcessIdentity, TimeoutStage,
     UnsupportedReason, UserIntervention, normalize_slot_key, resolve_polled_launch,
 };
-pub use lookup::{
-    AppCandidate, AppLookup, AppLookupError, InstalledBundle, app_folders, find_app, resolve_app,
-};
+pub use lookup::{AppCandidate, AppLookup, AppLookupError, InstalledBundle, resolve_app};
 
 #[cfg(test)]
 use crate::host::Path;

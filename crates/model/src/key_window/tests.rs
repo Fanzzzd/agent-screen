@@ -1,15 +1,24 @@
 use super::*;
 
-const AGENT: AppWindow = AppWindow {
-    id: 1,
-    on_agent_display: true,
-    on_other_display: false,
-};
-const OTHER_AGENT: AppWindow = AppWindow {
-    id: 2,
-    on_agent_display: true,
-    on_other_display: false,
-};
+const fn agent_window(id: u32) -> AppWindow {
+    AppWindow {
+        id,
+        on_agent_display: true,
+        on_other_display: false,
+    }
+}
+
+const fn agent_view(remote_id: u32, host_id: u32) -> RemoteWindow {
+    RemoteWindow {
+        remote_id,
+        host_id,
+        on_agent_display: true,
+        on_other_display: false,
+    }
+}
+
+const AGENT: AppWindow = agent_window(1);
+const OTHER_AGENT: AppWindow = agent_window(2);
 const USER: AppWindow = AppWindow {
     id: 3,
     on_agent_display: false,
@@ -57,33 +66,8 @@ fn unknown_focus_is_safe_only_with_no_window_elsewhere() {
 
 #[test]
 fn remote_panel_subsheet_focused_on_same_agent_display_is_safe() {
-    let host_windows = [
-        AppWindow {
-            id: 49295,
-            on_agent_display: true,
-            on_other_display: false,
-        },
-        AppWindow {
-            id: 49301,
-            on_agent_display: true,
-            on_other_display: false,
-        },
-        USER,
-    ];
-    let remote_views = [
-        RemoteWindow {
-            remote_id: 8440,
-            host_id: 49295,
-            on_agent_display: true,
-            on_other_display: false,
-        },
-        RemoteWindow {
-            remote_id: 8441,
-            host_id: 49301,
-            on_agent_display: true,
-            on_other_display: false,
-        },
-    ];
+    let host_windows = [agent_window(49295), agent_window(49301), USER];
+    let remote_views = [agent_view(8440, 49295), agent_view(8441, 49301)];
     let reach = remote_key_window(
         8440,
         49295,
@@ -98,20 +82,8 @@ fn remote_panel_subsheet_focused_on_same_agent_display_is_safe() {
 
 #[test]
 fn remote_panel_when_host_app_focuses_user_window_refuses() {
-    let host_windows = [
-        AppWindow {
-            id: 49295,
-            on_agent_display: true,
-            on_other_display: false,
-        },
-        USER,
-    ];
-    let remote_views = [RemoteWindow {
-        remote_id: 8440,
-        host_id: 49295,
-        on_agent_display: true,
-        on_other_display: false,
-    }];
+    let host_windows = [agent_window(49295), USER];
+    let remote_views = [agent_view(8440, 49295)];
     let reach = remote_key_window(
         8440,
         49295,
@@ -143,22 +115,13 @@ fn unlisted_focused_id_distinguished_from_unknown_focus() {
 
 #[test]
 fn remote_panel_edge_cases_fail_closed_for_other_session_unlisted_and_unknown() {
-    let host_on_this = AppWindow {
-        id: 49295,
-        on_agent_display: true,
-        on_other_display: false,
-    };
+    let host_on_this = agent_window(49295);
     let host_on_other = AppWindow {
         id: 50000,
         on_agent_display: true,
         on_other_display: true,
     };
-    let remote_on_this = RemoteWindow {
-        remote_id: 8440,
-        host_id: 49295,
-        on_agent_display: true,
-        on_other_display: false,
-    };
+    let remote_on_this = agent_view(8440, 49295);
     let remote_on_other = RemoteWindow {
         remote_id: 8442,
         host_id: 50000,
@@ -202,11 +165,7 @@ fn remote_panel_edge_cases_fail_closed_for_other_session_unlisted_and_unknown() 
         KeyWindow::Elsewhere(None)
     );
 
-    let sheet_on_this = AppWindow {
-        id: 49301,
-        on_agent_display: true,
-        on_other_display: false,
-    };
+    let sheet_on_this = agent_window(49301);
     assert_eq!(
         remote_key_window(
             8440,
@@ -222,28 +181,10 @@ fn remote_panel_edge_cases_fail_closed_for_other_session_unlisted_and_unknown() 
 
 #[test]
 fn remote_panel_refuses_unknown_host_focus_when_user_window_exists() {
-    let host_on_this = AppWindow {
-        id: 49295,
-        on_agent_display: true,
-        on_other_display: false,
-    };
-    let sheet_on_this = AppWindow {
-        id: 49301,
-        on_agent_display: true,
-        on_other_display: false,
-    };
-    let remote_on_this = RemoteWindow {
-        remote_id: 8440,
-        host_id: 49295,
-        on_agent_display: true,
-        on_other_display: false,
-    };
-    let subsheet_on_this = RemoteWindow {
-        remote_id: 8441,
-        host_id: 49301,
-        on_agent_display: true,
-        on_other_display: false,
-    };
+    let host_on_this = agent_window(49295);
+    let sheet_on_this = agent_window(49301);
+    let remote_on_this = agent_view(8440, 49295);
+    let subsheet_on_this = agent_view(8441, 49301);
 
     let reach_target = remote_key_window(
         8440,
@@ -287,11 +228,7 @@ fn remote_panel_refuses_unknown_host_focus_when_user_window_exists() {
 
 #[test]
 fn remote_panel_refuses_missing_target_location() {
-    let sheet_on_this = AppWindow {
-        id: 49301,
-        on_agent_display: true,
-        on_other_display: false,
-    };
+    let sheet_on_this = agent_window(49301);
 
     let reach_empty = remote_key_window(8440, 49295, Some(8440), Some(49295), &[], &[]);
     assert_eq!(reach_empty, KeyWindow::Elsewhere(Some(49295)));
@@ -328,16 +265,8 @@ fn background_gated_stream_stops_when_host_becomes_frontmost_before_worker_start
 
 #[test]
 fn remote_front_stream_stops_when_user_window_appears_off_display() {
-    let host_on_this = AppWindow {
-        id: 49295,
-        on_agent_display: true,
-        on_other_display: false,
-    };
-    let sheet_on_this = AppWindow {
-        id: 49301,
-        on_agent_display: true,
-        on_other_display: false,
-    };
+    let host_on_this = agent_window(49295);
+    let sheet_on_this = agent_window(49301);
 
     // FrontStream (TargetFocused) stays safe only while every host window is on
     // Agent Displays; a user window appearing off-display forces re-gating.
@@ -373,34 +302,15 @@ fn remote_front_stream_stops_when_user_window_appears_off_display() {
 
 #[test]
 fn remote_stream_stays_open_on_agent_sheet_and_stops_on_user_window_switch() {
-    let host_on_this = AppWindow {
-        id: 49295,
-        on_agent_display: true,
-        on_other_display: false,
-    };
-    let sheet_on_this = AppWindow {
-        id: 49301,
-        on_agent_display: true,
-        on_other_display: false,
-    };
-    let remote_on_this = RemoteWindow {
-        remote_id: 8440,
-        host_id: 49295,
-        on_agent_display: true,
-        on_other_display: false,
-    };
-    let subsheet_on_this = RemoteWindow {
-        remote_id: 8441,
-        host_id: 49301,
-        on_agent_display: true,
-        on_other_display: false,
-    };
+    let host_on_this = agent_window(49295);
+    let sheet_on_this = agent_window(49301);
+    let remote_on_this = agent_view(8440, 49295);
+    let subsheet_on_this = agent_view(8441, 49301);
     let host_windows = [host_on_this, sheet_on_this, USER];
     let remote_views = [remote_on_this, subsheet_on_this];
 
     // Frontmost discrete key staying focused on Agent Display Go-to-Folder
     // sheet is allowed.
-    let mut sent = 0;
     for _ in 0..4 {
         assert!(stream_key_allowed(PostGate::FrontDiscrete, true, || {
             remote_key_window(
@@ -413,9 +323,7 @@ fn remote_stream_stays_open_on_agent_sheet_and_stops_on_user_window_switch() {
             )
             .safe()
         }));
-        sent += 1;
     }
-    assert_eq!(sent, 4);
 
     // Frontmost host switching mid-stream to the user's window (or losing
     // readable host focus) stops immediately before the next key.

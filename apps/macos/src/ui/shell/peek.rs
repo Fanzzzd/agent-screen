@@ -22,7 +22,7 @@ pub(super) fn peek_activation(
     pointer: peek_intent::Pointer,
     now: u64,
 ) -> peek_intent::Effect {
-    intent.pointer(pointer, now, peek_intent::Timing::default());
+    intent.pointer(pointer, now);
     match event {
         Native::IconPressed { gesture } => {
             intent.press(*gesture);
@@ -46,7 +46,7 @@ pub(super) fn peek_outside_press(
     hit: peek_intent::Pointer,
     now: u64,
 ) -> peek_intent::Effect {
-    intent.pointer(pointer, now, peek_intent::Timing::default());
+    intent.pointer(pointer, now);
     intent.outside_press(hit)
 }
 
@@ -61,7 +61,7 @@ pub(super) fn peek_timer_effect(
         intent.cancel_timer();
         return peek_intent::Effect::None;
     }
-    intent.pointer(pointer, now, peek_intent::Timing::default());
+    intent.pointer(pointer, now);
     intent.fire(timer, now)
 }
 

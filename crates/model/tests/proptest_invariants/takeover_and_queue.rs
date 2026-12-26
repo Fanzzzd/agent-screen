@@ -153,9 +153,6 @@ proptest! {
                 prop_assert_eq!(cur, None);
                 prop_assert_eq!(watch.to_hear(now), None);
                 prop_assert_eq!(watch.may_resume(probe_id, now), Err(Refused::Kept));
-                if let Some(c) = cur {
-                    prop_assert_eq!(watch.may_resume(c.id, now), Err(Refused::Kept));
-                }
             }
 
             // A held press or input within RESUME_GUARD blocks resume on every ID.

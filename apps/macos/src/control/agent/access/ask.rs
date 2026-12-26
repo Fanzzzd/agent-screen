@@ -232,9 +232,10 @@ impl Ask<'_> {
         cx: &mut gpui::Context<Core>,
         request: agent_screen_model::request::RequestId,
     ) -> bool {
-        let withdrew = self
-            .initial
-            .is_some_and(|(_, lt)| c.displays.withdraw_window_in_lifetime(self.id, lt, request));
+        let withdrew = self.initial.is_some_and(|(_, lt)| {
+            c.displays
+                .end_window_request_in_lifetime(self.id, lt, request, Resolution::Withdrawn)
+        });
         if withdrew {
             c.window_notes.remove(&self.id);
             cx.notify();
@@ -333,8 +334,12 @@ impl Ask<'_> {
                 WaitEvent::Timeout => {
                     let timed_out = self.core.update(cx, |c, cx| {
                         let timed_out = self.initial.is_some_and(|(_, lifetime)| {
-                            c.displays
-                                .time_out_window_in_lifetime(self.id, lifetime, request)
+                            c.displays.end_window_request_in_lifetime(
+                                self.id,
+                                lifetime,
+                                request,
+                                Resolution::TimedOut,
+                            )
                         });
                         if timed_out {
                             cx.notify();

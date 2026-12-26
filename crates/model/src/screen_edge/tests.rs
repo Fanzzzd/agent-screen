@@ -33,38 +33,6 @@ fn ends(o: &Outline) -> Vec<Point> {
         .collect()
 }
 
-/// Points along the outline, a few per curve.
-fn walk(shape: &Outline) -> Vec<Point> {
-    let mut at = shape.start;
-    let mut out = vec![at];
-    for seg in &shape.segments {
-        match *seg {
-            Segment::Line(end) => out.push(end),
-            Segment::Curve(c1, c2, end) => {
-                for i in 1..=16 {
-                    let t = f64::from(i) / 16.0;
-                    let rest = 1.0 - t;
-                    let bezier = |q0: f64, q1: f64, q2: f64, q3: f64| {
-                        rest * rest * rest * q0
-                            + 3.0 * rest * rest * t * q1
-                            + 3.0 * rest * t * t * q2
-                            + t * t * t * q3
-                    };
-                    out.push((
-                        bezier(at.0, c1.0, c2.0, end.0),
-                        bezier(at.1, c1.1, c2.1, end.1),
-                    ));
-                }
-            }
-        }
-        at = ends(&Outline {
-            start: at,
-            segments: vec![*seg],
-        })[0];
-    }
-    out
-}
-
 #[test]
 fn an_external_display_is_its_frame() {
     let o = outline(Screen {
@@ -308,7 +276,7 @@ fn the_outline_stays_on_the_glass() {
         },
     ] {
         let o = outline(screen);
-        for (x, y) in outline_points(&o).into_iter().chain(walk(&o)) {
+        for (x, y) in outline_points(&o).into_iter().chain(polygon(&o)) {
             assert!((-1e-9..=screen.width + 1e-9).contains(&x), "{x}");
             assert!((-1e-9..=screen.height + 1e-9).contains(&y), "{y}");
             // Off the housing: the glass reaches into the notch's
@@ -403,6 +371,17 @@ fn polygon(shape: &Outline) -> Vec<Point> {
     out
 }
 
+/// The points of the glass's edge in Apple's bezel `art`.
+fn art_points(art: &str) -> Vec<Point> {
+    art.lines()
+        .filter(|l| !l.starts_with('#'))
+        .map(|l| {
+            let mut xy = l.split(' ').map(|v| v.parse::<f64>().unwrap());
+            (xy.next().unwrap(), xy.next().unwrap())
+        })
+        .collect()
+}
+
 /// How far the outline runs past the glass at a point on the glass's
 /// edge: positive when the point is inside the outline, so the outline
 /// lies beyond it, over the bezel; negative for a gap.
@@ -462,14 +441,7 @@ fn the_outline_stays_on_the_bezel_arts_glass() {
             notch: Some(Notch::from_areas(width, left, right, 64.0)),
         };
         let polygon = polygon(&outline(screen));
-        let edge: Vec<Point> = art
-            .lines()
-            .filter(|l| !l.starts_with('#'))
-            .map(|l| {
-                let mut xy = l.split(' ').map(|v| v.parse::<f64>().unwrap());
-                (xy.next().unwrap(), xy.next().unwrap())
-            })
-            .collect();
+        let edge = art_points(art);
         assert!(edge.len() > 150);
         let (mut over, mut gap) = ((0.0, (0.0, 0.0)), (0.0, (0.0, 0.0)));
         for p in edge {
@@ -488,10 +460,9 @@ fn the_outline_stays_on_the_bezel_arts_glass() {
 
 #[test]
 fn a_less_smoothed_top_corner_runs_past_the_glass() {
-    // Smoothing 0.6, close to Apple's continuous corner, which the edge
-    // used before, at the 39.75 px that fits the 16-inch top corner's
-    // middle: the art's glass reaches the side later, so the outline
-    // crosses its edge there.
+    // Smoothing 0.6, close to Apple's continuous corner, at the 39.75 px
+    // that fits the 16-inch top corner's middle: the art's glass reaches
+    // the side later, so the outline crosses its edge there.
     let screen = Screen {
         width: 3456.0,
         height: 2234.0,
@@ -503,13 +474,8 @@ fn a_less_smoothed_top_corner_runs_past_the_glass() {
         notch: None,
     };
     let polygon = polygon(&outline(screen));
-    let over = include_str!("../../testdata/bezel-16.txt")
-        .lines()
-        .filter(|l| !l.starts_with('#'))
-        .map(|l| {
-            let mut xy = l.split(' ').map(|v| v.parse::<f64>().unwrap());
-            (xy.next().unwrap(), xy.next().unwrap())
-        })
+    let over = art_points(include_str!("../../testdata/bezel-16.txt"))
+        .into_iter()
         .filter(|p| p.0 < 100.0)
         .map(|p| past(p, &polygon))
         .fold(0.0, f64::max);

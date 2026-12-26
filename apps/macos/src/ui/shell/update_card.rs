@@ -86,7 +86,7 @@ impl Shell {
             if self.update_notice.showing().is_some() {
                 update::follow::ready_card_lost_its_update();
             }
-            self.update_notice.clear();
+            self.update_notice.dismiss();
         }
         // The icon's tooltip names the update until it installs.
         self.icon.set_update(pending);

@@ -127,10 +127,7 @@ pub fn unheld_home(
 /// or whose bounds didn't parse, reads as an empty rect at 0,0, which
 /// would sit on the user's main display.
 pub fn usable_frame(frame: Rect) -> Option<Rect> {
-    let finite = [frame.x, frame.y, frame.width, frame.height]
-        .iter()
-        .all(|v| v.is_finite());
-    (finite && frame.width > 0.0 && frame.height > 0.0).then_some(frame)
+    frame.has_finite_area().then_some(frame)
 }
 
 /// The windows Agent Screen still holds, whose claims a self-heal leaves
@@ -455,27 +452,17 @@ pub fn landed_within<T: PartialOrd + Copy>(
 /// Whether `point` is on a display of the user's and on no Agent Display
 /// or closet.
 pub fn users_only_at(point: (f64, f64), screens: &[Screen]) -> bool {
-    let mut on_user = false;
-    for screen in screens.iter().filter(|s| s.bounds.contains(point)) {
-        if screen.role != DisplayRole::User {
-            return false;
-        }
-        on_user = true;
-    }
-    on_user
+    let mut at = screens.iter().filter(|s| s.bounds.contains(point));
+    at.clone().next().is_some() && at.all(|s| s.role == DisplayRole::User)
 }
 
 /// Whether `point` is on a display of the user's and on no display that
 /// isn't, where displays overlap.
 fn only_users_at(point: (f64, f64), claims: &Claims, screens: &[Screen]) -> bool {
-    let mut user = false;
-    for screen in screens.iter().filter(|s| s.bounds.contains(point)) {
-        if screen.role != DisplayRole::User || claims.has_display(screen.id) {
-            return false;
-        }
-        user = true;
-    }
-    user
+    users_only_at(point, screens)
+        && !screens
+            .iter()
+            .any(|s| s.bounds.contains(point) && claims.has_display(s.id))
 }
 
 /// Stranded claims wait `grace` within one display layout before they go,

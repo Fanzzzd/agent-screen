@@ -307,17 +307,6 @@ impl TreeSnapshot {
         };
         Self::new(merged.join("\n"), completeness)
     }
-
-    /// Build a reporting baseline when promoting from a truncated `prior`
-    /// baseline to a complete `self` snapshot: retain `prior`'s lines for every
-    /// element number already observed in `prior` (so observable edits and
-    /// deletions on visited elements remain visible in subsequent diffs), and
-    /// keep `self`'s lines for previously unseen elements (so recovery never
-    /// invents fake `+` additions).
-    #[must_use]
-    pub fn overlay_prior(&self, prior: &Self) -> Self {
-        self.merge_partial(prior)
-    }
 }
 
 /// Maximum stored baselines per session.

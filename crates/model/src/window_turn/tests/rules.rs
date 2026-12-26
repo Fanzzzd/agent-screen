@@ -386,7 +386,7 @@ fn rule_20_one_move_at_a_time() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Done);
     d.turn_join(123, 7, 30, "WeCom", 8, 0);
-    let tok = d.turns.start_moving_to(123, 8).unwrap();
+    let tok = d.turns.start_moving_to_with_origin(123, 8, None).unwrap();
     assert_eq!(d.turn_next(123, 0), Next::Stay);
     d.turns.stop_moving(123, tok);
     assert_eq!(d.turn_next(123, 0), Next::To(8, Why::Done));
@@ -470,7 +470,7 @@ fn rule_15_dismissal_leaves_a_visit_to_go_back() {
 fn rule_15_dismissal_leaves_a_window_mid_move() {
     let mut d = sessions();
     d.turns.set_turn(7, 123, 30, "WeCom", Turn::Use);
-    let tok = d.turns.start_moving_to(123, 8).unwrap();
+    let tok = d.turns.start_moving_to_with_origin(123, 8, None).unwrap();
     assert_eq!(d.turn_leaving(7), vec![123]);
     assert!(d.turn_waits_on(7));
     d.turns.stop_moving(123, tok);

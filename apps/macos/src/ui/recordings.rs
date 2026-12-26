@@ -4,9 +4,7 @@ use super::theme::{self, Theme};
 use super::{kit, pointer};
 use crate::i18n::t;
 use crate::mac::{playback, recording};
-use agent_screen_model::recording_playback::{
-    Scrub, ScrubCommand, Size, Support, Timeline, retained_frame,
-};
+use agent_screen_model::recording_playback::{Scrub, ScrubCommand, Size, Support, Timeline};
 use gpui::prelude::FluentBuilder;
 use gpui::{
     AppContext, Bounds, Context, FocusHandle, InteractiveElement, IntoElement, KeyDownEvent,
@@ -275,7 +273,7 @@ impl Recordings {
         self.playing = state.playing;
         self.status = state.status;
         self.seeking = state.seeking;
-        self.frame = retained_frame(self.frame.take(), state.frame);
+        self.frame = state.frame.or_else(|| self.frame.take());
         if state.status != playback::Status::Failed
             && (state.playing
                 || state.status == playback::Status::Loading

@@ -667,22 +667,13 @@ impl ActivePortal {
 }
 
 fn is_valid_rect(r: Rect) -> bool {
-    positive_rect(r) && r.width >= 1. && r.height >= 1.
-}
-
-fn positive_rect(r: Rect) -> bool {
-    r.x.is_finite()
-        && r.y.is_finite()
-        && r.width.is_finite()
-        && r.height.is_finite()
-        && r.width > 0.0
-        && r.height > 0.0
+    r.has_finite_area() && r.width >= 1. && r.height >= 1.
 }
 
 fn filter_occluders(occluders: Vec<Rect>) -> Vec<Rect> {
     occluders
         .into_iter()
-        .filter(|r| positive_rect(*r))
+        .filter(Rect::has_finite_area)
         .collect()
 }
 
