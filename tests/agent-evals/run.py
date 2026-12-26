@@ -91,21 +91,24 @@ def trial(name: str, skin: int, rep: int, args: argparse.Namespace) -> dict[str,
         "--tools", "Bash,Read,Skill,ToolSearch", "--max-budget-usd", "2",
     ]
     env = {k: v for k, v in os.environ.items() if not k.startswith(("CLAUDECODE", "CLAUDE_CODE_", "CLAUDE_PROJECT"))}
-    start = time.time()
+    start, timed_out = time.time(), False
     try:
         done = subprocess.run(command, cwd=project, env=env, stdin=subprocess.DEVNULL, capture_output=True, text=True, timeout=args.timeout)
         output, error = done.stdout, done.stderr[-500:]
     except subprocess.TimeoutExpired as e:
         output, error = (e.stdout or b"").decode() if isinstance(e.stdout, bytes) else (e.stdout or ""), "timed out"
+        timed_out = True
     listener.close()
     calls, answer, result = read(output)
     if not result or result.get("is_error"):
         error = error or str(result.get("result"))[:300] or "no result"
-    checks = world.checks(calls, answer)
+    # An agent that never stops is a failed run, not a missing one.
+    ran_out = timed_out or str(result.get("subtype")).startswith("error_max")
+    checks = [*world.checks(calls, answer), ("finished in time and budget", not ran_out)]
     row = {
         "scenario": name, "skin": skin, "rep": rep, "model": args.model, "seconds": round(time.time() - start),
         "passed": all(ok for _, ok in checks), "checks": dict(checks), "calls": len(calls),
-        "cost": result.get("total_cost_usd"), "error": error if not result or result.get("is_error") else None,
+        "cost": result.get("total_cost_usd"), "error": error if not ran_out and (not result or result.get("is_error")) else None,
         "mock_bugs": [e for e in world.log if e["event"] == "mock_bug"],
         "trace": calls, "app": world.log, "answer": answer,
     }
