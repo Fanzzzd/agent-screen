@@ -211,7 +211,22 @@ impl Rig<'_> {
             self.control_card(true)?,
             "",
         );
-        self.show("viewer")?;
+        // Selecting the tile hides Peek and reopens the Viewer in the
+        // same turn. The card can lose its buttons yet leave its window up.
+        self.show("peek")?;
+        let panels = self.control.call("debugPanels", json!({}))?;
+        check(
+            "Peek takes the place of the Control Request card",
+            panels["peek"]["visible"] == true && panels["help"]["visible"] == false,
+            panels["peek"].to_string(),
+        );
+        self.show("select")?;
+        let panels = self.control.call("debugPanels", json!({}))?;
+        check(
+            "selecting the display in Peek leaves the Help Card window hidden",
+            panels["viewer"]["visible"] == true && panels["help"]["visible"] == false,
+            panels["help"].to_string(),
+        );
         Ok(())
     }
 

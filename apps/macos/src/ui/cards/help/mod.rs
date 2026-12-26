@@ -320,7 +320,9 @@ impl Render for HelpCard {
         // (`native::own_shadow`). The queue card's shadow follows its
         // height as it paints, so it draws its own.
         let queue = self.input_queue;
-        let card = self.card(window, cx);
+        let Some(card) = self.card(window, cx) else {
+            return div();
+        };
         if queue {
             theme::in_margin(card)
         } else {
@@ -332,7 +334,7 @@ impl Render for HelpCard {
 impl HelpCard {
     /// What the card shows now: the queue, a phone, or the asking display's
     /// Window, Control or Help Request.
-    fn card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> gpui::AnyElement {
+    fn card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> Option<gpui::AnyElement> {
         let theme = theme::theme(window);
         // Only what this render draws reports its bounds.
         kit::forget_painted();
@@ -348,7 +350,7 @@ impl HelpCard {
             cx.defer_in(window, Self::close_reply);
         }
         if self.input_queue {
-            return self.render_queue(&theme, cx);
+            return Some(self.render_queue(&theme, cx));
         }
         if let Some(phone) = self.phone.clone() {
             return self.render_phone(phone, &theme, cx);
@@ -359,14 +361,12 @@ impl HelpCard {
             .filter(|_| !stale)
             .map(|r| r.field.clone());
         let core = self.core.read(cx);
-        let Some(display) = self.display.and_then(|id| core.displays.get(id)) else {
-            return div().into_any_element();
-        };
+        let display = core.displays.get(self.display?)?;
         if let Some(request) = display.requests.window() {
-            return self.window_request(core, display, request, &theme);
+            return Some(self.window_request(core, display, request, &theme));
         }
         if let Some((reason, left)) = display.requests.control() {
-            return self.control_request(display, reason, left, &theme);
+            return Some(self.control_request(display, reason, left, &theme));
         }
         self.help_request(display, reply, &theme, cx)
     }
