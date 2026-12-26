@@ -21,6 +21,10 @@
 //!   refused and answers nothing: no Safari opens, and the consent stays
 //!   on the main display. On v0.1.47 the click answered it, and Safari
 //!   opened the sign-in.
+//! - With YOLO, Allow agents on your screens and No restrictions on, the
+//!   refusal sends the agent to `use_display`. That brings back the consent
+//!   parked past the screen's edge, as a window manager parks it, and the
+//!   agent's click on its Cancel there answers it.
 //!
 //! The consent is cancelled at the end, and the script checks that none
 //! is left on your screen. Safari opens only if the consent is answered,
@@ -41,9 +45,9 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     Control, McpClient, ToolResult, allow_on_your_screen, check, command, cut, e2e_main,
-    e2e_println, env_is, hid, json, kill_ours, osa, our_binary, pid_of, probe, quit_app, run,
-    running, skip, sleep_ms, start_test_app, stop_test_app, system_alert_in_front,
-    wait_for_unlocked, web_session_app,
+    e2e_println, env_is, hid, json, kill_ours, osa, our_binary, pid_of, probe, put_back_autonomy,
+    quit_app, run, running, set_autonomy_file, skip, sleep_ms, start_test_app, stop_test_app,
+    system_alert_in_front, wait_for_unlocked, web_session_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -69,6 +73,8 @@ fn main() -> ExitCode {
                 "the consent shows there by design: Agent Screen sends macOS's prompts to your screen",
             );
             let app = web_session_app()?;
+            stop_test_app();
+            let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
             start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
             kill_ours(our_binary("WebSession"));
             let result = test(app.to_str().context("app path")?);
@@ -91,6 +97,7 @@ fn main() -> ExitCode {
                 quit_app("Safari");
             }
             stop_test_app();
+            put_back_autonomy(before);
             result
         })
     })
@@ -296,10 +303,9 @@ fn test(app: &str) -> Result<()> {
     );
     sent_home(&run)?;
     closet(&run)?;
-    // Last: on v0.1.47 it answered the consent.
-    agent_click_refused(&run)?;
-    run.client
-        .call("end_display", json!({ "display_id": id }))?;
+    // On v0.1.47 it answered the consent.
+    agent_click_refused(&run, "request_help")?;
+    agent_answers(&run)?;
     run.client.close();
     Ok(())
 }
@@ -328,7 +334,7 @@ fn sent_home(run: &Run) -> Result<()> {
 )]
 /// The agent's click on the consent's Continue answers nothing. Three
 /// times, as the watcher may move the consent before a click resolves.
-fn agent_click_refused(run: &Run) -> Result<()> {
+fn agent_click_refused(run: &Run, next: &str) -> Result<()> {
     let (x, y) = (400.0, 200.0);
     let mut refused = 0;
     for _ in 0..3 {
@@ -346,7 +352,10 @@ fn agent_click_refused(run: &Run) -> Result<()> {
             json!({ "display_id": run.id, "action": "left_click", "coordinate": at }),
         )?;
         e2e_println!("     agent click at {at:?}: {}", cut(clicked.text(), 300));
-        if clicked.is_error && clicked.text().contains("macOS prompt") {
+        if clicked.is_error
+            && clicked.text().contains("macOS prompt")
+            && clicked.text().contains(next)
+        {
             refused += 1;
         }
         sleep_ms(1500);
@@ -360,7 +369,7 @@ fn agent_click_refused(run: &Run) -> Result<()> {
         format!("Safari running: {}", running("Safari")),
     );
     check(
-        "a click that reached the consent was refused as the user's prompt",
+        &format!("a click that reached the consent was refused, and the agent sent to {next}"),
         refused > 0,
         format!("{refused} of 3 refused"),
     );
@@ -369,6 +378,73 @@ fn agent_click_refused(run: &Run) -> Result<()> {
         run.consent().is_some_and(|w| w.within(&run.main)),
         format!("{:?}", run.consent()),
     );
+    Ok(())
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "screen points are far inside i64"
+)]
+/// Once the user lets agents answer prompts, the agent answers the consent
+/// on the user's screen, with the real pointer.
+fn agent_answers(run: &Run) -> Result<()> {
+    for surface in [
+        "autonomy-user-displays-on",
+        "autonomy-user-displays-confirm",
+        "autonomy-unrestricted-on",
+        "autonomy-unrestricted-confirm",
+        "autonomy-yolo",
+        "autonomy-yolo-confirm",
+        "setup-close",
+    ] {
+        run.control
+            .call("debugShow", json!({ "surface": surface }))?;
+        sleep_ms(300);
+    }
+    agent_click_refused(run, "use_display")?;
+    let end = |id: u64| run.client.call("end_display", json!({ "display_id": id }));
+    // No Agent Display is left to look after prompts: use_display does it.
+    end(run.id)?;
+    let parked = (run.main[2] - 1.0, 300.0);
+    run.put(parked.0, parked.1)?;
+    sleep_ms(1500);
+    check(
+        "the test parked the consent past the screen's edge",
+        run.consent().is_some_and(|w| !w.within(&run.main)),
+        format!("{:?}", run.consent()),
+    );
+    let screen = run.client.call("use_display", json!({}))?;
+    let id = screen.display_id().context("the user's screen")?;
+    let home = run.home_within(1000);
+    check(
+        "use_display brought it back into view",
+        home.is_some(),
+        format!("{:?}", run.consent()),
+    );
+    if let Some(w) = home {
+        // Cancel is the left-hand button along the bottom.
+        let scale = screen.get("scale").as_f64().unwrap_or(1.0);
+        let at = [
+            ((w.x + w.width * 0.27) * scale).round() as i64,
+            ((w.y + w.height * 0.86) * scale).round() as i64,
+        ];
+        let clicked = run.client.call(
+            "computer",
+            json!({ "display_id": id, "action": "left_click", "coordinate": at }),
+        )?;
+        for _ in 0..20 {
+            if run.consent().is_none() {
+                break;
+            }
+            sleep_ms(100);
+        }
+        check(
+            "the agent's click on Cancel answered the consent, with no card",
+            !clicked.is_error && run.consent().is_none(),
+            cut(clicked.text(), 300),
+        );
+    }
+    end(id)?;
     Ok(())
 }
 

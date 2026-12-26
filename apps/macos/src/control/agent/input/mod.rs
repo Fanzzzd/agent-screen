@@ -99,9 +99,18 @@ pub(super) async fn guard_prompt_point(
     else {
         return Ok(());
     };
-    Err(ControlError::failed(format!(
-        "a macOS prompt ({prompt}) is at that point. macOS's prompts belong to the user, so nothing was sent, and Agent Screen moved it to the user's screen. If your task needs it answered, call request_help and ask the user to answer it."
+    Err(prompt_refused(&format!(
+        "a macOS prompt ({prompt}) is at that point"
     )))
+}
+
+fn prompt_refused(what: &str) -> ControlError {
+    let next = if crate::autonomy::agents_answer_prompts() {
+        "Nothing was sent. Agent Screen moved the prompt to the user's screen, and the user lets agents answer prompts there: if your task needs it answered, call use_display, take a screenshot and click the prompt."
+    } else {
+        "macOS's prompts belong to the user, so nothing was sent, and Agent Screen moved it to the user's screen. If your task needs it answered, call request_help and ask the user to answer it."
+    };
+    ControlError::failed(format!("{what}. {next}"))
 }
 
 /// An accessibility action on a macOS prompt is refused as a press on it
@@ -121,8 +130,8 @@ pub(super) async fn guard_prompt_window(
     else {
         return Ok(());
     };
-    Err(ControlError::failed(format!(
-        "that window is a macOS prompt ({prompt}). macOS's prompts belong to the user, so nothing was done, and Agent Screen moved it to the user's screen. If your task needs it answered, call request_help and ask the user to answer it."
+    Err(prompt_refused(&format!(
+        "that window is a macOS prompt ({prompt})"
     )))
 }
 

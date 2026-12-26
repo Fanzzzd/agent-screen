@@ -364,6 +364,8 @@ pub(super) async fn use_display(
             c.attach_user_display(id, name.clone(), size, owner, purpose, expect_secs, cx)
         })
         .map_err(ControlError::failed)?;
+    // A prompt the agent came to answer may be parked out of view.
+    off(cx, || crate::mac::alerts::send_home(&[])).await;
     let updated_screens = collect_physical_screens(core, cx);
     let mode = crate::autonomy::mode();
     Ok(json!({
