@@ -2,6 +2,7 @@ use super::super::args::decode;
 use super::super::elements::{WindowState, act_on_element, get_window_state};
 use super::{ScriptStep, args, call, first_text, methods, scripted, session, shot, wait_output};
 use crate::control::Control;
+use crate::protocol::{ControlMethod, DisplayOnlyRequest};
 use crate::tools::Output;
 use agent_screen_model::tree::{Scope, TreeSnapshot, TruncationReasons};
 use serde_json::{Value, json};
@@ -569,6 +570,26 @@ async fn window_state_missing_or_non_string_tree_preserves_baseline_and_does_not
             "windowState"
         ]
     );
+}
+
+#[tokio::test]
+async fn scripted_app_logs_and_rejects_unexpected_calls() {
+    let (control, calls) = scripted(vec![("settle", Ok(json!({})))]);
+    let err = control
+        .call_cancellable(
+            ControlMethod::Screenshot,
+            &DisplayOnlyRequest { display_id: 7 },
+            &CancellationToken::new(),
+        )
+        .await
+        .unwrap_err();
+    assert!(
+        err.message
+            .contains("unexpected control call screenshot (expected settle)"),
+        "{err}"
+    );
+    let methods: Vec<String> = methods(&calls);
+    assert_eq!(methods, ["screenshot"]);
 }
 
 #[tokio::test]
