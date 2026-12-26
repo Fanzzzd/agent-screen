@@ -10,7 +10,6 @@ use agent_screen_model::launch::{
     LaunchCoordinator, LaunchId, LaunchMode, LaunchOutcomeKind, LaunchSpec, PendingReason,
     ProcessIdentity, UserIntervention,
 };
-use agent_screen_model::new_window::{Follow, Next, next};
 use agent_screen_model::placement::Holder;
 use parking_lot::Mutex;
 use serde_json::json;
@@ -346,19 +345,6 @@ fn launch_auth_revokes_on_display_end_revocation_deadline_and_pid_reuse() {
     // Explicit coordinator revocation (Takeover / Take Back) is sticky.
     auth.revoke();
     assert!(!auth.is_valid());
-}
-
-#[test]
-fn exact_follow_policy_never_switches_to_sibling_same_pid_window() {
-    let sibling = WindowTarget {
-        pid: 888,
-        window_id: 902,
-    };
-    assert_eq!(next(Follow::Exact, true, Some(sibling)), Next::Stop);
-    assert_eq!(
-        next(Follow::App, true, Some(sibling)),
-        Next::Switch(sibling)
-    );
 }
 
 #[test]

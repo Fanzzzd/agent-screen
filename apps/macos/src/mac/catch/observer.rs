@@ -505,7 +505,7 @@ extern "C" fn created(
                 if let Some(id) = ax::window_id(window) {
                     target.undecided.lock().push(id);
                     if ax::frame(window).is_some_and(|f| aim.bounds.contains(f.mid())) {
-                        crate::mac::claims::claim(id, aim.display);
+                        crate::mac::claims::claim_confirmed(id, aim.display);
                     }
                 }
                 return;

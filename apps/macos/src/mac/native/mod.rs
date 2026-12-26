@@ -41,15 +41,16 @@ pub(crate) use status_menu::{
 };
 
 use crate::i18n::t;
-use block2::RcBlock;
+use block2::{DynBlock, RcBlock};
 use futures::channel::mpsc::UnboundedSender;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::NSApplication;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue, NSString};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::ptr::NonNull;
 
 /// Things that happened on the native side.
 #[derive(Debug, Clone)]
@@ -238,12 +239,29 @@ pub(crate) fn send(event: Native) {
     });
 }
 
-pub(crate) fn keep_monitor(object: Retained<AnyObject>) {
-    keep(object);
-}
-
 pub(crate) fn keep(object: Retained<AnyObject>) {
     KEEP.with(|k| k.borrow_mut().push(object));
+}
+
+/// Run `block` for each `name` notification `center` posts, on `queue`, or
+/// on the posting thread without one, for as long as the app runs.
+///
+/// # Safety
+///
+/// `block` must be safe to run on `queue`, or on any thread without one.
+pub(crate) unsafe fn observe(
+    center: &NSNotificationCenter,
+    name: &NSString,
+    queue: Option<&NSOperationQueue>,
+    block: &DynBlock<dyn Fn(NonNull<NSNotification>)>,
+) {
+    // SAFETY: `block` has the `void (^)(NSNotification *)` shape this API expects and the caller vouches for
+    // its thread; the center retains it, and the observer it returns is kept alive by `keep`.
+    let observer = unsafe {
+        center.addObserverForName_object_queue_usingBlock(Some(name), None, queue, block)
+    };
+    let observer: Retained<AnyObject> = observer.into();
+    keep(observer);
 }
 
 unsafe extern "C" {

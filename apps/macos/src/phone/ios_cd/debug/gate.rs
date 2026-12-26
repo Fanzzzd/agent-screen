@@ -152,8 +152,7 @@ pub(super) async fn op_gate(args: &Map<String, Value>) -> Result<Value, String> 
 fn frame_recorder(frames: Frames, stream_t0: Arc<Mutex<Option<Instant>>>) -> FrameCallback {
     Arc::new(move |pb| {
         let now = Instant::now();
-        let (strip_hash, _luma_sum, width, height, iosurface) =
-            video::center_strip_hash_and_luma(&pb);
+        let (strip_hash, width, height, iosurface) = video::center_strip_hash(&pb);
         let base = stream_t0.lock().unwrap_or(now);
         let t_secs = now.saturating_duration_since(base).as_secs_f64();
         frames.lock().push(GateFrameRecord {

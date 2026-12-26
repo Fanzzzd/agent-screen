@@ -2,6 +2,7 @@
 //! hardware buttons, `mainKeyboard` keys, pasteboard text entry (never touching Mac
 //! clipboard), and standalone `ScreenCaptureServiceClient` PNG capture.
 
+pub(crate) use crate::phone::frame::png_dimensions as png_dims;
 use agent_screen_model::ios_coredevice::{ScreenOrientation, ascii_hid_usage, hid_point};
 use agent_screen_model::phone::PhoneKey;
 use agent_screen_model::phone_caps::{CdKey, coredevice_key, ios_edge_back_path};
@@ -581,14 +582,4 @@ pub(crate) async fn take_screenshot(
     Box::pin(sc.take_screenshot(None, ImageFormat::Png))
         .await
         .map_err(|e| format!("ScreenCaptureServiceClient::take_screenshot failed: {e}"))
-}
-
-/// Width and height from a PNG's `IHDR` chunk, when both are non-zero.
-pub(crate) fn png_dims(png: &[u8]) -> Option<(u32, u32)> {
-    if png.len() < 24 || &png[0..8] != b"\x89PNG\r\n\x1a\n" || &png[12..16] != b"IHDR" {
-        return None;
-    }
-    let width = u32::from_be_bytes([png[16], png[17], png[18], png[19]]);
-    let height = u32::from_be_bytes([png[20], png[21], png[22], png[23]]);
-    (width > 0 && height > 0).then_some((width, height))
 }

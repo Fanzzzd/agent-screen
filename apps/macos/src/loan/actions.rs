@@ -308,7 +308,6 @@ pub(super) fn execute_drag(
         drop: plan.drop,
     };
     let windows: Vec<WindowTarget> = on_display.iter().map(|w| w.target).collect();
-    let sight = input::DragSight;
     // Explicit user Allow only authorizes the exact PIDs in the approved plan
     // (`target`, `drop`, `from_pid`, `to_pid`): a replacement Protected App
     // appearing under the same host geometry still refuses live.
@@ -336,7 +335,7 @@ pub(super) fn execute_drag(
                 // event. A moved or covered window must not receive input at its
                 // old coordinates. One read of the on-screen windows gives both
                 // frames and what lies under every point the check looks at.
-                let scene = sight.look(plan.target, plan.drop, area);
+                let scene = input::DragSight::look(plan.target, plan.drop, area);
                 if at == plan.from && !input::aimed_press_reaches(plan.aim, at) {
                     Some(AIM_GONE)
                 } else if cg::own_ui_at(at)
@@ -417,7 +416,7 @@ fn find_safe_release(
     current_at: (f64, f64),
 ) -> Option<(f64, f64)> {
     let area = cg::display_bounds(display);
-    let scene = input::DragSight.look(source, drop, area);
+    let scene = input::DragSight::look(source, drop, area);
     real_drag::release_point(area, ends, current_at, |p| {
         let pids = scene.raw_hit_pids(p);
         let under = scene.under(p);

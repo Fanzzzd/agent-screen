@@ -135,17 +135,8 @@ impl Core {
         }
     }
 
-    pub(crate) fn return_handovers(
-        &mut self,
-        id: DisplayId,
-        moving: &[u32],
-        cx: &mut Context<Self>,
-    ) {
-        self.return_handovers_with(id, moving, Vec::new(), cx);
-    }
-
-    /// `return_handovers`, with the panels an earlier look `found`.
-    fn return_handovers_with(
+    /// `found`: the panels an earlier look found.
+    pub(super) fn return_handovers(
         &mut self,
         id: DisplayId,
         moving: &[u32],
@@ -534,9 +525,7 @@ impl Core {
                     let req_seq = self.window_request_seq.get(&display).copied();
                     if super::hooks::ui_ready() {
                         cx.defer(move |cx| {
-                            super::hooks::hand_over_with_seq(
-                                target, None, display, false, req_seq, cx,
-                            );
+                            super::hooks::hand_over_with_seq(target, display, req_seq, cx);
                         });
                     }
                 }

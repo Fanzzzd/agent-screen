@@ -73,10 +73,7 @@ impl Script {
             return None;
         }
         match (self.observer_dies_at, self.observer_recovers_at) {
-            (Some(dies), Some(recovers)) if self.clock >= recovers => {
-                let _ = dies;
-                Some(ObserverToken::for_test(3))
-            }
+            (Some(_), Some(recovers)) if self.clock >= recovers => Some(ObserverToken::for_test(3)),
             (Some(dies), _) if self.clock >= dies => None,
             _ => Some(ObserverToken::for_test(1)),
         }

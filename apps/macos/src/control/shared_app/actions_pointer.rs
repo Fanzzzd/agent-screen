@@ -1,5 +1,5 @@
 use super::focus_guard::{FocusGuard, check_around, check_focus};
-use super::{Beside, ControlError, PICKED, Picked, ax, beside, blocked, names, off, unverified};
+use super::{Beside, ControlError, ax, beside, blocked, names, note_click, off, unverified};
 use crate::core::Core;
 use crate::mac::input::Admit;
 use crate::mac::shared_app::Hit;
@@ -242,17 +242,7 @@ impl PointerClick<'_> {
         if self.forwarder.agent_stopped() {
             return Err(self.stopped_before());
         }
-        PICKED.with(|p| {
-            p.borrow_mut().insert(
-                id,
-                Picked {
-                    window: target,
-                    point,
-                    element: Some(element.get().clone()),
-                    selection: None,
-                },
-            )
-        });
+        note_click(id, target, point, Some(element.get().clone()));
         match kind {
             Use::Text => {
                 let next = if focus_known {

@@ -61,6 +61,7 @@
 
 use crate::host::Instant;
 use crate::model::{DisplayId, Rect, WindowId};
+use crate::pointer_geometry::clip_bounds;
 #[cfg(not(test))]
 use crate::prelude::*;
 use alloc::collections::BTreeMap;
@@ -166,7 +167,7 @@ pub const MIN_VISIBLE_SHARE: f64 = 0.1;
 pub fn stranded(frame: Rect, displays: &[Rect]) -> bool {
     let pieces: Vec<Rect> = displays
         .iter()
-        .filter_map(|d| intersection(frame, *d))
+        .filter_map(|d| clip_bounds(frame, *d))
         .collect();
     let Some(first) = pieces.first() else {
         return true;
@@ -176,13 +177,6 @@ pub fn stranded(frame: Rect, displays: &[Rect]) -> bool {
     span.width < MIN_VISIBLE_WIDTH
         || span.height < MIN_VISIBLE_HEIGHT
         || area <= frame.width * frame.height * MIN_VISIBLE_SHARE
-}
-
-/// The part of `a` inside `b`, if any.
-fn intersection(a: Rect, b: Rect) -> Option<Rect> {
-    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
-    let (max_x, max_y) = (a.max_x().min(b.max_x()), a.max_y().min(b.max_y()));
-    (max_x > x && max_y > y).then(|| Rect::new(x, y, max_x - x, max_y - y))
 }
 
 /// What a pass does with one window.

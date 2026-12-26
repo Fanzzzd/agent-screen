@@ -7,7 +7,7 @@ mod scrcpy;
 mod table;
 mod window;
 
-pub(crate) use table::{StreamTier, is_push_tier, tiers, transport_label};
+pub(crate) use table::{StreamTier, is_push_tier, tiers};
 
 use super::slot::FrameSink;
 

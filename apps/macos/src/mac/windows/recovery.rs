@@ -138,8 +138,14 @@ pub(crate) fn bring_out_if(
         }
         Plan::WhileHidden { minimized } => {
             let mut shown = false;
-            let out =
-                while_hidden_steps_if(target, &window, bounds, minimized, &mut shown, still_valid);
+            let out = reveal_hidden_steps_if(
+                target,
+                &window,
+                bounds,
+                minimized,
+                |step| shown |= step == Step::Shown,
+                still_valid,
+            );
             if let Err(error) = &out {
                 tracing::info!(
                     "bring_out: hidden app's window {} failed (shown {shown}): {error}; undoing",
@@ -195,17 +201,7 @@ fn reveal_hidden_steps_if(
             return Err("the display ended".into());
         }
         on_step(Step::LeftDock);
-        match ax::set_minimized_if(window, false, still_valid) {
-            None => return Err("the display ended".into()),
-            Some(false) => return Err("the app didn't take it out of the Dock".into()),
-            Some(true) => {}
-        }
-        if !wait_for_if(|| !ax::is_minimized(window), still_valid) {
-            if !still_valid() {
-                return Err("the display ended".into());
-            }
-            return Err("the app didn't take it out of the Dock".into());
-        }
+        leave_dock_if(window, still_valid)?;
     }
     if !still_valid() {
         return Err("the display ended".into());
@@ -236,43 +232,13 @@ fn reveal_hidden_steps_if(
         }
         let _ = ax::perform_if(window, "AXRaise", still_valid);
     }
-    if !wait_for_if(on_screen, still_valid) {
-        if !still_valid() {
-            return Err("the display ended".into());
-        }
-        return Err("it didn't come back on screen".into());
-    }
+    wait_or_ended(on_screen, still_valid, "it didn't come back on screen")?;
     // An app may put a shown window back where it was: once more onto the
     // display.
     if !ax::frame(window).is_some_and(|f| bounds.contains(f.mid())) {
         ax::move_element_into_if(window, bounds, still_valid).map_err(|e| e.to_string())?;
     }
     Ok(())
-}
-
-/// `Plan::WhileHidden`: the window leaves the Dock if it is there and moves
-/// onto the display while its app stays hidden, then the app shows. `shown`
-/// turns true once the app was asked to show. Blocking.
-fn while_hidden_steps_if(
-    target: WindowTarget,
-    window: &AXUIElement,
-    bounds: Rect,
-    minimized: bool,
-    shown: &mut bool,
-    still_valid: &dyn Fn() -> bool,
-) -> Result<(), String> {
-    reveal_hidden_steps_if(
-        target,
-        window,
-        bounds,
-        minimized,
-        |step| {
-            if step == Step::Shown {
-                *shown = true;
-            }
-        },
-        still_valid,
-    )
 }
 
 /// `Plan::InPlace`: the window's frame moves onto the display while it is in
@@ -292,17 +258,7 @@ fn in_place_steps_if(
     if !still_valid() {
         return Err("the display ended".into());
     }
-    match ax::set_minimized_if(window, false, still_valid) {
-        None => return Err("the display ended".into()),
-        Some(false) => return Err("the app didn't take it out of the Dock".into()),
-        Some(true) => {}
-    }
-    if !wait_for_if(|| !ax::is_minimized(window), still_valid) {
-        if !still_valid() {
-            return Err("the display ended".into());
-        }
-        return Err("the app didn't take it out of the Dock".into());
-    }
+    leave_dock_if(window, still_valid)?;
     if !ax::frame(window).is_some_and(|f| bounds.contains(f.mid())) {
         ax::move_element_into_if(window, bounds, still_valid).map_err(|e| e.to_string())?;
     }
@@ -316,13 +272,7 @@ fn in_place_steps_if(
             target.window_id
         );
     }
-    if !wait_for_if(on_screen, still_valid) {
-        if !still_valid() {
-            return Err("the display ended".into());
-        }
-        return Err("it didn't come out on screen".into());
-    }
-    Ok(())
+    wait_or_ended(on_screen, still_valid, "it didn't come out on screen")
 }
 
 /// Bring a window on another macOS Space onto `display`'s Space, as the
@@ -496,12 +446,11 @@ fn bring_out_steps_if(
     }
     *reached = Some(Step::HidApp);
     crate::mac::app::hide(pid);
-    if !wait_for_if(|| crate::mac::app::is_hidden(pid), still_valid) {
-        if !still_valid() {
-            return Err("the display ended".into());
-        }
-        return Err("its app didn't hide, so taking it out of the Dock would show".into());
-    }
+    wait_or_ended(
+        || crate::mac::app::is_hidden(pid),
+        still_valid,
+        "its app didn't hide, so taking it out of the Dock would show",
+    )?;
     reveal_hidden_steps_if(
         target,
         window,
@@ -514,17 +463,35 @@ fn bring_out_steps_if(
 
 /// Whether `done` came true within 2 s, checked every 20 ms. Blocking.
 pub(super) fn wait_for(done: impl FnMut() -> bool) -> bool {
-    wait_for_ms(2000, done)
+    wait_for_ms_if(2000, done, &|| true)
 }
 
-/// Whether `done` came true within 2 s while `still_valid()` stays true.
-fn wait_for_if(done: impl FnMut() -> bool, still_valid: &dyn Fn() -> bool) -> bool {
-    wait_for_ms_if(2000, done, still_valid)
+/// Wait up to 2 s for `done` while `still_valid()` stays true, or say that
+/// the display ended or else what `failed`. Blocking.
+fn wait_or_ended(
+    done: impl FnMut() -> bool,
+    still_valid: &dyn Fn() -> bool,
+    failed: &str,
+) -> Result<(), String> {
+    if wait_for_ms_if(2000, done, still_valid) {
+        return Ok(());
+    }
+    Err(if still_valid() {
+        failed
+    } else {
+        "the display ended"
+    }
+    .into())
 }
 
-/// Whether `done` came true within `ms`, checked every 20 ms. Blocking.
-fn wait_for_ms(ms: u64, done: impl FnMut() -> bool) -> bool {
-    wait_for_ms_if(ms, done, &|| true)
+/// Take a window out of the Dock and wait until it left. Blocking.
+fn leave_dock_if(window: &AXUIElement, still_valid: &dyn Fn() -> bool) -> Result<(), String> {
+    let failed = "the app didn't take it out of the Dock";
+    match ax::set_minimized_if(window, false, still_valid) {
+        None => Err("the display ended".into()),
+        Some(false) => Err(failed.into()),
+        Some(true) => wait_or_ended(|| !ax::is_minimized(window), still_valid, failed),
+    }
 }
 
 /// Whether `done` came true within `ms` while `still_valid()` stays true.

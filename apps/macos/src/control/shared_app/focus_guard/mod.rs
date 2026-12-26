@@ -4,8 +4,6 @@ use std::future::Future;
 use std::time::{Duration, Instant};
 
 mod focus_restore;
-#[cfg(test)]
-use focus_restore::check_and_restore_with;
 use focus_restore::check_and_restore_with_history;
 
 #[cfg(test)]

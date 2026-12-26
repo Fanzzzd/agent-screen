@@ -553,14 +553,10 @@ impl Requesting<'_> {
                 state.pending_asked = Some(self.after_grant(cx).await?);
             }
             Now::Unheld => {
-                return Err(ControlError::failed(format!(
-                    "the {app} window moved to another display while the user decided, so nothing moved. Call list_windows on your displays, then place_window again"
-                )));
+                return Err(super::moved_error(app, "the user decided"));
             }
             Now::Gone => {
-                return Err(ControlError::failed(format!(
-                    "the {app} window closed while the user decided"
-                )));
+                return Err(super::closed_error(app, "the user decided"));
             }
         }
         Ok(None)
@@ -597,14 +593,10 @@ impl Requesting<'_> {
                 state.pending_asked = Some(Asked::Reask { held: None, why });
             }
             Now::Unheld => {
-                return Err(ControlError::failed(format!(
-                    "the {app} window moved to another display while waiting, so nothing moved. Call list_windows on your displays, then place_window again"
-                )));
+                return Err(super::moved_error(app, "waiting"));
             }
             Now::Gone => {
-                return Err(ControlError::failed(format!(
-                    "the {app} window closed while waiting"
-                )));
+                return Err(super::closed_error(app, "waiting"));
             }
         }
         Ok(None)

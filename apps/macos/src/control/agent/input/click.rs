@@ -400,7 +400,7 @@ impl ClickCall<'_> {
                 // Cut after its first press: final, never queued again.
                 ClickEnd::Partial => {
                     if let Some(window) = hit {
-                        shared_app::note_click(id, window, point);
+                        shared_app::note_click(id, window, point, None);
                     }
                     return Err(shared_app::partial_click(count));
                 }
@@ -413,7 +413,7 @@ impl ClickCall<'_> {
             }
         }
         if let Some(window) = hit {
-            shared_app::note_click(id, window, point);
+            shared_app::note_click(id, window, point, None);
         }
         if stopped {
             return Err(stopped_input(id, "the click", hit.is_some()));

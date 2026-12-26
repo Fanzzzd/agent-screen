@@ -181,10 +181,7 @@ fn click_and_move_requests_decode_real_input_and_modifiers() {
         Some("open context menu")
     );
     assert_eq!(expect_seconds_arg(&Args(&click)).unwrap(), Some(10));
-    assert!(
-        crate::control::front_queue::operation(ControlMethod::Click, &Args(&click))
-            .starts_with("click ")
-    );
+    assert!(front_queue_operation(ControlMethod::Click, &Args(&click)).starts_with("click "));
 
     let moved = wire(&MoveRequest {
         display_id: 7,

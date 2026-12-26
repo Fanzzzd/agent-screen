@@ -323,12 +323,6 @@ pub(crate) fn display_ended(core: &mut Core, id: DisplayId) -> Vec<u32> {
     due
 }
 
-/// Return any Handover on an ended display whose end-of-display return was
-/// deferred only because a Window Turn was due or in flight (#414).
-pub(crate) fn reconcile_ended_handovers(c: &mut Core, cx: &mut gpui::Context<Core>) {
-    c.return_deferred_end_handovers(cx);
-}
-
 /// Kick the mover from a model change outside a call.
 pub(crate) fn kick(core: &Entity<Core>, cx: &mut AsyncApp) {
     ensure_mover(core, cx);

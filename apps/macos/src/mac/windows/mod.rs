@@ -59,6 +59,19 @@ pub(crate) struct Window {
     pub off_display: bool,
 }
 
+impl From<cg::WindowInfo> for Window {
+    fn from(w: cg::WindowInfo) -> Self {
+        Self {
+            target: w.target,
+            app: w.owner_name,
+            title: w.title,
+            bounds: w.bounds,
+            layer: w.layer,
+            off_display: false,
+        }
+    }
+}
+
 impl Window {
     fn kind_str(&self) -> &'static str {
         match self.layer {
@@ -216,14 +229,7 @@ pub(crate) fn all() -> Vec<Window> {
         (0..=8).contains(&layer) && bounds.width > 40.0 && bounds.height > 40.0
     })
     .into_iter()
-    .map(|w| Window {
-        target: w.target,
-        app: w.owner_name,
-        title: w.title,
-        bounds: w.bounds,
-        layer: w.layer,
-        off_display: false,
-    })
+    .map(Window::from)
     .collect()
 }
 
@@ -272,14 +278,7 @@ pub(crate) fn find_any(window_id: u32) -> Option<Window> {
         cg::all_windows()
             .into_iter()
             .find(|w| w.target.window_id == window_id)
-            .map(|w| Window {
-                target: w.target,
-                app: w.owner_name,
-                title: w.title,
-                bounds: w.bounds,
-                layer: w.layer,
-                off_display: false,
-            })
+            .map(Window::from)
     })
 }
 
@@ -293,14 +292,7 @@ pub(crate) fn put_away(mut keep: impl FnMut(&Window) -> bool) -> Vec<(Window, Pu
     let candidates = cg::all_windows()
         .into_iter()
         .filter(|w| w.target.pid != own && !on.contains(&w.target.window_id))
-        .map(|w| Window {
-            target: w.target,
-            app: w.owner_name,
-            title: w.title,
-            bounds: w.bounds,
-            layer: w.layer,
-            off_display: false,
-        })
+        .map(Window::from)
         .filter(|w| keep(w))
         .collect::<Vec<_>>();
     away_by_app(
@@ -466,19 +458,6 @@ pub(crate) fn kept_on(displays: &[DisplayId]) -> HashSet<u32> {
     on
 }
 
-/// Move a window onto a display in whatever way the user's window manager
-/// respects. AeroSpace re-tiles any window moved behind its back, so with
-/// AeroSpace running it moves the window to the workspace shown on the
-/// display. AeroSpace with `ignored-monitors` doesn't list the display and
-/// leaves windows on it alone; then, or without AeroSpace, the Accessibility
-/// API moves it.
-///
-/// Blocking. `screen_name` is the display's localized name, read on the
-/// main thread.
-/// Whether a window placed on a display stays there. AeroSpace can take a
-/// move for a window it hasn't registered yet, then lay the window out in
-/// the user's workspace once it does: the window must sit in the workspace
-/// AeroSpace shows on the display, not just inside the display's bounds.
 /// Whether a window placed on a display physically stays there. Checks actual
 /// CG window geometry (never trusting pre-installed logical owner records in
 /// `RECORDED_OWNERS`) and, when AeroSpace manages the display, verifies the

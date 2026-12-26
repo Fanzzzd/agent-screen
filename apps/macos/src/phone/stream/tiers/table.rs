@@ -57,15 +57,6 @@ pub(crate) fn is_push_tier(tier_name: &str) -> bool {
     tier_name != "poll"
 }
 
-/// Backward-compatible `debugPhones.phoneStreams[id].transport` label for a
-/// [`StreamTier::name`].
-pub(crate) fn transport_label(tier_name: &'static str) -> &'static str {
-    match tier_name {
-        "sc-window" => "window",
-        other => other,
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -87,11 +78,6 @@ mod tests {
         assert_eq!(names(PhoneRoute::IosSimulator), vec!["sc-window", "poll"]);
         assert_eq!(names(PhoneRoute::Synthetic), vec!["poll"]);
         assert!(names(PhoneRoute::IosUsbPending).is_empty());
-
-        assert_eq!(transport_label("cd-hevc"), "cd-hevc");
-        assert_eq!(transport_label("scrcpy"), "scrcpy");
-        assert_eq!(transport_label("sc-window"), "window");
-        assert_eq!(transport_label("poll"), "poll");
 
         for push in ["cd-hevc", "scrcpy", "sc-window"] {
             assert!(is_push_tier(push), "{push} is a push tier");

@@ -168,7 +168,7 @@ async fn claim_adopted_windows(core: &Entity<Core>, id: DisplayId, cx: &mut Asyn
     off(cx, move || {
         for w in windows::on_display(id) {
             if started.contains(&w.target.pid) {
-                crate::mac::claims::claim(w.target.window_id, id);
+                crate::mac::claims::claim_confirmed(w.target.window_id, id);
             }
         }
     })

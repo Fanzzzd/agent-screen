@@ -46,14 +46,8 @@ impl Worker {
     /// focus back: then focus the target again, and remember the window to
     /// hand focus back to once these keys are done.
     pub(super) fn focus(&mut self, target: WindowTarget) {
-        self.focus_waking(target, true);
-    }
-
-    /// `focus`, with `wake` false where a click there would get in the way,
-    /// as in a drag by the title bar.
-    pub(super) fn focus_waking(&mut self, target: WindowTarget, wake: bool) {
         let _ =
-            self.focus_waking_checked(target, target, wake, TakenBy::User, Stops::flag(&|| false));
+            self.focus_waking_checked(target, target, true, TakenBy::User, Stops::flag(&|| false));
     }
 
     pub(super) fn focus_waking_checked(

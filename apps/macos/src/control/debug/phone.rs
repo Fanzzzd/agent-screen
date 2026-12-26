@@ -56,7 +56,7 @@ pub(super) async fn handle(
             crate::phone::register_test_phone(info, window, p.string("failWith"));
             let discovered = off(cx, crate::phone::discover_all).await;
             let handle = core.update(cx, |c, cx| {
-                c.sync_phones(discovered, cx);
+                c.sync_phones_with_grace(discovered, 1, cx);
                 c.phones.handle(&id)
             });
             Ok(json!({ "phoneId": id, "displayId": handle }))
@@ -68,7 +68,7 @@ pub(super) async fn handle(
             crate::phone::remove_test_phone(&id);
             let discovered = off(cx, crate::phone::discover_all).await;
             core.update(cx, |c, cx| {
-                c.sync_phones(discovered, cx);
+                c.sync_phones_with_grace(discovered, 1, cx);
             });
             Ok(json!({ "phoneId": id }))
         }

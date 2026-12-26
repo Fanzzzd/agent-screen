@@ -334,12 +334,11 @@ pub(super) struct Catching<'a> {
 /// evidence and clean ADR 0007 activity.
 fn fallback_scan_allows(
     was_running: bool,
-    asked_for_window: bool,
     document_matches: Option<bool>,
     activity: (bool, bool),
     is_user_window: bool,
 ) -> bool {
-    if asked_for_window || is_user_window {
+    if is_user_window {
         return false;
     }
     if !was_running {
@@ -449,7 +448,7 @@ fn scan_fallback_windows(
         } else {
             (None, (false, false))
         };
-        if !fallback_scan_allows(was_running, false, doc_matches, activity, is_user_win) {
+        if !fallback_scan_allows(was_running, doc_matches, activity, is_user_win) {
             continue;
         }
         let move_check = || {
@@ -461,7 +460,7 @@ fn scan_fallback_windows(
         if !move_check() {
             break;
         }
-        if crate::mac::claims::claim(window_id, id)
+        if crate::mac::claims::claim_confirmed(window_id, id)
             && let Err(e) = ax::move_into_if(target, bounds, move_check)
         {
             tracing::debug!(
@@ -478,16 +477,9 @@ mod tests {
     #[test]
     fn running_document_fallback_requires_document_match_and_clean_adr_0007_activity() {
         // Running-document launch without document match or with wrong document is rejected.
+        assert!(!fallback_scan_allows(true, None, (false, false), false));
         assert!(!fallback_scan_allows(
             true,
-            false,
-            None,
-            (false, false),
-            false
-        ));
-        assert!(!fallback_scan_allows(
-            true,
-            false,
             Some(false),
             (false, false),
             false
@@ -495,55 +487,31 @@ mod tests {
         // Concurrent user activity or another active display rejects even a matching document.
         assert!(!fallback_scan_allows(
             true,
-            false,
             Some(true),
             (true, false),
             false
         ));
         assert!(!fallback_scan_allows(
             true,
-            false,
             Some(true),
             (false, true),
             false
         ));
         assert!(!fallback_scan_allows(
             true,
-            false,
             Some(true),
             (false, false),
             true
         ));
-        // Running-app New Window / URL never uses fallback scan.
-        assert!(!fallback_scan_allows(
-            true,
-            true,
-            Some(true),
-            (false, false),
-            false
-        ));
         // Matching document with clean ADR 0007 activity is allowed.
         assert!(fallback_scan_allows(
             true,
-            false,
             Some(true),
             (false, false),
             false
         ));
         // Cold-start launch allows non-user windows without document evidence.
-        assert!(fallback_scan_allows(
-            false,
-            false,
-            None,
-            (false, false),
-            false
-        ));
-        assert!(!fallback_scan_allows(
-            false,
-            false,
-            None,
-            (false, false),
-            true
-        ));
+        assert!(fallback_scan_allows(false, None, (false, false), false));
+        assert!(!fallback_scan_allows(false, None, (false, false), true));
     }
 }

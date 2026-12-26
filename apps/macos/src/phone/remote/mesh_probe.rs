@@ -288,11 +288,6 @@ fn query_eramesh_from_dirs_detailed(dirs: &[PathBuf], timeout: Duration) -> Eram
     }
 }
 
-#[cfg(test)]
-fn query_eramesh_from_dirs(dirs: &[PathBuf], timeout: Duration) -> Option<Value> {
-    query_eramesh_from_dirs_detailed(dirs, timeout).active
-}
-
 pub(super) fn query_eramesh_status() -> Option<Value> {
     let env_state = std::env::var_os("ERAMESH_STATE")
         .filter(|s| !s.is_empty())
@@ -565,10 +560,11 @@ mod tests {
             writeln!(conn, "{resp}").unwrap();
         });
 
-        let val = query_eramesh_from_dirs(
+        let val = query_eramesh_from_dirs_detailed(
             &[dir_empty.clone(), dir_stopped.clone(), dir_live.clone()],
             Duration::from_secs(2),
         )
+        .active
         .expect("expected direct Unix socket status response");
         stopped_server.join().unwrap();
         server.join().unwrap();

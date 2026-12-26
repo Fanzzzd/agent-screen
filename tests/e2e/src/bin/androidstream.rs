@@ -113,7 +113,7 @@ fn test(adb: &str, serial: &str) -> Result<()> {
     let mut direct = false;
     while started.elapsed() < Duration::from_secs(6) {
         (s, direct) = stream(&control, &id)?;
-        if s["transport"] == "scrcpy" && s["live"] == true {
+        if s["tier"] == "scrcpy" && s["live"] == true {
             break;
         }
         sleep_ms(100);
@@ -121,7 +121,7 @@ fn test(adb: &str, serial: &str) -> Result<()> {
     let up = started.elapsed().as_millis();
     check(
         &format!("{serial}: the Viewer streams it through scrcpy ({up} ms)"),
-        s["transport"] == "scrcpy" && s["live"] == true,
+        s["tier"] == "scrcpy" && s["live"] == true,
         s.to_string(),
     );
     check(
@@ -216,7 +216,7 @@ fn test(adb: &str, serial: &str) -> Result<()> {
             .filter(|l| l.contains("scrcpy"))
             .collect::<Vec<_>>()
             .join("; ");
-        if left.is_empty() && stream(&control, &id)?.0["transport"] != "scrcpy" {
+        if left.is_empty() && stream(&control, &id)?.0["tier"] != "scrcpy" {
             break;
         }
         sleep_ms(250);

@@ -238,16 +238,15 @@ fn split_annexb(buf: &[u8]) -> Vec<&[u8]> {
     out
 }
 
-/// Compute FNV-1a center-strip luma hash and luma sum over plane 0 of a `420f` `CVPixelBuffer`
+/// Compute FNV-1a center-strip luma hash over plane 0 of a `420f` `CVPixelBuffer`
 /// for live input-to-frame latency checks.
-pub(crate) fn center_strip_hash_and_luma(pb: &CVPixelBuffer) -> (u64, u64, u32, u32, bool) {
+pub(crate) fn center_strip_hash(pb: &CVPixelBuffer) -> (u64, u32, u32, bool) {
     let w = u32::try_from(CVPixelBufferGetWidth(pb)).unwrap_or(u32::MAX);
     let h = u32::try_from(CVPixelBufferGetHeight(pb)).unwrap_or(u32::MAX);
     // SAFETY: `pb` is a live pixel buffer for the call.
     let has_iosurface = unsafe { !CVPixelBufferGetIOSurface(std::ptr::from_ref(pb)).is_null() };
 
     let mut hash: u64 = 1_469_598_103_934_665_603;
-    let mut luma_sum: u64 = 0;
 
     // SAFETY: `pb` is valid; unlocked below before returning.
     if unsafe { CVPixelBufferLockBaseAddress(pb, CVPixelBufferLockFlags::ReadOnly) } == 0 {
@@ -267,7 +266,6 @@ pub(crate) fn center_strip_hash_and_luma(pb: &CVPixelBuffer) -> (u64, u64, u32, 
                 // inside the locked plane.
                 let row = unsafe { std::slice::from_raw_parts(y_base.add(r * y_stride), y_w) };
                 for &v in row[c0..c1].iter().step_by(4) {
-                    luma_sum = luma_sum.saturating_add(u64::from(v));
                     let q = v >> 3;
                     hash ^= u64::from(q);
                     hash = hash.wrapping_mul(1_099_511_628_211);
@@ -282,7 +280,7 @@ pub(crate) fn center_strip_hash_and_luma(pb: &CVPixelBuffer) -> (u64, u64, u32, 
         }
     }
 
-    (hash, luma_sum, w, h, has_iosurface)
+    (hash, w, h, has_iosurface)
 }
 
 #[cfg(test)]

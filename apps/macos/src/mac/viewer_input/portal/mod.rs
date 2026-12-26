@@ -280,7 +280,7 @@ pub(crate) fn publish_geometry(next: Option<PortalGeometry>) {
         prepare = next.filter(PortalGeometry::can_enter);
         let users = current_user_displays();
         if let Some(exit_to) = rt.model.set_geometry(next, &users) {
-            let mut turn = real_input::lock_turn_for_portal();
+            let mut turn = real_input::lock_turn();
             Some(complete_exit_locked(
                 &mut rt,
                 &mut turn,
@@ -322,7 +322,7 @@ fn exit_if(reason: &'static str, requested: impl FnOnce() -> bool) -> Option<Poi
         if !requested() || !rt.has_pointer() {
             return None;
         }
-        let mut turn = real_input::lock_turn_for_portal();
+        let mut turn = real_input::lock_turn();
         drain_any_exit_locked(&mut rt, &mut turn, false, reason)
     };
     if let Some((to, retry)) = exited {
@@ -397,7 +397,7 @@ fn flush_pending_exit(visit: u64) -> Option<Point> {
     let (exited, retry) = {
         let mut rt = PORTAL.lock();
         let exit_to = rt.pending_for(visit)?;
-        let mut turn = real_input::lock_turn_for_portal();
+        let mut turn = real_input::lock_turn();
         complete_exit_locked(&mut rt, &mut turn, exit_to, Return::Exit, "post_up_exit")
     };
     finish_exit_after_locks(exited, retry);
@@ -412,7 +412,7 @@ fn retry_pending_exit(ticket: Retry) {
     if rt.pointer.retry() != Some(ticket) {
         return;
     }
-    let mut turn = real_input::lock_turn_for_portal();
+    let mut turn = real_input::lock_turn();
     let target = visible(ticket.target, &current_user_displays()).unwrap_or(ticket.target);
     publish_panic_home(true, target);
     let outcome = rt.pointer.finish(

@@ -523,14 +523,6 @@ impl Core {
     }
 
     /// Merge freshly discovered phones without dropping live session/Takeover state.
-    pub(crate) fn sync_phones(
-        &mut self,
-        discovered: Vec<PhoneInfo>,
-        cx: &mut Context<Self>,
-    ) -> Vec<PhoneId> {
-        self.sync_phones_with_grace(discovered, 1, cx)
-    }
-
     pub(crate) fn sync_phones_with_grace(
         &mut self,
         discovered: Vec<PhoneInfo>,
@@ -555,19 +547,7 @@ impl Core {
             crate::phone::disconnected(id);
             self.wake_phone_control(id, &serde_json::json!({ "event": "disconnected" }));
         }
-        // Fail any access waiters whose requests were removed when the phone disappeared.
-        let active_reqs: FxHashSet<u64> = self.phones.requests.iter().map(|r| r.id).collect();
-        let stale: Vec<u64> = self
-            .phone_access_waiters
-            .keys()
-            .copied()
-            .filter(|id| !active_reqs.contains(id))
-            .collect();
-        for req_id in stale {
-            if let Some(tx) = self.phone_access_waiters.remove(&req_id) {
-                tx.send(false).ok();
-            }
-        }
+        self.fail_stale_access_waiters();
         cx.notify();
         gone
     }

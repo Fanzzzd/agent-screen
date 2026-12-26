@@ -51,14 +51,9 @@ fn remember_scale_for(window_id: u32, scale: f64) {
 }
 
 fn scaled_screen_size(content: Rect, scale: f64) -> (u32, u32) {
-    let s = if scale.is_finite() {
-        scale.clamp(1.0, 4.0)
-    } else {
-        1.0
-    };
     (
-        crate::num::round_u32(content.width.max(1.0) * s).max(1),
-        crate::num::round_u32(content.height.max(1.0) * s).max(1),
+        crate::num::round_u32(content.width.max(1.0) * scale).max(1),
+        crate::num::round_u32(content.height.max(1.0) * scale).max(1),
     )
 }
 

@@ -37,15 +37,13 @@ struct SeqTrack {
     base: Option<u16>,
     highest: u16,
     cycles: u32,
-    init: bool,
 }
 
 impl SeqTrack {
     fn observe(&mut self, seq: u16) {
-        if !self.init {
+        if self.base.is_none() {
             self.base = Some(seq);
             self.highest = seq;
-            self.init = true;
             return;
         }
         let diff = seq.wrapping_sub(self.highest);
