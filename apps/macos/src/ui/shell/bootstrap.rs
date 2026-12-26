@@ -505,7 +505,7 @@ impl Shell {
             card_phone: None,
             reply_draft: None,
             card_input: false,
-            card_frame: None,
+            card_placement: None,
             bar: None,
             bar_shown: false,
             reminded: HashMap::new(),
