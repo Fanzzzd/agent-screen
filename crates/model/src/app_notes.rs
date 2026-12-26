@@ -88,6 +88,8 @@ pub enum NoteError {
         "the note looks like it holds a credential ({0}). App notes keep UI behavior, shortcuts and workarounds only: never credentials, personal data or message contents"
     )]
     Credential(&'static str),
+    #[error("the saved app notes can't be read now, so nothing was changed; try again later")]
+    Unreadable,
 }
 
 /// The bundle id `raw` names, trimmed (rule 1).
