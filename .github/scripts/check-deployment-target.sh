@@ -9,8 +9,8 @@
 #
 # Usage: check-deployment-target.sh binary...
 #
-# Fails when MACOSX_DEPLOYMENT_TARGET, if set, the runner of CI's
-# starts-on-macos job, or the minos of any binary given differs from
+# Fails when MACOSX_DEPLOYMENT_TARGET, if set, the runner of CI's or
+# the nightly's starts-on-macos job, or the minos of any binary given differs from
 # LSMinimumSystemVersion. At least one binary is required. Read-only.
 set -euo pipefail
 
@@ -35,12 +35,14 @@ if [[ -n "${MACOSX_DEPLOYMENT_TARGET:-}" && "$(normal "$MACOSX_DEPLOYMENT_TARGET
 fi
 
 # The job that starts the release binary on the oldest macOS it supports.
-runner="$(awk '/^  starts-on-macos-[0-9]+:/ { job = 1; next }
+for workflow in ci nightly; do
+  runner="$(awk '/^  starts-on-macos-[0-9]+:/ { job = 1; next }
   job && /^  [^ ]/ { exit }
-  job && /runs-on:/ { sub(/.*macos-/, ""); print; exit }' "$root/.github/workflows/ci.yml")"
-if [[ "$runner" != "${want%%.*}" ]]; then
-  mismatch "ci.yml's starts-on-macos runner" "macos-${runner:-missing}"
-fi
+  job && /runs-on:/ { sub(/.*macos-/, ""); print; exit }' "$root/.github/workflows/$workflow.yml")"
+  if [[ "$runner" != "${want%%.*}" ]]; then
+    mismatch "$workflow.yml's starts-on-macos runner" "macos-${runner:-missing}"
+  fi
+done
 
 if [[ $# -eq 0 ]]; then
   echo "usage: check-deployment-target.sh binary..." >&2

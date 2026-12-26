@@ -231,7 +231,7 @@ jobs:
           security list-keychains -d user -s "$keychain" "${existing[@]}"
           security find-identity -v -p codesigning "$keychain" | grep -F "Developer ID Application"
 
-      # As in release.yml, so CI's cache fits.
+      # As in release.yml, which restores this job's cache.
       - name: Build for LSMinimumSystemVersion
         run: echo "MACOSX_DEPLOYMENT_TARGET=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' apps/macos/resources/Info.plist)" >> "$GITHUB_ENV"  # zizmor: ignore[github-env] main's own commit, never a pull request's
       - run: rustup show active-toolchain
@@ -241,11 +241,14 @@ jobs:
           rustup toolchain list --quiet | while read -r toolchain; do
             [[ "$toolchain" == "$pinned" ]] || rustup toolchain uninstall "$toolchain"
           done
-      # CI on main saves this cache; a nightly only reads it.
-      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      # CI's cache has no release dependencies, and its key differs, since
+      # CI denies build warnings. So a nightly saves its own, once per
+      # Cargo.lock, from main's own commit.
+      - uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3  # zizmor: ignore[cache-poisoning] built from main only, and no pull request can save to main's caches
         with:
-          shared-key: rust
-          save-if: false
+          shared-key: release
+          save-if: ${{ github.ref == 'refs/heads/main' }}
+      # Includes the crates' tests CI runs only on Linux and Windows.
       - name: Check
         run: |
           cargo fmt --all --check
@@ -291,16 +294,75 @@ jobs:
             target/appcast.xml
           if-no-files-found: error
 
+      - name: Keep the binary for macOS 15
+        uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
+        with:
+          name: agent-screen-binary
+          path: target/release/AgentScreen
+          if-no-files-found: error
+          retention-days: 7
+
       - name: Remove the signing keychain
         if: always()
         run: security delete-keychain "$RUNNER_TEMP/signing.keychain-db" 2> /dev/null || true
 
+  # A symbol macOS 15 lacks fails at load, before a nightly reaches anyone.
+  # Releases ship only nightlies, so it gates them too.
+  starts-on-macos-15:
+    needs: [decide, build]
+    runs-on: macos-15
+    timeout-minutes: 10
+    steps:
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: agent-screen-binary
+      - run: |
+          chmod +x AgentScreen
+          ./AgentScreen --version
+
+  # Marks the commit on main red or green, since nobody watches the Actions
+  # tab: a nightly is the only check of the release build on main.
+  report:
+    needs: [decide, build, starts-on-macos-15, publish]
+    if: ${{ always() && (needs.decide.result == 'failure' || needs.decide.result == 'cancelled' || needs.decide.outputs.build == 'true') }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      statuses: write
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - name: Mark the commit with the nightly's result
+        env:
+          GH_TOKEN: ${{ github.token }}
+          SHA: ${{ needs.decide.outputs.sha || github.sha }}
+          DECIDE: ${{ needs.decide.result }}
+          BUILD: ${{ needs.build.result }}
+          MACOS_15: ${{ needs.starts-on-macos-15.result }}
+          PUBLISH: ${{ needs.publish.result }}
+          PUBLISHED: ${{ needs.publish.outputs.published }}
+        run: |
+          set -euo pipefail
+          state="$(.github/scripts/nightly-status.sh "$DECIDE" "$BUILD" "$MACOS_15" "$PUBLISH" "$PUBLISHED")"
+          if [[ "$state" == none ]]; then
+            echo "Another nightly published first; this run marks nothing."
+            exit 0
+          fi
+          gh api -X POST "repos/$GITHUB_REPOSITORY/statuses/$SHA" --silent \
+            -f state="$state" -f context=Nightly -f description="decide $DECIDE, build $BUILD, macOS 15 $MACOS_15, publish $PUBLISH" \
+            -f target_url="$GITHUB_SERVER_URL/$GITHUB_REPOSITORY/actions/runs/$GITHUB_RUN_ID"
+
   publish:
     permissions:
       contents: write
-    needs: [decide, build]
+    needs: [decide, build, starts-on-macos-15]
     runs-on: ubuntu-latest
     environment: release
+    outputs:
+      # Unset when the job ends early because another nightly published.
+      published: ${{ steps.publish.outputs.published }}
     # One nightly publish at a time; release.yml's refresh-nightly uses its
     # own group so neither workflow can evict the other's queued job.
     concurrency:
@@ -318,6 +380,7 @@ jobs:
           path: target
 
       - name: Publish the nightly pre-release
+        id: publish
         env:
           GH_TOKEN: ${{ github.token }}
           SHA: ${{ needs.decide.outputs.sha }}
@@ -507,3 +570,4 @@ jobs:
           done
 
           gh release view nightly --json isPrerelease,assets --jq '{isPrerelease, assets: [.assets[].name]}'
+          echo "published=true" >> "$GITHUB_OUTPUT"
