@@ -25,8 +25,8 @@ use std::time::Instant;
 
 use agent_screen_tests::{
     Control, Value, allow_on_your_screen, check, e2e_only_main, e2e_println, field_app, fixture,
-    json, kill_ours, locked, our_binary, out, probe, put_back_autonomy, run, set_autonomy_file,
-    sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
+    json, kill_ours, locked, our_binary, out, probe, put_back_autonomy, restore_input_source, run,
+    set_autonomy_file, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, ensure};
 
@@ -74,9 +74,7 @@ fn main() -> ExitCode {
                     .ok();
                 result
             });
-            if probe(&["source"]).unwrap_or_default() != source {
-                probe(&["source", source.trim()]).ok();
-            }
+            restore_input_source(Some(source.trim().to_string()));
             if probe(&["frontpid"]).unwrap_or_default() != front {
                 probe(&["activate", front.trim()]).ok();
             }
