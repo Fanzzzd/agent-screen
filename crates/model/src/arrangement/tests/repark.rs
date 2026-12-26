@@ -1,5 +1,16 @@
 use super::super::repark::window_shifts_with_owner;
 use super::*;
+use crate::model::DisplayId;
+
+fn sample(target: WindowTarget, bounds: Rect, recorded_owner: Option<DisplayId>) -> WindowSample {
+    WindowSample {
+        target,
+        bounds,
+        recorded_owner,
+        recover_if_bounced: recorded_owner.is_some(),
+        pre_move_bounds: None,
+    }
+}
 
 #[test]
 fn sequential_creates_and_ends_stay_connected_and_preserve_live_origins() {
@@ -74,7 +85,7 @@ fn physical_display_layout_change_reanchors_displays_and_shifts_all_windows() {
     assert_eq!(new_d1, Rect::new(4288., -800., 1280., 800.));
     assert_eq!(new_d2, Rect::new(5568., -800., 1280., 800.));
 
-    let w1 = (
+    let w1 = sample(
         WindowTarget {
             pid: 20,
             window_id: 101,
@@ -82,7 +93,7 @@ fn physical_display_layout_change_reanchors_displays_and_shifts_all_windows() {
         Rect::new(2660., -700., 800., 600.),
         Some(379),
     );
-    let w2 = (
+    let w2 = sample(
         WindowTarget {
             pid: 30,
             window_id: 102,
@@ -90,7 +101,7 @@ fn physical_display_layout_change_reanchors_displays_and_shifts_all_windows() {
         Rect::new(3940., -650., 700., 950.),
         None,
     );
-    let user_win = (
+    let user_win = sample(
         WindowTarget {
             pid: 40,
             window_id: 103,
@@ -98,22 +109,24 @@ fn physical_display_layout_change_reanchors_displays_and_shifts_all_windows() {
         Rect::new(1900., 100., 900., 700.),
         None,
     );
+    let users = [
+        Rect::new(0., 0., 1728., 1117.),
+        Rect::new(1728., 0., 2560., 1440.),
+    ];
     let shifts: Vec<_> = window_shifts_with_owner(
         &[(379, old_d1, new_d1), (381, old_d2, new_d2)],
-        &[
-            Rect::new(0., 0., 1728., 1117.),
-            Rect::new(1728., 0., 2560., 1440.),
-        ],
+        &users,
+        &[],
         &[user_win, w1, w2],
     )
     .into_iter()
-    .map(|(target, _, next)| (target, next))
+    .map(|(target, _, _, next, _)| (target, next))
     .collect();
     assert_eq!(
         shifts,
         vec![
-            (w1.0, Rect::new(4388., -700., 800., 600.)),
-            (w2.0, Rect::new(5668., -650., 700., 950.)),
+            (w1.target, Rect::new(4388., -700., 800., 600.)),
+            (w2.target, Rect::new(5668., -650., 700., 950.)),
         ]
     );
 }
@@ -159,16 +172,17 @@ fn overlapping_reparks_serialize_and_never_shift_unrecorded_windows_twice() {
     // Chain move: display 10 moves r1 -> r2, display 20 moves r2 -> r3.
     let settled = [(10, r2), (20, r3)];
     let windows1 = [
-        (unrecorded_a, frame_unrec, None),
-        (recorded_a, frame_rec, Some(10)),
+        sample(unrecorded_a, frame_unrec, None),
+        sample(recorded_a, frame_rec, Some(10)),
     ];
-    let (shifts1, moved1) = repark.plan_shifts(gen1, &[10, 20], &settled, &[user_rect], &windows1);
+    let (shifts1, moved1) =
+        repark.plan_shifts(gen1, &[10, 20], &settled, &[user_rect], &[], &windows1);
     assert_eq!(moved1.len(), 2);
-    for (target, next) in shifts1 {
-        if target == unrecorded_a {
-            frame_unrec = next;
-        } else if target == recorded_a {
-            frame_rec = next;
+    for shift in shifts1 {
+        if shift.target == unrecorded_a {
+            frame_unrec = shift.next;
+        } else if shift.target == recorded_a {
+            frame_rec = shift.next;
         }
     }
     assert_eq!(frame_unrec.x, 5668.0);
@@ -180,6 +194,7 @@ fn overlapping_reparks_serialize_and_never_shift_unrecorded_windows_twice() {
         &[10, 20],
         &[(10, r1), (20, r2)],
         &[user_rect],
+        &[],
         &windows1,
     );
     assert!(stale_shifts.is_empty());
@@ -191,10 +206,11 @@ fn overlapping_reparks_serialize_and_never_shift_unrecorded_windows_twice() {
     assert!(repark.finish(gen1));
     let (gen2, _) = repark.begin(&[10, 20]).expect("coalesced rerun starts");
     let windows2 = [
-        (unrecorded_a, frame_unrec, None),
-        (recorded_a, frame_rec, Some(10)),
+        sample(unrecorded_a, frame_unrec, None),
+        sample(recorded_a, frame_rec, Some(10)),
     ];
-    let (shifts2, moved2) = repark.plan_shifts(gen2, &[10, 20], &settled, &[user_rect], &windows2);
+    let (shifts2, moved2) =
+        repark.plan_shifts(gen2, &[10, 20], &settled, &[user_rect], &[], &windows2);
     assert!(moved2.is_empty());
     assert!(shifts2.is_empty());
     assert_eq!(frame_unrec.x, 5668.0);
@@ -222,11 +238,12 @@ fn a_removed_display_leaves_no_pending_shift_or_baseline() {
         &[10],
         &[(10, new)],
         &[user_rect],
-        &[(window, frame, None)],
+        &[],
+        &[sample(window, frame, None)],
     );
     assert_eq!(shifts.len(), 1);
     // The move failed: it waits to be tried again.
-    repark.finish_with_failures(generation, &[window]);
+    repark.finish_with_failures(generation, &[(window, None)]);
     assert!(repark.has_pending_retries(&[10]));
 
     repark.remove_display(10);
@@ -257,12 +274,273 @@ fn window_shifts_honors_recorded_owner_when_center_straddles_neighbor() {
     let shifts: Vec<_> = window_shifts_with_owner(
         &[(379, old_a, new_a), (381, old_b, new_b)],
         &[user_rect],
-        &[(w, bounds, Some(379))],
+        &[],
+        &[sample(w, bounds, Some(379))],
     )
     .into_iter()
-    .map(|(target, _, next)| (target, next))
+    .map(|(target, _, _, next, _)| (target, next))
     .collect();
     assert_eq!(shifts, vec![(w, Rect::new(5650., -700., 800., 500.))]);
+}
+
+#[test]
+fn repark_restores_app_bounced_windows_and_preserves_user_and_native_windows() {
+    let laptop = Rect::new(0., 0., 1512., 982.);
+    let external = Rect::new(1512., 0., 2560., 1440.);
+    let users = [laptop, external];
+    let old = Rect::new(1512., -3140., 2560., 1440.);
+    let new = Rect::new(5512., -2240., 2560., 1440.);
+    let pre_displays = [(1, laptop), (3, external), (314, old)];
+
+    // Unrecorded Gecko window tiled on `old` before `tuck_away`, bounced and shrunk to laptop.
+    let gecko_unrec = WindowTarget {
+        pid: 100,
+        window_id: 201,
+    };
+    let gecko_pre = Rect::new(1520., -3098., 842., 691.);
+    let gecko_bounced = Rect::new(3., 37., 663., 251.);
+
+    // Recorded window bounced before repark even captured a pre-move snapshot.
+    let rec_bounced = WindowTarget {
+        pid: 101,
+        window_id: 202,
+    };
+    let rec_bounced_frame = Rect::new(20., 40., 900., 600.);
+
+    // Recorded window marked `left` (or on an ended Review Display): must NOT be pulled back (#413).
+    let rec_left = WindowTarget {
+        pid: 102,
+        window_id: 203,
+    };
+    let rec_left_was_on_old = WindowTarget {
+        pid: 105,
+        window_id: 206,
+    };
+
+    // Unrecorded user window sitting on laptop before and after: must NOT be touched (#413).
+    let user_win = WindowTarget {
+        pid: 103,
+        window_id: 204,
+    };
+    let user_frame = Rect::new(100., 120., 800., 600.);
+
+    // Chrome window that macOS already moved natively onto `new`: must NOT be shifted again.
+    let chrome_native = WindowTarget {
+        pid: 104,
+        window_id: 205,
+    };
+    let chrome_pre = Rect::new(1600., -3000., 1000., 700.);
+    let chrome_now = Rect::new(5600., -2100., 1000., 700.);
+
+    let mut repark = ReparkState::default();
+    repark.note_adopted(314, old);
+    let (gen1, _) = repark.begin(&[314]).unwrap();
+    let (shifts, active) = repark.plan_shifts(
+        gen1,
+        &[314],
+        &[(314, new)],
+        &users,
+        &pre_displays,
+        &[
+            WindowSample {
+                target: gecko_unrec,
+                bounds: gecko_bounced,
+                recorded_owner: None,
+                recover_if_bounced: false,
+                pre_move_bounds: Some(gecko_pre),
+            },
+            WindowSample {
+                target: rec_bounced,
+                bounds: rec_bounced_frame,
+                recorded_owner: Some(314),
+                recover_if_bounced: true,
+                pre_move_bounds: None,
+            },
+            WindowSample {
+                target: rec_left,
+                bounds: Rect::new(200., 150., 800., 600.),
+                recorded_owner: Some(314),
+                recover_if_bounced: false,
+                pre_move_bounds: Some(Rect::new(200., 150., 800., 600.)),
+            },
+            WindowSample {
+                target: rec_left_was_on_old,
+                bounds: Rect::new(250., 180., 800., 600.),
+                recorded_owner: Some(314),
+                recover_if_bounced: false,
+                pre_move_bounds: Some(Rect::new(1600., -3000., 800., 600.)),
+            },
+            WindowSample {
+                target: user_win,
+                bounds: user_frame,
+                recorded_owner: None,
+                recover_if_bounced: false,
+                pre_move_bounds: Some(user_frame),
+            },
+            WindowSample {
+                target: chrome_native,
+                bounds: chrome_now,
+                recorded_owner: Some(314),
+                recover_if_bounced: true,
+                pre_move_bounds: Some(chrome_pre),
+            },
+        ],
+    );
+    assert_eq!(active, vec![(314, old, new)]);
+    assert_eq!(
+        shifts,
+        vec![
+            WindowShift {
+                target: gecko_unrec,
+                next: Rect::new(5520., -2198., 842., 691.),
+                old_rect: old,
+                display_rect: new,
+                allow_bounce: true,
+            },
+            WindowShift {
+                target: rec_bounced,
+                next: rec_bounced_frame.kept_inside(&new),
+                old_rect: old,
+                display_rect: new,
+                allow_bounce: true,
+            },
+        ]
+    );
+}
+
+#[test]
+fn failed_bounced_shift_retries_at_live_frame_and_drops_on_user_move() {
+    let users = [
+        Rect::new(0., 0., 1512., 982.),
+        Rect::new(1512., 0., 2560., 1440.),
+    ];
+    let old = Rect::new(1512., -3140., 2560., 1440.);
+    let new = Rect::new(5512., -2240., 2560., 1440.);
+    let pre_displays = [(1, users[0]), (3, users[1]), (314, old)];
+    let gecko_unrec = WindowTarget {
+        pid: 100,
+        window_id: 201,
+    };
+    let gecko_pre = Rect::new(1520., -3098., 842., 691.);
+    let gecko_bounced = Rect::new(3., 37., 663., 251.);
+    let expected = Rect::new(5520., -2198., 842., 691.);
+
+    let mut repark = ReparkState::default();
+    repark.note_adopted(314, old);
+    let (gen1, _) = repark.begin(&[314]).unwrap();
+    let (shifts, _) = repark.plan_shifts(
+        gen1,
+        &[314],
+        &[(314, new)],
+        &users,
+        &pre_displays,
+        &[WindowSample {
+            target: gecko_unrec,
+            bounds: gecko_bounced,
+            recorded_owner: None,
+            recover_if_bounced: false,
+            pre_move_bounds: Some(gecko_pre),
+        }],
+    );
+    assert_eq!(shifts.len(), 1);
+    assert!(shifts[0].allow_bounce);
+
+    // Position succeeded on pass 1, but AXSize timed out: `arrived` must check size
+    // too so retry still runs and restores the original 842x691 size.
+    let partial_size = Rect::new(5520., -2198., 663., 251.);
+    repark.finish_with_failures(gen1, &[(gecko_unrec, Some(partial_size))]);
+    assert!(repark.is_pending_retry(gecko_unrec.window_id));
+
+    let (gen2, _) = repark.begin(&[314]).unwrap();
+    let (retry_shifts, _) = repark.plan_shifts(
+        gen2,
+        &[314],
+        &[(314, new)],
+        &users,
+        &[],
+        &[sample(gecko_unrec, partial_size, None)],
+    );
+    assert_eq!(
+        retry_shifts,
+        vec![WindowShift {
+            target: gecko_unrec,
+            next: expected,
+            old_rect: old,
+            display_rect: new,
+            allow_bounce: false,
+        }]
+    );
+    repark.finish_with_failures(gen2, &[(gecko_unrec, Some(partial_size))]);
+
+    // If the user moves the window to a different spot before the next retry, drop it (#413).
+    let (gen3, _) = repark.begin(&[314]).unwrap();
+    let (dropped_shifts, _) = repark.plan_shifts(
+        gen3,
+        &[314],
+        &[(314, new)],
+        &users,
+        &[],
+        &[sample(gecko_unrec, Rect::new(500., 300., 663., 251.), None)],
+    );
+    assert!(dropped_shifts.is_empty());
+    assert!(!repark.is_pending_retry(gecko_unrec.window_id));
+}
+
+#[test]
+fn overlapping_display_shift_skips_natively_moved_window_but_shifts_stationary_one() {
+    let user_rect = Rect::new(0., 0., 1512., 982.);
+    let old = Rect::new(1512., -800., 1280., 800.);
+    let new = Rect::new(1700., -800., 1280., 800.);
+    let pre_displays = [(1, user_rect), (10, old)];
+
+    let stuck = WindowTarget {
+        pid: 1,
+        window_id: 301,
+    };
+    let native = WindowTarget {
+        pid: 2,
+        window_id: 302,
+    };
+    let pre_a = Rect::new(1800., -700., 500., 400.);
+    let pre_b = Rect::new(1850., -680., 500., 400.);
+    let moved_b = Rect::new(2038., -680., 500., 400.);
+
+    let mut repark = ReparkState::default();
+    repark.note_adopted(10, old);
+    let (gen1, _) = repark.begin(&[10]).unwrap();
+    let (shifts, _) = repark.plan_shifts(
+        gen1,
+        &[10],
+        &[(10, new)],
+        &[user_rect],
+        &pre_displays,
+        &[
+            WindowSample {
+                target: stuck,
+                bounds: pre_a,
+                recorded_owner: None,
+                recover_if_bounced: false,
+                pre_move_bounds: Some(pre_a),
+            },
+            WindowSample {
+                target: native,
+                bounds: moved_b,
+                recorded_owner: None,
+                recover_if_bounced: false,
+                pre_move_bounds: Some(pre_b),
+            },
+        ],
+    );
+    assert_eq!(
+        shifts,
+        vec![WindowShift {
+            target: stuck,
+            next: Rect::new(1988., -700., 500., 400.),
+            old_rect: old,
+            display_rect: new,
+            allow_bounce: true,
+        }]
+    );
 }
 
 #[test]

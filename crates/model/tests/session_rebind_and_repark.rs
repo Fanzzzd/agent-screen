@@ -148,19 +148,31 @@ fn failed_shift_retries_and_rebases_across_further_moves() {
     let mut repark = ReparkState::default();
     repark.note_adopted(7, old_7);
 
+    let sample = |target, bounds, recorded_owner| agent_screen_model::arrangement::WindowSample {
+        target,
+        bounds,
+        recorded_owner,
+        recover_if_bounced: recorded_owner.is_some(),
+        pre_move_bounds: None,
+    };
+
     let (gen1, _) = repark.begin(&[7]).unwrap();
     let (shifts1, _) = repark.plan_shifts(
         gen1,
         &[7],
         &[(7, mid_7)],
         &[user],
-        &[(win, win_frame, None)],
+        &[],
+        &[sample(win, win_frame, None)],
     );
     assert_eq!(
-        shifts1,
+        shifts1
+            .iter()
+            .map(|s| (s.target, s.next))
+            .collect::<Vec<_>>(),
         vec![(win, Rect::new(3980.0, -650.0, 500.0, 400.0))]
     );
-    let (rerun1, first_failed1) = repark.finish_with_failures(gen1, &[win]);
+    let (rerun1, first_failed1) = repark.finish_with_failures(gen1, &[(win, None)]);
     assert!(!rerun1);
     assert_eq!(first_failed1, vec![win]);
     assert!(repark.has_pending_retries(&[7]));
@@ -172,11 +184,22 @@ fn failed_shift_retries_and_rebases_across_further_moves() {
         &[7],
         &[(7, mid_7)],
         &[user],
-        &[(win, win_frame, None)],
+        &[],
+        &[sample(win, win_frame, None)],
     );
-    assert_eq!(shifts2, shifts1);
+    assert_eq!(
+        shifts2
+            .iter()
+            .map(|s| (s.target, s.next))
+            .collect::<Vec<_>>(),
+        shifts1
+            .iter()
+            .map(|s| (s.target, s.next))
+            .collect::<Vec<_>>()
+    );
+    assert!(!shifts2[0].allow_bounce);
     // Second consecutive failure does NOT repeat in `first_failures`.
-    let (_, first_failed2) = repark.finish_with_failures(gen2, &[win]);
+    let (_, first_failed2) = repark.finish_with_failures(gen2, &[(win, None)]);
     assert!(first_failed2.is_empty());
 
     // Pass 3: display 7 moves again (`mid_7 -> fin_7`) while `win` is still stuck at `win_frame`.
@@ -187,10 +210,14 @@ fn failed_shift_retries_and_rebases_across_further_moves() {
         &[7],
         &[(7, fin_7)],
         &[user],
-        &[(win, win_frame, None)],
+        &[],
+        &[sample(win, win_frame, None)],
     );
     assert_eq!(
-        shifts3,
+        shifts3
+            .iter()
+            .map(|s| (s.target, s.next))
+            .collect::<Vec<_>>(),
         vec![(win, Rect::new(5260.0, -650.0, 500.0, 400.0))]
     );
     // Succeeds on pass 3 -> cleared.

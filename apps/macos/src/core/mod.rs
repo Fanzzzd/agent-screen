@@ -155,6 +155,13 @@ pub(crate) struct Core {
     /// display, so overlapping `ScreensChanged` notifications never shift
     /// unrecorded windows twice or overwrite newer baselines (H1).
     repark_state: agent_screen_model::arrangement::ReparkState,
+    /// Pre-move window bounds captured immediately before `tuck_away` /
+    /// `arrange` so windows bounced by apps onto a User Display during display
+    /// reconfiguration keep their pre-move placement (#785).
+    pending_pre_move: Option<repark::PreMoveSnapshot>,
+    /// Original pre-move snapshot time per pending retry window, so retries
+    /// still respect `user_acted_since` (#413, #785).
+    retry_captured_at: FxHashMap<u32, Instant>,
     /// Failed tries at parking a moved display again, since it was last in
     /// place, and when the next is due (#286).
     reparks: Backoff<DisplayId>,
@@ -286,6 +293,8 @@ impl Core {
             awaited: std::collections::BTreeMap::default(),
             tucked: FxHashSet::default(),
             repark_state: agent_screen_model::arrangement::ReparkState::default(),
+            pending_pre_move: None,
+            retry_captured_at: FxHashMap::default(),
             reparks: Backoff::default(),
             remodes: Backoff::default(),
             retry_set: (false, false),

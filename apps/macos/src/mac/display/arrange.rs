@@ -51,6 +51,18 @@ pub(super) fn twins_ours(id: u32) -> bool {
     cg::unit_twin(id).is_some_and(cg::is_agent_screen)
 }
 
+/// Whether any non-frozen kept twin shares a unit number with an Agent Display.
+pub(crate) fn has_fillers_twinning_ours(virtual_ids: &[u32]) -> bool {
+    if filler_ids().is_empty() {
+        return false;
+    }
+    let old = old_side(virtual_ids);
+    FILLERS
+        .lock()
+        .iter()
+        .any(|f| twins_ours(f.id) && !old.frozen(f.id))
+}
+
 /// Release kept twins that share a unit number with a display of Agent
 /// Screen's: the displays changed, and a filler that filled a gap may now
 /// pair with one in use. One frozen on the old side stays: it takes part in

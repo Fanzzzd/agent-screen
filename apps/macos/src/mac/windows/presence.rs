@@ -90,21 +90,29 @@ pub(crate) fn session_siblings(display: DisplayId) -> Vec<DisplayId> {
         .collect()
 }
 
-/// Whether `(display, window_id)` still holds an active (not returned, not
-/// given away) record on `lifetime` with `record_serial` and exact
-/// `handing_over_serial` (`None` when no Hand Over/transfer is in flight) (#413).
+fn record_serial(display: DisplayId, window_id: u32) -> Option<(u64, u64, Option<u64>, bool)> {
+    RECORDED_SERIALS
+        .read()
+        .ok()?
+        .get(&(display, window_id))
+        .copied()
+}
+
+/// Whether `(display, window_id)` still holds an active record matching
+/// `(lifetime, serial, handing_over)` (#413).
 pub(crate) fn has_record_serial(
     display: DisplayId,
     lifetime: u64,
     window_id: u32,
-    record_serial: u64,
-    handing_over_serial: Option<u64>,
+    serial: u64,
+    handing_over: Option<u64>,
 ) -> bool {
-    RECORDED_SERIALS
-        .read()
-        .ok()
-        .and_then(|g| g.get(&(display, window_id)).copied())
-        == Some((lifetime, record_serial, handing_over_serial))
+    record_serial(display, window_id)
+        .is_some_and(|(lt, s, ho, _)| (lt, s, ho) == (lifetime, serial, handing_over))
+}
+
+pub(crate) fn is_record_left(display: DisplayId, window_id: u32) -> bool {
+    record_serial(display, window_id).is_some_and(|(_, _, _, left)| left)
 }
 
 pub(crate) fn space_eligible_owner(window_id: u32) -> Option<(DisplayId, i32)> {

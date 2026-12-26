@@ -115,12 +115,30 @@ fn retry_does_not_undo_a_later_user_move_and_expires_after_five_failures() {
     };
     let initial = Rect::new(2700.0, -650.0, 400.0, 300.0);
 
+    let sample = |target, bounds, recorded_owner| agent_screen_model::arrangement::WindowSample {
+        target,
+        bounds,
+        recorded_owner,
+        recover_if_bounced: recorded_owner.is_some(),
+        pre_move_bounds: None,
+    };
+
     // Pass 1: display 7 moves from 2560 to 3840, shifting `win` toward (3980, -650),
     // and the AX write fails.
     let (g1, _) = state.begin(&[d7]).unwrap();
-    let (s1, _) = state.plan_shifts(g1, &[d7], &[(d7, now)], &[], &[(win, initial, Some(d7))]);
-    assert_eq!(s1, vec![(win, Rect::new(3980.0, -650.0, 400.0, 300.0))]);
-    let (_, first) = state.finish_with_failures(g1, &[win]);
+    let (s1, _) = state.plan_shifts(
+        g1,
+        &[d7],
+        &[(d7, now)],
+        &[],
+        &[],
+        &[sample(win, initial, Some(d7))],
+    );
+    assert_eq!(
+        s1.iter().map(|s| (s.target, s.next)).collect::<Vec<_>>(),
+        vec![(win, Rect::new(3980.0, -650.0, 400.0, 300.0))]
+    );
+    let (_, first) = state.finish_with_failures(g1, &[(win, None)]);
     assert_eq!(first, vec![win]);
     assert!(state.has_pending_retries(&[d7]));
 
@@ -133,7 +151,8 @@ fn retry_does_not_undo_a_later_user_move_and_expires_after_five_failures() {
         &[d7],
         &[(d7, now)],
         &[],
-        &[(win, moved_by_user, Some(d7))],
+        &[],
+        &[sample(win, moved_by_user, Some(d7))],
     );
     assert!(
         s2.is_empty(),
@@ -159,10 +178,18 @@ fn retry_does_not_undo_a_later_user_move_and_expires_after_five_failures() {
             &[d7],
             &[(d7, now2)],
             &[],
-            &[(stuck, stuck_frame, Some(d7))],
+            &[],
+            &[sample(stuck, stuck_frame, Some(d7))],
         );
-        assert_eq!(shifts, vec![(stuck, expected_dest)], "attempt {attempt}");
-        state.finish_with_failures(g, &[stuck]);
+        assert_eq!(
+            shifts
+                .iter()
+                .map(|s| (s.target, s.next))
+                .collect::<Vec<_>>(),
+            vec![(stuck, expected_dest)],
+            "attempt {attempt}"
+        );
+        state.finish_with_failures(g, &[(stuck, None)]);
         if attempt < 5 {
             assert!(
                 state.has_pending_retries(&[d7]),
@@ -182,7 +209,8 @@ fn retry_does_not_undo_a_later_user_move_and_expires_after_five_failures() {
         &[d7],
         &[(d7, now2)],
         &[],
-        &[(stuck, stuck_frame, Some(d7))],
+        &[],
+        &[sample(stuck, stuck_frame, Some(d7))],
     );
     assert!(s6.is_empty(), "expired shift ran after 5 failures: {s6:?}");
     state.finish(g6);

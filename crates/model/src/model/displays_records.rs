@@ -304,12 +304,15 @@ impl<H> Displays<H> {
     pub fn recorded_serials(&self) -> RecordSerialsMap {
         let mut out = BTreeMap::new();
         for d in &self.list {
-            for &w in d.records.keys() {
+            for (&w, record) in &d.records {
                 if !d.returned.contains(&w)
                     && !d.given.contains(&w)
                     && let Some(serial) = d.record_serial(w)
                 {
-                    out.insert((d.id, w), (d.lifetime, serial, d.handing_over_serial(w)));
+                    out.insert(
+                        (d.id, w),
+                        (d.lifetime, serial, d.handing_over_serial(w), record.left),
+                    );
                 }
             }
         }
