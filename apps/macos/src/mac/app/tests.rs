@@ -1,4 +1,5 @@
 use super::process::{PidPathCheck, classify_pid_path, whole_list};
+use super::wallpaper::keep_picture;
 use super::{
     BUILT_IN_PICTURES, ProcessWatch, bundle_from_executable_path, is_bundle_pid_running,
     read_handles_web, resolve, running_pids,
@@ -18,6 +19,29 @@ fn every_built_in_wallpaper_has_its_picture() {
         assert!(picture.starts_with(b"\x89PNG"), "{id}");
         assert!(thumb.starts_with(b"\x89PNG"), "{id}");
     }
+}
+
+#[test]
+fn a_wallpaper_that_cannot_be_copied_leaves_the_last_one() {
+    let folder = tempfile::tempdir().unwrap();
+    let kept = || -> Vec<PathBuf> {
+        let mut paths: Vec<PathBuf> = fs_err::read_dir(folder.path())
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .collect();
+        paths.sort();
+        paths
+    };
+    let first = folder.path().join("wallpaper-1.png");
+    fs_err::write(&first, b"first").unwrap();
+    assert!(keep_picture(folder.path(), Path::new("/no/such/picture.png")).is_err());
+    assert_eq!(kept(), std::slice::from_ref(&first));
+
+    keep_picture(folder.path(), &first).unwrap();
+    let again = kept();
+    assert_eq!(again.len(), 1);
+    assert_ne!(again[0], first);
+    assert_eq!(fs_err::read(&again[0]).unwrap(), b"first");
 }
 
 /// Finder lives in /System/Library/CoreServices (#168).
