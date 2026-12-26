@@ -421,10 +421,16 @@ async fn handle_window_and_element(
 
     match method {
         ControlMethod::ListWindows => {
-            windows::list_windows(&display).map_err(|e| ControlError::failed(e.to_string()))
+            tokio::task::spawn_blocking(move || windows::list_windows(&display))
+                .await
+                .map_err(|e| ControlError::failed(e.to_string()))?
+                .map_err(|e| ControlError::failed(e.to_string()))
         }
         ControlMethod::PlaceWindow => {
-            windows::place_window(&display, &parse::<PlaceWindowRequest>(args)?)
+            let request = parse::<PlaceWindowRequest>(args)?;
+            tokio::task::spawn_blocking(move || windows::place_window(&display, &request))
+                .await
+                .map_err(|e| ControlError::failed(e.to_string()))?
                 .map_err(|e| ControlError::not_found(e.to_string()))
         }
         ControlMethod::LaunchApp => {
