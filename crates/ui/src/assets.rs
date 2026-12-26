@@ -53,7 +53,7 @@ mod tests {
     #[test]
     fn every_icon_file_loads_as_svg() {
         let icons = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/icons");
-        for file in std::fs::read_dir(icons).unwrap() {
+        for file in fs_err::read_dir(icons).unwrap() {
             let name = file.unwrap().file_name().into_string().unwrap();
             let bytes = Assets.load(&format!("icons/{name}")).unwrap();
             let bytes = bytes.unwrap_or_else(|| panic!("{name} isn't embedded"));
