@@ -125,7 +125,7 @@ pub(crate) fn close_agents_window(target: WindowTarget) -> bool {
 
 /// Quit the agents' browser instance `pid`: hidden first, through its pipe,
 /// then, if it still runs after 1 s, with SIGTERM, and after 2 s more with
-/// SIGKILL. It is Agent Screen's own child, on the agents' profile, checked
+/// SIGKILL. It is on the agents' profile, checked
 /// by its command line before any signal.
 /// Skipped while a launch holds the agents' instances, which may be
 /// opening a window in this one.
