@@ -10,3 +10,14 @@ leak-timeout = "5s"
 fail-fast = false
 slow-timeout = { period = "30s", terminate-after = 4 }
 leak-timeout = "5s"
+
+# These tests open windows, bring them to the front and send them input. They
+# share one desktop, and a lock in the test binary does not reach the other
+# processes that nextest starts.
+[test-groups]
+win32-desktop = { max-threads = 1 }
+
+[[profile.default.overrides]]
+platform = 'cfg(windows)'
+filter = 'package(agent-screen-windows) & test(/^win::(background|input|uia|windows|window_style)/)'
+test-group = 'win32-desktop'

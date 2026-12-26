@@ -4,14 +4,15 @@
 use super::elements::Outgoing;
 use super::input::display_point_to_screen;
 use super::{CoreError, ManagedDisplay, WindowsCore, parse_request};
-use crate::win::input::wheel_delta_units;
+use crate::win::background::PostedInput;
+use crate::win::input::{DragPath, wheel_delta_units};
 use crate::win::windows::{
     KeyChord, MouseButton, VK_CONTROL, VK_LWIN, VK_MENU, VK_SHIFT, WindowError, WindowInfo,
     parse_key_chord, parse_modifier_vk, window_belongs_to_display,
 };
 use agent_screen_mcp::protocol::{
-    ClickRequest, DisplayOnlyRequest, DragRequest, HoldKeyRequest, KeyRequest, MouseButtonRequest,
-    MoveRequest, ScrollRequest, TypeRequest,
+    ClickRequest, DisplayOnlyRequest, DragRequest, HoldKeyRequest, KeyRequest, MoveRequest,
+    ScrollRequest, TypeRequest,
 };
 use agent_screen_model::keychord;
 use agent_screen_model::numbers::Sent;
@@ -21,7 +22,7 @@ use std::time::Duration;
 /// Active delivery tier chosen for a Windows pointer or keyboard action.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum InputRoute {
-    /// Background Win32 `PostMessageW` delivery (zero focus/cursor disruption).
+    /// Background Win32 `PostMessageW` delivery (the cursor stays; an app that takes the front gives it back).
     PostMessage,
     /// Guarded foreground `SendInput` loan (requires Input Queue + Autonomy Mode).
     SendInput,
@@ -36,7 +37,7 @@ impl InputRoute {
     }
 }
 
-fn input_reply(route: InputRoute, hwnd: u64) -> Map<String, Value> {
+pub(super) fn input_reply(route: InputRoute, hwnd: u64) -> Map<String, Value> {
     let mut out = Map::new();
     out.insert("ok".into(), json!(true));
     out.insert("route".into(), json!(route.as_str()));
@@ -55,7 +56,7 @@ fn refuse_input_method(via: bool, source: bool) -> Result<(), CoreError> {
     )))
 }
 
-fn parse_modifiers(modifiers: &[String]) -> Result<Vec<u16>, CoreError> {
+pub(super) fn parse_modifiers(modifiers: &[String]) -> Result<Vec<u16>, CoreError> {
     let mut vks = Vec::with_capacity(modifiers.len());
     for name in modifiers {
         // A pointer action takes a modifier of either side, not one side's key.
@@ -149,7 +150,13 @@ impl WindowsCore {
             })
     }
 
-    fn record_pointer_and_focus(&self, display_id: u64, x: f64, y: f64, hwnd: Option<u64>) {
+    pub(super) fn record_pointer_and_focus(
+        &self,
+        display_id: u64,
+        x: f64,
+        y: f64,
+        hwnd: Option<u64>,
+    ) {
         if let Some(d) = self.registry.lock().displays.get_mut(&display_id) {
             d.cursor_pos = Some((x, y));
             if let Some(win) = hwnd {
@@ -195,18 +202,25 @@ impl WindowsCore {
         let managed = self.live_owned_display_for_action(connection, req.display_id)?;
         let modifier_vks = parse_modifiers(&req.modifiers)?;
         let (screen_x, screen_y) = display_point_to_screen(managed.bounds, req.x, req.y)?;
-        let target = self.resolve_window_at(&managed, screen_x, screen_y, req.x, req.y)?;
+        let target = self.resolve_pointer_target(&managed, screen_x, screen_y, req.x, req.y)?;
         self.allow_background(target.pid, "hover")?;
         if !modifier_vks.is_empty() {
             return Err(CoreError::invalid(
                 "move with modifiers is not supported on Windows",
             ));
         }
-        delivered(
-            None,
-            self.backend
-                .post_move_screen(target.hwnd, screen_x, screen_y),
-        )?;
+        let held = managed.pressed.as_ref().filter(|p| p.hwnd == target.hwnd);
+        // With the button held, a move drags what is under it.
+        let going = held.map(|_| self.outgoing(managed.display_id, Sent::Navigate, None));
+        let input = PostedInput::Move {
+            at: (screen_x, screen_y),
+            held: held.map(|held| held.press),
+        };
+        let moved = delivered(going, self.post(managed.display_id, &target, &input));
+        if moved.is_err() {
+            self.end_press(managed.display_id);
+        }
+        moved?;
         self.record_pointer_and_focus(managed.display_id, req.x, req.y, None);
         Ok(input_reply(InputRoute::PostMessage, target.hwnd))
     }
@@ -248,13 +262,17 @@ impl WindowsCore {
         }
         let cross_window = !target.bounds.contains_point(to_sx, to_sy)
             || dest_window.as_ref().is_some_and(|w| w.hwnd != target.hwnd);
+        self.make_way(managed.display_id, target.hwnd)?;
         let going = || self.outgoing(managed.display_id, Sent::Navigate, None);
         let route = send_routed(
             req.real_input || !modifier_vks.is_empty() || cross_window,
             || Ok(going()),
             || {
-                self.backend
-                    .post_drag_screen(target.hwnd, from_sx, from_sy, to_sx, to_sy)
+                let drag = PostedInput::Drag {
+                    from: (from_sx, from_sy),
+                    to: (to_sx, to_sy),
+                };
+                self.post(managed.display_id, &target, &drag)
             },
             || {
                 let mods_key = modifier_vks_key(&modifier_vks);
@@ -277,10 +295,11 @@ impl WindowsCore {
                             self.backend.send_input_drag(
                                 permit,
                                 target.hwnd,
-                                from_sx,
-                                from_sy,
-                                to_sx,
-                                to_sy,
+                                DragPath {
+                                    from: (from_sx, from_sy),
+                                    to: (to_sx, to_sy),
+                                    onto: dest_window.as_ref().map(|w| (w.hwnd, w.pid)),
+                                },
                                 &modifier_vks,
                             ),
                         )
@@ -290,53 +309,6 @@ impl WindowsCore {
         )?;
         self.record_pointer_and_focus(managed.display_id, req.to_x, req.to_y, Some(target.hwnd));
         Ok(input_reply(route, target.hwnd))
-    }
-
-    pub(super) fn handle_mouse_button(
-        &self,
-        connection: u64,
-        params: &Map<String, Value>,
-        down: bool,
-    ) -> Result<Map<String, Value>, CoreError> {
-        let req: MouseButtonRequest = parse_request(params)?;
-        let managed = self.live_owned_display_for_action(connection, req.display_id)?;
-        let modifier_vks = parse_modifiers(&req.modifiers)?;
-        let (x, y) = match (req.x, req.y, managed.cursor_pos) {
-            (Some(x), Some(y), _) => (x, y),
-            (None, None, Some(pos)) => pos,
-            _ => {
-                return Err(CoreError::invalid(
-                    "coordinate is required before any pointer action has run on this display",
-                ));
-            }
-        };
-        let (screen_x, screen_y) = display_point_to_screen(managed.bounds, x, y)?;
-        let target = self.resolve_window_at(&managed, screen_x, screen_y, x, y)?;
-        let policy = self.check_target_policy(target.pid)?;
-        if policy.blocks_background() && !req.real_input {
-            return Err(CoreError::forbidden(
-                "target belongs to a Protected App; use real_input with user approval or enable unrestricted mode",
-            ));
-        }
-        if req.real_input || !modifier_vks.is_empty() {
-            return Err(CoreError::invalid(
-                "split mouseDown/mouseUp is not supported over foreground SendInput; use click or drag instead",
-            ));
-        }
-        let what = Sent::Click((screen_x.into(), screen_y.into()));
-        let going = self.outgoing(managed.display_id, what, Some(target.hwnd));
-        delivered(
-            Some(going),
-            self.backend.post_mouse_button_screen(
-                target.hwnd,
-                screen_x,
-                screen_y,
-                MouseButton::Left,
-                down,
-            ),
-        )?;
-        self.record_pointer_and_focus(managed.display_id, x, y, Some(target.hwnd));
-        Ok(input_reply(InputRoute::PostMessage, target.hwnd))
     }
 
     pub(super) fn handle_scroll(
@@ -353,18 +325,23 @@ impl WindowsCore {
         let (screen_x, screen_y) = display_point_to_screen(managed.bounds, req.x, req.y)?;
         let target = self.resolve_window_at(&managed, screen_x, screen_y, req.x, req.y)?;
         self.allow_background(target.pid, "scroll")?;
+        let held = if self.held_window(&managed)?.is_some() {
+            managed.pressed.as_ref().map(|p| (p.hwnd, p.press))
+        } else {
+            self.end_press(managed.display_id);
+            None
+        };
         let going = || self.outgoing(managed.display_id, Sent::Scroll, None);
         let route = send_routed(
             !modifier_vks.is_empty(),
             || Ok(going()),
             || {
-                self.backend.post_scroll_screen(
-                    target.hwnd,
-                    screen_x,
-                    screen_y,
-                    req.delta_x,
-                    req.delta_y,
-                )
+                let input = PostedInput::Scroll {
+                    at: (screen_x, screen_y),
+                    delta: (req.delta_x, req.delta_y),
+                    held,
+                };
+                self.post(managed.display_id, &target, &input)
             },
             || {
                 let mods_key = modifier_vks_key(&modifier_vks);
@@ -415,7 +392,8 @@ impl WindowsCore {
         self.allow_background(target.pid, "type")?;
         let going = keychord::text_navigates(&req.text)
             .then(|| self.outgoing(managed.display_id, Sent::Navigate, None));
-        delivered(going, self.backend.post_text(target.hwnd, &req.text))?;
+        let input = PostedInput::Text(&req.text);
+        delivered(going, self.post(managed.display_id, &target, &input))?;
         Ok(input_reply(InputRoute::PostMessage, target.hwnd))
     }
 
@@ -431,7 +409,8 @@ impl WindowsCore {
         let target = self.resolve_keyboard_target(&managed)?;
         self.allow_background(target.pid, "send keys")?;
         let going = key_sent(&chord).map(|what| self.outgoing(managed.display_id, what, None));
-        delivered(going, self.backend.post_key_chord(target.hwnd, &chord))?;
+        let input = PostedInput::Keys(&chord);
+        delivered(going, self.post(managed.display_id, &target, &input))?;
         Ok(input_reply(InputRoute::PostMessage, target.hwnd))
     }
 
@@ -518,15 +497,26 @@ fn send_routed(
 
 /// Settle `going` with how its input ended: a failure before the first
 /// event left the view alone, and any other may have changed it.
-fn delivered(going: Option<Outgoing>, sent: Result<(), WindowError>) -> Result<(), CoreError> {
+pub(super) fn delivered(
+    going: Option<Outgoing>,
+    sent: Result<(), WindowError>,
+) -> Result<(), CoreError> {
     sent.map_err(|why| {
         if why.is_not_sent()
             && let Some(going) = going
         {
             going.withdraw();
         }
-        CoreError::failed(why.to_string())
+        input_error(why)
     })
+}
+
+fn input_error(why: WindowError) -> CoreError {
+    match why {
+        WindowError::NotSent(why) => input_error(*why),
+        WindowError::Refused(why) => CoreError::forbidden(why),
+        why => CoreError::failed(why.to_string()),
+    }
 }
 
 fn key_sent(chord: &KeyChord) -> Option<Sent> {
@@ -534,3 +524,22 @@ fn key_sent(chord: &KeyChord) -> Option<Sent> {
 }
 
 mod click;
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_pointer_action_takes_no_modifier_of_one_side() {
+        for name in ["rshift", "rctrl", "ralt"] {
+            // It is a modifier, which a shortcut may name.
+            assert!(parse_key_chord(&format!("{name}+a")).is_ok(), "{name}");
+            let why = parse_modifiers(&["shift".into(), name.into()]).unwrap_err();
+            assert_eq!(why.code, "invalid", "{name}: {why}");
+            assert!(why.message.contains(name), "{why}");
+        }
+        let either = ["shift", "ctrl", "alt"].map(String::from);
+        let vks = parse_modifiers(&either).unwrap();
+        assert_eq!(vks, [VK_SHIFT, VK_CONTROL, VK_MENU]);
+    }
+}

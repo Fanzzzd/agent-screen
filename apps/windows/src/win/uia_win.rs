@@ -1,11 +1,14 @@
 use super::{
-    UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns, UiaRuntimeId, UiaTreeRead,
-    UiaWalkStep, classify_uia_hresult,
+    ACTION_TIMEOUT, Start, UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns,
+    UiaRuntimeId, UiaTreeRead, UiaWalkStep, classify_uia_hresult, extended,
 };
+use crate::win::background::{self, Began, Step};
 use crate::win::ccd::ScreenRect;
+use crate::win::windows::WindowError;
 use agent_screen_model::tree::{MAX_DEPTH, MAX_VISITS, TruncationReasons};
+use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::Foundation::{HWND, POINT, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -339,7 +342,8 @@ pub(super) fn perform_uia_action(
     runtime_id: &[i32],
     action: &UiaAction,
     unrestricted: bool,
-    start: &dyn Fn(i32, &str) -> Result<(), UiaError>,
+    start: Start<'_>,
+    began: &Began,
 ) -> Result<UiaActionOutcome, UiaError> {
     let _com = ComGuard::init_mta()?;
     let uia = create_automation()?;
@@ -355,67 +359,245 @@ pub(super) fn perform_uia_action(
     }
     let elem = find_live_element(&walker, &root, runtime_id).ok_or(UiaError::ElementStale(0))?;
 
-    // SAFETY: querying `CurrentIsPassword` on a valid COM `IUIAutomationElement`.
-    // Fail closed when the property cannot be read.
-    let is_password = unsafe { elem.CurrentIsPassword() }
-        .map(BOOL::as_bool)
-        .unwrap_or(true);
-    if is_password
-        && !unrestricted
+    let guards_text = !unrestricted
         && matches!(
             action,
             UiaAction::SetValue(_) | UiaAction::InsertText(_) | UiaAction::ReadText
-        )
-    {
-        return Err(UiaError::PasswordProtected);
-    }
-
-    // Reads can hang too, so each action asks right before it changes something.
-    let start = || {
-        // SAFETY: elem is the live COM element held throughout execute_pattern.
-        let (role, name) = unsafe { (elem.CurrentControlType(), elem.CurrentName()) };
-        start(
-            role.map_err(|_| UiaError::ElementStale(0))?.0,
-            &name.map_err(|_| UiaError::ElementStale(0))?.to_string(),
-        )
+        );
+    let leaves_passwords = || {
+        // SAFETY: querying `CurrentIsPassword` on a valid COM `IUIAutomationElement`.
+        // Fail closed when the property cannot be read.
+        if guards_text && unsafe { elem.CurrentIsPassword() }.map_or(true, BOOL::as_bool) {
+            return Err(UiaError::PasswordProtected);
+        }
+        Ok(())
     };
+    leaves_passwords()?;
+
+    let front = (!matches!(action, UiaAction::ReadText))
+        .then(|| background::UserFront::guard(hwnd, Some(ACTION_TIMEOUT)))
+        .transpose()
+        .map_err(|refused| UiaError::Platform(refused.to_string()))?;
+    let click = RefCell::new(None);
+    let ask = |step| {
+        if matches!(step, Step::Write | Step::LetGo) {
+            return start(step, None);
+        }
+        // The app may have made it a password field meanwhile.
+        leaves_passwords()?;
+        // SAFETY: reads properties of a valid element.
+        let (role, name) = unsafe { (elem.CurrentControlType(), elem.CurrentName()) };
+        let role = role.map_err(|_| UiaError::ElementStale(0))?.0;
+        let name = name.map_err(|_| UiaError::ElementStale(0))?.to_string();
+        start(step, Some((role, &name)))
+    };
+    // What passes the question on tells only whether it was refused.
+    let refused = Cell::new(None);
+    // Reads can hang too, so each action asks right before it changes something.
+    let start = |step| {
+        ask(step).map_err(|why| {
+            let told = UiaError::Platform(why.to_string());
+            refused.set(Some(why));
+            told
+        })?;
+        if let Some(front) = &front {
+            match step {
+                Step::Press(_) => {
+                    front.limit(None);
+                    click.borrow_mut().get_or_insert_with(|| front.click());
+                }
+                Step::LetGo => {
+                    click.take();
+                    front.limit(Some(ACTION_TIMEOUT));
+                }
+                Step::Check | Step::Act | Step::Write => {}
+            }
+        }
+        Ok(())
+    };
+    // SAFETY: reads a property of a valid element.
+    let app = unsafe { elem.CurrentProcessId() };
+    if let (Some(front), Ok(app)) = (&front, app) {
+        front.reaches(app.cast_unsigned());
+    }
     // SAFETY: executing UIA pattern calls on the validated live COM element.
-    unsafe { execute_pattern(&elem, action, start) }
+    let done = unsafe {
+        let how = (action, unrestricted);
+        execute_pattern(hwnd, &walker, &elem, how, start, began)
+    };
+    done.map_err(|why| refused.take().unwrap_or(why))
+}
+
+/// Windows presses and focuses classic controls on their behalf, and brings their window
+/// to the user's front to do it.
+fn raises_its_window(elem: &IUIAutomationElement) -> bool {
+    // SAFETY: reads a property of a valid element.
+    let framework =
+        unsafe { elem.CurrentFrameworkId() }.map_or_else(|_| String::new(), |f| f.to_string());
+    matches!(framework.as_str(), "Win32" | "WinForm")
+}
+
+/// The window an element is, unless another one draws it.
+fn own_window(elem: &IUIAutomationElement) -> Option<u64> {
+    // SAFETY: reads a property of a valid element.
+    let window = unsafe { elem.CurrentNativeWindowHandle() }.ok()?;
+    (!window.is_invalid()).then_some(window.0 as usize as u64)
+}
+
+/// `elem` and the elements around it, from the inside out.
+fn around(
+    walker: &IUIAutomationTreeWalker,
+    elem: &IUIAutomationElement,
+) -> impl Iterator<Item = IUIAutomationElement> {
+    std::iter::successors(Some(elem.clone()), |at| {
+        // SAFETY: reads the parent of a valid element.
+        unsafe { walker.GetParentElement(at) }.ok()
+    })
+    .take(16)
+}
+
+/// Whether `control` shows `elem`, or a part of it, at a point.
+fn shows(
+    uia: &IUIAutomation,
+    walker: &IUIAutomationTreeWalker,
+    (elem, control): (&IUIAutomationElement, u64),
+    (x, y): (i32, i32),
+) -> bool {
+    // SAFETY: hit-tests a screen point.
+    let Ok(top) = (unsafe { uia.ElementFromPoint(POINT { x, y }) }) else {
+        return false;
+    };
+    let same = |a: &IUIAutomationElement| {
+        // SAFETY: compares two valid elements.
+        unsafe { uia.CompareElements(a, elem) }.is_ok_and(BOOL::as_bool)
+    };
+    around(walker, &top).find_map(|a| own_window(&a)) == Some(control)
+        && around(walker, &top).any(|a| same(&a))
+}
+
+/// Press a classic control by clicking it in the background, where nothing covers it.
+fn click_element(
+    hwnd: u64,
+    walker: &IUIAutomationTreeWalker,
+    elem: &IUIAutomationElement,
+    start: impl Fn(Step) -> Result<(), UiaError>,
+    began: &Began,
+) -> Result<UiaActionOutcome, UiaError> {
+    // SAFETY: reads properties of a valid element.
+    let (offscreen, bounds) =
+        unsafe { (elem.CurrentIsOffscreen(), elem.CurrentBoundingRectangle()) };
+    let bounds = bounds.map_err(|e| UiaError::Platform(format!("BoundingRectangle: {e}")))?;
+    if offscreen.is_ok_and(BOOL::as_bool) {
+        return Err(UiaError::InvalidArgument(
+            "the element is scrolled out of view; scroll to it first".into(),
+        ));
+    }
+    let own = own_window(elem);
+    let control = around(walker, elem)
+        .find_map(|e| own_window(&e))
+        .ok_or(UiaError::WindowUnavailable(hwnd))?;
+    let uia = create_automation()?;
+    let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
+    let mut result = Err(WindowError::Covered(hwnd));
+    for (across, down) in [(2, 2), (1, 2), (3, 2), (2, 1), (2, 3)] {
+        let at = (
+            bounds.left + width * across / 4,
+            bounds.top + height * down / 4,
+        );
+        let shown = || own.is_some() || shows(&uia, walker, (elem, control), at);
+        if !shown() {
+            continue;
+        }
+        let target = (control, own.is_none());
+        // The control may show something else there by the time the press goes out.
+        let moved = Cell::new(false);
+        let start = |step| {
+            if step == Step::LetGo {
+                return start(step).is_ok();
+            }
+            if step != Step::Check && !shown() {
+                moved.set(true);
+            }
+            !moved.get() && start(step).is_ok()
+        };
+        result = background::click_control(hwnd, target, at, &start, began);
+        if moved.get() {
+            result = Err(WindowError::Covered(hwnd));
+        }
+        if !matches!(result, Err(WindowError::Covered(_))) {
+            break;
+        }
+    }
+    result.map_err(|e| UiaError::Platform(e.to_string()))?;
+    Ok(UiaActionOutcome::Done)
+}
+
+/// The classic text box that `elem` is or contains, as an editable combo box does.
+fn text_box(
+    elem: &IUIAutomationElement,
+    unrestricted: bool,
+) -> Result<Option<background::TextBox>, UiaError> {
+    own_window(elem).map_or(Ok(None), |control| {
+        background::text_box_in(control, unrestricted)
+            .map_err(|e| UiaError::Platform(e.to_string()))
+    })
+}
+
+/// Write into a classic text box, which keeps its undo history and tells its app.
+fn write_text(
+    hwnd: u64,
+    control: background::TextBox,
+    text: &str,
+    replace: bool,
+    start: impl Fn(Step) -> Result<(), UiaError>,
+) -> Result<UiaActionOutcome, UiaError> {
+    background::write_text(hwnd, control, text, replace, &|step| start(step).is_ok())
+        .map_err(|e| UiaError::Platform(e.to_string()))?;
+    Ok(UiaActionOutcome::Done)
 }
 
 unsafe fn execute_press(
+    hwnd: u64,
+    walker: &IUIAutomationTreeWalker,
     elem: &IUIAutomationElement,
-    start: impl Fn() -> Result<(), UiaError>,
+    start: impl Fn(Step) -> Result<(), UiaError>,
+    began: &Began,
 ) -> Result<UiaActionOutcome, UiaError> {
     // SAFETY: querying and invoking COM UIA patterns on a valid `IUIAutomationElement`.
     unsafe {
         if let Ok(inv) = elem.GetCurrentPatternAs::<IUIAutomationInvokePattern>(UIA_InvokePatternId)
         {
-            start()?;
+            if raises_its_window(elem) {
+                return click_element(hwnd, walker, elem, start, began);
+            }
+            start(Step::Act)?;
             inv.Invoke()
                 .map_err(|e| UiaError::Platform(format!("Invoke: {e}")))?;
-            return Ok(UiaActionOutcome::Done { note: None });
+            return Ok(UiaActionOutcome::Done);
         }
         if let Ok(tog) = elem.GetCurrentPatternAs::<IUIAutomationTogglePattern>(UIA_TogglePatternId)
         {
-            start()?;
+            if raises_its_window(elem) {
+                return click_element(hwnd, walker, elem, start, began);
+            }
+            start(Step::Act)?;
             tog.Toggle()
                 .map_err(|e| UiaError::Platform(format!("Toggle: {e}")))?;
-            return Ok(UiaActionOutcome::Done { note: None });
+            return Ok(UiaActionOutcome::Done);
         }
         if let Ok(sel) = elem
             .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
         {
-            start()?;
+            start(Step::Act)?;
             sel.Select()
                 .map_err(|e| UiaError::Platform(format!("Select: {e}")))?;
-            return Ok(UiaActionOutcome::Done { note: None });
+            return Ok(UiaActionOutcome::Done);
         }
         if let Ok(ec) = elem
             .GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(UIA_ExpandCollapsePatternId)
         {
             let state = ec.CurrentExpandCollapseState();
-            start()?;
+            start(Step::Act)?;
             let res = if state == Ok(ExpandCollapseState_Expanded)
                 || state == Ok(ExpandCollapseState_PartiallyExpanded)
             {
@@ -424,7 +606,7 @@ unsafe fn execute_press(
                 ec.Expand()
             };
             res.map_err(|e| UiaError::Platform(format!("ExpandCollapse: {e}")))?;
-            return Ok(UiaActionOutcome::Done { note: None });
+            return Ok(UiaActionOutcome::Done);
         }
     }
     Err(UiaError::UnsupportedAction(
@@ -469,32 +651,42 @@ unsafe fn execute_read_text(elem: &IUIAutomationElement) -> UiaActionOutcome {
 }
 
 unsafe fn execute_pattern(
+    hwnd: u64,
+    walker: &IUIAutomationTreeWalker,
     elem: &IUIAutomationElement,
-    action: &UiaAction,
-    start: impl Fn() -> Result<(), UiaError>,
+    (action, unrestricted): (&UiaAction, bool),
+    start: impl Fn(Step) -> Result<(), UiaError>,
+    began: &Began,
 ) -> Result<UiaActionOutcome, UiaError> {
     // SAFETY: all COM pattern calls below operate on the caller's validated `IUIAutomationElement`.
     unsafe {
         match action {
-            UiaAction::Press => execute_press(elem, start),
+            UiaAction::Press => execute_press(hwnd, walker, elem, start, began),
             UiaAction::ShowMenu => {
                 if let Ok(ec) = elem.GetCurrentPatternAs::<IUIAutomationExpandCollapsePattern>(
                     UIA_ExpandCollapsePatternId,
                 ) {
-                    start()?;
+                    start(Step::Act)?;
                     ec.Expand()
                         .map_err(|e| UiaError::Platform(format!("Expand: {e}")))?;
-                    return Ok(UiaActionOutcome::Done { note: None });
+                    return Ok(UiaActionOutcome::Done);
                 }
                 Err(UiaError::UnsupportedAction(
                     "element exposes no ExpandCollapse pattern for show_menu".into(),
                 ))
             }
             UiaAction::Focus => {
-                start()?;
-                elem.SetFocus()
-                    .map_err(|e| UiaError::Platform(format!("SetFocus: {e}")))?;
-                Ok(UiaActionOutcome::Done { note: None })
+                let control = elem.CurrentNativeWindowHandle().unwrap_or_default();
+                if control.is_invalid() {
+                    return Err(UiaError::UnsupportedAction(
+                        "focus would bring this window to the user's front; click the element instead".into(),
+                    ));
+                }
+                background::focus_control(hwnd, control.0 as usize as u64, &|step| {
+                    start(step).is_ok()
+                })
+                .map_err(|e| UiaError::Platform(e.to_string()))?;
+                Ok(UiaActionOutcome::Done)
             }
             UiaAction::SetValue(text) => {
                 let pat = elem
@@ -507,10 +699,15 @@ unsafe fn execute_pattern(
                         "element value is read-only".into(),
                     ));
                 }
-                start()?;
+                if raises_its_window(elem)
+                    && let Some(control) = text_box(elem, unrestricted)?
+                {
+                    return write_text(hwnd, control, text, true, start);
+                }
+                start(Step::Act)?;
                 pat.SetValue(&BSTR::from(text.as_str()))
                     .map_err(|e| UiaError::Platform(format!("SetValue: {e}")))?;
-                Ok(UiaActionOutcome::Done { note: None })
+                Ok(UiaActionOutcome::Done)
             }
             UiaAction::InsertText(text) => {
                 let pat = elem
@@ -523,17 +720,22 @@ unsafe fn execute_pattern(
                         "element value is read-only".into(),
                     ));
                 }
-                let mut current = pat
-                    .CurrentValue()
-                    .map_or_else(|_| String::new(), |b| b.to_string());
-                current.push_str(text);
-                start()?;
-                pat.SetValue(&BSTR::from(current.as_str()))
+                if raises_its_window(elem)
+                    && let Some(control) = text_box(elem, unrestricted)?
+                {
+                    return write_text(hwnd, control, text, false, start);
+                }
+                let all = extended(text, start, || {
+                    pat.CurrentValue()
+                        .map(|held| held.to_string())
+                        .map_err(|e| UiaError::Platform(format!("CurrentValue: {e}")))
+                })?;
+                pat.SetValue(&BSTR::from(all.as_str()))
                     .map_err(|e| UiaError::Platform(format!("SetValue(insert): {e}")))?;
-                Ok(UiaActionOutcome::Done { note: None })
+                Ok(UiaActionOutcome::Done)
             }
             UiaAction::ReadText => {
-                start()?;
+                start(Step::Check)?;
                 Ok(execute_read_text(elem))
             }
             UiaAction::ScrollIntoView => {
@@ -542,10 +744,10 @@ unsafe fn execute_pattern(
                     .map_err(|_| {
                         UiaError::UnsupportedAction("element exposes no ScrollItemPattern".into())
                     })?;
-                start()?;
+                start(Step::Act)?;
                 pat.ScrollIntoView()
                     .map_err(|e| UiaError::Platform(format!("ScrollIntoView: {e}")))?;
-                Ok(UiaActionOutcome::Done { note: None })
+                Ok(UiaActionOutcome::Done)
             }
             UiaAction::Increment | UiaAction::Decrement => {
                 let pat = elem
@@ -568,10 +770,10 @@ unsafe fn execute_pattern(
                 } else {
                     (cur - step).max(min)
                 };
-                start()?;
+                start(Step::Act)?;
                 pat.SetValue(next)
                     .map_err(|e| UiaError::Platform(format!("RangeValue.SetValue: {e}")))?;
-                Ok(UiaActionOutcome::Done { note: None })
+                Ok(UiaActionOutcome::Done)
             }
         }
     }

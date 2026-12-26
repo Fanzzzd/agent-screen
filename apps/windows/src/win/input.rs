@@ -7,10 +7,13 @@
 //! RAII guard even when an operation fails.
 
 use crate::win::ccd::ScreenRect;
+use crate::win::cursor_guard::WindowsCursorGuard;
 use crate::win::windows::{KeyChord, MouseButton, WindowError};
 use agent_screen_model::user_activity::Hands;
 use parking_lot::{Condvar, Mutex};
 use std::collections::BTreeSet;
+#[cfg(any(windows, test))]
+use std::io;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -92,6 +95,10 @@ impl LoanCancel {
 pub struct LoanPermit {
     request_id: u64,
     cancel: Option<(LoanCancel, u64)>,
+    /// The user's last input when the loan was granted, if any new input ends it.
+    while_away: Option<u64>,
+    /// The app and the display of the target when the user or the mode allowed the input.
+    target: Option<(u32, ScreenRect)>,
 }
 
 impl LoanPermit {
@@ -102,7 +109,38 @@ impl LoanPermit {
         Self {
             request_id,
             cancel: Some((cancel, since)),
+            while_away: None,
+            target: None,
         }
+    }
+
+    /// A loan that holds only until the user uses their keyboard or pointer again.
+    /// `last_input` is when they last did.
+    #[must_use]
+    pub fn while_away(self, last_input: Option<u64>) -> Self {
+        Self {
+            // Without a known time every later check differs.
+            while_away: Some(last_input.unwrap_or(u64::MAX)),
+            ..self
+        }
+    }
+
+    /// A loan for a window of `pid` on `display`.
+    #[must_use]
+    pub fn for_target(self, pid: u32, display: ScreenRect) -> Self {
+        Self {
+            target: Some((pid, display)),
+            ..self
+        }
+    }
+
+    pub fn target(&self) -> Option<(u32, ScreenRect)> {
+        self.target
+    }
+
+    /// Whether the user came back, given when they last used their keyboard or pointer.
+    pub fn user_is_back(&self, last_input: Option<u64>) -> bool {
+        self.while_away.is_some_and(|away| last_input != Some(away))
     }
 
     pub fn request_id(&self) -> u64 {
@@ -127,6 +165,87 @@ impl LoanPermit {
             false
         }
     }
+}
+
+/// Why a key hold ended.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum HoldEnd {
+    Elapsed,
+    Cancelled,
+    /// Another window came to the front, which would get the held keys.
+    Left,
+}
+
+#[cfg(any(windows, test))]
+impl LoanPermit {
+    /// Wait while keys are held for `duration` in a window that `in_front` tells about.
+    pub(super) fn hold(&self, duration: Duration, mut in_front: impl FnMut() -> bool) -> HoldEnd {
+        const WATCH: Duration = Duration::from_millis(20);
+        let end = Instant::now() + duration;
+        loop {
+            let rest = end.saturating_duration_since(Instant::now());
+            if rest.is_zero() {
+                return HoldEnd::Elapsed;
+            }
+            if self.wait_or_cancel(rest.min(WATCH)) {
+                return HoldEnd::Cancelled;
+            }
+            if !in_front() {
+                return HoldEnd::Left;
+            }
+        }
+    }
+}
+
+/// An authorized loan, and the cursor fence that opens while its input is sent.
+#[derive(Clone, Copy)]
+pub struct Loan<'a> {
+    pub permit: &'a LoanPermit,
+    pub fence: &'a WindowsCursorGuard,
+}
+
+/// A drag between two screen points.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct DragPath {
+    pub from: (i32, i32),
+    pub to: (i32, i32),
+    /// The window that may take the drop, and its process. `None` is the desktop.
+    pub onto: Option<(u64, u32)>,
+}
+
+/// The steps of an input loan: `clear` the way, `take` the front, and `send` the input. Each
+/// one may wait, so the next starts only while `permit` holds, which `send` asks again right
+/// before the input. What `take` returns gives the front back when it drops.
+#[cfg(any(windows, test))]
+pub(super) fn lend<C, F>(
+    permit: &LoanPermit,
+    last_input: impl Fn() -> Option<u64>,
+    clear: impl FnOnce() -> Result<C, WindowError>,
+    take: impl FnOnce(C) -> Result<F, WindowError>,
+    send: impl FnOnce(&dyn Fn() -> Result<(), WindowError>) -> Result<(), WindowError>,
+) -> Result<(), WindowError> {
+    let holds = || {
+        let interrupted = |why| {
+            Err(WindowError::Io(io::Error::new(
+                io::ErrorKind::Interrupted,
+                why,
+            )))
+        };
+        if permit.is_cancelled() {
+            interrupted("input loan interrupted by user takeover or stop")
+        } else if permit.user_is_back(last_input()) {
+            interrupted("the user came back before the input was sent; try again")
+        } else {
+            Ok(())
+        }
+    };
+    holds()?;
+    let cleared = clear()?;
+    holds()?;
+    let _front = take(cleared)?;
+    holds()?;
+    send(&holds)
 }
 
 /// Whether `image_name` (full path or executable name) matches a built-in or
@@ -211,8 +330,9 @@ pub fn drag_waypoints(
     let dy = i64::from(to_y) - fy;
     let total = i64::from(steps);
     for step in 1..=total {
-        let x = i32::try_from(fx + (dx * step + total / 2) / total).unwrap_or(to_x);
-        let y = i32::try_from(fy + (dy * step + total / 2) / total).unwrap_or(to_y);
+        let part = |d: i64| (2 * d * step + d.signum() * total) / (2 * total);
+        let x = i32::try_from(fx + part(dx)).unwrap_or(to_x);
+        let y = i32::try_from(fy + part(dy)).unwrap_or(to_y);
         out.push((x, y));
     }
     out
@@ -223,80 +343,9 @@ pub fn encode_unicode_units(text: &str) -> Vec<u16> {
     text.encode_utf16().collect()
 }
 
-/// Post a background `WM_MOUSEMOVE` to `hwnd` at screen coordinates `(screen_x, screen_y)`.
-pub fn post_move_screen(hwnd: u64, screen_x: i32, screen_y: i32) -> Result<(), WindowError> {
-    #[cfg(windows)]
-    {
-        win_impl::post_move_screen(hwnd, screen_x, screen_y)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (hwnd, screen_x, screen_y);
-        Err(WindowError::UnsupportedPlatform)
-    }
-}
-
-/// Post a background mouse button press or release (`WM_*BUTTONDOWN` / `WM_*BUTTONUP`)
-/// to `hwnd` at screen coordinates `(screen_x, screen_y)`.
-pub fn post_mouse_button_screen(
-    hwnd: u64,
-    screen_x: i32,
-    screen_y: i32,
-    button: MouseButton,
-    down: bool,
-) -> Result<(), WindowError> {
-    #[cfg(windows)]
-    {
-        win_impl::post_mouse_button_screen(hwnd, screen_x, screen_y, button, down)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (hwnd, screen_x, screen_y, button, down);
-        Err(WindowError::UnsupportedPlatform)
-    }
-}
-
-/// Post background scroll events (`WM_MOUSEWHEEL` / `WM_MOUSEHWHEEL`) to `hwnd`.
-pub fn post_scroll_screen(
-    hwnd: u64,
-    screen_x: i32,
-    screen_y: i32,
-    delta_x: f64,
-    delta_y: f64,
-) -> Result<(), WindowError> {
-    #[cfg(windows)]
-    {
-        win_impl::post_scroll_screen(hwnd, screen_x, screen_y, delta_x, delta_y)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (hwnd, screen_x, screen_y, delta_x, delta_y);
-        Err(WindowError::UnsupportedPlatform)
-    }
-}
-
-/// Post a background drag (`WM_LBUTTONDOWN` -> interpolated `WM_MOUSEMOVE` -> `WM_LBUTTONUP`).
-pub fn post_drag_screen(
-    hwnd: u64,
-    from_x: i32,
-    from_y: i32,
-    to_x: i32,
-    to_y: i32,
-) -> Result<(), WindowError> {
-    #[cfg(windows)]
-    {
-        win_impl::post_drag_screen(hwnd, from_x, from_y, to_x, to_y)
-    }
-    #[cfg(not(windows))]
-    {
-        let _ = (hwnd, from_x, from_y, to_x, to_y);
-        Err(WindowError::UnsupportedPlatform)
-    }
-}
-
 /// Execute a guarded foreground `SendInput` click (requires an authorized [`LoanPermit`]).
 pub fn send_input_click(
-    permit: &LoanPermit,
+    loan: Loan<'_>,
     hwnd: u64,
     screen_x: i32,
     screen_y: i32,
@@ -306,55 +355,36 @@ pub fn send_input_click(
 ) -> Result<(), WindowError> {
     #[cfg(windows)]
     {
-        win_impl::send_input_click(
-            permit,
-            hwnd,
-            screen_x,
-            screen_y,
-            button,
-            count,
-            modifier_vks,
-        )
+        win_impl::send_input_click(loan, hwnd, screen_x, screen_y, button, count, modifier_vks)
     }
     #[cfg(not(windows))]
     {
-        let _ = (
-            permit,
-            hwnd,
-            screen_x,
-            screen_y,
-            button,
-            count,
-            modifier_vks,
-        );
+        let _ = (loan, hwnd, screen_x, screen_y, button, count, modifier_vks);
         Err(WindowError::UnsupportedPlatform)
     }
 }
 
 /// Execute a guarded foreground `SendInput` drag (requires an authorized [`LoanPermit`]).
 pub fn send_input_drag(
-    permit: &LoanPermit,
+    loan: Loan<'_>,
     hwnd: u64,
-    from_x: i32,
-    from_y: i32,
-    to_x: i32,
-    to_y: i32,
+    path: DragPath,
     modifier_vks: &[u16],
 ) -> Result<(), WindowError> {
     #[cfg(windows)]
     {
-        win_impl::send_input_drag(permit, hwnd, from_x, from_y, to_x, to_y, modifier_vks)
+        win_impl::send_input_drag(loan, hwnd, path, modifier_vks)
     }
     #[cfg(not(windows))]
     {
-        let _ = (permit, hwnd, from_x, from_y, to_x, to_y, modifier_vks);
+        let _ = (loan, hwnd, path, modifier_vks);
         Err(WindowError::UnsupportedPlatform)
     }
 }
 
 /// Execute a guarded foreground `SendInput` scroll.
 pub fn send_input_scroll(
-    permit: &LoanPermit,
+    loan: Loan<'_>,
     hwnd: u64,
     screen_x: i32,
     screen_y: i32,
@@ -365,7 +395,7 @@ pub fn send_input_scroll(
     #[cfg(windows)]
     {
         win_impl::send_input_scroll(
-            permit,
+            loan,
             hwnd,
             screen_x,
             screen_y,
@@ -377,7 +407,7 @@ pub fn send_input_scroll(
     #[cfg(not(windows))]
     {
         let _ = (
-            permit,
+            loan,
             hwnd,
             screen_x,
             screen_y,
@@ -390,31 +420,31 @@ pub fn send_input_scroll(
 }
 
 /// Execute a guarded foreground `SendInput` Unicode text burst.
-pub fn send_input_text(permit: &LoanPermit, hwnd: u64, text: &str) -> Result<(), WindowError> {
+pub fn send_input_text(loan: Loan<'_>, hwnd: u64, text: &str) -> Result<(), WindowError> {
     #[cfg(windows)]
     {
-        win_impl::send_input_text(permit, hwnd, text)
+        win_impl::send_input_text(loan, hwnd, text)
     }
     #[cfg(not(windows))]
     {
-        let _ = (permit, hwnd, text);
+        let _ = (loan, hwnd, text);
         Err(WindowError::UnsupportedPlatform)
     }
 }
 
 /// Execute a guarded foreground `SendInput` key chord.
 pub fn send_input_key_chord(
-    permit: &LoanPermit,
+    loan: Loan<'_>,
     hwnd: u64,
     chord: &KeyChord,
 ) -> Result<(), WindowError> {
     #[cfg(windows)]
     {
-        win_impl::send_input_key_chord(permit, hwnd, chord)
+        win_impl::send_input_key_chord(loan, hwnd, chord)
     }
     #[cfg(not(windows))]
     {
-        let _ = (permit, hwnd, chord);
+        let _ = (loan, hwnd, chord);
         Err(WindowError::UnsupportedPlatform)
     }
 }
@@ -422,18 +452,18 @@ pub fn send_input_key_chord(
 /// Hold a key chord down for `duration` via guarded foreground `SendInput`,
 /// releasing the held keys via RAII even if an error or unwind occurs.
 pub fn send_input_hold_key(
-    permit: &LoanPermit,
+    loan: Loan<'_>,
     hwnd: u64,
     chord: &KeyChord,
     duration: Duration,
 ) -> Result<(), WindowError> {
     #[cfg(windows)]
     {
-        win_impl::send_input_hold_key(permit, hwnd, chord, duration)
+        win_impl::send_input_hold_key(loan, hwnd, chord, duration)
     }
     #[cfg(not(windows))]
     {
-        let _ = (permit, hwnd, chord, duration);
+        let _ = (loan, hwnd, chord, duration);
         Err(WindowError::UnsupportedPlatform)
     }
 }
@@ -495,6 +525,8 @@ pub fn probe_user_hands(unrestricted: bool) -> UserHandsSnapshot {
 #[cfg(windows)]
 #[path = "input_win.rs"]
 mod win_impl;
+#[cfg(all(windows, test))]
+pub(super) use win_impl::with_front;
 
 #[cfg(test)]
 mod tests {
@@ -547,8 +579,83 @@ mod tests {
 
         let pts = drag_waypoints(10, 20, 90, 100, 4);
         assert_eq!(pts, vec![(30, 40), (50, 60), (70, 80), (90, 100)]);
+        for to in [(90, 113), (110, 87), (-90, 100), (100, 99)] {
+            let end = drag_waypoints(100, 100, to.0, to.1, 8).pop();
+            assert_eq!(end, Some(to));
+        }
 
         // Emoji requires a UTF-16 surrogate pair.
         assert_eq!(encode_unicode_units("A😀").len(), 3);
+    }
+
+    #[test]
+    fn a_loan_that_ends_during_a_step_starts_no_further_one() {
+        for (ends_in, ran) in [
+            ("", vec!["clear", "take", "prepare", "send"]),
+            ("clear", vec!["clear"]),
+            ("take", vec!["clear", "take"]),
+            ("prepare", vec!["clear", "take", "prepare"]),
+        ] {
+            for user_returns in [false, true] {
+                let cancel = LoanCancel::new();
+                let permit =
+                    LoanPermit::new_authorized_with_cancel(1, cancel.clone()).while_away(Some(7));
+                let last_input = std::cell::Cell::new(7);
+                let steps = std::cell::RefCell::new(Vec::new());
+                let step = |name| {
+                    steps.borrow_mut().push(name);
+                    if name == ends_in {
+                        if user_returns {
+                            last_input.set(8);
+                        } else {
+                            cancel.trigger();
+                        }
+                    }
+                    Ok(())
+                };
+                let done = lend(
+                    &permit,
+                    || Some(last_input.get()),
+                    || step("clear"),
+                    |()| step("take"),
+                    |holds| {
+                        step("prepare")?;
+                        holds()?;
+                        step("send")
+                    },
+                );
+                assert_eq!(done.is_ok(), ends_in.is_empty());
+                assert_eq!(*steps.borrow(), ran);
+            }
+        }
+    }
+
+    #[test]
+    fn only_a_loan_for_an_absent_user_ends_when_they_return() {
+        let approved = LoanPermit::new_authorized_with_cancel(1, LoanCancel::default());
+        assert!(!approved.user_is_back(Some(9)));
+        let away =
+            LoanPermit::new_authorized_with_cancel(1, LoanCancel::default()).while_away(Some(7));
+        assert!(!away.user_is_back(Some(7)));
+        assert!(away.user_is_back(Some(9)) && away.user_is_back(None));
+        assert!(
+            LoanPermit::new_authorized_with_cancel(1, LoanCancel::default())
+                .while_away(None)
+                .user_is_back(None)
+        );
+    }
+
+    #[test]
+    fn a_key_hold_ends_when_its_window_loses_the_front_or_the_loan_ends() {
+        let cancel = LoanCancel::new();
+        let permit = LoanPermit::new_authorized_with_cancel(1, cancel.clone());
+        let long = Duration::from_secs(60);
+        assert_eq!(
+            permit.hold(Duration::from_millis(50), || true),
+            HoldEnd::Elapsed
+        );
+        assert_eq!(permit.hold(long, || false), HoldEnd::Left);
+        cancel.trigger();
+        assert_eq!(permit.hold(long, || true), HoldEnd::Cancelled);
     }
 }
