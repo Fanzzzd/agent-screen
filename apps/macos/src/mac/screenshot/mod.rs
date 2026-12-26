@@ -379,20 +379,9 @@ pub(crate) fn display(
             .map(Some)
             .map_err(|e| e.to_string())
     };
-    let mut result = capture(size, source);
-    // ScreenCaptureKit sometimes fails to start the capture for a moment,
-    // after a window on the display was resized: try again a few times.
-    for wait in [100, 300, 700] {
-        if result.is_ok() {
-            break;
-        }
-        forget();
-        std::thread::sleep(Duration::from_millis(wait));
-        result = capture(size, source);
-    }
-    // Still failing on a region: cut it from a whole capture instead.
-    if let (Err(error), Some(region)) = (&result, source) {
-        tracing::debug!("zoom of display {id} failed ({error}); cropping a whole capture");
+    // ScreenCaptureKit refuses a region with nothing in it, however often it
+    // is asked. Cut that from a whole capture.
+    let cut = |region: Rect| -> Result<Shot, String> {
         let bounds = super::cg::display_bounds(id);
         let scale = (size.0 / region.width)
             .max(size.1 / region.height)
@@ -401,24 +390,38 @@ pub(crate) fn display(
             (bounds.width * scale).round(),
             (bounds.height * scale).round(),
         );
-        match capture(whole, None) {
-            Ok(Some(image)) => {
-                let pixels = Rect::new(
-                    region.x * scale,
-                    region.y * scale,
-                    region.width * scale,
-                    region.height * scale,
-                );
-                return crop(&image, pixels, size, format);
-            }
-            Ok(None) => return plain(size, format),
-            Err(_) => {}
+        let Some(image) = capture(whole, None)? else {
+            return plain(size, format);
+        };
+        let pixels = Rect::new(
+            region.x * scale,
+            region.y * scale,
+            region.width * scale,
+            region.height * scale,
+        );
+        crop(&image, pixels, size, format)
+    };
+    let shoot = || match (capture(size, source), source) {
+        (Ok(Some(image)), _) => encode(&image, format),
+        (Ok(None), _) => plain(size, format),
+        (Err(error), Some(region)) => {
+            tracing::debug!("zoom of display {id} failed ({error}); cropping a whole capture");
+            cut(region)
         }
+        (Err(error), None) => Err(error),
+    };
+    let mut result = shoot();
+    // ScreenCaptureKit sometimes fails to start the capture for a moment,
+    // after a window on the display was resized: try again a few times.
+    for wait in [100, 300, 700] {
+        if result.is_ok() {
+            break;
+        }
+        forget();
+        std::thread::sleep(Duration::from_millis(wait));
+        result = shoot();
     }
-    match result? {
-        Some(image) => encode(&image, format),
-        None => plain(size, format),
-    }
+    result
 }
 
 #[cfg(debug_assertions)]
