@@ -18,6 +18,7 @@
         ".config/typos.toml",
         "crates/model/clippy.toml",
         ".github/scripts/check-architecture.py",
+        ".github/scripts/check-dead-pub.py",
         ".github/scripts/check-file-lines.py",
         ".github/scripts/check-lint-ratchet.py",
         ".github/scripts/file-lines-ratchet.txt",
