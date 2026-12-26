@@ -15,6 +15,11 @@ use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 use std::time::Duration;
 
+/// The sample window's process. `transfer_candidates` skips windows of its own
+/// process, and Windows hands out small multiples of 4, so a plausible id is
+/// sometimes the test's own. This one is odd and above Linux's and macOS's limits.
+pub(crate) const SAMPLE_PID: u32 = 4_200_001;
+
 pub(crate) type SendClickCall = (u64, u64, i32, i32, MouseButton, u8, Vec<u16>);
 pub(crate) type SendDragCall = (u64, u64, i32, i32, i32, i32, Vec<u16>);
 pub(crate) type SendScrollCall = (u64, u64, i32, i32, f64, f64, Vec<u16>);
@@ -99,7 +104,7 @@ impl SemanticMockBackend {
         });
         st.windows.push(WindowInfo {
             hwnd: 9001,
-            pid: 4200,
+            pid: SAMPLE_PID,
             title: "Sample App".into(),
             class_name: "SampleClass".into(),
             bounds: ScreenRect::new(2600, -1000, 1000, 700),
@@ -108,7 +113,7 @@ impl SemanticMockBackend {
             cloaked: false,
         });
         st.process_names
-            .insert(4200, r"C:\Program Files\Sample\sample.exe".into());
+            .insert(SAMPLE_PID, r"C:\Program Files\Sample\sample.exe".into());
         st.uia_trees.insert(9001, sample_uia_tree());
         Arc::new(Self {
             state: Mutex::new(st),
