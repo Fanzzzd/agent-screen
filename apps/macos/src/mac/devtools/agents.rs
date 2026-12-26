@@ -1,4 +1,4 @@
-use super::{AgentsHold, channel, has_pipe};
+use super::{AgentsHold, channel};
 use crate::model::WindowTarget;
 use parking_lot::Mutex;
 use std::collections::HashMap;
@@ -66,6 +66,7 @@ fn quitting<T>(force: bool, quit: impl FnOnce() -> T) -> Option<T> {
 pub(crate) fn mark_agents(pid: i32, profile_argument: &str) {
     static WATCH: std::sync::Once = std::sync::Once::new();
     agents().insert(pid, (Instant::now(), profile_argument.to_string()));
+    channel::note_agents(pid, profile_argument);
     std::thread::spawn(move || {
         if let Some(c) = channel(pid, Duration::from_secs(15)) {
             c.discover();
@@ -88,33 +89,6 @@ pub(crate) fn mark_agents(pid: i32, profile_argument: &str) {
 /// Whether `pid` is an agents' browser instance Agent Screen started.
 pub(crate) fn is_agents(pid: i32) -> bool {
     agents().contains_key(&pid)
-}
-
-pub(super) fn profile_of(pid: i32) -> Option<String> {
-    agents().get(&pid).map(|(_, argument)| argument.clone())
-}
-
-/// Whether `pid` is an agents' browser instance whose pipe is open. The pipe
-/// closes as the process ends, so this needs no look at the process table.
-pub(crate) fn is_piped_agents(pid: i32) -> bool {
-    is_agents(pid) && has_pipe(pid)
-}
-
-/// Forget an ended instance whose `pid` a new process has.
-pub(super) fn forget(pid: i32) {
-    agents().remove(&pid);
-}
-
-/// The agents' browser instance on `profile` whose pipe is open, with the
-/// switch that names its profile.
-pub(crate) fn piped_agents(profile: &std::path::Path) -> Option<(i32, Vec<String>)> {
-    let known = agents().clone();
-    known
-        .into_iter()
-        .map(|(pid, (_, argument))| (pid, vec![argument]))
-        .find(|(pid, argv)| {
-            agent_screen_model::agent_browser::is_agents(argv, profile) && has_pipe(*pid)
-        })
 }
 
 /// Whether any agents' browser instance Agent Screen started may run.
