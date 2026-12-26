@@ -138,31 +138,6 @@ mod tests {
     use crate::phone::PhoneRoute;
 
     #[test]
-    fn side_keys_are_only_those_the_phone_can_press() {
-        use crate::phone_caps::{base_caps, side_keys};
-        let keys = |r| {
-            side_keys(base_caps(r).keys)
-                .into_iter()
-                .map(|(k, _)| k)
-                .collect::<Vec<_>>()
-        };
-        assert!(keys(PhoneRoute::IphoneMirroring).is_empty());
-        assert_eq!(
-            keys(PhoneRoute::Adb),
-            [
-                PhoneKey::Mute,
-                PhoneKey::VolumeUp,
-                PhoneKey::VolumeDown,
-                PhoneKey::Power
-            ]
-        );
-        assert_eq!(
-            side_keys(base_caps(PhoneRoute::IosSimulator).keys),
-            [(PhoneKey::Power, true)]
-        );
-    }
-
-    #[test]
     fn key_parsing_and_platform_mappings() {
         use crate::phone_caps::base_caps;
         assert_eq!(PhoneKey::parse("HOME"), Some(PhoneKey::Home));

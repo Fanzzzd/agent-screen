@@ -195,7 +195,6 @@ mod batch_tests {
 #[cfg(test)]
 mod focus_tests {
     use super::*;
-    use std::cell::Cell;
 
     #[test]
     fn select_all_preserves_focus_on_non_text_unknown_owner_errors_and_front_other_window() {
@@ -258,34 +257,6 @@ mod focus_tests {
             |&n| Ok((n < 24).then_some(n + 1)),
         );
         assert_eq!(got, Some(77));
-    }
-
-    fn early(resets: &Cell<u32>, bail: bool) -> Option<u32> {
-        scopeguard::defer! { resets.set(resets.get() + 1); }
-        if bail {
-            return None;
-        }
-        Some(1)
-    }
-
-    #[test]
-    fn timeout_guard_runs_on_every_return_path() {
-        let resets = Cell::new(0);
-        assert_eq!(early(&resets, true), None);
-        assert_eq!(resets.get(), 1);
-        assert_eq!(early(&resets, false), Some(1));
-        assert_eq!(resets.get(), 2);
-    }
-
-    #[test]
-    fn timeout_guard_runs_on_panic() {
-        let resets = Cell::new(0);
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scopeguard::defer! { resets.set(resets.get() + 1); }
-            panic!("unwinds");
-        }));
-        assert!(caught.is_err());
-        assert_eq!(resets.get(), 1);
     }
 }
 

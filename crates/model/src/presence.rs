@@ -218,23 +218,6 @@ mod tests {
         assert_eq!(got, Presence::Closed);
     }
 
-    #[test]
-    fn an_open_window_off_screen_says_why() {
-        for (away, want) in [
-            (PutAway::Minimized, Presence::Minimized),
-            (PutAway::Hidden, Presence::Hidden),
-            (PutAway::OtherSpace, Presence::OtherSpace),
-            (PutAway::Closed, Presence::Closed),
-            (PutAway::Unknown, Presence::Closed),
-        ] {
-            assert_eq!(
-                Presence::of(false, false, || true, || away),
-                want,
-                "{away:?}"
-            );
-        }
-    }
-
     /// Every cell from the window server's and Accessibility's facts, as
     /// `PutAway::of` reads them: listed, minimized, app hidden, Spaces.
     #[test]

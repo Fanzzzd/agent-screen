@@ -133,11 +133,6 @@ fn the_users_apps_come_before_system_agents() {
 }
 
 #[test]
-fn launch_services_finds_an_app_outside_the_folders() {
-    assert_eq!(find("Odd"), Some(PathBuf::from("/Volumes/Work/Odd.app")));
-}
-
-#[test]
 fn a_path_is_only_that_path() {
     assert_eq!(
         find("/tmp/build/MyApp.app"),

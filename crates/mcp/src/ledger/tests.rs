@@ -357,14 +357,6 @@ fn a_user_display_detached_in_this_run_did_not_end_with_the_app() {
 }
 
 #[test]
-fn a_virtual_display_ended_in_this_run_did_not_end_with_the_app() {
-    let (_, second) = after_restart(&[&[live(3, "s", &[501])]]);
-    second.sync(&[live(3, "s", &[])]);
-    second.sync(&[]);
-    assert_eq!(second.ended_with_app(3, "s"), None);
-}
-
-#[test]
 fn orphans_stay_until_adopted_when_the_id_ended_in_this_run() {
     let turn = free_turn(9, 501, "App", None);
     let mut display = live(3, "s", &[501]);

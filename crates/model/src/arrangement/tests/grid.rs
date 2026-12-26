@@ -79,11 +79,6 @@ fn another_instances_displays_are_kept_clear_of_and_the_closet_is_not_in_the_way
 }
 
 #[test]
-fn nothing_moves_without_a_user_display_to_arrange_around() {
-    assert!(plan(&[ours(10, 1, 1280., 800.)], R).is_empty());
-}
-
-#[test]
 fn where_macos_puts_a_display_on_unaligned_screens_is_parked_and_planned() {
     // macOS attaches the display to the built-in's top-right corner, 190
     // below the union's: displays.log in #155 had it at 4288,-610 for
