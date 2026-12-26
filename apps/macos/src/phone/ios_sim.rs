@@ -34,6 +34,7 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 const CMD_TIMEOUT: Duration = Duration::from_secs(12);
 const SIM_TITLEBAR_INSET: f64 = 28.0;
 
+#[derive(Clone)]
 struct BootedEntry {
     udid: String,
     name: String,
@@ -100,9 +101,63 @@ fn live_booted_simulators() -> Option<Vec<BootedSimulator>> {
     )
 }
 
+/// How long the booted simulators are kept while the same ones run: one
+/// renamed meanwhile shows its old name for as long.
+const BOOTED_AGE: Duration = Duration::from_secs(60);
+
+struct Booted {
+    pids: Vec<i32>,
+    at: Instant,
+    entries: Vec<BootedEntry>,
+}
+
+impl Booted {
+    /// Whether these are still all the simulators `pids` run. A simulator's
+    /// process starts before `simctl` calls it booted, so each needs an entry.
+    fn serves(&self, pids: &[i32], now: Instant) -> bool {
+        self.pids == pids && self.entries.len() == pids.len() && now < self.at + BOOTED_AGE
+    }
+}
+
+/// The booted simulators, asking `simctl` only when the set of simulator
+/// processes changed: one `xcrun simctl` costs some 76 ms of CPU.
+fn booted_simulators() -> Option<Vec<BootedEntry>> {
+    static LAST: Mutex<Option<Booted>> = Mutex::new(None);
+    let Some(pids) = simulator_pids() else {
+        return query_booted_simulators();
+    };
+    if pids.is_empty() {
+        *LAST.lock() = None;
+        return Some(Vec::new());
+    }
+    let at = Instant::now();
+    if let Some(last) = &*LAST.lock()
+        && last.serves(&pids, at)
+    {
+        return Some(last.entries.clone());
+    }
+    let entries = query_booted_simulators()?;
+    *LAST.lock() = Some(Booted {
+        pids,
+        at,
+        entries: entries.clone(),
+    });
+    Some(entries)
+}
+
+/// Each booted simulator runs one `launchd_sim`. Sorted. None when macOS
+/// doesn't list its processes.
+fn simulator_pids() -> Option<Vec<i32>> {
+    use crate::mac::app::{all_process_ids, short_name};
+    let mut pids = all_process_ids().ok()?;
+    pids.retain(|&pid| short_name(pid).is_ok_and(|name| name == "launchd_sim"));
+    pids.sort_unstable();
+    Some(pids)
+}
+
 /// Discover all currently booted iOS Simulators.
 pub(crate) fn discover() -> Vec<PhoneInfo> {
-    let Some(entries) = query_booted_simulators() else {
+    let Some(entries) = booted_simulators() else {
         return Vec::new();
     };
     entries
@@ -503,6 +558,41 @@ fn run_simctl(args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(udid: &str) -> BootedEntry {
+        BootedEntry {
+            udid: udid.into(),
+            name: "iPhone 16".into(),
+            os_version: None,
+            is_ios: true,
+        }
+    }
+
+    #[test]
+    fn booted_simulators_are_kept_while_the_same_ones_run() {
+        let at = Instant::now();
+        let booted = Booted {
+            pids: vec![10, 20],
+            at,
+            entries: vec![entry("A"), entry("B")],
+        };
+        assert!(booted.serves(&[10, 20], at));
+        assert!(!booted.serves(&[10], at), "one shut down");
+        assert!(!booted.serves(&[10, 20, 30], at), "one started");
+        assert!(!booted.serves(&[10, 30], at), "one restarted");
+        assert!(!booted.serves(&[10, 20], at + BOOTED_AGE), "too old");
+    }
+
+    #[test]
+    fn a_simulator_still_booting_is_asked_for_again() {
+        let at = Instant::now();
+        let booting = Booted {
+            pids: vec![10, 20],
+            at,
+            entries: vec![entry("A")],
+        };
+        assert!(!booting.serves(&[10, 20], at));
+    }
 
     #[test]
     fn parse_runtime_version_labels_ios_ipados_and_other_sim_platforms() {
