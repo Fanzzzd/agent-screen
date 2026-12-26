@@ -9,7 +9,7 @@ use std::process::{Command, ExitCode};
 
 use agent_screen_tests::{
     McpClient, Value, Window, check, cut, in_test_app, instance, json, now_ms, quit_app, run,
-    running, sh, skip, sleep_ms, wait_for_idle,
+    running, sh, skip, sleep_ms, wait_for_unlocked,
 };
 use anyhow::{Context, Result};
 
@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     if running("Preview") {
         skip("Preview is the user's");
     }
-    if instance().is_some() && !wait_for_idle() {
+    if instance().is_some() && !wait_for_unlocked() {
         return ExitCode::FAILURE;
     }
     run(|| in_test_app(test))

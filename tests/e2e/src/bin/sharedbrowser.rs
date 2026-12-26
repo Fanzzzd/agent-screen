@@ -54,7 +54,7 @@ use agent_screen_tests::sharedbrowser_cases::{
 use agent_screen_tests::{
     Control, Value, allow_on_your_screen, check, cut, e2e_main, e2e_println, fixture,
     fronts_during, hid, json, out, quit_electron_harness, require_electron, restore, run,
-    sh_lenient, sleep_ms, snapshot, start_test_app, stop_test_app, tool, wait_for_idle,
+    sh_lenient, sleep_ms, snapshot, start_test_app, stop_test_app, tool, wait_for_unlocked,
 };
 use anyhow::{Context, Result, bail};
 
@@ -64,7 +64,7 @@ const FRONT_WAIT_MS: u64 = 8000;
 fn main() -> ExitCode {
     e2e_main(|| {
         let electron = require_electron();
-        if !wait_for_idle() {
+        if !wait_for_unlocked() {
             return ExitCode::FAILURE;
         }
         run(|| {

@@ -130,34 +130,24 @@ pub(crate) fn inject_text_input(text: &str, commit: bool) -> Result<(), String> 
 
 pub(super) fn text_input(window: &NSWindow, text: &str, commit: bool) -> Result<(), String> {
     use objc2::msg_send;
-    use objc2_foundation::{NSNotFound, NSString};
-    /// `NSRange` as GPUI's view declares it, `{NSRange=QQ}`, which
-    /// objc2's checked sends tell apart from AppKit's `{_NSRange=QQ}`.
-    #[repr(C)]
-    #[derive(Clone, Copy)]
-    struct NSRange(usize, usize);
-    // SAFETY: `NSRange` is `repr(C)` with two `usize` fields, and the encoding names exactly that struct.
-    unsafe impl objc2::Encode for NSRange {
-        const ENCODING: objc2::Encoding =
-            objc2::Encoding::Struct("NSRange", &[usize::ENCODING, usize::ENCODING]);
-    }
+    use objc2_foundation::{NSNotFound, NSRange, NSString};
     let view = window
         .firstResponder()
         .ok_or("the Viewer has no first responder")?;
     let string = NSString::from_str(text);
-    let none = NSRange(usize::try_from(NSNotFound).unwrap_or(usize::MAX), 0);
+    let none = NSRange::new(usize::try_from(NSNotFound).unwrap_or(usize::MAX), 0);
     if commit {
         // SAFETY: `view` is the Viewer's live first responder, retained here. GPUI's
-        // view implements `insertText:replacementRange:` taking an NSString and a
-        // `{NSRange=QQ}` struct, which `NSRange` encodes exactly.
+        // view implements `insertText:replacementRange:` taking an NSString and an
+        // NSRange.
         unsafe {
             let () = msg_send![&*view, insertText: &*string, replacementRange: none];
         }
     } else {
-        let caret = NSRange(string.length(), 0);
+        let caret = NSRange::new(string.length(), 0);
         // SAFETY: `view` is the Viewer's live first responder, retained here. GPUI's
         // view implements `setMarkedText:selectedRange:replacementRange:` taking an
-        // NSString, and two `{NSRange=QQ}` structs, which `NSRange` encodes exactly.
+        // NSString and two NSRanges.
         unsafe {
             let () = msg_send![&*view, setMarkedText: &*string, selectedRange: caret, replacementRange: none];
         }
