@@ -102,8 +102,8 @@ fn main() -> ExitCode {
         // Ask mode: a put-away window comes with no card. A fresh instance
         // reads the mode at launch.
         stop_test_app();
-        let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
         field_app()?;
+        let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
         let mut pids = Vec::new();
         let result = start_test_app(&[("AGENTSCREEN_LANG", "en")]).and_then(|()| test(&mut pids));
         for pid in pids {
