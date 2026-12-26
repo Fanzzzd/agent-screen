@@ -329,6 +329,7 @@ name = "agent-screen-ui"
 version = "0.1.59"
 dependencies = [
  "agent-screen-model",
+ "fs-err",
  "gpui",
 ]
 

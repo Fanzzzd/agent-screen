@@ -334,7 +334,6 @@ mod tests {
                 name: "pixel".into(),
                 host: "10.223.1.9".into(),
                 dns_name: Some("pixel.mesh".into()),
-                os: Some("android".into()),
                 online: true,
                 suggests_adb: true,
             }],

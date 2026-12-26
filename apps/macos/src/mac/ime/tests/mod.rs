@@ -209,7 +209,7 @@ impl Desk for Script {
             // Simulate hard-timeout releasing the hold and clearing grace state.
             return false;
         }
-        let grace = ms(agent_screen_model::user_activity::HELD_GRACE_MS);
+        let grace = ms(1_500);
         self.held_since
             .is_some_and(|since| self.clock >= since + grace)
     }

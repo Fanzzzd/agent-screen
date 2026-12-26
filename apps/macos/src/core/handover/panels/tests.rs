@@ -513,7 +513,9 @@ impl End {
         let WindowTarget { pid, window_id } = window;
         let turns = &mut self.displays.turns;
         turns.set_turn(7, window_id, pid, "App", Turn::Use);
-        turns.start_moving_to(window_id, 9).unwrap();
+        turns
+            .start_moving_to_with_origin(window_id, 9, None)
+            .unwrap();
     }
 
     fn panel_record(&self) -> Option<&Record> {

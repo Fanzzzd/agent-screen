@@ -332,7 +332,7 @@ fn timeout_message<T>(
         format!(
             "the {app} window (window_id {w}) arrived after the timeout. To apply its frame, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height)"
         )
-    } else if displays.turns.arriving(w, id) {
+    } else if displays.turns.moving_to(w, id) {
         format!(
             "the {app} window (window_id {w}) is moving to your display. In about 3 s, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height), not the app name: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
         )

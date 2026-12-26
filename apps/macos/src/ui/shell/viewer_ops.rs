@@ -104,10 +104,10 @@ impl Shell {
     /// that went home from taking input (#700). An open Viewer stays on the
     /// display the user has it on.
     pub(crate) fn open_review_viewer(&mut self, id: DisplayId, cx: &mut Context<Self>) {
-        if agent_screen_model::hosted_panel::opens_viewer(self.viewer_open) {
-            self.open_viewer(id, By::App, cx);
-        } else {
+        if self.viewer_open {
             tracing::info!("display {id}: a panel waits in review; the open Viewer stays as it is");
+        } else {
+            self.open_viewer(id, By::App, cx);
         }
     }
 

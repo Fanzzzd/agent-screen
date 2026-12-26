@@ -1,5 +1,5 @@
 //! Shared desktop shell chrome: semantic status pills, notice banners,
-//! empty-state cards, and aspect-preserving display preview bezels.
+//! and empty-state cards.
 
 use crate::elevation;
 use crate::theme::Theme;
@@ -11,7 +11,6 @@ use gpui::{
 /// Semantic color family for status badges and inline banners.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum BadgeTone {
-    Neutral,
     Accent,
     Green,
     Orange,
@@ -23,7 +22,6 @@ impl BadgeTone {
     #[must_use]
     pub fn colors(self, theme: &Theme) -> (Hsla, Hsla, Hsla) {
         let (base, fg_override) = match self {
-            Self::Neutral => (theme.label, Some(theme.secondary)),
             Self::Accent => (theme.accent, None),
             Self::Green => (theme.green, None),
             Self::Orange => (theme.orange, (!theme.dark).then(|| rgb(0x00a8_5700).into())),
@@ -164,20 +162,4 @@ pub fn empty_state(
                     .child(text),
             )
         })
-}
-
-/// Dark monitor bezel frame used to present live virtual display thumbnails or Viewer streams.
-#[must_use]
-pub fn display_bezel(content: AnyElement, radius: f32, border_color: Hsla, theme: &Theme) -> Div {
-    div()
-        .relative()
-        .overflow_hidden()
-        .rounded(px(radius))
-        .bg(theme.screen_empty)
-        .border_1()
-        .border_color(border_color)
-        .flex()
-        .items_center()
-        .justify_center()
-        .child(content)
 }

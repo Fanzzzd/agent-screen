@@ -92,12 +92,6 @@ impl Signal {
         }
     }
 
-    pub fn parse(tag: &str) -> Option<Self> {
-        [Self::ViewerClosed, Self::ViewerSwitched, Self::Idle]
-            .into_iter()
-            .find(|s| s.tag() == tag)
-    }
-
     /// What the agent hears, in English.
     pub fn reason(self) -> String {
         match self {

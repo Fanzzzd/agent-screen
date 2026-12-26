@@ -4,9 +4,7 @@ use crate::core::Core;
 use crate::mac::input::Admit;
 use crate::mac::shared_app::Hit;
 use crate::model::{DisplayId, WindowTarget};
-use agent_screen_model::shared_app::{
-    ClickRoute, Effect, Front, Watch, click_route, effect, press_goes_in,
-};
+use agent_screen_model::shared_app::{ClickRoute, Effect, Front, Watch, click_route, effect};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -324,7 +322,12 @@ impl PointerClick<'_> {
             .await
         };
         self.ensure_live(cx)?;
-        if !press_goes_in(listed) {
+        // An element found only by its role (`press_anyway`) may ignore the
+        // press: Dia lists no `AXPress` on a page's elements and ignores every
+        // press (#219). The agent couldn't tell whether it acted, and a retry
+        // could submit twice. Such a click waits in the Input Queue for the app
+        // to leave the front, and then goes in as a posted click.
+        if !listed {
             return Err(blocked(
                 target,
                 format!(

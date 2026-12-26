@@ -23,8 +23,8 @@ struct PhoneStatus {
 
 fn phone_status(phone: &PhoneSession, agent: &str, theme: &Theme) -> PhoneStatus {
     let platform_label = t(
-        phone.info.platform_label_en(),
-        phone.info.platform_label_zh(),
+        phone.info.platform.display_name_en(),
+        phone.info.platform.display_name_zh(),
     );
     let is_live = phone.owner.is_some();
     let in_takeover = phone.takeover;

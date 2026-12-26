@@ -245,14 +245,6 @@ impl PhoneInfo {
             _ => UNKNOWN_SCREEN,
         }
     }
-
-    pub fn platform_label_en(&self) -> &'static str {
-        self.platform.display_name_en()
-    }
-
-    pub fn platform_label_zh(&self) -> &'static str {
-        self.platform.display_name_zh()
-    }
 }
 
 #[cfg(test)]

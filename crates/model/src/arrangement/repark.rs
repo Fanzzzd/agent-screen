@@ -176,11 +176,6 @@ impl ReparkState {
         (shifts, active_moves)
     }
 
-    /// Complete `generation` when every planned shift succeeded.
-    pub fn finish(&mut self, generation: u64) -> bool {
-        self.finish_with_failures(generation, &[]).0
-    }
-
     /// Add the put backs of `bounced` to `generation`'s pass, in place of any
     /// shift it planned for them. One that fails is retried as a shift is.
     pub fn plan_put_backs(&mut self, generation: u64, bounced: &[Bounced]) -> Vec<WindowShift> {

@@ -316,6 +316,7 @@ impl<H> Displays<H> {
         out
     }
 
+    /// Reconcile windows macOS restored onto a newly created display `id`
     /// (such as after an app restart or serial reuse). Windows of apps adopted
     /// into `d.started` are recorded as `Origin::Launched` on `id`; windows no
     /// display owns are returned so the caller can move them back to the user's

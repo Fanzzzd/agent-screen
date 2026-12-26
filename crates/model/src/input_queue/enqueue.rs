@@ -233,9 +233,7 @@ impl Queue {
             // After removing `my_pos`, `target_pos` shifted left by 1, so
             // inserting at `target_pos` places `id` immediately after it.
             self.waiting.insert(target_pos, id);
-            if self.approval != u64::MAX {
-                self.approval = self.approval.saturating_add(1);
-            }
+            self.approval = self.approval.saturating_add(1);
         }
         if let Some(r) = self.requests.get_mut(&id) {
             r.deferred_after = Some(after_peer);
@@ -246,18 +244,19 @@ impl Queue {
     /// Compact shared read-only view of every running and queued real-input
     /// request across all sessions (`queue: [{peer, purpose?, s, expectS?, state}]`, #412).
     pub fn entries(&self, now: u64, peer_of: impl Fn(&Owner) -> String) -> Vec<QueueEntry> {
+        let entry = |r: &Request, state| QueueEntry {
+            id: r.id,
+            peer: peer_of(&r.owner),
+            purpose: r.purpose.clone(),
+            s: r.times.elapsed_ms(now) / 1000,
+            expect_s: r.expect_secs,
+            state,
+        };
         let mut out = Vec::new();
         if let Some(active_id) = self.active
             && let Some(r) = self.requests.get(&active_id)
         {
-            out.push(QueueEntry {
-                id: r.id,
-                peer: peer_of(&r.owner),
-                purpose: r.purpose.clone(),
-                s: r.times.elapsed_ms(now) / 1000,
-                expect_s: r.expect_secs,
-                state: "running",
-            });
+            out.push(entry(r, "running"));
         }
         // Running front requests execute outside the single pointer-grant slot
         // (`self.active`), so include them alongside `self.active` as `running`,
@@ -269,14 +268,7 @@ impl Queue {
             .collect();
         front_running.sort_by_key(|r| r.id);
         for r in front_running {
-            out.push(QueueEntry {
-                id: r.id,
-                peer: peer_of(&r.owner),
-                purpose: r.purpose.clone(),
-                s: r.times.elapsed_ms(now) / 1000,
-                expect_s: r.expect_secs,
-                state: "running",
-            });
+            out.push(entry(r, "running"));
         }
         for &id in &self.waiting {
             if let Some(r) = self.requests.get(&id) {
@@ -285,14 +277,7 @@ impl Queue {
                 } else {
                     "waiting"
                 };
-                out.push(QueueEntry {
-                    id: r.id,
-                    peer: peer_of(&r.owner),
-                    purpose: r.purpose.clone(),
-                    s: r.times.elapsed_ms(now) / 1000,
-                    expect_s: r.expect_secs,
-                    state,
-                });
+                out.push(entry(r, state));
             }
         }
         // Front-blocked requests bypass the pointer-grant FIFO (`waiting`)
@@ -307,14 +292,7 @@ impl Queue {
             .collect();
         front_queued.sort_by_key(|r| r.id);
         for r in front_queued {
-            out.push(QueueEntry {
-                id: r.id,
-                peer: peer_of(&r.owner),
-                purpose: r.purpose.clone(),
-                s: r.times.elapsed_ms(now) / 1000,
-                expect_s: r.expect_secs,
-                state: "waiting_for_app",
-            });
+            out.push(entry(r, "waiting_for_app"));
         }
         out
     }
@@ -481,37 +459,11 @@ impl Queue {
             }
         });
         if replaces {
-            self.drop_fronts(&owner);
-        }
-        if front {
-            self.requests.insert(
-                id,
-                Request {
-                    id,
-                    owner,
-                    operation,
-                    reason,
-                    status: Status::Queued,
-                    waiters: Waiters::submitter(),
-                    times: Times {
-                        asked: now,
-                        ..Times::default()
-                    },
-                    front: true,
-                    ask_only: false,
-                    each: false,
-                    approved: false,
-                    purpose: None,
-                    expect_secs: None,
-                    deferred_after: None,
-                    sent: None,
-                    read: false,
-                },
-            );
-            return Ok(id);
+            self.replace_fronts(&owner);
         }
         let mut allowed = None;
-        if !self.takeovers.contains(&owner.display)
+        if !front
+            && !self.takeovers.contains(&owner.display)
             && let Some(grant) = self.grant.as_mut()
             && grant.scoped_display.is_none_or(|d| d == owner.display)
             && (grant.scoped_display.is_none() || !ask_only)
@@ -536,7 +488,7 @@ impl Queue {
                     allowed,
                     ..Times::default()
                 },
-                front: false,
+                front,
                 ask_only,
                 each,
                 approved: false,
@@ -547,13 +499,14 @@ impl Queue {
                 read: false,
             },
         );
+        if front {
+            return Ok(id);
+        }
         self.waiting.push_back(id);
         // Invalidate any rendered card's approval token whenever the waiting
         // queue changes, so an in-flight Allow (e.g. awaiting `real_input::save`)
         // cannot approve a request that was absent from the card the user clicked.
-        if self.approval != u64::MAX {
-            self.approval = self.approval.saturating_add(1);
-        }
+        self.approval = self.approval.saturating_add(1);
         self.refresh_idle(now);
         Ok(id)
     }

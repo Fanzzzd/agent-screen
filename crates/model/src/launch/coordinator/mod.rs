@@ -119,17 +119,11 @@ impl LaunchOutcomeKind {
                 "user_intervened"
                 | "display_takeover"
                 | "user_acted_in_app"
-                | "user_activated_app"
                 | "window_taken_back"
                 | "display_closed_by_user",
             ) => Self::UserIntervened,
             Some("failed") => Self::Failed,
-            Some(
-                "still_starting" | "still_opening" | "just_started" | "app_busy"
-                | "undescribed_window",
-            )
-            | None => Self::RequestedPending,
-            Some(_) => Self::RequestedPending,
+            _ => Self::RequestedPending,
         }
     }
 }
@@ -273,8 +267,6 @@ pub enum UserIntervention {
     DisplayTakeover,
     /// User clicked or typed in the launching app during settlement.
     UserActedInApp,
-    /// User activated or claimed the app themselves.
-    UserActivatedApp,
     /// User took back a window of the app from the display.
     WindowTakenBack,
     /// User closed the Agent Display during launch or late-window watch.
@@ -286,7 +278,6 @@ impl UserIntervention {
         match self {
             Self::DisplayTakeover => "display_takeover",
             Self::UserActedInApp => "user_acted_in_app",
-            Self::UserActivatedApp => "user_activated_app",
             Self::WindowTakenBack => "window_taken_back",
             Self::DisplayClosedByUser => "display_closed_by_user",
         }
@@ -296,7 +287,6 @@ impl UserIntervention {
         match tag {
             "display_takeover" => Some(Self::DisplayTakeover),
             "user_acted_in_app" => Some(Self::UserActedInApp),
-            "user_activated_app" => Some(Self::UserActivatedApp),
             "window_taken_back" => Some(Self::WindowTakenBack),
             "display_closed_by_user" => Some(Self::DisplayClosedByUser),
             _ => None,
@@ -309,7 +299,6 @@ impl UserIntervention {
 pub enum FailureKind {
     AppNotFound,
     AmbiguousApp,
-    OpenFailed,
     ReservationRefused,
     ScreenLocked,
     DisplayEnded,
@@ -324,7 +313,6 @@ impl FailureKind {
         match self {
             Self::AppNotFound => "app_not_found",
             Self::AmbiguousApp => "ambiguous_app",
-            Self::OpenFailed => "open_failed",
             Self::ReservationRefused => "reservation_refused",
             Self::ScreenLocked => "screen_locked",
             Self::DisplayEnded => "display_ended",
@@ -455,7 +443,6 @@ pub struct LaunchSpec {
 pub enum LateWindowRevocation {
     UserIntervened(UserIntervention),
     DisplayEnded,
-    ProcessExited,
 }
 
 /// Live OS process identity captured when a launch binds to a PID and

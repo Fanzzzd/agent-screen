@@ -36,6 +36,10 @@ pub trait AppLookup {
     }
 }
 
+/// The folders searched for `<name>.app` before `LaunchServices` is asked by
+/// name, in order. `LaunchServices` reports some apps at a path other than the
+/// one the user knows, as Safari in its cryptex, so the familiar folders
+/// come first.
 fn app_folder_tiers(home: &str) -> [Vec<PathBuf>; 2] {
     let app_tier = vec![
         PathBuf::from("/Applications"),
@@ -49,14 +53,6 @@ fn app_folder_tiers(home: &str) -> [Vec<PathBuf>; 2] {
         PathBuf::from("/System/Library/CoreServices/Applications"),
     ];
     [app_tier, core_services_tier]
-}
-
-/// The folders searched for `<name>.app` before `LaunchServices` is asked by
-/// name, in order. `LaunchServices` reports some apps at a path other than the
-/// one the user knows, as Safari in its cryptex, so the familiar folders
-/// come first.
-pub fn app_folders(home: &str) -> Vec<PathBuf> {
-    app_folder_tiers(home).into_iter().flatten().collect()
 }
 
 struct Alias {
@@ -281,8 +277,8 @@ fn exact_tier_match(
 
 /// The app bundle `launch_app` opens for `app`: an .app path (absolute or
 /// from `~/`), a bundle id, or a name, with or without `.app`, found in
-/// [`app_folders`], by `LaunchServices`, or via bounded alias / normalized
-/// fallback across installed bundles in [`app_folders`].
+/// the app folders, by `LaunchServices`, or via bounded alias / normalized
+/// fallback across installed bundles in the app folders.
 pub fn resolve_app(
     app: &str,
     home: &str,
@@ -365,10 +361,4 @@ fn fallback_app(
         .map(candidate_for)
         .collect();
     resolve_candidates(matches).unwrap_or(Err(AppLookupError::NotFound))
-}
-
-/// Convenience wrapper over [`resolve_app`] returning `None` for missing or
-/// ambiguous matches.
-pub fn find_app(app: &str, home: &str, lookup: &impl AppLookup) -> Option<PathBuf> {
-    resolve_app(app, home, lookup).ok()
 }

@@ -73,7 +73,7 @@ fn keep_and_timeout_leave_the_window_with_its_holder() {
     assert_eq!(rx.try_recv().unwrap(), Some(Resolution::Declined));
     let (request, mut rx) = d.request_window(8, named(1), Some(held)).unwrap();
     let lifetime = d.get(8).unwrap().lifetime;
-    assert!(d.time_out_window_in_lifetime(8, lifetime, request));
+    assert!(d.end_window_request_in_lifetime(8, lifetime, request, Resolution::TimedOut));
     assert_eq!(rx.try_recv().unwrap(), Some(Resolution::TimedOut));
     let holder = d.get(7).unwrap();
     assert!(holder.records.contains_key(&1) && holder.given.is_empty());
