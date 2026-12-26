@@ -193,6 +193,84 @@ fn resizing_the_display_preserves_the_menu_in_display_points() {
 }
 
 #[test]
+fn visible_clip_blocks_clipped_displays_and_keeps_projection_scale() {
+    let laptop = Rect::new(0., 0., 500., 800.);
+    let external = Rect::new(500., 0., 1200., 800.);
+    let users = [laptop, external];
+
+    // Window stranded on laptop Space while its card is wholly on the external display.
+    let stranded = PortalGeometry::new(
+        1,
+        2,
+        Rect::new(520., 100., 640., 400.),
+        AGENT_BOUNDS,
+        24.,
+        true,
+    )
+    .with_visible_clip(Some(laptop));
+    assert!(!stranded.is_valid());
+    assert!(!stranded.can_enter());
+    let mut portal = ViewerPortal::new();
+    portal.set_geometry(Some(stranded), &users);
+    assert_eq!(portal.send(mv((700., 300.), STILL, 1)), PassThrough);
+
+    // Window straddling the seam (x=100..740), clipped to laptop (x=0..500):
+    // visible half enters with unclipped picture scaling, crossing x=500 exits cleanly.
+    let straddling = geom().with_visible_clip(Some(laptop));
+    assert_eq!(straddling.active_entry(), Rect::new(100., 112., 400., 388.));
+    assert_eq!(
+        straddling
+            .with_display_bounds(Rect::new(1280., -1600., 2560., 1600.))
+            .active_entry(),
+        Rect::new(100., 106., 400., 394.)
+    );
+    portal.set_geometry(Some(straddling), &users);
+    assert_eq!(portal.send(mv((600., 300.), STILL, 2)), PassThrough);
+    let inside = (490., 300.);
+    assert_eq!(
+        portal.send(mv(inside, STILL, 3)),
+        ProbeEntry {
+            geometry: straddling,
+            at: inside
+        }
+    );
+    let target = portal
+        .activate(straddling, Move, inside, t(3), &users, vec![])
+        .expect("visible half activates");
+    // Unclipped picture x=100..740 maps x=490 -> 1280 + (390/640)*1280 = 2060.
+    assert_close(target, (2060., -400.), 1e-9);
+    // Moving 20 pt right across the seam exits at x=510 on the external display.
+    assert_eq!(
+        portal.send(mv(target, (20., 0.), 4)),
+        Exit {
+            to: (510., 300.),
+            rewrite: true
+        }
+    );
+
+    // Clip tightening past the active cursor forces exit when unheld, and clamps when held.
+    let inside = (490., 300.);
+    let _ = portal
+        .activate(straddling, Move, inside, t(5), &users, vec![])
+        .expect("re-enters on visible half");
+    let tighter = geom().with_visible_clip(Some(Rect::new(0., 0., 400., 800.)));
+    assert_eq!(portal.set_geometry(Some(tighter), &users), Some(inside));
+    assert!(!portal.is_active());
+
+    portal.set_geometry(Some(straddling), &users);
+    let held_target = portal
+        .activate(straddling, Down(0), inside, t(6), &users, vec![])
+        .expect("enters with primary button held");
+    let _ = held_target;
+    assert_eq!(portal.set_geometry(Some(tighter), &users), None);
+    assert!(portal.is_active());
+    // Shrinking the clip to empty forces exit even while a button is held.
+    let empty_clip = geom().with_visible_clip(Some(Rect::default()));
+    assert!(portal.set_geometry(Some(empty_clip), &users).is_some());
+    assert!(!portal.is_active());
+}
+
+#[test]
 fn viewer_agent_coordinate_round_trip_stays_strictly_inside_bounds() {
     let project = |at| viewer_to_agent(at, PICTURE, AGENT_BOUNDS);
     for (at, expected) in [

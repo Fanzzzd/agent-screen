@@ -299,7 +299,7 @@ pub(crate) fn publish_geometry(next: Option<PortalGeometry>) {
         finish_exit_after_locks(to, retry);
     }
     if let Some(g) = prepare {
-        portal_cursor::prepare(g.entry.mid());
+        portal_cursor::prepare(g.active_entry().mid());
     }
 }
 

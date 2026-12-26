@@ -47,6 +47,10 @@ pub struct PortalGeometry {
     pub picture: Rect,
     /// Active portal region: `picture` with the scaled menu bar strip trimmed off the top.
     pub entry: Rect,
+    /// Bounds of the display(s) currently showing `window` when macOS assigns
+    /// separate Spaces per display, clipping any part of `entry` that overhangs
+    /// onto another display whose Space does not hold `window`.
+    pub visible_clip: Option<Rect>,
     pub display_bounds: Rect,
     pub eligible: bool,
 }
@@ -87,8 +91,27 @@ impl PortalGeometry {
             display,
             picture,
             entry: Self::entry_rect(picture, display_bounds, menubar_display_height),
+            visible_clip: None,
             display_bounds,
             eligible,
+        }
+    }
+
+    /// Restrict the active portal region to `clip` (e.g. the display showing
+    /// `window`'s Space) without distorting `picture` projection.
+    #[must_use]
+    pub fn with_visible_clip(self, clip: Option<Rect>) -> Self {
+        Self {
+            visible_clip: clip,
+            ..self
+        }
+    }
+
+    /// Portion of `entry` that is actually visible on screen.
+    pub fn active_entry(&self) -> Rect {
+        match self.visible_clip {
+            Some(clip) => intersect_rect(self.entry, clip),
+            None => self.entry,
         }
     }
 
@@ -109,10 +132,10 @@ impl PortalGeometry {
         }
     }
 
-    /// True when `picture`, `entry`, and `display_bounds` are finite and at least 1 pt in each axis.
+    /// True when `picture`, `active_entry()`, and `display_bounds` are finite and at least 1 pt in each axis.
     pub fn is_valid(&self) -> bool {
         is_valid_rect(self.picture)
-            && is_valid_rect(self.entry)
+            && is_valid_rect(self.active_entry())
             && is_valid_rect(self.display_bounds)
     }
 
@@ -278,7 +301,7 @@ impl ActivePortal {
             Primary::Pressed(start) => start,
             _ => self.virtual_pos,
         };
-        clamp_to_entry(at, self.geometry.entry)
+        clamp_to_entry(at, self.geometry.active_entry())
     }
 
     fn is_occluded(&self, at: Point) -> bool {
@@ -366,7 +389,7 @@ impl ViewerPortal {
             || self.geometry != Some(geometry)
             || !geometry.can_enter()
             || !is_finite_point(at)
-            || !geometry.entry.contains(at)
+            || !geometry.active_entry().contains(at)
         {
             return None;
         }
@@ -431,7 +454,7 @@ impl ViewerPortal {
 
     /// Update live Viewer geometry. Force-exits to `visible(surrogate, users)`
     /// if the Portal becomes ineligible, changes display or window, or has no
-    /// held buttons while `virtual_pos` falls outside `next.entry`.
+    /// held buttons while `virtual_pos` falls outside `next.active_entry()`.
     pub fn set_geometry(&mut self, next: Option<PortalGeometry>, users: &[Rect]) -> Option<Point> {
         self.geometry = next;
         let active = self.active.as_mut()?;
@@ -439,7 +462,7 @@ impl ViewerPortal {
             g.can_enter()
                 && g.display == active.geometry.display
                 && g.window == active.geometry.window
-                && (active.held() || g.entry.contains(active.virtual_pos))
+                && (active.held() || g.active_entry().contains(active.virtual_pos))
         }) else {
             return self.force_exit(users);
         };
@@ -454,7 +477,7 @@ impl ViewerPortal {
             && active.held()
             && !matches!(active.primary, Primary::Pressed(_))
         {
-            active.virtual_pos = clamp_to_entry(active.virtual_pos, g.entry);
+            active.virtual_pos = clamp_to_entry(active.virtual_pos, g.active_entry());
         }
         active.user_screen(users);
         None
@@ -494,7 +517,7 @@ impl ViewerPortal {
         let Some(geometry) = self.geometry else {
             return PortalStep::PassThrough;
         };
-        if !geometry.can_enter() || !geometry.entry.contains(input.raw) {
+        if !geometry.can_enter() || !geometry.active_entry().contains(input.raw) {
             return PortalStep::PassThrough;
         }
         match input.kind {
@@ -542,7 +565,7 @@ impl ActivePortal {
             || on_display
             || self.crossed_seam(input.raw, input.motion.delta())
             || (captured && self.motion_mode == MotionMode::Relative);
-        let queued = in_grace && (geometry.entry.contains(input.raw) || self.held());
+        let queued = in_grace && (geometry.active_entry().contains(input.raw) || self.held());
         if !on_agent && !captured && !queued {
             let on_user = users.iter().any(|r| r.contains(input.raw));
             let to = if on_user {
@@ -615,7 +638,7 @@ impl ActivePortal {
                     at = self.constrain_drag(input.kind, at, absolute);
                 }
                 if !absolute && self.held() {
-                    at = clamp_to_entry(at, self.geometry.entry);
+                    at = clamp_to_entry(at, self.geometry.active_entry());
                 }
                 self.last_target =
                     viewer_to_agent(at, self.geometry.picture, self.geometry.display_bounds);
@@ -627,7 +650,7 @@ impl ActivePortal {
                 && self.motion_mode == MotionMode::Absolute
                 && self.primary == Primary::Dragging
                 && self.other_buttons == 0
-                && (!self.geometry.entry.contains(drag.unconstrained)
+                && (!self.geometry.active_entry().contains(drag.unconstrained)
                     || self.is_occluded(drag.unconstrained))
             {
                 at = drag.unconstrained;
@@ -655,14 +678,30 @@ impl ActivePortal {
         if self.is_occluded(*at) {
             return Some(visible_or_fallback(*at, users, self.origin_screen));
         }
-        if !self.geometry.entry.contains(*at) {
+        let active_entry = self.geometry.active_entry();
+        if !active_entry.contains(*at) {
             let visible = visible_or_fallback(*at, users, self.origin_screen);
-            if !self.geometry.entry.contains(visible) || self.is_occluded(visible) {
+            if !active_entry.contains(visible) || self.is_occluded(visible) {
                 return Some(visible);
             }
             *at = visible;
         }
         None
+    }
+}
+
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    if !positive_rect(a) || !positive_rect(b) {
+        return Rect::default();
+    }
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let max_x = a.max_x().min(b.max_x());
+    let max_y = a.max_y().min(b.max_y());
+    if max_x > x && max_y > y {
+        Rect::new(x, y, max_x - x, max_y - y)
+    } else {
+        Rect::default()
     }
 }
 

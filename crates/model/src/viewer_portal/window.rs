@@ -117,7 +117,7 @@ impl ViewerPortal {
             a.virtual_pos = if a.motion_mode == MotionMode::Absolute {
                 drag.unconstrained
             } else {
-                clamp_to_entry(drag.unconstrained, a.geometry.entry)
+                clamp_to_entry(drag.unconstrained, a.geometry.active_entry())
             };
         }
     }
