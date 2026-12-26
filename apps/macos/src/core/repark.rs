@@ -2,9 +2,15 @@ use super::Core;
 use crate::mac::{ax, display, windows};
 use crate::model::DisplayId;
 use crate::num::mono_ms;
+use agent_screen_model::arrangement::{Bounced, Seen};
 use gpui::{App, AsyncApp, Context, Entity, Task};
 use rustc_hash::{FxHashMap, FxHashSet};
+use std::collections::BTreeMap;
 use std::time::{Duration, Instant};
+
+/// How often a pass looks for windows their apps moved off as the displays
+/// changed (`windows::apps_may_answer`).
+const BOUNCE_LOOK_EVERY: Duration = Duration::from_millis(200);
 
 enum Parking {
     Asleep,
@@ -13,7 +19,14 @@ enum Parking {
 }
 
 impl Core {
-    /// The displays changed. Park any display of ours that left its verified
+    /// The displays changed: their windows may have left them, whenever the
+    /// next pass can look.
+    pub(crate) fn displays_changed(&mut self, cx: &mut Context<Self>) {
+        self.bounce_look_due = true;
+        self.repark(cx);
+    }
+
+    /// Park any display of ours that left its verified
     /// arrangement immediately without waiting for in-flight Accessibility
     /// window writes (`M3`), then run a serialized window-shift pass (`H1`, `L2`).
     pub(crate) fn repark(&mut self, cx: &mut Context<Self>) {
@@ -167,20 +180,24 @@ impl Core {
         let Some((generation, recorded)) = self.repark_state.begin(&adopted) else {
             return;
         };
+        let answering = windows::apps_may_answer();
+        let bounces =
+            !adopted.is_empty() && (std::mem::take(&mut self.bounce_look_due) || answering);
+        let look = has_retries || bounces;
         let virtual_ids = self.virtual_ids();
         cx.spawn(async move |this, cx| {
             let (settled_rects, stationary, raw_windows) = cx
                 .background_executor()
-                .spawn(sample_for_shifts(recorded, virtual_ids, has_retries))
+                .spawn(sample_for_shifts(recorded, virtual_ids, look))
                 .await;
-            let user_areas = stationary.clone();
-            let Ok(Some((change, (shifts, shift_guards)))) = this.update(cx, |core, cx| {
+            let Ok(Some((change, (shifts, shift_guards, put_back)))) = this.update(cx, |core, cx| {
                 let Some(change) = core.input_queue.display_geometry().begin_change() else {
                     core.repark_state.finish_with_failures(generation, &[]);
+                    core.bounce_look_due |= bounces;
                     core.retry_in(true, 1000, cx);
                     return None;
                 };
-                Some((change, core.plan_shift_pass(generation, &settled_rects, &stationary, &raw_windows)))
+                Some((change, core.plan_shift_pass(generation, &settled_rects, &stationary, &raw_windows, bounces)))
             }) else {
                 return;
             };
@@ -200,7 +217,7 @@ impl Core {
                                 else {
                                     return Ok(());
                                 };
-                                shift_window(target, next, guard, &user_areas)
+                                shift_window(target, next, guard)
                             },
                         )
                     })
@@ -215,6 +232,10 @@ impl Core {
                         target.window_id,
                         target.pid
                     );
+                }
+                // A window put back may have kept the smaller size.
+                if answering || put_back {
+                    core.look_for_bounced(cx);
                 }
                 let live_adopted = core.displays.parkable_ids();
                 if rerun {
@@ -237,15 +258,59 @@ impl Core {
         .detach();
     }
 
+    /// Look again soon for windows their apps moved off as the displays
+    /// changed, or shrank as they were put back (#785).
+    fn look_for_bounced(&mut self, cx: &mut Context<Self>) {
+        if self.displays.parkable_ids().is_empty() {
+            return;
+        }
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(BOUNCE_LOOK_EVERY).await;
+            this.update(cx, |core, cx| {
+                core.bounce_look_due = true;
+                core.run_repark_shifts(cx);
+            })
+            .ok();
+        })
+        .detach();
+    }
+
+    /// `raw_windows` with what their records say.
+    fn seen(
+        &self,
+        raw_windows: &[windows::Window],
+        owners: &BTreeMap<u32, DisplayId>,
+    ) -> Vec<Seen> {
+        let left = |window: u32| {
+            owners
+                .get(&window)
+                .and_then(|&id| self.displays.get(id)?.records.get(&window))
+                .is_some_and(|r| r.left)
+        };
+        raw_windows
+            .iter()
+            .map(|w| Seen {
+                target: w.target,
+                frame: w.bounds,
+                owner: owners.get(&w.target.window_id).copied(),
+                stays_away: windows::is_users(w.target.window_id) || left(w.target.window_id),
+            })
+            .collect()
+    }
+
+    /// The moves, what each needs to still hold, and whether one puts back a
+    /// window its app moved off.
     fn plan_shift_pass(
         &mut self,
         generation: u64,
         settled_rects: &[(DisplayId, crate::model::Rect)],
         stationary: &[crate::model::Rect],
         raw_windows: &[windows::Window],
+        bounces: bool,
     ) -> (
         Vec<agent_screen_model::arrangement::WindowShift>,
         FxHashMap<u32, ShiftGuard>,
+        bool,
     ) {
         let live_adopted = self.displays.parkable_ids();
         let owners = self.displays.recorded_owners();
@@ -254,23 +319,49 @@ impl Core {
         // geometry. A window that is the user's never shifts, and a
         // pending retry for it drops (its window is missing below).
         // An unrecorded window already on a User Display stays
-        // there (#413).
-        let annotated: Vec<_> = raw_windows
+        // there (#413), unless its app moved it there as the
+        // displays changed (`bounced`).
+        let seen = self.seen(raw_windows, &owners);
+        let touched = windows::user_touched();
+        let bounced: Vec<Bounced> = bounces
+            .then(|| {
+                windows::before_change(|before| {
+                    before.bounced(settled_rects, stationary, seen.iter().copied(), touched)
+                })
+            })
+            .flatten()
+            .unwrap_or_default();
+        let on_users =
+            |frame: &crate::model::Rect| stationary.iter().any(|r| r.contains(frame.mid()));
+        let annotated: Vec<_> = seen
             .iter()
             .filter(|w| !windows::is_users(w.target.window_id))
+            .filter(|w| !bounced.iter().any(|b| b.target == w.target))
             .filter(|w| {
-                owners.contains_key(&w.target.window_id)
-                    || !stationary.iter().any(|r| r.contains(w.bounds.mid()))
+                w.follows_display(
+                    on_users(&w.frame),
+                    self.repark_state.is_pending(w.target.window_id),
+                    windows::may_be_users_move(w.target, Some(&w.frame)),
+                )
             })
-            .map(|w| (w.target, w.bounds, owners.get(&w.target.window_id).copied()))
+            .map(|w| (w.target, w.frame, w.owner))
             .collect();
-        let (shifts, active_moves) = self.repark_state.plan_shifts(
+        let (mut shifts, active_moves) = self.repark_state.plan_shifts(
             generation,
             &live_adopted,
             settled_rects,
             stationary,
             &annotated,
         );
+        shifts.extend(self.repark_state.plan_put_backs(generation, &bounced));
+        for b in &bounced {
+            tracing::info!(
+                "repark: window {} (pid {}) left display {} for the user's screen as the displays changed; putting it back",
+                b.target.window_id,
+                b.target.pid,
+                b.display
+            );
+        }
         let shift_guards: FxHashMap<u32, ShiftGuard> = shifts
             .iter()
             .map(|(target, _)| {
@@ -313,7 +404,7 @@ impl Core {
                 shifts.len()
             );
         }
-        (shifts, shift_guards)
+        (shifts, shift_guards, !bounced.is_empty())
     }
 
     /// Give each display and spare its size back if it runs at another (issue
@@ -573,7 +664,7 @@ struct ShiftGuard {
 async fn sample_for_shifts(
     recorded: Vec<(DisplayId, crate::model::Rect)>,
     virtual_ids: Vec<DisplayId>,
-    has_retries: bool,
+    look: bool,
 ) -> (
     Vec<(DisplayId, crate::model::Rect)>,
     Vec<crate::model::Rect>,
@@ -600,7 +691,7 @@ async fn sample_for_shifts(
         (settled_rects, stationary, any_moved)
     })
     .await;
-    let raw_windows = if any_moved || has_retries {
+    let raw_windows = if any_moved || look {
         windows::all()
     } else {
         Vec::new()
@@ -615,7 +706,6 @@ fn shift_window(
     target: crate::model::WindowTarget,
     next: crate::model::Rect,
     guard: ShiftGuard,
-    user_areas: &[crate::model::Rect],
 ) -> Result<(), ax::ReparkMoveError> {
     // Serialize repark writes in the per-window move lane and revalidate
     // before every AX write, retries included.
@@ -628,22 +718,20 @@ fn shift_window(
                 && guard
                     .reopen_token
                     .is_none_or(|t| super::hooks::reopened_can_return(target, t))
+                && !windows::may_be_users_by_now(target)
         };
         if !still_valid() {
             return Ok(());
         }
         // The window must still be where this pass saw it: one that left
-        // meanwhile, such as going home, isn't brought back. An unrecorded
-        // one now on a User Display stays there.
+        // meanwhile, such as going home, isn't brought back.
         let Some(live) = windows::find(target.window_id) else {
             return Ok(());
         };
         let moved_since = guard
             .from
             .is_none_or(|from| !agent_screen_model::arrangement::same_frame(&live.bounds, &from));
-        let on_users =
-            guard.owner.is_none() && user_areas.iter().any(|r| r.contains(live.bounds.mid()));
-        if moved_since || on_users || !still_valid() {
+        if moved_since || !still_valid() {
             return Ok(());
         }
         ax::set_frame_repark_if(target, next, 0.25, still_valid)
