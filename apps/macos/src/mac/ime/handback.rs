@@ -619,16 +619,7 @@ pub(crate) fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
     if stop() {
         return;
     }
-    crate::mac::catch::note_ours(front);
-    if ax::set_attribute_if(
-        &ax::application(front),
-        "AXFrontmost",
-        CFBoolean::new(true),
-        || !stop(),
-    )
-    .is_none()
-        && stop()
-    {
+    if app::ask_front_if(front, || !stop()).is_none() && stop() {
         return;
     }
     let asked = Instant::now();
