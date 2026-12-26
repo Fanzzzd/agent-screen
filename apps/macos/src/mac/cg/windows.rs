@@ -1,3 +1,6 @@
+mod owners;
+
+pub(crate) use self::owners::{window_ids_of, window_owners};
 use super::{cf, rect};
 use crate::model::{Rect, WindowTarget};
 use crate::num::{buffer_len_u32, nonneg, own_pid};
@@ -6,17 +9,6 @@ use objc2_core_graphics::{
     CGWindowLevelForKey, CGWindowLevelKey, CGWindowListCopyWindowInfo, CGWindowListCreate,
     CGWindowListOption,
 };
-
-pub(crate) fn window_ids_of(pid: i32) -> Vec<u32> {
-    let mut ids = Vec::new();
-    list_raw(CGWindowListOption::OptionAll, 0, |owner, id, _, _, _| {
-        if owner == pid {
-            ids.push(id);
-        }
-    });
-    ids.sort_unstable();
-    ids
-}
 
 /// Ids of every window, hidden, minimized and on other Spaces included,
 /// so one that only comes back into view isn't taken for new.
@@ -195,18 +187,6 @@ pub(crate) fn owner_names(
         });
     }
     names
-}
-
-/// The app that owns each window in the entire window list. Unlike the
-/// targeted lookup, this includes an app whose window the window manager hid.
-pub(crate) fn window_owners() -> Option<std::collections::HashMap<u32, i32>> {
-    let mut owners = std::collections::HashMap::new();
-    if !list_raw(ALL_BUT_DESKTOP, 0, |pid, id, _, _, _| {
-        owners.insert(id, pid);
-    }) {
-        return None;
-    }
-    Some(owners)
 }
 
 /// On-screen windows input can reach, front to back, without reading window
