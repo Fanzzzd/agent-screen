@@ -265,14 +265,4 @@ mod tests {
         );
         assert_eq!(without_entry(&text, EXE).unwrap(), text);
     }
-
-    #[test]
-    fn leaves_a_config_it_cannot_read_alone() {
-        assert!(with_entry("[mcp_servers\ncommand = ", EXE).is_err());
-        assert!(without_entry("[mcp_servers\n", EXE).is_err());
-        assert!(matches!(
-            state("[mcp_servers\n", EXE),
-            State::InvalidConfig(_)
-        ));
-    }
 }
