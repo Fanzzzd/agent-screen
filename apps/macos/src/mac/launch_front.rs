@@ -656,8 +656,8 @@ fn give_back_for(pid: i32, to: i32, since: Instant, generation: ArmGen) -> bool 
     };
     let window = super::ax::focused_window_id(to);
     // On its own thread: the write can wait on the app's turn or its answer
-    // for longer than the give-back may take. Nothing is sent once this
-    // give-back returned, which drops `giving`.
+    // for longer than the give-back may take. A request still waiting for
+    // the turn as this returns, which drops `giving`, isn't sent.
     let giving = Arc::new(());
     let given = Arc::downgrade(&giving);
     std::thread::spawn(move || {

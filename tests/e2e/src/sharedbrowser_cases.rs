@@ -2,7 +2,7 @@ use crate::{Control, Value, check, cut, json, probe, sh_lenient, sleep_ms};
 use anyhow::{Context, Result};
 
 pub use crate::sharedbrowser_queue::{
-    agent_key, harness_in_front, queued, rect, request_number, user_input,
+    agent_key, harness_in_front, queued, request_number, user_input,
 };
 
 pub const KEY: &str = "sharedbrowser";
