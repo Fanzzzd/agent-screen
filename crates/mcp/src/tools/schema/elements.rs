@@ -128,6 +128,7 @@ pub(super) fn tools() -> Vec<Value> {
                 "next key anywhere. read_text returns a text element's whole value and selection, which the tree cuts at",
                 "80 characters: use it to copy. insert_text replaces the selection, or inserts at the caret: use it to paste.",
                 "If an action is not confirmed, check the current value before retrying.",
+                "If it fails with an internal error, call report_issue, even when another way then works.",
                 "stale_element means nothing was done and the number may name another view's element: its role, label or",
                 "window title changed, or your click, Return, Escape, Tab, up or down key, shortcut or drag, or the end of a",
                 "takeover, came after your last read. Read the window again and use the new state's numbers.",
