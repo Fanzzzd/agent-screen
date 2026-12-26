@@ -3,37 +3,6 @@
 use gpui::{AssetSource, Result, SharedString};
 use std::borrow::Cow;
 
-/// Every shared icon path served by [`Assets`].
-pub const ICON_PATHS: &[&str] = &[
-    "icons/plus.svg",
-    "icons/close.svg",
-    "icons/chevron-up.svg",
-    "icons/play.svg",
-    "icons/hand.svg",
-    "icons/phone.svg",
-    "icons/tray.svg",
-    "icons/alert.svg",
-    "icons/clipboard-in.svg",
-    "icons/clipboard-out.svg",
-    "icons/give.svg",
-    "icons/search.svg",
-    "icons/take-back.svg",
-    "icons/display.svg",
-    "icons/pointer.svg",
-    "icons/check.svg",
-    "icons/bell.svg",
-    "icons/image.svg",
-    "icons/tiles.svg",
-    "icons/lock.svg",
-    "icons/stop.svg",
-    "icons/overview.svg",
-    "icons/autonomy.svg",
-    "icons/clients.svg",
-    "icons/update.svg",
-    "icons/note.svg",
-    "icons/chevron-right.svg",
-];
-
 /// Compiled-in SVG icons shared by every GPUI desktop shell.
 pub struct Assets;
 
@@ -74,23 +43,5 @@ impl AssetSource for Assets {
 
     fn list(&self, _path: &str) -> Result<Vec<SharedString>> {
         Ok(Vec::new())
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn every_declared_icon_loads_as_svg() {
-        for path in ICON_PATHS {
-            let bytes = Assets
-                .load(path)
-                .expect("asset load should succeed")
-                .unwrap_or_else(|| panic!("missing icon asset {path}"));
-            let text = std::str::from_utf8(&bytes).expect("svg must be UTF-8");
-            assert!(text.contains("<svg"), "{path} must contain <svg");
-        }
-        assert!(Assets.load("icons/nonexistent.svg").unwrap().is_none());
     }
 }

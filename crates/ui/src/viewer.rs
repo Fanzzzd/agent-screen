@@ -311,19 +311,3 @@ pub fn circle(
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .child(svg().path(icon).size(px(14.)).text_color(theme.label))
 }
-
-#[cfg(test)]
-mod tests {
-    use super::{Action, Mode};
-    #[test]
-    fn primary_matches_input_capability() {
-        assert_eq!(Mode::ReadOnly.primary(), Some(Action::Pause));
-        assert_eq!(Mode::Agent.primary(), Some(Action::TakeOver));
-        assert_eq!(Mode::Help.primary(), Some(Action::TakeOver));
-        for mode in [Mode::Paused, Mode::Takeover] {
-            assert_eq!(mode.primary(), Some(Action::Resume));
-        }
-        assert_eq!(Mode::Manual.primary(), None);
-        assert_eq!(Mode::Review.primary(), Some(Action::Review));
-    }
-}

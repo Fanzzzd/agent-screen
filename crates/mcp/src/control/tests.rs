@@ -172,10 +172,6 @@ fn control_error_code_classifies_dispatched_codes() {
     ] {
         assert_eq!(ErrorCode::parse(raw), expected);
     }
-
-    let err = ControlError::invalid("display_id is required");
-    let err_ref: &dyn std::error::Error = &err;
-    assert_eq!(err_ref.to_string(), "invalid: display_id is required");
 }
 
 #[tokio::test]

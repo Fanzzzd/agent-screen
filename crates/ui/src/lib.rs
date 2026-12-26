@@ -35,12 +35,12 @@ pub mod transfer;
 pub mod viewer;
 pub mod widgets;
 
-pub use assets::{Assets, ICON_PATHS};
+pub use assets::Assets;
 pub use button::{
     Fill, Keyboard, Tone, button, click_button, icon_button, key_button, key_button_if,
     small_key_button,
 };
-pub use chrome::{BadgeTone, display_bezel, empty_state, notice_banner, status_badge};
+pub use chrome::{BadgeTone, empty_state, notice_banner, status_badge};
 pub use corners::{corner_mask, paint_corner_mask};
 pub use elevation::{FOCUS_RING, Panel, focus_ring, inset_glow, inset_ring};
 pub use hint::{HINT_DELAY, hint};
