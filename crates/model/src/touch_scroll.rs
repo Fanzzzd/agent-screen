@@ -5,8 +5,8 @@
 //! Invariants enforced across every input sequence:
 //! 1. Every [`TouchCmd::Down`] is matched by exactly one [`TouchCmd::Up`].
 //! 2. No [`TouchCmd::Move`] or [`TouchCmd::Up`] is ever emitted without an active contact.
-//! 3. A contact approaching a screen edge lifts and re-presses at its safe origin so
-//!    long continuous scrolling never crosses into iOS edge gestures.
+//! 3. A contact that reaches a screen edge lifts there and the next wheel event presses
+//!    again, so long continuous scrolling never crosses into iOS edge gestures.
 //! 4. Wheel events are ignored while a pointer press is active; starting a pointer
 //!    press immediately lifts any active scroll contact.
 //! 5. macOS momentum ticks are dropped so iOS runs its own native scroll inertia.
@@ -61,7 +61,6 @@ pub enum TouchCmd {
 
 #[derive(Clone, Copy, Debug)]
 struct ActiveContact {
-    origin: (f64, f64),
     pos: (f64, f64),
     last_event_at: Duration,
 }
@@ -90,6 +89,26 @@ fn clamp_point(x: f64, y: f64, bounds: (f64, f64, f64, f64)) -> (f64, f64) {
         f64::midpoint(bounds.2, bounds.3)
     };
     (cx, cy)
+}
+
+/// Where a contact goes down for a step of `(dx, dy)`: the safe point nearest
+/// `(x, y)` with room to travel that way. iOS takes a contact that lifts
+/// before it has travelled about 10 points for a tap.
+fn press_point(x: f64, y: f64, dx: f64, dy: f64, bounds: (f64, f64, f64, f64)) -> (f64, f64) {
+    let with_room = |at: f64, step: f64, margin: f64, max: f64| {
+        let room = step.abs().max(margin * 2.0).min((max - margin) * 0.5);
+        if step < 0.0 {
+            at.max(margin + room)
+        } else {
+            at.min(max - room)
+        }
+    };
+    let (x, y) = clamp_point(x, y, bounds);
+    if dx.abs() > dy.abs() {
+        (with_room(x, dx, bounds.0, bounds.1), y)
+    } else {
+        (x, with_room(y, dy, bounds.2, bounds.3))
+    }
 }
 
 /// Pure state machine mapping Viewer wheel events into single-finger touch commands.
@@ -176,7 +195,6 @@ impl TouchScroll {
                         self.active = Some(ActiveContact {
                             pos: (nx, ny),
                             last_event_at: now,
-                            ..contact
                         });
                     }
                 }
@@ -200,49 +218,29 @@ impl TouchScroll {
         let contact = if let Some(c) = self.active {
             c
         } else {
-            let origin = clamp_point(event.x, event.y, bounds);
-            cmds.push(TouchCmd::Down(origin.0, origin.1));
-            let c = ActiveContact {
-                origin,
-                pos: origin,
+            let pos = press_point(event.x, event.y, dx, dy, bounds);
+            cmds.push(TouchCmd::Down(pos.0, pos.1));
+            ActiveContact {
+                pos,
                 last_event_at: now,
-            };
-            self.active = Some(c);
-            c
+            }
         };
 
-        let next_x = contact.pos.0 + dx;
-        let next_y = contact.pos.1 + dy;
-        let leaves_bounds =
-            next_x < bounds.0 || next_x > bounds.1 || next_y < bounds.2 || next_y > bounds.3;
-
-        if leaves_bounds {
-            // Lift before hitting the screen edge, then re-press at the safe origin
-            // and apply this step from the origin (clamped inside safe bounds).
-            cmds.push(TouchCmd::Up(contact.pos.0, contact.pos.1));
-            let origin = clamp_point(contact.origin.0, contact.origin.1, bounds);
-            cmds.push(TouchCmd::Down(origin.0, origin.1));
-            let stepped = (
-                (origin.0 + dx).clamp(bounds.0, bounds.1),
-                (origin.1 + dy).clamp(bounds.2, bounds.3),
-            );
-            if (stepped.0 - origin.0).abs() > MIN_DELTA_EPSILON
-                || (stepped.1 - origin.1).abs() > MIN_DELTA_EPSILON
-            {
-                cmds.push(TouchCmd::Move(stepped.0, stepped.1));
-            }
-            self.active = Some(ActiveContact {
-                origin,
-                pos: stepped,
-                last_event_at: now,
-            });
+        let next = (contact.pos.0 + dx, contact.pos.1 + dy);
+        let pos = clamp_point(next.0, next.1, bounds);
+        cmds.push(TouchCmd::Move(pos.0, pos.1));
+        self.active = Some(ActiveContact {
+            pos,
+            last_event_at: now,
+        });
+        // Drift across the scroll stops at the edge; only the scroll itself lifts there.
+        let scroll_left_bounds = if dx.abs() > dy.abs() {
+            next.0 < bounds.0 || next.0 > bounds.1
         } else {
-            cmds.push(TouchCmd::Move(next_x, next_y));
-            self.active = Some(ActiveContact {
-                origin: contact.origin,
-                pos: (next_x, next_y),
-                last_event_at: now,
-            });
+            next.1 < bounds.2 || next.1 > bounds.3
+        };
+        if scroll_left_bounds {
+            cmds.extend(self.lift_active());
         }
 
         cmds
@@ -378,6 +376,44 @@ mod tests {
             };
             assert!(x >= min_x && x <= max_x, "x={x} outside [{min_x}, {max_x}]");
             assert!(y >= min_y && y <= max_y, "y={y} outside [{min_y}, {max_y}]");
+        }
+    }
+
+    #[test]
+    fn a_scroll_near_an_edge_never_taps() {
+        let (min_x, max_x, min_y, max_y) = safe_bounds(SCREEN);
+        for (x, y, dx, dy) in [
+            (645.0, min_y + 6.0, 0.0, -25.0),
+            (645.0, max_y - 6.0, 0.0, 25.0),
+            (min_x + 6.0, 1400.0, -25.0, 0.0),
+            (max_x - 6.0, 1400.0, 25.0, 0.0),
+            (645.0, 1400.0, 0.0, 9000.0),
+            (645.0, min_y, 0.0, -25.0),
+            (645.0, max_y + 40.0, 0.0, 25.0),
+            (min_x, 1400.0, -0.4, -25.0),
+        ] {
+            let mut ts = TouchScroll::new();
+            let mut all = Vec::new();
+            for i in 0..3 {
+                all.extend(ts.on_wheel(ev(x, y, dx, dy, WheelPhase::Changed), ms(i * 16)));
+            }
+            all.extend(ts.on_wheel(ev(x, y, 0.0, 0.0, WheelPhase::Ended), ms(60)));
+
+            assert_contact_protocol(&all);
+            let mut travel = 0.0;
+            let mut last = (0.0, 0.0);
+            for &cmd in &all {
+                match cmd {
+                    TouchCmd::Down(x, y) => (travel, last) = (0.0, (x, y)),
+                    TouchCmd::Move(x, y) => {
+                        travel += (x - last.0).hypot(y - last.1);
+                        last = (x, y);
+                    }
+                    TouchCmd::Up(..) => {
+                        assert!(travel > 30.0, "({x}, {y}) by ({dx}, {dy}) taps: {all:?}");
+                    }
+                }
+            }
         }
     }
 
