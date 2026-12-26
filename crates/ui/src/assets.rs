@@ -57,7 +57,9 @@ mod tests {
             let name = file.unwrap().file_name().into_string().unwrap();
             let bytes = Assets.load(&format!("icons/{name}")).unwrap();
             let bytes = bytes.unwrap_or_else(|| panic!("{name} isn't embedded"));
-            assert!(String::from_utf8_lossy(&bytes).contains("<svg"), "{name}");
+            let text = std::str::from_utf8(&bytes).expect("svg must be UTF-8");
+            assert!(text.contains("<svg"), "{name}");
         }
+        assert!(Assets.load("icons/nonexistent.svg").unwrap().is_none());
     }
 }
