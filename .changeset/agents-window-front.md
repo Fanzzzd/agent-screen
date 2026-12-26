@@ -2,4 +2,4 @@
 default: patch
 ---
 
-On Mac, a browser window an agent opens now shows in front of another browser's window on the agent's display. It could stay behind it, and the agent then clicked and typed in the wrong window.
+On Mac, a Chrome window an agent opens no longer stays behind another Chrome window on the agent's display after that other Chrome briefly takes the front. The agent then clicked and typed in the wrong window.

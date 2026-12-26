@@ -650,13 +650,18 @@ pub(crate) fn give_back(pid: i32, to: i32, since: Instant) -> bool {
 
 fn give_back_for(pid: i32, to: i32, since: Instant, generation: ArmGen) -> bool {
     let asked = Instant::now();
-    let stop = || {
+    let stop = move || {
         super::catch::user_brought_forward(pid, since)
             || activation_hold::user_switched(pid, generation)
     };
     let window = super::ax::focused_window_id(to);
-    let sent = super::app::ask_front_if(to, || !stop() && super::input::server_front() == pid)
-        == Some(true);
+    // On its own thread: the write can wait on the app's turn or its answer
+    // for longer than the give-back may take.
+    std::thread::spawn(move || {
+        super::app::ask_front_if(to, || {
+            asked.elapsed() < ACTIVATE_AFTER && !stop() && super::input::server_front() == pid
+        })
+    });
     let mut activated = false;
     loop {
         let front = super::input::server_front();
@@ -694,11 +699,11 @@ fn give_back_for(pid: i32, to: i32, since: Instant, generation: ArmGen) -> bool 
         }
         if asked.elapsed() >= GIVE_BACK {
             tracing::warn!(
-                "launch: pid {to} didn't come back to the front from pid {pid} (window {window:?}, asked: {sent})"
+                "launch: pid {to} didn't come back to the front from pid {pid} (window {window:?})"
             );
             return false;
         }
-        if !activated && (!sent || asked.elapsed() >= ACTIVATE_AFTER) {
+        if !activated && asked.elapsed() >= ACTIVATE_AFTER {
             activated = true;
             super::app::activate_if(to, || !stop() && super::input::server_front() == pid);
         }
