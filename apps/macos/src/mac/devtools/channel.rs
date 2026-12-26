@@ -682,6 +682,7 @@ pub(super) fn attach(pid: i32, writer: File, reader: File, next_id: u64) -> std:
         addressless: Mutex::new(HashMap::new()),
         settled: Condvar::new(),
     });
+    super::agents::forget(pid);
     channels().insert(pid, channel.clone());
     {
         let channel = channel.clone();

@@ -94,9 +94,19 @@ pub(super) fn profile_of(pid: i32) -> Option<String> {
     agents().get(&pid).map(|(_, argument)| argument.clone())
 }
 
-/// The agents' browser instance on `profile` that Agent Screen holds a live
-/// pipe to, with the switch that names its profile. The pipe closes as the
-/// process ends, so this needs no look at the process table.
+/// Whether `pid` is an agents' browser instance whose pipe is open. The pipe
+/// closes as the process ends, so this needs no look at the process table.
+pub(crate) fn is_piped_agents(pid: i32) -> bool {
+    is_agents(pid) && has_pipe(pid)
+}
+
+/// Forget an ended instance whose `pid` a new process has.
+pub(super) fn forget(pid: i32) {
+    agents().remove(&pid);
+}
+
+/// The agents' browser instance on `profile` whose pipe is open, with the
+/// switch that names its profile.
 pub(crate) fn piped_agents(profile: &std::path::Path) -> Option<(i32, Vec<String>)> {
     let known = agents().clone();
     known

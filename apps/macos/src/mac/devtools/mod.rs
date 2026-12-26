@@ -33,8 +33,8 @@ mod drag;
 mod tests;
 
 pub(crate) use agents::{
-    any_agents, close_agents_window, end_agents, hold_agents, is_agents, mark_agents,
-    on_agents_activated, piped_agents, quit_agents, start_users_browser,
+    any_agents, close_agents_window, end_agents, hold_agents, is_agents, is_piped_agents,
+    mark_agents, on_agents_activated, piped_agents, quit_agents, start_users_browser,
 };
 pub(crate) use channel::{Channel, KeptPipe, channel, hand_over, has_pipe, resume};
 pub(crate) use drag::Drag;
