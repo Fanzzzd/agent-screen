@@ -93,7 +93,7 @@ impl<'a> Request<'a> {
             A::Scroll => self.scroll().await,
             A::Type => self.keyboard(ControlMethod::Type).await,
             A::Key => self.keyboard(ControlMethod::Key).await,
-            A::Wait => return Ok((Output::Content(self.wait().await?), None)),
+            A::Wait => return self.wait().await,
         }?;
         Feedback::Input {
             reply,
@@ -345,13 +345,31 @@ impl<'a> Request<'a> {
         }
     }
 
-    async fn wait(&self) -> Result<Vec<Value>, ControlError> {
+    async fn wait(&self) -> Result<Answer, ControlError> {
         let seconds = duration(self.p.duration, "wait", 30.0)?;
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(ControlError::cancelled()),
             () = tokio::time::sleep(Duration::from_secs_f64(seconds)) => {}
         }
-        Ok(vec![text(format!("Waited {seconds} s."))])
+        let waited = text(format!("Waited {seconds} s."));
+        if !self.p.screenshot.unwrap_or(true) {
+            return Ok((Output::Content(vec![waited]), None));
+        }
+        let shot = Feedback::Screenshot
+            .read(self.control, self.display(), self.cancel)
+            .await;
+        match shot {
+            Ok((Output::Content(mut content), pending)) => {
+                content.insert(0, waited);
+                Ok((Output::Content(content), pending))
+            }
+            Ok(answer) => Ok(answer),
+            Err(_) if self.cancel.is_cancelled() => Err(ControlError::cancelled()),
+            Err(e) => {
+                let note = text(format!("No screenshot: {}.", e.message));
+                Ok((Output::Content(vec![waited, note]), None))
+            }
+        }
     }
 }
