@@ -61,9 +61,9 @@ fn main() -> ExitCode {
                 "the stand-in for your front app, on your screen on purpose",
             );
             stop_test_app();
-            let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [GUARD_BUNDLE] }))?;
             let pointer = hid(&["where"])?;
             let front = probe(&["frontpid"])?;
+            let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [GUARD_BUNDLE] }))?;
             // The keys it posts are typed as keys, not into an input method.
             let source = agent_screen_tests::plain_keyboard();
             let mut pids = Vec::new();
