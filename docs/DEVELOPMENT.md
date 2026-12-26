@@ -203,7 +203,7 @@ pnpm check:bloat
 
 End-to-end scripts drive the real app. Each is one file in `tests/e2e/src/bin`, run with `cargo e2e NAME`. `tests/e2e/src/manifest.rs` lists them all: the areas each covers, its tier, how it drives the app, whether you must keep your hands off the Mac while it runs, and the most displays it makes. A unit test fails when a script has no entry there, or when its line below sits under another area than its first.
 
-Once its build is done, a script that needs your hands off the Mac shows a card at the top right of your screen. It starts when you click Start, or when its 60 s count ends because you are away: a click, a key or a scroll sets the count back to 60, and a locked screen holds it there. The other two buttons take the card away and bring it back in 10 minutes or an hour. `E2E_NOW=1` starts without asking: for a VM, or when you already said yes.
+Once its build is done, a script that needs your hands off the Mac shows a card at the top right of your screen. It starts when you click Start, or when its 60 s count ends because you are away: a click, a drag, a key or a scroll sets the count back to 60, and a locked screen holds it there. The other two buttons take the card away and bring it back in 10 minutes or an hour. Once started, the script runs again from its first line, so it checks your open apps and displays as they are then. `E2E_NOW=1` starts without asking: for a VM, or when you already said yes.
 
 ### Run the scripts that cover a change
 

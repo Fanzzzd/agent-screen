@@ -1,5 +1,7 @@
 use crate::runner::{FIRST_FAILURE, PASSES};
-use crate::{Control, card_of, command, env_is, json, locked, manifest, probe, sh, sleep_ms, tool};
+use crate::{
+    Control, card_of, command, env_is, json, locked, manifest, now_ms, probe, sh, sleep_ms, tool,
+};
 use agent_screen_model::i18n::{Lang, choose, parse};
 use anyhow::{Context, Result};
 use std::io::Read as _;
@@ -212,6 +214,19 @@ pub(crate) fn open_sign() -> bool {
     ));
     *self::sign() = Some(sign);
     true
+}
+
+/// When the user was asked to start this script, in ms: `run` and `suite`
+/// pass it to the process that acts.
+pub const ASKED_AT: &str = "E2E_ASKED_AT";
+
+/// Whether the user was asked within the last minute. A script that waited
+/// longer since, as for a display to close, asks again.
+pub(crate) fn asked() -> bool {
+    std::env::var(ASKED_AT)
+        .ok()
+        .and_then(|at| at.parse::<u128>().ok())
+        .is_some_and(|at| now_ms().abs_diff(at) < 60_000)
 }
 
 /// Ask on the user's screen to start `scripts`, which need their Mac for

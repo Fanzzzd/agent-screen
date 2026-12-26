@@ -1,9 +1,11 @@
 use crate::input::{
-    Outcome, RUNNING, YOU_ACTED, ask_to_start, counts_down, finish_sign, open_sign, script_name,
+    ASKED_AT, Outcome, RUNNING, YOU_ACTED, ask_to_start, asked, close_sign, counts_down,
+    finish_sign, open_sign, script_name,
 };
 use crate::screen::{finish_sighting, start_sighting};
 use crate::{
-    bundle_debug, instance, manifest, out, prebuild_tools, sign_step, start_test_app, stop_test_app,
+    bundle_debug, instance, manifest, now_ms, out, prebuild_tools, sign_step, start_test_app,
+    stop_test_app,
 };
 use anyhow::{Context, Result};
 use std::io::Write;
@@ -165,21 +167,26 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
     // the script's setup come first. A failed build fails the script when
     // it starts the app.
     open_sign();
-    if manifest::needs_app(&name)
-        && let Err(e) = bundle_debug()
-    {
-        e2e_eprintln!("bundle_debug failed, the app start will report it: {e:#}");
-    }
+    let built = manifest::needs_app(&name)
+        && bundle_debug()
+            .inspect_err(|e| {
+                e2e_eprintln!("bundle_debug failed, the app start will report it: {e:#}");
+            })
+            .is_ok();
     // The Swift helpers and fixture apps too: built on first use, they
     // compiled after the countdown and kept a hands-off user waiting.
     prebuild_tools();
     // Before the script starts the app or takes the e2e lock, so a snoozed
     // run keeps nothing from other runs.
-    if counts_down() && !ask_to_start(&[&name], None) {
-        e2e_println!(
-            "nothing ran: nobody could be asked to start; E2E_NOW=1 starts without asking"
-        );
-        return ExitCode::FAILURE;
+    if counts_down() && !asked() {
+        if !ask_to_start(&[&name], None) {
+            e2e_println!(
+                "nothing ran: nobody could be asked to start; E2E_NOW=1 starts without asking"
+            );
+            return ExitCode::FAILURE;
+        }
+        close_sign();
+        return start_over(built);
     }
     start_sighting();
     sign_step("preparing, you can keep working", "准备中，可以继续操作");
@@ -213,6 +220,28 @@ pub fn run(body: impl FnOnce() -> Result<()>) -> ExitCode {
         finish_sign(Outcome::Passed);
         ExitCode::SUCCESS
     }
+}
+
+/// Run this script again from its first line, now that the user was asked.
+/// The card can wait for hours, so what the script looked at before it (whose
+/// `TextEdit` is open, which displays there are) no longer holds.
+fn start_over(built: bool) -> ExitCode {
+    use std::os::unix::process::CommandExt;
+    let failed = match std::env::current_exe() {
+        Ok(exe) => {
+            let mut again = std::process::Command::new(exe);
+            again
+                .args(std::env::args_os().skip(1))
+                .env(ASKED_AT, now_ms().to_string());
+            if built {
+                again.env("AGENTSCREEN_E2E_PREBUILT", "1");
+            }
+            again.exec()
+        }
+        Err(e) => e,
+    };
+    e2e_eprintln!("can't start the script again: {failed}");
+    ExitCode::FAILURE
 }
 
 /// Require `AGENTSCREEN_INSTANCE` to be set before running `body`.

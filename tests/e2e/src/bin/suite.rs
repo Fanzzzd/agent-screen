@@ -28,8 +28,8 @@ use agent_screen_tests::manifest::{Area, SCRIPTS, Script, Tier};
 use agent_screen_tests::plan::{self, Options, Outcome, Row};
 use agent_screen_tests::select::{self, Selection, Wanted};
 use agent_screen_tests::{
-    ask_to_start, build_debug_bundle, close_sign, command, e2e_eprintln, e2e_println, field_app,
-    instance, out, prebuild_tools, root, sh, sleep_ms,
+    ASKED_AT, ask_to_start, build_debug_bundle, close_sign, command, e2e_eprintln, e2e_println,
+    field_app, instance, now_ms, out, prebuild_tools, root, sh, sleep_ms,
 };
 use anyhow::{Context, Result, bail};
 
@@ -516,7 +516,7 @@ fn run(
     cmd.current_dir(root()).envs(script.env.iter().copied());
     if script.hands_off {
         // The suite asked for all of them.
-        cmd.env("E2E_NOW", "1");
+        cmd.env(ASKED_AT, now_ms().to_string());
     }
     if while_you_work {
         cmd.env_remove("AGENTSCREEN_KEEP_CONNECT_POLICY");

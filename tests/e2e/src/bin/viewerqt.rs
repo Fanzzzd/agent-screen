@@ -360,25 +360,22 @@ fn cases(list: &List, app: &std::path::Path) -> Result<()> {
 
     check_pick_with_other_app_in_front(list)?;
 
-    // 4. The user clicks a result while the Viewer is in front. The last
+    // 4. The user clicks a result again, with their app still behind. The last
     // click took the display over; Let Continue hands it back.
     let_continue(&list.control, id)?;
     let opened = list.open()?;
-    if shows(
-        &label("the results with the Viewer in front"),
-        list,
-        &opened,
-    ) {
-        mark(list, "pick-with-viewer-in-front");
+    if shows(&label("the results after Let Continue"), list, &opened) {
+        mark(list, "pick-after-let-continue");
         list.click_item2(&opened)?;
         let got = wait_pick(list);
         check(
             &label(
-                "with the Viewer in front, a real click on a Qt result picks it, not the row under it",
+                "after Let Continue, a real click on a Qt result picks it, not the row under it",
             ),
             got["got"] == "item2" && is_fresh_pick(list),
             got["got"].to_string(),
         );
+        check_keeps_keyboard(&label("after Let Continue"));
     }
 
     e2e_println!(
@@ -412,15 +409,19 @@ fn check_pick_with_other_app_in_front(list: &List) -> Result<()> {
         got["got"] == "item2" && is_fresh_pick(list),
         got["got"].to_string(),
     );
+    check_keeps_keyboard(&label("a click in the Viewer"));
+    Ok(())
+}
+
+fn check_keeps_keyboard(when: &str) {
     // Long enough for a wrong give-back of the front to show.
     sleep_ms(1500);
     let app = frontmost("name");
     check(
-        &label("QtList keeps the keyboard after the click"),
+        &format!("{when}: QtList keeps the keyboard"),
         app == "QtList",
         &app,
     );
-    Ok(())
 }
 
 /// Whether the results are open and on the display, where the user sees
