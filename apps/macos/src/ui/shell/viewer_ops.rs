@@ -3,7 +3,7 @@ use crate::mac::native;
 use crate::mac::viewer_input;
 use crate::model::{DisplayId, Rect};
 use crate::phone::stream::PhoneSurface;
-use crate::ui::viewer::{HEADER, INSET, Viewer};
+use crate::ui::viewer::{HEADER, INSET, MIN_WIDTH, Viewer};
 use agent_screen_model::viewer_frame;
 use gpui::{App, Context};
 use objc2::rc::Retained;
@@ -205,9 +205,11 @@ impl Shell {
         let sidebar = self.sidebar_width(cx);
         self.remember_resting(&window);
         let last = self.viewer_kept.resting.map(bounds);
-        let kept = last
-            .filter(|_| same_shape)
-            .map(|card| (card.width + grown, card.height));
+        let kept = last.filter(|_| same_shape).map(|card| {
+            let min_width = MIN_WIDTH + sidebar;
+            let width = viewer_frame::width_with_sidebar_change(card, grown, min_width);
+            (width, card.height)
+        });
         let screens = self.viewer_screens();
         let card = viewer_frame::opening(last, grown, &screens, bounds(host), |room| {
             kept.unwrap_or_else(|| {

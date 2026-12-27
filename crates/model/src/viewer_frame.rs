@@ -133,12 +133,18 @@ pub fn opening(
     Rect::new(x, y, width, height).kept_inside(&visible)
 }
 
+/// How wide `card` is once its sidebar got `grown` wider, or narrower when
+/// negative, down to `min_width`.
+pub fn width_with_sidebar_change(card: Rect, grown: f64, min_width: f64) -> f64 {
+    (card.width + grown).max(min_width)
+}
+
 /// The card once the sidebar on its right got `grown` wider, or narrower
 /// when negative, down to `min_width`. The left edge stays, so the picture
 /// does too unless the screen has no room on the right.
 pub fn with_sidebar_change(card: Rect, visible: Rect, grown: f64, min_width: f64) -> Rect {
     Rect {
-        width: (card.width + grown).max(min_width),
+        width: width_with_sidebar_change(card, grown, min_width),
         ..card
     }
     .kept_inside(&visible)
@@ -421,6 +427,11 @@ mod tests {
         assert_eq!(folded, Rect::new(80., 0., 720., 600.));
         let gone = with_sidebar_change(card, area, -184., 720.);
         assert_eq!(gone, Rect::new(0., 42., 720., 516.));
+        // The display in the picture closed: the Viewer opens on the other.
+        let switched = opening(Some(card), -184., &[(area, area)], area, |_| {
+            (width_with_sidebar_change(card, -184., 720.), card.height)
+        });
+        assert_eq!(switched, Rect::new(0., 42., 720., 516.));
         let narrow = Rect::new(0., 0., 700., 600.);
         assert_eq!(
             with_sidebar_folded(narrow, narrow, 184., limits).width,
