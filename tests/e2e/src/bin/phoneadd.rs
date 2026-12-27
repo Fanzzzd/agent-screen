@@ -8,6 +8,8 @@
 //! - A phone the user adds from Add Device while the card waits still
 //!   attaches when they press Add & Allow.
 //! - A phone stays on offer while the card waits through background scans.
+//! - Another device at the address of the phone on the card voids the card.
+//! - Switching the connection ends the session on the old one.
 //! - USB and network routes with one hardware serial are one device.
 //! - Removing the phone ends the session, and its old handle stays dead
 //!   after the phone is added again.
@@ -48,9 +50,9 @@ fn main() -> ExitCode {
             ("ADB", &adb.to_string_lossy()),
             ("FAKE_ADB_DIR", &dir.to_string_lossy()),
         ])
-        .and_then(|()| test());
+        .and_then(|()| test(&dir));
         if let Ok(control) = Control::connect() {
-            for phone in [USB, OTHER] {
+            for phone in [USB, LAN, OTHER] {
                 show(&control, "add-device-drop", phone).ok();
             }
             control
@@ -74,13 +76,18 @@ fn plug(dir: &Path, id: &str, hardware: &str, model: &str) -> Result<()> {
     Ok(())
 }
 
-fn test() -> Result<()> {
+fn test(dir: &Path) -> Result<()> {
     let control = Control::connect()?;
+    for phone in ids(&control, "addedPhones")? {
+        show(&control, "add-device-drop", &phone)?;
+    }
     refusing_adds_nothing(&control)?;
     let handle = add_and_allow(&control)?;
     removing_ends_the_session(&control, handle)?;
     adding_while_the_card_waits(&control, handle)?;
-    answering_after_background_scans(&control)
+    answering_after_background_scans(&control)?;
+    replacing_the_phone_voids_the_card(&control, dir)?;
+    switching_ends_the_session(&control)
 }
 
 fn show(control: &Control, surface: &str, phone: &str) -> Result<Value> {
@@ -239,4 +246,51 @@ fn answering_after_background_scans(control: &Control) -> Result<()> {
         format!("{:?}", reply.error),
     );
     Ok(())
+}
+
+fn replacing_the_phone_voids_the_card(control: &Control, dir: &Path) -> Result<()> {
+    show(control, "add-device-drop", OTHER)?;
+    let reply = ask(control, "galaxy", true, || {
+        plug(dir, OTHER, "ANOTHERHW", "Galaxy_S25")?;
+        let voided = within_every(100, 10, || {
+            control
+                .call("debugCard", json!({}))
+                .is_ok_and(|card| card["buttons"]["phone-allow"].is_null())
+        });
+        check(
+            "another device at the address takes the card away",
+            voided,
+            OTHER,
+        );
+        Ok(())
+    })?;
+    let added = ids(control, "addedPhones")?;
+    check(
+        "the replacement is not added",
+        reply.result.is_none() && added == [USB],
+        format!("{:?}, added {added:?}", reply.error),
+    );
+    Ok(())
+}
+
+fn switching_ends_the_session(control: &Control) -> Result<()> {
+    show(control, "add-device-drop", USB)?;
+    let reply = ask(control, "pixel", true, || Ok(()))?;
+    let attached = reply
+        .result
+        .with_context(|| format!("Add & Allow failed: {:?}", reply.error))?;
+    let handle = attached["displayId"].as_u64().unwrap_or_default();
+    show(control, "add-device", USB)?;
+    show(control, "add-device-network", USB)?;
+    let found = within_every(200, 10, || {
+        ids(control, "foundPhones").is_ok_and(|found| found.iter().any(|id| id == LAN))
+    });
+    show(control, "add-device-add", LAN)?;
+    let added = ids(control, "addedPhones")?;
+    check(
+        "switching replaces the connection",
+        found && added == [LAN],
+        format!("{added:?}"),
+    );
+    old_handle_is_dead(control, handle, "switching ends the session on the old one")
 }

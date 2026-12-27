@@ -49,7 +49,7 @@ impl Core {
             return;
         }
         ids.rotate_left(1);
-        let Some(p) = self.catalog.found.get(&ids[0]) else {
+        let Some(p) = self.catalog.found.get(&ids[0].id) else {
             return;
         };
         req.phone_id.clone_from(&p.id);

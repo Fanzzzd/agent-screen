@@ -78,9 +78,8 @@ pub(super) async fn resolve(
             params.reason.clone(),
             cx,
         );
-        c.catalog
-            .lookups
-            .insert(req, candidates.iter().map(|p| p.id.clone()).collect());
+        let asked = candidates.iter().map(|p| c.catalog.asked(&p.id)).collect();
+        c.catalog.lookups.insert(req, asked);
         (req, rx)
     });
     let timeout = cx

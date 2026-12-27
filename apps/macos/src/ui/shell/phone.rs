@@ -90,8 +90,11 @@ impl Shell {
             "peekPhoneTiles": phone_tiles,
             "deviceCardShown": self.device_card_shown,
             "addedPhones": catalog.added().map(|(id, _)| id).collect::<Vec<_>>(),
-            "foundPhones": catalog.found.keys().collect::<Vec<_>>(),
         });
+        // Phones the user hasn't added stay out of the user's own instances.
+        if agent_screen_mcp::endpoint::instance().as_deref() == Some("e2e") {
+            out["foundPhones"] = serde_json::json!(catalog.found.keys().collect::<Vec<_>>());
+        }
         if let (Some(dst), Some(src)) = (out.as_object_mut(), phone_debug.as_object()) {
             for (k, v) in src {
                 dst.insert(k.clone(), v.clone());

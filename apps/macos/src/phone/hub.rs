@@ -124,12 +124,8 @@ pub(crate) fn discover(scan: Scan) -> Discovery {
     all.extend(synthetic::discover());
     let hardware = all
         .iter()
-        .filter(|p| {
-            matches!(p.route, PhoneRoute::Adb | PhoneRoute::AdbEndpoint)
-                && p.available
-                && p.is_physical
-        })
-        .filter_map(|p| android::hardware_serial(&p.serial).map(|sn| (p.id.clone(), sn)))
+        .filter(|p| matches!(p.route, PhoneRoute::Adb | PhoneRoute::AdbEndpoint) && p.available)
+        .filter_map(|p| android::identity(&p.serial).map(|sn| (p.id.clone(), sn)))
         .collect();
     Discovery {
         devices: all,

@@ -26,25 +26,43 @@ pub(crate) use devices::discover;
 pub(crate) use devices::probe_size;
 pub(crate) use driver::AndroidDriver;
 
-pub(super) fn hardware_serial(transport: &str) -> Option<String> {
+/// What tells the device behind `transport` from another one that later
+/// answers there. Emulators share serials and reuse ports, so theirs is the
+/// name of the virtual device.
+pub(super) fn identity(transport: &str) -> Option<String> {
+    if transport.starts_with("emulator-") {
+        return property(transport, "ro.boot.qemu.avd_name")
+            .or_else(|| property(transport, "ro.kernel.qemu.avd_name"))
+            .map(|name| format!("avd:{name}"));
+    }
+    hardware_serial(transport)
+}
+
+fn property(transport: &str, name: &str) -> Option<String> {
     let bytes = adb_exec::run_adb_checked(
         transport,
-        &["shell", "getprop", "ro.serialno"],
+        &["shell", "getprop", name],
         Duration::from_secs(2),
     )
     .ok()?;
     let value = std::str::from_utf8(&bytes).ok()?.trim();
-    (value.len() >= 4
+    (!value.is_empty()
         && value.len() <= 128
-        && !matches!(
-            value.to_ascii_lowercase().as_str(),
-            "unknown" | "none" | "null" | "0123456789abcdef" | "1234567890"
-        )
-        && !value.bytes().all(|b| b == b'0')
         && value
             .bytes()
             .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
     .then(|| value.to_owned())
+}
+
+fn hardware_serial(transport: &str) -> Option<String> {
+    let value = property(transport, "ro.serialno")?;
+    (value.len() >= 4
+        && !matches!(
+            value.to_ascii_lowercase().as_str(),
+            "unknown" | "none" | "null" | "0123456789abcdef" | "1234567890"
+        )
+        && !value.bytes().all(|b| b == b'0'))
+    .then_some(value)
 }
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(12);

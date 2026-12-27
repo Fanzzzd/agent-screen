@@ -545,7 +545,8 @@ impl Shell {
             "add-device-network" => self.toggle_network(cx),
             "add-device-add" => {
                 let id = self.debug_phone.take().ok_or("phoneId required")?;
-                self.change_phone(&id, None, cx);
+                let old = self.core.read(cx).catalog.active_for(&id).cloned();
+                self.change_phone(&id, old.as_deref(), cx);
             }
             "add-device-drop" => {
                 let id = self.debug_phone.take().ok_or("phoneId required")?;

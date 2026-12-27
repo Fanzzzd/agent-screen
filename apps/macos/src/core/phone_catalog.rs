@@ -27,13 +27,20 @@ impl Record for Added {
     }
 }
 
+/// A phone a request offers, and the device that answered there when the
+/// agent asked.
+pub(crate) struct Asked {
+    pub(crate) id: PhoneId,
+    identity: Option<String>,
+}
+
 #[derive(Default)]
 pub(crate) struct Catalog {
     added: Added,
     pub(crate) found: BTreeMap<PhoneId, PhoneInfo>,
     hardware: BTreeMap<PhoneId, String>,
     mirror: Option<(PhoneId, PhoneId)>,
-    pub(crate) lookups: BTreeMap<u64, Vec<PhoneId>>,
+    pub(crate) lookups: BTreeMap<u64, Vec<Asked>>,
     pub(crate) network: bool,
     pub(crate) generation: u64,
     pub(crate) save_failed: bool,
@@ -237,6 +244,26 @@ impl Catalog {
         revoked
     }
 
+    pub(crate) fn asked(&self, id: &str) -> Asked {
+        Asked {
+            id: id.to_owned(),
+            identity: self.hardware.get(id).cloned(),
+        }
+    }
+
+    /// Requests that offer a phone whose address another device now answers.
+    fn replaced(&self) -> Vec<u64> {
+        let other = |asked: &Asked| {
+            let now = self.hardware.get(&asked.id);
+            now.is_some() && asked.identity.is_some() && now != asked.identity.as_ref()
+        };
+        self.lookups
+            .iter()
+            .filter(|(_, asked)| asked.iter().any(other))
+            .map(|(req, _)| *req)
+            .collect()
+    }
+
     pub(crate) fn can_select(&self, info: &PhoneInfo) -> bool {
         !requires_serial(info) || (info.available && self.hardware.contains_key(&info.id))
     }
@@ -266,9 +293,9 @@ impl Catalog {
 }
 
 fn requires_serial(info: &PhoneInfo) -> bool {
-    info.is_physical
-        && matches!(info.route, PhoneRoute::Adb | PhoneRoute::AdbEndpoint)
-        && (info.serial.contains(':')
+    matches!(info.route, PhoneRoute::Adb | PhoneRoute::AdbEndpoint)
+        && (!info.is_physical
+            || info.serial.contains(':')
             || info.serial.contains("_adb-tls-")
             || info.route == PhoneRoute::AdbEndpoint)
 }
@@ -287,7 +314,7 @@ impl Core {
                         .catalog
                         .lookups
                         .get(&req.id)
-                        .is_some_and(|ids| ids.iter().any(|candidate| candidate == id))
+                        .is_some_and(|asked| asked.iter().any(|a| a.id == id))
             })
             .map(|req| req.id)
             .collect();
@@ -389,6 +416,9 @@ impl Core {
         if before != self.catalog.added {
             self.catalog.save();
         }
+        for req in self.catalog.replaced() {
+            self.cancel_phone_access(req, cx);
+        }
         gone.extend(self.sync_selected(misses, cx));
         gone
     }
@@ -470,10 +500,45 @@ mod tests {
     fn scans_keep_looking_for_a_requested_phone_until_it_is_answered() {
         let mut catalog = Catalog::default();
         assert!(!catalog.scan(false, false).local);
-        catalog.lookups.insert(7, vec![android_id("usb")]);
+        let asked = catalog.asked("android:usb");
+        catalog.lookups.insert(7, vec![asked]);
         assert!(catalog.scan(false, false).local);
         catalog.lookups.remove(&7);
         assert!(!catalog.scan(false, false).local);
+    }
+
+    #[test]
+    fn another_device_at_the_address_voids_a_waiting_request() {
+        let mut catalog = Catalog::default();
+        catalog.update(scan(&[("usb", "first"), ("other", "kept")]));
+        for (req, id) in [(1, "android:usb"), (2, "android:other")] {
+            let asked = catalog.asked(id);
+            catalog.lookups.insert(req, vec![asked]);
+        }
+        catalog.update(scan(&[("other", "kept")]));
+        assert!(catalog.replaced().is_empty());
+        catalog.update(scan(&[("usb", "second"), ("other", "kept")]));
+        assert_eq!(catalog.replaced(), [1]);
+    }
+
+    #[test]
+    fn another_emulator_on_a_reused_port_gets_no_access() {
+        let emulator = |avd: &str| {
+            let mut found = scan(&[("emulator-5554", avd)]);
+            found.devices[0].is_physical = false;
+            found
+        };
+        let id = android_id("emulator-5554");
+        let mut catalog = Catalog::default();
+        catalog.update(emulator(""));
+        assert!(!catalog.select(&id));
+        catalog.update(emulator("avd:Pixel_9"));
+        assert!(catalog.select(&id));
+        assert!(catalog.update(emulator("avd:Pixel_9")).is_empty());
+        assert_eq!(
+            catalog.update(emulator("avd:Tablet")),
+            std::slice::from_ref(&id)
+        );
     }
 
     #[test]
