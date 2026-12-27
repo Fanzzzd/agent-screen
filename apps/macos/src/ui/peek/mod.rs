@@ -9,7 +9,7 @@ mod tile;
 mod tests;
 
 pub(crate) use add::Remind;
-pub(crate) use tile::{Slide, thumb_height, waiting};
+pub(crate) use tile::{Slide, close_label, thumb_height, waiting};
 
 use add::add_tiles;
 use phone_tile::phone_tile;

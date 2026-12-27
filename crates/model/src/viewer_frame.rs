@@ -133,15 +133,56 @@ pub fn opening(
     Rect::new(x, y, width, height).kept_inside(&visible)
 }
 
+/// How wide `card` is once its sidebar got `grown` wider, or narrower when
+/// negative, down to `min_width`.
+pub fn width_with_sidebar_change(card: Rect, grown: f64, min_width: f64) -> f64 {
+    (card.width + grown).max(min_width)
+}
+
 /// The card once the sidebar on its right got `grown` wider, or narrower
-/// when negative. The left edge stays, so the picture does too unless the
-/// screen has no room on the right.
-pub fn with_sidebar_change(card: Rect, visible: Rect, grown: f64) -> Rect {
+/// when negative, down to `min_width`. The left edge stays, so the picture
+/// does too unless the screen has no room on the right.
+pub fn with_sidebar_change(card: Rect, visible: Rect, grown: f64, min_width: f64) -> Rect {
     Rect {
-        width: card.width + grown,
+        width: width_with_sidebar_change(card, grown, min_width),
         ..card
     }
     .kept_inside(&visible)
+}
+
+/// The card once the user folds the `sidebar`-wide sidebar away: the picture
+/// grows into its room as far as the screen's height allows, and the card
+/// gets no narrower than `limits`, the card's without a sidebar. The top right
+/// corner stays, and with it the button the user pressed.
+pub fn with_sidebar_folded(card: Rect, visible: Rect, sidebar: f64, limits: ResizeLimits) -> Rect {
+    let room = (visible.height - card.height).max(0.);
+    let taller = (sidebar / limits.aspect).min(room).floor();
+    let width = (card.width - sidebar + taller * limits.aspect)
+        .round()
+        .max(limits.minimum.0);
+    from_top_right(card, width, card.height + taller).kept_inside(&visible)
+}
+
+/// The card once the sidebar is back: the picture gives up its room, down to
+/// `limits` (the card's without a sidebar), and the card widens for the rest.
+pub fn with_sidebar_unfolded(
+    card: Rect,
+    visible: Rect,
+    sidebar: f64,
+    limits: ResizeLimits,
+) -> Rect {
+    let (min_width, min_height) = limits.minimum;
+    let shorter = (sidebar / limits.aspect)
+        .min((card.width - min_width) / limits.aspect)
+        .min(card.height - min_height)
+        .max(0.)
+        .floor();
+    let width = (card.width - shorter * limits.aspect + sidebar).round();
+    from_top_right(card, width, card.height - shorter).kept_inside(&visible)
+}
+
+fn from_top_right(card: Rect, width: f64, height: f64) -> Rect {
+    Rect::new(card.max_x() - width, card.max_y() - height, width, height)
 }
 
 /// The smallest correction to the card (without its shadow) that fits
@@ -321,17 +362,80 @@ mod tests {
     fn the_sidebar_comes_and_goes_right_of_a_picture_that_stays() {
         let card = Rect::new(100., 100., 816., 560.);
         let wide = Rect::new(100., 100., 1000., 560.);
-        assert_eq!(with_sidebar_change(card, MAIN, 184.), wide);
-        assert_eq!(with_sidebar_change(wide, MAIN, -184.), card);
+        assert_eq!(
+            with_sidebar_change(card, MAIN, 184., LIMITS.minimum.0),
+            wide
+        );
+        assert_eq!(
+            with_sidebar_change(wide, MAIN, -184., LIMITS.minimum.0),
+            card
+        );
         let at_right = card.offset(364., 0.);
         assert_eq!(
-            with_sidebar_change(at_right, MAIN, 184.),
+            with_sidebar_change(at_right, MAIN, 184., LIMITS.minimum.0),
             wide.offset(180., 0.)
         );
         let small = Rect::new(0., 0., 900., 700.);
         assert_eq!(
-            with_sidebar_change(card, small, 184.),
+            with_sidebar_change(card, small, 184., LIMITS.minimum.0),
             Rect::new(0., 100., 900., 560.)
+        );
+    }
+
+    #[test]
+    fn folding_the_sidebar_grows_the_picture_from_the_top_right_corner() {
+        let area = Rect::new(0., 0., 2000., 1200.);
+        let card = Rect::new(500., 300., 1000., 560.);
+        let folded = with_sidebar_folded(card, area, 184., LIMITS);
+        assert_eq!(folded, Rect::new(500., 185., 1000., 675.));
+        assert_eq!(
+            (folded.max_x(), folded.max_y()),
+            (card.max_x(), card.max_y())
+        );
+        assert_eq!(
+            with_sidebar_unfolded(folded, area, 184., LIMITS),
+            Rect::new(500., 300., 1000., 560.)
+        );
+        // No taller than the screen: the card narrows for the rest.
+        let low = Rect::new(0., 0., 2000., 910.);
+        assert_eq!(
+            with_sidebar_folded(Rect::new(500., 0., 1000., 860.), low, 184., LIMITS),
+            Rect::new(604., 0., 896., 910.)
+        );
+    }
+
+    #[test]
+    fn unfolding_the_sidebar_never_squeezes_the_picture_past_its_limits() {
+        let area = Rect::new(0., 0., 2000., 1200.);
+        let card = Rect::new(500., 300., LIMITS.minimum.0, 500.);
+        assert_eq!(
+            with_sidebar_unfolded(card, area, 184., LIMITS),
+            Rect::new(316., 300., LIMITS.minimum.0 + 184., 500.)
+        );
+    }
+
+    #[test]
+    fn losing_the_sidebar_never_makes_the_card_narrower_than_its_minimum() {
+        // A tall display on a small screen.
+        let area = Rect::new(0., 0., 800., 600.);
+        let card = Rect::new(0., 42., 800., 516.);
+        let limits = ResizeLimits {
+            minimum: (720., 360.),
+            aspect: 0.4,
+        };
+        let folded = with_sidebar_folded(card, area, 184., limits);
+        assert_eq!(folded, Rect::new(80., 0., 720., 600.));
+        let gone = with_sidebar_change(card, area, -184., 720.);
+        assert_eq!(gone, Rect::new(0., 42., 720., 516.));
+        // The display in the picture closed: the Viewer opens on the other.
+        let switched = opening(Some(card), -184., &[(area, area)], area, |_| {
+            (width_with_sidebar_change(card, -184., 720.), card.height)
+        });
+        assert_eq!(switched, Rect::new(0., 42., 720., 516.));
+        let narrow = Rect::new(0., 0., 700., 600.);
+        assert_eq!(
+            with_sidebar_folded(narrow, narrow, 184., limits).width,
+            700.
         );
     }
 

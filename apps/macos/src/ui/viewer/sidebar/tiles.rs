@@ -15,7 +15,7 @@ use gpui::{
 const THUMB: f32 = WIDTH - 3. * INSET;
 const HEIGHT: f32 = THUMB * 10. / 16.;
 const CORNER: f32 = 8.;
-const PAD: f32 = 7.;
+pub(super) const PAD: f32 = 7.;
 
 fn tile(
     id: DisplayId,
@@ -24,6 +24,7 @@ fn tile(
     theme: &Theme,
     picture: impl IntoElement,
     status: &Status,
+    close: impl Fn(&mut App) + 'static,
 ) -> gpui::Stateful<gpui::Div> {
     let hint = format!("{title}\n{}", status.long);
     let group = format!("viewer-display-{id}");
@@ -72,7 +73,12 @@ fn tile(
                 .bg(theme.card.blend(theme.sidebar))
                 .child(picture)
                 .child(kit::corner_mask(CORNER, bg))
-                .child(outline),
+                .child(outline)
+                .child(kit::corner_close(
+                    format!("viewer-close-{id}"),
+                    peek::close_label(&title),
+                    close,
+                )),
         )
         .child(
             div()
@@ -158,9 +164,12 @@ impl Viewer {
                     CORNER,
                     |d| d,
                 );
-                let shell = self.shell.clone();
+                let (shell, dismiss) = (self.shell.clone(), self.shell.clone());
+                let close = move |cx: &mut App| {
+                    tell(&dismiss, cx, move |shell, cx| shell.dismiss(other, cx));
+                };
                 Some(
-                    tile(other, label, other == shown, theme, picture, &status)
+                    tile(other, label, other == shown, theme, picture, &status, close)
                         .on_click(move |_, _, cx| {
                             tell(&shell, cx, move |shell, cx| shell.select(other, cx));
                         })

@@ -19,13 +19,25 @@ pub(super) fn debug_viewer_resize(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Val
 }
 
 pub(super) fn debug_viewer_pick(p: &Args<'_>, cx: &mut AsyncApp) -> Result<Value, ControlError> {
-    let id = crate::control::server::cast::display_id(p.require_int("displayId")?);
+    use crate::ui::shell::Pick;
+    use crate::ui::viewer::HeaderButton;
+    let tile = || {
+        p.require_int("displayId")
+            .map(crate::control::server::cast::display_id)
+    };
+    let pick = match p.string("control").as_deref() {
+        None => Pick::Tile(tile()?),
+        Some("tileClose") => Pick::TileClose(tile()?),
+        Some("close") => Pick::Header(HeaderButton::Close),
+        Some("sidebar") => Pick::Header(HeaderButton::Sidebar),
+        Some(other) => return Err(ControlError::failed(format!("no Viewer control {other}"))),
+    };
     cx.update(|cx| {
         crate::ui::shell::current()
             .and_then(|shell| shell.upgrade())
             .ok_or_else(|| "no shell".to_string())?
             .read(cx)
-            .debug_viewer_pick(id, cx)
+            .debug_viewer_pick(pick, cx)
     })
     .map(|()| json!({ "posted": true }))
     .map_err(ControlError::failed)
@@ -73,14 +85,6 @@ pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Val
     };
     let give = menu_button(crate::ui::viewer::WindowMenu::Give);
     let take_back = menu_button(crate::ui::viewer::WindowMenu::TakeBack);
-    let let_continue = crate::ui::viewer::let_continue_button().map(|b| {
-        [
-            f64::from(b.origin.x),
-            f64::from(b.origin.y),
-            f64::from(b.size.width),
-            f64::from(b.size.height),
-        ]
-    });
     // The Give menu: its rows, which match the search, the selection.
     let (give_menu, sidebar) = cx.update(|cx| {
         crate::ui::shell::current()
@@ -93,6 +97,23 @@ pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Val
             })
             .unzip()
     });
+    let sidebar = sidebar.flatten();
+    let close = crate::ui::viewer::HeaderButton::Close
+        .bounds()
+        .filter(|_| {
+            sidebar
+                .as_ref()
+                .is_some_and(|s| s["displays"].as_array().is_some_and(Vec::is_empty))
+        })
+        .map(|b| [b.origin.x, b.origin.y, b.size.width, b.size.height].map(f64::from));
+    let let_continue = crate::ui::viewer::let_continue_button().map(|b| {
+        [
+            f64::from(b.origin.x),
+            f64::from(b.origin.y),
+            f64::from(b.size.width),
+            f64::from(b.size.height),
+        ]
+    });
     let (portal_active, portal_display, portal_mode, portal_surrogate) =
         crate::mac::viewer_input::portal::debug_state();
     Ok(json!({
@@ -102,7 +123,7 @@ pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Val
         "takeover": state.map(|(takeover, _)| takeover),
         "ended": state.and_then(|(_, ended)| ended),
         "giveMenu": give_menu,
-        "sidebar": sidebar.flatten(),
+        "sidebar": sidebar,
         "portalActive": portal_active,
         "portalDisplay": portal_display,
         "portalMode": portal_mode,
@@ -110,6 +131,8 @@ pub(super) fn debug_viewer(core: &Entity<Core>, cx: &mut AsyncApp) -> Result<Val
         // The header's Let the agent continue button, likewise, while a
         // waiting line shows.
         "letContinue": let_continue,
+        // Close, while no tile in the sidebar offers it.
+        "close": close,
         "key": key,
         // The input method's marked text in the Viewer, and the
         // target's caret, where it shows, in points from the
