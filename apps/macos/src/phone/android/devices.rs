@@ -139,6 +139,25 @@ fn parse_adb_devices(text: &str) -> Vec<AdbDevice> {
     devices
 }
 
+/// The devices `adb` can tell apart. It takes commands by serial, and some
+/// makers ship every device with the same one.
+fn distinct(devices: Vec<AdbDevice>) -> Vec<AdbDevice> {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for dev in &devices {
+        *seen.entry(dev.serial.clone()).or_default() += 1;
+    }
+    for (serial, count) in seen.iter().filter(|(_, count)| **count > 1) {
+        warn_throttle().warn(
+            &format!("adb-same-serial:{serial}"),
+            &format!("android: {count} devices share the serial {serial}; none is offered"),
+        );
+    }
+    devices
+        .into_iter()
+        .filter(|dev| seen[&dev.serial] == 1)
+        .collect()
+}
+
 fn status_note_for_state(state: &AdbDeviceState) -> Option<String> {
     match state {
         AdbDeviceState::Device => None,
@@ -216,7 +235,7 @@ pub(crate) fn discover(
         warn_throttle().clear("adb-discover-header");
     }
     let mut phones = Vec::new();
-    for dev in parse_adb_devices(&text) {
+    for dev in distinct(parse_adb_devices(&text)) {
         if !scan.android(&android_id(&dev.serial)) {
             continue;
         }
@@ -369,6 +388,20 @@ adb server version (40) doesn't match this client (41); killing...
                 },
             ]
         );
+    }
+
+    #[test]
+    fn devices_with_one_serial_are_not_offered() {
+        let listed = parse_adb_devices(
+            "List of devices attached
+0123456789ABCDEF device usb:1-1 model:First transport_id:1
+SER2 device usb:1-2 model:Other transport_id:2
+0123456789ABCDEF device usb:1-3 model:Second transport_id:3
+",
+        );
+        assert_eq!(listed.len(), 3);
+        let serials: Vec<_> = distinct(listed).into_iter().map(|d| d.serial).collect();
+        assert_eq!(serials, ["SER2"]);
     }
 
     #[test]

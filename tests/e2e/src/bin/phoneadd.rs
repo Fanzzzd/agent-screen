@@ -352,7 +352,7 @@ fn a_device_swapped_during_a_scan_is_not_offered(control: &Control, dir: &Path) 
     let refused = asked.reply()?.error.map(|e| e.message);
     check(
         "a device swapped during the scan brings no card",
-        !card && !dir.join("swap/emulator-5554").exists(),
+        !card && refused.is_some() && !dir.join("swap/emulator-5554").exists(),
         format!("card {card}, {refused:?}"),
     );
     let reply = ask(control, "tablet", true, || Ok(()))?;
