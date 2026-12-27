@@ -283,6 +283,17 @@ fn replacing_the_phone_voids_the_card(control: &Control, dir: &Path) -> Result<(
         reply.result.is_none() && added.is_empty(),
         format!("{:?}, added {added:?}", reply.error),
     );
+    plug(dir, OTHER, "", "Galaxy_S25")?;
+    let reply = ask(control, "galaxy", true, || {
+        plug(dir, OTHER, "THIRDHW", "Galaxy_S25")
+    })?;
+    check(
+        "a device that differs from an unread one gets no session",
+        reply.result.is_none(),
+        format!("{:?}", reply.error),
+    );
+    show(control, "add-device-drop", OTHER)?;
+    show(control, "add-device-close", OTHER)?;
     Ok(())
 }
 

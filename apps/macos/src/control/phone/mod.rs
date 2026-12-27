@@ -257,8 +257,17 @@ async fn await_phone_approval(
 }
 
 struct Attachment {
+    /// The phone as the latest scan found it, which can be at another
+    /// address than when the agent asked.
+    info: PhoneInfo,
     handle: DisplayId,
     attempt: AttachAttempt,
+}
+
+/// Whether an agent can start on `info` now. A USB iPhone gets ready during
+/// the first screenshot.
+fn ready(info: &PhoneInfo, absent: bool) -> bool {
+    info.available || (phone::caps(info).prepares_on_capture && !absent)
 }
 
 async fn attach_phone(
@@ -271,7 +280,9 @@ async fn attach_phone(
     cx: &mut AsyncApp,
 ) -> Result<Attachment, ControlError> {
     let caller_key = &owner.session_key;
-    let generation = core.read_with(cx, |c, _| c.catalog.generation);
+    let (generation, asked) = core.read_with(cx, |c, _| {
+        (c.catalog.generation, c.catalog.asked(&target.id))
+    });
     loop {
         let (already_mine, kept, held_by_other) = core.read_with(cx, |c, _| {
             let current = c.phones.get(&target.id);
@@ -329,7 +340,10 @@ async fn attach_phone(
             }
             if user_approved
                 && !(c.catalog.recognized(&target.id)
-                    && c.phones.get(&target.id).is_some_and(|p| p.info.available))
+                    && c.catalog.still(&asked)
+                    && c.phones
+                        .get(&target.id)
+                        .is_some_and(|p| ready(&p.info, c.phones.is_absent(&target.id))))
             {
                 return Ok(Err(format!(
                     "{} is not answering. Request access again.",
@@ -353,7 +367,9 @@ async fn attach_phone(
                     .set_intent(&target.id, params.purpose.clone(), params.expect_secs);
             }
             cx.notify();
+            let info = c.phones.get(&target.id).map(|p| p.info.clone());
             Ok(r.map(|attempt| Attachment {
+                info: info.unwrap_or_else(|| target.clone()),
                 handle: c.phones.handle(&target.id),
                 attempt,
             }))
@@ -434,10 +450,10 @@ pub(super) async fn use_phone(
         connection,
     };
     let (target, approved) = lookup::resolve(core, &owner, &params, cx).await?;
-    if !target.available
-        && (!phone::caps(&target).prepares_on_capture
-            || core.read_with(cx, |c, _| c.phones.is_absent(&target.id)))
-    {
+    if !ready(
+        &target,
+        core.read_with(cx, |c, _| c.phones.is_absent(&target.id)),
+    ) {
         return Err(ControlError::failed(
             target
                 .status_note
@@ -447,6 +463,7 @@ pub(super) async fn use_phone(
     }
 
     let attachment = attach_phone(core, connection, &target, &owner, &params, approved, cx).await?;
+    let target = attachment.info.clone();
 
     let shot = first_shot::capture(core, &target, attachment.attempt, cx).await;
     // Re-verify the phone is still on the exact same attachment generation

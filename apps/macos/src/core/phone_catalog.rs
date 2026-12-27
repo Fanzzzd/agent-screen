@@ -29,9 +29,17 @@ impl Record for Added {
 
 /// A phone a request offers, and the device that answered there when the
 /// agent asked.
+#[derive(Clone)]
 pub(crate) struct Asked {
     pub(crate) id: PhoneId,
     identity: Option<String>,
+}
+
+impl Asked {
+    /// Android reports the serial it uses on USB as its hardware serial.
+    fn plugged_in_as(&self, hardware: &str) -> bool {
+        self.id.strip_prefix("android:") == hardware.strip_prefix("hardware:")
+    }
 }
 
 #[derive(Default)]
@@ -262,7 +270,11 @@ impl Catalog {
 
     /// Whether the device the agent asked for still answers at its address.
     pub(crate) fn still(&self, asked: &Asked) -> bool {
-        asked.identity.is_none() || self.hardware.get(&asked.id) == asked.identity.as_ref()
+        let now = self.hardware.get(&asked.id);
+        match &asked.identity {
+            Some(identity) => now == Some(identity),
+            None => now.is_none_or(|key| asked.plugged_in_as(key)),
+        }
     }
 
     /// Whether the latest scan recognized the added phone `id`, or it has
@@ -274,10 +286,7 @@ impl Catalog {
 
     /// Requests that offer a phone whose address another device now answers.
     fn replaced(&self) -> Vec<u64> {
-        let other = |asked: &Asked| {
-            let now = self.hardware.get(&asked.id);
-            now.is_some() && asked.identity.is_some() && now != asked.identity.as_ref()
-        };
+        let other = |asked: &Asked| self.hardware.contains_key(&asked.id) && !self.still(asked);
         self.lookups
             .iter()
             .filter(|(_, asked)| asked.iter().any(other))
@@ -543,6 +552,22 @@ mod tests {
         assert!(catalog.select("android:usb") && catalog.recognized("android:usb"));
         catalog.update(scan(&[("usb", "")]));
         assert!(!catalog.recognized("android:usb"));
+    }
+
+    #[test]
+    fn a_phone_read_only_after_the_request_must_match_its_usb_serial() {
+        for unread in [scan(&[("usb", "")]), scan(&[])] {
+            let mut catalog = Catalog::default();
+            catalog.update(unread);
+            let asked = catalog.asked("android:usb");
+            catalog.lookups.insert(1, vec![asked.clone()]);
+            assert!(catalog.still(&asked) && catalog.replaced().is_empty());
+            catalog.update(scan(&[("usb", "usb")]));
+            assert!(catalog.still(&asked) && catalog.replaced().is_empty());
+            catalog.update(scan(&[("usb", "second")]));
+            assert!(!catalog.still(&asked));
+            assert_eq!(catalog.replaced(), [1]);
+        }
     }
 
     #[test]

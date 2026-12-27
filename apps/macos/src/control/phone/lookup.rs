@@ -80,7 +80,7 @@ pub(super) async fn resolve(
         };
         return Err(with_phones(ControlError::not_found(error), &phones));
     };
-    let (req, rx) = core.update(cx, |c, cx| {
+    let (req, rx, offered) = core.update(cx, |c, cx| {
         let (req, rx) = c.enqueue_phone_access(
             first.id.clone(),
             first.name.clone(),
@@ -92,9 +92,9 @@ pub(super) async fn resolve(
             params.reason.clone(),
             cx,
         );
-        let asked = candidates.iter().map(|p| c.catalog.asked(&p.id)).collect();
-        c.catalog.lookups.insert(req, asked);
-        (req, rx)
+        let asked: Vec<_> = candidates.iter().map(|p| c.catalog.asked(&p.id)).collect();
+        c.catalog.lookups.insert(req, asked.clone());
+        (req, rx, asked)
     });
     let timeout = cx
         .background_executor()
@@ -110,6 +110,9 @@ pub(super) async fn resolve(
         .and_then(|id| {
             core.read_with(cx, |c, _| {
                 let phone = c.phones.get(&id)?;
+                if offered.iter().any(|a| a.id == id && !c.catalog.still(a)) {
+                    return None;
+                }
                 // Another session can take the phone while this card waits.
                 // The usual access rules then decide, naming that session.
                 Some((phone.info.clone(), !phone.is_live()))
