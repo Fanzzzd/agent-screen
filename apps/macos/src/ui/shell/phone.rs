@@ -246,11 +246,12 @@ impl Shell {
     }
 
     pub(crate) fn refresh_phones(&mut self, cx: &mut Context<Self>) {
-        if !self.device_card_wanted && !self.core.read(cx).catalog.tracking() {
+        let scan = self.phone_scan(cx);
+        let catalog = &self.core.read(cx).catalog;
+        if !scan.local && !catalog.tracking() {
             return;
         }
-        let generation = self.core.read(cx).catalog.generation;
-        let scan = self.phone_scan(cx);
+        let generation = catalog.generation;
         if self.phone_discovering {
             self.phone_refresh_pending = true;
             return;

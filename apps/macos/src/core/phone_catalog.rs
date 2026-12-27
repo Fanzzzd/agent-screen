@@ -200,6 +200,12 @@ impl Catalog {
                     "Cannot confirm Android identity. Enable USB debugging and reconnect."
                         .to_owned()
                 });
+                // Another device may answer at an added address.
+                if let Some(choice) = self.added.0.get(&p.id) {
+                    p.name.clone_from(&choice.name);
+                    p.os_version = None;
+                    p.screen_size = (0, 0);
+                }
             }
         }
         for (id, serial) in scan.hardware {
@@ -505,6 +511,22 @@ mod tests {
         assert!(catalog.scan(false, false).local);
         catalog.lookups.remove(&7);
         assert!(!catalog.scan(false, false).local);
+    }
+
+    #[test]
+    fn an_unidentified_device_at_an_added_address_stays_unnamed() {
+        let addr = "192.168.0.2:5555";
+        let id = android_id(addr);
+        let mut catalog = Catalog::default();
+        catalog.update(scan(&[(addr, "first")]));
+        assert!(catalog.select(&id));
+        let mut other = scan(&[(addr, "")]);
+        other.devices[0].name = "Private Tablet".into();
+        other.devices[0].os_version = Some("Android 99".into());
+        assert!(catalog.update(other).is_empty());
+        let shown = &catalog.found[&id];
+        assert_eq!((shown.name.as_str(), shown.available), ("Pixel 9", false));
+        assert_eq!(shown.os_version, None);
     }
 
     #[test]

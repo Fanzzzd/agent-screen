@@ -249,7 +249,10 @@ fn answering_after_background_scans(control: &Control) -> Result<()> {
 }
 
 fn replacing_the_phone_voids_the_card(control: &Control, dir: &Path) -> Result<()> {
-    show(control, "add-device-drop", OTHER)?;
+    for phone in [OTHER, USB] {
+        show(control, "add-device-drop", phone)?;
+    }
+    show(control, "add-device-close", OTHER)?;
     let reply = ask(control, "galaxy", true, || {
         plug(dir, OTHER, "ANOTHERHW", "Galaxy_S25")?;
         let voided = within_every(100, 10, || {
@@ -267,7 +270,16 @@ fn replacing_the_phone_voids_the_card(control: &Control, dir: &Path) -> Result<(
     let added = ids(control, "addedPhones")?;
     check(
         "the replacement is not added",
-        reply.result.is_none() && added == [USB],
+        reply.result.is_none() && added.is_empty(),
+        format!("{:?}, added {added:?}", reply.error),
+    );
+    let reply = ask(control, "galaxy", true, || {
+        plug(dir, OTHER, "THIRDHW", "Galaxy_S25")
+    })?;
+    let added = ids(control, "addedPhones")?;
+    check(
+        "a device swapped right before Add & Allow gets no session",
+        reply.result.is_none() && added.is_empty(),
         format!("{:?}, added {added:?}", reply.error),
     );
     Ok(())

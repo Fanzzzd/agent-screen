@@ -6,12 +6,7 @@ use agent_screen_model::phone::choose;
 use futures::FutureExt;
 use std::time::Duration;
 
-pub(super) async fn resolve(
-    core: &Entity<Core>,
-    owner: &Owner,
-    params: &UsePhoneParams,
-    cx: &mut AsyncApp,
-) -> Result<(PhoneInfo, bool), ControlError> {
+async fn rescan(core: &Entity<Core>, owner: &Owner, cx: &mut AsyncApp) -> Result<(), ControlError> {
     let generation = core.read_with(cx, |c, _| c.catalog.generation);
     let scope = core.read_with(cx, |c, _| c.catalog.scan(true, false));
     let scan = off(cx, move || phone::hub::discover(scope)).await;
@@ -22,11 +17,22 @@ pub(super) async fn resolve(
         c.sync_phones_with_grace(scan, 3, cx);
         true
     });
-    if !current {
-        return Err(ControlError::failed(
+    if current {
+        Ok(())
+    } else {
+        Err(ControlError::failed(
             "Phone selection changed. Request access again.",
-        ));
+        ))
     }
+}
+
+pub(super) async fn resolve(
+    core: &Entity<Core>,
+    owner: &Owner,
+    params: &UsePhoneParams,
+    cx: &mut AsyncApp,
+) -> Result<(PhoneInfo, bool), ControlError> {
+    rescan(core, owner, cx).await?;
     let selected = core.read_with(cx, |c, _| {
         choose(&c.phones.ordered(), &params.selector, |p| {
             p.held_by(&owner.session_key, owner.connection)
@@ -89,6 +95,10 @@ pub(super) async fn resolve(
         answer=rx.fuse()=>answer.ok().flatten(),
         ()=timeout.fuse()=>{core.update(cx,|c,cx|c.cancel_phone_access(req,cx));None}
     };
+    if answer.is_some() {
+        // Another device may answer at the address since the last scan.
+        rescan(core, owner, cx).await?;
+    }
     answer
         .and_then(|id| {
             core.read_with(cx, |c, _| {

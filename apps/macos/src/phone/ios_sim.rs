@@ -155,8 +155,9 @@ fn simulator_pids() -> Option<Vec<i32>> {
     Some(pids)
 }
 
-/// Discover all currently booted iOS Simulators.
-pub(crate) fn discover() -> Vec<PhoneInfo> {
+/// Discover all currently booted iOS Simulators. Only `selected` ones are
+/// measured, as that takes a screenshot.
+pub(crate) fn discover(selected: &std::collections::BTreeSet<String>) -> Vec<PhoneInfo> {
     let Some(entries) = booted_simulators() else {
         return Vec::new();
     };
@@ -164,9 +165,14 @@ pub(crate) fn discover() -> Vec<PhoneInfo> {
         .into_iter()
         .filter(|e| e.is_ios)
         .map(|e| {
-            let screen_size = screen_size(&e.udid);
+            let id = ios_sim_id(&e.udid);
+            let screen_size = if selected.contains(&id) {
+                screen_size(&e.udid)
+            } else {
+                FALLBACK
+            };
             PhoneInfo {
-                id: ios_sim_id(&e.udid),
+                id,
                 platform: PhonePlatform::IosSimulator,
                 route: PhoneRoute::IosSimulator,
                 name: format!("{} (Simulator)", e.name),
@@ -181,11 +187,13 @@ pub(crate) fn discover() -> Vec<PhoneInfo> {
         .collect()
 }
 
+/// The screen size of a simulator nobody measured.
+const FALLBACK: (u32, u32) = (1179, 2556);
+
 /// A booted simulator's screen size in pixels, measured from one screenshot
 /// and remembered, so discovery doesn't take a screenshot every tick. A
 /// failed measurement waits [`SIZE_RETRY`] before the next screenshot.
 fn screen_size(udid: &str) -> (u32, u32) {
-    const FALLBACK: (u32, u32) = (1179, 2556);
     type Sizes = HashMap<String, Result<(u32, u32), Instant>>;
     static SIZES: OnceLock<Mutex<Sizes>> = OnceLock::new();
     let sizes = SIZES.get_or_init(Default::default);

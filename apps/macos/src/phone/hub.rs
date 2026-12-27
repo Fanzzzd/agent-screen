@@ -100,7 +100,11 @@ pub(crate) fn discover(scan: Scan) -> Discovery {
         sources.push(("ios_mirroring", std::thread::spawn(ios_mirroring::discover)));
     }
     if scan.wants("ios-sim:") {
-        sources.push(("ios_sim", std::thread::spawn(ios_sim::discover)));
+        let selected = scan.selected.clone();
+        sources.push((
+            "ios_sim",
+            std::thread::spawn(move || ios_sim::discover(&selected)),
+        ));
     }
     if scan.wants("android:") {
         sources.push((

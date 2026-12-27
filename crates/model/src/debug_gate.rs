@@ -207,9 +207,7 @@ const PREVIEW_SURFACES: &[&str] = &[
 /// change what an agent holds: Agent Screen's own consent controls.
 const CONSENT_SURFACES: &[&str] = &[
     "access-revoke",
-    "add-device-add",
     "add-device-close",
-    "add-device-drop",
     "answer",
     "card-continue",
     "card-give",
@@ -377,6 +375,19 @@ mod tests {
         "debugWebPreview",
         "debugWindowSpaces",
     ];
+
+    #[test]
+    fn only_the_e2e_instance_adds_or_removes_phones() {
+        for surface in ["add-device-add", "add-device-drop"] {
+            for (instance, answers) in [(None, false), (Some("dev"), false), (Some("e2e"), true)] {
+                assert_eq!(
+                    allowed("debugShow", Some(surface), true, true, instance),
+                    answers,
+                    "{surface} on {instance:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn every_method_is_listed_once() {
