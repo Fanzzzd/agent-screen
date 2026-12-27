@@ -7,6 +7,15 @@ use proptest::prelude::*;
 
 const BUTTON: u8 = 1;
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Source {
+    Device,
+    /// Quartz with the device's counts, which tell its direction.
+    Counted,
+    /// Quartz without counts.
+    Uncounted,
+}
+
 #[derive(Clone, Copy, Debug)]
 enum Base {
     /// The last location the system reported.
@@ -25,9 +34,7 @@ struct Act {
     /// Corrections already landed under this packet, counted from the newest.
     queued: usize,
     early: bool,
-    device: bool,
-    /// The packet carries the device's counts, which tell its direction.
-    counted: bool,
+    source: Source,
     base: Base,
 }
 
@@ -37,25 +44,25 @@ fn acts() -> impl Strategy<Value = Vec<Act>> {
         prop_oneof![3 => -6..=6_i32, 1 => -40..=40_i32],
         prop_oneof![3 => Just(0_usize), 1 => 1..3_usize],
         any::<bool>(),
-        prop::bool::weighted(0.4),
-        prop::bool::weighted(0.9),
+        prop_oneof![
+            40 => Just(Source::Device),
+            54 => Just(Source::Counted),
+            6 => Just(Source::Uncounted)
+        ],
         prop_oneof![
             2 => Just(Base::Last),
             1 => Just(Base::Physical),
             1 => Just(Base::Uncorrected)
         ],
     )
-        .prop_map(
-            |(click, travel, queued, early, device, counted, base)| Act {
-                click,
-                travel,
-                queued,
-                early,
-                device,
-                counted,
-                base,
-            },
-        );
+        .prop_map(|(click, travel, queued, early, source, base)| Act {
+            click,
+            travel,
+            queued,
+            early,
+            source,
+            base,
+        });
     prop::collection::vec(act, 1..24)
 }
 
@@ -208,11 +215,15 @@ fn replay(acts: &[Act]) -> Result<bool, TestCaseError> {
         // Without counts, a move that ends on a place or reports no delta is
         // the same packet as a report at rest.
         let resting = same(raw, base) || hw.places.iter().any(|place| same(raw, place.0));
-        let counted = act.counted || resting;
-        let input = if act.device {
+        let source = match act.source {
+            Source::Uncounted if resting => Source::Counted,
+            source => source,
+        };
+        let is_device = source == Source::Device;
+        let input = if is_device {
             device(kind, at(raw), (travel, 0.), stamp)
         } else {
-            let counts = if counted {
+            let counts = if source == Source::Counted {
                 (travel.signum() * travel.abs().min(1.), 0.)
             } else {
                 STILL
@@ -225,17 +236,17 @@ fn replay(acts: &[Act]) -> Result<bool, TestCaseError> {
         let fits = |&i: &usize| {
             let d = raw - hw.places[i].0;
             same(hw.places[i].0, origin)
-                || (!act.device && !counted)
-                || (!act.device && hw.end(i) > stamp && (d == 0. || d * travel > 0.))
+                || source == Source::Uncounted
+                || (!is_device && hw.end(i) > stamp && (d == 0. || d * travel > 0.))
         };
         let fitting: Vec<_> = (0..hw.places.len()).filter(fits).collect();
         let range = (fitting[0], fitting[fitting.len() - 1]);
         // It moves nothing, wherever it was.
-        let report = kind == Move && !act.device && travel == 0. && same(raw, base);
+        let report = kind == Move && !is_device && travel == 0. && same(raw, base);
         let done = hw.correction_ends();
         let moved = deliver(&mut p, input, done).map(|to| to - at(0.).0);
         let got = p.surrogate().unwrap().0 - CENTER.0;
-        let unsure = !act.device && !report && range.0 != range.1;
+        let unsure = !is_device && !report && range.0 != range.1;
         prop_assert!(
             unsure || (got - expected - travel).abs() < 1e-6,
             "step {step} {act:?}: travelled {} instead of {travel}",
@@ -272,8 +283,7 @@ fn quartz(click: bool, travel: i32, queued: usize, early: bool, base: Base) -> A
         travel,
         queued,
         early,
-        device: false,
-        counted: true,
+        source: Source::Counted,
         base,
     }
 }

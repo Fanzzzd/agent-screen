@@ -68,7 +68,7 @@ pub(super) struct PointerTrail {
     uncorrected: Option<Point>,
     /// When the entry warp landed, until a packet arrives from it.
     entered: Option<Stamp>,
-    /// The device reports counts, so a packet without them is at rest.
+    /// The device reports counts, so a packet without them is probably at rest.
     counted: bool,
 }
 
