@@ -305,6 +305,9 @@ async fn attach_phone(
             }
             if let AccessDecision::AskUser { kept_note, held_by } = decision {
                 await_phone_approval(core, target, owner, held_by, kept_note, params, cx).await?;
+                if target.platform == PhonePlatform::Android {
+                    lookup::rescan(core, owner, cx).await?;
+                }
                 user_approved = true;
             }
         }
@@ -323,6 +326,15 @@ async fn attach_phone(
                 || (approved && c.phones.get(&target.id).is_some_and(PhoneSession::is_live))
             {
                 return Ok(Err("Phone selection changed. Request access again.".into()));
+            }
+            if user_approved
+                && !(c.catalog.recognized(&target.id)
+                    && c.phones.get(&target.id).is_some_and(|p| p.info.available))
+            {
+                return Ok(Err(format!(
+                    "{} is not answering. Request access again.",
+                    target.name
+                )));
             }
             if !user_approved {
                 let current = c.phones.get(&target.id);

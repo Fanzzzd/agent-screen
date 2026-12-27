@@ -87,7 +87,8 @@ fn test(dir: &Path) -> Result<()> {
     adding_while_the_card_waits(&control, handle)?;
     answering_after_background_scans(&control)?;
     replacing_the_phone_voids_the_card(&control, dir)?;
-    switching_ends_the_session(&control)
+    switching_ends_the_session(&control)?;
+    replacing_an_added_phone_voids_its_approval(&control, dir)
 }
 
 fn show(control: &Control, surface: &str, phone: &str) -> Result<Value> {
@@ -121,7 +122,7 @@ fn ask(
             .is_ok_and(|card| !card["buttons"]["phone-allow"].is_null())
     };
     check(
-        "asking for a phone that isn't added shows the card",
+        "asking for the phone shows the card",
         within_every(100, 10, card),
         phone,
     );
@@ -305,4 +306,20 @@ fn switching_ends_the_session(control: &Control) -> Result<()> {
         format!("{added:?}"),
     );
     old_handle_is_dead(control, handle, "switching ends the session on the old one")
+}
+
+/// The card for a phone already added, answered before a background scan.
+fn replacing_an_added_phone_voids_its_approval(control: &Control, dir: &Path) -> Result<()> {
+    show(control, "add-device-add", OTHER)?;
+    show(control, "add-device-close", OTHER)?;
+    let reply = ask(control, "galaxy", true, || {
+        plug(dir, OTHER, "FOURTHHW", "Galaxy_S25")
+    })?;
+    let added = ids(control, "addedPhones")?;
+    check(
+        "a device swapped right before Allow gets no session",
+        reply.result.is_none() && !added.iter().any(|id| id == OTHER),
+        format!("{:?}, added {added:?}", reply.error),
+    );
+    Ok(())
 }

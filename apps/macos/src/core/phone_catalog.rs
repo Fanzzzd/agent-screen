@@ -39,6 +39,8 @@ pub(crate) struct Catalog {
     added: Added,
     pub(crate) found: BTreeMap<PhoneId, PhoneInfo>,
     hardware: BTreeMap<PhoneId, String>,
+    /// Phones whose identity the latest scan read.
+    identified: BTreeSet<PhoneId>,
     mirror: Option<(PhoneId, PhoneId)>,
     pub(crate) lookups: BTreeMap<u64, Vec<Asked>>,
     pub(crate) network: bool,
@@ -208,6 +210,7 @@ impl Catalog {
                 }
             }
         }
+        self.identified = scan.hardware.keys().cloned().collect();
         for (id, serial) in scan.hardware {
             self.hardware.insert(id, format!("hardware:{serial}"));
         }
@@ -255,6 +258,18 @@ impl Catalog {
             id: id.to_owned(),
             identity: self.hardware.get(id).cloned(),
         }
+    }
+
+    /// Whether the device the agent asked for still answers at its address.
+    pub(crate) fn still(&self, asked: &Asked) -> bool {
+        asked.identity.is_none() || self.hardware.get(&asked.id) == asked.identity.as_ref()
+    }
+
+    /// Whether the latest scan recognized the added phone `id`, or it has
+    /// nothing to be recognized by.
+    pub(crate) fn recognized(&self, id: &str) -> bool {
+        let known = self.added.0.get(id).and_then(|c| c.hardware.as_ref());
+        known.is_none() || self.identified.contains(id)
     }
 
     /// Requests that offer a phone whose address another device now answers.
@@ -511,6 +526,23 @@ mod tests {
         assert!(catalog.scan(false, false).local);
         catalog.lookups.remove(&7);
         assert!(!catalog.scan(false, false).local);
+    }
+
+    #[test]
+    fn an_approval_needs_the_device_it_named_to_be_recognized() {
+        let mut catalog = Catalog::default();
+        catalog.update(scan(&[("usb", "first")]));
+        let asked = catalog.asked("android:usb");
+        assert!(catalog.still(&asked));
+        catalog.update(scan(&[("usb", "")]));
+        assert!(!catalog.still(&asked));
+        catalog.update(scan(&[("usb", "second")]));
+        assert!(!catalog.still(&asked));
+
+        catalog.update(scan(&[("usb", "first")]));
+        assert!(catalog.select("android:usb") && catalog.recognized("android:usb"));
+        catalog.update(scan(&[("usb", "")]));
+        assert!(!catalog.recognized("android:usb"));
     }
 
     #[test]

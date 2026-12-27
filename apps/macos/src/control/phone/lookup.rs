@@ -6,7 +6,13 @@ use agent_screen_model::phone::choose;
 use futures::FutureExt;
 use std::time::Duration;
 
-async fn rescan(core: &Entity<Core>, owner: &Owner, cx: &mut AsyncApp) -> Result<(), ControlError> {
+/// Look for phones again, so a device that took another's address since the
+/// last scan loses that one's approval.
+pub(super) async fn rescan(
+    core: &Entity<Core>,
+    owner: &Owner,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
     let generation = core.read_with(cx, |c, _| c.catalog.generation);
     let scope = core.read_with(cx, |c, _| c.catalog.scan(true, false));
     let scan = off(cx, move || phone::hub::discover(scope)).await;
@@ -44,7 +50,9 @@ pub(super) async fn resolve(
         Err(message) => message,
     };
     let candidates = core.read_with(cx, |c, _| {
-        if !c.phones.ordered().is_empty() && matches!(params.selector.as_str(), "" | "any") {
+        if !c.phones.ordered().is_empty()
+            && matches!(params.selector.trim().to_lowercase().as_str(), "" | "any")
+        {
             return Vec::new();
         }
         c.catalog
@@ -96,7 +104,6 @@ pub(super) async fn resolve(
         ()=timeout.fuse()=>{core.update(cx,|c,cx|c.cancel_phone_access(req,cx));None}
     };
     if answer.is_some() {
-        // Another device may answer at the address since the last scan.
         rescan(core, owner, cx).await?;
     }
     answer

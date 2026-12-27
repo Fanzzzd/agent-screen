@@ -67,12 +67,16 @@ impl Core {
         cx: &mut Context<Self>,
     ) -> Option<PhoneId> {
         let req = self.phones.take_request(request_id)?;
-        let lookup = self.catalog.lookups.remove(&request_id).is_some();
+        let offered = self.catalog.lookups.remove(&request_id);
+        let lookup = offered.is_some();
         let tx = self.phone_access_waiters.remove(&request_id);
-        let granted = match (allow, lookup) {
+        let granted = match (allow, offered) {
             (false, _) => None,
-            (true, false) => Some(req.phone_id.clone()),
-            (true, true) => self.add_requested(&req.phone_id, cx),
+            (true, None) => Some(req.phone_id.clone()),
+            (true, Some(offered)) => offered
+                .iter()
+                .find(|asked| asked.id == req.phone_id && self.catalog.still(asked))
+                .and_then(|asked| self.add_requested(&asked.id, cx)),
         };
         if !allow && !lookup {
             self.phones.kept.insert(req.phone_id.clone());

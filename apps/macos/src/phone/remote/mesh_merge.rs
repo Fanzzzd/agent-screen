@@ -204,17 +204,30 @@ fn due_connects(
 }
 
 /// Mark each endpoint's phone as reached over the network, or add an offline
-/// card with the last connect error.
+/// card with the last connect error. A phone saved under several addresses
+/// keeps the first one's ID.
 fn label_endpoints(
     all: &mut Vec<PhoneInfo>,
     android_endpoints: &[RemoteEndpoint],
     alias_map: &HashMap<String, Vec<String>>,
 ) {
+    let mut labeled = Vec::new();
     for ep in android_endpoints {
         let id = ep.phone_id();
         let aliases = alias_map.get(&id).map(Vec::as_slice).unwrap_or(&[]);
-        if let Some(idx) = find_matching_android_index(all, ep, aliases) {
+        let addr = ep.addr_string();
+        let matching = find_matching_android_index(all, ep, aliases).or_else(|| {
+            labeled
+                .iter()
+                .copied()
+                .find(|&i: &usize| all[i].serial == addr)
+        });
+        if let Some(idx) = matching {
             android_last_errors().lock().remove(&id);
+            if labeled.contains(&idx) {
+                continue;
+            }
+            labeled.push(idx);
             let existing = &mut all[idx];
             existing.id = id;
             existing.route = PhoneRoute::AdbEndpoint;
@@ -260,10 +273,11 @@ fn offline_android_card(id: String, ep: &RemoteEndpoint, note: String) -> PhoneI
 
 /// Connect due remote Android endpoints in parallel and merge them into `all`.
 pub(crate) fn merge_remote_android(all: &mut Vec<PhoneInfo>, scan: &crate::phone::hub::Scan) {
-    let android_endpoints: Vec<_> = endpoints()
+    let mut android_endpoints: Vec<_> = endpoints()
         .into_iter()
         .filter(|e| scan.network || scan.selected.contains(&e.phone_id()))
         .collect();
+    android_endpoints.sort_by_key(|e| !scan.selected.contains(&e.phone_id()));
     if android_endpoints.is_empty() {
         return;
     }
@@ -325,6 +339,22 @@ pub(crate) fn merge_remote_android(all: &mut Vec<PhoneInfo>, scan: &crate::phone
 mod tests {
     use super::*;
     use agent_screen_model::remote_phone::parse_remote_input;
+
+    #[test]
+    fn a_phone_saved_under_two_addresses_keeps_the_first() {
+        let ip = parse_remote_input("10.223.1.9:5555").unwrap();
+        let host = parse_remote_input("pixel.mesh:5555").unwrap();
+        let aliases = HashMap::from([(host.phone_id(), vec!["10.223.1.9:5555".to_owned()])]);
+        for order in [[&ip, &host], [&host, &ip]] {
+            let mut phone =
+                offline_android_card("android:10.223.1.9:5555".into(), &ip, String::new());
+            phone.available = true;
+            let mut all = vec![phone];
+            label_endpoints(&mut all, &order.map(Clone::clone), &aliases);
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].id, order[0].phone_id());
+        }
+    }
 
     #[test]
     fn merge_remote_android_disconnects_offline_zombie_and_dedups_hostname_ip() {
