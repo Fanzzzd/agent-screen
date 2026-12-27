@@ -49,9 +49,7 @@ impl Core {
             return;
         }
         ids.rotate_left(1);
-        let Some(p) = self.catalog.found.get(&ids[0].id) else {
-            return;
-        };
+        let p = &ids[0].info;
         req.phone_id.clone_from(&p.id);
         req.phone_name.clone_from(&p.name);
         req.platform = p.platform;
@@ -75,8 +73,8 @@ impl Core {
             (true, None) => Some(req.phone_id.clone()),
             (true, Some(offered)) => offered
                 .iter()
-                .find(|asked| asked.id == req.phone_id && self.catalog.still(asked))
-                .and_then(|asked| self.add_requested(&asked.id, cx)),
+                .find(|asked| asked.info.id == req.phone_id && self.catalog.still(asked))
+                .and_then(|asked| self.add_requested(&asked.info.id, cx)),
         };
         if !allow && !lookup {
             self.phones.kept.insert(req.phone_id.clone());

@@ -7,7 +7,7 @@ use super::adb_bridge::{
 use super::endpoints::current_mesh;
 use super::{REMOTE_PROBE_WORKERS, android_last_errors, endpoints, run_parallel_bounded};
 use crate::phone::android;
-use agent_screen_model::phone::{PhoneInfo, PhonePlatform, PhoneRoute};
+use agent_screen_model::phone::{PhoneId, PhoneInfo, PhonePlatform, PhoneRoute, android_id};
 use agent_screen_model::remote_phone::{
     MeshNetwork, MeshSnapshot, RemoteEndpoint, format_host_port,
 };
@@ -77,7 +77,7 @@ fn merge_remote_android_with<D, C, R>(
 ) where
     D: Fn(&str) + Sync,
     C: Fn(&str) -> Result<String, String> + Sync,
-    R: FnOnce() -> Vec<PhoneInfo>,
+    R: FnOnce(Vec<PhoneId>) -> Vec<PhoneInfo>,
 {
     if android_endpoints.is_empty() {
         return;
@@ -135,7 +135,12 @@ fn merge_remote_android_with<D, C, R>(
     }
 
     if connected_new_android {
-        let refreshed = rediscover();
+        let addresses = android_endpoints
+            .iter()
+            .map(RemoteEndpoint::phone_id)
+            .chain(alias_map.values().flatten().map(|addr| android_id(addr)))
+            .collect();
+        let refreshed = rediscover(addresses);
         for fresh in refreshed {
             if let Some(existing) = all.iter_mut().find(|p| p.id == fresh.id) {
                 *existing = fresh;
@@ -307,11 +312,12 @@ pub(crate) fn merge_remote_android(
         AndroidMergeOps {
             disconnect: disconnect_wireless_logged,
             connect: android::connect_wireless,
-            rediscover: || {
+            rediscover: |addresses| {
+                // Only what the scan covers and the endpoints it connected.
                 let scan = crate::phone::hub::Scan {
-                    local: true,
-                    network: true,
-                    ..Default::default()
+                    selected: scan.selected.iter().cloned().chain(addresses).collect(),
+                    local: scan.local,
+                    network: scan.network,
                 };
                 android::discover(&scan, identities)
             },
@@ -344,6 +350,7 @@ pub(crate) fn merge_remote_android(
 mod tests {
     use super::*;
     use agent_screen_model::remote_phone::parse_remote_input;
+    use std::collections::BTreeSet;
 
     #[test]
     fn a_phone_saved_under_two_addresses_keeps_the_first() {
@@ -409,7 +416,7 @@ mod tests {
         let backoff = Mutex::new(AdbBackoffTracker::default());
         merge_remote_android_with(
             &mut all,
-            &[ep_offline.clone(), ep_dns],
+            &[ep_offline.clone(), ep_dns.clone()],
             &mesh,
             &backoff,
             AndroidMergeOps {
@@ -420,7 +427,14 @@ mod tests {
                     log_events.lock().push(format!("connect:{addr}"));
                     Ok(format!("connected to {addr}"))
                 },
-                rediscover: || {
+                rediscover: |addresses: Vec<PhoneId>| {
+                    let looked: BTreeSet<_> = addresses.into_iter().collect();
+                    let saved = [
+                        ep_offline.phone_id(),
+                        ep_dns.phone_id(),
+                        android_id("10.223.1.9:5555"),
+                    ];
+                    assert_eq!(looked, saved.into());
                     vec![PhoneInfo {
                         id: ep_offline.phone_id(),
                         platform: PhonePlatform::Android,
@@ -468,7 +482,7 @@ mod tests {
                 connect: |_: &str| {
                     Err("unable to connect to 100.88.1.50:5555: Connection refused".into())
                 },
-                rediscover: Vec::new,
+                rediscover: |_| Vec::new(),
             },
         );
         assert_eq!(all.len(), 1);

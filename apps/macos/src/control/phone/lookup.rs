@@ -92,7 +92,7 @@ pub(super) async fn resolve(
             params.reason.clone(),
             cx,
         );
-        let asked: Vec<_> = candidates.iter().map(|p| c.catalog.asked(&p.id)).collect();
+        let asked: Vec<_> = candidates.iter().map(|p| c.catalog.asked(p)).collect();
         c.catalog.lookups.insert(req, asked.clone());
         (req, rx, asked)
     });
@@ -110,7 +110,10 @@ pub(super) async fn resolve(
         .and_then(|id| {
             core.read_with(cx, |c, _| {
                 let phone = c.phones.get(&id)?;
-                if offered.iter().any(|a| a.id == id && !c.catalog.still(a)) {
+                if offered
+                    .iter()
+                    .any(|a| a.info.id == id && !c.catalog.still(a))
+                {
                     return None;
                 }
                 // Another session can take the phone while this card waits.

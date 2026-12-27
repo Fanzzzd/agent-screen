@@ -27,15 +27,25 @@ pub(crate) use devices::probe_size;
 pub(crate) use driver::AndroidDriver;
 
 /// What tells the device `serial`, reached over the connection `transport`,
-/// from another one that later answers at that serial. Emulators share serials and reuse ports, so theirs is the
-/// name of the virtual device.
+/// from another one that later answers at that serial. Emulators share serials
+/// and reuse ports, so theirs is the name of the virtual device. Some makers
+/// ship every device with one serial; on USB, such a device is known by its
+/// connection, until it is unplugged.
 fn identity(serial: &str, transport: &str) -> Option<String> {
     if serial.starts_with("emulator-") {
-        return property(transport, "ro.boot.qemu.avd_name")
-            .or_else(|| property(transport, "ro.kernel.qemu.avd_name"))
+        return ["ro.boot.qemu.avd_name", "ro.kernel.qemu.avd_name"]
+            .into_iter()
+            .filter_map(|name| property(transport, name))
+            .find(|name| is_plain(name))
             .map(|name| format!("avd:{name}"));
     }
-    hardware_serial(transport)
+    let value = property(transport, "ro.serialno")?;
+    let wireless = serial.contains(':') || serial.contains("_adb-tls-");
+    if is_unique(&value) {
+        Some(value)
+    } else {
+        (!wireless).then(|| format!("connection:{transport}"))
+    }
 }
 
 fn property(transport: &str, name: &str) -> Option<String> {
@@ -45,24 +55,26 @@ fn property(transport: &str, name: &str) -> Option<String> {
     )
     .ok()
     .filter(|out| out.status.success())?;
-    let value = std::str::from_utf8(&out.stdout).ok()?.trim();
-    (!value.is_empty()
+    Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
+}
+
+fn is_plain(value: &str) -> bool {
+    !value.is_empty()
         && value.len() <= 128
         && value
             .bytes()
-            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.')))
-    .then(|| value.to_owned())
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-' | b'.'))
 }
 
-fn hardware_serial(transport: &str) -> Option<String> {
-    let value = property(transport, "ro.serialno")?;
-    (value.len() >= 4
+/// Whether `value` can be one device's hardware serial.
+fn is_unique(value: &str) -> bool {
+    is_plain(value)
+        && value.len() >= 4
         && !matches!(
             value.to_ascii_lowercase().as_str(),
             "unknown" | "none" | "null" | "0123456789abcdef" | "1234567890"
         )
-        && !value.bytes().all(|b| b == b'0'))
-    .then_some(value)
+        && !value.bytes().all(|b| b == b'0')
 }
 
 const CMD_TIMEOUT: Duration = Duration::from_secs(12);

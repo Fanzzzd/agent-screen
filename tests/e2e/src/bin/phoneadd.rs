@@ -94,6 +94,7 @@ fn test(dir: &Path) -> Result<()> {
     adding_while_the_card_waits(&control, handle)?;
     answering_after_background_scans(&control)?;
     replacing_the_phone_voids_the_card(&control, dir)?;
+    a_shared_serial_is_known_by_its_connection(&control, dir)?;
     switching_ends_the_session(&control)?;
     replacing_an_added_phone_voids_its_approval(&control, dir)?;
     an_unread_device_gets_no_session_without_a_card(&control, dir)?;
@@ -292,7 +293,7 @@ fn replacing_the_phone_voids_the_card(control: &Control, dir: &Path) -> Result<(
         reply.result.is_none() && added.is_empty(),
         format!("{:?}, added {added:?}", reply.error),
     );
-    plug(dir, OTHER, "", "Galaxy_S25")?;
+    plug(dir, OTHER, "unread", "Galaxy_S25")?;
     let reply = ask(control, "galaxy", true, || {
         plug(dir, OTHER, "THIRDHW", "Galaxy_S25")
     })?;
@@ -305,6 +306,30 @@ fn replacing_the_phone_voids_the_card(control: &Control, dir: &Path) -> Result<(
     show(control, "add-device-drop", OTHER)?;
     show(control, "add-device-close", OTHER)?;
     Ok(())
+}
+
+/// Some makers ship every device with one serial.
+fn a_shared_serial_is_known_by_its_connection(control: &Control, dir: &Path) -> Result<()> {
+    const SHARED: &str = "0123456789ABCDEF";
+    plug(dir, OTHER, SHARED, "Galaxy_S25")?;
+    let reply = ask(control, "galaxy", true, || {
+        plug(dir, OTHER, SHARED, "Galaxy_S26")
+    })?;
+    let added = ids(control, "addedPhones")?;
+    check(
+        "another device with the same serial gets no session",
+        reply.result.is_none() && added.is_empty(),
+        format!("{:?}, added {added:?}", reply.error),
+    );
+    let reply = ask(control, "galaxy", true, || Ok(()))?;
+    check(
+        "a device with a shared serial still attaches",
+        reply.result.is_some(),
+        format!("{:?}", reply.error),
+    );
+    show(control, "add-device-drop", OTHER)?;
+    show(control, "add-device-close", OTHER)?;
+    plug(dir, OTHER, "THIRDHW", "Galaxy_S25")
 }
 
 fn switching_ends_the_session(control: &Control) -> Result<()> {
@@ -388,7 +413,7 @@ fn an_unread_device_gets_no_session_without_a_card(control: &Control, dir: &Path
             )?
             .reply()
     };
-    plug(dir, OTHER, "", "Galaxy_S25")?;
+    plug(dir, OTHER, "unread", "Galaxy_S25")?;
     let refused = use_it()?.error.map(|e| e.message).unwrap_or_default();
     check(
         "an unread device at an added phone's address gets no session",

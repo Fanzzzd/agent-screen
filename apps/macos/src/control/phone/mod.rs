@@ -280,9 +280,8 @@ async fn attach_phone(
     cx: &mut AsyncApp,
 ) -> Result<Attachment, ControlError> {
     let caller_key = &owner.session_key;
-    let (generation, asked) = core.read_with(cx, |c, _| {
-        (c.catalog.generation, c.catalog.asked(&target.id))
-    });
+    let (generation, asked) =
+        core.read_with(cx, |c, _| (c.catalog.generation, c.catalog.asked(target)));
     loop {
         let (already_mine, kept, held_by_other) = core.read_with(cx, |c, _| {
             let current = c.phones.get(&target.id);

@@ -27,11 +27,11 @@ impl Record for Added {
     }
 }
 
-/// A phone a request offers, and the device that answered there when the
-/// agent asked.
+/// A phone a request offers, as it was when the agent asked: its card names
+/// this device, and only this device gets the approval.
 #[derive(Clone)]
 pub(crate) struct Asked {
-    pub(crate) id: PhoneId,
+    pub(crate) info: PhoneInfo,
     identity: Option<String>,
 }
 
@@ -65,6 +65,13 @@ impl Catalog {
         if let Sealed::Good(added) =
             crate::state::store().get_sealed::<Added>(crate::state::sealer())
         {
+            let mut added = added;
+            added.0.retain(|_, choice| {
+                !choice
+                    .hardware
+                    .as_deref()
+                    .is_some_and(|key| key.starts_with("hardware:connection:"))
+            });
             catalog.hardware = added
                 .0
                 .iter()
@@ -261,29 +268,34 @@ impl Catalog {
         revoked
     }
 
-    pub(crate) fn asked(&self, id: &str) -> Asked {
+    pub(crate) fn asked(&self, info: &PhoneInfo) -> Asked {
         Asked {
-            id: id.to_owned(),
-            identity: self.hardware.get(id).cloned(),
+            info: info.clone(),
+            identity: self.hardware.get(&info.id).cloned(),
         }
     }
 
     /// Whether the device the agent asked for still answers at its address.
     pub(crate) fn still(&self, asked: &Asked) -> bool {
-        let now = self.hardware.get(&asked.id);
-        same_device(&asked.id, asked.identity.as_ref(), now)
+        let now = self.hardware.get(&asked.info.id);
+        same_device(&asked.info.id, asked.identity.as_ref(), now)
     }
 
-    /// Whether the latest scan recognized the added phone `id`, or it has
-    /// nothing to be recognized by.
+    /// Whether the latest scan read which device answers as `id`. Only
+    /// Android devices can take each other's place there.
     pub(crate) fn recognized(&self, id: &str) -> bool {
         let known = self.added.0.get(id).and_then(|c| c.hardware.as_ref());
-        known.is_none() || self.identified.contains(id)
+        let android = self
+            .found
+            .get(id)
+            .is_some_and(|p| matches!(p.route, PhoneRoute::Adb | PhoneRoute::AdbEndpoint));
+        self.identified.contains(id) || (known.is_none() && !android)
     }
 
     /// Requests that offer a phone whose address another device now answers.
     fn replaced(&self) -> Vec<u64> {
-        let other = |asked: &Asked| self.hardware.contains_key(&asked.id) && !self.still(asked);
+        let other =
+            |asked: &Asked| self.hardware.contains_key(&asked.info.id) && !self.still(asked);
         self.lookups
             .iter()
             .filter(|(_, asked)| asked.iter().any(other))
@@ -341,7 +353,7 @@ impl Core {
                         .catalog
                         .lookups
                         .get(&req.id)
-                        .is_some_and(|asked| asked.iter().any(|a| a.id == id))
+                        .is_some_and(|asked| asked.iter().any(|a| a.info.id == id))
             })
             .map(|req| req.id)
             .collect();
@@ -527,7 +539,7 @@ mod tests {
     fn scans_keep_looking_for_a_requested_phone_until_it_is_answered() {
         let mut catalog = Catalog::default();
         assert!(!catalog.scan(false, false).local);
-        let asked = catalog.asked("android:usb");
+        let asked = catalog.asked(&android("usb"));
         catalog.lookups.insert(7, vec![asked]);
         assert!(catalog.scan(false, false).local);
         catalog.lookups.remove(&7);
@@ -538,7 +550,7 @@ mod tests {
     fn an_approval_needs_the_device_it_named_to_be_recognized() {
         let mut catalog = Catalog::default();
         catalog.update(scan(&[("usb", "first")]));
-        let asked = catalog.asked("android:usb");
+        let asked = catalog.asked(&android("usb"));
         assert!(catalog.still(&asked));
         catalog.update(scan(&[("usb", "")]));
         assert!(!catalog.still(&asked));
@@ -552,11 +564,20 @@ mod tests {
     }
 
     #[test]
+    fn an_android_phone_never_read_is_not_recognized() {
+        let mut catalog = Catalog::default();
+        catalog.update(scan(&[("usb", "")]));
+        assert!(catalog.select("android:usb"));
+        assert!(!catalog.recognized("android:usb"));
+        assert!(catalog.recognized("ios-usb:phone"));
+    }
+
+    #[test]
     fn a_phone_read_only_after_the_request_must_match_its_usb_serial() {
         for unread in [scan(&[("usb", "")]), scan(&[])] {
             let mut catalog = Catalog::default();
             catalog.update(unread);
-            let asked = catalog.asked("android:usb");
+            let asked = catalog.asked(&android("usb"));
             catalog.lookups.insert(1, vec![asked.clone()]);
             assert!(catalog.still(&asked) && catalog.replaced().is_empty());
             catalog.update(scan(&[("usb", "usb")]));
@@ -598,8 +619,8 @@ mod tests {
     fn another_device_at_the_address_voids_a_waiting_request() {
         let mut catalog = Catalog::default();
         catalog.update(scan(&[("usb", "first"), ("other", "kept")]));
-        for (req, id) in [(1, "android:usb"), (2, "android:other")] {
-            let asked = catalog.asked(id);
+        for (req, addr) in [(1, "usb"), (2, "other")] {
+            let asked = catalog.asked(&android(addr));
             catalog.lookups.insert(req, vec![asked]);
         }
         catalog.update(scan(&[("other", "kept")]));

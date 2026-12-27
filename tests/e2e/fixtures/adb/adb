@@ -2,7 +2,7 @@
 # Stands in for `adb` when the app starts with ADB=<this file>. FAKE_ADB_DIR
 # holds one file per connected device, named by its address, with the
 # hardware serial (an emulator's AVD name) on line 1 and the model on line 2,
-# and screen.png. A file in swap/ replaces the device of that name right after
+# and screen.png. A serial of "unread" can't be read. A file in swap/ replaces the device of that name right after
 # the next listing.
 dir=${FAKE_ADB_DIR:?}
 transport() { cksum <"$1" | cut -d ' ' -f 1; }
@@ -32,7 +32,9 @@ case "$*" in
     if [ -f "$dir/devices/$2" ]; then echo "connected to $2"
     else echo "failed to connect to $2"; exit 1; fi ;;
   "disconnect "* | start-server | kill-server) ;;
-  "shell getprop ro.serialno" | "shell getprop ro.boot.qemu.avd_name") sed -n 1p "$dir/devices/$target" ;;
+  "shell getprop ro.serialno" | "shell getprop ro.boot.qemu.avd_name")
+    [ "$(sed -n 1p "$dir/devices/$target")" != unread ] || exit 1
+    sed -n 1p "$dir/devices/$target" ;;
   "shell getprop ro.build.version.release") echo 16 ;;
   "shell wm size") echo "Physical size: 720x1600" ;;
   "exec-out screencap -p") cat "$dir/screen.png" ;;
