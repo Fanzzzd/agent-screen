@@ -58,6 +58,7 @@ pub const METHODS: &[(&str, Reach)] = &[
     ("debugUpdateReady", Reach::Test),
     // The user's consent, input or windows.
     ("debugActivated", Reach::Consent),
+    ("debugAlert", Reach::Consent),
     ("debugAnswerHelp", Reach::Consent),
     ("debugAnswerPhone", Reach::Consent),
     ("debugAnswerWindow", Reach::Consent),
@@ -419,6 +420,7 @@ mod tests {
             "debugAnswerWindow",
             "debugHandOver",
             "debugUserWindow",
+            "debugAlert",
             "debugAnswerPhone",
             "debugPhoneViewerClick",
             "debugTakeover",

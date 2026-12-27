@@ -1,7 +1,7 @@
 use super::bootstrap::leave_dock;
 use super::setup_clients::agents_test_home;
 use super::setup_permissions::ListScan;
-use super::{By, Shell};
+use super::{By, Dismissal, Shell};
 use crate::dismissal;
 use crate::i18n::t;
 #[cfg(debug_assertions)]
@@ -604,7 +604,7 @@ impl Shell {
                 self.status_menu(cx);
             }
             "allow-displays" => self.menu(&MenuAction::AllowNewDisplays, cx),
-            "dismiss" => self.dismiss(id, cx),
+            "dismiss" => self.dismiss(Dismissal::Display(id), cx),
             // The Dismiss sheet's confirm, with the plan as it stands.
             "dismiss-confirm" => {
                 let items = self
@@ -727,7 +727,7 @@ impl Shell {
                 update::set_agents_lose(agent_screen_model::update::agents_lose(&uses));
             }
             "select" => self.select(id, cx),
-            "quit" => self.quit(cx),
+            "quit" => self.dismiss(Dismissal::App, cx),
             surface => return Ok(self.debug_update_surface(surface, cx)),
         }
         Ok(true)

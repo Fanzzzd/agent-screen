@@ -4,7 +4,7 @@ use super::mesh_suggest::MeshSuggestion;
 use super::{GUIDE_ROW, ROW_H, SECTION_HEADER, release_window_keys};
 use crate::i18n::t;
 use crate::ui::kit::ButtonSize;
-use crate::ui::shell::{Shell, tell};
+use crate::ui::shell::{Dismissal, Shell, tell};
 use crate::ui::theme::Theme;
 use agent_screen_model::phone::{PhoneId, PhoneSession};
 use gpui::{
@@ -316,7 +316,7 @@ pub(super) fn active_device_row(
                     release_window_keys(window, cx);
                     let pid = remove_id.clone();
                     tell(&remove_shell, cx, move |shell, cx| {
-                        shell.remove_phone(&pid, cx);
+                        shell.dismiss(Dismissal::Phone(pid), cx);
                     });
                 })
                 .child(

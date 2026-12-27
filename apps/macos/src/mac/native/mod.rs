@@ -10,6 +10,7 @@ mod appearance;
 mod glow;
 mod monitors;
 mod panels;
+mod question;
 mod status_menu;
 
 pub(crate) use appearance::{accent, debug_appearance, watch_colors};
@@ -33,6 +34,9 @@ pub(crate) use panels::{
 pub(crate) use panels::{
     ensure_viewer_accepts_mouse, observe_viewer_geometry, set_portal_mouse_window,
 };
+#[cfg(debug_assertions)]
+pub(crate) use question::debug_alert;
+pub(crate) use question::{ask, confirm};
 #[cfg(test)]
 pub(crate) use status_menu::status_icon_event;
 pub(crate) use status_menu::{
@@ -40,7 +44,6 @@ pub(crate) use status_menu::{
     set_key_equivalent,
 };
 
-use crate::i18n::t;
 use block2::{DynBlock, RcBlock};
 use futures::channel::mpsc::UnboundedSender;
 use objc2::MainThreadMarker;
@@ -181,10 +184,6 @@ pub(crate) enum MenuAction {
     ToggleUserDisplays,
     /// Allow or disallow bypassing Agent Screen's app/prompt blocks (ADR 0032).
     ToggleUnrestricted,
-    /// Detach an active physical User Display from an agent session (ADR 0032).
-    DetachUserDisplay {
-        display: u32,
-    },
     CheckForUpdates,
     /// Install the downloaded update and restart.
     InstallUpdate,
@@ -339,25 +338,6 @@ pub(crate) fn alert(title: &str, text: &str) {
     NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     let _alert = super::hang::Modal::open();
     alert.runModal();
-}
-
-/// An alert asking to go ahead: true when the user picks `go`.
-pub(crate) fn confirm(title: &str, text: &str, go: &str) -> bool {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return false;
-    };
-    let alert = objc2_app_kit::NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(text));
-    alert.addButtonWithTitle(&NSString::from_str(go));
-    alert.addButtonWithTitle(&NSString::from_str(t("Cancel", "取消")));
-    #[expect(
-        deprecated,
-        reason = "menu bar app must force activation to show a confirmation NSAlert above other apps"
-    )]
-    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
-    let _alert = super::hang::Modal::open();
-    alert.runModal() == objc2_app_kit::NSAlertFirstButtonReturn
 }
 
 const TOOLS_LOADED_BY: &str = "ToolsLoadedBy";

@@ -8,7 +8,7 @@ use crate::model::DisplayId;
 use crate::num::to_f32;
 use crate::ui::kit;
 use crate::ui::pointer;
-use crate::ui::shell::{Shell, tell};
+use crate::ui::shell::{Dismissal, Shell, tell};
 use crate::ui::status::{AccessLine, Status, Wait};
 use crate::ui::theme::Theme;
 use gpui::{
@@ -146,7 +146,9 @@ pub(super) fn tile(
             .into_any_element()
     });
     let close = kit::corner_close(format!("close-{id}"), close_label(&label), move |cx| {
-        tell(&dismiss, cx, move |shell, cx| shell.dismiss(id, cx));
+        tell(&dismiss, cx, move |shell, cx| {
+            shell.dismiss(Dismissal::Display(id), cx);
+        });
     });
     let description = if recording {
         tf!("{label}, Recording, {}", "{label}，录制中，{}", status.long)

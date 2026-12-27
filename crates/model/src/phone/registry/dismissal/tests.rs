@@ -1,7 +1,8 @@
 use super::*;
 use crate::model::Owner;
+use crate::phone::PhonePlatform;
 use crate::phone::PhoneRoute;
-use crate::phone::test_support::android_phone;
+use crate::phone::test_support::{android_phone, mirroring, registry, session};
 
 #[test]
 fn dismiss_hides_phone_across_sync_detaches_agent_and_restores_cleanly() {
@@ -486,4 +487,17 @@ fn restoring_usb_while_mirroring_closed_is_not_rehidden_when_mirroring_reopens()
     assert!(!with_ipad.is_dismissed(&ipad.id));
     assert_eq!(with_ipad.shown().len(), 1);
     assert_eq!(with_ipad.shown()[0].info.id, ipad.id);
+}
+
+#[test]
+fn removing_an_iphone_takes_its_mirrored_entry_along_while_both_are_connected() {
+    let usb = session("ios-usb:u", "fanzzzd", PhonePlatform::IosUsb, true);
+    let mirror = mirroring("fanzzzd", true);
+    let other = session("android:a", "Pixel", PhonePlatform::Android, true);
+    let phones = registry(&[&usb, &mirror, &other]);
+    assert_eq!(
+        phones.removed_with("ios-usb:u"),
+        ["ios-usb:u", "ios-mirror:default"]
+    );
+    assert_eq!(phones.removed_with("android:a"), ["android:a"]);
 }
