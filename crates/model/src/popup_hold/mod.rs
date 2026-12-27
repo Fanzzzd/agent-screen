@@ -18,7 +18,7 @@
 //! pop-up closes as it opens, or never shows. The reply then says why, and
 //! to make the click that opens one with `real_input`.
 
-use crate::display_policy::ControlOp;
+use crate::control_method::ControlMethod;
 use crate::input_queue::Opened;
 use crate::keychord::KeyChord;
 use crate::model::Rect;
@@ -26,13 +26,13 @@ use crate::open_menu::{Listed, MENU_LAYER, Menu};
 #[cfg(not(test))]
 use crate::prelude::*;
 
-/// The longest a held grant keeps the agent's app in front, in ms, from
-/// the click that began the hold or from the session's last typing.
-pub const POPUP_HOLD_CAP_MS: u64 = 20_000;
+/// Idle hold duration for an open pop-up, in ms, renewed by typing up to
+/// `POPUP_HOLD_MAX_MS`.
+pub const POPUP_HOLD_CAP_MS: u64 = 5_000;
 
-/// The longest a hold lasts from the click that began it, in ms, however
-/// long the session types.
-pub const POPUP_HOLD_MAX_MS: u64 = 60_000;
+/// Absolute bound on a pop-up hold from the click that opened it, in ms,
+/// matching the hard input-lock dead-man switch (`MAX_LOCK_MS`).
+pub const POPUP_HOLD_MAX_MS: u64 = crate::input_lock::MAX_LOCK_MS;
 
 /// How long a real click's pop-up gets to show before the loan ends, in
 /// ms, and how often to look.
@@ -114,17 +114,17 @@ pub fn after_click(transient: Option<&Transient>, opened_by: Opened, now: u64) -
 /// the holding session on the held display, ends the hold: it chose in the
 /// pop-up, or went elsewhere. A pointer move and a press still held end
 /// nothing: a hover opens a submenu, and the release follows.
-pub const fn is_next_input(op: ControlOp) -> bool {
+pub const fn is_next_input(op: ControlMethod) -> bool {
     matches!(
         op,
-        ControlOp::Click
-            | ControlOp::MouseUp
-            | ControlOp::Drag
-            | ControlOp::Scroll
-            | ControlOp::Key
-            | ControlOp::HoldKey
-            | ControlOp::Type
-            | ControlOp::ElementAction
+        ControlMethod::Click
+            | ControlMethod::MouseUp
+            | ControlMethod::Drag
+            | ControlMethod::Scroll
+            | ControlMethod::Key
+            | ControlMethod::HoldKey
+            | ControlMethod::Type
+            | ControlMethod::ElementAction
     )
 }
 
@@ -150,18 +150,20 @@ impl Next {
     /// What display-scoped operation `op` is, with its `keys` for a key and its
     /// `text` for typed text. Keys that do not parse are `Other`: the call
     /// is refused before it sends anything.
-    pub fn of(op: Option<ControlOp>, keys: Option<&str>, text: Option<&str>) -> Self {
+    pub fn of(op: Option<ControlMethod>, keys: Option<&str>, text: Option<&str>) -> Self {
         /// Return, keypad Enter, Tab and Escape.
         const MOVE_ON: [u16; 4] = [36, 76, 48, 53];
         match op {
-            Some(ControlOp::Key | ControlOp::HoldKey) => match keys.map(KeyChord::parse_sequence) {
-                Some(Ok(chords)) if chords.iter().any(|c| MOVE_ON.contains(&c.code)) => {
-                    Self::MovesOn
+            Some(ControlMethod::Key | ControlMethod::HoldKey) => {
+                match keys.map(KeyChord::parse_sequence) {
+                    Some(Ok(chords)) if chords.iter().any(|c| MOVE_ON.contains(&c.code)) => {
+                        Self::MovesOn
+                    }
+                    Some(Ok(_)) => Self::Typing,
+                    _ => Self::Other,
                 }
-                Some(Ok(_)) => Self::Typing,
-                _ => Self::Other,
-            },
-            Some(ControlOp::Type) => match text {
+            }
+            Some(ControlMethod::Type) => match text {
                 Some(text) if text.contains(['\n', '\r', '\t']) => Self::MovesOn,
                 Some(_) => Self::Typing,
                 None => Self::Other,

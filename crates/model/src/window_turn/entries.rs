@@ -7,6 +7,14 @@ use crate::model::Displays;
 #[cfg(not(test))]
 use crate::prelude::*;
 
+const fn state_after(ev: Ev) -> St {
+    match ev {
+        Ev::Left => St::Gone,
+        Ev::Went => St::Away,
+        Ev::Got | Ev::Back => St::Use,
+    }
+}
+
 impl<H> Displays<H> {
     /// The holder's state for a waiter.
     fn turn_pst(&self, window: WindowId, slot: &Slot, now_ms: u64) -> Pst {
@@ -98,15 +106,7 @@ impl<H> Displays<H> {
             if entry.is_none()
                 && let Some(event) = event
             {
-                entry = Some(Entry::bare(
-                    w,
-                    &slot.app,
-                    match event.ev {
-                        Ev::Left => St::Gone,
-                        Ev::Went => St::Away,
-                        Ev::Got | Ev::Back => St::Use,
-                    },
-                ));
+                entry = Some(Entry::bare(w, &slot.app, state_after(event.ev)));
             }
             if let Some(mut e) = entry {
                 if let Some(event) = event {
@@ -127,15 +127,7 @@ impl<H> Displays<H> {
             if entries.iter().any(|e| e.w == event.w) {
                 continue;
             }
-            let mut e = Entry::bare(
-                event.w,
-                &event.app,
-                match event.ev {
-                    Ev::Left => St::Gone,
-                    Ev::Went => St::Away,
-                    Ev::Got | Ev::Back => St::Use,
-                },
-            );
+            let mut e = Entry::bare(event.w, &event.app, state_after(event.ev));
             e.peer.clone_from(&event.peer);
             e.s = event.s;
             e.ev = Some(event.ev);

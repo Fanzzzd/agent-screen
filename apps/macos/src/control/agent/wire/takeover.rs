@@ -89,12 +89,14 @@ pub(in crate::control) fn request_control_params(
 pub(in crate::control) struct WaitForControlParams {
     pub(in crate::control) timeout_seconds: Option<f64>,
     pub(in crate::control) done_signals: bool,
+    pub(in crate::control) wait_id: Option<u64>,
 }
 
 pub(in crate::control) fn wait_for_control_params(p: &Args<'_>) -> WaitForControlParams {
     WaitForControlParams {
         timeout_seconds: p.number("timeoutSeconds"),
         done_signals: p.flag("doneSignals"),
+        wait_id: super::wait_id_arg(p),
     }
 }
 

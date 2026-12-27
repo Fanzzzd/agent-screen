@@ -1,6 +1,6 @@
 use super::{
     EnqueueError, Grant, GrantEnd, MAX_REQUESTS, MAX_SESSION_REQUESTS, Opened, Owner, Queue,
-    QueueEntry, Request, RequestId, Status, Stop, Times,
+    QueueEntry, Request, RequestId, Seat, Status, Stop, Times, Waiters,
 };
 use crate::model::DisplayId;
 #[cfg(not(test))]
@@ -124,7 +124,9 @@ impl Queue {
             .values()
             .rev()
             .find(|r| &r.owner == owner && r.operation == operation && r.front == front)
-            .filter(|r| !matches!(r.status, Status::Stopped(Stop::Replaced | Stop::Withdrawn)))
+            .filter(|r| {
+                !r.read && !matches!(r.status, Status::Stopped(Stop::Replaced | Stop::Withdrawn))
+            })
             .map(|r| r.id)
     }
 
@@ -134,7 +136,10 @@ impl Queue {
 
     /// The owning session cancels its own request. A queued one stops at
     /// once; a running one keeps its loan until the platform releases held
-    /// input and calls finish. Other sessions' grant share is untouched.
+    /// input and calls finish. A running front request stops the same way:
+    /// its run lets go of it before it sends (`front_may_send`), or, once
+    /// its input went out, completes. Other sessions' grant share is
+    /// untouched.
     pub fn withdraw(&mut self, id: RequestId, owner: &Owner, now: u64) -> bool {
         let Some(r) = self.requests.get_mut(&id) else {
             return false;
@@ -145,8 +150,7 @@ impl Queue {
         match r.status {
             Status::Queued => {
                 let was_ask_only = r.ask_only;
-                r.status = Status::Stopped(Stop::Withdrawn);
-                r.times.ended = Some(now);
+                r.end_unrun(Status::Stopped(Stop::Withdrawn), now);
                 if r.front {
                     return true;
                 }
@@ -155,7 +159,7 @@ impl Queue {
                     self.approval = self.approval.saturating_add(1);
                 }
             }
-            Status::Running if self.active == Some(id) => {
+            Status::Running if r.front || self.active == Some(id) => {
                 r.status = Status::Stopping(Stop::Withdrawn);
             }
             _ => return false,
@@ -229,9 +233,7 @@ impl Queue {
             // After removing `my_pos`, `target_pos` shifted left by 1, so
             // inserting at `target_pos` places `id` immediately after it.
             self.waiting.insert(target_pos, id);
-            if self.approval != u64::MAX {
-                self.approval = self.approval.saturating_add(1);
-            }
+            self.approval = self.approval.saturating_add(1);
         }
         if let Some(r) = self.requests.get_mut(&id) {
             r.deferred_after = Some(after_peer);
@@ -242,36 +244,31 @@ impl Queue {
     /// Compact shared read-only view of every running and queued real-input
     /// request across all sessions (`queue: [{peer, purpose?, s, expectS?, state}]`, #412).
     pub fn entries(&self, now: u64, peer_of: impl Fn(&Owner) -> String) -> Vec<QueueEntry> {
+        let entry = |r: &Request, state| QueueEntry {
+            id: r.id,
+            peer: peer_of(&r.owner),
+            purpose: r.purpose.clone(),
+            s: r.times.elapsed_ms(now) / 1000,
+            expect_s: r.expect_secs,
+            state,
+        };
         let mut out = Vec::new();
         if let Some(active_id) = self.active
             && let Some(r) = self.requests.get(&active_id)
         {
-            out.push(QueueEntry {
-                id: r.id,
-                peer: peer_of(&r.owner),
-                purpose: r.purpose.clone(),
-                s: r.times.elapsed_ms(now) / 1000,
-                expect_s: r.expect_secs,
-                state: "running",
-            });
+            out.push(entry(r, "running"));
         }
         // Running front requests execute outside the single pointer-grant slot
-        // (`self.active`), so include them alongside `self.active` as `running`.
+        // (`self.active`), so include them alongside `self.active` as `running`,
+        // a withdrawn one until its run lets go.
         let mut front_running: Vec<&Request> = self
             .requests
             .values()
-            .filter(|r| r.status == Status::Running && r.front && Some(r.id) != self.active)
+            .filter(|r| r.front && matches!(r.status, Status::Running | Status::Stopping(_)))
             .collect();
         front_running.sort_by_key(|r| r.id);
         for r in front_running {
-            out.push(QueueEntry {
-                id: r.id,
-                peer: peer_of(&r.owner),
-                purpose: r.purpose.clone(),
-                s: r.times.elapsed_ms(now) / 1000,
-                expect_s: r.expect_secs,
-                state: "running",
-            });
+            out.push(entry(r, "running"));
         }
         for &id in &self.waiting {
             if let Some(r) = self.requests.get(&id) {
@@ -280,18 +277,12 @@ impl Queue {
                 } else {
                     "waiting"
                 };
-                out.push(QueueEntry {
-                    id: r.id,
-                    peer: peer_of(&r.owner),
-                    purpose: r.purpose.clone(),
-                    s: r.times.elapsed_ms(now) / 1000,
-                    expect_s: r.expect_secs,
-                    state,
-                });
+                out.push(entry(r, state));
             }
         }
         // Front-blocked requests bypass the pointer-grant FIFO (`waiting`)
-        // because they run in the background once the user's window blurs,
+        // because they run through the background route once the user's window
+        // blurs,
         // but they are still queued in the Input Queue and belong in the
         // shared read-only summary.
         let mut front_queued: Vec<&Request> = self
@@ -301,14 +292,7 @@ impl Queue {
             .collect();
         front_queued.sort_by_key(|r| r.id);
         for r in front_queued {
-            out.push(QueueEntry {
-                id: r.id,
-                peer: peer_of(&r.owner),
-                purpose: r.purpose.clone(),
-                s: r.times.elapsed_ms(now) / 1000,
-                expect_s: r.expect_secs,
-                state: "waiting_for_app",
-            });
+            out.push(entry(r, "waiting_for_app"));
         }
         out
     }
@@ -345,7 +329,8 @@ impl Queue {
     /// Queue an action that only the user's front app blocks: their window
     /// of the target's app has focus, so posting it would reach their
     /// window or take its focus. It waits outside the grant's FIFO, and
-    /// `start_front` runs it once the app is no longer in front. A newer
+    /// `start_front` runs it once the app is no longer in front, while a
+    /// call waits for it. A newer
     /// action of the same owner replaces it, as for loans.
     pub fn enqueue_front(
         &mut self,
@@ -376,7 +361,10 @@ impl Queue {
         self.tick(now);
         let mode_grant = self.mode_grant().is_some();
         if let Some(r) = self.requests.get_mut(&id) {
-            r.waiters += 1;
+            // The caller asks for its place with `seat`.
+            if r.counts_waiter() {
+                r.waiters.join();
+            }
             // Never weaken protection on retry: attaching a protected or
             // per-request `each` plan to an earlier unprotected/planless
             // request upgrades its flags, invalidates stale approval state,
@@ -463,8 +451,7 @@ impl Queue {
                 return false;
             };
             if r.owner == owner && replaces {
-                r.status = Status::Stopped(Stop::Replaced);
-                r.times.ended = Some(now);
+                r.end_unrun(Status::Stopped(Stop::Replaced), now);
                 replaced_any = true;
                 false
             } else {
@@ -472,35 +459,11 @@ impl Queue {
             }
         });
         if replaces {
-            self.drop_fronts(&owner);
-        }
-        if front {
-            self.requests.insert(
-                id,
-                Request {
-                    id,
-                    owner,
-                    operation,
-                    reason,
-                    status: Status::Queued,
-                    waiters: 1,
-                    times: Times {
-                        asked: now,
-                        ..Times::default()
-                    },
-                    front: true,
-                    ask_only: false,
-                    each: false,
-                    approved: false,
-                    purpose: None,
-                    expect_secs: None,
-                    deferred_after: None,
-                },
-            );
-            return Ok(id);
+            self.replace_fronts(&owner);
         }
         let mut allowed = None;
-        if !self.takeovers.contains(&owner.display)
+        if !front
+            && !self.takeovers.contains(&owner.display)
             && let Some(grant) = self.grant.as_mut()
             && grant.scoped_display.is_none_or(|d| d == owner.display)
             && (grant.scoped_display.is_none() || !ask_only)
@@ -519,28 +482,31 @@ impl Queue {
                 operation,
                 reason,
                 status: Status::Queued,
-                waiters: 1,
+                waiters: Waiters::submitter(),
                 times: Times {
                     asked: now,
                     allowed,
                     ..Times::default()
                 },
-                front: false,
+                front,
                 ask_only,
                 each,
                 approved: false,
                 purpose: None,
                 expect_secs: None,
                 deferred_after: None,
+                sent: None,
+                read: false,
             },
         );
+        if front {
+            return Ok(id);
+        }
         self.waiting.push_back(id);
         // Invalidate any rendered card's approval token whenever the waiting
         // queue changes, so an in-flight Allow (e.g. awaiting `real_input::save`)
         // cannot approve a request that was absent from the card the user clicked.
-        if self.approval != u64::MAX {
-            self.approval = self.approval.saturating_add(1);
-        }
+        self.approval = self.approval.saturating_add(1);
         self.refresh_idle(now);
         Ok(id)
     }
@@ -553,23 +519,40 @@ impl Queue {
         true
     }
 
-    /// One more of the agent's calls waits for it.
-    pub fn attach(&mut self, id: RequestId, now: u64) {
-        if let Some(r) = self.requests.get_mut(&id)
-            && r.status == Status::Queued
-        {
-            r.waiters += 1;
-        }
+    /// One more of the agent's calls waits for it. A front request counts
+    /// its waiters whatever its state: another call may join while one
+    /// sends it, and each reads how it ended.
+    pub fn attach(&mut self, id: RequestId, now: u64) -> Option<Seat> {
+        let seat = self
+            .requests
+            .get_mut(&id)
+            .filter(|r| r.counts_waiter())
+            .map(|r| r.waiters.join());
         self.refresh_idle(now);
+        seat
+    }
+
+    /// The place of the call that just submitted `id`.
+    pub fn seat(&self, id: RequestId) -> Option<Seat> {
+        self.request(id).map(|r| r.waiters.latest())
+    }
+
+    /// Whether a Takeover started or ended since the call of `seat` came to
+    /// wait for `id`, so it must not start it.
+    pub fn outdated(&self, id: RequestId, seat: &Seat) -> bool {
+        self.request(id)
+            .is_some_and(|r| r.waiters.is_outdated(seat))
     }
 
     /// One of the agent's calls stopped waiting; the request keeps its
     /// place, and is detached once the last waiting call leaves.
-    pub fn detach(&mut self, id: RequestId, now: u64) {
-        if let Some(r) = self.requests.get_mut(&id)
-            && r.status == Status::Queued
-        {
-            r.waiters = r.waiters.saturating_sub(1);
+    pub fn detach(&mut self, id: RequestId, seat: Seat, now: u64) {
+        if let Some(r) = self.requests.get_mut(&id) {
+            r.waiters.leave(seat);
+            if !r.front && !r.attached() && r.status == Status::Running {
+                let owner = r.owner.clone();
+                self.withdraw(id, &owner, now);
+            }
         }
         self.refresh_idle(now);
     }

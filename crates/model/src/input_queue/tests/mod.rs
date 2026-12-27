@@ -27,6 +27,12 @@ fn queue() -> Queue {
     q
 }
 
+/// A call that joined since the last Takeover stops waiting.
+fn leave(q: &mut Queue, id: RequestId, now: u64) {
+    let seat = q.seat(id).unwrap();
+    q.detach(id, seat, now);
+}
+
 fn restored(q: &mut Queue) {
     let end = q.pending_end().unwrap();
     assert!(q.acknowledge_end(end.id));
@@ -93,10 +99,10 @@ fn clicking(mode: Mode) -> (Queue, RequestId) {
 }
 
 /// A grant held for the pop-up session a's real click opened on
-/// display 1, until `20_100`.
+/// display 1, until `100 + POPUP_HOLD_CAP_MS`.
 fn held() -> (Queue, RequestId) {
     let (mut q, click) = clicking(Mode::Auto);
-    assert!(q.hold_popup(click, 77, 20_100));
+    assert!(q.hold_popup(click, 77, 100 + crate::popup_hold::POPUP_HOLD_CAP_MS));
     assert!(q.finish(click, 100));
     q.done(&owner("a", 1), 100);
     assert!(q.popup_hold().is_some());

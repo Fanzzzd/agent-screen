@@ -13,28 +13,28 @@ pub(crate) mod observer;
 mod portal_return;
 mod restore;
 pub(super) mod returning;
-pub(crate) use menu::pick_menu_item;
+pub(crate) use menu::{pick_menu_item, set_menu_wait_for_tests};
 pub(crate) use observer::{
-    ObserverToken, cached_observer_tapped_idle, debug_down, debug_is_down, debug_observer_timeout,
-    note_user_input, note_user_touch, observer_enabled, observer_tapped_idle, observer_token,
-    recover_observer, user_event_at, user_input_seq, watch, watching,
+    ObserverToken, UserStill, cached_observer_tapped_idle, debug_down, debug_is_down,
+    debug_observer_timeout, note_user_activity, note_user_input, observer_enabled,
+    observer_tapped_idle, observer_token, recover_observer, user_event_at, user_input_seq, watch,
+    watching,
 };
 pub(crate) use observer::{check_tap_health, last_seen_idle, tap_checks, tidy_tapped_idle};
 pub(crate) use portal_return::{remap_after_exit, session_pause};
 
 pub(crate) use buttons::{
-    button_down_except, button_slot_change, clear_held_user_buttons, held_user_buttons,
-    owes_release, replayed_user_buttons, user_button_down, user_buttons_event,
+    button_down_except, button_slot_change, clear_held_user_buttons, delivered_button_down,
+    delivered_buttons_mask, user_button_down, user_buttons_event,
 };
-#[cfg(test)]
-pub(crate) use observer::{noted_here, observer_user_idle, user_event};
-
-#[cfg(test)]
-pub(crate) use buttons::user_buttons;
 pub(crate) use direct::{
     direct_click, direct_drag, direct_hold_key, direct_key, direct_move, direct_scroll, direct_type,
 };
 pub(crate) use gestures::{Checks, click_at, drag};
+#[cfg(test)]
+pub(crate) use observer::activity_here;
+#[cfg(test)]
+pub(crate) use observer::{observer_user_idle, user_event};
 pub(crate) use restore::{
     Saved, come_forward, cursor_location, debug_forward, restore, restore_by_mode, save,
     still_front,
@@ -58,22 +58,9 @@ pub(crate) use turn::*;
 /// "ASQ!" in the event's source user data.
 pub(crate) const TAG: i64 = 0x4153_5121;
 
-/// Whether `EventSourceUserData` marks an event Agent Screen itself posted
-/// or replayed (`real_input::TAG`, `key_hold::is_replay(mark)`,
-/// `armed_hold::TAG`, or `activation_hold::is_replay(mark)`).
+/// Whether `EventSourceUserData` marks an event Agent Screen itself posted or replayed.
 pub(crate) fn is_agent_screen_tag(mark: i64) -> bool {
-    super::activation_hold::is_replay(mark)
-        || mark == TAG
-        || super::key_hold::is_replay(mark)
-        || mark == super::armed_hold::TAG
-}
-
-#[link(name = "CoreGraphics", kind = "framework")]
-unsafe extern "C" {
-    fn CGWarpMouseCursorPosition(point: CGPoint) -> i32;
-    fn CGAssociateMouseAndMouseCursorPosition(connected: bool) -> i32;
-    fn CGEventSourceButtonState(state: CGEventSourceStateID, button: u32) -> bool;
-    fn CGEventSourceFlagsState(state: CGEventSourceStateID) -> CGEventFlags;
+    super::activation_hold::is_replay(mark) || mark == TAG || super::key_hold::is_replay(mark)
 }
 
 /// An event this module posted.
@@ -88,11 +75,20 @@ pub(crate) enum Outcome {
     Done,
     /// Nothing was pressed.
     Refused(&'static str),
-    /// Stopped partway; the button the loan pressed was let go.
+    /// Stopped after some input went out. Safety checks may suppress release.
     Stopped(&'static str),
 }
 
 impl Outcome {
+    /// Why it failed, if it did, and whether any input went out.
+    pub(crate) fn receipt(&self) -> (Option<&'static str>, bool) {
+        match self {
+            Self::Done => (None, true),
+            Self::Stopped(why) => (Some(why), true),
+            Self::Refused(why) => (Some(why), false),
+        }
+    }
+
     fn fail(started: bool, why: &'static str) -> Self {
         if started {
             Self::Stopped(why)
@@ -112,7 +108,7 @@ fn begin_session(loan: Option<i32>) -> Result<(SessionTurn, CFRetained<CGEventSo
             "another operation holds the session's keyboard or pointer",
         ));
     };
-    if let Some(why) = inputs_busy() {
+    if let Some(why) = wait_for_inputs_free() {
         return Err(Outcome::Refused(why));
     }
     let Some(source) = CGEventSource::new(CGEventSourceStateID::HIDSystemState) else {
@@ -123,23 +119,62 @@ fn begin_session(loan: Option<i32>) -> Result<(SessionTurn, CFRetained<CGEventSo
     Ok((session, source))
 }
 
-fn begin_poster(loan: Option<i32>, flags: CGEventFlags) -> Result<(SessionTurn, Poster), Outcome> {
+fn begin_poster(
+    loan: Option<i32>,
+    flags: CGEventFlags,
+    gate: super::armed_hold::LoanGate<'_>,
+) -> Result<(SessionTurn, Poster<'_>), Outcome> {
     let (session, source) = begin_session(loan)?;
     Ok((
         session,
         Poster {
             source: Some(source),
             flags,
+            gate,
         },
     ))
 }
 
-struct Poster {
-    source: Option<CFRetained<CGEventSource>>,
-    flags: CGEventFlags,
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum PostError {
+    Create,
+    Cancelled,
 }
 
-impl Poster {
+impl PostError {
+    fn reason(self, create_err: &'static str) -> &'static str {
+        match self {
+            Self::Create => create_err,
+            Self::Cancelled => "the loan was cancelled",
+        }
+    }
+
+    fn outcome(self, started: bool, create_err: &'static str) -> Outcome {
+        Outcome::fail(started, self.reason(create_err))
+    }
+}
+
+/// Prepare pre-post idle BEFORE acquiring `armed_hold::POST_GATE`, then
+/// atomically verify `gate` and post `event` so Stop/timeout can never race
+/// between authorization and `CGEvent::post`.
+fn post_gated_event(gate: super::armed_hold::LoanGate<'_>, event: &CGEvent) -> bool {
+    let idle = super::ime::prepare_post_idle();
+    let posted = gate.post(|| {
+        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
+    });
+    if posted {
+        super::ime::commit_posted(idle);
+    }
+    posted
+}
+
+struct Poster<'a> {
+    source: Option<CFRetained<CGEventSource>>,
+    flags: CGEventFlags,
+    gate: super::armed_hold::LoanGate<'a>,
+}
+
+impl Poster<'_> {
     fn event(&self, kind: CGEventType, at: (f64, f64)) -> Option<CFRetained<CGEvent>> {
         self.mouse(kind, at, CGMouseButton::Left, 1)
     }
@@ -179,11 +214,27 @@ impl Poster {
         Some(event)
     }
 
-    fn post(&self, kind: CGEventType, at: (f64, f64)) -> bool {
-        Self::send(self.event(kind, at))
+    fn post_gated(&self, kind: CGEventType, at: (f64, f64)) -> Result<(), PostError> {
+        self.send_gated(self.event(kind, at))
     }
 
-    fn send(event: Option<CFRetained<CGEvent>>) -> bool {
+    fn send_gated(&self, event: Option<CFRetained<CGEvent>>) -> Result<(), PostError> {
+        let Some(event) = event else {
+            return Err(PostError::Create);
+        };
+        if !post_gated_event(self.gate, &event) {
+            return Err(PostError::Cancelled);
+        }
+        Ok(())
+    }
+
+    /// Unconditional post reserved strictly for abort-cleanup drags of an
+    /// already-pressed synthetic button before `Release::drop`.
+    fn post_abort(&self, kind: CGEventType, at: (f64, f64)) -> bool {
+        Self::send_abort(self.event(kind, at))
+    }
+
+    fn send_abort(event: Option<CFRetained<CGEvent>>) -> bool {
         let Some(event) = event else {
             return false;
         };
@@ -205,6 +256,52 @@ struct Release {
     button: u8,
 }
 
+impl Release {
+    fn abort_to_source(
+        &mut self,
+        source: Option<i32>,
+        from: (f64, f64),
+        allowed: impl FnOnce() -> bool,
+    ) {
+        self.pressed = false;
+        dispatch_abort(
+            source,
+            secure_blocked(),
+            allowed,
+            self.button,
+            buttons,
+            |pid| {
+                CGEvent::set_location(Some(&self.event), CGPoint::new(from.0, from.1));
+                CGEvent::set_integer_value_field(
+                    Some(&self.event),
+                    CGEventField::EventSourceUserData,
+                    TAG,
+                );
+                super::ime::note_posted();
+                CGEvent::post_to_pid(pid, Some(&self.event));
+            },
+        );
+    }
+}
+
+fn dispatch_abort(
+    source: Option<i32>,
+    secure: bool,
+    allowed: impl FnOnce() -> bool,
+    button: u8,
+    current: impl FnOnce() -> agent_screen_model::key_hold::UserButtons,
+    post: impl FnOnce(i32),
+) {
+    if let Some(pid) = source
+        && pid > 0
+        && !secure
+        && allowed()
+        && current().should_release_synthetic(button)
+    {
+        post(pid);
+    }
+}
+
 impl Drop for Release {
     fn drop(&mut self) {
         if self.pressed && buttons().should_release_synthetic(self.button) {
@@ -219,25 +316,61 @@ fn secure_blocked() -> bool {
     !crate::autonomy::unrestricted() && super::ime::secure_input()
 }
 
+const ALREADY_HELD: &str = "a mouse button or modifier is already held";
+
+fn wait_for_inputs_free() -> Option<&'static str> {
+    let emg = super::armed_hold::emergency_seq();
+    let mut why = inputs_busy()?;
+    if why != ALREADY_HELD {
+        return Some(why);
+    }
+    let deadline = std::time::Instant::now()
+        + Duration::from_millis(agent_screen_model::input_lock::BUSY_WAIT_MS);
+    let poll = Duration::from_millis(agent_screen_model::input_lock::BUSY_POLL_MS);
+    while std::time::Instant::now() < deadline {
+        if super::armed_hold::emergency_seq() != emg {
+            return Some("the loan was cancelled");
+        }
+        if touched() {
+            return Some(interruption().unwrap_or("the approval ended"));
+        }
+        std::thread::sleep(poll);
+        if super::armed_hold::emergency_seq() != emg {
+            return Some("the loan was cancelled");
+        }
+        match inputs_busy() {
+            None => return None,
+            Some(next) if next != ALREADY_HELD => return Some(next),
+            Some(next) => why = next,
+        }
+    }
+    Some(why)
+}
+
 /// Input the user holds, or secure input: a loan may not start.
 fn inputs_busy() -> Option<&'static str> {
     if secure_blocked() {
         return Some("secure input is on, as for a password field");
     }
-    let held = user_button_down()
+    let button_down = if super::armed_hold::locked() {
+        delivered_button_down()
+    } else {
+        user_button_down()
+    };
+    let held = button_down
         || (0..3).any(|button| {
-            // SAFETY: plain enum and integer arguments; the call only reads the session's button state.
-            unsafe { CGEventSourceButtonState(CGEventSourceStateID::CombinedSessionState, button) }
+            CGEventSource::button_state(
+                CGEventSourceStateID::CombinedSessionState,
+                CGMouseButton(button),
+            )
         })
-        // SAFETY: a plain enum argument; the call only reads the session's modifier flags.
-        || unsafe { CGEventSourceFlagsState(CGEventSourceStateID::CombinedSessionState) }.0
-            & (CGEventFlags::MaskShift
+        || CGEventSource::flags_state(CGEventSourceStateID::CombinedSessionState).intersects(
+            CGEventFlags::MaskShift
                 | CGEventFlags::MaskControl
                 | CGEventFlags::MaskAlternate
-                | CGEventFlags::MaskCommand)
-                .0
-            != 0;
-    held.then_some("a mouse button or modifier is already held")
+                | CGEventFlags::MaskCommand,
+        );
+    held.then_some(ALREADY_HELD)
 }
 
 /// The pace of a drag with the user's pointer, after its window came
@@ -268,7 +401,7 @@ pub(crate) enum DragPhase {
     Release,
 }
 
-fn press_escape(poster: &Poster, src_pid: i32, can_escape: &impl Fn() -> bool) {
+fn press_escape(poster: &Poster<'_>, src_pid: i32, can_escape: &impl Fn() -> bool) {
     let may_press = || {
         !touched()
             && !secure_blocked()

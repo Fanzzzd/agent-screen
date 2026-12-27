@@ -249,6 +249,84 @@ pub(super) fn filter(id: DisplayId) -> Result<(SCContentFilter, Option<FilterPla
     FilterPlan::read(id, &frames).build(&frames, false)
 }
 
+/// In-memory desktop thumbnails captured at one display-change stamp.
+pub(crate) struct DesktopPreviews {
+    pub(crate) change: super::cg::DisplayChangeState,
+    pub(crate) pictures: Vec<(DisplayId, Vec<u8>)>,
+}
+
+/// One local thumbnail per active user screen for the Displays window.
+/// Excluding this app keeps the arrangement editor out of its own picture.
+pub(crate) fn desktop_previews(
+    inventory: &agent_screen_model::inventory::Inventory,
+) -> DesktopPreviews {
+    use super::cg;
+    let state = cg::display_change_state();
+    let empty = DesktopPreviews {
+        change: state,
+        pictures: Vec::new(),
+    };
+    if state.reconfiguring || cg::screen_locked() || !super::permissions::screen_recording() {
+        return empty;
+    }
+    let Ok(content) = content(true) else {
+        return empty;
+    };
+    let apps = content.applications();
+    let excluded: Vec<_> = apps
+        .iter()
+        .filter(|a| a.process_id() == crate::num::own_pid())
+        .collect();
+    let displays = content.displays();
+    let physical = cg::physical_displays();
+    let mut pictures = Vec::new();
+    for tile in inventory.ui_tiles() {
+        let id = tile.display.id();
+        if !tile.active || !physical.contains(&id) || cg::unit_twin(id).is_some() {
+            continue;
+        }
+        let Some(display) = displays.iter().find(|d| d.display_id() == id) else {
+            continue;
+        };
+        let frame = display.frame();
+        let bounds = tile.bounds;
+        if Rect::new(
+            frame.origin.x,
+            frame.origin.y,
+            frame.size.width,
+            frame.size.height,
+        ) != bounds
+            || cg::display_change_state() != state
+        {
+            continue;
+        }
+        let Ok(filter) = SCContentFilter::create()
+            .with_display(display)
+            .with_excluding_applications(&excluded, &[])
+            .build()
+        else {
+            continue;
+        };
+        let scale = (800. / bounds.width).min(480. / bounds.height).min(1.);
+        let config = SCStreamConfiguration::new()
+            .with_width(whole((bounds.width * scale).round().max(1.)))
+            .with_height(whole((bounds.height * scale).round().max(1.)))
+            .with_shows_cursor(false);
+        if let Ok(image) = SCScreenshotManager::capture_image(&filter, &config)
+            && let Ok(shot) = encode(&image, Format::Jpeg)
+        {
+            pictures.push((id, shot.data));
+        }
+    }
+    if cg::display_change_state() != state || cg::screen_locked() {
+        pictures.clear();
+    }
+    DesktopPreviews {
+        change: state,
+        pictures,
+    }
+}
+
 /// Agent screenshots leave out wallpaper and desktop icons. ScreenCaptureKit
 /// refuses to capture an empty picture.
 fn plain_filter(id: DisplayId) -> Result<Option<SCContentFilter>, String> {
@@ -301,20 +379,9 @@ pub(crate) fn display(
             .map(Some)
             .map_err(|e| e.to_string())
     };
-    let mut result = capture(size, source);
-    // ScreenCaptureKit sometimes fails to start the capture for a moment,
-    // after a window on the display was resized: try again a few times.
-    for wait in [100, 300, 700] {
-        if result.is_ok() {
-            break;
-        }
-        forget();
-        std::thread::sleep(Duration::from_millis(wait));
-        result = capture(size, source);
-    }
-    // Still failing on a region: cut it from a whole capture instead.
-    if let (Err(error), Some(region)) = (&result, source) {
-        tracing::debug!("zoom of display {id} failed ({error}); cropping a whole capture");
+    // ScreenCaptureKit refuses a region with nothing in it, however often it
+    // is asked. Cut that from a whole capture.
+    let cut = |region: Rect| -> Result<Shot, String> {
         let bounds = super::cg::display_bounds(id);
         let scale = (size.0 / region.width)
             .max(size.1 / region.height)
@@ -323,24 +390,38 @@ pub(crate) fn display(
             (bounds.width * scale).round(),
             (bounds.height * scale).round(),
         );
-        match capture(whole, None) {
-            Ok(Some(image)) => {
-                let pixels = Rect::new(
-                    region.x * scale,
-                    region.y * scale,
-                    region.width * scale,
-                    region.height * scale,
-                );
-                return crop(&image, pixels, size, format);
-            }
-            Ok(None) => return plain(size, format),
-            Err(_) => {}
+        let Some(image) = capture(whole, None)? else {
+            return plain(size, format);
+        };
+        let pixels = Rect::new(
+            region.x * scale,
+            region.y * scale,
+            region.width * scale,
+            region.height * scale,
+        );
+        crop(&image, pixels, size, format)
+    };
+    let shoot = || match (capture(size, source), source) {
+        (Ok(Some(image)), _) => encode(&image, format),
+        (Ok(None), _) => plain(size, format),
+        (Err(error), Some(region)) => {
+            tracing::debug!("zoom of display {id} failed ({error}); cropping a whole capture");
+            cut(region)
         }
+        (Err(error), None) => Err(error),
+    };
+    let mut result = shoot();
+    // ScreenCaptureKit sometimes fails to start the capture for a moment,
+    // after a window on the display was resized: try again a few times.
+    for wait in [100, 300, 700] {
+        if result.is_ok() {
+            break;
+        }
+        forget();
+        std::thread::sleep(Duration::from_millis(wait));
+        result = shoot();
     }
-    match result? {
-        Some(image) => encode(&image, format),
-        None => plain(size, format),
-    }
+    result
 }
 
 #[cfg(debug_assertions)]

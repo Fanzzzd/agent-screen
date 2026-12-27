@@ -1,10 +1,10 @@
 //! The Dismissal sheet laid over a display's picture.
 
-use super::{INSET, SCREEN_RADIUS, Sheet, Viewer};
+use super::{SCREEN_RADIUS, Sheet, Viewer};
 use crate::dismissal::Item;
 use crate::i18n::t;
 use crate::model::Fate;
-use crate::ui::kit::control_radius;
+use crate::ui::kit::{ButtonSize, Fill};
 use crate::ui::shell::tell;
 use crate::ui::theme::Theme;
 use gpui::{
@@ -53,10 +53,7 @@ impl Viewer {
                 }
             }))
             .absolute()
-            .top_0()
-            .bottom(px(INSET))
-            .left(px(INSET))
-            .right(px(INSET))
+            .inset_0()
             .rounded(px(SCREEN_RADIUS))
             .bg(theme.scrim)
             .flex()
@@ -215,24 +212,17 @@ pub(super) fn sheet_button(
     color: Option<Hsla>,
     theme: &Theme,
 ) -> gpui::Stateful<gpui::Div> {
-    let (bg, hover, fg) = match color {
-        Some(c) => (c.opacity(0.88), c, gpui::white()),
-        None => (theme.control, theme.control_hover, theme.label),
-    };
+    let Fill { bg, hover, fg } = Fill::prominent(color, theme);
     div()
         .id(id)
         .role(Role::Button)
         .aria_label(title)
-        .h(px(28.))
-        .px(px(14.))
+        .map(|d| ButtonSize::Large.style(d))
         .flex()
         .items_center()
-        .rounded(control_radius(28.))
         .bg(bg)
         .hover(move |s| s.bg(hover))
         .active(|s| s.opacity(0.7))
-        .text_size(px(12.))
-        .font_weight(gpui::FontWeight::SEMIBOLD)
         .text_color(fg)
         .gap(px(6.))
         .child(title)

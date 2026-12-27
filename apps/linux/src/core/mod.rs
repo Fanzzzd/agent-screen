@@ -2,19 +2,53 @@
 //! adoption across restarts, and active `wait_for_change` cancellation tokens.
 
 pub(crate) mod display;
-#[cfg(target_os = "linux")]
 pub(crate) mod ui_api;
-#[cfg(target_os = "linux")]
 pub(crate) mod windows;
 
 use self::display::LinuxDisplay;
-#[cfg(target_os = "linux")]
 use agent_screen_mcp::ledger::Ledger;
 use agent_screen_model::model::{DEFAULT_SIZE, DisplayId, EndReason};
 use parking_lot::Mutex;
 use std::collections::HashMap;
 use std::sync::Arc;
+use std::time::{Duration, Instant};
 use tokio_util::sync::CancellationToken;
+
+const EARLY_CANCEL_TTL: Duration = Duration::from_secs(30);
+const MAX_EARLY_CANCELS: usize = 256;
+
+enum WaitSlot {
+    Running(u64, CancellationToken),
+    Cancelled(Instant, u64),
+}
+
+fn prune_early_cancels(waits: &mut HashMap<(u64, u64), WaitSlot>) {
+    waits.retain(
+        |_, slot| !matches!(slot, WaitSlot::Cancelled(at, _) if at.elapsed() > EARLY_CANCEL_TTL),
+    );
+}
+
+fn evict_excess_early_cancels(waits: &mut HashMap<(u64, u64), WaitSlot>) {
+    loop {
+        let mut count = 0usize;
+        let mut oldest: Option<((u64, u64), Instant, u64)> = None;
+        for (&key, slot) in &*waits {
+            if let WaitSlot::Cancelled(at, seq) = *slot {
+                count += 1;
+                if oldest.is_none_or(|(_, old_at, old_seq)| (at, seq) < (old_at, old_seq)) {
+                    oldest = Some((key, at, seq));
+                }
+            }
+        }
+        if count < MAX_EARLY_CANCELS {
+            break;
+        }
+        let Some((key, _, _)) = oldest else {
+            break;
+        };
+        waits.remove(&key);
+    }
+}
 
 /// Metadata recorded when a display ends so stale follow-up calls get an `ended` error.
 #[derive(Clone, Debug)]
@@ -26,9 +60,7 @@ pub(crate) struct EndedDisplay {
 /// Shared daemon state managing every live Linux Agent Display.
 pub(crate) struct Core {
     inner: Mutex<CoreState>,
-    #[cfg(target_os = "linux")]
     persist_lock: Mutex<()>,
-    #[cfg(target_os = "linux")]
     ui_rev: tokio::sync::watch::Sender<u64>,
 }
 
@@ -40,12 +72,11 @@ struct CoreState {
     ended: HashMap<DisplayId, EndedDisplay>,
     connection_sessions: HashMap<u64, String>,
     session_create_locks: HashMap<String, Arc<tokio::sync::Mutex<()>>>,
-    waits: HashMap<(u64, u64), (u64, CancellationToken)>,
+    waits: HashMap<(u64, u64), WaitSlot>,
 }
 
 impl Core {
     pub(crate) fn new() -> Arc<Self> {
-        #[cfg(target_os = "linux")]
         let (ui_rev, _) = tokio::sync::watch::channel(0_u64);
         Arc::new(Self {
             inner: Mutex::new(CoreState {
@@ -58,24 +89,26 @@ impl Core {
                 session_create_locks: HashMap::new(),
                 waits: HashMap::new(),
             }),
-            #[cfg(target_os = "linux")]
             persist_lock: Mutex::new(()),
-            #[cfg(target_os = "linux")]
             ui_rev,
         })
     }
 
-    #[cfg(target_os = "linux")]
+    /// Put a display a test made in place.
+    #[cfg(test)]
+    pub(crate) fn show(&self, display: LinuxDisplay) {
+        let mut inner = self.inner.lock();
+        inner.displays.insert(display.id, Arc::new(display));
+    }
+
     pub(crate) fn subscribe_ui(&self) -> tokio::sync::watch::Receiver<u64> {
         self.ui_rev.subscribe()
     }
 
-    #[cfg(target_os = "linux")]
     pub(crate) fn notify_ui(&self) {
         self.ui_rev.send_modify(|rev| *rev = rev.saturating_add(1));
     }
 
-    #[cfg(target_os = "linux")]
     fn session_create_lock(&self, session_key: &str) -> Arc<tokio::sync::Mutex<()>> {
         let mut state = self.inner.lock();
         state
@@ -90,7 +123,6 @@ impl Core {
 
     /// Re-attach any surviving headless Sway displays found under `$XDG_RUNTIME_DIR`,
     /// binding each to its persisted ownership & profile record verified by Sway PID.
-    #[cfg(target_os = "linux")]
     pub(crate) async fn recover_surviving_displays(&self) {
         let base = crate::state::runtime_dir();
         let saved = crate::state::load_saved_displays();
@@ -117,7 +149,6 @@ impl Core {
 
     /// Persist ownership and profile tokens for all live and verified pending displays
     /// so consecutive daemon crashes before reconnection never lose recovery state.
-    #[cfg(target_os = "linux")]
     pub(crate) fn persist_display_ownership(&self) {
         let _persist_guard = self.persist_lock.lock();
         let mut entries: Vec<crate::state::SavedDisplayMeta> = {
@@ -153,9 +184,11 @@ impl Core {
         let (wait_tokens, displays_to_release): (Vec<CancellationToken>, Vec<Arc<LinuxDisplay>>) = {
             let mut inner = self.inner.lock();
             let mut tokens = Vec::new();
-            inner.waits.retain(|&(conn, _), (_, tok)| {
+            inner.waits.retain(|&(conn, _), slot| {
                 if conn == connection {
-                    tokens.push(tok.clone());
+                    if let WaitSlot::Running(_, tok) = slot {
+                        tokens.push(tok.clone());
+                    }
                     false
                 } else {
                     true
@@ -182,19 +215,15 @@ impl Core {
         for tok in wait_tokens {
             tok.cancel();
         }
-        #[cfg(target_os = "linux")]
         for display in displays_to_release {
             display.input.cancel_all();
         }
-        #[cfg(not(target_os = "linux"))]
-        let _ = displays_to_release;
     }
 
     /// Return an existing display for this session, adopt surviving displays
     /// verified against the trusted persistent `ledger`, or start a new headless
     /// Sway compositor. Serialized per session so concurrent `new: false` calls
     /// never race to create duplicate displays.
-    #[cfg(target_os = "linux")]
     #[expect(
         clippy::too_many_arguments,
         reason = "mirrors CreateDisplayRequest parameters cleanly"
@@ -271,7 +300,6 @@ impl Core {
         Ok((display, false, false))
     }
 
-    #[cfg(target_os = "linux")]
     fn adopt_surviving(
         &self,
         trusted_orphans: &[(u64, Vec<i64>)],
@@ -367,7 +395,6 @@ impl Core {
             );
             display
         };
-        #[cfg(target_os = "linux")]
         self.persist_display_ownership();
         removed.shutdown();
         Some(removed)
@@ -376,33 +403,63 @@ impl Core {
     pub(crate) fn register_wait(&self, connection: u64, wait_id: u64) -> (u64, CancellationToken) {
         let token = CancellationToken::new();
         let mut inner = self.inner.lock();
+        prune_early_cancels(&mut inner.waits);
+        if matches!(
+            inner.waits.get(&(connection, wait_id)),
+            Some(WaitSlot::Cancelled(_, _))
+        ) {
+            inner.waits.remove(&(connection, wait_id));
+            token.cancel();
+            return (0, token);
+        }
         let seq = inner.next_wait_seq;
-        inner.next_wait_seq = inner.next_wait_seq.saturating_add(1);
-        if let Some((_, prev)) = inner
+        inner.next_wait_seq = inner.next_wait_seq.wrapping_add(1).max(1);
+        if let Some(WaitSlot::Running(_, prev)) = inner
             .waits
-            .insert((connection, wait_id), (seq, token.clone()))
+            .insert((connection, wait_id), WaitSlot::Running(seq, token.clone()))
         {
             prev.cancel();
         }
         (seq, token)
     }
 
+    #[cfg(test)]
+    pub(crate) fn is_waiting(&self, connection: u64, wait_id: u64) -> bool {
+        let inner = self.inner.lock();
+        let wait = inner.waits.get(&(connection, wait_id));
+        matches!(wait, Some(WaitSlot::Running(..)))
+    }
+
     pub(crate) fn cancel_wait(&self, connection: u64, wait_id: u64) -> bool {
-        if let Some((_, token)) = self.inner.lock().waits.remove(&(connection, wait_id)) {
-            token.cancel();
-            true
-        } else {
-            false
+        let mut inner = self.inner.lock();
+        prune_early_cancels(&mut inner.waits);
+        match inner.waits.remove(&(connection, wait_id)) {
+            Some(WaitSlot::Running(_, token)) => {
+                token.cancel();
+                true
+            }
+            Some(WaitSlot::Cancelled(_, _)) | None => {
+                evict_excess_early_cancels(&mut inner.waits);
+                let seq = inner.next_wait_seq;
+                inner.next_wait_seq = inner.next_wait_seq.wrapping_add(1).max(1);
+                inner.waits.insert(
+                    (connection, wait_id),
+                    WaitSlot::Cancelled(Instant::now(), seq),
+                );
+                false
+            }
         }
     }
 
     pub(crate) fn finish_wait(&self, connection: u64, wait_id: u64, seq: u64) {
+        if seq == 0 {
+            return;
+        }
         let mut inner = self.inner.lock();
-        if inner
-            .waits
-            .get(&(connection, wait_id))
-            .is_some_and(|(s, _)| *s == seq)
-        {
+        if matches!(
+            inner.waits.get(&(connection, wait_id)),
+            Some(WaitSlot::Running(s, _)) if *s == seq
+        ) {
             inner.waits.remove(&(connection, wait_id));
         }
     }
@@ -450,15 +507,96 @@ impl Core {
             let mut state = self.inner.lock();
             let mut list: Vec<_> = state.displays.drain().map(|(_, d)| d).collect();
             list.extend(state.unadopted.drain().map(|(_, d)| d));
-            for (_, (_, token)) in state.waits.drain() {
-                token.cancel();
+            for (_, slot) in state.waits.drain() {
+                if let WaitSlot::Running(_, token) = slot {
+                    token.cancel();
+                }
             }
             list
         };
-        #[cfg(target_os = "linux")]
         self.persist_display_ownership();
         for display in all {
             display.shutdown();
         }
+    }
+}
+
+#[cfg(test)]
+mod wait_cancel_tests {
+    use super::{Core, MAX_EARLY_CANCELS, WaitSlot};
+
+    #[test]
+    fn early_cancel_before_register_immediately_cancels_wait() {
+        let core = Core::new();
+        assert!(!core.cancel_wait(7, 42));
+        let (seq, token) = core.register_wait(7, 42);
+        assert_eq!(seq, 0);
+        assert!(token.is_cancelled());
+        core.finish_wait(7, 42, seq);
+        assert!(core.inner.lock().waits.is_empty());
+    }
+
+    #[test]
+    fn active_wait_cancels_cleanly_and_clears_slot() {
+        let core = Core::new();
+        let (seq, token) = core.register_wait(7, 43);
+        assert_ne!(seq, 0);
+        assert!(!token.is_cancelled());
+        assert!(core.cancel_wait(7, 43));
+        assert!(token.is_cancelled());
+        core.finish_wait(7, 43, seq);
+        assert!(core.inner.lock().waits.is_empty());
+    }
+
+    #[test]
+    fn connection_closed_cancels_running_and_clears_early_cancels() {
+        let core = Core::new();
+        let (_s1, tok1) = core.register_wait(7, 1);
+        let (_s2, tok2) = core.register_wait(8, 1);
+        assert!(!core.cancel_wait(7, 2));
+        assert!(!core.cancel_wait(8, 2));
+        core.connection_closed(7);
+        assert!(tok1.is_cancelled());
+        assert!(!tok2.is_cancelled());
+        let inner = core.inner.lock();
+        assert!(!inner.waits.contains_key(&(7, 1)));
+        assert!(!inner.waits.contains_key(&(7, 2)));
+        assert!(inner.waits.contains_key(&(8, 1)));
+        assert!(inner.waits.contains_key(&(8, 2)));
+    }
+
+    #[test]
+    fn early_cancel_slots_stay_bounded_and_evict_oldest() {
+        let core = Core::new();
+        for id in 0..u64::try_from(MAX_EARLY_CANCELS + 16).unwrap() {
+            assert!(!core.cancel_wait(9, id));
+        }
+        let inner = core.inner.lock();
+        let cancelled = inner
+            .waits
+            .values()
+            .filter(|slot| matches!(slot, WaitSlot::Cancelled(_, _)))
+            .count();
+        assert_eq!(cancelled, MAX_EARLY_CANCELS);
+        assert!(!inner.waits.contains_key(&(9, 0)));
+        assert!(
+            inner
+                .waits
+                .contains_key(&(9, u64::try_from(MAX_EARLY_CANCELS + 15).unwrap()))
+        );
+    }
+
+    #[test]
+    fn superseded_wait_finish_does_not_remove_replacement() {
+        let core = Core::new();
+        let (seq1, tok1) = core.register_wait(7, 99);
+        let (seq2, tok2) = core.register_wait(7, 99);
+        assert!(tok1.is_cancelled());
+        assert!(!tok2.is_cancelled());
+        core.finish_wait(7, 99, seq1);
+        assert!(core.cancel_wait(7, 99));
+        assert!(tok2.is_cancelled());
+        core.finish_wait(7, 99, seq2);
+        assert!(core.inner.lock().waits.is_empty());
     }
 }

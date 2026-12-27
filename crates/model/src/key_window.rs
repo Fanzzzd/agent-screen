@@ -43,6 +43,13 @@ impl Focus {
         }
     }
 
+    pub fn host(&self) -> Option<WindowTarget> {
+        match self {
+            Self::Window(w) => Some(w.host),
+            Self::Never | Self::Lost(_) => None,
+        }
+    }
+
     pub fn forget_target(&mut self, target: WindowTarget) {
         if let Self::Window(w) = self
             && (w.host == target || w.target == target)
@@ -191,6 +198,195 @@ mod fallback_tests {
     }
 }
 
+/// A remote-view window (such as `openAndSavePanelService.xpc`) paired with
+/// an on-screen host window, carrying where that host sits (#696).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct RemoteWindow {
+    pub remote_id: u32,
+    pub host_id: u32,
+    pub on_agent_display: bool,
+    pub on_other_display: bool,
+}
+
+/// How a `KeyWindow::Elsewhere` refusal describes the focused window, keeping
+/// an unlisted focused window ID distinct from Accessibility returning no focus.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum RefusedWindow {
+    Named(String),
+    Untitled(u32),
+    Unlisted(u32),
+    Unknown,
+}
+
+impl RefusedWindow {
+    /// Classify a `KeyWindow::Elsewhere(focused)` window using the matched
+    /// on-screen window's title (`Some(title)` when listed, `None` when absent
+    /// from the on-screen window list).
+    pub fn classify(focused: Option<u32>, listed_title: Option<&str>) -> Self {
+        match (focused, listed_title) {
+            (Some(_), Some(title)) if !title.is_empty() => Self::Named(title.into()),
+            (Some(id), Some(_)) => Self::Untitled(id),
+            (Some(id), None) => Self::Unlisted(id),
+            (None, _) => Self::Unknown,
+        }
+    }
+}
+
+/// Where keys posted to an out-of-process remote view go (#696).
+///
+/// Verifies the target panel's own host location first (failing closed when
+/// missing), then checks the host app's focused window (failing closed when
+/// unknown while any host window sits off this Agent Display or the host list
+/// is empty), and finally resolves the remote service's focused window against
+/// paired remote views and the host app's on-screen windows.
+pub fn remote_key_window(
+    target_remote_id: u32,
+    host_window_id: u32,
+    remote_focused: Option<u32>,
+    host_focused: Option<u32>,
+    host_windows: &[AppWindow],
+    remote_views: &[RemoteWindow],
+) -> KeyWindow {
+    // 1. Target host location check: a vanished or unlisted target host fails
+    // closed instead of being trusted as on this Agent Display.
+    let target_host_location = host_windows
+        .iter()
+        .find(|w| w.id == host_window_id)
+        .map(|w| (w.on_agent_display, w.on_other_display))
+        .or_else(|| {
+            remote_views
+                .iter()
+                .find(|r| r.remote_id == target_remote_id && r.host_id == host_window_id)
+                .map(|r| (r.on_agent_display, r.on_other_display))
+        });
+    match target_host_location {
+        Some((_, true)) => return KeyWindow::OtherSession(host_window_id),
+        Some((false, _)) | None => return KeyWindow::Elsewhere(Some(host_window_id)),
+        Some((true, false)) => {}
+    }
+
+    // 2. Host app focus check: fail closed if the host app focused a window on
+    // another session's display, off Agent Displays, or unlisted. When host
+    // focus is unknown (`None`), fail closed unless every listed host window is
+    // confirmed on this Agent Display (and the list is non-empty).
+    if let Some(hid) = host_focused {
+        if let Some(w) = host_windows.iter().find(|w| w.id == hid) {
+            if w.on_other_display {
+                return KeyWindow::OtherSession(hid);
+            }
+            if !w.on_agent_display {
+                return KeyWindow::Elsewhere(Some(hid));
+            }
+        } else if hid != host_window_id {
+            return KeyWindow::Elsewhere(Some(hid));
+        }
+    } else {
+        if host_windows.is_empty() || host_windows.iter().any(|w| !w.on_agent_display) {
+            return KeyWindow::Elsewhere(None);
+        }
+        if let Some(other) = host_windows.iter().find(|w| w.on_other_display) {
+            return KeyWindow::OtherSession(other.id);
+        }
+    }
+
+    // 3. Remote view focus check.
+    match remote_focused {
+        Some(rid) if rid == target_remote_id => KeyWindow::Target,
+        Some(rid) => {
+            if let Some(view) = remote_views.iter().find(|r| r.remote_id == rid) {
+                if view.on_other_display {
+                    KeyWindow::OtherSession(view.host_id)
+                } else if view.on_agent_display {
+                    KeyWindow::AgentDisplay
+                } else {
+                    KeyWindow::Elsewhere(Some(view.host_id))
+                }
+            } else if let Some(host_w) = host_windows.iter().find(|w| w.id == rid) {
+                if host_w.on_other_display {
+                    KeyWindow::OtherSession(rid)
+                } else if host_w.on_agent_display {
+                    KeyWindow::AgentDisplay
+                } else {
+                    KeyWindow::Elsewhere(Some(rid))
+                }
+            } else {
+                KeyWindow::Elsewhere(Some(rid))
+            }
+        }
+        None => {
+            if remote_views.is_empty() || remote_views.iter().any(|r| !r.on_agent_display) {
+                KeyWindow::Elsewhere(None)
+            } else if let Some(other) = remote_views.iter().find(|r| r.on_other_display) {
+                KeyWindow::OtherSession(other.host_id)
+            } else {
+                KeyWindow::AgentDisplay
+            }
+        }
+    }
+}
+
+/// Foreground state authorized by `keys_gate` for a posted key call (#696).
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PostGate {
+    /// Target app and remote host were in the background when gated: any
+    /// transition to frontmost before or during delivery stops immediately so
+    /// the caller re-gates instead of self-promoting to frontmost.
+    Background,
+    /// Target app (or remote host) was already frontmost when gated for a
+    /// stream (`Front::TargetFocused`): revalidate live focus (and, for remote
+    /// panels, verify no off-display user window appeared) before each key.
+    FrontStream,
+    /// Target app (or remote host) was already frontmost on an Agent Display
+    /// window/sheet while also having a user window
+    /// (`Front::AgentDisplayFocused`), authorized for a single discrete key
+    /// only: revalidate live focus before posting.
+    FrontDiscrete,
+}
+
+/// Whether the next character or key press in a posted stream or discrete key
+/// call may go out (#696).
+///
+/// Stops immediately when a background-gated app (or remote panel host) becomes
+/// frontmost before the worker starts or mid-stream, without self-promoting.
+/// Whenever `gate` authorized frontmost delivery and the app/host is still
+/// frontmost (`is_front_now`), calls `revalidate_focus` right before posting so
+/// a switch to a user window or unreadable focus stops immediately.
+pub fn stream_key_allowed(
+    gate: PostGate,
+    is_front_now: bool,
+    revalidate_focus: impl FnOnce() -> bool,
+) -> bool {
+    match (gate, is_front_now) {
+        (PostGate::Background, false) => true,
+        (PostGate::Background, true) => false,
+        (PostGate::FrontStream | PostGate::FrontDiscrete, false) => true,
+        (PostGate::FrontStream | PostGate::FrontDiscrete, true) => revalidate_focus(),
+    }
+}
+
+/// Whether a live remote-panel revalidation still satisfies `gate` (#696).
+///
+/// For `PostGate::FrontStream` (`Front::TargetFocused` on a hosted panel), any
+/// host window appearing off Agent Displays invalidates stream posting so the
+/// caller re-gates through Accessibility; for `PostGate::FrontDiscrete`
+/// (`Front::AgentDisplayFocused`), a single discrete key may still post as long
+/// as `reach.safe()` holds.
+pub fn remote_stream_front_safe(
+    gate: PostGate,
+    host_windows: &[AppWindow],
+    reach: KeyWindow,
+) -> bool {
+    if !reach.safe() {
+        return false;
+    }
+    match gate {
+        PostGate::FrontStream => {
+            !host_windows.is_empty() && host_windows.iter().all(|w| w.on_agent_display)
+        }
+        PostGate::FrontDiscrete | PostGate::Background => true,
+    }
+}
+
 /// Where keys go with `focused` the app's focused window, for keys meant
 /// for window `target`. A focused window missing from `windows` is hidden
 /// or minimized, so it can't be shown to be on an Agent Display.
@@ -210,61 +406,4 @@ pub fn key_window(target: u32, focused: Option<u32>, windows: &[AppWindow]) -> K
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-
-    const AGENT: AppWindow = AppWindow {
-        id: 1,
-        on_agent_display: true,
-        on_other_display: false,
-    };
-    const OTHER_AGENT: AppWindow = AppWindow {
-        id: 2,
-        on_agent_display: true,
-        on_other_display: false,
-    };
-    const USER: AppWindow = AppWindow {
-        id: 3,
-        on_agent_display: false,
-        on_other_display: false,
-    };
-
-    #[test]
-    fn the_agents_window_focused_takes_the_keys() {
-        assert_eq!(key_window(1, Some(1), &[AGENT, USER]), KeyWindow::Target);
-    }
-
-    #[test]
-    fn the_users_window_focused_refuses_them() {
-        let reach = key_window(1, Some(3), &[AGENT, USER]);
-        assert_eq!(reach, KeyWindow::Elsewhere(Some(3)));
-        assert!(!reach.safe());
-    }
-
-    #[test]
-    fn a_focused_window_not_listed_may_be_the_users() {
-        assert_eq!(
-            key_window(1, Some(9), &[AGENT]),
-            KeyWindow::Elsewhere(Some(9))
-        );
-    }
-
-    #[test]
-    fn another_window_on_the_same_display_keeps_them_off_the_users_screens() {
-        let reach = key_window(1, Some(2), &[AGENT, OTHER_AGENT, USER]);
-        assert_eq!(reach, KeyWindow::AgentDisplay);
-        assert!(reach.safe());
-    }
-
-    #[test]
-    fn unknown_focus_is_safe_only_with_no_window_elsewhere() {
-        assert_eq!(
-            key_window(1, None, &[AGENT, OTHER_AGENT]),
-            KeyWindow::AgentDisplay
-        );
-        assert_eq!(
-            key_window(1, None, &[AGENT, USER]),
-            KeyWindow::Elsewhere(None)
-        );
-    }
-}
+mod tests;

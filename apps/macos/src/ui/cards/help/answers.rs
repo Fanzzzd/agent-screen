@@ -4,7 +4,7 @@ use super::HelpCard;
 use super::body::buttons;
 use crate::i18n::t;
 use crate::model::DisplayId;
-use crate::ui::kit::{BUTTONS, Tone, card_button, control_radius, painted, painted_button};
+use crate::ui::kit::{BUTTONS, ButtonSize, Tone, card_button, painted, painted_button};
 use crate::ui::reply_field::ReplyField;
 use crate::ui::shell::{Shell, tell};
 use crate::ui::theme::Theme;
@@ -78,7 +78,7 @@ pub(super) fn reply_row(
                 .flex()
                 .items_center()
                 .px(px(12.))
-                .rounded(control_radius(BUTTONS))
+                .rounded(px(ButtonSize::Regular.radius()))
                 .bg(theme.control)
                 .border_1()
                 .border_color(theme.accent.opacity(0.6))

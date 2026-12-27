@@ -391,7 +391,8 @@ pub fn verify_execution(
     }
 }
 
-fn fnv1a64(bytes: &[u8]) -> u64 {
+/// 64-bit FNV-1a: stable across builds and platforms, unlike `std`'s hasher.
+pub(crate) fn fnv1a64(bytes: &[u8]) -> u64 {
     let mut hash = 0xcbf2_9ce4_8422_2325_u64;
     for &b in bytes {
         hash ^= u64::from(b);

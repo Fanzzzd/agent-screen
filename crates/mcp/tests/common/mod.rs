@@ -147,6 +147,10 @@ pub(crate) fn fake_app(requests: Arc<Mutex<Vec<Value>>>) -> AppLink {
                     "createDisplay" => {
                         json!({ "displayId": 7, "width": 1280, "height": 800, "scale": 1 })
                     }
+                    "windowState" => json!({
+                        "window":"Test", "tree":"[1] button Open", "elements":1,
+                        "data":"AAAA", "mimeType":"image/png"
+                    }),
                     _ => json!({}),
                 };
                 requests.lock().push(request.clone());

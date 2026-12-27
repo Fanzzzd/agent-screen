@@ -64,6 +64,7 @@ fn every_preview_code_renders_the_plan_it_names() {
         "ios-ddi-tss-offline",
         "ios-ddi-tss-rejected",
         "ios-ddi-install",
+        "ios-ddi-cache",
         "ios-ddi-xcode-loop",
         "ios-no-services",
         "ios-usb-lost",
@@ -72,19 +73,74 @@ fn every_preview_code_renders_the_plan_it_names() {
         let plan = preview_plan(code).unwrap_or_else(|| panic!("no preview for {code}"));
         assert_eq!(plan.code, code);
         assert!(!plan.title.is_empty(), "{code} has no title");
+        let device = phone(PhoneRoute::IosCoreDevice, false);
+        let prompt = plan.agent_prompt(&device);
+        assert!(prompt.contains(code) && prompt.contains("CoreDevice"));
+        assert!(prompt.contains("get_diagnostics"));
+        assert!(!prompt.contains("WebDriverAgent") && !prompt.contains("XCTest"));
     }
     assert!(preview_plan("nope").is_none());
 }
 
 #[test]
+fn the_agent_gets_the_build_and_stage_without_device_or_network_data() {
+    let mut device = phone(PhoneRoute::AdbEndpoint, false);
+    device.serial = "private.example:5555".into();
+    device.os_version = Some("Android 15\nsecret".into());
+    device.status_note = Some("untrusted device output".into());
+    let plan = plan_for_android(&device, false).unwrap();
+    let diagnostics = plan.diagnostics(&device);
+    let prompt = plan.agent_prompt(&device);
+    assert!(prompt.contains("adb_endpoint"));
+    assert!(prompt.contains("android-remote-unreachable"));
+    for private in [
+        "private.example",
+        "secret",
+        "untrusted",
+        &device.name,
+        &device.id,
+    ] {
+        assert!(!prompt.contains(private));
+    }
+    let details = plan.details(&diagnostics);
+    assert!(details.contains("private.example:5555"));
+    assert!(details.contains("untrusted device output"));
+    for invalid in [
+        "Android 192.168.1.42",
+        "10.0.0.1",
+        "iOS 123456789012345",
+        "1234567890",
+        "iOS 27..2",
+        "Android 14.123456",
+        "iOS 27.2\n",
+    ] {
+        device.os_version = Some(invalid.into());
+        assert!(
+            plan.agent_prompt(&device).contains("OS=unknown"),
+            "{invalid:?}"
+        );
+    }
+    for valid in ["iOS 27.2", "iPadOS 27.2.1", "Android 15"] {
+        device.os_version = Some(valid.into());
+        assert!(plan.agent_prompt(&device).contains(valid));
+    }
+}
+
+#[test]
+fn signing_does_not_show_the_download_note() {
+    let plan = plan_for_coredevice_stage(&CdStage::Signing, false).unwrap();
+    assert!(plan.note.is_none());
+}
+
+#[test]
 fn a_ready_session_has_no_setup_screen() {
-    assert!(plan_for_coredevice_stage(&CdStage::Ready, false, false).is_none());
+    assert!(plan_for_coredevice_stage(&CdStage::Ready, false).is_none());
 }
 
 #[test]
 fn failures_offer_try_again_except_when_ios_lacks_the_services() {
     let ids = |failure| {
-        plan_for_coredevice_stage(&CdStage::Failed(failure), false, false)
+        plan_for_coredevice_stage(&CdStage::Failed(failure), false)
             .map(|plan| plan.actions.iter().map(|b| b.id).collect::<Vec<_>>())
             .unwrap_or_default()
     };

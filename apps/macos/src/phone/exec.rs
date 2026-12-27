@@ -1,11 +1,11 @@
 //! External CLI helper runner with wall-clock timeout, concurrent pipe
 //! draining, and a structured `exec:` spawn ledger for clean-Mac verification.
 
+use crate::child_output::output_within;
 use std::ffi::OsStr;
-use std::io::Read;
 use std::path::Path;
-use std::process::{Command, Output, Stdio};
-use std::time::{Duration, Instant};
+use std::process::{Command, Output};
+use std::time::Duration;
 
 /// Record one spawned external program in the log ledger (`exec: <path> <args>`).
 pub(crate) fn log_spawn<S: AsRef<OsStr>>(program: &Path, args: &[S]) {
@@ -14,28 +14,6 @@ pub(crate) fn log_spawn<S: AsRef<OsStr>>(program: &Path, args: &[S]) {
         .map(|arg| arg.as_ref().to_string_lossy().into_owned())
         .collect();
     tracing::info!("exec: {} {:?}", program.display(), rendered);
-}
-
-fn cleanup_child_and_readers(
-    label: &str,
-    child: &mut std::process::Child,
-    out_reader: std::thread::JoinHandle<Vec<u8>>,
-    err_reader: std::thread::JoinHandle<Vec<u8>>,
-) {
-    if let Err(err) = child.kill()
-        && err.kind() != std::io::ErrorKind::InvalidInput
-    {
-        tracing::warn!("phone: failed to kill {label}: {err}");
-    }
-    if let Err(err) = child.wait() {
-        tracing::warn!("phone: failed to reap {label}: {err}");
-    }
-    if out_reader.join().is_err() {
-        tracing::warn!("phone: {label} stdout reader thread panicked during cleanup");
-    }
-    if err_reader.join().is_err() {
-        tracing::warn!("phone: {label} stderr reader thread panicked during cleanup");
-    }
 }
 
 /// Run an external CLI helper (`adb`, `xcrun`, `xcode-select`, `curl`, …) with
@@ -51,75 +29,14 @@ pub(crate) fn run_cmd_with_timeout<S: AsRef<OsStr>>(
     let label = program
         .file_name()
         .and_then(|s| s.to_str())
-        .unwrap_or("command")
-        .to_string();
-    let mut child = Command::new(program)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .map_err(|e| format!("failed to start {label}: {e}"))?;
-
-    let mut out_pipe = child.stdout.take();
-    let mut err_pipe = child.stderr.take();
-    let out_label = label.clone();
-    let out_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = out_pipe
-            && let Err(err) = p.read_to_end(&mut buf)
-        {
-            tracing::warn!("phone: {out_label} stdout read error: {err}");
-        }
-        buf
-    });
-    let err_label = label.clone();
-    let err_reader = std::thread::spawn(move || {
-        let mut buf = Vec::new();
-        if let Some(ref mut p) = err_pipe
-            && let Err(err) = p.read_to_end(&mut buf)
-        {
-            tracing::warn!("phone: {err_label} stderr read error: {err}");
-        }
-        buf
-    });
-
-    let start = Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if start.elapsed() >= timeout {
-                    cleanup_child_and_readers(&label, &mut child, out_reader, err_reader);
-                    return Err(format!("{label} timed out after {}s", timeout.as_secs()));
-                }
-                std::thread::sleep(Duration::from_millis(15));
-            }
-            Err(e) => {
-                cleanup_child_and_readers(&label, &mut child, out_reader, err_reader);
-                return Err(format!("{label} wait error: {e}"));
-            }
-        }
-    };
-
-    let stdout = out_reader.join().map_err(|_| {
-        tracing::warn!("phone: {label} stdout reader thread panicked");
-        format!("{label} stdout reader thread panicked")
-    })?;
-    let stderr = err_reader.join().map_err(|_| {
-        tracing::warn!("phone: {label} stderr reader thread panicked");
-        format!("{label} stderr reader thread panicked")
-    })?;
-    Ok(Output {
-        status,
-        stdout,
-        stderr,
-    })
+        .unwrap_or("command");
+    output_within(Command::new(program).args(args), timeout).map_err(|e| format!("{label} {e}"))
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::time::Instant;
 
     #[test]
     fn run_cmd_with_timeout_kills_hung_subprocess() {

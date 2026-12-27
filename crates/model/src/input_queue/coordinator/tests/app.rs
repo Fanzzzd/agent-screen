@@ -3,6 +3,97 @@ use super::*;
 use crate::input_queue::Status;
 use crate::popup_hold::Next;
 
+fn stopping_click() -> (InputQueue, Owner, RequestId) {
+    let (mut input, owner) = one();
+    let click = click_plan(1, None, 1, "left_click", "Editor");
+    let id = submit(&mut input, &owner, "click", "Click", Some(click));
+    let primary = input.submitter_seat(id).unwrap();
+    approve(&mut input);
+    assert_eq!(start_id(&mut input), Some(id));
+    input.cancel_wait(id, primary);
+    assert_eq!(state(&input, &owner, id), "stopping");
+    assert_eq!(input.queue.request(id).unwrap().waiters.count(), 0);
+    (input, owner, id)
+}
+
+#[test]
+fn a_wait_joining_during_cleanup_reads_the_withdrawn_click() {
+    let (mut input, owner, id) = stopping_click();
+    let mut observer = input.attach(id);
+    assert!(observer.is_some());
+    assert_eq!(input.queue.request(id).unwrap().waiters.count(), 1);
+    assert!(input.wait_look(Some(id), true, &mut observer, true, false));
+    assert!(!input.loan_ok.load(Ordering::Relaxed));
+    input.finish_loan(id, None, true);
+    assert!(input.ending().is_none());
+    assert!(!input.wait_look(Some(id), true, &mut observer, true, false));
+    assert!(observer.is_none());
+    let result = input.read_wait_result(&displays(&[owner.display]), &owner, id, false);
+    let request = &result["requests"][0];
+    assert_eq!(request["state"], "stopped");
+    assert_eq!(request["stopReason"], "Withdrawn");
+    assert_eq!(request["sent"], true);
+    assert!(input.queue.request(id).is_none());
+    input.ended(input.ending().unwrap());
+    assert!(input.ending().is_none());
+}
+
+#[test]
+fn a_retry_during_cleanup_gets_one_seat_and_retires_the_unsent_click() {
+    for with_observer in [false, true] {
+        let (mut input, owner, id) = stopping_click();
+        let click = click_plan(1, None, 1, "left_click", "Editor");
+        assert_eq!(
+            submit(&mut input, &owner, "click", "Click", Some(click)),
+            id
+        );
+        let mut retry = input.submitter_seat(id);
+        assert!(retry.is_some());
+        assert_eq!(input.queue.request(id).unwrap().waiters.count(), 1);
+        let mut observer = with_observer.then(|| input.attach(id).unwrap());
+        assert!(input.wait_look(Some(id), true, &mut retry, true, false));
+        assert!(!input.loan_ok.load(Ordering::Relaxed));
+        input.finish_loan(id, None, false);
+        assert!(!input.wait_look(Some(id), true, &mut retry, true, false));
+        assert!(retry.is_none());
+        assert_eq!(
+            input.queue.request(id).unwrap().waiters.count(),
+            u32::from(with_observer)
+        );
+        let result = req_status(&input, &owner, id);
+        assert_eq!(result["stopReason"], "Withdrawn");
+        assert_eq!(result["sent"], false);
+        input.read_submission(id);
+        if with_observer {
+            assert!(input.ending().is_none());
+            assert!(!input.wait_look(Some(id), true, &mut observer, true, false));
+            let reply = input.read_wait_result(&displays(&[owner.display]), &owner, id, false);
+            assert_eq!(reply["requests"][0]["stopReason"], "Withdrawn");
+        }
+        assert!(input.queue.request(id).is_none());
+        input.ended(input.ending().unwrap());
+        assert!(input.ending().is_none());
+    }
+}
+
+#[test]
+fn a_terminal_retry_reads_the_decline_without_adding_a_waiter() {
+    let (mut input, owner) = one();
+    let click = click_plan(1, None, 1, "left_click", "Editor");
+    let id = submit(&mut input, &owner, "click", "Click", Some(click.clone()));
+    let mut primary = input.submitter_seat(id);
+    input.decline(input.queue.approval());
+    assert_eq!(
+        submit(&mut input, &owner, "click", "Click", Some(click)),
+        id
+    );
+    assert!(input.submitter_seat(id).is_none());
+    assert_eq!(input.queue.request(id).unwrap().waiters.count(), 1);
+    assert!(!input.wait_look(Some(id), true, &mut primary, false, false));
+    assert_eq!(input.queue.request(id).unwrap().waiters.count(), 0);
+    assert_eq!(state(&input, &owner, id), "declined");
+}
+
 fn drag(x: f64) -> Plan {
     drag_plan(1, x)
 }
@@ -201,6 +292,7 @@ fn allow_before_or_after_a_real_right_click_queues_never_runs_it() {
     set_mode(Mode::Auto);
     let (mut input, owner) = one();
     let open = submit(&mut input, &owner, "open", "Menu", Some(right_click()));
+    let mut seat = input.submitter_seat(open);
     approve(&mut input);
     let next = input.submit(
         owner.clone(),
@@ -215,7 +307,8 @@ fn allow_before_or_after_a_real_right_click_queues_never_runs_it() {
         req_status(&input, &owner, open)["failure"],
         crate::real_click::NO_MENU_CLICK
     );
-    input.loan_done(&owner, open);
+    assert!(!input.wait_look(Some(open), true, &mut seat, false, false));
+    input.read_submission(open);
     let end = input.ending().expect("no other request needs the grant");
     assert!(!end.restore, "a refused right click never took the pointer");
     assert!(!end.loaned);
@@ -575,18 +668,18 @@ fn a_finished_request_reports_when_it_was_asked_allowed_started_and_ended() {
 fn a_call_that_leaves_for_a_takeover_leaves_its_request_detached() {
     let (mut input, owner) = one();
     let id = submit(&mut input, &owner, "a", "Drag", Some(drag(10.0)));
-    let mut registered = input.counts_submitter(id);
-    assert!(registered);
-    assert!(input.wait_look(Some(id), true, &mut registered, false, false));
+    let mut seat = input.submitter_seat(id);
+    assert!(seat.is_some());
+    assert!(input.wait_look(Some(id), true, &mut seat, false, false));
     // The user takes the display over: the call answers input_pending,
     // and gives up its place.
     input.takeover(1, true);
-    assert!(!input.wait_look(Some(id), true, &mut registered, false, true));
-    assert!(!registered);
-    assert_eq!(input.queue.request(id).unwrap().waiters, 0);
+    assert!(!input.wait_look(Some(id), true, &mut seat, false, true));
+    assert!(seat.is_none());
+    assert_eq!(input.queue.request(id).unwrap().waiters.count(), 0);
     // Leaving again changes nothing.
-    assert!(!input.wait_look(Some(id), true, &mut registered, true, false));
-    assert_eq!(input.queue.request(id).unwrap().waiters, 0);
+    assert!(!input.wait_look(Some(id), true, &mut seat, true, false));
+    assert_eq!(input.queue.request(id).unwrap().waiters.count(), 0);
     // Handed back and allowed, the drag no call waits for doesn't run.
     input.takeover(1, false);
     approve(&mut input);
@@ -598,9 +691,9 @@ fn a_call_that_leaves_for_a_takeover_leaves_its_request_detached() {
 fn a_click_runs_only_while_a_call_still_waits_for_it() {
     let (mut input, owner) = one();
     let id = submit(&mut input, &owner, "a", "Drag", Some(drag(10.0)));
-    let mut first = input.counts_submitter(id);
+    let mut first = input.submitter_seat(id);
     let mut second = input.attach(id);
-    assert!(first && second);
+    assert!(first.is_some() && second.is_some());
     // The second call's time is up; the first still waits.
     assert!(!input.wait_look(Some(id), true, &mut second, true, false));
     assert!(input.queue.request(id).unwrap().attached());
@@ -612,7 +705,7 @@ fn a_click_runs_only_while_a_call_still_waits_for_it() {
     assert_eq!(input.start_loan(), None);
     // A request with no plan never counted its caller.
     let ask_id = ask(&mut input, &owner, "b", "Ask");
-    assert!(!input.counts_submitter(ask_id) && !input.attach(ask_id));
+    assert!(input.submitter_seat(ask_id).is_none() && input.attach(ask_id).is_none());
 }
 
 #[test]
@@ -679,10 +772,6 @@ fn long_front_operations_with_same_prefix_never_collide() {
     let op2 = format!("type {{\"text\":\"{prefix}SECOND\"}}");
     assert_ne!(compact_front_operation(&op1), compact_front_operation(&op2));
     assert!(compact_front_operation(&op1).chars().count() <= OPERATION_CHARS);
-    assert_eq!(
-        sha256_hex(b"abc"),
-        "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad"
-    );
     let req1 = submit_front(
         &mut input,
         &owner,

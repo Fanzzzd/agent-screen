@@ -40,6 +40,19 @@ impl Saved {
     }
 }
 
+/// The app element of `pid`, giving up on the app after 0.1 s.
+fn brief_application(pid: i32) -> crate::mac::ax::Element {
+    let app = crate::mac::ax::application(pid);
+    // SAFETY: `app` is a live AXUIElement owned here, and the timeout is a plain float; the call only configures this element's messaging timeout.
+    unsafe { app.set_messaging_timeout(0.1) };
+    app
+}
+
+fn main_window_id(pid: i32) -> Option<u32> {
+    let main = crate::mac::ax::element_attribute(&brief_application(pid), "AXMainWindow")?;
+    crate::mac::ax::window_id(&main)
+}
+
 pub(crate) fn save() -> Option<Saved> {
     let grant = {
         let (mut turn, portal_home) = super::portal_return::for_loan();
@@ -49,12 +62,7 @@ pub(crate) fn save() -> Option<Saved> {
     let front = crate::mac::app::frontmost_pid();
     let theirs = front.filter(|&p| p != crate::num::own_pid());
     let window = theirs.and_then(crate::mac::ax::focused_window_id);
-    let main = theirs.and_then(|pid| {
-        let app = crate::mac::ax::application(pid);
-        // SAFETY: `app` is a live AXUIElement owned here, and the timeout is a plain float; the call only configures this element's messaging timeout.
-        unsafe { app.set_messaging_timeout(0.1) };
-        crate::mac::ax::window_id(&*crate::mac::ax::element_attribute(&app, "AXMainWindow")?)
-    });
+    let main = theirs.and_then(main_window_id);
     Some(Saved {
         grant,
         front,
@@ -93,14 +101,7 @@ pub(crate) fn restore_by_mode(saved: &Saved) -> bool {
     if before != Some(front) {
         thread::sleep(REPLAY_SETTLE);
     }
-    agent_screen_model::autonomy::replay_confirmed(
-        front,
-        saved.window,
-        crate::mac::app::frontmost_pid(),
-        saved
-            .window
-            .and_then(|_| crate::mac::ax::focused_window_id(front)),
-    )
+    still_front(saved)
 }
 
 /// Whether `saved`'s front app and focused window are still in front, so
@@ -181,18 +182,23 @@ fn already_forward(target: WindowTarget) -> bool {
     if crate::mac::app::frontmost_pid() != Some(target.pid) {
         return false;
     }
-    let app = crate::mac::ax::application(target.pid);
-    // SAFETY: `app` is a live AXUIElement owned here, and the timeout is a plain float; the call only configures this element's messaging timeout.
-    unsafe { app.set_messaging_timeout(0.1) };
-    let Some(main_id) = crate::mac::ax::element_attribute(&app, "AXMainWindow")
-        .and_then(|w| crate::mac::ax::window_id(&w))
-    else {
+    let Some(main_id) = main_window_id(target.pid) else {
         return false;
     };
     main_id == target.window_id
         || crate::mac::ax::host_window_element(target)
             .and_then(|w| crate::mac::ax::window_id(&w))
             .is_some_and(|host_id| host_id == main_id)
+}
+
+/// Whether the app itself says it is active: macOS names it frontmost
+/// before the app has handled its activation, which can make another of its
+/// windows key.
+fn took_activation(pid: i32) -> bool {
+    crate::mac::ax::attribute(&brief_application(pid), "AXFrontmost").is_some_and(|v| {
+        v.downcast_ref::<objc2_core_foundation::CFBoolean>()
+            .is_some_and(objc2_core_foundation::CFBoolean::as_bool)
+    })
 }
 
 fn write_main(
@@ -244,6 +250,11 @@ fn write_front(
 /// `NSRunningApplication`, with the loan's window already main, and touches
 /// the claim file again for that activation.
 ///
+/// macOS makes the window that was key last key again as an app activates,
+/// often the user's, whatever was main before, and a click on a window that
+/// isn't key only makes it key. So once the app has handled its activation,
+/// the loan's window is made main once more if another one is.
+///
 /// A window already main in the app in front, as after an earlier loan of
 /// the same grant, needs none of this: nothing activates, so no window
 /// manager lays anything out.
@@ -253,7 +264,7 @@ pub(crate) fn come_forward(
     target_ok: impl Fn() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     use agent_screen_model::real_click::{
-        ForwardChecks, ForwardStep, SettleStep, TOUCHING, forward_step,
+        FRONT_ACTIVATE_WAIT, ForwardChecks, ForwardStep, SettleStep, TOUCHING, forward_step,
     };
     if already_forward(target) {
         return target_ok();
@@ -274,6 +285,7 @@ pub(crate) fn come_forward(
     // activation if the app took the write and stayed behind.
     let mut since = asked;
     let mut activated = false;
+    let mut settled_main = false;
     loop {
         if aerospace && since.elapsed() < TOUCHING {
             crate::mac::claims::touch();
@@ -298,6 +310,15 @@ pub(crate) fn come_forward(
                 }
                 ForwardStep::GiveUp => {
                     return Err("the app didn't come to the front");
+                }
+            }
+        } else if !settled_main {
+            // An app that never answers gets its click as it is.
+            if took_activation(target.pid) || since.elapsed() > FRONT_ACTIVATE_WAIT {
+                settled_main = true;
+                if !already_forward(target) {
+                    write_main(target, || checks.activation_ok())?;
+                    still = std::time::Instant::now();
                 }
             }
         } else {

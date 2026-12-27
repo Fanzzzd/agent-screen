@@ -1,13 +1,30 @@
+mod by_app;
+pub(crate) mod in_flight;
+mod panels;
+mod park;
+mod plan;
+pub(crate) mod transaction;
+
+pub(crate) use panels::PanelClaims;
+pub(crate) use transaction::EndSeed;
+
 use super::Core;
-use crate::model::{DisplayId, WindowId};
+use crate::mac::windows::LeftWhen;
+use crate::model::{DisplayId, WindowId, WindowTarget};
+use crate::numbers::Sent;
+use agent_screen_model::hosted_panel::{self, HostedPanel};
 use agent_screen_model::request::{Answer, Effect, Kind, RequestId, Unanswered};
-use gpui::Context;
+use gpui::{AsyncApp, Context, Entity, WeakEntity};
+use in_flight::{Run, owed};
+use panels::PanelReturn;
+use plan::{ReturnPlan, plan_returns};
 use rustc_hash::FxHashMap;
+use std::rc::Rc;
 
 impl Core {
     /// The user's windows go home as the agent stops using display `id`
-    /// (#161), one at a time, as `window_access` return sends them, each
-    /// given back right before its move. With the Transit Display's setting
+    /// (#161), an app's one at a time, as `window_access` return sends them,
+    /// each given back right before its move. With the Transit Display's setting
     /// on, they wait there instead (ADR 0031). Only a window still on the
     /// display moves: one that already left, as one its app put back on the
     /// user's screen, stays where the user has it. A window that can't
@@ -21,7 +38,9 @@ impl Core {
                 .attempted_end_handovers
                 .contains(&(id, d.lifetime, window))
         {
-            self.deferred_end_handovers.insert((id, d.lifetime, window));
+            let lt = d.lifetime;
+            self.deferred_end_handovers.insert((id, lt, window));
+            self.defer_end_transaction_handover(id, lt, window);
         }
     }
 
@@ -45,9 +64,12 @@ impl Core {
         if !self.deferred_end_handovers.remove(&(id, lt, window)) {
             return;
         }
-        if self.attempted_end_handovers.contains(&(id, lt, window))
-            || self.is_returning_handover(id, lt, window)
-        {
+        if self.attempted_end_handovers.contains(&(id, lt, window)) {
+            return;
+        }
+        if self.is_returning_handover(id, lt, window) {
+            self.await_take_back(id, lt, window);
+            self.return_handover_targets(id, lt, Vec::new(), Vec::new(), cx);
             return;
         }
         let Some(target) = self
@@ -56,9 +78,11 @@ impl Core {
             .into_iter()
             .find(|t| t.window_id == window)
         else {
+            self.reconcile_ineligible_end_handover(id, lt, window);
             return;
         };
-        self.return_handover_targets(id, lt, vec![target], cx);
+        self.begin_end_transaction_handover(id, lt, target);
+        self.return_handover_targets(id, lt, vec![target], Vec::new(), cx);
     }
 
     /// One-shot return for Handovers whose end-of-display return was deferred
@@ -71,8 +95,7 @@ impl Core {
         }
         let pending: Vec<(DisplayId, u64, WindowId)> =
             self.deferred_end_handovers.iter().copied().collect();
-        let mut ready: FxHashMap<(DisplayId, u64), Vec<crate::model::WindowTarget>> =
-            FxHashMap::default();
+        let mut ready: FxHashMap<(DisplayId, u64), Vec<WindowTarget>> = FxHashMap::default();
         for (id, lt, w) in pending {
             let still_ended = self
                 .displays
@@ -80,15 +103,19 @@ impl Core {
                 .is_some_and(|d| d.lifetime == lt && d.is_ended());
             if !still_ended {
                 self.deferred_end_handovers.remove(&(id, lt, w));
+                self.reconcile_ineligible_end_handover(id, lt, w);
                 continue;
             }
             if self.displays.turn_leaving(id).contains(&w) {
                 continue;
             }
             self.deferred_end_handovers.remove(&(id, lt, w));
-            if self.attempted_end_handovers.contains(&(id, lt, w))
-                || self.is_returning_handover(id, lt, w)
-            {
+            if self.attempted_end_handovers.contains(&(id, lt, w)) {
+                continue;
+            }
+            if self.is_returning_handover(id, lt, w) {
+                self.await_take_back(id, lt, w);
+                ready.entry((id, lt)).or_default();
                 continue;
             }
             if let Some(target) = self
@@ -97,99 +124,139 @@ impl Core {
                 .into_iter()
                 .find(|t| t.window_id == w)
             {
+                self.begin_end_transaction_handover(id, lt, target);
                 ready.entry((id, lt)).or_default().push(target);
+            } else {
+                self.reconcile_ineligible_end_handover(id, lt, w);
             }
         }
         for ((id, lt), targets) in ready {
-            self.return_handover_targets(id, lt, targets, cx);
+            self.return_handover_targets(id, lt, targets, Vec::new(), cx);
         }
     }
 
-    pub(crate) fn return_handovers(
+    /// `found`: the panels an earlier look found.
+    pub(super) fn return_handovers(
         &mut self,
         id: DisplayId,
         moving: &[u32],
+        found: Vec<HostedPanel>,
         cx: &mut Context<Self>,
     ) {
         let Some(d) = self.displays.get(id) else {
             return;
         };
         let from_lifetime = d.lifetime;
-        let returns = d
-            .ended
-            .is_some_and(agent_screen_model::model::EndReason::returns_handovers);
-        if returns {
-            // Defer every Window Turn window leaving or arriving on `id` now,
-            // including one whose record was temporarily moved off `id` while
-            // its transfer is in flight (`Displays::transfer`), so a rollback
-            // onto ended `id` still knows its return was never attempted (#414).
-            for &w in moving {
-                if !self
-                    .attempted_end_handovers
+        let ReturnPlan {
+            deferred,
+            taken_back,
+            targets,
+            missing,
+        } = plan_returns(
+            &self.displays,
+            &self.end_transactions,
+            (id, from_lifetime),
+            moving,
+            |w| self.is_returning_handover(id, from_lifetime, w),
+            |w| {
+                self.attempted_end_handovers
                     .contains(&(id, from_lifetime, w))
-                {
-                    self.deferred_end_handovers.insert((id, from_lifetime, w));
-                }
-            }
+            },
+        );
+        // Every window a Window Turn moves off or onto `id`, including one
+        // whose record its transfer took off `id` meanwhile
+        // (`Displays::transfer`): one that rolls back onto ended `id` still
+        // needs its return (#414).
+        for w in deferred {
+            self.deferred_end_handovers.insert((id, from_lifetime, w));
+            self.defer_end_transaction_handover(id, from_lifetime, w);
         }
-        let all = self.displays.handovers_at_end(id);
-        let mut targets = Vec::new();
-        for target in all {
-            if moving.contains(&target.window_id) {
-                if !self
-                    .attempted_end_handovers
-                    .contains(&(id, from_lifetime, target.window_id))
-                {
-                    self.deferred_end_handovers
-                        .insert((id, from_lifetime, target.window_id));
-                }
-            } else if !self
-                .attempted_end_handovers
-                .contains(&(id, from_lifetime, target.window_id))
-                && !self.is_returning_handover(id, from_lifetime, target.window_id)
-            {
-                self.deferred_end_handovers
-                    .remove(&(id, from_lifetime, target.window_id));
-                targets.push(target);
-            }
+        for w in taken_back {
+            self.concurrent_end_return_waits
+                .insert((id, from_lifetime, w));
         }
-        if targets.is_empty() {
-            return;
+        for t in &targets {
+            self.deferred_end_handovers
+                .remove(&(id, from_lifetime, t.window_id));
         }
-        self.return_handover_targets(id, from_lifetime, targets, cx);
+        for w in missing {
+            self.reconcile_ineligible_end_handover(id, from_lifetime, w);
+        }
+        if moving.is_empty()
+            && !targets.is_empty()
+            && let Some(candidate) = self.parking_candidate(id, from_lifetime, &targets)
+        {
+            self.check_transit(id, from_lifetime, candidate, targets, cx);
+        } else {
+            self.return_handover_targets(id, from_lifetime, targets, found, cx);
+        }
     }
 
+    /// Return `targets`, and the Open and Save panels of their apps and of
+    /// the apps whose windows the user is taking back already (#700). `found`
+    /// holds the panels an earlier look saw.
     fn return_handover_targets(
         &mut self,
         id: DisplayId,
         from_lifetime: u64,
-        targets: Vec<crate::model::WindowTarget>,
+        targets: Vec<WindowTarget>,
+        found: Vec<HostedPanel>,
         cx: &mut Context<Self>,
     ) {
-        use agent_screen_model::transit::{Dest, ReturnCause, dest};
+        let taken_back = panels::taken_back_in(
+            &self.end_transactions,
+            (id, from_lifetime),
+            &self.in_flight_returning_handovers(id, from_lifetime),
+            &targets,
+        );
+        if targets.is_empty() && taken_back.is_empty() {
+            return;
+        }
         if !super::hooks::ui_ready() {
+            self.fail_end_handovers(
+                id,
+                from_lifetime,
+                &targets,
+                "window return runner is unavailable",
+            );
             return;
         }
-        if targets.is_empty() {
-            return;
-        }
-        let wants_transit = self.displays.transit.enabled
-            && targets.iter().any(|t| {
-                let home = self
-                    .displays
-                    .get(id)
-                    .and_then(|d| d.records.get(&t.window_id))
-                    .and_then(|r| r.home.as_ref());
-                dest(true, ReturnCause::SessionStopped, home, true) == Dest::Transit
-            });
         let from_label = self
             .displays
             .get(id)
             .map(agent_screen_model::model::Display::label)
             .unwrap_or_default();
+        // The end waits for these until their panels are its to wait for.
+        for host in &taken_back {
+            self.begin_returning_handover(id, from_lifetime, host.window_id);
+        }
+        let run = Run {
+            id,
+            lifetime: from_lifetime,
+            taken_back,
+            targets,
+            ctx: None,
+        };
+        let mut run = owed(run, cx.weak_entity(), &cx.to_async(), Self::interrupted);
         // After this update: sending a window home updates Core too.
         cx.spawn(async move |this, cx| {
             let Some(core) = this.upgrade() else {
+                return;
+            };
+            let hosts = [run.targets.as_slice(), &run.taken_back].concat();
+            let panels = panels::probe(id, &hosts, found, cx).await;
+            // Before any window's return is confirmed, so the end stays
+            // `returning` until its panels have gone too (#700).
+            let Ok((panels, wants_transit)) = this.update(cx, |core, _| {
+                let (targets, panels) =
+                    core.claim_hosted_panels(id, from_lifetime, &run.targets, panels);
+                run.targets = targets;
+                for host in std::mem::take(&mut run.taken_back) {
+                    core.end_returning_handover(id, from_lifetime, host.window_id);
+                }
+                let wants = core.wants_transit(id, &run.targets, &panels);
+                (panels, wants)
+            }) else {
                 return;
             };
             let transit = if wants_transit {
@@ -197,140 +264,54 @@ impl Core {
             } else {
                 None
             };
-            for target in targets {
-                let window = target.window_id;
-                // Only one still a Handover: the user may have taken it
-                // back while an earlier window moved, and a second give-back
-                // would race their move.
-                let Ok(given) = this.update(cx, |core, _| {
-                    let same_display = core
-                        .displays
-                        .get(id)
-                        .is_some_and(|d| d.lifetime == from_lifetime);
-                    if same_display && core.displays.turn_leaving(id).contains(&window) {
-                        // A Window Turn transfer (or late waiter) claimed this
-                        // window while an earlier window returned; defer it even
-                        // if `Displays::transfer` temporarily moved its record
-                        // off `id` so rollback still returns it once (#414).
-                        core.defer_end_handover(id, window);
-                        return None;
+            // Kept until the last window that may go there has moved.
+            let arriving = transit.map(|_| {
+                owed((), this.clone(), cx, |core, (), cx| {
+                    core.displays.transit.end_arrival();
+                    core.sweep_ended(cx);
+                })
+            });
+            let ctx = Rc::new(ReturnCtx {
+                id,
+                lifetime: from_lifetime,
+                transit,
+                from_label,
+                panels,
+            });
+            run.ctx = Some(ctx.clone());
+            let unavailable = "window return runner is unavailable";
+            let (panels, own): (Vec<WindowTarget>, Vec<WindowTarget>) =
+                run.targets.iter().partition(|t| ctx.panel(**t).is_some());
+            let app = &*cx;
+            let left = by_app::run(
+                &own,
+                &panels,
+                async |target| {
+                    let cx = &mut app.clone();
+                    let step = run_one_handover_return(&this, &core, &ctx, target, cx).await;
+                    step != TargetStep::RunnerUnavailable
+                },
+                || {
+                    if let Some(arriving) = arriving {
+                        arriving.settled();
+                        crate::transit::arrived(&core, &mut app.clone());
                     }
-                    let eligible = core.displays.get(id).is_some_and(|d| {
-                        d.lifetime == from_lifetime && d.handovers().contains(&target)
-                    });
-                    let given = eligible
-                        .then(|| core.displays.give_back(id, target))
-                        .flatten();
-                    if given.is_some() {
-                        core.attempted_end_handovers
-                            .insert((id, from_lifetime, window));
-                        core.begin_returning_handover(id, from_lifetime, window);
-                    }
-                    given
-                }) else {
-                    return;
-                };
-                let Some(given) = given else {
-                    continue;
-                };
-                let home = given.home();
-                // Read again for each window: the user may turn the setting
-                // off while an earlier one moves (rule 10).
-                let enabled = core.read_with(cx, |c, _| c.displays.transit.enabled);
-                if let Some(to) = transit
-                    && dest(enabled, ReturnCause::SessionStopped, home.as_ref(), true)
-                        == Dest::Transit
-                {
-                    match crate::transit::send(&core, to, target, home, &from_label, cx).await {
-                        crate::transit::Sent::Waits => {
-                            this.update(cx, |core, _| {
-                                core.end_returning_handover(id, from_lifetime, window);
-                            }).ok();
-                            tracing::info!("display {id}: window {window} waits on the Transit Display as the display ended");
-                            continue;
-                        }
-                        crate::transit::Sent::Home(back) => {
-                            let Some(task) = super::hooks::send_home(target, to, Some(*back), cx)
-                            else {
-                                this.update(cx, |core, _| {
-                                    core.end_returning_handover(id, from_lifetime, window);
-                                }).ok();
-                                return;
-                            };
-                            let home = task.await;
-                            this.update(cx, |core, _| {
-                                core.end_returning_handover(id, from_lifetime, window);
-                            }).ok();
-                            tracing::info!("display {id}: window {window} went home from the Transit Display as its setting went off: {home}");
-                            continue;
-                        }
-                        crate::transit::Sent::Failed => {}
-                    }
-                }
-                let Some(task) = super::hooks::send_home_if_there(target, id, Some(given), cx)
-                else {
-                    this.update(cx, |core, _| {
-                        core.end_returning_handover(id, from_lifetime, window);
-                    }).ok();
-                    return;
-                };
-                let left = task.await;
-                this.update(cx, |core, _| {
-                    core.end_returning_handover(id, from_lifetime, window);
-                }).ok();
-                if left {
-                    tracing::info!("display {id}: window {window} went back to the user as the display ended");
-                } else {
-                    tracing::warn!("display {id}: window {window} didn't leave the ended display; it stays a Handover there");
-                }
-            }
-            if transit.is_some() {
-                crate::transit::arrived(&core, cx);
-            }
-            this.update(cx, Self::sweep_ended).ok();
+                },
+                async |panels| {
+                    let cx = &mut app.clone();
+                    panels::return_waiting(&this, &core, &ctx, panels, cx).await
+                },
+            )
+            .await;
+            run.settled();
+            this.update(cx, |core, cx| {
+                core.fail_rest(&ctx, &left, unavailable);
+                core.wake_if_end_transaction_settled(id, from_lifetime);
+                core.sweep_ended(cx);
+            })
+            .ok();
         })
         .detach();
-    }
-
-    pub(crate) fn begin_returning_handover(
-        &mut self,
-        display: DisplayId,
-        lifetime: u64,
-        window: WindowId,
-    ) {
-        *self
-            .returning_handovers
-            .entry((display, lifetime, window))
-            .or_insert(0) += 1;
-    }
-
-    pub(crate) fn end_returning_handover(
-        &mut self,
-        display: DisplayId,
-        lifetime: u64,
-        window: WindowId,
-    ) {
-        if let Some(count) = self
-            .returning_handovers
-            .get_mut(&(display, lifetime, window))
-        {
-            if *count <= 1 {
-                self.returning_handovers
-                    .remove(&(display, lifetime, window));
-            } else {
-                *count -= 1;
-            }
-        }
-    }
-
-    pub(crate) fn is_returning_handover(
-        &self,
-        display: DisplayId,
-        lifetime: u64,
-        window: WindowId,
-    ) -> bool {
-        self.returning_handovers
-            .contains_key(&(display, lifetime, window))
     }
 
     /// Claim the active Window Request / Auto-wait / Window Turn slot on `id`,
@@ -519,8 +500,15 @@ impl Core {
             match effect {
                 Effect::Takeover { display, takeover } => {
                     let on = takeover.on;
-                    self.input_queue.takeover(display, on);
+                    if !on {
+                        // The user may have gone anywhere in its windows.
+                        // Said before the agent's input goes on.
+                        self.note_sent(display, Sent::Navigate, None);
+                    }
                     self.stop_agent_input(display, takeover);
+                    if on {
+                        self.note_launch_takeover(display);
+                    }
                     // A window that left the display meanwhile for no
                     // display at all goes back (#319). The Shell moves
                     // windows; it may be the caller, so after this update.
@@ -537,9 +525,7 @@ impl Core {
                     let req_seq = self.window_request_seq.get(&display).copied();
                     if super::hooks::ui_ready() {
                         cx.defer(move |cx| {
-                            super::hooks::hand_over_with_seq(
-                                target, None, display, false, req_seq, cx,
-                            );
+                            super::hooks::hand_over_with_seq(target, display, req_seq, cx);
                         });
                     }
                 }
@@ -548,3 +534,173 @@ impl Core {
         }
     }
 }
+
+/// Tell display `id`'s input of a Takeover's start or end, then the queue. The
+/// queue stops the runs of the display's actions, and a run that sees its
+/// stop reads right then whether a Takeover caused it.
+pub(super) fn publish_takeover(
+    forwarder: Option<&crate::mac::input::Forwarder>,
+    queue: &mut agent_screen_model::input_queue::InputQueue,
+    id: DisplayId,
+    takeover: agent_screen_model::takeover_end::Takeover,
+) {
+    if let Some(forwarder) = forwarder {
+        forwarder.takeover(takeover);
+    }
+    queue.takeover(id, takeover.on);
+}
+
+struct ReturnCtx {
+    id: DisplayId,
+    lifetime: u64,
+    transit: Option<DisplayId>,
+    from_label: String,
+    /// The Open and Save panels that keep the returning apps from taking
+    /// input (#700).
+    panels: Vec<PanelReturn>,
+}
+
+impl ReturnCtx {
+    fn panel(&self, target: WindowTarget) -> Option<&PanelReturn> {
+        self.panels.iter().find(|p| p.panel.target == target)
+    }
+
+    /// The Transit Display for `target`, unless its app waits on a panel:
+    /// out of sight there, the user couldn't answer it.
+    fn transit_for(&self, target: WindowTarget) -> Option<DisplayId> {
+        self.transit
+            .filter(|_| !panels::waits_on_panel(target, &self.panels))
+    }
+
+    /// Why `target` stays when it can't leave the ended display.
+    fn stayed(&self, target: WindowTarget) -> String {
+        self.panel(target)
+            .map_or_else(|| STAYED.into(), |p| hosted_panel::stayed(&p.panel.app))
+    }
+}
+
+const STAYED: &str = "window did not leave the ended display and stays there for review";
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TargetStep {
+    Done,
+    /// The window is still on the ended display.
+    Stayed,
+    /// A panel whose host is still on its way.
+    HostMoves,
+    RunnerUnavailable,
+}
+
+async fn run_one_handover_return(
+    this: &WeakEntity<Core>,
+    core: &Entity<Core>,
+    ctx: &ReturnCtx,
+    target: WindowTarget,
+    cx: &mut AsyncApp,
+) -> TargetStep {
+    use agent_screen_model::transit::{Dest, ReturnCause, dest};
+
+    let (id, from_lifetime, window) = (ctx.id, ctx.lifetime, target.window_id);
+    let Ok(Some((moving, given))) = this.update(cx, |core, _| core.begin_return(ctx, target))
+    else {
+        return TargetStep::Done;
+    };
+    let mut moving = owed(moving, this.clone(), cx, Core::return_cancelled);
+    let home = given.home();
+    // Read again for each window: the user may turn the setting off while an
+    // earlier one moves (rule 10).
+    let enabled = core.read_with(cx, |c, _| c.displays.transit.enabled);
+    let when = if let Some(to) = ctx.transit_for(target)
+        && dest(enabled, ReturnCause::SessionStopped, home.as_ref(), true) == Dest::Transit
+        && !cx
+            .background_executor()
+            .spawn(async move { crate::dismissal::ordered_out(target) })
+            .await
+    {
+        match crate::transit::send(core, to, target, home, &ctx.from_label, cx).await {
+            crate::transit::Sent::Waits => {
+                moving.settled();
+                this.update(cx, |core, _| {
+                    core.end_returning_handover(id, from_lifetime, window);
+                    core.confirm_end_handover_transit(id, from_lifetime, window, to);
+                })
+                .ok();
+                tracing::info!(
+                    "display {id}: window {window} waits on the Transit Display as the display ended"
+                );
+                return TargetStep::Done;
+            }
+            crate::transit::Sent::Home(back) => {
+                let rollback = (*back).clone();
+                moving.given = Some((to, rollback.clone()));
+                let Some(task) = super::hooks::send_home(target, to, Some(*back), cx) else {
+                    moving.settled();
+                    this.update(cx, |core, _| {
+                        core.displays.give_back_failed_on(to, rollback);
+                        core.end_returning_handover(id, from_lifetime, window);
+                    })
+                    .ok();
+                    return TargetStep::RunnerUnavailable;
+                };
+                let moved = task.await;
+                moving.settled();
+                this.update(cx, |core, _| {
+                    core.end_returning_handover(id, from_lifetime, window);
+                    if moved {
+                        core.confirm_end_handover_returned(id, from_lifetime, window);
+                    } else {
+                        core.fail_end_handover(
+                            id,
+                            from_lifetime,
+                            window,
+                            "window did not leave the Transit Display",
+                        );
+                    }
+                })
+                .ok();
+                tracing::info!(
+                    "display {id}: window {window} went home from the Transit Display as its setting went off: {moved}"
+                );
+                return TargetStep::Done;
+            }
+            crate::transit::Sent::Failed => LeftWhen::AfterTransit,
+        }
+    } else if ctx.panel(target).is_some() {
+        LeftWhen::OnAnother
+    } else {
+        LeftWhen::OffDisplay
+    };
+    let rollback = given.clone();
+    let Some(task) = super::hooks::send_home_if_there(target, id, Some(given), when, cx) else {
+        moving.settled();
+        this.update(cx, |core, _| {
+            core.displays.give_back_failed_on(id, rollback);
+            core.end_returning_handover(id, from_lifetime, window);
+        })
+        .ok();
+        return TargetStep::RunnerUnavailable;
+    };
+    let left = task.await;
+    moving.settled();
+    this.update(cx, |core, _| {
+        core.end_returning_handover(id, from_lifetime, window);
+        if left {
+            core.confirm_end_handover_returned(id, from_lifetime, window);
+        } else {
+            core.fail_end_handover(id, from_lifetime, window, ctx.stayed(target));
+        }
+    })
+    .ok();
+    if left {
+        tracing::info!("display {id}: window {window} went back to the user as the display ended");
+        TargetStep::Done
+    } else {
+        tracing::warn!(
+            "display {id}: window {window} didn't leave the ended display; it stays a Handover there"
+        );
+        TargetStep::Stayed
+    }
+}
+
+#[cfg(test)]
+mod takeover_tests;

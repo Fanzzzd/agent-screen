@@ -466,7 +466,7 @@ footer { border-top: 1px solid var(--line); }
   main > .hero { padding-top: 48px; display: flex; flex-direction: column; }
   /* Phones: the film right under the buttons, the install lines after it. */
   .hero-copy { display: contents; }
-  .hero h1 { order: 1; } .lede { order: 2; } .hero .actions { order: 3; } .hero .on-mac, .hero .fine, .hero .new-strip { order: 4; }
+  .hero h1 { order: 1; } .lede { order: 2; } .hero .actions { order: 3; } .hero .trust, .hero .on-mac, .hero .fine, .hero .new-strip { order: 4; }
   .actions .dmg { display: none; }
   .on-mac { display: block; }
   .button.gh-button { background: var(--label); color: #000; box-shadow: none; }
@@ -847,13 +847,17 @@ footer { border-top: 1px solid var(--line); }
 
 /* ===== Redesign preview: shared changes ===== */
 
-/* Hero: one fine line on every width. The old .on-mac line repeated it on phones. */
-.hero .fine { color: var(--secondary); }
+/* Hero: verifiable trust line and fine line on every width. */
+.hero .trust { color: var(--body); font-size: 13.5px; font-weight: 500; margin: 14px 0 0; text-wrap: balance; }
+.hero .trust a { color: var(--body); text-decoration-color: rgba(255, 255, 255, 0.28); }
+.hero .trust a:hover { color: var(--label); }
+.hero .trust .dot, .hero .fine .dot { margin: 0 6px; opacity: 0.6; }
+.hero .fine { color: var(--secondary); margin-top: 8px; }
 .hero .fine a { color: var(--body); text-decoration-color: rgba(255, 255, 255, 0.28); }
 .hero .fine a:hover { color: var(--label); }
-.hero .fine .dot { margin: 0 6px; opacity: 0.6; }
 @media (max-width: 600px) {
-  .hero .fine { order: 4; margin-top: 16px; font-size: 13.5px; text-align: center; }
+  .hero .trust { order: 4; margin-top: 14px; font-size: 13.5px; text-align: center; }
+  .hero .fine { order: 4; margin-top: 8px; font-size: 13.5px; text-align: center; }
 }
 
 /* Compare: the boundary line under every variant's comparison */

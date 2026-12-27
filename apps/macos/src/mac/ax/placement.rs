@@ -1,3 +1,5 @@
+mod batch;
+
 use super::actions::{with_moves_direct, with_moves_direct_if};
 use super::ffi::{
     application, attribute, elements_attribute, set_attribute_answer_if, string_attribute,
@@ -37,6 +39,9 @@ pub(crate) enum MoveError {
     /// claimed there.
     #[error("the window is still on an Agent Display")]
     StillOnAgentDisplay,
+    /// The other window manager did not acknowledge the claim before the move.
+    #[error("the window manager did not confirm its claim: {0}")]
+    ClaimNotApplied(String),
 }
 
 impl MoveError {
@@ -53,10 +58,9 @@ impl MoveError {
 
 /// Human-readable reason when macOS Accessibility is blocked by a locked screen
 /// or a sustained stuck lock-screen shield (#423). Blocking: a suspected
-/// stuck shield waits up to 300 ms to confirm. The window primitives here
-/// never call it, since the Viewer input worker and background tidies call
-/// them and discard their errors; only agent-facing callers ask it once a
-/// move or lookup has failed.
+/// stuck shield waits up to 300 ms to confirm. Viewer input and background
+/// tidies skip this check. Hidden-app placement also checks the shield
+/// before a SkyLight transaction, since it bypasses `AXPosition`.
 pub(crate) fn lock_shield_error_message() -> Option<&'static str> {
     lock_shield_move_error().and_then(MoveError::lock_message)
 }
@@ -102,13 +106,194 @@ pub(crate) fn move_into_if(
     move_element_into_if(&window, bounds, &still_valid)
 }
 
-/// Move every window of `pid` into `bounds`; how many there were.
-pub(crate) fn move_all_into(pid: i32, bounds: Rect) -> usize {
-    elements_attribute(&application(pid), "AXWindows")
-        .iter()
-        .filter(|w| string_attribute(w, "AXRole").as_deref() == Some("AXWindow"))
-        .filter(|w| move_element_into(w, bounds).is_ok())
-        .count()
+/// Outcome of moving every eligible `AXWindow` of a process into `bounds`.
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub(crate) struct MoveAllOutcome {
+    /// Window IDs of eligible `AXWindow` elements that moved successfully.
+    pub(crate) moved: Vec<u32>,
+    /// Eligible `AXWindow` elements whose move failed.
+    pub(crate) failed: usize,
+    /// Eligible `AXWindow` elements that sit in `bounds` but have no window ID:
+    /// `AppKit` makes a deferred window only once its app shows.
+    pub(crate) unmade: usize,
+    /// Elements in `AXWindows` whose `AXRole` could not be read yet.
+    pub(crate) undescribed: usize,
+    /// Eligible or unidentified `AXWindow` elements outside the verified
+    /// `allowed` set. Non-zero blocks process-wide unhide so excluded windows
+    /// cannot be exposed on the user's screen.
+    pub(crate) unapproved: usize,
+    /// True when `still_valid()` turned false and cancelled placement.
+    pub(crate) cancelled: bool,
+}
+
+impl MoveAllOutcome {
+    /// True only when at least one eligible window moved and no window failed,
+    /// is still to be made, stayed undescribed, sat outside the verified allowed set, or was
+    /// cancelled.
+    pub(crate) fn is_complete(&self) -> bool {
+        !self.cancelled
+            && self.failed == 0
+            && self.unmade == 0
+            && self.undescribed == 0
+            && self.unapproved == 0
+            && !self.moved.is_empty()
+    }
+
+    /// True when `AXWindows` exposed any moved, failed, unmade, undescribed,
+    /// or unapproved window.
+    pub(crate) fn saw_window(&self) -> bool {
+        self.failed > 0
+            || self.unmade > 0
+            || self.undescribed > 0
+            || self.unapproved > 0
+            || !self.moved.is_empty()
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum AllowedWindowCheck {
+    Allow,
+    IgnoreNonWindow,
+    Undescribed,
+    Unapproved,
+}
+
+fn classify_allowed_window(
+    role: Option<&str>,
+    id: Option<u32>,
+    allowed: &std::collections::HashSet<u32>,
+) -> AllowedWindowCheck {
+    match role {
+        Some("AXWindow") => match id {
+            Some(wid) if allowed.contains(&wid) => AllowedWindowCheck::Allow,
+            _ => AllowedWindowCheck::Unapproved,
+        },
+        Some(_) => AllowedWindowCheck::IgnoreNonWindow,
+        None => AllowedWindowCheck::Undescribed,
+    }
+}
+
+/// Move every window of `pid` into `bounds`, re-checking `still_valid()` before
+/// each window and before each AX write so an ended display or Takeover never
+/// moves a window.
+pub(crate) fn move_all_into_if(
+    pid: i32,
+    bounds: Rect,
+    still_valid: &dyn Fn() -> bool,
+) -> MoveAllOutcome {
+    move_filtered_into_if(pid, bounds, None, still_valid)
+}
+
+/// Move only windows of `pid` whose window ID is listed in `allowed` into
+/// `bounds`, requiring complete coverage of all current eligible `AXWindow`
+/// elements. If any eligible `AXWindow` is outside `allowed`, lacks a window
+/// ID, or has an unreadable `AXRole`, fails closed without moving or marking
+/// complete so process-wide unhide cannot expose unapproved windows.
+pub(crate) fn move_selected_into_if(
+    pid: i32,
+    bounds: Rect,
+    allowed: &std::collections::HashSet<u32>,
+    still_valid: &dyn Fn() -> bool,
+) -> MoveAllOutcome {
+    move_filtered_into_if(pid, bounds, Some(allowed), still_valid)
+}
+
+fn move_filtered_into_if(
+    pid: i32,
+    bounds: Rect,
+    allowed: Option<&std::collections::HashSet<u32>>,
+    still_valid: &dyn Fn() -> bool,
+) -> MoveAllOutcome {
+    if !still_valid() {
+        return MoveAllOutcome {
+            cancelled: true,
+            ..MoveAllOutcome::default()
+        };
+    }
+    let mut windows = elements_attribute(&application(pid), "AXWindows");
+    if !still_valid() {
+        return MoveAllOutcome {
+            cancelled: true,
+            ..MoveAllOutcome::default()
+        };
+    }
+    if let Some(allowed) = allowed {
+        let mut selected = Vec::with_capacity(windows.len());
+        let mut undescribed = 0usize;
+        let mut unapproved = 0usize;
+        for w in windows {
+            if !still_valid() {
+                return MoveAllOutcome {
+                    cancelled: true,
+                    ..MoveAllOutcome::default()
+                };
+            }
+            match classify_allowed_window(
+                string_attribute(&w, "AXRole").as_deref(),
+                window_id(&w),
+                allowed,
+            ) {
+                AllowedWindowCheck::Allow => selected.push(w),
+                AllowedWindowCheck::IgnoreNonWindow => {}
+                AllowedWindowCheck::Undescribed => undescribed += 1,
+                AllowedWindowCheck::Unapproved => unapproved += 1,
+            }
+        }
+        if undescribed > 0 || unapproved > 0 {
+            return MoveAllOutcome {
+                undescribed,
+                unapproved,
+                ..MoveAllOutcome::default()
+            };
+        }
+        if selected.is_empty() {
+            return MoveAllOutcome::default();
+        }
+        windows = selected;
+    }
+    match batch::move_hidden(pid, bounds, &windows, still_valid) {
+        batch::BatchResult::Done(outcome) => return outcome,
+        batch::BatchResult::NotApplicable => {}
+    }
+    let mut outcome = MoveAllOutcome::default();
+    for w in windows {
+        if !still_valid() {
+            outcome.cancelled = true;
+            break;
+        }
+        match string_attribute(&w, "AXRole").as_deref() {
+            Some("AXWindow") => {}
+            Some(_) => continue,
+            None => {
+                outcome.undescribed += 1;
+                continue;
+            }
+        }
+        match move_element_into_if(&w, bounds, still_valid) {
+            Ok(()) => match window_id(&w) {
+                Some(id) => outcome.moved.push(id),
+                // An app may take the write and clamp or ignore it.
+                None if super::frame(&w).is_some_and(|f| bounds.contains(f.mid())) => {
+                    outcome.unmade += 1;
+                }
+                None => outcome.failed += 1,
+            },
+            Err(MoveError::Cancelled) => {
+                outcome.cancelled = true;
+                break;
+            }
+            Err(MoveError::ClaimNotApplied(_)) => {
+                outcome.failed += 1;
+                if crate::mac::claims::confirm_deadline()
+                    .is_some_and(|deadline| std::time::Instant::now() >= deadline)
+                {
+                    break;
+                }
+            }
+            Err(_) => outcome.failed += 1,
+        }
+    }
+    outcome
 }
 
 /// Center a window element inside `bounds`, shrunk to fit, unless a pop-up
@@ -116,11 +301,8 @@ pub(crate) fn move_all_into(pid: i32, bounds: Rect) -> usize {
 /// onto a claimed display for an agent is claimed first; one going back to
 /// the user there isn't moved (`claims::returning`). A claimed window going anywhere
 /// else keeps its claim until it is off every claimed display, and keeps it
-/// when it doesn't get off. Blocking.
-pub(crate) fn move_element_into(window: &AXUIElement, bounds: Rect) -> Result<(), MoveError> {
-    move_element_into_if(window, bounds, &|| true)
-}
-
+/// when it doesn't get off. Re-checks `still_valid` before claiming, after
+/// acquiring the App Turn, and before every AX write. Blocking.
 pub(crate) fn move_element_into_if(
     window: &AXUIElement,
     bounds: Rect,
@@ -135,7 +317,7 @@ pub(crate) fn move_element_into_if(
 }
 
 /// Put a window going back to the user at exactly `frame`, the frame
-/// `cg::return_to` checked, with the claim rules of `move_element_into`.
+/// `cg::return_to` checked, with the claim rules of `move_element_into_if`.
 /// Position, size, then position again, as `set_frame_asked_if`. Blocking.
 pub(crate) fn set_element_frame_if(
     window: &AXUIElement,
@@ -224,7 +406,12 @@ fn move_element_with(
     if !still_valid() {
         return Err(MoveError::Cancelled);
     }
-    let claim = id.map(|id| crate::mac::claims::moving_into(id, bounds));
+    let claim = match id {
+        Some(id) => {
+            Some(crate::mac::claims::moving_into(id, bounds).map_err(MoveError::ClaimNotApplied)?)
+        }
+        None => None,
+    };
     if claim == Some(MoveClaim::Refuse) {
         return Err(MoveError::Rejected);
     }
@@ -257,6 +444,14 @@ fn move_element_with(
     }
 }
 
+fn fitted_frame(bounds: Rect, size: CGSize) -> Rect {
+    let area = bounds.inset(40.0, 40.0);
+    let width = size.width.min(area.width);
+    let height = size.height.min(area.height);
+    let (x, y) = area.mid();
+    Rect::new(x - width / 2.0, y - height / 2.0, width, height)
+}
+
 fn fit_into_if(
     window: &AXUIElement,
     bounds: Rect,
@@ -272,24 +467,26 @@ fn fit_into_if(
     ) {
         return still_valid().then_some(()).ok_or(MoveError::Cancelled);
     }
-    let area = bounds.inset(40.0, 40.0);
     let size = attribute(window, "AXSize")
         .and_then(|v| size_value(&v))
         .unwrap_or(CGSize::new(800.0, 600.0));
-    let fitted = (size.width.min(area.width), size.height.min(area.height));
-    let (mid_x, mid_y) = area.mid();
-    match set_position_if(
-        window,
-        mid_x - fitted.0 / 2.0,
-        mid_y - fitted.1 / 2.0,
-        still_valid,
-    ) {
+    let fitted = fitted_frame(bounds, size);
+    match set_position_if(window, fitted.x, fitted.y, still_valid) {
         None if !still_valid() => return Err(MoveError::Cancelled),
         None | Some(false) => return Err(MoveError::Rejected),
         Some(true) => {}
     }
-    if fitted != (size.width, size.height)
-        && set_size_if(window, fitted.0, fitted.1, still_valid).is_none()
+    finish_size(window, size, fitted, still_valid)
+}
+
+fn finish_size(
+    window: &AXUIElement,
+    size: CGSize,
+    fitted: Rect,
+    still_valid: &dyn Fn() -> bool,
+) -> Result<(), MoveError> {
+    if (fitted.width, fitted.height) != (size.width, size.height)
+        && set_size_if(window, fitted.width, fitted.height, still_valid).is_none()
         && !still_valid()
     {
         return Err(MoveError::Cancelled);
@@ -500,4 +697,46 @@ pub(crate) fn set_frame_repark_if(
         return Ok(());
     }
     Err(ReparkMoveError::Failed)
+}
+
+#[cfg(test)]
+mod allowed_filter_tests {
+    use super::{AllowedWindowCheck, MoveAllOutcome, classify_allowed_window};
+    use std::collections::HashSet;
+
+    #[test]
+    fn allowed_window_filter_flags_unapproved_unidentified_and_undescribed_windows() {
+        let allowed = HashSet::from([101, 102]);
+        assert_eq!(
+            classify_allowed_window(Some("AXWindow"), Some(101), &allowed),
+            AllowedWindowCheck::Allow
+        );
+        assert_eq!(
+            classify_allowed_window(Some("AXWindow"), Some(999), &allowed),
+            AllowedWindowCheck::Unapproved
+        );
+        assert_eq!(
+            classify_allowed_window(Some("AXWindow"), None, &allowed),
+            AllowedWindowCheck::Unapproved
+        );
+        assert_eq!(
+            classify_allowed_window(None, Some(101), &allowed),
+            AllowedWindowCheck::Undescribed
+        );
+        assert_eq!(
+            classify_allowed_window(Some("AXSheet"), Some(200), &allowed),
+            AllowedWindowCheck::IgnoreNonWindow
+        );
+
+        let partial = MoveAllOutcome {
+            moved: vec![101],
+            failed: 0,
+            unmade: 0,
+            undescribed: 0,
+            unapproved: 1,
+            cancelled: false,
+        };
+        assert!(!partial.is_complete());
+        assert!(partial.saw_window());
+    }
 }

@@ -16,7 +16,9 @@ use super::WarnThrottle;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub(crate) use adb_exec::{adb, connect_wireless, disconnect_wireless, restart_server};
+pub(crate) use adb_exec::{
+    connect_wireless, disconnect_wireless, restart_server, run_adb_checked as adb,
+};
 pub(crate) use adb_path::{adb_path, check_executable_file, is_executable_file};
 pub(crate) use capture::capture_pixel_buffer;
 pub(crate) use devices::discover;

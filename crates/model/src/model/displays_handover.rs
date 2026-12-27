@@ -250,8 +250,24 @@ impl<H> Displays<H> {
     /// A Review Display counts too: its session's grant and live displays
     /// still hear of it while the session goes on (ADR 0016).
     pub fn give_back(&mut self, id: DisplayId, target: WindowTarget) -> Option<GivenBack> {
-        let key = self.get(id)?.owner.as_ref().map(|o| o.session_key.clone());
-        if let Some(key) = key {
+        self.release_from_session(id, target);
+        let mut out = self.get_mut(id)?.give_back(target);
+        // The user's again: no session takes a turn at it or gets it back
+        // (ADR 0030).
+        self.turns.forget(target.window_id);
+        if self.transit.display == Some(id) {
+            out.transit = self.transit.leave(target.window_id);
+        }
+        self.publish_recorded_owners();
+        Some(out)
+    }
+
+    pub(super) fn release_from_session(&mut self, id: DisplayId, target: WindowTarget) {
+        if let Some(key) = self
+            .get(id)
+            .and_then(|d| d.owner_session())
+            .map(str::to_owned)
+        {
             let live = self.of_session(&key);
             if !live.is_empty()
                 && let Some(session) = self.sessions.get_mut(&key)
@@ -267,14 +283,5 @@ impl<H> Displays<H> {
                 }
             }
         }
-        let mut out = self.get_mut(id)?.give_back(target);
-        // The user's again: no session takes a turn at it or gets it back
-        // (ADR 0030).
-        self.turns.forget(target.window_id);
-        if self.transit.display == Some(id) {
-            out.transit = self.transit.leave(target.window_id);
-        }
-        self.publish_recorded_owners();
-        Some(out)
     }
 }

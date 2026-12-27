@@ -78,7 +78,8 @@ var s = $.NSScreen.screens, n = 0;
 for (var i = 0; i < s.count; i++) {
   var id = ObjC.unwrap(s.objectAtIndex(i).deviceDescription.objectForKey("NSScreenNumber"));
   var vendor = $.CGDisplayVendorNumber(id), model = $.CGDisplayModelNumber(id);
-  if (vendor != 0x5353 && !(vendor == 0x4145 && model == 1)) n++;
+  var agent = vendor == 0x5353 && (model == 0 || model == 1);
+  if (!agent && !(vendor == 0x4145 && model == 1)) n++;
 }
 n"#;
     Ok(

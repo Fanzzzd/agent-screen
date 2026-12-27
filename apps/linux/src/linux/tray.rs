@@ -61,7 +61,7 @@ pub(crate) struct TraySnapshot {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum TrayAction {
     OpenViewer(Option<DisplayId>),
-    ToggleTakeover(DisplayId),
+    SetTakeover(DisplayId, bool),
     EndDisplay(DisplayId),
     Quit,
 }
@@ -76,12 +76,15 @@ impl TrayHandle {
     pub(crate) async fn spawn(
         initial: TraySnapshot,
         tx: UnboundedSender<TrayAction>,
+        png: &[u8],
     ) -> anyhow::Result<Self> {
+        let source =
+            image::load_from_memory_with_format(png, image::ImageFormat::Png)?.into_rgba8();
         let tray = AgentScreenTray {
             snapshot: initial,
             tx,
-            icon_normal: Arc::from(build_icon(false)),
-            icon_attention: Arc::from(build_icon(true)),
+            icon_normal: Arc::from(build_icon(&source, false)),
+            icon_attention: Arc::from(build_icon(&source, true)),
         };
         let handle = tray
             .spawn()
@@ -151,8 +154,7 @@ impl Tray for AgentScreenTray {
     }
 
     fn activate(&mut self, _x: i32, _y: i32) {
-        let target = self.target_display().map(|d| d.id);
-        self.tx.send(TrayAction::OpenViewer(target)).ok();
+        self.tx.send(TrayAction::OpenViewer(None)).ok();
     }
 
     fn menu(&self) -> Vec<MenuItem<Self>> {
@@ -197,6 +199,7 @@ impl Tray for AgentScreenTray {
 
         if let Some(target) = self.target_display() {
             let id = target.id;
+            let active = !target.in_takeover;
             let action_label = if target.in_takeover {
                 labels.let_agent_continue
             } else {
@@ -205,7 +208,7 @@ impl Tray for AgentScreenTray {
             items.push(MenuItem::Standard(StandardItem {
                 label: format!("{action_label} ({})", target.label),
                 activate: Box::new(move |tray: &mut Self| {
-                    tray.tx.send(TrayAction::ToggleTakeover(id)).ok();
+                    tray.tx.send(TrayAction::SetTakeover(id, active)).ok();
                 }),
                 ..Default::default()
             }));
@@ -230,33 +233,52 @@ impl Tray for AgentScreenTray {
     }
 }
 
-/// Generate a crisp 22x22 ARGB32 network-byte-order monitor icon (amber dot when attention needed).
-fn build_icon(attention: bool) -> Vec<Icon> {
-    const SIZE: usize = 22;
-    let mut data = vec![0_u8; SIZE * SIZE * 4];
-    for y in 0..SIZE {
-        for x in 0..SIZE {
-            let idx = (y * SIZE + x) * 4;
-            let in_bezel = (2..20).contains(&x) && (3..16).contains(&y);
-            let in_screen = (4..18).contains(&x) && (5..14).contains(&y);
-            let in_stand = ((9..13).contains(&x) && (16..18).contains(&y))
-                || ((6..16).contains(&x) && (18..20).contains(&y));
-            let in_dot = attention && (15..20).contains(&x) && (2..7).contains(&y);
-            let argb = if in_dot {
-                [0xff, 0xff, 0x9f, 0x0a]
-            } else if in_screen {
-                [0xff, 0x0a, 0x84, 0xff]
-            } else if in_bezel || in_stand {
-                [0xff, 0xf2, 0xf2, 0xf7]
-            } else {
-                [0x00, 0x00, 0x00, 0x00]
-            };
-            data[idx..idx + 4].copy_from_slice(&argb);
+fn build_icon(source: &image::RgbaImage, attention: bool) -> Vec<Icon> {
+    [16_u32, 22, 32, 48]
+        .into_iter()
+        .map(|size| {
+            let mut pixels =
+                image::imageops::resize(source, size, size, image::imageops::FilterType::Lanczos3);
+            for (x, y, pixel) in pixels.enumerate_pixels_mut() {
+                // StatusNotifierItem requires ARGB in network byte order.
+                pixel.0.rotate_right(1);
+                if attention
+                    && x.abs_diff(3 * size / 4).pow(2) + y.abs_diff(size / 4).pow(2)
+                        <= (size / 6).pow(2)
+                {
+                    pixel.0 = [0xff, 0xff, 0x9f, 0x0a];
+                }
+            }
+            Icon {
+                width: size.cast_signed(),
+                height: size.cast_signed(),
+                data: pixels.into_raw(),
+            }
+        })
+        .collect()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn tray_uses_argb_at_each_size_and_badges_only_when_needed() {
+        let source = image::RgbaImage::from_pixel(1, 1, image::Rgba([1, 2, 3, 255]));
+        let normal = build_icon(&source, false);
+        let attention = build_icon(&source, true);
+        for ((icon, badge), size) in normal.iter().zip(&attention).zip([16_i32, 22, 32, 48]) {
+            assert_eq!((icon.width, icon.height), (size, size));
+            assert_eq!(icon.data.len(), (size * size * 4).cast_unsigned() as usize);
+            assert!(
+                icon.data
+                    .as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|p| *p == [255, 1, 2, 3])
+            );
+            assert_eq!(icon.data[..4], badge.data[..4]);
+            assert_ne!(icon.data, badge.data);
         }
     }
-    vec![Icon {
-        width: 22,
-        height: 22,
-        data,
-    }]
 }

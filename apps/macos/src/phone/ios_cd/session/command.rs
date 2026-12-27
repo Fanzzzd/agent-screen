@@ -232,11 +232,6 @@ impl CdSessionHandle {
     pub(crate) fn media_busy(&self) -> bool {
         self.telemetry.media_busy()
     }
-
-    /// True while a first-time DDI download is part of the current preparation run.
-    pub(crate) fn is_first_download(&self) -> bool {
-        self.telemetry.is_first_download()
-    }
 }
 
 /// Answer a request; the caller may have stopped waiting.

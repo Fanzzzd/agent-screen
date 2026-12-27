@@ -12,11 +12,11 @@ use crate::mac::input::Button;
 use crate::model::{Disposition, FrameRequest};
 use agent_screen_mcp::ledger::SavedTurn;
 use agent_screen_mcp::protocol::{
-    AdoptGroup, AgentReadyRequest, AnswerHelpRequest, AppNotesDeleteRequest, AppNotesGetRequest,
-    AppNotesSetRequest, CancelWaitForChangeRequest, ClickRequest, ControlMethod,
-    CreateDisplayRequest, DisplayOnlyRequest, DragRequest, ElementActionRequest, FileReportRequest,
-    FollowUpRequest, HoldKeyRequest, InputQueueRequest, KeyRequest, LaunchAppRequest,
-    ListWindowsRequest, MouseButtonRequest, MoveRequest, PlaceWindowRequest, ReportContextRequest,
+    AdoptGroup, AgentReadyRequest, AnswerHelpRequest, CancelWaitForChangeRequest,
+    CancelWaitForControlRequest, ClickRequest, ControlMethod, CreateDisplayRequest,
+    DisplayOnlyRequest, DragRequest, ElementActionRequest, FileReportRequest, FollowUpRequest,
+    HoldKeyRequest, InputQueueRequest, KeyRequest, LaunchAppRequest, ListWindowsRequest,
+    MouseButtonRequest, MoveRequest, PlaceWindowRequest, ReportContextRequest,
     RequestControlRequest, RequestHelpRequest, ScrollRequest, SetDispositionRequest, TypeRequest,
     UsePhoneDisplayRequest, UseScreenDisplayRequest, WaitConditionsRequest,
     WaitElementMatchRequest, WaitForChangeRequest, WaitForControlRequest, WindowAccessRequest,
@@ -25,6 +25,7 @@ use agent_screen_mcp::protocol::{
 use agent_screen_model::input_queue::Action;
 use agent_screen_model::report::{self, Via};
 use agent_screen_model::session::Orphans;
+use agent_screen_model::tree::{Completeness, TruncationReasons};
 use agent_screen_model::watch;
 use agent_screen_model::window_turn::{Promise, Turn};
 use serde::Serialize;
@@ -180,10 +181,7 @@ fn click_and_move_requests_decode_real_input_and_modifiers() {
         Some("open context menu")
     );
     assert_eq!(expect_seconds_arg(&Args(&click)).unwrap(), Some(10));
-    assert!(
-        crate::control::front_queue::operation(ControlMethod::Click, &Args(&click))
-            .starts_with("click ")
-    );
+    assert!(front_queue_operation(ControlMethod::Click, &Args(&click)).starts_with("click "));
 
     let moved = wire(&MoveRequest {
         display_id: 7,
@@ -506,33 +504,32 @@ fn watch_requests_decode_through_production_parsers() {
         timeout_seconds: 10.0,
         baseline: Some("[1] button \"Save\"".into()),
         baseline_truncated: true,
+        baseline_truncation_reasons: vec!["node_cap".into()],
         wait_id: 99,
     });
     assert_eq!(display_id_arg(&Args(&wait)).unwrap(), 7);
     assert_eq!(wait_id_arg(&Args(&wait)), Some(99));
-    let parsed_wait = wait_for_change_params(&Args(&wait)).unwrap();
-    assert_eq!(parsed_wait.window_id, Some(42));
-    assert_eq!(parsed_wait.scope.root, Some(1));
-    assert_eq!(parsed_wait.scope.max_depth, Some(2));
-    assert_eq!(parsed_wait.timeout, Duration::from_secs(10));
-    assert_eq!(parsed_wait.baseline.as_deref(), Some("[1] button \"Save\""));
-    assert!(parsed_wait.baseline_truncated);
-    let mut watcher = watch::Watch::new(
-        parsed_wait.conditions,
-        Some(watch::Read {
-            tree: parsed_wait.baseline.unwrap(),
-            truncated: parsed_wait.baseline_truncated,
-        }),
+    let w = wait_for_change_params(&Args(&wait)).unwrap();
+    assert_eq!(
+        (w.window_id, w.scope.root, w.scope.max_depth, w.timeout),
+        (Some(42), Some(1), Some(2), Duration::from_secs(10))
     );
+    assert_eq!(w.baseline.as_deref(), Some("[1] button \"Save\""));
+    assert_eq!(
+        w.baseline_completeness,
+        Completeness::Truncated(TruncationReasons::NODE_CAP)
+    );
+    let init = watch::Read::new(w.baseline.unwrap(), w.baseline_completeness);
+    let mut watcher = watch::Watch::new(w.conditions, Some(init));
+    let promoted = watch::Read::complete("[1] button \"Save\"");
+    assert!(watcher.read(promoted).is_empty());
+    let next = watch::Read::complete("[1] button \"Save\"\n[2] statictext \"Done\"");
     assert!(
         watcher
-            .read(watch::Read {
-                tree: "[1] button \"Save\"\n[2] statictext \"Done\"".into(),
-                truncated: false,
-            })
+            .read(next)
             .iter()
             .any(|f| matches!(f, watch::Fired::Appeared(_))),
-        "decoded wait_for_change conditions must fire Appeared on matching update"
+        "decoded wait_for_change conditions must fire Appeared after recovery promotion"
     );
 
     let cancel = wire(&CancelWaitForChangeRequest { wait_id: 99 });
@@ -655,15 +652,20 @@ fn help_and_control_handover_requests_decode_through_production_parsers() {
         display_id: 7,
         timeout_seconds: Some(60.0),
         done_signals: true,
+        wait_id: 77,
     });
     assert_eq!(display_id_arg(&Args(&wait_ctrl)).unwrap(), 7);
     let parsed_wc = wait_for_control_params(&Args(&wait_ctrl));
     assert_eq!(parsed_wc.timeout_seconds, Some(60.0));
     assert!(parsed_wc.done_signals);
+    assert_eq!(parsed_wc.wait_id, Some(77));
+
+    let cancel_ctrl = wire(&CancelWaitForControlRequest { wait_id: 77 });
+    assert_eq!(cancel_wait_params(&Args(&cancel_ctrl)).unwrap(), 77);
 }
 
 #[test]
-fn report_and_app_notes_requests_decode_through_production_parsers() {
+fn report_requests_decode_through_production_parsers() {
     let ready = wire(&AgentReadyRequest {
         client: "Codex".into(),
     });
@@ -695,38 +697,6 @@ fn report_and_app_notes_requests_decode_through_production_parsers() {
     assert_eq!(filing.url, report_url);
     assert_eq!(filing.body, "details");
     assert_eq!(via, Via::Relay);
-
-    let notes_get = wire(&AppNotesGetRequest {
-        bundle_id: Some("com.apple.TextEdit".into()),
-    });
-    assert_eq!(
-        app_notes_get_params(&Args(&notes_get)).unwrap().as_deref(),
-        Some("com.apple.TextEdit")
-    );
-    let notes_set = wire(&AppNotesSetRequest {
-        bundle_id: "com.apple.TextEdit".into(),
-        note: "use cmd+s".into(),
-        append: true,
-    });
-    assert_eq!(
-        app_notes_set_params(&Args(&notes_set)).unwrap(),
-        AppNotesSetParams {
-            bundle_id: "com.apple.TextEdit".into(),
-            note: "use cmd+s".into(),
-            append: true,
-        }
-    );
-    let notes_del = wire(&AppNotesDeleteRequest {
-        bundle_id: "com.apple.TextEdit".into(),
-        reset_defaults: true,
-    });
-    assert_eq!(
-        app_notes_delete_params(&Args(&notes_del)).unwrap(),
-        AppNotesDeleteParams {
-            bundle_id: Some("com.apple.TextEdit".into()),
-            reset_defaults: true,
-        }
-    );
 }
 
 #[test]

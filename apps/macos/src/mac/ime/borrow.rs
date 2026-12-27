@@ -21,7 +21,7 @@ use std::time::{Duration, Instant};
 
 pub(super) const OBSERVER_UNAVAILABLE: &str = "the input observer isn't running, so Agent Screen can't tell when the user touches the keyboard or pointer; keys can't go through the input method now";
 
-pub(super) const HOLD_UNAVAILABLE: &str = "the armed hold couldn't start, so Agent Screen can't protect the user's keys; keys can't go through the input method in this Autonomy Mode now";
+pub(super) const HOLD_UNAVAILABLE: &str = "the input lock couldn't start, so Agent Screen can't protect the user's input; keys can't go through the input method now";
 
 /// Whether `count` keys may borrow the user's keyboard now: why not, else
 /// Ok. Checked before the Red Glow shows, and again by `type_keys`.
@@ -84,19 +84,13 @@ pub(super) fn may_borrow_with(
     Ok(())
 }
 
-/// Start the armed hold required by Auto and YOLO (ADR 0025). Refuses to
-/// proceed without a working hold when `mode.acts()`, so YOLO can never take
-/// focus without holding the user's keys. Returns the active hold id.
 pub(super) fn start_hold_for_borrow(
     mode: agent_screen_model::autonomy::Mode,
-    start_hold: impl FnOnce(agent_screen_model::autonomy::Mode) -> Option<u64>,
-) -> Result<Option<u64>, String> {
-    if !mode.acts() {
-        return Ok(None);
-    }
-    start_hold(mode)
-        .map(Some)
-        .ok_or_else(|| HOLD_UNAVAILABLE.into())
+    start_hold: impl FnOnce(
+        agent_screen_model::autonomy::Mode,
+    ) -> Option<crate::mac::armed_hold::LockId>,
+) -> Result<crate::mac::armed_hold::LockId, String> {
+    start_hold(mode).ok_or_else(|| HOLD_UNAVAILABLE.into())
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -149,8 +143,9 @@ pub(super) fn target_focused_with(
     target_focused(app_after, window, target_pid, target_window_id)
 }
 
-/// Why setup stopped before sending keys: either Takeover cancelled the
-/// display or a `BorrowStop` condition triggered.
+/// Why setup stopped before sending keys: either the borrow was cancelled,
+/// by a Takeover or its queued action's end, or a `BorrowStop` condition
+/// triggered.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum SetupStop {
     Cancelled,
@@ -290,6 +285,20 @@ pub(super) fn sleep_watching(
 
 type Early = Result<BorrowOutcome, String>;
 
+type Check = std::sync::Arc<dyn Fn() -> bool + Send + Sync>;
+
+/// What ends a borrow from outside.
+#[derive(Clone)]
+pub(crate) struct Cancel {
+    /// No key goes out from here on: the user took over the display, or the
+    /// queued action the keys are for ended.
+    pub cancelled: Check,
+    /// Only the user's Takeover, which also skips the hand-back: they chose
+    /// what is in front. It holds once they hand the display back, too.
+    /// Every other end puts their app back.
+    pub taken_over: Check,
+}
+
 struct Admitted {
     baseline: BorrowBaseline,
     clock: Instant,
@@ -371,34 +380,31 @@ pub(crate) fn type_keys(
     source: Option<&str>,
     wake: impl FnOnce(std::sync::Arc<dyn Fn() -> bool + Send + Sync>),
     mode: agent_screen_model::autonomy::Mode,
-    cancelled: impl Fn() -> bool + Send + Sync + 'static,
+    cancel: Cancel,
 ) -> Result<BorrowOutcome, String> {
-    let cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync> = std::sync::Arc::new(cancelled);
-    if cancelled() {
+    if (cancel.cancelled)() {
         return Ok(cancelled_outcome());
     }
     let _session = crate::mac::real_input::keyboard_borrow().ok_or_else(|| {
         "an operation is using the session's keyboard or pointer; try again after it ends"
             .to_string()
     })?;
-    let admitted = match admit(keys, source, mode, &*cancelled) {
+    let admitted = match admit(keys, source, mode, &*cancel.cancelled) {
         Ok(admitted) => admitted,
         Err(done) => return done,
     };
-    // In Auto and YOLO an armed hold is required (ADR 0025): without it the
-    // borrow refuses before touching focus.
-    let hold_id = start_hold_for_borrow(mode, crate::mac::armed_hold::start_borrow_id)?;
-    let yolo = hold_id.is_some() && mode == agent_screen_model::autonomy::Mode::Yolo;
+    let hold_id = start_hold_for_borrow(mode, crate::mac::armed_hold::start_borrow)?;
+    let yolo = mode == agent_screen_model::autonomy::Mode::Yolo;
     let mut borrow = Borrow {
         target,
-        hold_id,
+        hold_id: Some(hold_id),
         enforced_mode: mode.acts().then_some(mode),
-        cancelled,
+        cancel,
         clock: admitted.clock,
         saved: save_front(),
         watch: Watch {
             yolo,
-            hold_id,
+            hold_id: Some(1),
             started_token: admitted.baseline.token,
             started_seq: admitted.baseline.seq,
             started_untapped: admitted.baseline.untapped,
@@ -413,9 +419,9 @@ pub(crate) fn type_keys(
 
 struct Borrow {
     target: WindowTarget,
-    hold_id: Option<u64>,
+    hold_id: Option<crate::mac::armed_hold::LockId>,
     enforced_mode: Option<agent_screen_model::autonomy::Mode>,
-    cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
+    cancel: Cancel,
     clock: Instant,
     /// The user's front app and windows, to give back.
     saved: SavedFront,
@@ -431,13 +437,13 @@ impl Borrow {
             target: self.target,
             hold_id: self.hold_id,
             enforced_mode: self.enforced_mode,
-            cancelled: std::sync::Arc::clone(&self.cancelled),
+            cancelled: std::sync::Arc::clone(&self.cancel.cancelled),
             source,
         }
     }
 
     fn setup_stop(&self) -> Option<SetupStop> {
-        if (self.cancelled)() {
+        if (self.cancel.cancelled)() {
             return Some(SetupStop::Cancelled);
         }
         check_setup_stop(&mut self.mac(None), self.watch).map(SetupStop::Reason)
@@ -446,7 +452,7 @@ impl Borrow {
     fn wake_stop(&self) -> std::sync::Arc<dyn Fn() -> bool + Send + Sync> {
         let (clock, target, hold_id) = (self.clock, self.target, self.hold_id);
         let (enforced_mode, watch) = (self.enforced_mode, self.watch);
-        let cancelled = std::sync::Arc::clone(&self.cancelled);
+        let cancelled = std::sync::Arc::clone(&self.cancel.cancelled);
         std::sync::Arc::new(move || {
             if cancelled() {
                 return true;
@@ -479,7 +485,7 @@ impl Borrow {
             self.target,
             self.source_ref(),
             self.hold_id,
-            &self.cancelled,
+            &self.cancel.taken_over,
         )
     }
 
@@ -490,23 +496,24 @@ impl Borrow {
         }
     }
 
-    fn release_early(&self, is_cancelled: bool) -> bool {
-        if is_cancelled {
+    fn release_early(&self, taken_over: bool) -> bool {
+        if taken_over {
             if let Some(id) = self.hold_id {
-                crate::mac::armed_hold::finish_id(id, None, false);
+                crate::mac::armed_hold::unlock_id(id);
             }
             return false;
         }
         let confirmed = handback_confirmed_now(self.saved, self.target);
         if let Some(id) = self.hold_id {
-            finish_borrow_hold(id, confirmed, self.saved, self.target)
+            finish_borrow_hold(id, confirmed)
         } else {
             confirmed
         }
     }
 
     fn stopped_early(&self, why: SetupStop) -> BorrowOutcome {
-        let confirmed = self.release_early(matches!(why, SetupStop::Cancelled));
+        let confirmed =
+            self.release_early(why == SetupStop::Cancelled && (self.cancel.taken_over)());
         BorrowOutcome {
             typed: why.into_typed(),
             restored: confirmed,
@@ -611,7 +618,7 @@ impl Borrow {
             FocusWait::TimedOut => {
                 let holder = ax::focused_app_pid();
                 let restored = self.give_back();
-                if (self.cancelled)() {
+                if (self.cancel.cancelled)() {
                     return Err(Ok(BorrowOutcome {
                         typed: Typed::Cancelled(0),
                         restored,
@@ -651,7 +658,7 @@ impl Borrow {
             SourceWait::Stopped(why) => return Err(Ok(self.ended(Typed::stopped(why, 0)))),
             SourceWait::TimedOut => {
                 let restored = self.give_back();
-                if (self.cancelled)() {
+                if (self.cancel.cancelled)() {
                     return Err(Ok(BorrowOutcome {
                         typed: Typed::Cancelled(0),
                         restored,
@@ -675,9 +682,9 @@ impl Borrow {
             keys,
             self.watch,
         );
-        if typed == Typed::All && !(self.cancelled)() {
+        if typed == Typed::All && !(self.cancel.taken_over)() {
             let _ = sleep_watching(Duration::from_millis(100), || {
-                (self.cancelled)().then_some(SetupStop::Cancelled)
+                (self.cancel.taken_over)().then_some(SetupStop::Cancelled)
             });
         }
         let restored = self.give_back();

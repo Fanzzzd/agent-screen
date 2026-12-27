@@ -288,11 +288,6 @@ fn query_eramesh_from_dirs_detailed(dirs: &[PathBuf], timeout: Duration) -> Eram
     }
 }
 
-#[cfg(test)]
-fn query_eramesh_from_dirs(dirs: &[PathBuf], timeout: Duration) -> Option<Value> {
-    query_eramesh_from_dirs_detailed(dirs, timeout).active
-}
-
 pub(super) fn query_eramesh_status() -> Option<Value> {
     let env_state = std::env::var_os("ERAMESH_STATE")
         .filter(|s| !s.is_empty())
@@ -565,10 +560,11 @@ mod tests {
             writeln!(conn, "{resp}").unwrap();
         });
 
-        let val = query_eramesh_from_dirs(
+        let val = query_eramesh_from_dirs_detailed(
             &[dir_empty.clone(), dir_stopped.clone(), dir_live.clone()],
             Duration::from_secs(2),
         )
+        .active
         .expect("expected direct Unix socket status response");
         stopped_server.join().unwrap();
         server.join().unwrap();
@@ -615,7 +611,8 @@ mod tests {
         fs_err::set_permissions(&bad, std::fs::Permissions::from_mode(0o755)).unwrap();
         fs_err::set_permissions(&good, std::fs::Permissions::from_mode(0o755)).unwrap();
 
-        let val = query_tailscale_status_from_bins(&[bad, good], Duration::from_secs(2))
+        // macOS scans each new executable on its first launch, which takes seconds under load.
+        let val = query_tailscale_status_from_bins(&[bad, good], Duration::from_secs(30))
             .expect("expected second tailscale binary to succeed");
         assert_eq!(
             val.get("BackendState").and_then(Value::as_str),

@@ -1,16 +1,58 @@
 //! Requests windows and opens targets in running apps.
 
+use super::coordinator::{check_launch_gate, record_pid_start_failure};
 use super::plan::{PageWindow, new_window_in};
 use super::watch::{ASKED_WINDOW_WAIT, LATE_WINDOW_WAIT};
-use super::{AgentsInstance, Start};
+use super::{AgentsInstance, LaunchAttempt, Start};
 use super::{Launched, already_running, hold_launch_for_tests, open_url_in_background, shows_url};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::{app, ax, cg, devtools, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
+use agent_screen_model::launch::LaunchId;
 use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
+
+pub(super) struct OpenOutcome {
+    pub(super) opening: Option<std::sync::mpsc::Receiver<bool>>,
+    pub(super) finished: Option<(bool, Instant)>,
+}
+
+impl OpenOutcome {
+    pub(super) fn failed(&mut self) -> bool {
+        if self.finished.is_none()
+            && let Some(Ok(ok)) = self
+                .opening
+                .as_ref()
+                .map(std::sync::mpsc::Receiver::try_recv)
+        {
+            self.finished = Some((ok, Instant::now()));
+        }
+        matches!(self.finished, Some((false, _)))
+    }
+}
+
+pub(super) struct ProcessOrigin {
+    pub(super) path: std::path::PathBuf,
+    pub(super) spawned: Option<i32>,
+    pub(super) only: Option<i32>,
+}
+
+impl ProcessOrigin {
+    pub(super) fn quit_check(&self, pid: i32) -> impl FnOnce() -> bool + 'static {
+        let path = self.path.clone();
+        let Self { spawned, only, .. } = *self;
+        move || {
+            let here = spawned == Some(pid);
+            let alive =
+                !here && only.is_none_or(|o| o == pid) && app::is_bundle_pid_running(pid, &path);
+            // SAFETY: `kill` with signal 0 only checks that the pid exists; it sends no signal and touches no memory.
+            let alive_by_signal = here && unsafe { libc::kill(pid, 0) } == 0;
+            agent_screen_model::launch::has_quit(here, alive_by_signal, alive)
+        }
+    }
+}
 
 /// The same, counted from when `open` returns: it returns once the app has
 /// the file.
@@ -59,12 +101,35 @@ pub(in crate::control::agent) async fn unclaim_and_already_running(
     instances_before: &[i32],
     cx: &mut AsyncApp,
 ) -> Result<Launched, ControlError> {
+    unclaim(core, id, pid, cx);
+    already_running(core, id, name, instances_before, cx).await
+}
+
+fn unclaim(core: &Entity<Core>, id: DisplayId, pid: i32, cx: &mut AsyncApp) {
     core.update(cx, |c, _| {
         if let Some(d) = c.displays.get_mut(id) {
             d.started.remove(&pid);
         }
     });
-    already_running(core, id, name, instances_before, cx).await
+}
+
+/// The answer for an app that Agent Screen started and that has quit since.
+pub(super) async fn answer_if_quit(
+    a: &LaunchAttempt<'_>,
+    cx: &mut AsyncApp,
+) -> Option<Result<Launched, ControlError>> {
+    let pid = a.pid;
+    if a.was_running || off(cx, move || app::process_identity(pid).is_some()).await {
+        return None;
+    }
+    unclaim(a.core, a.id, pid, cx);
+    if a.single_instance_risk {
+        return Some(already_running(a.core, a.id, a.name, &a.instances_before, cx).await);
+    }
+    Some(Err(ControlError::failed(format!(
+        "{} quit as it started",
+        a.name
+    ))))
 }
 
 /// Start a Chromium or Electron app with a private DevTools pipe (ADR 0010,
@@ -73,13 +138,14 @@ pub(in crate::control::agent) async fn unclaim_and_already_running(
 /// `open_in_background`.
 pub(in crate::control::agent) async fn spawn_piped_browser(
     core: &Entity<Core>,
-    name: &str,
     path: &std::path::Path,
     bounds: Rect,
     first: Option<&str>,
     start: &Start,
+    allowed: crate::mac::catch::MoveGuard,
     cx: &mut AsyncApp,
 ) -> Option<(i32, bool, std::sync::mpsc::Receiver<bool>)> {
+    let name = path.file_stem().unwrap_or_default().display();
     let path = path.to_path_buf();
     // A browser opens its windows on the display, never on the user's
     // screen first (#123).
@@ -153,6 +219,9 @@ pub(in crate::control::agent) async fn spawn_piped_browser(
                                 // window shows, or Chromium brings that
                                 // window to the front (#241).
                                 app::finish_launch(pid);
+                                if !allowed() {
+                                    return Err("the launch was cancelled".into());
+                                }
                                 c.new_window(&url, frame)
                             });
                         tracing::info!(
@@ -469,4 +538,153 @@ pub(in crate::control::agent) fn waited_long_enough(
         requested_at.elapsed() > running_app_turn()
             || opened_at.is_some_and(|at| at.elapsed() > OPENED_WINDOW_WAIT)
     }
+}
+
+pub(super) enum Found {
+    Pid(i32),
+    /// The launch is answered already: the app was running and quit, or user intervened.
+    Done(Box<Launched>),
+}
+
+pub(super) struct PidSearch<'a> {
+    pub(super) core: &'a Entity<Core>,
+    pub(super) launch_id: LaunchId,
+    pub(super) display_lifetime: u64,
+    pub(super) id: DisplayId,
+    pub(super) name: &'a str,
+    pub(super) spawned: Option<i32>,
+    pub(super) fresh: bool,
+    pub(super) asked: Vec<String>,
+    pub(super) instances_before: &'a [i32],
+    pub(super) single_instance_risk: bool,
+}
+
+impl PidSearch<'_> {
+    pub(super) async fn find(
+        &self,
+        outcome: &mut OpenOutcome,
+        poll_pids: &(impl Fn() -> Vec<i32> + Clone + Send + 'static),
+        cx: &mut AsyncApp,
+    ) -> Result<Found, ControlError> {
+        let (core, id, name) = (self.core, self.id, self.name);
+        let could_not_open = || ControlError::failed(format!("could not open {name}"));
+        let mut pid = None;
+        let mut other = None;
+        for _ in 0..200 {
+            if let Some(intervened) = check_launch_gate(
+                core,
+                self.launch_id,
+                id,
+                self.display_lifetime,
+                !self.fresh,
+                cx,
+            )? {
+                return Ok(Found::Done(Box::new(intervened)));
+            }
+            if self.spawned.is_some() {
+                pid = self.spawned;
+                break;
+            }
+            let now = off(cx, poll_pids.clone()).await;
+            pid = if self.fresh {
+                let new: Vec<i32> = now
+                    .into_iter()
+                    .filter(|p| !self.instances_before.contains(p))
+                    .collect();
+                other = other.or_else(|| new.first().copied());
+                let asked = self.asked.clone();
+                off(cx, move || {
+                    new.into_iter().find(|&p| {
+                        let parent = app::parent_pid(p).unwrap_or(0);
+                        let argv = app::arguments(p).unwrap_or_default();
+                        agent_screen_model::launch::is_opened(parent, &argv, &asked)
+                    })
+                })
+                .await
+            } else {
+                now.into_iter().next()
+            };
+            if pid.is_some() {
+                break;
+            }
+            if outcome.failed() {
+                return Err(could_not_open());
+            }
+            if self.single_instance_risk
+                && other.is_none()
+                && matches!(outcome.finished, Some((true, at)) if at.elapsed() > Duration::from_millis(500))
+            {
+                return already_running(core, id, name, self.instances_before, cx)
+                    .await
+                    .map(|launched| Found::Done(Box::new(launched)));
+            }
+            cx.background_executor()
+                .timer(Duration::from_millis(20))
+                .await;
+        }
+        if pid.is_none() && other.is_some() {
+            tracing::info!(
+                "launch: no new instance of {name} matched its launch; taking {other:?}"
+            );
+        }
+        let Some(pid) = pid.or(other) else {
+            let lock_msg = off(cx, ax::lock_shield_error_message).await;
+            let message = match lock_msg {
+                Some(why) => format!("{name} did not start: {why}"),
+                None => format!("{name} did not start"),
+            };
+            record_pid_start_failure(core, self.launch_id, lock_msg.is_some(), &message, cx);
+            return Err(ControlError::failed(message));
+        };
+        Ok(Found::Pid(pid))
+    }
+}
+
+pub(super) fn claim_cold_start(
+    core: &Entity<Core>,
+    launch_id: LaunchId,
+    id: DisplayId,
+    display_lifetime: u64,
+    pid: i32,
+    start: &Start,
+    cx: &mut AsyncApp,
+) -> Result<Option<Launched>, ControlError> {
+    if let Some(stopped) = check_launch_gate(core, launch_id, id, display_lifetime, false, cx)? {
+        return Ok(Some(stopped));
+    }
+    let ours = start.shared_instance
+        || core.update(cx, |c, _| {
+            !c.displays.list.iter().any(|d| d.started.contains(&pid))
+                && c.displays
+                    .get_mut(id)
+                    .is_some_and(|d| d.started.insert(pid))
+        });
+    if ours {
+        crate::mac::catch::agent_acted_for(id, pid, LATE_WINDOW_WAIT);
+    }
+    Ok(None)
+}
+
+pub(super) async fn raise_agents_window(target: WindowTarget, cx: &mut AsyncApp) {
+    let front = off(cx, move || {
+        // `placed.bounds` is relative to the display.
+        let mid = cg::window_bounds(target.window_id)?.mid();
+        let mut front = crate::mac::input::window_at(mid).map(|(w, _)| w);
+        let before = front;
+        for _ in 0..5 {
+            if front == Some(target) {
+                break;
+            }
+            if let Some(w) = ax::window_element(target) {
+                ax::perform(&w, "AXRaise");
+            }
+            std::thread::sleep(Duration::from_millis(100));
+            front = crate::mac::input::window_at(mid).map(|(w, _)| w);
+        }
+        Some((before, front))
+    })
+    .await;
+    tracing::debug!(
+        "launch: the agents' window {target:?}; in front of it before and after raising: {front:?}"
+    );
 }

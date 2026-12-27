@@ -306,8 +306,8 @@ pub fn watch(on: On, decided: bool, role: Role, seen: Seen) -> Watch {
 pub enum Step {
     /// The display ended, or the app is no longer one it started, as once
     /// the user takes a window of it back: every window of the app is the
-    /// user's, and the watch ends. Or the cold start is over, with no
-    /// window waiting.
+    /// user's, and the watch ends. Or the cold start is over while the app
+    /// is visible, with no window waiting.
     Stop,
     /// The app finished starting hidden, as an Electron development build
     /// does after the launch showed it, so its windows are listed nowhere:
@@ -322,8 +322,13 @@ pub enum Step {
     /// Past the cold start: look only at the windows still waiting for
     /// the app to say what they are.
     Resolve,
+    /// The cold start ended while the app is hidden with no confirmed
+    /// placement, or a hidden app's window is still undescribed at its
+    /// deadline. None of its windows is the user's: try one recovery.
+    Recover,
     /// Past `RESOLVE_BY`: leave the windows still waiting where they are,
-    /// and tell the agent.
+    /// and tell the agent. A hidden app with no confirmed placement takes
+    /// `Recover` instead.
     GiveUp,
 }
 
@@ -344,7 +349,7 @@ pub struct Tick {
     /// seen one.
     pub shown: bool,
     /// A window of the hidden app is the user's: they made it, took it
-    /// back, or it was left with them undecided.
+    /// back, left it undecided, or hid the app after a confirmed placement.
     pub theirs: bool,
     /// Windows wait for the app to say what they are.
     pub waiting: bool,
@@ -355,9 +360,19 @@ pub fn step(t: Tick) -> Step {
     if !t.started {
         Step::Stop
     } else if t.elapsed >= RESOLVE_BY {
-        if t.waiting { Step::GiveUp } else { Step::Stop }
+        if t.hidden && !t.theirs {
+            Step::Recover
+        } else if t.waiting {
+            Step::GiveUp
+        } else {
+            Step::Stop
+        }
     } else if past && !t.waiting {
-        Step::Stop
+        if t.hidden && !t.theirs {
+            Step::Recover
+        } else {
+            Step::Stop
+        }
     } else if t.hidden {
         if t.shown || t.theirs || past {
             Step::Skip
@@ -428,19 +443,24 @@ pub const LAST_LOOK_AFTER: Duration = Duration::from_millis(250);
 /// and makes an app show its window late. So the window ids are also read
 /// off the main thread from the action through the whole `ACTION_WINDOW`
 /// (`next_reading`), each reading dated where it is read: a look that
-/// comes late still knows what showed in time (`absorb`).
+/// comes late still knows what showed in time.
 #[derive(Clone, Debug)]
 pub struct LateScan {
     acted: Instant,
+    before: FxHashSet<u32>,
     seen: FxHashSet<u32>,
+    decided: FxHashSet<u32>,
     last_look: bool,
 }
 
 impl LateScan {
-    pub fn new(acted: Instant) -> Self {
+    /// `before`: the window ids that existed as the action started.
+    pub fn new(acted: Instant, before: impl IntoIterator<Item = u32>) -> Self {
         Self {
             acted,
+            before: before.into_iter().collect(),
             seen: FxHashSet::default(),
+            decided: FxHashSet::default(),
             last_look: false,
         }
     }
@@ -489,17 +509,28 @@ impl LateScan {
         (looked < at && !core::mem::replace(&mut self.last_look, true)).then_some(at)
     }
 
-    /// Take in what the same action's readings off the main thread have
-    /// seen by the deadline. Another action's readings add nothing.
-    pub fn absorb(&mut self, readings: &Self) {
-        if readings.acted == self.acted {
-            self.seen.extend(&readings.seen);
-        }
+    /// Whether the action may have opened window `id`: it wasn't there
+    /// before, and was seen by the deadline.
+    pub fn may_have_opened(&self, id: u32) -> bool {
+        self.seen.contains(&id) && !self.before.contains(&id)
     }
 
-    /// Whether a look may adopt window `id`: it was seen by the deadline.
+    /// Whether a look may adopt window `id`.
     pub fn may_adopt(&self, id: u32) -> bool {
-        self.seen.contains(&id)
+        self.may_have_opened(id) && !self.decided.contains(&id)
+    }
+
+    /// Of the windows `shown`, those made since the action that no look
+    /// has decided, whether seen by the deadline or not.
+    pub fn undecided(&self, shown: impl IntoIterator<Item = u32>) -> Vec<u32> {
+        let known = |id: &u32| self.before.contains(id) || self.decided.contains(id);
+        shown.into_iter().filter(|id| !known(id)).collect()
+    }
+
+    /// A look decided these windows, so the action's later looks pass
+    /// them by.
+    pub fn decide(&mut self, ids: impl IntoIterator<Item = u32>) {
+        self.decided.extend(ids);
     }
 
     /// Whether this scan's action is still the display's latest, which
@@ -542,5 +573,8 @@ pub fn next<T>(follow: Follow, closed: bool, other: Option<T>) -> Next<T> {
     }
 }
 
+pub mod asked;
+pub mod caught;
+pub mod made;
 #[cfg(test)]
 mod tests;

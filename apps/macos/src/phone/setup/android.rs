@@ -1,6 +1,6 @@
 //! Setup plans for Android phones over USB or a remote ADB endpoint.
 
-use super::{SetupAction, SetupButton, SetupPlan, remote_actions, remote_detail};
+use super::{SetupAction, SetupButton, SetupPlan, remote_actions};
 use crate::i18n::t;
 use crate::phone::remote;
 use agent_screen_model::phone::{AndroidSetupKind, PhoneInfo, PhoneRoute, classify_android_setup};
@@ -83,6 +83,7 @@ pub(crate) fn plan_for_android(info: &PhoneInfo, retrying: bool) -> Option<Setup
         steps,
         note: None,
         detail: None,
+        status: None,
         progress: None,
         actions: vec![
             SetupButton {
@@ -124,11 +125,15 @@ fn remote_plan(info: &PhoneInfo, target_addr: String, retrying: bool) -> SetupPl
         )
         .into(),
     ];
-    plan.detail = Some(remote_detail(
-        target_addr,
-        info.status_note.as_deref(),
-        retrying,
-    ));
+    if retrying {
+        plan.status = Some(tf!("Checking {target_addr}…", "正在检测 {target_addr}…"));
+    } else {
+        plan.detail = Some(match info.status_note.as_deref().map(str::trim) {
+            Some(note) if note.contains(&target_addr) => note.to_string(),
+            Some(note) if !note.is_empty() => format!("{target_addr}\n{note}"),
+            _ => target_addr,
+        });
+    }
     plan.actions = remote_actions(retrying);
     plan
 }

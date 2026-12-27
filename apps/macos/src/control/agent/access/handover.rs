@@ -1,6 +1,6 @@
 //! Places a user’s window under a Window Authorization.
 
-use super::super::displays::lifetime::ended_during_lifetime_in;
+use super::super::displays::lifetime::{ended_during_lifetime_in, still_live_in};
 use super::super::windows::place_lifecycle::{MoveAuth, guard_placed_with};
 use super::super::windows::reopen::{begin_reopen_handover, forget_reopened};
 use super::request::{HELD_ELSEWHERE, NOW_ON_SCREEN, same_lifetime_in, transit_in_use};
@@ -15,6 +15,12 @@ use gpui::{AsyncApp, Entity};
 use objc2::MainThreadMarker;
 use serde_json::{Map, Value, json};
 
+/// Internal error code returned by `hand_over` when Accessibility reports
+/// `MoveError::NoWindow` (`"no such window"`), such as for an unpaired
+/// out-of-process hosted panel (#694). `place_window` strips this code before
+/// returning any error to an agent.
+pub(in crate::control::agent) const NO_SUCH_WINDOW: &str = "no_such_window";
+
 /// Hand one of the user's windows over on their word or under the
 /// session's Window Access: claimed with the check in one step, checked
 /// again right before it moves, and given up if a revoke, a Takeover, a
@@ -26,7 +32,7 @@ use serde_json::{Map, Value, json};
 pub(in crate::control::agent) async fn hand_over(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     authority: Authority,
     words: Option<String>,
@@ -165,7 +171,7 @@ type Confirmed = (
 struct Moving<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: crate::model::WindowTarget,
     ticket: &'a crate::model::Ticket,
     request_seq: Option<u64>,
@@ -282,6 +288,12 @@ impl Moving<'_> {
                 "the {app_name} window wasn't moved: the user changed the Autonomy Mode or started using it. Call place_window again to ask for it"
             )));
         }
+        if crate::control::agent::windows::hosted_panel::is_no_such_window_error(e) {
+            return Err(ControlError::with_code(
+                NO_SUCH_WINDOW,
+                format!("could not move the {app_name} window: {e}"),
+            ));
+        }
         Err(ControlError::failed(format!(
             "could not move the {app_name} window: {e}"
         )))
@@ -341,7 +353,7 @@ async fn recheck_mode(
 
 struct Claim<'a> {
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     request_seq: Option<u64>,
     app_name: &'a str,
     target: crate::model::WindowTarget,
@@ -368,9 +380,7 @@ impl Claim<'_> {
             home,
             words,
         } = self;
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
+        still_live_in(c, id, initial)?;
         if request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq)) {
             return Err(super::withdrawn_error(app_name));
         }

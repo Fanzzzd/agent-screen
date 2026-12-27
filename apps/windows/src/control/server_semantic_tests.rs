@@ -1,5 +1,6 @@
 use super::*;
 use crate::core::semantic_mock::SemanticMockBackend;
+use std::time::Duration;
 use tokio::io::AsyncBufReadExt as _;
 
 async fn send_mcp_call<W: AsyncWrite + Unpin>(

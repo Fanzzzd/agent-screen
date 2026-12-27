@@ -1,4 +1,6 @@
-use super::focus::display_of;
+use super::focus::{Stops, display_of};
+use super::forwarder::AgentStop;
+use super::hand_back::TakenBy;
 use super::routing::{Hit, hits, menu_pids_for, topmost_hit_in};
 use super::stamping::{deliver_if, post_now, post_now_if, scroll_event, stamp_routing};
 use super::worker::{PostedDown, Press, Worker};
@@ -10,15 +12,14 @@ use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{bound_click_reaches, press_still_bound};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey};
-use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
 use std::time::Duration;
 
 #[derive(Clone, Copy)]
-pub(super) struct PointerSource<'a>(pub(super) &'a AtomicBool);
+pub(super) struct PointerSource<'a>(pub(super) &'a AgentStop);
 impl PointerSource<'_> {
     pub(super) fn allowed(self) -> bool {
-        !self.0.load(Ordering::Relaxed)
+        !self.0.is_set()
     }
 }
 /// AppKit and .appex menus ignore posted clicks outside their window
@@ -154,7 +155,14 @@ impl Worker {
         if !self.still_goes(at, hit) {
             return None;
         }
-        self.focus_waking_checked(target, hit.host, true, &|| !source.allowed());
+        let stopped = || !source.allowed();
+        let _ = self.focus_waking_checked(
+            target,
+            hit.host,
+            true,
+            TakenBy::Agent,
+            Stops::flag(&stopped),
+        );
         if !source.allowed() || !self.send_press(hit, at, button, clicks, flags, source) {
             return None;
         }
@@ -250,6 +258,13 @@ impl Worker {
             self.front_took = Some(hit.host);
             return false;
         }
+        if self.admit.as_ref().is_some_and(|admit| !admit()) {
+            tracing::info!(
+                "input: press at {at:?}: the element may show another view; nothing sent"
+            );
+            self.moved = true;
+            return false;
+        }
         true
     }
 
@@ -269,6 +284,7 @@ impl Worker {
 
     /// Only a Takeover hands recovery of the agent's release to the Viewer.
     pub(super) fn release_for_takeover(&mut self) {
+        self.drop_agents_hand_backs();
         self.release_agent_button();
         if let Some(g) = self.posted.as_mut().filter(|g| g.press.split()) {
             g.press = Press::TakeoverRelease;
@@ -430,7 +446,9 @@ impl Worker {
             {
                 return false;
             }
-            self.focus_waking_checked(hit.target, hit.host, true, &|| !source.allowed());
+            let stopped = || !source.allowed();
+            let stops = Stops::flag(&stopped);
+            let _ = self.focus_waking_checked(hit.target, hit.host, true, TakenBy::Agent, stops);
         }
         let Some(event) = scroll_event(
             self.source.as_deref(),

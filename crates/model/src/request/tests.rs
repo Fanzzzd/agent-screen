@@ -548,8 +548,12 @@ fn a_window_request_times_out_or_gives_way_on_its_own() {
     let (first, mut old) = d.request_window(7, window(9), None).unwrap();
     let (second, mut new) = d.request_window(7, window(10), None).unwrap();
     assert_eq!(old.try_recv(), Ok(Some(Resolution::Replaced)));
-    assert!(!d.time_out_window(7, first), "the old one ended already");
-    assert!(d.time_out_window(7, second));
+    let lifetime = d.get(7).unwrap().lifetime;
+    assert!(
+        !d.end_window_request_in_lifetime(7, lifetime, first, Resolution::TimedOut),
+        "the old one ended already"
+    );
+    assert!(d.end_window_request_in_lifetime(7, lifetime, second, Resolution::TimedOut));
     assert_eq!(new.try_recv(), Ok(Some(Resolution::TimedOut)));
     assert!(d.get(7).unwrap().requests.window().is_none());
 }
@@ -648,10 +652,10 @@ fn old_window_request_timer_never_times_out_replacement_display() {
     let (new_req, mut rx2) = d.request_window(7, window(10), None).unwrap();
     assert_eq!(old_req, new_req);
     assert!(
-        !d.time_out_window_in_lifetime(7, old_lifetime, old_req),
+        !d.end_window_request_in_lifetime(7, old_lifetime, old_req, Resolution::TimedOut),
         "timer from ended display lifetime must not expire replacement request"
     );
     assert!(rx2.try_recv().unwrap().is_none());
-    assert!(d.time_out_window_in_lifetime(7, new_lifetime, new_req));
+    assert!(d.end_window_request_in_lifetime(7, new_lifetime, new_req, Resolution::TimedOut));
     assert_eq!(rx2.try_recv().unwrap(), Some(Resolution::TimedOut));
 }

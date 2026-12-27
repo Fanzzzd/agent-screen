@@ -22,8 +22,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, card_margin, check, debug_pid, e2e_println, json, out, probe, run_e2e_only, sh,
-    sleep_ms, start_test_app, stop_test_app,
+    Control, Value, card_margin, check, debug_pid, e2e_println, json, out, probe, rect,
+    run_e2e_only, sh, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -68,15 +68,6 @@ fn register(control: &Control, id: &str, extra: &Value) -> Result<()> {
     }
     control.call("debugRegisterPhone", params)?;
     Ok(())
-}
-
-fn rect(value: &Value) -> Option<[f64; 4]> {
-    let list = value.as_array()?;
-    let mut out = [0.0; 4];
-    for (i, v) in list.iter().take(4).enumerate() {
-        out[i] = v.as_f64()?;
-    }
-    (list.len() == 4).then_some(out)
 }
 
 /// Open `id` in the Viewer and wait for it to settle.
@@ -216,6 +207,19 @@ fn mirroring_viewer_and_dock(control: &Control) -> Result<()> {
     );
     let file = capture_viewer("phoneviewer-mirroring", frame)?;
     e2e_println!("     {}", file.display());
+
+    let before = record(control, MIRRORING)?;
+    control.call("debugViewerResize", json!({"dx": 0, "dy": 50}))?;
+    sleep_ms(350);
+    let resized = control.call("debugPhones", json!({}))?;
+    let after = layout_checks("resized iPhone Mirroring", &resized, 0.)?;
+    check(
+        "dragging the Viewer corner scales both axes without pressing the phone",
+        after[3] > frame[3]
+            && ((after[2] - frame[2]) - (after[3] - frame[3]) * 428. / 930.).abs() < 1.
+            && grew(&before, &record(control, MIRRORING)?, "direct").is_empty(),
+        format!("before {frame:?}, after {after:?}"),
+    );
 
     // Each dock key reaches the phone.
     for (target, key) in [

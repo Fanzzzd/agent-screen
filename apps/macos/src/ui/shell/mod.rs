@@ -5,6 +5,7 @@
 mod aerospace;
 mod autonomy;
 mod bootstrap;
+mod card_placement;
 mod cards;
 mod cards_status;
 mod debug;
@@ -25,6 +26,7 @@ mod setup_clients;
 mod setup_permissions;
 mod spaces;
 mod transit;
+mod update_card;
 mod viewer_ops;
 mod window_menus;
 #[cfg(test)]
@@ -165,6 +167,11 @@ pub(crate) struct Shell {
     /// is under way.
     real_saved: Option<crate::mac::real_input::Saved>,
     loan_running: bool,
+    loan_lock_id: Option<crate::mac::armed_hold::LockId>,
+    /// `armed_hold::emergency_seq()` captured when the current grant opened;
+    /// any advance blocks fresh lock acquisition or queued loan dispatch before
+    /// the async `StopChord` / `LockTimedOut` notification reaches the main thread.
+    grant_emergency_seq: Option<u64>,
     restoring: bool,
     /// The first loan of a grant waits for the user's hand to rest; a
     /// check is set for the moment it will have.
@@ -219,7 +226,7 @@ pub(crate) struct Shell {
     reply_draft: Option<(DisplayId, RequestId, String)>,
     card_input: bool,
     /// Where the card's window goes, last time it was placed or fitted.
-    card_frame: Option<NSRect>,
+    card_placement: Option<card_placement::CardPlacement>,
     /// The Bug Report Card (ADR 0024), and the report it shows.
     report_card: Option<(WindowHandle<ReportCard>, Retained<NSWindow>)>,
     report_shown: Option<report::Shown>,
@@ -276,6 +283,7 @@ pub(crate) struct Shell {
     viewer_settled_at: Instant,
     /// Displays known to have ended, to notice one ending.
     ended: HashSet<DisplayId>,
+    review_lifetimes: HashMap<DisplayId, u64>,
     viewer_open: bool,
     viewer_generation: u64,
     /// Where the card rests, so it comes back where the user dragged it.
@@ -350,8 +358,6 @@ pub(crate) struct Shell {
     previews: Previews,
     /// Permissions previously observed granted on this instance (`crates/store`).
     permissions_seen: agent_screen_store::records::PermissionsSeen,
-    /// Screen Recording came on while running and capture still fails.
-    restart: bool,
     /// Every agent client found on this Mac, or with Agent Screen in its
     /// config, and its state; None until the first probe.
     agents: Option<
@@ -377,11 +383,7 @@ pub(crate) struct Shell {
     prompt_shown: bool,
     /// No agent had loaded the tools before this run.
     tools_never: bool,
-    /// A late check of Screen Recording is pending.
-    rechecking: bool,
-    /// The missing permissions and reopen state an agent's call last
-    /// opened the setup window for.
-    setup_shown_for: Option<(Vec<Permission>, bool)>,
+    setup_shown_for: Option<permissions::Status>,
     /// Clients whose config runs this copy of Agent Screen, read when the
     /// setup window opens and after a Connect: not on every tick.
     registered: Vec<&'static str>,
@@ -402,7 +404,7 @@ pub(crate) fn differs(a: f64, b: f64) -> bool {
 }
 
 /// Pixel size a thumbnail needs: twice its width in points, for Retina.
-fn thumbnail_pixels(display: (f64, f64)) -> (u32, u32) {
+pub(super) fn thumbnail_pixels(display: (f64, f64)) -> (u32, u32) {
     let width = f64::from(peek_ui::TILE_WIDTH) * 2.0;
     (
         crate::num::trunc_u32(width),
@@ -426,19 +428,6 @@ fn intersects(a: NSRect, b: NSRect) -> bool {
         && b.origin.x < a.origin.x + a.size.width
         && a.origin.y < b.origin.y + b.size.height
         && b.origin.y < a.origin.y + a.size.height
-}
-
-/// `card` scaled down to fit inside `target`, centered on it: where a
-/// morph starts or ends.
-fn fit_into(card: NSRect, target: NSRect) -> NSRect {
-    let scale = (target.size.width / card.size.width).min(target.size.height / card.size.height);
-    let (w, h) = (card.size.width * scale, card.size.height * scale);
-    rect(
-        target.origin.x + (target.size.width - w) / 2.0,
-        target.origin.y + (target.size.height - h) / 2.0,
-        w,
-        h,
-    )
 }
 
 /// `card` moved into `screen` as far as it fits. A card taller than the

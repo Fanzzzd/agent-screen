@@ -3,9 +3,9 @@
 //!
 //! - With `idleMs` 0, a `real_input` click runs at once, opened by the mode.
 //! - The second hold starts 1 s after the first at the soonest.
-//! - Keys posted during a loan (a long drag) arrive after it, in order, in
-//!   the stand-in front app's field (keyholder); moves posted during it do
-//!   not take the pointer (the gate of 7.1).
+//! - Keys posted during a loan (a long drag) are discarded by the hard input
+//!   lock rather than replayed into the stand-in front app's field (keyholder);
+//!   moves posted during it do not take the pointer (the gate of 7.1).
 //! - The Stop chord, ⌃⌥⌘., posted during a loan ends it and gives Ask.
 //! - With Secure Input on, a request waits.
 //!
@@ -21,9 +21,9 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Holder, Value, allow_on_your_screen, check, e2e_only_main, hid, hidclick_app, json,
-    locked, probe, put_back_autonomy, run, set_autonomy_file, sh_lenient, skip, sleep_ms,
-    start_test_app, stop_test_app, wait_glow,
+    Control, Holder, Value, allow_on_your_screen, check, e2e_only_main, e2e_println, hid,
+    hidclick_app, json, locked, probe, put_back_autonomy, run, set_autonomy_file, sh_lenient, skip,
+    sleep_ms, start_test_app, stop_test_app, user_record, wait_glow,
 };
 use anyhow::{Context, Result, ensure};
 
@@ -44,9 +44,9 @@ fn main() -> ExitCode {
                 "the stand-in for your front app, on your screen on purpose",
             );
             stop_test_app();
-            let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
             let pointer = hid(&["where"])?;
             let front = probe(&["frontpid"])?;
+            let before = set_autonomy_file(&json!({ "mode": "ask" }))?;
             // The keys it posts are typed as keys, not into an input method.
             let source = agent_screen_tests::plain_keyboard();
             let mut pid = None;
@@ -234,8 +234,10 @@ impl Rig<'_> {
             format!("target {target:?} during {during:?} saved {saved:?} back {back:?}"),
         );
         check(
-            "the keys arrive after the loan, in order, in the stand-in's field",
-            holder.text() == format!("{typed_before}ab")
+            "the input lock discards keys during the loan and returns the stand-in to front",
+            state["armedHold"]["last"]["discarded"].as_u64() >= Some(4)
+                && state["armedHold"]["last"]["sent"] == false
+                && holder.text() == typed_before
                 && probe(&["frontpid"])?.trim() == holder.pid().to_string()
                 && queue["grantActive"] == false,
             format!(
@@ -255,12 +257,22 @@ impl Rig<'_> {
     }
 
     fn check_stop_chord(&self, holder: &Holder) -> Result<()> {
+        // Your own app answers the chord too, and would leave its mode.
+        let yours = user_record("autonomy")
+            .and_then(|(text, _)| serde_json::from_str::<Value>(&text).ok())
+            .map_or(Value::Null, |setting| setting["mode"].clone());
+        if yours != "ask" {
+            e2e_println!("skip the Stop chord: your own app's mode is {yours}, not a known Ask");
+            return Ok(());
+        }
         // The Stop chord during a loan.
         let typed_before = holder.text();
         let (dragged, live) = std::thread::scope(|scope| {
             let dragging = scope.spawn(|| self.drag(30));
             let live = wait_glow(self.control, "live", 8000);
-            hid(&["key", PERIOD, CHORD_FLAGS]).ok();
+            if live {
+                hid(&["key", PERIOD, CHORD_FLAGS]).ok();
+            }
             (dragging.join().expect("drag thread"), live)
         });
         let queue = self.wait_ended()?;
@@ -286,12 +298,11 @@ impl Rig<'_> {
             "inputQueue",
             json!({ "sessionKey": KEY, "displayId": self.id, "action": "done" }),
         )?;
-        Ok(())
+        yolo(self.control, holder)
     }
 
-    fn check_secure_input(&self, holder: &Holder) -> Result<()> {
+    fn check_secure_input(&self) -> Result<()> {
         // Secure Input: nothing goes out.
-        yolo(self.control, holder)?;
         self.control
             .call("debugActivity", json!({ "idleMs": 0, "secureInput": true }))?;
         let call = self.control.begin(
@@ -367,7 +378,7 @@ fn test(control: &Control, id: &Value, pid: &mut Option<i64>) -> Result<()> {
     rig.check_hold_timing()?;
     rig.check_loan_drag(&holder)?;
     rig.check_stop_chord(&holder)?;
-    rig.check_secure_input(&holder)?;
+    rig.check_secure_input()?;
     drop(holder);
     Ok(())
 }

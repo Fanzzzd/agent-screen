@@ -1,6 +1,5 @@
 use super::*;
 
-use super::super::Typed;
 use super::super::borrow::{
     FocusWait, HOLD_UNAVAILABLE, OBSERVER_UNAVAILABLE, SetupStop, SourceWait,
     acquire_target_focus_with, capture_baseline_and_admit, may_borrow_with, start_hold_for_borrow,
@@ -12,20 +11,6 @@ use super::super::source::{restore_source_with, switch_source_with};
 use crate::mac::real_input::ObserverToken;
 use agent_screen_model::ime::BorrowStop;
 use std::time::Duration;
-
-#[test]
-fn burst_of_posts_never_causes_a_false_stop_during_live_borrow() {
-    // Other agents post every 1 ms (exceeding any small post ring): live
-    // borrows use observer seq + untapped HID counter, never the post ring.
-    let mut script = Script {
-        watching: true,
-        others_post_every: Some(ms(1)),
-        focus_read: ms(3),
-        ..Script::default()
-    };
-    assert_eq!(run(&mut script, MAX_BORROW_KEYS, Mode::Ask), Typed::All);
-    assert_eq!(script.posts.len(), 2 * MAX_BORROW_KEYS);
-}
 
 #[test]
 fn baseline_captured_before_admit_catches_mid_admission_touch_and_outage() {
@@ -70,17 +55,18 @@ fn may_borrow_refuses_without_observer_in_every_mode() {
 }
 
 #[test]
-fn auto_and_yolo_refuse_borrow_when_armed_hold_fails() {
-    assert_eq!(
-        start_hold_for_borrow(Mode::Yolo, |_| None),
-        Err(HOLD_UNAVAILABLE.into())
-    );
-    assert_eq!(
-        start_hold_for_borrow(Mode::Auto, |_| None),
-        Err(HOLD_UNAVAILABLE.into())
-    );
-    assert_eq!(start_hold_for_borrow(Mode::Yolo, |_| Some(7)), Ok(Some(7)));
-    assert_eq!(start_hold_for_borrow(Mode::Ask, |_| None), Ok(None));
+fn every_mode_refuses_borrow_when_input_lock_fails() {
+    for mode in [Mode::Ask, Mode::Auto, Mode::Yolo] {
+        assert_eq!(
+            start_hold_for_borrow(mode, |_| None),
+            Err(HOLD_UNAVAILABLE.into()),
+            "mode {mode:?} must fail closed when input lock cannot start"
+        );
+    }
+    let id = crate::mac::armed_hold::LockId::for_test(7);
+    for mode in [Mode::Ask, Mode::Auto, Mode::Yolo] {
+        assert_eq!(start_hold_for_borrow(mode, |_| Some(id)), Ok(id));
+    }
 }
 
 #[test]

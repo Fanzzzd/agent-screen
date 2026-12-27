@@ -1,13 +1,17 @@
-use super::actions::actions;
+use super::actions::{actions, element_at};
 use super::ffi::{
-    application, ask_for_web_tree, attribute, element_attribute, elements, elements_attribute,
-    multiple_values, string_attribute,
+    FACE_NAMES, FACE_NAMES_ARRAY, application, ask_for_web_tree, attribute, children_from_slot,
+    element_attribute, elements, elements_attribute, face_from, multiple_values,
+    multiple_values_checked, multiple_values_result, string_attribute, string_from_slot,
+    try_element_attribute, try_elements_attribute,
 };
 use super::window::{frame, frame_from, window_element};
-use super::{Element, in_window, window_or_sheet};
+use super::{Element, belongs, window_or_sheet};
 use crate::model::{Rect, WindowTarget};
+use crate::numbers::Face;
+use agent_screen_model::tree::{Completeness, TruncationReasons};
 use objc2_application_services::{AXError, AXUIElement};
-use objc2_core_foundation::{CFBoolean, CFNumber, CFRetained, CFString};
+use objc2_core_foundation::{CFBoolean, CFNumber, CFRetained, CFString, CFType};
 use std::fmt::Write as _;
 use std::ptr::NonNull;
 
@@ -85,21 +89,7 @@ pub(crate) fn web_area(window: &AXUIElement) -> Option<Element> {
 pub(crate) fn web_area_at(target: WindowTarget, at: (f64, f64)) -> Option<Rect> {
     let window = window_element(target)?;
     ask_for_web_tree(target.pid, &window);
-    let mut raw: *const AXUIElement = std::ptr::null();
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
-    let error = unsafe {
-        application(target.pid).copy_element_at_position(
-            crate::num::to_f32(at.0),
-            crate::num::to_f32(at.1),
-            NonNull::from(&mut raw),
-        )
-    };
-    let raw = NonNull::new(raw.cast_mut())?;
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
-    let mut element = unsafe { CFRetained::from_raw(raw) };
-    if error != AXError::Success {
-        return None;
-    }
+    let mut element = element_at(target.pid, at)?;
     let mut outermost = None;
     for _ in 0..200 {
         match string_attribute(&element, "AXRole").as_deref() {
@@ -157,12 +147,28 @@ pub(crate) fn page(target: WindowTarget) -> Page {
 pub(crate) struct Snapshot {
     pub tree: String,
     pub elements: Vec<Element>,
-    pub truncated: bool,
+    /// Each element's face and global frame.
+    pub faces: Vec<(Face, Option<Rect>)>,
+    /// The window's title as the walk began.
+    pub title: Option<String>,
+    pub completeness: Completeness,
     pub depth_limited: bool,
 }
 // See Sendable.
 // SAFETY: `Snapshot` holds plain data and AX elements, which are thread-safe CF objects the AX API accepts calls on from any thread (see `Sendable`).
 unsafe impl Send for Snapshot {}
+
+impl Snapshot {
+    /// What the agent sees in this tree, for [`crate::numbers::Numbers::saw`]:
+    /// `numbers[i]` is the number the tree gives element `i`.
+    pub(crate) fn shown(&self, numbers: &[usize]) -> Vec<(usize, Face, Option<Rect>)> {
+        numbers
+            .iter()
+            .zip(&self.faces)
+            .map(|(n, (face, frame))| (*n, face.clone(), *frame))
+            .collect()
+    }
+}
 
 /// The window's elements, positioned by their centers in display points
 /// from `origin`, the display's top-left corner: the space the computer
@@ -185,18 +191,18 @@ pub(crate) fn snapshot(
     max_depth: Option<usize>,
 ) -> Result<Snapshot, SnapshotError> {
     let window = window_or_sheet(target).ok_or(SnapshotError::WindowUnavailable)?;
-    if root
-        .as_ref()
-        .is_some_and(|element| !in_window(element, target, false))
-    {
-        return Err(SnapshotError::RootUnavailable);
+    if let Some(root) = &root {
+        belongs(root, target, false).as_root()?;
     }
     ask_for_web_tree(target.pid, &window);
+    let title = string_attribute(&window, "AXTitle");
     let mut walker = TreeWalker {
         origin,
         scale,
         lines: Vec::new(),
         elements: Vec::new(),
+        faces: Vec::new(),
+        partial_read: false,
     };
     let scoped = root.is_some();
     let read =
@@ -215,30 +221,67 @@ pub(crate) fn snapshot(
     let titles = if scoped {
         Vec::new()
     } else {
-        element_attribute(&application(target.pid), "AXMenuBar")
-            .map(|bar| elements_attribute(&bar, "AXChildren"))
-            .unwrap_or_default()
+        match try_element_attribute(&application(target.pid), "AXMenuBar") {
+            Ok(Some(bar)) => match try_elements_attribute(&bar, "AXChildren") {
+                Ok(children) => children,
+                Err(AXError::AttributeUnsupported) => Vec::new(),
+                Err(_) => {
+                    walker.partial_read = true;
+                    Vec::new()
+                }
+            },
+            Ok(None) => Vec::new(),
+            Err(_) => {
+                walker.partial_read = true;
+                Vec::new()
+            }
+        }
     };
     // The first title is the Apple menu.
-    for (n, item) in titles.into_iter().skip(1).enumerate() {
-        let Some(title) = string_attribute(&item, "AXTitle").filter(|t| !t.is_empty()) else {
+    let mut menu_header = false;
+    for item in titles.into_iter().skip(1) {
+        let Ok(values) = multiple_values_result(&item, &FACE_NAMES, &FACE_NAMES_ARRAY) else {
+            walker.partial_read = true;
             continue;
         };
-        if n == 0 {
+        let title = match string_from_slot(&values[2]) {
+            Ok(Some(t)) if !t.is_empty() => t,
+            Ok(_) => continue,
+            Err(_) => {
+                walker.partial_read = true;
+                continue;
+            }
+        };
+        let face = match face_from([&values[0], &values[1], &values[2], &values[3]]) {
+            Ok(face) if face.role != Face::UNKNOWN => face,
+            _ => {
+                walker.partial_read = true;
+                continue;
+            }
+        };
+        if !menu_header {
             walker
                 .lines
                 .push("Menu bar (press a title to list its items):".into());
+            menu_header = true;
         }
         walker.lines.push(format!(
             "[{}] menubaritem \"{title}\"",
             walker.elements.len()
         ));
         walker.elements.push(item);
+        walker.faces.push((face, None));
+    }
+    let mut truncation = read.truncation;
+    if walker.partial_read {
+        truncation |= TruncationReasons::PARTIAL_READ;
     }
     Ok(Snapshot {
         tree: walker.lines.join("\n"),
         elements: walker.elements,
-        truncated: read.truncated,
+        faces: walker.faces,
+        title,
+        completeness: Completeness::from_reasons(truncation),
         depth_limited: read.depth_limited,
     })
 }
@@ -268,6 +311,8 @@ struct TreeWalker {
     scale: f64,
     lines: Vec<String>,
     elements: Vec<Element>,
+    faces: Vec<(Face, Option<Rect>)>,
+    partial_read: bool,
 }
 
 const CONTAINERS: [&str; 7] = [
@@ -275,7 +320,7 @@ const CONTAINERS: [&str; 7] = [
     "AXSplitGroup",
     "AXScrollArea",
     "AXLayoutArea",
-    "AXUnknown",
+    Face::UNKNOWN,
     "AXSplitter",
     "AXLayoutItem",
 ];
@@ -286,7 +331,20 @@ impl TreeWalker {
         element: &AXUIElement,
         depth: usize,
     ) -> Option<agent_screen_model::tree::Branch<Element>> {
-        let values = multiple_values(element)?;
+        let Ok(values) = multiple_values_checked(element) else {
+            self.partial_read = true;
+            return None;
+        };
+        self.number(element, depth, &values)
+    }
+
+    /// `values` are the element's `NAMES` slots.
+    fn number(
+        &mut self,
+        element: &AXUIElement,
+        depth: usize,
+        values: &[CFRetained<CFType>],
+    ) -> Option<agent_screen_model::tree::Branch<Element>> {
         let string = |i: usize| {
             let text = values[i].downcast_ref::<CFString>()?.to_string();
             // Apps wrap numbers and names in invisible direction marks.
@@ -298,7 +356,7 @@ impl TreeWalker {
                 .downcast_ref::<CFBoolean>()
                 .map(CFBoolean::as_bool)
         };
-        let role = string(0).unwrap_or_else(|| "AXUnknown".into());
+        let role = string(0).unwrap_or_else(|| Face::UNKNOWN.into());
         // A ruler's tick marks: dozens of elements nobody acts on.
         if role == "AXRulerMarker" {
             return None;
@@ -316,10 +374,18 @@ impl TreeWalker {
             })
             .or_else(|| boolean(4).map(|b| if b { "1".into() } else { "0".into() }))
             .or_else(|| string(4));
-        let children = elements(&values[9]);
+        let children = children_from_slot(&values[9]).unwrap_or_else(|_| {
+            self.partial_read = true;
+            Vec::new()
+        });
 
-        let named = !CONTAINERS.contains(&role.as_str()) || label.is_some();
-        if named {
+        let face = face_from([&values[0], &values[1], &values[2], &values[3]]);
+        self.partial_read |= face.is_err();
+        let face = face
+            .ok()
+            .filter(|_| !CONTAINERS.contains(&role.as_str()) || label.is_some());
+        let named = face.is_some();
+        if let Some(face) = face {
             let mut line = format!("[{}] {}", self.elements.len(), short(&role));
             if let Some(subrole) = string(1) {
                 write!(line, "({})", short(&subrole)).expect("writing to a String cannot fail");
@@ -338,9 +404,9 @@ impl TreeWalker {
             if boolean(6) == Some(true) {
                 line += " focused";
             }
-            if let Some(f) =
-                frame_from(&values[7], &values[8]).filter(|f| f.width > 0.0 && f.height > 0.0)
-            {
+            let frame =
+                frame_from(&values[7], &values[8]).filter(|f| f.width > 0.0 && f.height > 0.0);
+            if let Some(f) = frame {
                 let scale = self.scale;
                 let x = crate::num::round_i64((f.x - self.origin.0 + f.width / 2.0) * scale);
                 let y = crate::num::round_i64((f.y - self.origin.1 + f.height / 2.0) * scale);
@@ -355,6 +421,7 @@ impl TreeWalker {
             self.elements
                 // SAFETY: `element` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
                 .push(unsafe { CFRetained::retain(NonNull::from(element)) });
+            self.faces.push((face, frame));
         }
         Some(agent_screen_model::tree::Branch { named, children })
     }
@@ -406,4 +473,116 @@ pub(crate) fn page_digest(root: &AXUIElement, limit: usize) -> (u64, bool) {
         stack.extend(children.into_iter().rev());
     }
     (hasher.finish(), false)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ffi::{error_slot, text_slot};
+    use super::*;
+    use crate::numbers::{Live, Numbers, Stale};
+
+    /// What one read gives of an element with these role, subrole, title and
+    /// description.
+    fn read(face: [&CFRetained<CFType>; 4]) -> Snapshot {
+        let mut walker = TreeWalker {
+            origin: (0.0, 0.0),
+            scale: 1.0,
+            lines: Vec::new(),
+            elements: Vec::new(),
+            faces: Vec::new(),
+            partial_read: false,
+        };
+        let mut values: Vec<_> = face.into_iter().cloned().collect();
+        values.resize_with(10, || error_slot(AXError::NoValue));
+        let element = application(std::process::id().cast_signed());
+        walker.number(&element, 0, &values);
+        Snapshot {
+            tree: walker.lines.join("\n"),
+            elements: walker.elements,
+            faces: walker.faces,
+            title: Some("Untitled".into()),
+            completeness: Completeness::from_reasons(if walker.partial_read {
+                TruncationReasons::PARTIAL_READ
+            } else {
+                TruncationReasons::empty()
+            }),
+            depth_limited: false,
+        }
+    }
+
+    /// The numbers after the agent got `snapshot`, as `get_window_state` and
+    /// `wait_for_change` hand it out, and how many it lists.
+    fn hand_out(mut snapshot: Snapshot) -> (Numbers<Element>, usize) {
+        let mut numbers = Numbers::default();
+        let epoch = numbers.epoch();
+        let complete = snapshot.completeness.is_complete();
+        let given = numbers.refresh(std::mem::take(&mut snapshot.elements), complete);
+        numbers.saw(&snapshot.shown(&given), snapshot.title.as_deref(), epoch);
+        (numbers, given.len())
+    }
+
+    #[test]
+    fn a_text_area_whose_description_always_fails_takes_actions() {
+        let role = text_slot("AXTextArea");
+        let absent = error_slot(AXError::NoValue);
+        let failed = error_slot(AXError::Failure);
+        let snapshot = read([&role, &absent, &absent, &failed]);
+        assert_eq!(snapshot.tree, "[0] textarea");
+        assert!(snapshot.completeness.is_complete());
+        let (numbers, listed) = hand_out(snapshot);
+        assert_eq!(listed, 1);
+        let now = |label| Live {
+            face: Face::new("AXTextArea", None, None, label),
+            title: Some("Untitled".into()),
+        };
+        let stamp = numbers.stamp(0).expect("a listed number has a stamp");
+        assert_eq!(stamp.check(&now(None)), Ok(()));
+        assert_eq!(stamp.check(&now(Some("Message Bob"))), Err(Stale::Face));
+    }
+
+    #[test]
+    fn a_button_whose_subrole_always_fails_takes_actions() {
+        let role = text_slot("AXButton");
+        let title = text_slot("Mode");
+        let absent = error_slot(AXError::NoValue);
+        let failed = error_slot(AXError::Failure);
+        let snapshot = read([&role, &failed, &title, &absent]);
+        assert_eq!(snapshot.tree, "[0] button \"Mode\"");
+        assert!(snapshot.completeness.is_complete());
+        let (numbers, listed) = hand_out(snapshot);
+        assert_eq!(listed, 1);
+        assert!(numbers.stamp(0).is_some());
+    }
+
+    #[test]
+    fn a_labelled_element_without_a_role_takes_actions() {
+        let title = text_slot("Mode");
+        let absent = error_slot(AXError::NoValue);
+        let snapshot = read([&absent, &absent, &title, &absent]);
+        assert_eq!(snapshot.tree, "[0] unknown \"Mode\"");
+        let (numbers, listed) = hand_out(snapshot);
+        assert_eq!(listed, 1);
+        let stamp = numbers.stamp(0).expect("a listed number has a stamp");
+        assert_eq!(stamp.face().role, "AXUnknown");
+    }
+
+    #[test]
+    fn an_element_the_app_did_not_answer_for_gets_no_number() {
+        let role = text_slot("AXButton");
+        let title = text_slot("Mode");
+        let absent = error_slot(AXError::NoValue);
+        for why in [AXError::CannotComplete, AXError::InvalidUIElement] {
+            let unread = error_slot(why);
+            for face in [
+                [&role, &unread, &title, &absent],
+                [&role, &absent, &title, &unread],
+                [&unread, &absent, &title, &absent],
+            ] {
+                let snapshot = read(face);
+                assert!(snapshot.completeness.is_truncated());
+                assert_eq!(snapshot.tree, "");
+                assert_eq!(hand_out(snapshot).1, 0);
+            }
+        }
+    }
 }

@@ -1,6 +1,6 @@
 [workspace]
 resolver = "2"
-members = ["apps/macos", "apps/linux", "apps/windows", "crates/model", "crates/mcp", "crates/store", "crates/colorsync", "tests/e2e"]
+members = ["apps/macos", "apps/linux", "apps/windows", "crates/model", "crates/mcp", "crates/store", "crates/ui", "crates/colorsync", "crates/revision", "tests/e2e"]
 # Zed's code (patched in below) and standalone cargo-fuzz targets; run separately.
 exclude = ["vendor", "fuzz"]
 
@@ -14,7 +14,9 @@ license = "MIT"
 agent-screen-colorsync = { path = "crates/colorsync" }
 agent-screen-mcp = { path = "crates/mcp" }
 agent-screen-model = { path = "crates/model" }
+agent-screen-revision = { path = "crates/revision" }
 agent-screen-store = { path = "crates/store" }
+agent-screen-ui = { path = "crates/ui" }
 
 anyhow = "1"
 base64 = "0.22"
@@ -27,15 +29,20 @@ fs-err = "3"
 futures = "0.3"
 futures-channel = "0.3"
 hex = "0.4"
+percent-encoding = "2"
+hmac-sha256 = "1"
 insta = { version = "1", features = ["json"] }
 libc = "0.2"
 log = "0.4"
 parking_lot = "0.12"
 plist = "1"
 pretty_assertions = "1"
+quick-xml = "0.42"
 regex = "1"
+roxmltree = { version = "0.21", default-features = false }
 rusqlite = { version = "0.41", features = ["bundled"] }
 rustc-hash = "2"
+once_cell = { version = "1", default-features = false, features = ["alloc", "race"] }
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 sha2 = "0.10"
@@ -47,6 +54,7 @@ tokio-util = "0.7"
 tracing = "0.1"
 tracing-log = "0.2"
 tracing-subscriber = { version = "0.3", default-features = false, features = ["registry", "std"] }
+url = { version = "2", default-features = false }
 
 # Continuous superellipse corners in Metal shaders; see vendor/gpui_renderer_metal/Cargo.toml.
 [patch."https://github.com/zed-industries/gpui"]

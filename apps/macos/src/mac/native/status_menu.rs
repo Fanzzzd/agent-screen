@@ -544,23 +544,13 @@ pub(crate) fn menu_bar_height(display: u32) -> f64 {
 }
 
 fn measure_menu_bar(mtm: MainThreadMarker, display: u32) -> Option<f64> {
-    for screen in &objc2_app_kit::NSScreen::screens(mtm) {
-        let number = screen
-            .deviceDescription()
-            .objectForKey(&NSString::from_str("NSScreenNumber"));
-        let Some(number) = number.and_then(|n| n.downcast::<objc2_foundation::NSNumber>().ok())
-        else {
-            continue;
-        };
-        if number.unsignedIntValue() == display {
-            let frame = screen.frame();
-            let visible = screen.visibleFrame();
-            let bar =
-                (frame.origin.y + frame.size.height) - (visible.origin.y + visible.size.height);
-            return Some(bar.max(24.0));
-        }
-    }
-    None
+    let screen = objc2_app_kit::NSScreen::screens(mtm)
+        .iter()
+        .find(|screen| super::monitors::screen_number(screen) == Some(display))?;
+    let frame = screen.frame();
+    let visible = screen.visibleFrame();
+    let bar = (frame.origin.y + frame.size.height) - (visible.origin.y + visible.size.height);
+    Some(bar.max(24.0))
 }
 
 #[cfg(test)]

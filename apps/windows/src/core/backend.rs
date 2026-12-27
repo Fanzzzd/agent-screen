@@ -1,5 +1,5 @@
 //! Platform backend trait abstracting `SudoVDA`, CCD, WGC, Win32 input, UIA,
-//! CDP, and the `WH_MOUSE_LL` cursor guard so `WindowsCore` lifecycle, routing,
+//! and the `WH_MOUSE_LL` cursor guard so `WindowsCore` lifecycle, routing,
 //! accessibility, and queue logic can be exercised end-to-end in tests.
 
 use crate::win::capture::{
@@ -8,7 +8,6 @@ use crate::win::capture::{
 use crate::win::ccd::{
     ActiveDisplay, CcdError, ScreenRect, query_active_displays, set_display_position,
 };
-use crate::win::cdp::{CdpError, CdpSession};
 use crate::win::cursor_guard::WindowsCursorGuard;
 use crate::win::input::{
     LoanPermit, UserHandsSnapshot, is_process_elevated, post_drag_screen, post_mouse_button_screen,
@@ -20,103 +19,18 @@ use crate::win::sudovda::{
     VirtualDisplayWatchdog, WinGuid, probe_driver,
 };
 use crate::win::uia::{
-    UiaAction, UiaActionOutcome, UiaError, UiaNode, perform_uia_action, read_window_uia_tree,
+    UiaAction, UiaActionOutcome, UiaError, UiaTreeRead, perform_uia_action, read_window_uia_tree,
 };
 use crate::win::windows::{
-    KeyChord, MouseButton, WindowError, WindowInfo, list_windows, place_window_no_activate,
-    post_click_screen, post_key_chord, post_text,
+    KeyChord, MouseButton, Placement, WindowError, WindowInfo, inspect_window, is_moving,
+    list_windows, place_window_no_activate, post_click_screen, post_key_chord, post_text,
+    return_window,
 };
 use agent_screen_model::cursor_guard::GuardLayout;
 use agent_screen_model::user_activity::Hands;
 #[cfg(windows)]
 use parking_lot::Mutex;
 use std::time::Duration;
-
-/// Input command dispatched to a Chromium/Edge/Electron window over loopback CDP.
-#[derive(Clone, Debug, PartialEq)]
-pub enum CdpAction {
-    Click {
-        x: f64,
-        y: f64,
-        button: MouseButton,
-        count: u8,
-        modifiers: u8,
-    },
-    Move {
-        x: f64,
-        y: f64,
-        modifiers: u8,
-    },
-    MouseButton {
-        x: f64,
-        y: f64,
-        button: MouseButton,
-        down: bool,
-        modifiers: u8,
-    },
-    Drag {
-        from_x: f64,
-        from_y: f64,
-        to_x: f64,
-        to_y: f64,
-        modifiers: u8,
-    },
-    Scroll {
-        x: f64,
-        y: f64,
-        delta_x: f64,
-        delta_y: f64,
-        modifiers: u8,
-    },
-    InsertText {
-        text: String,
-    },
-    KeyChord {
-        chord: KeyChord,
-    },
-}
-
-/// Execute `action` against a live loopback CDP server at `127.0.0.1:<port>`.
-pub fn execute_cdp_action(
-    port: u16,
-    title_hint: Option<&str>,
-    action: &CdpAction,
-) -> Result<(), CdpError> {
-    let mut session = CdpSession::connect_port(port, title_hint)?;
-    match action {
-        CdpAction::Click {
-            x,
-            y,
-            button,
-            count,
-            modifiers,
-        } => session.dispatch_click(*x, *y, *button, *count, *modifiers),
-        CdpAction::Move { x, y, modifiers } => session.dispatch_move(*x, *y, *modifiers),
-        CdpAction::MouseButton {
-            x,
-            y,
-            button,
-            down,
-            modifiers,
-        } => session.dispatch_mouse_button(*x, *y, *button, *down, *modifiers),
-        CdpAction::Drag {
-            from_x,
-            from_y,
-            to_x,
-            to_y,
-            modifiers,
-        } => session.dispatch_drag(*from_x, *from_y, *to_x, *to_y, *modifiers),
-        CdpAction::Scroll {
-            x,
-            y,
-            delta_x,
-            delta_y,
-            modifiers,
-        } => session.dispatch_scroll(*x, *y, *delta_x, *delta_y, *modifiers),
-        CdpAction::InsertText { text } => session.dispatch_insert_text(text),
-        CdpAction::KeyChord { chord } => session.dispatch_key_chord(chord),
-    }
-}
 
 /// Host OS operations needed by `WindowsCore`.
 pub trait HostBackend: Send + Sync {
@@ -137,7 +51,21 @@ pub trait HostBackend: Send + Sync {
         y: i32,
     ) -> Result<(), CcdError>;
     fn list_windows(&self) -> Result<Vec<WindowInfo>, WindowError>;
-    fn place_window_no_activate(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError>;
+    /// Whether a `Queued` move of `hwnd` has yet to finish.
+    fn is_moving(&self, hwnd: u64) -> bool;
+    /// A window that doesn't respond stays where it is.
+    fn place_window_no_activate(
+        &self,
+        hwnd: u64,
+        target: ScreenRect,
+    ) -> Result<Placement, WindowError>;
+    /// Read one window in any state, including hidden, cloaked and minimized
+    /// ones that `list_windows` leaves out. A minimized window reports the
+    /// bounds it restores to.
+    fn inspect_window(&self, hwnd: u64) -> Option<WindowInfo>;
+    /// Set the bounds `hwnd` shows or restores to, and keep it hidden or minimized.
+    /// A window that doesn't respond moves once it does.
+    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<Placement, WindowError>;
     fn post_click_screen(
         &self,
         hwnd: u64,
@@ -293,29 +221,22 @@ pub trait HostBackend: Send + Sync {
         Err(WindowError::UnsupportedPlatform)
     }
 
-    fn read_window_uia_tree(&self, hwnd: u64) -> Result<UiaNode, UiaError> {
+    fn read_window_uia_tree(&self, hwnd: u64) -> Result<UiaTreeRead, UiaError> {
         let _ = hwnd;
         Err(UiaError::UnsupportedPlatform)
     }
 
+    /// `start` runs right before the element acts; when it answers false, nothing happens.
     fn perform_uia_action(
         &self,
         hwnd: u64,
         runtime_id: &[i32],
         action: &UiaAction,
         unrestricted: bool,
+        start: &dyn Fn(i32, &str) -> Result<(), UiaError>,
     ) -> Result<UiaActionOutcome, UiaError> {
-        let _ = (hwnd, runtime_id, action, unrestricted);
+        let _ = (hwnd, runtime_id, action, unrestricted, start);
         Err(UiaError::UnsupportedPlatform)
-    }
-
-    fn dispatch_cdp(
-        &self,
-        port: u16,
-        title_hint: Option<&str>,
-        action: &CdpAction,
-    ) -> Result<(), CdpError> {
-        execute_cdp_action(port, title_hint, action)
     }
 
     fn is_process_elevated(&self, pid: u32) -> Result<bool, WindowError> {
@@ -363,7 +284,7 @@ pub trait HostBackend: Send + Sync {
     }
 }
 
-/// Live Windows OS backend backed by `SudoVDA`, CCD, WGC, Win32, UIA, CDP, and
+/// Live Windows OS backend backed by `SudoVDA`, CCD, WGC, Win32, UIA, and
 /// the `WH_MOUSE_LL` cursor guard.
 pub struct LiveWindowsBackend {
     #[cfg(windows)]
@@ -479,8 +400,24 @@ impl HostBackend for LiveWindowsBackend {
         list_windows()
     }
 
-    fn place_window_no_activate(&self, hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
+    fn place_window_no_activate(
+        &self,
+        hwnd: u64,
+        target: ScreenRect,
+    ) -> Result<Placement, WindowError> {
         place_window_no_activate(hwnd, target)
+    }
+
+    fn is_moving(&self, hwnd: u64) -> bool {
+        is_moving(hwnd)
+    }
+
+    fn inspect_window(&self, hwnd: u64) -> Option<WindowInfo> {
+        inspect_window(hwnd)
+    }
+
+    fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<Placement, WindowError> {
+        return_window(hwnd, target)
     }
 
     fn post_click_screen(
@@ -630,7 +567,7 @@ impl HostBackend for LiveWindowsBackend {
         send_input_hold_key(permit, hwnd, chord, duration)
     }
 
-    fn read_window_uia_tree(&self, hwnd: u64) -> Result<UiaNode, UiaError> {
+    fn read_window_uia_tree(&self, hwnd: u64) -> Result<UiaTreeRead, UiaError> {
         read_window_uia_tree(hwnd)
     }
 
@@ -640,8 +577,9 @@ impl HostBackend for LiveWindowsBackend {
         runtime_id: &[i32],
         action: &UiaAction,
         unrestricted: bool,
+        start: &dyn Fn(i32, &str) -> Result<(), UiaError>,
     ) -> Result<UiaActionOutcome, UiaError> {
-        perform_uia_action(hwnd, runtime_id, action, unrestricted)
+        perform_uia_action(hwnd, runtime_id, action, unrestricted, start)
     }
 
     fn is_process_elevated(&self, pid: u32) -> Result<bool, WindowError> {

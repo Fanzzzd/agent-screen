@@ -2,11 +2,14 @@ use super::*;
 use crate::access::{Authority, Refusal};
 
 mod access;
+mod apps;
 mod geometry;
 mod handover;
+mod kept;
 mod lifecycle;
 mod placement;
 mod records;
+mod transit;
 
 #[expect(
     clippy::unnecessary_wraps,

@@ -1,6 +1,6 @@
 use super::{
-    AsyncApp, ControlError, Core, DisplayId, Entity, Intent, Map, Value, json, off,
-    reconcile_ended_handovers, settle, window_turn, windows,
+    AsyncApp, ControlError, Core, DisplayId, Entity, Intent, Map, Value, json, off, settle,
+    window_turn, windows,
 };
 use crate::model::WindowTarget;
 use agent_screen_model::held::Held;
@@ -33,8 +33,7 @@ thread_local! {
     static FAILED: RefCell<HashMap<(u32, DisplayId, u64, u64), Failed>> =
         RefCell::new(HashMap::new());
     /// Active display request sequence owned by a queued `take_turn` waiter so
-    /// the mover enforces supersession inside `transfer_window` and the move
-    /// lane (#414).
+    /// `Transfer` and the move lane enforce supersession (#414).
     static WAIT_SEQ: RefCell<HashMap<(u32, DisplayId, u64, u64), u64>> =
         RefCell::new(HashMap::new());
 }
@@ -50,7 +49,7 @@ thread_local! {
 pub(in crate::control) async fn take_turn(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     held: Held,
     request_seq: Option<u64>,
@@ -66,11 +65,7 @@ pub(in crate::control) async fn take_turn(
         .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
     let bundle = off(cx, move || crate::mac::app::bundle_id(target.pid)).await;
     let wait_token = core.update(cx, |c, cx| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(crate::control::agent::ended_during_lifetime_in(
-                c, id, initial,
-            ));
-        }
+        crate::control::agent::still_live_in(c, id, initial)?;
         if request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq)) {
             return Err(withdrawn_error(&app));
         }
@@ -146,7 +141,7 @@ pub(in crate::control) async fn take_turn(
 async fn lost_window(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     w: u32,
     app: &str,
     cx: &mut AsyncApp,
@@ -178,7 +173,7 @@ async fn lost_window(
 #[derive(Clone, Copy)]
 struct Waiter {
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     w: u32,
     wait_token: u64,
     request_seq: Option<u64>,
@@ -287,7 +282,7 @@ pub(in crate::control) fn pending(
 fn leave_line(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     (w, wait_token): (u32, u64),
     cx: &mut AsyncApp,
 ) {
@@ -295,7 +290,7 @@ fn leave_line(
         if initial.is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt)) {
             let now = c.elapsed_ms();
             if c.displays.turns.leave_call_token(w, id, wait_token, now) {
-                reconcile_ended_handovers(c, cx);
+                c.return_deferred_end_handovers(cx);
                 cx.notify();
             }
         }
@@ -337,7 +332,7 @@ fn timeout_message<T>(
         format!(
             "the {app} window (window_id {w}) arrived after the timeout. To apply its frame, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height)"
         )
-    } else if displays.turns.arriving(w, id) {
+    } else if displays.turns.moving_to(w, id) {
         format!(
             "the {app} window (window_id {w}) is moving to your display. In about 3 s, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height), not the app name: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
         )
@@ -363,7 +358,7 @@ fn timeout_message<T>(
 pub(in crate::control) async fn user_move(
     core: &Entity<Core>,
     id: DisplayId,
-    to_initial: Option<(crate::model::DisplayKind, u64)>,
+    to_initial: Option<crate::model::Lifetime>,
     window: &windows::Window,
     held: &Held,
     cx: &mut AsyncApp,
@@ -373,33 +368,32 @@ pub(in crate::control) async fn user_move(
     let to_initial = to_initial
         .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
     let wait_token = core.update(cx, |c, _| {
-        if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(crate::control::agent::ended_during_lifetime_in(
-                c, id, to_initial,
-            ));
-        }
+        crate::control::agent::still_live_in(c, id, to_initial)?;
         let now = c.elapsed_ms();
-        Ok(c.displays
-            .turn_join(w, held.display, target.pid, &window.app, id, now))
+        Ok::<_, ControlError>(c.displays.turn_join(
+            w,
+            held.display,
+            target.pid,
+            &window.app,
+            id,
+            now,
+        ))
     })?;
-    let moved = match inputs_done(core, held.display, w, cx).await {
-        Ok(()) => {
-            crate::control::agent::transfer_window(
-                core,
-                held.display,
-                &held.label,
-                id,
-                to_initial,
-                target,
-                &window.app,
-                Why::User,
-                None,
-                cx,
-            )
-            .await
-        }
-        Err(e) => Err(e),
-    };
+    let moved = crate::control::agent::Transfer {
+        core,
+        from: held.display,
+        label: &held.label,
+        to: id,
+        to_initial,
+        target,
+        app: &window.app,
+        why: Why::User,
+        due: None,
+        request_seq: None,
+        auto_review: false,
+    }
+    .run(cx)
+    .await;
     core.update(cx, |c, cx| {
         if moved.is_err()
             && to_initial
@@ -407,7 +401,7 @@ pub(in crate::control) async fn user_move(
         {
             let now = c.elapsed_ms();
             if c.displays.turns.leave_call_token(w, id, wait_token, now) {
-                reconcile_ended_handovers(c, cx);
+                c.return_deferred_end_handovers(cx);
                 cx.notify();
             }
         }
@@ -474,7 +468,7 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
             settle(c);
             let now = c.elapsed_ms();
             c.displays.turns.prune(now);
-            reconcile_ended_handovers(c, cx);
+            c.return_deferred_end_handovers(cx);
             (c.displays.turn_due(now), c.displays.turns.active())
         });
         for (window, from, next) in due {
@@ -550,7 +544,7 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                     {
                         publish_failure(c, (window, to, lt, tok), failed);
                     }
-                    reconcile_ended_handovers(c, cx);
+                    c.return_deferred_end_handovers(cx);
                     cx.notify();
                 });
             }
@@ -617,7 +611,7 @@ async fn move_window(
     window: u32,
     from: DisplayId,
     to: DisplayId,
-    to_initial: Option<(crate::model::DisplayKind, u64)>,
+    to_initial: Option<crate::model::Lifetime>,
     why: Why,
     next: Next,
     request_seq: Option<u64>,
@@ -640,19 +634,20 @@ async fn move_window(
             ))
         })
         .ok_or_else(|| ControlError::with_code(NOT_DUE, "it has no turn any more"))?;
-    crate::control::agent::transfer_window_with_seq(
+    crate::control::agent::Transfer {
         core,
         from,
-        &label,
+        label: &label,
         to,
         to_initial,
         target,
-        &app,
+        app: &app,
         why,
-        Some(next),
+        due: Some(next),
         request_seq,
-        cx,
-    )
+        auto_review: false,
+    }
+    .run(cx)
     .await
     .map(|_| ())
 }

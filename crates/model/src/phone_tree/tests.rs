@@ -84,6 +84,19 @@ fn android_fullscreen_contentless_overlay_preserves_siblings_and_children() {
 }
 
 #[test]
+fn only_the_top_hierarchy_tag_is_a_wrapper() {
+    let empty = parse_android_xml("<hierarchy rotation=\"0\"/>").unwrap();
+    assert!(empty.roots.is_empty() && empty.total_numbered == 0);
+
+    let xml =
+        "<hierarchy><node class=\"hierarchy\" text=\"Tree\" bounds=\"[0,0][9,9]\"/></hierarchy>";
+    let tree = parse_android_xml(xml).unwrap();
+    assert_eq!(tree.total_numbered, 1);
+    assert_eq!(tree.roots[0].number, Some(1));
+    assert_eq!(tree.roots[0].label.as_deref(), Some("Tree"));
+}
+
+#[test]
 fn rejects_truncated_xml() {
     for bad in [
         "no tags at all",
@@ -104,4 +117,37 @@ fn rejects_truncated_xml() {
         parse_android_xml(&deep).is_err(),
         "accepted unbounded XML nesting"
     );
+}
+
+#[test]
+fn format_snapshot_reports_completeness_across_line_limits_and_max_depth() {
+    let xml = r#"<?xml version='1.0' encoding='UTF-8'?>
+<hierarchy rotation="0">
+  <node index="0" text="Toolbar" class="android.widget.LinearLayout" bounds="[0,0][1080,200]" clickable="false" enabled="true">
+    <node index="0" text="Back" class="android.widget.Button" bounds="[20,20][180,120]" clickable="true" enabled="true" />
+    <node index="1" text="Save" class="android.widget.Button" bounds="[880,20][1060,120]" clickable="true" enabled="true" />
+    <node index="2" text="" class="android.view.View" bounds="[0,0][1080,200]" clickable="false" enabled="true" />
+  </node>
+</hierarchy>"#;
+    let tree = parse_android_xml(xml).unwrap();
+    // 3 meaningful lines: Toolbar, Back, Save (trailing empty wrapper collapses).
+    let below = tree.format_snapshot(None, None, 10).unwrap();
+    assert_eq!(below.completeness, Completeness::Complete);
+    assert!(!below.tree.contains("... truncated"));
+
+    let exact = tree.format_snapshot(None, None, 3).unwrap();
+    assert_eq!(exact.completeness, Completeness::Complete);
+    assert!(!exact.tree.contains("... truncated"));
+
+    let above = tree.format_snapshot(None, None, 2).unwrap();
+    assert_eq!(
+        above.completeness,
+        Completeness::Truncated(TruncationReasons::NODE_CAP)
+    );
+    assert!(above.tree.contains("... truncated at 2 lines"));
+
+    // Explicit max_depth stays Complete within its requested scope.
+    let shallow = tree.format_snapshot(None, Some(0), 10).unwrap();
+    assert_eq!(shallow.completeness, Completeness::Complete);
+    assert!(shallow.tree.contains("(more inside)"));
 }

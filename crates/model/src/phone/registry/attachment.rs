@@ -8,6 +8,7 @@ use crate::phone::PhoneCard;
 use crate::phone::PhoneId;
 use crate::phone::PhonePlatform;
 use crate::phone::PhonePointer;
+use crate::phone::PhoneSession;
 use crate::phone::Phones;
 #[cfg(not(test))]
 use crate::prelude::*;
@@ -54,23 +55,16 @@ impl Phones {
             phone_id.to_string(),
             (owner.session_key.clone(), owner.connection),
         );
-        phone.owner = Some(owner);
         if !same_session || phone.attachment_id == 0 {
+            self.elements
+                .entry(phone_id.to_string())
+                .or_default()
+                .clear();
             self.next_attachment_id += 1;
+            *phone = PhoneSession::new(phone.info.clone());
             phone.attachment_id = self.next_attachment_id;
-            phone.attempts = crate::phone::attachment::Attempts::default();
         }
-        if !same_session {
-            phone.takeover = false;
-            phone.help_reason = None;
-            phone.help_steps.clear();
-            phone.help_put_off = false;
-            phone.control_request = None;
-            phone.pointer = None;
-            phone.user_instruction = None;
-            phone.purpose = None;
-            phone.expect_secs = None;
-        }
+        phone.owner = Some(owner);
         if user_instruction.is_some() {
             phone.user_instruction = user_instruction;
         }
@@ -104,18 +98,11 @@ impl Phones {
         let Some(phone) = self.devices.get_mut(phone_id) else {
             return false;
         };
-        let had = phone.owner.take().is_some();
-        phone.attachment_id = 0;
-        phone.attempts = crate::phone::attachment::Attempts::default();
-        phone.takeover = false;
-        phone.help_reason = None;
-        phone.help_steps.clear();
-        phone.help_put_off = false;
-        phone.control_request = None;
-        phone.pointer = None;
-        phone.user_instruction = None;
-        phone.purpose = None;
-        phone.expect_secs = None;
+        let had = phone.is_live();
+        if let Some(view) = self.elements.get_mut(phone_id) {
+            view.clear();
+        }
+        *phone = PhoneSession::new(phone.info.clone());
         if by_user {
             self.kept.insert(phone_id.to_string());
         }
@@ -182,11 +169,13 @@ impl Phones {
         let Some(phone) = self.devices.get_mut(phone_id) else {
             return false;
         };
-        if phone.owner.is_none() || phone.takeover {
+        if phone.owner.is_none() {
             return false;
         }
-        phone.takeover = true;
-        true
+        if let Some(view) = self.elements.get_mut(phone_id) {
+            view.clear();
+        }
+        !core::mem::replace(&mut phone.takeover, true)
     }
 
     pub fn end_takeover(&mut self, phone_id: &str) -> bool {
@@ -195,6 +184,9 @@ impl Phones {
         };
         if !phone.takeover {
             return false;
+        }
+        if let Some(view) = self.elements.get_mut(phone_id) {
+            view.clear();
         }
         phone.takeover = false;
         phone.control_request = None;

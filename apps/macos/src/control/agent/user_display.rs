@@ -1,14 +1,18 @@
 //! Physical User Display attachment and authorization (ADR 0032).
 
 use super::displays::lifetime::ended_error;
+use super::elements::stale::stale_loan;
 use super::elements::{format_read_text, read_element_text};
-use super::queue::{mode_note, submit_with_intent, wait_submitted_request};
+use super::queue::{mode_note, ran, submit, wait_submitted_request};
 use super::{Args, reply};
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::{app, ax, cg, windows};
 use crate::model::{DEFAULT_SIZE, DisplayId, EndReason, Owner, WindowTarget, shot_scale};
+use agent_screen_model::direct_input::EndpointPids;
+use agent_screen_model::input_queue::{Owner as QueueOwner, RequestId};
+use agent_screen_model::real_click;
 use gpui::{AsyncApp, Entity};
 use objc2::MainThreadMarker;
 use serde_json::{Value, json};
@@ -35,7 +39,7 @@ pub(super) fn display_size(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp) ->
         .unwrap_or(DEFAULT_SIZE)
 }
 
-#[derive(Clone, Debug)]
+#[derive(Clone, Debug, PartialEq)]
 pub(super) struct DisplayBinding {
     pub(super) id: DisplayId,
     pub(super) kind: crate::model::DisplayKind,
@@ -44,17 +48,23 @@ pub(super) struct DisplayBinding {
     pub(super) ended: Option<EndReason>,
 }
 
+impl DisplayBinding {
+    pub(super) fn capture<H>(id: DisplayId, d: &crate::model::Display<H>) -> Self {
+        Self {
+            id,
+            kind: d.kind,
+            lifetime: d.lifetime,
+            session: d.owner.as_ref().map(|o| o.session_key.clone()),
+            ended: d.ended,
+        }
+    }
+}
+
 pub(super) fn display_binding(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp) -> DisplayBinding {
     core.read_with(cx, |c, _| {
         c.displays
             .get(id)
-            .map(|d| DisplayBinding {
-                id,
-                kind: d.kind,
-                lifetime: d.lifetime,
-                session: d.owner.as_ref().map(|o| o.session_key.clone()),
-                ended: d.ended,
-            })
+            .map(|d| DisplayBinding::capture(id, d))
             .unwrap_or(DisplayBinding {
                 id,
                 kind: crate::model::DisplayKind::Virtual,
@@ -65,7 +75,10 @@ pub(super) fn display_binding(core: &Entity<Core>, id: DisplayId, cx: &AsyncApp)
     })
 }
 
-fn live_user_display_guard_in(c: &Core, binding: &DisplayBinding) -> Result<(), ControlError> {
+pub(super) fn live_user_display_guard_in(
+    c: &Core,
+    binding: &DisplayBinding,
+) -> Result<(), ControlError> {
     let still_live = c.displays.get(binding.id).is_some_and(|d| {
         d.is_user_display()
             && d.is_live()
@@ -161,10 +174,24 @@ pub(super) async fn verify_user_display_window_read(
     Ok(())
 }
 
-pub(super) async fn hit_user_display_at(
+/// The app and display point direct input at `at` goes to, while the
+/// display is live and takes it.
+pub(super) async fn direct_point(
+    core: &Entity<Core>,
+    binding: &DisplayBinding,
     at: (f64, f64),
     cx: &AsyncApp,
-) -> Result<Option<agent_screen_model::direct_input::EndpointPids>, ControlError> {
+) -> Result<(Option<EndpointPids>, (i64, i64)), ControlError> {
+    live_user_display_guard(core, binding, cx)?;
+    let pids = hit_user_display_at(at, cx).await?;
+    let area = cg::display_bounds(binding.id);
+    Ok((pids, real_click::display_point(at, area)))
+}
+
+async fn hit_user_display_at(
+    at: (f64, f64),
+    cx: &AsyncApp,
+) -> Result<Option<EndpointPids>, ControlError> {
     let (hit, front_self) = off(cx, move || {
         let me = crate::num::own_pid();
         let hit = cg::user_display_hit_at(at).map(|h| {
@@ -213,7 +240,7 @@ pub(super) async fn hit_user_display_at(
 
 pub(super) async fn direct_keyboard_target_pid(
     cx: &AsyncApp,
-) -> Result<Option<agent_screen_model::direct_input::EndpointPids>, ControlError> {
+) -> Result<Option<EndpointPids>, ControlError> {
     let pid = off(cx, app::frontmost_pid).await;
     if pid == Some(crate::num::own_pid()) {
         return Err(ControlError::with_code(
@@ -221,7 +248,7 @@ pub(super) async fn direct_keyboard_target_pid(
             "cannot send direct keyboard input to Agent Screen's own window",
         ));
     }
-    Ok(pid.map(agent_screen_model::direct_input::EndpointPids::host_only))
+    Ok(pid.map(EndpointPids::host_only))
 }
 
 fn physical_display_name(id: DisplayId, main_id: DisplayId) -> String {
@@ -337,6 +364,10 @@ pub(super) async fn use_display(
             c.attach_user_display(id, name.clone(), size, owner, purpose, expect_secs, cx)
         })
         .map_err(ControlError::failed)?;
+    // A prompt the agent came to answer may be parked out of view.
+    if crate::autonomy::agents_answer_prompts() {
+        off(cx, || crate::mac::alerts::send_home(&[])).await;
+    }
     let updated_screens = collect_physical_screens(core, cx);
     let mode = crate::autonomy::mode();
     Ok(json!({
@@ -354,24 +385,13 @@ pub(super) async fn use_display(
     }))
 }
 
-fn checked_intent(
-    core: &Entity<Core>,
-    binding: &DisplayBinding,
-    p: &Args<'_>,
-    cx: &mut AsyncApp,
-) -> Result<(Option<String>, Option<u64>), ControlError> {
-    let (purpose, expect_secs) = super::wire::turn_intent_arg(p)?;
-    live_user_display_guard(core, binding, cx)?;
-    Ok((purpose, expect_secs))
-}
-
 async fn direct_endpoints(
     drag_to: Option<(f64, f64)>,
-    target_pids: Option<agent_screen_model::direct_input::EndpointPids>,
+    target_pids: Option<EndpointPids>,
     cx: &mut AsyncApp,
-) -> (Option<agent_screen_model::direct_input::EndpointPids>, bool) {
+) -> (Option<EndpointPids>, bool) {
     off(cx, move || {
-        let protected = |pids: Option<agent_screen_model::direct_input::EndpointPids>| {
+        let protected = |pids: Option<EndpointPids>| {
             pids.is_some_and(|p| p.involves(crate::autonomy::is_protected_pid_raw))
         };
         let to_resolved = drag_to
@@ -402,27 +422,13 @@ pub(super) async fn queued_direct_input(
     p: &Args<'_>,
     operation: String,
     reason: String,
-    target_pids: Option<agent_screen_model::direct_input::EndpointPids>,
+    target_pids: Option<EndpointPids>,
     action: agent_screen_model::input_queue::DirectAction,
     cx: &mut AsyncApp,
 ) -> Reply {
     let id = binding.id;
-    let element_token = match &action {
-        agent_screen_model::input_queue::DirectAction::Element { token, .. } => Some(*token),
-        _ => None,
-    };
-    let release_on_err = |token: Option<u64>| {
-        if let Some(token) = token {
-            crate::loan::release_direct_element(token);
-        }
-    };
-    let (purpose, expect_secs) = match checked_intent(core, binding, p, cx) {
-        Ok(intent) => intent,
-        Err(err) => {
-            release_on_err(element_token);
-            return Err(err);
-        }
-    };
+    let intent = super::wire::turn_intent_arg(p)?;
+    live_user_display_guard(core, binding, cx)?;
     let area = cg::display_bounds(id);
     let display_name = core.read_with(cx, |c, _| {
         c.displays
@@ -446,72 +452,105 @@ pub(super) async fn queued_direct_input(
             action,
             needs_allow,
         });
-    let (owner, request) = match core.update(cx, |c, cx| {
+    let (owner, request) = core.update(cx, |c, cx| {
         live_user_display_guard_in(c, binding)?;
-        let owner = c
-            .input_queue
-            .owner(id, connection)
-            .map_err(ControlError::invalid)?;
-        let req = submit_with_intent(
-            c,
-            id,
-            &owner,
-            operation,
-            reason,
-            Some(plan),
-            purpose.as_deref(),
-            expect_secs,
-            cx,
-        )
-        .map_err(ControlError::invalid)?;
-        for tok in c.input_queue.drain_retired_element_tokens() {
-            crate::loan::release_direct_element(tok);
-        }
-        Ok((owner, req))
-    }) {
-        Ok(pair) => pair,
-        Err(err) => {
-            release_on_err(element_token);
-            return Err(err);
-        }
-    };
-    let state = wait_submitted_request(core, connection, id, &owner, request, cx).await?;
+        let ask = (operation, reason, Some(plan));
+        submit(c, id, connection, ask, intent, cx)
+    })?;
+    submitted_direct_input(core, connection, id, (&owner, request), cx).await
+}
+
+/// Waits for direct input `request` and says what came of it: of a new one,
+/// or of one the same call asked for before.
+pub(super) async fn submitted_direct_input(
+    core: &Entity<Core>,
+    connection: u64,
+    id: DisplayId,
+    (owner, request): (&QueueOwner, RequestId),
+    cx: &mut AsyncApp,
+) -> Reply {
+    let state = wait_submitted_request(core, connection, id, owner, request, cx)
+        .await?
+        .state;
     let r = &state["requests"][0];
-    let ran = match r["state"].as_str() {
-        Some("completed") => true,
-        Some("stopped") if r["stopReason"] != "Replaced" && r["stopReason"] != "Withdrawn" => false,
-        state_now => {
-            let next = if state_now == Some("declined") {
-                "The user declined this input on their screen. Ask the user or call request_help."
-            } else {
-                "Input on the user's physical display runs through the Input Queue once allowed (or in Auto when hands are at rest). Retry to wait again, or use input_queue to inspect or withdraw it."
-            };
-            return Err(ControlError::input_pending(
-                format!(
-                    "Input on the user's screen waits in the Input Queue. Status: {state}. {}{next}",
-                    mode_note(&state),
-                ),
-                state.get("queue").and_then(Value::as_array).cloned(),
-            ));
-        }
-    };
-    core.update(cx, |c, cx| {
-        c.input_queue.loan_done(&owner, request);
-        cx.notify();
-    });
-    if ran {
+    if direct_input_ran(&state)? {
         return reply(json!({
             "route": "real_input",
             "requestId": request,
             "timing": r["timing"],
         }));
     }
+    let why = direct_input_stopped(r);
+    Err(
+        if r["failure"].as_str() == Some(crate::loan::STALE_ELEMENT) {
+            stale_loan(why)
+        } else {
+            ControlError::failed(why)
+        },
+    )
+}
+
+/// Whether the input ran to its end; the error while it waits or when it
+/// never had its turn.
+fn direct_input_ran(state: &Value) -> Result<bool, ControlError> {
+    let what = "The input on the user's screen";
+    ran(state, what, "None of it was sent.", |declined| {
+        let next = if declined {
+            "The user declined this input on their screen. Ask the user or call request_help."
+        } else {
+            "Input on the user's physical display runs through the Input Queue once allowed (or in Auto when hands are at rest). Retry to wait again, or use input_queue to inspect or withdraw it."
+        };
+        format!(
+            "Input on the user's screen waits in the Input Queue. Status: {state}. {}{next}",
+            mode_note(state),
+        )
+    })
+}
+
+fn direct_input_stopped(r: &Value) -> String {
     let why = r["failure"]
         .as_str()
+        .or_else(|| r["stopReason"].as_str())
         .unwrap_or("the input stopped before finishing");
-    Err(ControlError::failed(format!(
-        "Input on the user's screen did not complete: {why}. Take a screenshot before retrying."
-    )))
+    let sent = match r["sent"].as_bool() {
+        Some(true) => "Some or all of it had been sent by then.",
+        Some(false) => "None of it was sent.",
+        None => "Whether any of it was sent is not known.",
+    };
+    format!(
+        "Input on the user's screen did not complete: {why}. {sent} Take a screenshot before retrying."
+    )
+}
+
+#[test]
+fn stopped_input_on_the_users_screen_says_whether_it_was_sent() {
+    let stopped = |r: Value| {
+        assert!(matches!(
+            direct_input_ran(&json!({ "requests": [r] })),
+            Ok(false)
+        ));
+        direct_input_stopped(&r)
+    };
+    let withdrawn = stopped(json!({ "state": "stopped", "stopReason": "Withdrawn", "sent": true }));
+    assert!(
+        withdrawn.contains("Withdrawn. Some or all of it had been sent"),
+        "{withdrawn}"
+    );
+    let failed = |sent: Value| {
+        stopped(json!({
+            "state": "stopped",
+            "stopReason": "Failed",
+            "failure": "the window closed",
+            "sent": sent,
+        }))
+    };
+    let refused = failed(json!(false));
+    assert!(
+        refused.contains("the window closed. None of it was sent"),
+        "{refused}"
+    );
+    let unsure = failed(Value::Null);
+    assert!(unsure.contains("is not known"), "{unsure}");
 }
 
 #[expect(
@@ -524,9 +563,8 @@ pub(super) async fn user_element_action(
     binding: &DisplayBinding,
     p: &Args<'_>,
     window: WindowTarget,
-    element_num: u64,
     action: &str,
-    element: &ax::Element,
+    named: &ax::Named,
     value: Option<String>,
     cx: &mut AsyncApp,
 ) -> Reply {
@@ -535,6 +573,8 @@ pub(super) async fn user_element_action(
     };
 
     let id = binding.id;
+    let element = named.element();
+    let element_num = u64::try_from(named.number()).unwrap_or(u64::MAX);
     let Some(kind) = classify_element_action(action) else {
         return Err(ControlError::invalid(format!("unknown action {action}")));
     };
@@ -559,7 +599,6 @@ pub(super) async fn user_element_action(
             "value is required for {action}"
         )));
     }
-    let token = crate::loan::stash_direct_element(element.clone());
     let op = element_operation_token(id, window.window_id, action, element_num, value.as_deref());
     queued_direct_input(
         core,
@@ -568,11 +607,9 @@ pub(super) async fn user_element_action(
         p,
         op,
         format!("Act on element ({action}) on the user's screen"),
-        Some(agent_screen_model::direct_input::EndpointPids::host_only(
-            window.pid,
-        )),
+        Some(EndpointPids::host_only(window.pid)),
         agent_screen_model::input_queue::DirectAction::Element {
-            token,
+            held: crate::loan::hold_element(named.clone()),
             window,
             element: element_num,
             action: action.to_string(),
@@ -581,4 +618,26 @@ pub(super) async fn user_element_action(
         cx,
     )
     .await
+}
+
+#[test]
+fn withdrawn_input_on_the_users_screen_is_over_not_waiting() {
+    let reply = |state: &str, why: &str, sent: Value| {
+        let r = json!({ "state": state, "stopReason": why, "sent": sent });
+        direct_input_ran(&json!({ "requests": [r] }))
+    };
+    for why in ["Withdrawn", "Replaced"] {
+        for (sent, says) in [
+            (json!(false), "None of it was sent"),
+            (Value::Null, "is not known"),
+        ] {
+            let error = reply("stopped", why, sent).expect_err("never ran");
+            assert_eq!(error.code, "failed", "{error}");
+            assert!(error.to_string().contains(says), "{error}");
+            assert!(!error.to_string().contains("waits"), "{error}");
+        }
+        assert!(matches!(reply("stopped", why, json!(true)), Ok(false)));
+    }
+    let queued = reply("queued", "", Value::Null).expect_err("still waits");
+    assert_eq!(queued.code, "input_pending");
 }

@@ -23,8 +23,8 @@ struct PhoneStatus {
 
 fn phone_status(phone: &PhoneSession, agent: &str, theme: &Theme) -> PhoneStatus {
     let platform_label = t(
-        phone.info.platform_label_en(),
-        phone.info.platform_label_zh(),
+        phone.info.platform.display_name_en(),
+        phone.info.platform.display_name_zh(),
     );
     let is_live = phone.owner.is_some();
     let in_takeover = phone.takeover;
@@ -78,7 +78,10 @@ fn phone_status(phone: &PhoneSession, agent: &str, theme: &Theme) -> PhoneStatus
         )
     } else {
         (
-            t("Setup needed", "需要配置").to_string(),
+            tf!(
+                "{platform_label} · Setup needed",
+                "{platform_label} · 需要配置"
+            ),
             theme.orange,
             theme.orange,
         )

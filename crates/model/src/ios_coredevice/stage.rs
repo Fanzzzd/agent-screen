@@ -1,5 +1,5 @@
 //! The `CoreDevice` session: the remount loop guard, the failure model, and
-//! the stage machine that says what the session does next.
+//! the stages the session reports.
 
 use crate::ios_coredevice::REMOUNT_GUARD_MAX_REPLACEMENTS;
 use crate::ios_coredevice::REMOUNT_GUARD_WINDOW;
@@ -74,18 +74,6 @@ impl RemountGuard {
     pub fn clear(&mut self, udid: &str) {
         self.history.remove(udid);
     }
-
-    /// Count of replacements currently inside the sliding window for `udid`.
-    pub fn recent_count(&self, udid: &str, now: Duration) -> usize {
-        self.history
-            .get(udid)
-            .map(|q| {
-                q.iter()
-                    .filter(|&&ts| now.saturating_sub(ts) < self.window)
-                    .count()
-            })
-            .unwrap_or(0)
-    }
 }
 
 // MARK: - CoreDevice session stage and failure model (Fable §1a)
@@ -95,6 +83,8 @@ impl RemountGuard {
 pub enum CdFailure {
     /// Download failed across all mirror hosts (`ios-ddi-download`).
     DdiDownload { hosts: Vec<String>, detail: String },
+    /// Can't read or update the support files on this Mac.
+    DdiCache { detail: String },
     /// Downloaded or cached DDI failed size or SHA-384 verification (`ios-ddi-hash`).
     DdiHashMismatch { file: String, detail: String },
     /// Apple TSS (`gs.apple.com`) could not be reached (`ios-ddi-tss-offline`).
@@ -120,6 +110,7 @@ impl CdFailure {
     pub fn setup_code(&self) -> &'static str {
         match self {
             Self::DdiDownload { .. } => "ios-ddi-download",
+            Self::DdiCache { .. } => "ios-ddi-cache",
             Self::DdiHashMismatch { .. } => "ios-ddi-hash",
             Self::TssOffline { .. } => "ios-ddi-tss-offline",
             Self::TssRejected { .. } => "ios-ddi-tss-rejected",
@@ -133,6 +124,7 @@ impl CdFailure {
     /// English one-line diagnostic summary for logs, agent errors, and `debugPhones`.
     pub fn summary_en(&self) -> String {
         match self {
+            Self::DdiCache { detail } => format!("Cannot access the local DDI cache: {detail}"),
             Self::DdiDownload { hosts, detail } => {
                 format!(
                     "couldn't download DDI from [{}]: {detail}",
@@ -165,17 +157,6 @@ impl CdFailure {
             Self::UsbLost { detail } => format!("USB connection lost: {detail}"),
         }
     }
-}
-
-/// Active DDI preparation substage reported while preparing a session.
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub enum DdiProgress {
-    Checking,
-    Downloading { pct: u8 },
-    ReplacingOld { old_build: String },
-    Signing,
-    Installing,
-    Starting,
 }
 
 /// User-visible and state-machine stage of an iOS 27+ `CoreDevice` session.
@@ -243,75 +224,6 @@ impl CdStage {
     }
 }
 
-/// Snapshot of pure facts fed into [`next_stage`].
-#[derive(Clone, Debug, Default, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "each flag is one independent fact a probe reports"
-)]
-pub struct CdFacts {
-    pub usb_connected: bool,
-    pub paired: bool,
-    pub trust_denied: bool,
-    pub locked: bool,
-    /// `None` = not checked yet, `Some(true)` = enabled, `Some(false)` = disabled.
-    pub developer_mode: Option<bool>,
-    /// True once an acceptable DDI (`>= 27.2.52.0` / `>= 27B52`) is mounted.
-    pub ddi_mounted: bool,
-    /// In-flight preparation substage, when known.
-    pub ddi_progress: Option<DdiProgress>,
-    /// True once `displayservice`, `universalhidservice`, and `hid.indigo` are present in RSD.
-    pub services_present: bool,
-    /// True once the first video frame decoded and HID settled.
-    pub stream_ready: bool,
-    /// Last unrecovered failure.
-    pub failure: Option<CdFailure>,
-}
-
-/// Pure transition rule deciding which [`CdStage`] applies for `facts`.
-pub fn next_stage(facts: &CdFacts) -> CdStage {
-    if !facts.usb_connected {
-        return CdStage::Failed(CdFailure::UsbLost {
-            detail: "USB iPhone disconnected".into(),
-        });
-    }
-    if facts.locked {
-        return CdStage::Locked;
-    }
-    if !facts.paired {
-        return CdStage::TrustNeeded {
-            denied: facts.trust_denied,
-        };
-    }
-    if let Some(failure) = &facts.failure {
-        return CdStage::Failed(failure.clone());
-    }
-    if facts.developer_mode == Some(false) {
-        return CdStage::DeveloperModeOff;
-    }
-    if facts.ddi_mounted && facts.services_present && facts.stream_ready {
-        return CdStage::Ready;
-    }
-    if let Some(progress) = &facts.ddi_progress {
-        return match progress {
-            DdiProgress::Checking => CdStage::Checking,
-            DdiProgress::Downloading { pct } => CdStage::Downloading {
-                pct: (*pct).min(100),
-            },
-            DdiProgress::ReplacingOld { old_build } => CdStage::ReplacingOldDdi {
-                old_build: old_build.clone(),
-            },
-            DdiProgress::Signing => CdStage::Signing,
-            DdiProgress::Installing => CdStage::Installing,
-            DdiProgress::Starting => CdStage::Starting,
-        };
-    }
-    if facts.ddi_mounted && facts.services_present {
-        return CdStage::Starting;
-    }
-    CdStage::Checking
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -321,7 +233,6 @@ mod tests {
         let mut guard = RemountGuard::new();
         let t0 = Duration::from_secs(100);
         assert_eq!(guard.try_replace("udid-a", t0), RemountVerdict::Allowed);
-        assert_eq!(guard.recent_count("udid-a", t0 + Duration::from_secs(1)), 1);
 
         // Second replacement inside 10 minutes triggers XcodeLoop (Lane B3).
         assert_eq!(
@@ -350,52 +261,17 @@ mod tests {
     }
 
     #[test]
-    fn next_stage_transitions_and_setup_codes() {
-        let mut f = CdFacts::default();
-        assert_eq!(next_stage(&f).setup_code(), Some("ios-usb-lost"));
-
-        f.usb_connected = true;
-        assert_eq!(next_stage(&f), CdStage::TrustNeeded { denied: false });
-        assert_eq!(next_stage(&f).setup_code(), Some("ios-trust"));
-
-        f.trust_denied = true;
-        assert_eq!(next_stage(&f), CdStage::TrustNeeded { denied: true });
-
-        f.locked = true;
-        assert_eq!(next_stage(&f), CdStage::Locked);
-        assert_eq!(next_stage(&f).setup_code(), Some("ios-locked"));
-
-        f.locked = false;
-        f.paired = true;
-        f.developer_mode = Some(false);
-        assert_eq!(next_stage(&f), CdStage::DeveloperModeOff);
-        assert_eq!(next_stage(&f).setup_code(), Some("ios-devmode"));
-
-        f.developer_mode = Some(true);
-        assert_eq!(next_stage(&f), CdStage::Checking);
-        assert_eq!(next_stage(&f).setup_code(), Some("ios-ddi"));
-
-        f.ddi_progress = Some(DdiProgress::Downloading { pct: 42 });
-        assert_eq!(next_stage(&f), CdStage::Downloading { pct: 42 });
-        assert_eq!(next_stage(&f).setup_code(), Some("ios-ddi"));
-
-        f.ddi_progress = Some(DdiProgress::Signing);
-        assert_eq!(next_stage(&f), CdStage::Signing);
-
-        f.ddi_progress = None;
-        f.ddi_mounted = true;
-        f.services_present = true;
-        assert_eq!(next_stage(&f), CdStage::Starting);
-
-        f.stream_ready = true;
-        assert_eq!(next_stage(&f), CdStage::Ready);
-        assert_eq!(next_stage(&f).setup_code(), None);
-
-        // Failure overrides preparation when unlocked & paired.
-        f.failure = Some(CdFailure::TssOffline {
-            detail: "connection refused".into(),
-        });
-        assert_eq!(next_stage(&f).setup_code(), Some("ios-ddi-tss-offline"));
+    fn stages_and_failures_map_to_setup_codes() {
+        for (stage, code) in [
+            (CdStage::TrustNeeded { denied: false }, Some("ios-trust")),
+            (CdStage::Locked, Some("ios-locked")),
+            (CdStage::DeveloperModeOff, Some("ios-devmode")),
+            (CdStage::Checking, Some("ios-ddi")),
+            (CdStage::Downloading { pct: 42 }, Some("ios-ddi")),
+            (CdStage::Ready, None),
+        ] {
+            assert_eq!(stage.setup_code(), code);
+        }
 
         // Every CdFailure maps to its exact Fable §1a setup screen code.
         let failures = [
@@ -425,6 +301,12 @@ mod tests {
                     message: "not eligible".into(),
                 },
                 "ios-ddi-tss-rejected",
+            ),
+            (
+                CdFailure::DdiCache {
+                    detail: "Disk full".into(),
+                },
+                "ios-ddi-cache",
             ),
             (
                 CdFailure::DdiInstall {
@@ -457,6 +339,7 @@ mod tests {
         for (fail, code) in failures {
             assert_eq!(fail.setup_code(), code);
             assert!(!fail.summary_en().is_empty());
+            assert_eq!(CdStage::Failed(fail).setup_code(), Some(code));
         }
     }
 }

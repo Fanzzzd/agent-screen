@@ -52,7 +52,7 @@ fn take(w: &mut Watch, now: Instant) -> Option<Current> {
 fn take_on(d: &mut Displays<()>, now: Instant) -> Option<Current> {
     let hearing = Hearing::new(now, None, true);
     match d.wait_step(7, &hearing, now) {
-        Step::Look(found) => d.hear_done_signal(7, found.id, now),
+        Step::Look { signal: found, .. } => d.hear_done_signal(7, found.id, now),
         _ => None,
     }
 }
@@ -88,7 +88,7 @@ fn no_signal_until_the_viewer_leaves_or_the_user_goes_quiet() {
     assert_eq!(signal(&w, t + secs(30)), Some(Signal::ViewerClosed));
 }
 
-/// GH#352 review 1: reopening the Viewer withdraws the signal, and an
+/// Reopening the Viewer withdraws the signal, and an
 /// old input can't make an idle one the moment the user is back.
 #[test]
 fn coming_back_withdraws_the_signal_and_starts_the_quiet_over() {
@@ -109,7 +109,7 @@ fn coming_back_withdraws_the_signal_and_starts_the_quiet_over() {
     );
 }
 
-/// GH#352 review 2: no idle and no resume while the user holds a
+/// No idle and no resume while the user holds a
 /// press, however long the drag.
 #[test]
 fn a_held_press_is_never_idle_nor_resumed() {
@@ -133,7 +133,7 @@ fn a_held_press_is_never_idle_nor_resumed() {
     assert_eq!(signal(&w, t + secs(60) + IDLE_DONE), Some(Signal::Idle));
 }
 
-/// GH#352 reviews 3 and 4: every way the Viewer leaves ends a press
+/// Every way the Viewer leaves ends a press
 /// held there, as the user's input that moment; only the user's own
 /// collapse or switch signals; a press reported after it holds
 /// nothing.
@@ -163,7 +163,7 @@ fn every_departure_ends_a_held_press_and_only_the_users_signals() {
     assert_eq!(Departure::of(false, true), Departure::ByApp);
 }
 
-/// The new design (2026-12-02): the user's collapse or switch asks
+/// The user's collapse or switch asks
 /// them at once, on a live display in a Takeover only; Let … Continue
 /// hands back, and the waiting agent hears the hand-back.
 #[test]
@@ -233,7 +233,7 @@ fn coming_back_withdraws_the_ask_and_the_agents_own_stays() {
     );
 }
 
-/// Review r5: input already on its way when the Viewer left drains
+/// Input already on its way when the Viewer left drains
 /// after it. It keeps the touch guard current but withdraws neither
 /// the collapse signal nor a Keep.
 #[test]
@@ -258,7 +258,7 @@ fn input_draining_after_the_viewer_left_keeps_the_signal_and_keep() {
     assert!(w.kept.is_some(), "a late input does not undo Keep");
 }
 
-/// Review r5: Agent Screen's own card is not the agent's request, so
+/// Agent Screen's own card is not the agent's request, so
 /// a withdraw leaves it and a timed-out wait is not on it.
 #[test]
 fn the_agents_withdraw_leaves_agent_screens_card() {
@@ -272,7 +272,7 @@ fn the_agents_withdraw_leaves_agent_screens_card() {
     assert!(left_ask(&d), "the card stays");
 }
 
-/// GH#352 reviews 2 and 3: Keep keeps the Takeover and withdraws every
+/// Keep keeps the Takeover and withdraws every
 /// signal; no signal, ask or resume comes until fresh input.
 #[test]
 fn keep_withdraws_every_signal_and_ask_until_fresh_input() {
@@ -312,7 +312,7 @@ fn keep_withdraws_every_signal_and_ask_until_fresh_input() {
     );
 }
 
-/// GH#352 review 3: a signal inside the guard isn't marked heard; the
+/// A signal inside the guard isn't marked heard; the
 /// wait hears it once the guard passes, once per signal.
 #[test]
 fn each_signal_wakes_one_wait_past_the_guard() {
@@ -339,7 +339,7 @@ fn each_signal_wakes_one_wait_past_the_guard() {
     );
 }
 
-/// GH#352 review 3, finding 3: the wait keeps its waiter while it
+/// The wait keeps its waiter while it
 /// looks, so an answer given during the look is its answer; a signal
 /// is heard only if it stands after the look, and a dropped look
 /// leaves it for the next wait.
@@ -351,10 +351,21 @@ fn a_signal_is_heard_only_when_it_stands_after_the_look() {
     input(&mut d, t);
     d.note_viewer_left(7, t, Departure::Collapsed);
     let hearing = Hearing::new(t, Some(60.0), true);
-    let Step::Look(found) = d.wait_step(7, &hearing, t + secs(6)) else {
+    let Step::Look {
+        signal: found,
+        budget,
+    } = d.wait_step(7, &hearing, t + secs(6))
+    else {
         panic!("a signal to look at");
     };
-    assert_eq!(d.wait_step(7, &hearing, t + secs(7)), Step::Look(found));
+    assert_eq!(budget, LOOK_LIMIT);
+    assert_eq!(
+        d.wait_step(7, &hearing, t + secs(7)),
+        Step::Look {
+            signal: found,
+            budget: LOOK_LIMIT
+        }
+    );
     d.note_viewer_back(7, t + secs(8));
     assert_eq!(d.hear_done_signal(7, found.id, t + secs(8)), None);
     assert_eq!(
@@ -364,7 +375,7 @@ fn a_signal_is_heard_only_when_it_stands_after_the_look() {
     // Leaving again: a new signal; the user's Keep during its look
     // reaches the waiter in place, and the signal is never told.
     d.note_viewer_left(7, t + secs(9), Departure::Collapsed);
-    let Step::Look(again) = d.wait_step(7, &hearing, t + secs(9)) else {
+    let Step::Look { signal: again, .. } = d.wait_step(7, &hearing, t + secs(9)) else {
         panic!("the new signal");
     };
     assert_ne!(again.id, found.id);
@@ -403,7 +414,7 @@ fn resume_needs_the_heard_signal_and_no_recent_input() {
     );
 }
 
-/// Review of #591: motion, a scroll that takes over, then motion, each
+/// Motion, a scroll that takes over, then motion, each
 /// waiting for admission: the queue keeps the last motion's time, and
 /// the guard runs from it.
 #[test]
@@ -444,7 +455,7 @@ fn queued_input_keeps_its_latest_time() {
     );
 }
 
-/// Review 2 of #591: a press still waiting when the Viewer leaves is
+/// A press still waiting when the Viewer leaves is
 /// admitted first, as the Shell does, so the departure releases it and
 /// the guard runs from the departure, not from the press.
 #[test]
@@ -465,7 +476,7 @@ fn a_press_waiting_at_departure_holds_until_the_departure() {
     assert!(d.agent_resume(7, heard.id, gone + RESUME_GUARD).is_ok());
 }
 
-/// Rule 3 of the new design: while the ask is up, the agent may still
+/// While the ask is up, the agent may still
 /// resume on the signal it heard; that ends the Takeover as the
 /// hand-back does, and the ask with it. First of the two wins.
 #[test]
@@ -501,7 +512,7 @@ fn the_agents_resume_ends_the_takeover_and_the_ask() {
     );
 }
 
-/// GH#352 review 3, finding 1: a signal withdrawn just before the
+/// A signal withdrawn just before the
 /// deadline leaves the wait what is left of its time, not a second.
 #[test]
 fn a_withdrawal_just_before_the_deadline_never_waits_past_it() {
@@ -512,15 +523,30 @@ fn a_withdrawal_just_before_the_deadline_never_waits_past_it() {
     input(&mut d, t);
     d.note_viewer_left(7, t, Departure::Collapsed);
     let hearing = Hearing::new(t, Some(10.0), true);
-    let Step::Look(found) = d.wait_step(7, &hearing, t + ms(9_700)) else {
+    let Step::Look {
+        signal: found,
+        budget,
+    } = d.wait_step(7, &hearing, t + ms(9_700))
+    else {
         panic!("a signal to look at");
     };
+    assert_eq!(budget, ms(300));
     d.note_viewer_back(7, t + ms(9_800));
     assert_eq!(d.hear_done_signal(7, found.id, t + ms(9_900)), None);
     assert_eq!(
         d.wait_step(7, &hearing, t + ms(9_900)),
         Step::Sleep(ms(100))
     );
+    // At exact expiry or after, a standing signal yields TimedOut rather than a fresh Look.
+    d.note_viewer_left(7, t + ms(9_950), Departure::Collapsed);
+    assert_eq!(
+        d.wait_step(7, &hearing, t + ms(9_950)),
+        Step::Look {
+            signal: d.done_signal(7, t + ms(9_950)).unwrap(),
+            budget: ms(50),
+        }
+    );
+    assert_eq!(d.wait_step(7, &hearing, t + ms(10_000)), Step::TimedOut);
     assert_eq!(d.wait_step(7, &hearing, t + ms(10_300)), Step::TimedOut);
 }
 
@@ -547,8 +573,13 @@ fn a_wait_has_one_deadline_and_old_servers_never_look() {
     );
     assert!(matches!(
         step(&d, Some(60.0), true, t + secs(10)),
-        Step::Look(_)
+        Step::Look { budget, .. } if budget == LOOK_LIMIT
     ));
+    // Non-finite asked timeout falls back cleanly to WAIT_SECONDS.
+    assert_eq!(
+        Hearing::new(t, Some(f64::NAN), false).remaining(t),
+        Duration::from_secs_f64(WAIT_SECONDS)
+    );
 }
 
 #[test]
@@ -576,14 +607,6 @@ fn a_new_takeover_starts_a_new_watch_with_new_ids() {
     assert_ne!(new.id, old.id, "an id from an old Takeover never matches");
 }
 
-#[test]
-fn signal_tags_round_trip() {
-    for s in [Signal::ViewerClosed, Signal::ViewerSwitched, Signal::Idle] {
-        assert_eq!(Signal::parse(s.tag()), Some(s));
-    }
-    assert_eq!(Signal::parse("nope"), None);
-}
-
 fn notice(display: DisplayId, reason: &str) -> Notice {
     Notice {
         display,
@@ -592,7 +615,7 @@ fn notice(display: DisplayId, reason: &str) -> Notice {
     }
 }
 
-/// GH#352 review 4: a second display's notice waits behind the first,
+/// A second display's notice waits behind the first,
 /// which keeps its whole time.
 #[test]
 fn notices_queue_per_display_and_each_shows_its_whole_time() {

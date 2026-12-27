@@ -45,6 +45,10 @@ enum Command {
 }
 
 fn main() -> anyhow::Result<()> {
+    agent_screen_mcp::diagnostics::set_revision(
+        agent_screen_revision::REVISION,
+        agent_screen_revision::DIRTY,
+    );
     let cli = Cli::parse();
 
     match cli.command {
@@ -87,7 +91,19 @@ fn run_daemon(headless: bool, open_viewer: bool, smoke_exit_ms: Option<u64>) -> 
     init_logging();
     // Acquire exclusive instance lock BEFORE starting Web Preview or recovering
     // surviving compositors so a duplicate daemon cannot disturb live displays.
-    let _instance_lock = state::acquire_instance_lock()?;
+    let _instance_lock = match state::acquire_instance_lock() {
+        Ok(lock) => lock,
+        Err(err) if open_viewer && !headless && ui::has_host_display() => {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()?;
+            if runtime.block_on(linux::activation::present()) {
+                return Ok(());
+            }
+            return Err(err);
+        }
+        Err(err) => return Err(err),
+    };
     let runtime = tokio::runtime::Builder::new_multi_thread()
         .enable_all()
         .build()?;

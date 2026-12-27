@@ -1,10 +1,10 @@
 # Agent Screen: full reference
 
-> Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. This file describes release 0.1.59 (2026-12-19). The repository README is the source of truth: https://github.com/Fanzzzd/agent-screen/blob/main/README.md
+> Give every AI agent its own screen. Agents run your real apps on separate virtual displays while you keep using your desktop. Watch from the side, or click straight in to take over. This file describes release 0.1.63 (2026-12-23). The repository README is the source of truth: https://github.com/Fanzzzd/agent-screen/blob/main/README.md
 
 ## Facts
 
-- Platform: macOS 15 (Sequoia) or later today (Developer ID signed and notarized by Apple). Linux (private headless compositor per agent: https://github.com/Fanzzzd/agent-screen/blob/main/docs/feasibility/linux.md) is next on the roadmap; Windows (IddCx + UI Automation: https://github.com/Fanzzzd/agent-screen/blob/main/docs/feasibility/windows.md) is being explored.
+- Platform: macOS 15 (Sequoia) or later today (Developer ID signed and notarized by Apple). Linux (Beta, private headless compositor per agent: https://github.com/Fanzzzd/agent-screen/blob/main/docs/linux.md) is available; Windows (IddCx + UI Automation: https://github.com/Fanzzzd/agent-screen/blob/main/docs/feasibility/windows.md) is being explored.
 - Cost: Free ($0, MIT open source, no paid tier).
 - License: MIT. Source: https://github.com/Fanzzzd/agent-screen
 - Agent Skill file: https://agentscreen.app/SKILL.md
@@ -179,7 +179,7 @@ An agent calls `use_display` with `phone` ("any", a phone id, part of its name, 
 
 ## Privacy
 
-- No telemetry. Network use: Sparkle update checks to GitHub at launch and every 4 hours. Bug reports leave the Mac only when the user opens one on GitHub.
+- No telemetry. Network use: Sparkle update checks to GitHub at launch and every 4 hours; when mounting a Developer Disk Image for a USB iPhone or iPad (iOS/iPadOS 27 or later), downloading a pinned SHA-384-verified image (about 18 MB) from GitHub (raw.githubusercontent.com) or jsDelivr (cdn.jsdelivr.net) unless it is cached locally or provided by a compatible local Xcode image (build 27B52 or later); and on each mount regardless of image source, sending the device's chip identifiers (including its unique ECID) and a one-time nonce to Apple's signing service (gs.apple.com) to personalize the image for that device. Bug reports leave the Mac only when the user opens one on GitHub.
 - Agents reach the app through a socket only the user's account can open. A session sees and drives only its own displays.
 - The website agentscreen.app is separate from the app: it uses cookie-free PostHog analytics hosted in the EU, proxied through agentscreen.app/ingest, to count page visits, guide traffic, and install link clicks (no cookies, no local storage, no session recordings; turned off under Do Not Track or Global Privacy Control). It also loads Cloudflare Web Analytics from static.cloudflareinsights.com for cookie-free aggregate pageviews (not EU-only; does not check DNT or GPC).
 

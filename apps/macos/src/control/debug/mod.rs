@@ -196,6 +196,8 @@ pub(super) async fn handle(
             Ok(json!({ "moved": moved }))
         }
         "debugViewer" => debug_viewer(core, cx),
+        "debugViewerPick" => inspection::debug_viewer_pick(p, cx),
+        "debugViewerResize" => inspection::debug_viewer_resize(p, cx),
         "debugStreams" => {
             // Each display's capture stream: running, showing another
             // screen, frames delivered, restarts.
@@ -286,13 +288,13 @@ async fn space_methods(
             Ok(json!({ "on": on }))
         }
         // Test hook: how long a call waits for an action the user's front
-        // app blocks before it answers input_pending; 0 restores 30 s.
+        // app blocks before it answers input_pending; 0 restores 30 s. The waiting line shows
+        // halfway through it, as it does without the hook.
         "debugFrontWait" => {
             let ms = cast::ms(p.int("ms").unwrap_or(0));
             super::front_queue::set_wait_for_tests(ms);
-            // The waiting line shows as soon as the call answers.
             core.update(cx, |c, cx| {
-                c.input_queue.set_line_ms_for_tests(ms);
+                c.input_queue.set_line_ms_for_tests(ms.div_ceil(2));
                 cx.notify();
             });
             Ok(json!({ "ms": ms }))
@@ -303,6 +305,13 @@ async fn space_methods(
         "debugPressDelay" => {
             let ms = cast::ms(p.int("ms").unwrap_or(0).clamp(0, 5000));
             crate::mac::input::set_press_delay_for_tests(ms);
+            Ok(json!({ "ms": ms }))
+        }
+        // Test hook: how long the next real click on a menu item waits,
+        // once its app is in front, for the script to open a menu.
+        "debugMenuWait" => {
+            let ms = cast::ms(p.int("ms").unwrap_or(0).clamp(0, 5000));
+            crate::mac::real_input::set_menu_wait_for_tests(ms);
             Ok(json!({ "ms": ms }))
         }
         "debugActivationHold" => Ok(crate::mac::activation_hold::stats()),
@@ -395,7 +404,7 @@ async fn window_methods(
                 return Some(Err(ControlError::failed("no UI")));
             };
             let agent = match shell
-                .read_with(cx, |shell, _| shell.last_agent_ready())
+                .read_with(cx, |shell, _| shell.agents_ready())
                 .map_err(|e| ControlError::failed(e.to_string()))
             {
                 Ok(agent) => agent,
@@ -433,10 +442,10 @@ async fn window_methods(
         // The e2e instance only: the Transit Display's setting, `on` to set
         // it as Settings' row does, and what waits there (ADR 0031).
         "debugTransit" => debug_transit(core, p, cx).await,
-        // Test hooks for updates: check the feed now without a window, and
-        // what is waiting to be installed.
+        // Test hooks for updates: check the feed now without a window, also
+        // while an update waits, and what is waiting to be installed.
         "debugCheckForUpdates" => {
-            crate::mac::update::check_in_background();
+            crate::mac::update::debug_check();
             Ok(json!({ "available": crate::mac::update::available() }))
         }
         // Test hook: a made-up update of `version` is downloaded, as
@@ -451,11 +460,15 @@ async fn window_methods(
             let card = crate::ui::shell::current()
                 .and_then(|shell| shell.read_with(cx, |shell, _| shell.debug_update()).ok())
                 .unwrap_or(Value::Null);
+            let (phase, target) = crate::mac::update::debug_refresh();
             Ok(json!({
                 "available": crate::mac::update::available(),
+                // Moving on to a newer version, and the one it last went for.
+                "phase": phase,
+                "target": target,
                 "pending": crate::mac::update::pending(),
-                // What Install and Relaunch in Sparkle's window reads.
-                "agentDisplays": crate::mac::update::agents_using(),
+                // What Sparkle's delegate reads before a relaunch.
+                "agentsLose": crate::mac::update::agents_lose().len(),
                 "installs": crate::mac::update::debug_installs(),
                 "card": card,
                 // Settings' channel and the feed Sparkle's next check reads.
@@ -544,7 +557,7 @@ async fn app_methods(
                 cx.background_executor()
                     .timer(Duration::from_millis(100))
                     .await;
-                cx.update(|cx| cx.quit());
+                crate::mac::native::quit();
             })
             .detach();
             Ok(json!({}))

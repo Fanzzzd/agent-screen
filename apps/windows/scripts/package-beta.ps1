@@ -41,10 +41,15 @@ try {
         throw "Built binary not found at $exePath."
     }
 
-    $distRoot = Join-Path $repoRoot $OutputDir
+    $distRoot = if ([System.IO.Path]::IsPathRooted($OutputDir)) {
+        $OutputDir
+    } else {
+        Join-Path $repoRoot $OutputDir
+    }
     New-Item -ItemType Directory -Path $distRoot -Force | Out-Null
 
-    $bundleName = "agent-screen-windows-$version-x86_64"
+    $arch = if ($env:PROCESSOR_ARCHITECTURE -eq "ARM64") { "arm64" } else { "x86_64" }
+    $bundleName = "agent-screen-windows-$version-$arch"
     $stageDir = Join-Path $distRoot $bundleName
     if (Test-Path -LiteralPath $stageDir) {
         Remove-Item -LiteralPath $stageDir -Recurse -Force
@@ -52,6 +57,7 @@ try {
     New-Item -ItemType Directory -Path (Join-Path $stageDir "scripts") -Force | Out-Null
 
     Copy-Item -LiteralPath $exePath -Destination (Join-Path $stageDir "agent-screen-windows.exe")
+    Copy-Item -LiteralPath "apps/windows/scripts/install-shortcut.ps1" -Destination (Join-Path $stageDir "scripts/install-shortcut.ps1")
     Copy-Item -LiteralPath "apps/windows/scripts/install-sudovda.ps1" -Destination (Join-Path $stageDir "scripts/install-sudovda.ps1")
     Copy-Item -LiteralPath "apps/windows/scripts/uninstall-sudovda.ps1" -Destination (Join-Path $stageDir "scripts/uninstall-sudovda.ps1")
     Copy-Item -LiteralPath "docs/windows-beta.md" -Destination (Join-Path $stageDir "WINDOWS_BETA.md")

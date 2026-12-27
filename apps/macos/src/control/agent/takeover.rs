@@ -1,8 +1,8 @@
 //! Coordinates Help Requests, Takeovers, and agent reports.
 
-use super::Args;
-use super::access::{LOOK_LIMIT, chat_control, look_at, resume_control};
+use super::access::{chat_control, look_at, resume_control};
 use super::displays::lifetime::display;
+use super::{Args, waits};
 use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::model::{ControlAsk, EndReason, Wait};
@@ -114,7 +114,7 @@ pub(super) async fn reset_permissions(
                     .timer(std::time::Duration::from_millis(100))
                     .await;
                 match crate::mac::permissions::spawn_reset_and_clear(&script) {
-                    Ok(()) => cx.update(|cx| cx.quit()),
+                    Ok(()) => crate::mac::native::quit(),
                     Err(error) => tracing::warn!("reset permissions: {error}"),
                 }
             })
@@ -179,17 +179,14 @@ pub(super) fn answer_help(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let id = display(core, p, true, cx)?;
-    let words = super::wire::answer_help_params(p)?;
+    let _words = super::wire::answer_help_params(p)?;
     core.update(cx, |c, cx| {
         c.answer(id, Kind::Help, None, Answer::Continue, cx)
             .map_err(|why| ControlError::failed(why.message()))?;
         // The agent relayed it: its next wait needn't hear it.
         c.displays.forget_unheard(id);
         tracing::info!("display {id}: Help Request answered in the conversation");
-        crate::mac::recording::note(
-            id,
-            json!({ "action": "helpAnswered", "by": "chat", "instruction": words }),
-        );
+        crate::mac::recording::note(id, json!({ "action": "helpAnswered", "by": "chat" }));
         Ok::<_, ControlError>(())
     })?;
     Ok(json!({ "answered": true }))
@@ -246,14 +243,17 @@ pub(super) fn withdraw_control_request(
 
 pub(super) async fn wait_for_control(
     core: &Entity<Core>,
+    connection: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let id = display(core, p, false, cx)?;
     let super::wire::WaitForControlParams {
         timeout_seconds,
         done_signals,
+        wait_id,
     } = super::wire::wait_for_control_params(p);
+    let mut cancel = waits::begin(connection, wait_id)?;
+    let id = display(core, p, false, cx)?;
     // The MCP server tells the agent when the user may be done
     // with a Takeover (ADR 0027). One built earlier doesn't know
     // that answer, and hears only the hand-back.
@@ -287,20 +287,28 @@ pub(super) async fn wait_for_control(
                         let sleep = FutureExt::fuse(cx.background_executor().timer(span));
                         futures::pin_mut!(sleep);
                         futures::select_biased! {
+                            () = cancel => return Err(waits::cancelled()),
                             woken = rx => break answered(woken),
                             () = sleep => {}
                         }
                     }
-                    Step::Look(found) => {
-                        let look = FutureExt::fuse(look_at(core, id, cx));
-                        let limit = FutureExt::fuse(cx.background_executor().timer(LOOK_LIMIT));
-                        futures::pin_mut!(look, limit);
-                        // A look that fails or takes too long
-                        // still leaves the news.
-                        let shot = futures::select_biased! {
-                            woken = rx => break answered(woken),
-                            shot = look => shot,
-                            () = limit => None,
+                    Step::Look {
+                        signal: found,
+                        budget,
+                    } => {
+                        let bg = cx.background_executor().clone();
+                        let shot = match bounded_look(
+                            budget,
+                            &mut cancel,
+                            &mut rx,
+                            || look_at(core, id, cx),
+                            |span| bg.timer(span),
+                        )
+                        .await
+                        {
+                            LookOutcome::Cancelled => return Err(waits::cancelled()),
+                            LookOutcome::Woken(woken) => break answered(woken),
+                            LookOutcome::Shot(shot) => shot,
                         };
                         // Told only if it still stands: the user
                         // may have come back meanwhile.
@@ -327,6 +335,54 @@ pub(super) async fn wait_for_control(
             }
         }
     };
+    Ok(format_wait_reply(core, id, &woken, done, cx))
+}
+
+enum LookOutcome<W> {
+    Cancelled,
+    Woken(W),
+    Shot(Option<Value>),
+}
+
+async fn bounded_look<C, R, L, T, W>(
+    budget: std::time::Duration,
+    mut cancel: &mut C,
+    mut rx: &mut R,
+    make_look: impl FnOnce() -> L,
+    make_timer: impl FnOnce(std::time::Duration) -> T,
+) -> LookOutcome<W>
+where
+    C: futures::future::FusedFuture + Unpin,
+    R: futures::future::FusedFuture<Output = W> + Unpin,
+    L: Future<Output = Option<Value>>,
+    T: Future<Output = ()>,
+{
+    if budget.is_zero() {
+        return futures::select_biased! {
+            _ = cancel => LookOutcome::Cancelled,
+            woken = rx => LookOutcome::Woken(woken),
+            default => LookOutcome::Shot(None),
+        };
+    }
+    let look = FutureExt::fuse(make_look());
+    let limit = FutureExt::fuse(make_timer(budget));
+    futures::pin_mut!(look, limit);
+    // A look that fails or takes too long still leaves the news.
+    futures::select_biased! {
+        _ = cancel => LookOutcome::Cancelled,
+        woken = rx => LookOutcome::Woken(woken),
+        shot = look => LookOutcome::Shot(shot),
+        () = limit => LookOutcome::Shot(None),
+    }
+}
+
+fn format_wait_reply(
+    core: &Entity<Core>,
+    id: crate::model::DisplayId,
+    woken: &Woken,
+    done: Option<(agent_screen_model::takeover_end::Current, Option<Value>)>,
+    cx: &AsyncApp,
+) -> Value {
     // Ended because the user closed it: the agent should stop.
     let ended = (woken.resolution == Resolution::Ended)
         .then(|| core.read_with(cx, |c, _| c.displays.ended_reason(id)))
@@ -375,5 +431,80 @@ pub(super) async fn wait_for_control(
             out["screenshot"] = shot;
         }
     }
-    Ok(out)
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn bounded_look_uses_exact_remaining_budget_and_skips_zero_budget() {
+        use futures::channel::oneshot;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use std::time::Duration;
+
+        let pend_look = || futures::future::pending::<Option<Value>>();
+        let pend_timer = |_| futures::future::pending::<()>();
+        let (look_ran, timer_ran) = (AtomicBool::new(false), AtomicBool::new(false));
+        let (_c_tx, c_rx) = oneshot::channel::<()>();
+        let (_w_tx, w_rx) = oneshot::channel::<()>();
+        let (mut c_rx, mut w_rx) = (c_rx.fuse(), w_rx.fuse());
+        let out = futures::executor::block_on(bounded_look(
+            Duration::ZERO,
+            &mut c_rx,
+            &mut w_rx,
+            || {
+                look_ran.store(true, Ordering::SeqCst);
+                async { Some(json!({ "data": "img" })) }
+            },
+            |_| {
+                timer_ran.store(true, Ordering::SeqCst);
+                async {}
+            },
+        ));
+        assert!(
+            matches!(out, LookOutcome::Shot(None))
+                && !look_ran.load(Ordering::SeqCst)
+                && !timer_ran.load(Ordering::SeqCst)
+        );
+
+        let seen = std::cell::Cell::new(None);
+        let out = futures::executor::block_on(bounded_look(
+            Duration::from_millis(125),
+            &mut c_rx,
+            &mut w_rx,
+            pend_look,
+            |span| {
+                seen.set(Some(span));
+                async {}
+            },
+        ));
+        assert!(matches!(out, LookOutcome::Shot(None)));
+        assert_eq!(seen.get(), Some(Duration::from_millis(125)));
+
+        let (c_tx, c_rx) = oneshot::channel::<()>();
+        let (w_tx, w_rx) = oneshot::channel::<u32>();
+        let (mut c_rx, mut w_rx) = (c_rx.fuse(), w_rx.fuse());
+        w_tx.send(7).unwrap();
+        let woken = futures::executor::block_on(bounded_look(
+            Duration::from_secs(1),
+            &mut c_rx,
+            &mut w_rx,
+            pend_look,
+            pend_timer,
+        ));
+        assert!(matches!(woken, LookOutcome::Woken(Ok(7))));
+        c_tx.send(()).unwrap();
+        let (_w2_tx, w2_rx) = oneshot::channel::<u32>();
+        let mut w2_rx = w2_rx.fuse();
+        let cancelled = futures::executor::block_on(bounded_look(
+            Duration::ZERO,
+            &mut c_rx,
+            &mut w2_rx,
+            pend_look,
+            pend_timer,
+        ));
+        assert!(matches!(cancelled, LookOutcome::Cancelled));
+    }
 }

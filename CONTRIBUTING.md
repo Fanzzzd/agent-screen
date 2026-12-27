@@ -78,7 +78,7 @@ The pull request template asks what changed and why, how you checked it, and whe
 
 ### Before and after
 
-A pull request that changes `apps/macos/src/ui` or `apps/macos/assets` shows the change. Fill in the template's table with a row per surface you changed:
+A pull request that changes `apps/{macos,linux,windows}/{src/ui,assets}`, `apps/macos/resources/{AppIcon.icon/**,AppIcon.icns,Assets.car}`, or `crates/ui/{src,assets}` shows the change. Fill in the template's table with a row per surface you changed:
 
 ```markdown
 | Surface | Before | After |
@@ -92,6 +92,10 @@ A pull request that changes `apps/macos/src/ui` or `apps/macos/assets` shows the
 - When the UI code changed but nothing on screen did, replace the table with a line that says why, at least 10 characters: `Visual-exempt: moves the Viewer's hit testing into a helper, no pixels change`.
 
 The PR evidence workflow checks the description. Screenshots count only when GitHub hosts them, and Before and After must be different images. A table or line inside an HTML comment or a code block doesn't count. Editing the description runs the check again.
+
+### Growth
+
+A pull request that adds over 1,000 net source lines, tests included, says why on a line of its description, at least 40 characters: `Growth: <which existing path you considered, and why it can't carry this>`. Extending a path or replacing it in the same pull request keeps the count down. `.github/scripts/check-pr-growth.sh` checks it.
 
 ## Changesets
 
@@ -107,7 +111,7 @@ place_window now waits until the window has stayed on the display, so the next s
 
 `default` is knope's package name and takes `patch`, `minor` or `major`. Write the file by hand, or run `knope document-change`, which asks for the same. [knope](https://knope.tech) builds the version and `CHANGELOG.md` from changesets only and reads no commit messages.
 
-Tests, refactors and docs need none. When a pull request changes the shipped sources (`src/` or `resources/` of `apps/macos`, `crates/mcp`, `crates/model` or `crates/store`) and users won't notice, check `- [x] Not needed` in the description. CI fails a pull request that has neither, and checks every changeset's front matter. Release steps are in docs/DEVELOPMENT.md, Release.
+Tests, refactors and docs need none. When a pull request changes the shipped sources (`src/`, `resources/`, `assets/` or `native/` of `apps/{macos,linux,windows}` or `crates/{mcp,model,store,ui,colorsync}`) and users won't notice, check `- [x] Not needed` in the description. CI fails a pull request that has neither, and checks every changeset's front matter. Release steps are in docs/DEVELOPMENT.md, Release.
 
 ## Review and merge
 

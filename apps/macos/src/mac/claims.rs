@@ -1,58 +1,71 @@
-//! The claim file: tells AeroSpace which displays Agent Screen made and which
-//! windows on them are the agents', so it leaves them alone (the fork's
-//! AGENT-SCREEN.md, Claims). A window is claimed before it moves onto a display
-//! and released once it is off every claimed display, so AeroSpace never lays
-//! it out between. A window that doesn't make it off keeps its claim:
-//! AeroSpace leaves an unclaimed window its app keeps on an Agent Display
-//! where it is, out of the user's sight. Without the file, AeroSpace guesses
-//! from where windows are.
+//! Displays and windows Agent Screen delegates to window managers that leave
+//! their agent-owned resources alone. Providers own their transports. A
+//! window is claimed before it moves onto a display and keeps its claim until
+//! it is off every claimed display.
 
 use agent_screen_model::claims::{
-    AfterLeaving, Claims, MoveClaim, MoveFor, Publication, WorkspaceReturn, after_leaving,
-    move_claim,
+    AfterLeaving, AfterRelease, Claims, MoveClaim, MoveFor, Publication, WorkspaceReturn,
+    after_leaving, move_claim,
 };
 use agent_screen_model::stranding::{Held, Sighting, stranded};
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
-static CLAIMS: Mutex<Publication> = Mutex::new(Publication::new());
+pub(crate) mod gate;
+pub(crate) mod providers;
+pub(crate) use providers::{DisplayClaims, OwnerReservationError, WindowOwnerClaims};
 
-fn path() -> std::path::PathBuf {
-    dirs::data_dir()
-        .unwrap_or_default()
-        .join("AeroSpace/claims")
-        .join(format!("{}.json", std::process::id()))
-}
+static CLAIMS: Mutex<Publication> = Mutex::new(Publication::new());
 
 /// Preserve the desired state and retry while its file snapshot is dirty.
 /// Production callers stay best-effort: publication failures only log.
 fn change(apply: impl FnOnce(&mut Claims) -> bool) {
     let mut claims = CLAIMS.lock();
     if let Err(error) = claims.publish(false, apply, write) {
-        tracing::warn!("claims: could not write {}: {error}", path().display());
+        tracing::warn!("claims: could not publish: {error}");
     }
 }
 
 fn write(claims: &Claims) -> std::io::Result<()> {
-    if cfg!(debug_assertions) && std::env::var("AGENTSCREEN_NO_CLAIMS").as_deref() == Ok("1") {
-        return Ok(());
-    }
-    write_at(claims, &path())
+    providers::publish(claims).map_err(std::io::Error::other)
 }
 
-fn write_at(claims: &Claims, path: &std::path::Path) -> std::io::Result<()> {
-    if claims.is_empty() {
-        return match fs_err::remove_file(path) {
-            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
-            result => result,
-        };
+/// The claims, handed to `holder` for the app's next run.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Handed {
+    /// Each claimed window with its display.
+    windows: Vec<(u32, u32)>,
+    providers: Vec<Vec<String>>,
+}
+
+/// Claim everything as `holder` too, so no window manager takes the windows
+/// while the app restarts.
+pub(crate) fn hand_over(holder: u32) -> Handed {
+    let claims = CLAIMS.lock();
+    Handed {
+        windows: claims.desired().windows().collect(),
+        providers: providers::hand_over(claims.desired(), holder),
     }
-    if let Some(parent) = path.parent() {
-        fs_err::create_dir_all(parent)?;
-    }
-    let temporary = path.with_extension("json.tmp");
-    fs_err::write(&temporary, claims.to_json())?;
-    fs_err::rename(&temporary, path)
+}
+
+/// Claim what the last run had claimed on `displays`, in one change, and
+/// remove what it handed over.
+pub(crate) fn take_back(handed: &Handed, displays: &[u32]) {
+    change(|c| {
+        for &display in displays {
+            c.add_display(display);
+        }
+        for &(window, display) in &handed.windows {
+            c.claim(window, display);
+        }
+        true
+    });
+    providers::take_back(&handed.providers);
+}
+
+/// Nothing takes over what `hand_over` gave after all.
+pub(crate) fn drop_handed(handed: &Handed) {
+    providers::take_back(&handed.providers);
 }
 
 pub(crate) fn add_display(display: u32) {
@@ -61,6 +74,31 @@ pub(crate) fn add_display(display: u32) {
 
 pub(crate) fn remove_display(display: u32) {
     change(|c| c.remove_display(display));
+}
+
+/// Read the desired ownership under its lock. A provider that republishes it
+/// keeps this lock through publication, the same order as [`change`], so a
+/// watcher cannot publish an older snapshot after a newer change.
+pub(crate) fn with_desired<T>(read: impl FnOnce(&Claims) -> T) -> T {
+    read(CLAIMS.lock().desired())
+}
+
+pub(crate) fn reserve_display(name: &str, serial: u32) -> Result<DisplayClaims, String> {
+    providers::reserve_display(name, serial)
+}
+
+pub(crate) fn confirm_display(
+    reservations: &mut DisplayClaims,
+    display: u32,
+) -> Result<(), String> {
+    add_display(display);
+    reservations.confirm(display)
+}
+
+pub(crate) fn reserve_window_owner(
+    owner_pid: i32,
+) -> Result<WindowOwnerClaims, OwnerReservationError> {
+    providers::reserve_window_owner(owner_pid)
 }
 
 fn online() -> Vec<(u32, crate::model::Rect)> {
@@ -73,16 +111,45 @@ fn online() -> Vec<(u32, crate::model::Rect)> {
 thread_local! {
     /// Set while this thread returns a window to the user (`returning`).
     static RETURNING: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+    /// Optional overall deadline capping provider confirmation waits on this thread.
+    static CONFIRM_DEADLINE: std::cell::Cell<Option<Instant>> = const { std::cell::Cell::new(None) };
 }
 
-/// While the guard lives, the moves this thread makes return windows to
-/// the user: none claims, and one onto a claimed display is refused
-/// (`move_claim`).
+/// Whether any active claim provider requires window acknowledgement before a move.
+pub(crate) fn requires_confirmation() -> bool {
+    providers::requires_confirmation()
+}
+
+/// Active per-thread deadline cap for provider acknowledgement waits, if any.
+pub(crate) fn confirm_deadline() -> Option<Instant> {
+    CONFIRM_DEADLINE.get()
+}
+
+/// Cap provider acknowledgement waits on this thread at `deadline` (never extending
+/// an existing tighter deadline). Restored when the returned guard drops.
+pub(crate) fn confirm_before(deadline: Instant) -> ConfirmDeadline {
+    let previous = CONFIRM_DEADLINE.get();
+    let effective = previous.map_or(deadline, |existing| existing.min(deadline));
+    CONFIRM_DEADLINE.set(Some(effective));
+    ConfirmDeadline(previous)
+}
+
+pub(crate) struct ConfirmDeadline(Option<Instant>);
+
+impl Drop for ConfirmDeadline {
+    fn drop(&mut self) {
+        CONFIRM_DEADLINE.set(self.0);
+    }
+}
+
 /// Whether the moves on this thread return windows to the user.
 pub(crate) fn is_returning() -> bool {
     RETURNING.get()
 }
 
+/// While the guard lives, the moves this thread makes return windows to
+/// the user: none claims, and one onto a claimed display is refused
+/// (`move_claim`).
 pub(crate) fn returning() -> Returning {
     Returning(RETURNING.replace(true))
 }
@@ -95,32 +162,70 @@ impl Drop for Returning {
     }
 }
 
+/// Result of [`moving_into_claimed`], capturing the display and live
+/// `claim_generation` atomically under the claims lock before provider
+/// confirmation waits run.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum ClaimedMove {
+    Claim { display: u32, generation: u64 },
+    Leave,
+    Refuse,
+}
+
 /// A window about to move into `bounds`. Going onto one of the claimed
 /// displays for an agent, it is claimed for it first; going there to the
 /// user, the move is refused. Going anywhere else, it keeps its claim until
 /// [`release_once_off`] sees it off.
-pub(crate) fn moving_into(window: u32, bounds: crate::model::Rect) -> MoveClaim {
+pub(crate) fn moving_into(window: u32, bounds: crate::model::Rect) -> Result<MoveClaim, String> {
+    moving_into_claimed(window, bounds).map(|outcome| match outcome {
+        ClaimedMove::Claim { .. } => MoveClaim::Claim,
+        ClaimedMove::Leave => MoveClaim::Leave,
+        ClaimedMove::Refuse => MoveClaim::Refuse,
+    })
+}
+
+/// Like [`moving_into`], returning the `(display, claim_generation)` acquired
+/// atomically under the claims lock before provider acknowledgement waits run.
+pub(crate) fn moving_into_claimed(
+    window: u32,
+    bounds: crate::model::Rect,
+) -> Result<ClaimedMove, String> {
     let online = online();
     let purpose = if RETURNING.get() {
         MoveFor::User
     } else {
         MoveFor::Agent
     };
-    let mut decision = MoveClaim::Leave;
+    let mut outcome = ClaimedMove::Leave;
     change(|c| {
         // A return refuses any frame whose middle is on a claimed display,
         // a window smaller than the display included (`Claims::claimed_at`).
         let onto = c.display_at(bounds, &online).is_some()
             || (purpose == MoveFor::User && c.claimed_at(bounds.mid(), &online));
-        decision = move_claim(purpose, onto);
-        decision == MoveClaim::Claim && c.moving_into(window, bounds, &online)
+        let decision = move_claim(purpose, onto);
+        let changed = decision == MoveClaim::Claim && c.moving_into(window, bounds, &online);
+        outcome = match decision {
+            MoveClaim::Claim => match c.live_claim(window) {
+                Some((display, generation)) => ClaimedMove::Claim {
+                    display,
+                    generation,
+                },
+                None => ClaimedMove::Refuse,
+            },
+            MoveClaim::Leave => ClaimedMove::Leave,
+            MoveClaim::Refuse => ClaimedMove::Refuse,
+        };
+        changed
     });
-    if decision == MoveClaim::Refuse {
+    if outcome == ClaimedMove::Refuse {
         tracing::warn!(
             "claims: window {window} goes back to the user and would land on an Agent Display; not moved"
         );
     }
-    decision
+    if matches!(outcome, ClaimedMove::Claim { .. }) {
+        providers::confirm_window(window)?;
+    }
+    Ok(outcome)
 }
 
 /// Display bounds and window frames can disagree after a layout change.
@@ -159,7 +264,7 @@ pub(crate) fn observe(held: &Held) -> Option<Observation> {
         if claims.is_dirty()
             && let Err(error) = claims.retry(write)
         {
-            tracing::warn!("claims: could not write {}: {error}", path().display());
+            tracing::warn!("claims: could not publish: {error}");
         }
         if layout.reconfiguring || super::cg::displays_changed_within(SETTLE) {
             return None;
@@ -202,7 +307,7 @@ impl Observation {
                     );
                 }
             }
-            Err(error) => tracing::warn!("claims: could not write {}: {error}", path().display()),
+            Err(error) => tracing::warn!("claims: could not publish: {error}"),
         }
     }
 }
@@ -211,6 +316,28 @@ impl Observation {
 pub(crate) fn display_of(window: u32) -> Option<u32> {
     let claims = CLAIMS.lock();
     claims.desired().display_of(window)
+}
+
+/// The display with a live (non-released) claim on `window`, and its claim
+/// generation. None when unclaimed or held only `UntilMoveEnds`.
+pub(crate) fn live_claim(window: u32) -> Option<(u32, u64)> {
+    let claims = CLAIMS.lock();
+    claims.desired().live_claim(window)
+}
+
+/// Keep a main-thread ownership commit atomic with respect to moves and
+/// claim changes. A pending file write or an unpublished change refuses it.
+pub(crate) fn with_settled<R>(
+    display: u32,
+    targets: &[crate::model::WindowTarget],
+    commit: impl FnOnce(Vec<u64>) -> R,
+) -> Option<R> {
+    let claims = CLAIMS.try_lock()?;
+    if claims.is_dirty() {
+        return None;
+    }
+    let generations = claims.desired().settled_on(display, targets)?;
+    Some(commit(generations))
 }
 
 /// Whether a window that was to leave the claimed displays is off all of
@@ -247,6 +374,44 @@ pub(crate) fn is_off_or_filed(window: u32, moved: bool, mut filed: impl FnMut() 
     }
 }
 
+/// Check both sides of publication, outside the lock. An app can show
+/// its window again without changing the generation of our claim.
+pub(crate) fn release_if_closed(
+    display: u32,
+    window: u32,
+    closed: impl FnOnce() -> bool,
+    after_release: impl FnOnce() -> AfterRelease,
+) -> Option<bool> {
+    let observed = with_desired(|c| c.generation_of(window));
+    if !closed() {
+        return None;
+    }
+    let mut released = false;
+    change(|c| {
+        released = c.closed_before_return(display, window, observed);
+        released && observed.is_some()
+    });
+    if !released {
+        return Some(false);
+    }
+    let after = after_release();
+    let generation = {
+        let mut claims = CLAIMS.lock();
+        match claims.reconcile_return(display, window, after, write) {
+            Err(error) => {
+                tracing::warn!("claims: could not reconcile window {window}: {error}");
+                return Some(false);
+            }
+            Ok(Some(done)) => return Some(done),
+            Ok(None) => claims.published().generation_of(window),
+        }
+    };
+    let ready = generation.is_some()
+        && window_confirmed(window)
+        && with_desired(|c| c.generation_of(window) == generation);
+    (!ready).then_some(false)
+}
+
 /// After a move meant to take a window off the claimed displays: release it
 /// once it is off all of them, and say whether it is. A failed move, or a
 /// window still on one, keeps its claim. Blocking.
@@ -268,31 +433,42 @@ pub(crate) fn release_once_off(window: u32, moved: bool) -> bool {
     returned
 }
 
-/// A window that stays where it is on one of the claimed displays.
-pub(crate) fn claim(window: u32, display: u32) {
-    change(|c| c.claim(window, display));
-}
-
 /// Claim a window that stays on a claimed display, and say whether the
 /// claim file now names it there. False when the display isn't claimed or
 /// the file couldn't be written.
 pub(crate) fn claim_confirmed(window: u32, display: u32) -> bool {
-    let mut claims = CLAIMS.lock();
-    if let Err(error) = claims.publish(false, |c| c.claim(window, display), write) {
-        tracing::warn!("claims: could not write {}: {error}", path().display());
+    let confirmed = {
+        let mut claims = CLAIMS.lock();
+        if let Err(error) = claims.publish(false, |c| c.claim(window, display), write) {
+            tracing::warn!("claims: could not publish: {error}");
+            return false;
+        }
+        claims.published().display_of(window) == Some(display)
+    };
+    if !confirmed {
         return false;
     }
-    claims.published().display_of(window) == Some(display)
+    window_confirmed(window)
+}
+
+fn window_confirmed(window: u32) -> bool {
+    match providers::confirm_window(window) {
+        Ok(()) => true,
+        Err(error) => {
+            tracing::warn!("claims: window {window} is not safe to move: {error}");
+            false
+        }
+    }
 }
 
 /// Check reservations and publish the withdrawal under one lock. Release
-/// the lock before asking AeroSpace to file the window.
+/// the lock before asking the window manager to file the window.
 pub(crate) fn withdraw_for_workspace(window: u32) -> WorkspaceReturn {
     CLAIMS
         .lock()
         .withdraw_for_workspace(window, write)
         .unwrap_or_else(|error| {
-            tracing::warn!("claims: could not withdraw window {window} for AeroSpace: {error}");
+            tracing::warn!("claims: could not withdraw window {window}: {error}");
             WorkspaceReturn::Defer
         })
 }
@@ -302,104 +478,36 @@ pub(crate) fn release(window: u32) {
     change(|c| c.release(window));
 }
 
-/// Write the claim file again as it is: AeroSpace refreshes when its
-/// directory changes, reading the claims first.
+/// Publish the claims again without changing their membership. File-based
+/// providers use this when a window manager must reread its directory.
 pub(crate) fn touch() {
     let mut claims = CLAIMS.lock();
     if (!claims.desired().is_empty() || claims.is_dirty())
         && let Err(error) = claims.publish(true, |_| false, write)
     {
-        tracing::warn!("claims: rewriting the claim file failed: {error}");
+        tracing::warn!("claims: republishing failed: {error}");
     }
 }
 
-/// On quit: AeroSpace lays out what is left as the user's.
+/// Withdraw every provider's claim, after a panic. The window manager treats
+/// what is left as the user's.
 pub(crate) fn delete() {
-    if let Err(error) = fs_err::remove_file(path())
-        && error.kind() != std::io::ErrorKind::NotFound
-    {
-        tracing::warn!("claims: removing the claim file failed: {error}");
-    }
+    providers::withdraw_all();
 }
 
-/// Remove the claim files of Agent Screens that died without removing
-/// their own, as after a kill or a crash. At start.
-pub(crate) fn sweep_dead() {
-    let own = path();
-    let Some(dir) = own.parent() else {
-        return;
-    };
-    let Ok(entries) = fs_err::read_dir(dir) else {
-        return;
-    };
-    let names: Vec<String> = entries
-        .flatten()
-        .filter_map(|e| e.file_name().into_string().ok())
-        .collect();
-    let stale = agent_screen_model::claims::stale_claim_files(&names, std::process::id(), |pid| {
-        agent_screen_mcp::process::identity(i64::from(pid)).map(|i| i.executable)
-    });
-    for name in stale {
-        if fs_err::remove_file(dir.join(&name)).is_ok() {
-            tracing::info!("claims: removed {name}, left by an Agent Screen that is gone");
-        }
-    }
+/// `delete`, as the app quits: no claim file comes after it, not even from
+/// a write under way on another thread. Such a write may hold `CLAIMS` or a
+/// provider's own lock for as long as the disk takes, so this takes neither,
+/// and waits at most `within` for a file being renamed into place.
+pub(crate) fn close(within: Duration) {
+    providers::close(Instant::now() + within);
 }
 
 /// Write the claims again, after a panic the app lived through removed
-/// the file: AeroSpace would lay out the agents' windows as the user's.
+/// them: the window managers would lay out the agents' windows as the user's.
 pub(crate) fn republish() {
     let mut claims = CLAIMS.lock();
     if let Err(error) = claims.publish(true, |_| false, write) {
-        tracing::warn!("claims: could not write {}: {error}", path().display());
-    }
-}
-
-#[cfg(test)]
-mod publication_tests {
-    use super::*;
-
-    #[test]
-    fn failed_display_write_recovers_on_claim_with_the_real_publisher() {
-        let root = tempfile::tempdir().unwrap();
-        let path = root.path().join("claims.json");
-        let mut state = Publication::new();
-        // A directory at the temporary-file path makes the canonical write
-        // fail without changing any user path or permission.
-        fs_err::create_dir(path.with_extension("json.tmp")).unwrap();
-        assert!(
-            state
-                .publish(false, |c| c.add_display(3), |c| write_at(c, &path))
-                .is_err()
-        );
-        assert!(state.desired().has_display(3));
-        assert!(!state.published().has_display(3));
-        assert!(!path.exists());
-        fs_err::remove_dir(path.with_extension("json.tmp")).unwrap();
-        state
-            .publish(false, |c| c.claim(7, 3), |c| write_at(c, &path))
-            .unwrap();
-        assert_eq!(
-            fs_err::read_to_string(&path).unwrap(),
-            r#"{"version":1,"displays":[3],"windows":[7]}"#
-        );
-        assert_eq!(state.desired(), state.published());
-        fs_err::create_dir(path.with_extension("json.tmp")).unwrap();
-        let published = state.published().to_json();
-        assert!(
-            state
-                .publish(false, |c| c.release(7), |c| write_at(c, &path))
-                .is_err()
-        );
-        assert_eq!(fs_err::read_to_string(&path).unwrap(), published);
-        assert_eq!(state.published().to_json(), published);
-        fs_err::remove_dir(path.with_extension("json.tmp")).unwrap();
-        state
-            .publish(false, |c| c.release(7), |c| write_at(c, &path))
-            .unwrap();
-        assert_eq!(
-            fs_err::read_to_string(&path).unwrap(),
-            state.published().to_json()
-        );
+        tracing::warn!("claims: could not republish: {error}");
     }
 }

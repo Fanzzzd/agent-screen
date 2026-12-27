@@ -2,7 +2,7 @@
 
 use super::Args;
 use super::displays::changes::settle_display;
-use super::displays::lifetime::display;
+use super::displays::lifetime::{acting_display, display};
 use super::input::popups::{add_popup_note, remember_shot};
 use super::user_display::{display_binding, display_size, live_user_display_guard};
 use super::windows::strays::add_strayed;
@@ -131,6 +131,7 @@ pub(super) async fn settle_screenshot(
         .read_with(cx, |c, _| c.displays.get(id).map(|d| (d.width, d.height)))
         .unwrap_or(DEFAULT_SIZE);
     settle_display(core, id, size, cx).await;
+    acting_display(core, p, cx)?;
     // computer's screenshot: false still hears of windows that
     // strayed or were given away, as a screenshot would. Only when
     // asked: the news is told once, and other callers read it later.
@@ -181,6 +182,7 @@ pub(super) async fn screenshot(
     let format = opts.format;
     if opts.settle {
         settle_display(core, id, size, cx).await;
+        acting_display(core, p, cx)?;
     }
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;

@@ -12,13 +12,14 @@ mod wallpaper;
 
 pub(crate) use launch::{open_new_instance, send_reopen_event};
 pub(crate) use process::{
-    ProcessWatch, arguments, is_bundle_pid_running, launched_within, parent_pid, peer_pid_version,
-    pid_version, process_path, processes_of, running_pid, running_pids,
+    ProcessWatch, all_process_ids, arguments, executable, is_bundle_pid_running, is_pid_running,
+    launched_within, parent_pid, peer_pid_version, pid_version, process_identity, process_path,
+    process_start, processes_of, running_pid, running_pids, short_name,
 };
 use wallpaper::support_folder;
 pub(crate) use wallpaper::{
     BUILT_IN_PICTURES, choose_wallpaper, custom_wallpaper, forget_screen_names, label_display,
-    screen_name, set_custom_wallpaper, wallpaper_choice,
+    made_name, screen_name, set_custom_wallpaper, wallpaper_choice,
 };
 pub(crate) use wallpaper::{
     Step, finish_label, forget_labels, forget_screen_name, relabel_display, remember_screen_name,
@@ -212,6 +213,23 @@ pub(crate) fn activate_if(pid: i32, allowed: impl FnOnce() -> bool) -> bool {
     app.activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::empty())
 }
 
+/// Ask app `pid` to come to the front, through Accessibility, so that it
+/// activates itself. Some apps, Electron ones and Dia, may take the write
+/// and stay behind. Setting WindowServer's front process instead
+/// (`input::give_front`) can leave the windows of the app that had the
+/// front above every other app's on their display, whatever is raised
+/// there. `None` when nothing was sent. Blocking: the app's turn, then up
+/// to the AX timeout.
+pub(crate) fn ask_front_if(pid: i32, allowed: impl FnOnce() -> bool) -> Option<bool> {
+    super::catch::note_ours(pid);
+    super::ax::set_attribute_if(
+        &super::ax::application(pid),
+        "AXFrontmost",
+        objc2_core_foundation::CFBoolean::new(true),
+        allowed,
+    )
+}
+
 /// The frontmost app's pid.
 pub(crate) fn frontmost_pid() -> Option<i32> {
     NSWorkspace::sharedWorkspace()
@@ -309,7 +327,7 @@ pub(crate) fn names(pid: i32) -> Vec<String> {
     names
 }
 
-/// Show a hidden app's windows, where they are now.
+/// Whether an app is hidden.
 pub(crate) fn is_hidden(pid: i32) -> bool {
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
         .is_some_and(|app| app.isHidden())
@@ -378,8 +396,33 @@ pub(crate) fn unhide_if(pid: i32, still_valid: impl Fn() -> bool) -> bool {
 
 /// An app by bundle id or name, as an .app path.
 pub(crate) fn resolve(app: &str) -> Option<PathBuf> {
+    resolve_detailed(app).ok()
+}
+
+pub(crate) fn resolve_detailed(
+    app: &str,
+) -> Result<PathBuf, agent_screen_model::launch::AppLookupError> {
     let home = std::env::var("HOME").unwrap_or_default();
-    agent_screen_model::launch::find_app(app, &home, &Mac)
+    agent_screen_model::launch::resolve_app(app, &home, &Mac)
+}
+
+fn read_installed_bundle(path: PathBuf) -> Option<agent_screen_model::launch::InstalledBundle> {
+    let plist_path = path.join("Contents/Info.plist");
+    if !plist_path.exists() {
+        return None;
+    }
+    let dict = fs_err::read(&plist_path)
+        .ok()
+        .and_then(|bytes| plist::from_bytes::<plist::Value>(&bytes).ok())
+        .and_then(plist::Value::into_dictionary);
+    let field =
+        |key: &str| -> Option<String> { dict.as_ref()?.get(key)?.as_string().map(String::from) };
+    Some(agent_screen_model::launch::InstalledBundle {
+        path,
+        bundle_id: field("CFBundleIdentifier"),
+        display_name: field("CFBundleDisplayName"),
+        bundle_name: field("CFBundleName"),
+    })
 }
 
 struct Mac;
@@ -420,6 +463,27 @@ impl agent_screen_model::launch::AppLookup for Mac {
         let path =
             NSWorkspace::sharedWorkspace().fullPathForApplication(&NSString::from_str(name))?;
         Some(PathBuf::from(path.to_string()))
+    }
+
+    fn bundles_in(&self, folder: &Path) -> Vec<agent_screen_model::launch::InstalledBundle> {
+        if !folder.is_absolute() {
+            return Vec::new();
+        }
+        let Ok(entries) = fs_err::read_dir(folder) else {
+            return Vec::new();
+        };
+        let mut bundles: Vec<_> = entries
+            .flatten()
+            .map(|entry| entry.path())
+            .filter(|path| {
+                path.file_name()
+                    .and_then(|n| n.to_str())
+                    .is_some_and(|name| has_extension(name, &["app"]))
+            })
+            .filter_map(read_installed_bundle)
+            .collect();
+        bundles.sort_by(|a, b| a.path.cmp(&b.path));
+        bundles
     }
 }
 
@@ -472,4 +536,40 @@ pub(crate) fn pids_named(name: &str) -> Vec<i32> {
         .filter(|app| app.localizedName().is_some_and(|n| n.to_string() == name))
         .map(|app| app.processIdentifier())
         .collect()
+}
+
+#[cfg(test)]
+mod lookup_smoke_tests {
+    use super::{agent_browser_profile, bundle_id_at, resolve_detailed};
+    use std::path::{Path, PathBuf};
+
+    #[test]
+    fn resolves_normalized_text_edit_and_chrome_isolated_profile() {
+        assert_eq!(
+            resolve_detailed("text edit"),
+            Ok(PathBuf::from("/System/Applications/TextEdit.app"))
+        );
+        let chrome = Path::new("/Applications/Google Chrome.app");
+        if chrome.join("Contents/Info.plist").exists() {
+            match resolve_detailed("Chrome") {
+                Ok(resolved) => {
+                    assert_eq!(resolved, chrome);
+                    assert_eq!(
+                        bundle_id_at(&resolved).as_deref(),
+                        Some("com.google.Chrome")
+                    );
+                    assert!(agent_browser_profile(&resolved).is_some());
+                }
+                Err(agent_screen_model::launch::AppLookupError::Ambiguous(candidates)) => {
+                    assert!(
+                        candidates.iter().any(|c| c.path == chrome),
+                        "ambiguous Chrome candidates must include {chrome:?}: {candidates:?}"
+                    );
+                }
+                Err(other) => {
+                    panic!("Chrome should resolve or report ambiguity when installed: {other:?}")
+                }
+            }
+        }
+    }
 }

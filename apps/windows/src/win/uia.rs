@@ -7,8 +7,10 @@
 //! acting on an unrelated control.
 
 use crate::win::ccd::ScreenRect;
-use agent_screen_model::tree::{Branch, Scope, cut_line, preview, walk};
-use std::collections::{HashMap, HashSet};
+use agent_screen_model::tree::{
+    Branch, Completeness, Scope, TruncationReasons, cut_line, preview, walk,
+};
+use std::collections::HashMap;
 use std::fmt::Write as _;
 use thiserror::Error;
 
@@ -61,12 +63,28 @@ pub struct UiaElementEntry {
     pub patterns: UiaPatterns,
 }
 
+/// A live UIA tree read paired with any truncation hit during COM traversal.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct UiaTreeRead {
+    pub root: UiaNode,
+    pub truncation: TruncationReasons,
+}
+
+impl UiaTreeRead {
+    pub const fn complete(root: UiaNode) -> Self {
+        Self {
+            root,
+            truncation: TruncationReasons::empty(),
+        }
+    }
+}
+
 /// Rendered window accessibility snapshot returned by UIA.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct UiaSnapshot {
     pub tree: String,
     pub elements: Vec<UiaElementEntry>,
-    pub truncated: bool,
+    pub completeness: Completeness,
     pub depth_limited: bool,
 }
 
@@ -139,6 +157,8 @@ pub enum UiaError {
     UnsupportedAction(String),
     #[error("cannot read or modify password field while restrictions are active")]
     PasswordProtected,
+    #[error("the window did not answer UI Automation in time")]
+    Unresponsive,
     #[error("UI Automation error: {0}")]
     Platform(String),
 }
@@ -196,40 +216,45 @@ pub fn control_type_role(control_type: i32) -> &'static str {
 /// Once an element receives number `N`, subsequent snapshots keep `N` for the
 /// same `runtime_id`. When an element disappears in a complete read, its number
 /// is retired rather than reassigned to another control.
-#[derive(Clone, Debug, Default)]
+#[derive(Default)]
 pub struct ElementNumbers {
-    by_runtime: HashMap<UiaRuntimeId, usize>,
+    pub(crate) ids: agent_screen_model::numbers::Numbers<UiaRuntimeId>,
     by_index: HashMap<usize, UiaElementEntry>,
-    next_index: usize,
 }
 
 impl ElementNumbers {
-    /// Look up the live element entry for bracketed number `index`.
+    /// Numbers of a window on the display `traffic` goes to.
+    pub(crate) fn on(traffic: &agent_screen_model::numbers::Traffic) -> Self {
+        Self {
+            ids: agent_screen_model::numbers::Numbers::on(traffic),
+            by_index: HashMap::new(),
+        }
+    }
+
     pub fn get(&self, index: usize) -> Option<&UiaElementEntry> {
         self.by_index.get(&index)
     }
 
-    /// Assign stable numbers to `entries`, retiring vanished elements on a complete read.
+    pub fn retire(&mut self) {
+        self.ids.left();
+        self.by_index.clear();
+    }
+
     pub fn assign(&mut self, entries: &mut [UiaElementEntry], complete: bool) {
-        let mut seen = HashSet::with_capacity(entries.len());
-        for entry in entries.iter_mut() {
-            let idx = if let Some(&existing) = self.by_runtime.get(&entry.runtime_id) {
-                existing
-            } else {
-                let assigned = self.next_index;
-                self.next_index += 1;
-                self.by_runtime.insert(entry.runtime_id.clone(), assigned);
-                assigned
-            };
-            entry.index = idx;
-            seen.insert(idx);
-            self.by_index.insert(idx, entry.clone());
-        }
+        let ids = entries.iter().map(|e| e.runtime_id.clone()).collect();
         if complete {
-            self.by_index.retain(|idx, _| seen.contains(idx));
-            self.by_runtime.retain(|_, idx| seen.contains(idx));
+            self.by_index.clear();
+        }
+        for (entry, index) in entries.iter_mut().zip(self.ids.refresh(ids, complete)) {
+            entry.index = index;
+            self.by_index.insert(index, entry.clone());
         }
     }
+}
+
+pub(crate) fn face(role: &str, name: &str) -> agent_screen_model::numbers::Face {
+    let role = if role == "text" { "statictext" } else { role };
+    agent_screen_model::numbers::Face::from_tree_role(role, Some(name))
 }
 
 fn is_named_node(node: &UiaNode) -> bool {
@@ -294,14 +319,36 @@ struct RawSnapshotNode {
     selected: Option<bool>,
 }
 
-/// Format a [`UiaNode`] tree into the Agent Screen text snapshot using
-/// `agent_screen_model::tree::walk` and stable [`ElementNumbers`].
-pub fn render_uia_snapshot(
-    root: &UiaNode,
+/// Classification of a UIA COM tree-walker step, separating a legitimate null
+/// terminator (`S_OK`/`S_FALSE` mapped to `windows::core::Error::empty()`) from
+/// a real COM failure HRESULT.
+#[cfg(any(windows, test))]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(super) enum UiaWalkStep<T> {
+    Element(T),
+    End,
+    Error,
+}
+
+#[cfg(any(windows, test))]
+pub(super) fn classify_uia_hresult<T>(res: Result<T, i32>) -> UiaWalkStep<T> {
+    match res {
+        Ok(elem) => UiaWalkStep::Element(elem),
+        Err(hr) if hr >= 0 => UiaWalkStep::End,
+        Err(_) => UiaWalkStep::Error,
+    }
+}
+
+/// Format a [`UiaTreeRead`] into the Agent Screen text snapshot, combining any
+/// COM traversal truncation with `agent_screen_model::tree::walk` limits and
+/// stable [`ElementNumbers`].
+pub fn render_uia_read(
+    read: &UiaTreeRead,
     display_origin: (i32, i32),
     scope: Scope,
     numbers: &mut ElementNumbers,
 ) -> Result<UiaSnapshot, UiaError> {
+    let root = &read.root;
     let start_node = if let Some(root_index) = scope.root {
         let entry = numbers.get(root_index).ok_or(UiaError::RootUnavailable)?;
         find_node_by_runtime_id(root, &entry.runtime_id).ok_or(UiaError::RootUnavailable)?
@@ -343,7 +390,8 @@ pub fn render_uia_snapshot(
 
     let mut elements: Vec<UiaElementEntry> =
         raw_entries.iter().map(|raw| raw.entry.clone()).collect();
-    let complete = scope.root.is_none() && !walk_res.truncated && !walk_res.depth_limited;
+    let completeness = Completeness::from_reasons(read.truncation | walk_res.truncation);
+    let complete = scope.root.is_none() && completeness.is_complete() && !walk_res.depth_limited;
     numbers.assign(&mut elements, complete);
 
     let mut cuts_by_after: HashMap<usize, Vec<&agent_screen_model::tree::Cut>> = HashMap::new();
@@ -397,13 +445,13 @@ pub fn render_uia_snapshot(
     Ok(UiaSnapshot {
         tree: lines.join("\n"),
         elements,
-        truncated: walk_res.truncated,
+        completeness,
         depth_limited: walk_res.depth_limited,
     })
 }
 
 /// Read the live UIA tree for top-level window `hwnd`.
-pub fn read_window_uia_tree(hwnd: u64) -> Result<UiaNode, UiaError> {
+pub fn read_window_uia_tree(hwnd: u64) -> Result<UiaTreeRead, UiaError> {
     #[cfg(windows)]
     {
         win_impl::read_window_uia_tree(hwnd)
@@ -421,14 +469,15 @@ pub fn perform_uia_action(
     runtime_id: &[i32],
     action: &UiaAction,
     unrestricted: bool,
+    start: &dyn Fn(i32, &str) -> Result<(), UiaError>,
 ) -> Result<UiaActionOutcome, UiaError> {
     #[cfg(windows)]
     {
-        win_impl::perform_uia_action(hwnd, runtime_id, action, unrestricted)
+        win_impl::perform_uia_action(hwnd, runtime_id, action, unrestricted, start)
     }
     #[cfg(not(windows))]
     {
-        let _ = (hwnd, runtime_id, action, unrestricted);
+        let _ = (hwnd, runtime_id, action, unrestricted, start);
         Err(UiaError::UnsupportedPlatform)
     }
 }
@@ -507,14 +556,21 @@ mod tests {
         }
     }
 
+    fn whole(root: UiaNode) -> UiaTreeRead {
+        UiaTreeRead {
+            root,
+            truncation: TruncationReasons::empty(),
+        }
+    }
+
     #[test]
     fn renders_display_local_coords_redacts_passwords_and_preserves_stable_numbers() {
         let mut numbers = ElementNumbers::default();
         let tree = sample_tree();
         let snap1 =
-            render_uia_snapshot(&tree, (2560, 1440), Scope::default(), &mut numbers).unwrap();
+            render_uia_read(&whole(tree), (2560, 1440), Scope::default(), &mut numbers).unwrap();
         assert_eq!(snap1.elements.len(), 4);
-        assert!(!snap1.truncated);
+        assert_eq!(snap1.completeness, Completeness::Complete);
         assert!(!snap1.depth_limited);
         // Save button center: (2640-2560+30, 1520-1440+15) = (110, 95)
         assert!(snap1.tree.contains("[1] button \"Save\" at (110,95) 60×30"));
@@ -546,7 +602,7 @@ mod tests {
         });
 
         let snap2 =
-            render_uia_snapshot(&tree2, (2560, 1440), Scope::default(), &mut numbers).unwrap();
+            render_uia_read(&whole(tree2), (2560, 1440), Scope::default(), &mut numbers).unwrap();
         assert!(numbers.get(1).is_none(), "vanished element must retire");
         assert_eq!(numbers.get(2).unwrap().name, "Editor");
         assert_eq!(numbers.get(4).unwrap().name, "Cancel");
@@ -556,8 +612,8 @@ mod tests {
     #[test]
     fn depth_limit_and_subtree_root_work_via_model_tree_walk() {
         let mut numbers = ElementNumbers::default();
-        let tree = sample_tree();
-        let shallow = render_uia_snapshot(
+        let tree = whole(sample_tree());
+        let shallow = render_uia_read(
             &tree,
             (2560, 1440),
             Scope {
@@ -572,7 +628,7 @@ mod tests {
         assert!(shallow.tree.contains("3 children not read"));
 
         // Reading subtree rooted at an unknown index fails closed.
-        let err = render_uia_snapshot(
+        let err = render_uia_read(
             &tree,
             (2560, 1440),
             Scope {
@@ -583,5 +639,48 @@ mod tests {
         )
         .unwrap_err();
         assert!(matches!(err, UiaError::RootUnavailable));
+    }
+
+    #[test]
+    fn prior_truncation_propagates_completeness_and_keeps_unseen_numbers() {
+        let mut numbers = ElementNumbers::default();
+        let full = sample_tree();
+        let snap1 =
+            render_uia_read(&whole(full), (2560, 1440), Scope::default(), &mut numbers).unwrap();
+        assert_eq!(snap1.completeness, Completeness::Complete);
+        assert!(numbers.get(1).is_some());
+
+        let mut partial_tree = sample_tree();
+        partial_tree.children.remove(0); // Save [1] omitted by a truncated COM walk
+        let read = UiaTreeRead {
+            root: partial_tree,
+            truncation: TruncationReasons::NODE_CAP,
+        };
+        let snap2 = render_uia_read(&read, (2560, 1440), Scope::default(), &mut numbers).unwrap();
+        assert_eq!(
+            snap2.completeness,
+            Completeness::Truncated(TruncationReasons::NODE_CAP)
+        );
+        assert!(
+            numbers.get(1).is_some(),
+            "truncated walk must not retire unseen element numbers"
+        );
+    }
+
+    #[test]
+    fn uia_hresult_classifier_distinguishes_null_end_from_com_errors() {
+        assert_eq!(classify_uia_hresult(Ok(7)), UiaWalkStep::Element(7));
+        // S_OK (0) and S_FALSE (1) with null interface out-pointer mean no more siblings/children.
+        assert_eq!(classify_uia_hresult::<i32>(Err(0)), UiaWalkStep::End);
+        assert_eq!(classify_uia_hresult::<i32>(Err(1)), UiaWalkStep::End);
+        // E_FAIL (0x80004005) and UIA_E_ELEMENTNOTAVAILABLE (0x80040201) are COM errors.
+        assert_eq!(
+            classify_uia_hresult::<i32>(Err(-2_147_467_259)),
+            UiaWalkStep::Error
+        );
+        assert_eq!(
+            classify_uia_hresult::<i32>(Err(-2_147_220_991)),
+            UiaWalkStep::Error
+        );
     }
 }

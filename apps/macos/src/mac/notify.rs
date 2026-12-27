@@ -550,6 +550,10 @@ pub(crate) fn withdraw_input(display: u32) {
     withdraw(display, "input");
 }
 
+pub(crate) fn withdraw_review(display: u32) {
+    withdraw(display, "review");
+}
+
 fn withdraw(display: u32, prefix: &str) {
     let id = identifier(prefix, display);
     SHOWN.with(|s| s.borrow_mut().remove(&id));

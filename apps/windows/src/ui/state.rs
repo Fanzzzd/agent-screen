@@ -45,8 +45,7 @@ pub struct DiagnosticCheck {
 pub enum UiAction {
     SelectTab(UiTab),
     OpenViewer(u64),
-    ToggleTakeover(u64),
-    EndDisplay(u64),
+    SetTakeover(u64, bool),
     ApproveInputQueue {
         approval: u64,
         reviewed_ids: Vec<u64>,
@@ -57,7 +56,11 @@ pub enum UiAction {
     },
     InterruptInputQueue,
     SetAutonomyMode(Mode),
+    RequestYoloConfirm,
+    CancelYoloConfirm,
+    ConfirmYolo,
     StopAutonomy,
+    DismissNotice,
 }
 
 /// Cached GPU-ready preview frame rendered via [`gpui::ImageSource::Render`].
@@ -84,6 +87,7 @@ pub struct WindowsUiState {
     pub selected_display: Option<u64>,
     pub snapshot: CoreUiSnapshot,
     pub frames: HashMap<u64, CachedFrame>,
+    pub confirming_yolo: bool,
     pub last_notice: Option<String>,
     pub last_error: Option<String>,
 }
@@ -103,6 +107,7 @@ impl WindowsUiState {
             selected_display,
             snapshot,
             frames: HashMap::new(),
+            confirming_yolo: false,
             last_notice: None,
             last_error: None,
         }
@@ -206,44 +211,11 @@ impl WindowsUiState {
                 self.selected_display = Some(display_id);
                 self.tab = UiTab::Viewer;
             }
-            UiAction::ToggleTakeover(display_id) => {
-                let next = !core.is_takeover_active(display_id);
-                match core.set_takeover(display_id, next) {
-                    Ok(true) => {
-                        self.last_notice = Some(
-                            t(
-                                "Takeover active: agent input on this display is paused.",
-                                "已接手操作：该显示器上的 Agent 输入已暂停。",
-                            )
-                            .to_owned(),
-                        );
-                    }
-                    Ok(false) => {
-                        self.last_notice = Some(
-                            t(
-                                "Control handed back to the agent.",
-                                "已将控制权交回 Agent。",
-                            )
-                            .to_owned(),
-                        );
-                    }
-                    Err(err) => {
-                        self.last_error = Some(err.message);
-                    }
-                }
-            }
-            UiAction::EndDisplay(display_id) => match core.end_display_from_ui(display_id) {
-                Ok(()) => {
-                    if let Some(removed) = self.frames.remove(&display_id) {
-                        evicted.push(removed.image);
-                    }
-                    self.last_notice =
-                        Some(t("Virtual display ended.", "虚拟显示器已关闭。").to_owned());
-                }
-                Err(err) => {
+            UiAction::SetTakeover(display_id, active) => {
+                if let Err(err) = core.set_takeover(display_id, active) {
                     self.last_error = Some(err.message);
                 }
-            },
+            }
             UiAction::ApproveInputQueue {
                 approval,
                 reviewed_ids,
@@ -283,31 +255,51 @@ impl WindowsUiState {
                 self.last_notice =
                     Some(t("Active input loan interrupted.", "已中断当前输入借用。").to_owned());
             }
-            UiAction::SetAutonomyMode(mode) => match core.set_autonomy_mode(mode) {
-                Ok(saved) => {
-                    self.last_notice = Some(autonomy_mode_saved_notice(saved));
+            UiAction::SetAutonomyMode(mode) => self.apply_autonomy_mode(core, mode),
+            UiAction::RequestYoloConfirm => {
+                if self.snapshot.queue.mode != Mode::Yolo {
+                    self.confirming_yolo = true;
                 }
-                Err(err) => {
-                    self.last_error = Some(err.message);
-                }
-            },
-            UiAction::StopAutonomy => match core.stop_autonomy() {
-                Ok(()) => {
-                    self.last_notice = Some(
-                        t(
-                            "Autonomy stopped and reset to Ask.",
-                            "自动模式已停止并恢复为询问模式。",
-                        )
-                        .to_owned(),
-                    );
-                }
-                Err(err) => {
-                    self.last_error = Some(err.message);
-                }
-            },
+            }
+            UiAction::CancelYoloConfirm => {
+                self.confirming_yolo = false;
+            }
+            UiAction::ConfirmYolo => self.apply_autonomy_mode(core, Mode::Yolo),
+            UiAction::StopAutonomy => self.apply_stop_autonomy(core),
+            UiAction::DismissNotice => {}
         }
         evicted.extend(self.sync(core));
         evicted
+    }
+
+    fn apply_autonomy_mode(&mut self, core: &WindowsCore, mode: Mode) {
+        self.confirming_yolo = false;
+        match core.set_autonomy_mode(mode) {
+            Ok(saved) => {
+                self.last_notice = Some(autonomy_mode_saved_notice(saved));
+            }
+            Err(err) => {
+                self.last_error = Some(err.message);
+            }
+        }
+    }
+
+    fn apply_stop_autonomy(&mut self, core: &WindowsCore) {
+        self.confirming_yolo = false;
+        match core.stop_autonomy() {
+            Ok(()) => {
+                self.last_notice = Some(
+                    t(
+                        "Autonomy stopped and reset to Ask.",
+                        "自动模式已停止并恢复为询问模式。",
+                    )
+                    .to_owned(),
+                );
+            }
+            Err(err) => {
+                self.last_error = Some(err.message);
+            }
+        }
     }
 
     /// Build the ordered readiness checklist shown on the Setup & Diagnostics tab.
@@ -394,7 +386,25 @@ pub fn autonomy_mode_label(mode: Mode) -> &'static str {
     match mode {
         Mode::Ask => t("Ask", "询问"),
         Mode::Auto => t("Auto", "自动"),
-        Mode::Yolo => t("YOLO", "全自动 (YOLO)"),
+        Mode::Yolo => "YOLO",
+    }
+}
+
+/// Concise explanation line for the currently selected [`Mode`].
+pub fn autonomy_mode_description(mode: Mode) -> &'static str {
+    match mode {
+        Mode::Ask => t(
+            "Agents ask before borrowing your foreground mouse or keyboard.",
+            "Agent 借用前台鼠标或键盘前需先征得您的确认。",
+        ),
+        Mode::Auto => t(
+            "Agents run foreground loans only while your mouse and keyboard are idle. Move either to interrupt.",
+            "仅在您的键鼠空闲时执行前台输入借用；一有操作立即中断。",
+        ),
+        Mode::Yolo => t(
+            "Agents run foreground loans immediately until you switch modes or click Stop. Protected apps and UAC stay gated.",
+            "立即执行前台输入借用，直到您切换模式或点击停止；受保护应用和 UAC 窗口仍保持拦截。",
+        ),
     }
 }
 

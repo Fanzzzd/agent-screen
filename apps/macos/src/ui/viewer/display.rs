@@ -3,7 +3,7 @@
 
 use super::controls::{HeaderParts, button, header};
 use super::layout::content_rect;
-use super::{HEADER_IN, IMAGE, INSET, RADIUS, SCREEN_RADIUS, SHEET_IN, SHEET_OUT, TITLES, Viewer};
+use super::{HEADER_IN, IMAGE, RADIUS, SCREEN_RADIUS, SHEET_IN, SHEET_OUT, TITLES, Viewer};
 use crate::i18n::t;
 use crate::mac::viewer_input;
 use crate::model::DisplayId;
@@ -14,8 +14,8 @@ use crate::ui::status::{AccessLine, Kind, Status};
 use crate::ui::theme::{self, Theme};
 use gpui::{
     Animation, AnimationExt, Context, ElementInputHandler, Entity, FocusHandle, InteractiveElement,
-    IntoElement, ObjectFit, ParentElement, Role, SharedString, StatefulInteractiveElement, Styled,
-    WeakEntity, Window, canvas, div, prelude::FluentBuilder, px, surface, svg,
+    IntoElement, ObjectFit, ParentElement, StatefulInteractiveElement, Styled, WeakEntity, Window,
+    canvas, div, prelude::FluentBuilder, px, surface, svg,
 };
 use std::cell::Cell;
 use std::time::Instant;
@@ -80,39 +80,31 @@ impl Viewer {
         );
         let input = self.sync_typing(typing, window, cx);
         let screen = self.screen(id, size, frame, pointer, input, &theme);
-        let card = div()
-            .id("viewer")
-            .role(Role::Group)
-            .aria_label(SharedString::from(label))
-            .size_full()
-            .flex()
-            .flex_col()
-            .bg(theme.card)
-            .border_1()
-            .border_color(theme.card_border)
-            .rounded(px(RADIUS))
-            .child({
-                let morphing = self.morphing;
-                div().flex_none().child(header).with_animation(
-                    gpui::ElementId::NamedInteger("header-in".into(), self.landed),
-                    Animation::new(HEADER_IN),
-                    move |header, t| header.opacity(if morphing { 0. } else { t }),
-                )
-            })
-            .children(access)
-            .children(steps)
-            .child(
-                div()
-                    .relative()
-                    .flex_1()
-                    .px(px(INSET))
-                    .pb(px(INSET))
+        let header = {
+            let morphing = self.morphing;
+            div().flex_none().child(header).with_animation(
+                gpui::ElementId::NamedInteger("header-in".into(), self.landed),
+                Animation::new(HEADER_IN),
+                move |header, t| header.opacity(if morphing { 0. } else { t }),
+            )
+        };
+        let details = access
+            .into_iter()
+            .chain(steps)
+            .map(IntoElement::into_any_element);
+        let screen = div().relative().size_full()
                     // Switching displays crossfades instead of swapping.
-                    .child(div().size_full().child(screen).with_animation(
-                        gpui::ElementId::NamedInteger("screen-in".into(), self.switches),
-                        Animation::new(std::time::Duration::from_millis(200)),
-                        Styled::opacity,
-                    ))
+                    .child(
+                        div()
+                            .size_full()
+                            .flex()
+                            .child(div().min_w_0().flex_1().child(screen).with_animation(
+                                gpui::ElementId::NamedInteger("screen-in".into(), self.switches),
+                                Animation::new(std::time::Duration::from_millis(200)),
+                                Styled::opacity,
+                            ))
+                            .children(self.sidebar_view(id, &theme, cx)),
+                    )
                     .when_some(self.sheet.as_ref(), |d, sheet| {
                         d.child(self.sheet_view(sheet, &theme, cx).with_animation(
                             "sheet-in",
@@ -128,8 +120,23 @@ impl Viewer {
                                 |sheet, t| sheet.opacity(1. - t),
                             ))
                         })
-                    }),
-            );
+                    });
+        let card = agent_screen_ui::viewer::page(
+            agent_screen_ui::viewer::Frame::Floating,
+            label,
+            &theme,
+            header,
+            details,
+            screen,
+        );
+        let card = card.when(!self.morphing && !self.collapsing, |d| {
+            d.child(super::resize::handles(
+                agent_screen_model::viewer_frame::ResizeLimits {
+                    minimum: (super::MIN_WIDTH + self.sidebar_width(), 360.),
+                    aspect: size.0 / size.1,
+                },
+            ))
+        });
         // The card draws the one outline and the one shadow (`native::own_shadow`).
         theme::shadowed(crate::ui::kit::Panel::Floating, RADIUS, card).into_any_element()
     }
@@ -237,15 +244,7 @@ impl Viewer {
         .left_0()
         .size_full();
 
-        div()
-            .id("screen")
-            .role(Role::Image)
-            .aria_label(t("Display picture", "显示器画面"))
-            .relative()
-            .size_full()
-            .rounded(px(SCREEN_RADIUS))
-            .overflow_hidden()
-            .bg(theme.screen_empty)
+        agent_screen_ui::viewer::screen(theme,t)
             .child(picture)
             // The capture leaves out the user's menu bar; the agent app's
             // own menus go in its place, where a click opens them.
@@ -473,9 +472,6 @@ pub(super) fn ax_notice(shell: WeakEntity<Shell>, theme: &Theme) -> impl IntoEle
         ))
 }
 
-/// The display's front app menu bar, laid over the image's menu bar strip
-/// at the strip's own size. Clicks on it reach the shell through the native
-/// input monitor, which looks titles up with `title_at`.
 /// The strip where macOS draws the user's menu bar, left out of the
 /// picture. With an agent app in front it holds that app's menus; without,
 /// it stays clear and turns red under the pointer, since nothing there can

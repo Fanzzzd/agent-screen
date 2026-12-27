@@ -22,6 +22,14 @@ use agent_screen_model::wallpaper::Choice;
 use gpui::Context;
 
 impl Shell {
+    pub(crate) fn sidebar_debug(&self, cx: &gpui::App) -> Option<serde_json::Value> {
+        self.viewer
+            .as_ref()?
+            .0
+            .read_with(cx, |viewer, _| viewer.sidebar_debug())
+            .ok()
+    }
+
     /// Drive the UI from the control socket in debug builds, the way a
     /// click would.
     pub(crate) fn debug_show(
@@ -128,9 +136,9 @@ impl Shell {
                 self.answer_input(approval, true, cx);
                 self.sync_card(cx);
             }
-            // The Input Bar's Stop, as a click presses it.
             "input-bar-stop" => {
                 self.glow.stop_pressed();
+                input_bar::clear_preview();
                 if self.core.read(cx).input_queue.queue.grant().is_some() {
                     self.revoke_input(cx);
                 } else {
@@ -138,10 +146,12 @@ impl Shell {
                     self.sync_glow(cx);
                 }
             }
-            // The Input Bar as during a Keyboard Borrow, with no keys going
-            // and no glow; its Stop or `input-bar-stop` ends it.
             "input-bar-keyboard" => {
                 input_bar::preview_keyboard(Some(id));
+                self.sync_glow(cx);
+            }
+            "input-bar-locked" => {
+                input_bar::preview_locked(Some(id));
                 self.sync_glow(cx);
             }
             "glow-live" => self.preview_glow(Glow::Live, cx),
@@ -517,7 +527,6 @@ impl Shell {
             // the app, and its buttons as a click presses them.
             "update-card" => self.preview_update("0.2.0", cx),
             "update-card-restart" => self.update_restart(cx),
-            "update-card-later" => self.update_later(cx),
             // Restart to Update in the menu, as a click picks it.
             "update-menu-restart" => self.install_update(cx),
             "add-device" => self.open_device_card(cx),
@@ -723,11 +732,11 @@ impl Shell {
                 }
                 self.stage = (id != 0).then_some(id);
                 let uses = self.display_uses(cx);
-                update::set_agents_using(agent_screen_model::update::agents_using(&uses));
+                update::set_agents_lose(agent_screen_model::update::agents_lose(&uses));
             }
             "select" => self.select(id, cx),
             "quit" => self.quit(cx),
-            _ => return Ok(false),
+            surface => return Ok(self.debug_update_surface(surface, cx)),
         }
         Ok(true)
     }

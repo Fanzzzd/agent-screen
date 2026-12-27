@@ -69,9 +69,6 @@ pub(crate) struct Setup {
     pub waiting: Option<Permission>,
     /// Why that permission appears stuck (duplicate entries, already on, etc.).
     pub stuck_reason: Option<agent_screen_model::assist::StuckReason>,
-    /// Screen Recording came on while running, and capture still fails:
-    /// macOS applies it to a new process.
-    pub restart: bool,
     /// The agents that loaded Agent Screen's tools since it started.
     pub agent: Option<String>,
     /// The client that last loaded the tools, maybe before a restart, and
@@ -89,6 +86,8 @@ pub(crate) struct Setup {
     pub colorsync_error: Option<String>,
     /// The running AeroSpace and its config, None without AeroSpace.
     pub aerospace: Option<Ignoring>,
+    /// `OmniWM`'s External Claims capability, when `OmniWM` runs or advertises it.
+    pub omniwm: Option<crate::mac::omniwm::Status>,
     /// The user's workspaces AeroSpace pins to a monitor number an Agent
     /// Display took.
     pub pinned: Vec<String>,
@@ -149,10 +148,6 @@ pub(crate) struct Setup {
     pub scroll: gpui::ScrollHandle,
 }
 
-/// The app icon, flat, from AppIcon.icns. Asking macOS for the Icon
-/// Composer icon's pixels crashes ImageIO on macOS 26.
-const ICON: &[u8] = include_bytes!("../../../assets/app-icon.png");
-
 /// Run `f` on the Settings window after this event.
 fn local(
     this: &WeakEntity<Setup>,
@@ -196,10 +191,7 @@ impl Setup {
         window: &mut Window,
         cx: &mut Context<Self>,
     ) -> Self {
-        let icon = Arc::new(gpui::Image::from_bytes(
-            gpui::ImageFormat::PNG,
-            ICON.to_vec(),
-        ));
+        let icon = agent_screen_ui::app_icon();
         let thumbs = crate::mac::app::BUILT_IN_PICTURES
             .iter()
             .map(|(id, _, thumb)| {
@@ -224,7 +216,6 @@ impl Setup {
             status,
             waiting: None,
             stuck_reason: None,
-            restart: false,
             agent: None,
             earlier: None,
             agents: Agents::default(),
@@ -234,6 +225,7 @@ impl Setup {
             colorsync_busy: false,
             colorsync_error: None,
             aerospace: None,
+            omniwm: None,
             pinned: Vec::new(),
             wallpaper: None,
             wallpaper_choice: Choice::Default,
@@ -246,7 +238,7 @@ impl Setup {
             update: UpdateState::default(),
             reports_on: true,
             transit_on: false,
-            app_notes: crate::app_notes::all(),
+            app_notes: crate::state::store().app_notes(),
             temporary: None,
             moving: MoveStep::Idle,
             reset: ResetStep::Idle,
@@ -271,7 +263,7 @@ impl Setup {
 
     /// Permissions are on and need no reopen.
     fn ready(&self) -> bool {
-        self.status.complete() && !self.restart
+        self.status.ready()
     }
 
     /// True while the first-launch wizard is on Step 1 (Turn On Permissions).

@@ -83,7 +83,7 @@ pub(in crate::control::agent) enum Recovery {
 pub(in crate::control::agent) async fn recover_onto(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     candidates: &[(windows::Window, Option<String>)],
     cx: &mut AsyncApp,
 ) -> Result<Recovery, ControlError> {
@@ -271,7 +271,7 @@ pub(in crate::control::agent) fn closed_app(
 pub(in crate::control::agent) async fn reopen_for_place(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     pid: i32,
     bundle: std::path::PathBuf,
     name: String,
@@ -284,7 +284,7 @@ pub(in crate::control::agent) async fn reopen_for_place(
     let reopen_only = wanted.and_then(|w| u32::try_from(w).ok());
     let launched = launch(
         core,
-        id,
+        (id, initial.map(|(_, lifetime)| lifetime)),
         &bundle.to_string_lossy(),
         None,
         &Start::reopen(reopen_only, pid),
@@ -305,6 +305,10 @@ pub(in crate::control::agent) async fn reopen_for_place(
                 return Err(err);
             }
             return Err(ControlError::failed(match launched.reason {
+                Some("user_intervened") => {
+                    "the user used the app before its window reached the display; it stays with them"
+                        .to_string()
+                }
                 Some("reopen_needs_consent") => format!(
                     "{name} is running with no window open, and its window is a Protected App's or one the user keeps or took back, so Agent Screen didn't reopen it. Ask the user to open it, then call place_window again: it then asks them for it"
                 ),
@@ -343,11 +347,29 @@ fn why_off_screen(away: &[(windows::Window, PutAway)]) -> Option<PutAway> {
 /// window of the user's on screen: where the window is. It names the app
 /// only for a window on the user's screen. Blocking.
 pub(in crate::control::agent) fn no_such_window(id: i64, holders: &Holders) -> String {
+    let hosted_panels = windows::hosted_panel_ids();
     let on_screen = windows::all()
         .into_iter()
         .find(|w| i64::from(w.target.window_id) == id);
     let mut label = None;
     let sighting = match on_screen {
+        Some(w) if hosted_panels.contains(&w.target.window_id) => {
+            if windows::display_role(&w).accepts_window_request() {
+                WindowSighting::HostedPanel {
+                    app: Some(w.app),
+                    holder: None,
+                }
+            } else {
+                let (holder, name) = holders.at_named(w.target.window_id, &w.bounds);
+                label = name;
+                let app =
+                    (!matches!(holder, Holder::OtherSession | Holder::Other)).then_some(w.app);
+                WindowSighting::HostedPanel {
+                    app,
+                    holder: Some(holder),
+                }
+            }
+        }
         Some(w) if w.layer != 0 && windows::display_role(&w).accepts_window_request() => {
             WindowSighting::NotDocument { app: w.app }
         }
@@ -366,14 +388,7 @@ pub(in crate::control::agent) fn no_such_window(id: i64, holders: &Holders) -> S
             // a floating window above the panel levels, a small one, or
             // Agent Screen's own.
             Some(w) => {
-                let window = windows::Window {
-                    target: w.target,
-                    app: w.owner_name,
-                    title: w.title,
-                    bounds: w.bounds,
-                    layer: w.layer,
-                    off_display: false,
-                };
+                let window = windows::Window::from(w);
                 if windows::display_role(&window).accepts_window_request() {
                     WindowSighting::NotDocument { app: window.app }
                 } else {
@@ -402,18 +417,33 @@ pub(in crate::control::agent) fn no_app_window(
     found: Option<access::AppId>,
     holders: &Holders,
 ) -> String {
+    let hosted_panels = windows::hosted_panel_ids();
     let mut ids = AppIds::default();
     let mine: Vec<windows::Window> = windows::all()
         .into_iter()
         .filter(|w| is_named(w, None, Some(named), &mut ids))
         .collect();
-    let online = windows::online_display_areas();
-    // A document window that matched yet wasn't offered is on an Agent
-    // Display.
-    let documents: Vec<&windows::Window> = mine
+    let (hosted, movable): (Vec<&windows::Window>, Vec<&windows::Window>) = mine
         .iter()
+        .partition(|w| hosted_panels.contains(&w.target.window_id));
+    let online = windows::online_display_areas();
+    // A movable document window that matched yet wasn't offered is on an Agent
+    // Display. Out-of-process hosted panels are excluded so an unmovable open
+    // or save panel is never reported as an already-placed document window.
+    let documents: Vec<&windows::Window> = movable
+        .iter()
+        .copied()
         .filter(|w| w.layer == 0 && !windows::display_role(w).accepts_window_request())
         .collect();
+    let held_by = |seen: &[&windows::Window]| {
+        let resolved: Vec<(Holder, Option<String>)> = seen
+            .iter()
+            .map(|w| holders.at_named(w.target.window_id, &w.bounds))
+            .collect();
+        let labels =
+            placement::join_holder_labels(resolved.iter().filter_map(|(_, l)| l.as_deref()));
+        (Holder::of_all(resolved.into_iter().map(|(h, _)| h)), labels)
+    };
     let mut holder_labels: Option<(String, usize)> = None;
     let sighting = if let Some(here) = documents.iter().find(|w| {
         agent_screen_model::arrangement::effective_agent_display(
@@ -426,21 +456,34 @@ pub(in crate::control::agent) fn no_app_window(
         AppSighting::OnThisDisplay {
             window_id: here.target.window_id,
         }
-    } else if let Some(w) = mine
+    } else if !documents.is_empty() {
+        let (holder, labels) = held_by(&documents);
+        holder_labels = labels;
+        AppSighting::OnAgentDisplay(holder)
+    } else if let Some(w) = movable
         .iter()
         .find(|w| windows::display_role(w).accepts_window_request())
     {
         AppSighting::OnlyPanels {
             name: w.app.clone(),
         }
-    } else if !mine.is_empty() {
-        let resolved: Vec<(Holder, Option<String>)> = mine
+    } else if !hosted.is_empty() {
+        let name = hosted[0].app.clone();
+        let on_user_screen = hosted
             .iter()
-            .map(|w| holders.at_named(w.target.window_id, &w.bounds))
-            .collect();
-        holder_labels =
-            placement::join_holder_labels(resolved.iter().filter_map(|(_, l)| l.as_deref()));
-        AppSighting::OnAgentDisplay(Holder::of_all(resolved.into_iter().map(|(h, _)| h)))
+            .any(|w| windows::display_role(w).accepts_window_request());
+        let holder = if on_user_screen {
+            None
+        } else {
+            let (holder, labels) = held_by(&hosted);
+            holder_labels = labels;
+            Some(holder)
+        };
+        AppSighting::OnlyHostedPanels { name, holder }
+    } else if !movable.is_empty() {
+        let (holder, labels) = held_by(&movable);
+        holder_labels = labels;
+        AppSighting::OnAgentDisplay(holder)
     } else {
         // A window anywhere, hidden or on another Space, names its app by
         // its owner name, which the app's own name may not be.

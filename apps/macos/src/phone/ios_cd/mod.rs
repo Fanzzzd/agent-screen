@@ -317,22 +317,16 @@ impl PhoneDriver for IosCoreDeviceDriver {
             )),
             PhoneRoute::IosUsbPending => {
                 let stage = pair::pending_stage(&info.serial);
-                plan_for_coredevice_stage(&stage, false, retrying)
+                plan_for_coredevice_stage(&stage, retrying)
             }
             PhoneRoute::IosCoreDevice => {
-                let (stage, first_download) = match session::get(&info.serial) {
-                    Some(h) => {
-                        let st = match h.state() {
-                            session::SessionState::Idle => CdStage::Checking,
-                            session::SessionState::Preparing(s) => s,
-                            session::SessionState::Ready => CdStage::Ready,
-                            session::SessionState::Failed(f) => CdStage::Failed(f),
-                        };
-                        (st, h.is_first_download())
-                    }
-                    None => (CdStage::Checking, false),
+                let stage = match session::get(&info.serial).map(|h| h.state()) {
+                    None | Some(session::SessionState::Idle) => CdStage::Checking,
+                    Some(session::SessionState::Preparing(s)) => s,
+                    Some(session::SessionState::Ready) => CdStage::Ready,
+                    Some(session::SessionState::Failed(f)) => CdStage::Failed(f),
                 };
-                plan_for_coredevice_stage(&stage, first_download, retrying)
+                plan_for_coredevice_stage(&stage, retrying)
             }
             _ => None,
         }

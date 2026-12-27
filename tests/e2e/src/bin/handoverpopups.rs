@@ -70,6 +70,8 @@ use agent_screen_tests::{
 };
 use anyhow::{Context, Result, ensure};
 
+#[path = "handoverpopups/closed_at_once.rs"]
+mod closed_at_once;
 #[path = "handoverpopups/context_menu.rs"]
 mod context_menu;
 
@@ -300,24 +302,7 @@ fn background(
     popups: &Fixture,
     cursor: &Fixture,
 ) -> Result<()> {
-    // A1. Popups is not the front app: its card closes as it opens.
-    let avatar = popups.point(client, id, "avatar", (40.0, 40.0))?;
-    let reply = click(client, id, avatar, false)?;
-    sleep_ms(400);
-    let title = popups.title(client, id);
-    let log = popups.log();
-    ensure!(
-        log.contains("open card") && log.contains("close card why=resign-active"),
-        "setup: the background click didn't open a card the app closed at once: {title:?}\n{log}"
-    );
-    check(
-        "A1: a background click whose pop-up the app closed at once says the app shows pop-ups only in front, and names real_input",
-        !reply.is_error
-            && reply.text().contains("only while")
-            && reply.text().contains("real_input"),
-        format!("{title:?} / {}", reply.first_text()),
-    );
-
+    let avatar = closed_at_once::background(client, id, popups)?;
     context_menu::background(client, id, popups, avatar)?;
     // A2. A card in the agent's screenshot closes behind its back.
     let avatar = cursor.point(client, id, "avatar", (40.0, 40.0))?;

@@ -1,7 +1,7 @@
 //! Pure window identity matching and click-target visibility checks.
 
 use crate::linux::launcher::{AppFamily, ResolvedLaunch};
-use crate::linux::sway_ipc::SwayWindow;
+use crate::linux::sway_ipc::{SwayWindow, point_in_rect, window_at};
 use anyhow::Result;
 use std::collections::HashSet;
 
@@ -122,16 +122,6 @@ pub(super) fn find_launched_window(
     None
 }
 
-pub(super) fn point_in_rect(rect: (i32, i32, i32, i32), x: f64, y: f64) -> bool {
-    let (rx, ry, rw, rh) = rect;
-    rw > 0
-        && rh > 0
-        && x >= f64::from(rx)
-        && x < f64::from(rx + rw)
-        && y >= f64::from(ry)
-        && y < f64::from(ry + rh)
-}
-
 pub(super) fn verify_click_target_unobstructed(
     windows: &[SwayWindow],
     target_id: i64,
@@ -166,6 +156,11 @@ pub(super) fn verify_click_target_unobstructed(
                 other.id
             );
         }
+    }
+    if window_at(windows, (x, y)) != Some(target_id) {
+        anyhow::bail!(
+            "target window {target_id} is occluded at ({x:.0}, {y:.0}); focus or move it before clicking"
+        );
     }
     Ok(())
 }

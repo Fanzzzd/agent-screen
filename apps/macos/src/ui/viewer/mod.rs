@@ -7,8 +7,10 @@ mod display;
 mod ime;
 mod layout;
 mod phone_card;
+mod resize;
 mod setup_view;
 mod sheet;
+mod sidebar;
 
 pub(crate) use controls::{WindowMenu, let_continue_button};
 
@@ -31,13 +33,10 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::time::Instant;
 
-pub(crate) const HEADER: f32 = 52.;
-/// The phone card's geometry. One inset on every side of the screen and
-/// around the header's and dock's 28-pt controls, so each control that
-/// sits in a card corner is concentric with it: 14 + 10 = 24.
-const PHONE_RADIUS: f32 = 24.;
+pub(crate) use agent_screen_ui::viewer::{HEADER, INSET, RADIUS, SCREEN_RADIUS};
 const PHONE_INSET: f32 = 10.;
-const PHONE_CONTROL: f32 = 28.;
+const PHONE_CONTROL: f32 = super::kit::ButtonSize::Large.height();
+const PHONE_RADIUS: f32 = PHONE_CONTROL / 2. + PHONE_INSET + 1.;
 const PHONE_HEADER: f32 = PHONE_CONTROL + PHONE_INSET * 2.;
 const PHONE_DOCK: f32 = PHONE_CONTROL + PHONE_INSET * 2.;
 /// The phone's side keys stand off the card's left and right edges into a
@@ -54,14 +53,11 @@ const PHONE_KEY_REACH: f32 = 4.;
 // stops short of the screen.
 const _: () = assert!(PHONE_KEY_DEPTH_HOVER <= PHONE_KEY_GUTTER);
 const _: () = assert!(PHONE_KEY_REACH < PHONE_INSET + 1.);
-pub(crate) const INSET: f32 = 8.;
-pub(crate) const RADIUS: f32 = 22.;
 /// The header's buttons need this much at their longest: "Let {agent}
 /// Continue" at its 220-pt cap beside Give | Take Back and the two icons.
 /// A narrower display shows letterboxed in a Viewer this wide.
 const MIN_WIDTH: f64 = 640.;
 const PHONE_MIN_WIDTH: f64 = 310.;
-const SCREEN_RADIUS: f32 = 13.;
 /// The header fades in after the card lands.
 const HEADER_IN: std::time::Duration = std::time::Duration::from_millis(120);
 /// The Dismissal sheet fades in, and out once answered.
@@ -167,14 +163,15 @@ pub(crate) struct Viewer {
     /// Preview override for `debugShow phone-setup-<code>`: the Viewer shows
     /// this Setup plan even when the phone is available.
     phone_setup_preview: Option<SetupPlan>,
-    /// Code of the Setup plan on screen, or `None` while live video or the
-    /// connecting view shows (`debugPhones` reports it as `viewerSetupCode`).
-    active_setup_code: Rc<Cell<Option<&'static str>>>,
+    setup_controls: setup_view::Controls,
     /// True while a manual Retry Connection / Reconnect phone scan is in flight,
     /// so setup buttons show immediate "Checking…" feedback.
     pub(crate) phone_retrying: bool,
     /// Windows on the display, refreshed by the shell.
     pub(crate) count: usize,
+    sidebar: sidebar::Sidebar,
+    /// Size of the display it last showed.
+    pub(crate) last_size: (f64, f64),
     pub(crate) sheet: Option<Sheet>,
     /// An answered sheet, fading out.
     pub(crate) leaving: Option<Sheet>,
@@ -229,7 +226,7 @@ impl Viewer {
         })
         .detach();
         cx.subscribe(&streams, |viewer: &mut Self, _, frame: &NewFrame, cx| {
-            if viewer.display == Some(frame.0) {
+            if viewer.display == Some(frame.0) || viewer.sidebar.lists(frame.0) {
                 cx.notify();
             }
         })
@@ -257,11 +254,13 @@ impl Viewer {
             phone_notice: None,
             phone_notices: 0,
             phone_setup_preview: None,
-            active_setup_code: Rc::new(Cell::new(None)),
+            setup_controls: setup_view::Controls::default(),
             phone_retrying: false,
             phone_rect: Rc::new(Cell::new(None)),
             menu_bar: None,
             count: 0,
+            sidebar: sidebar::Sidebar::default(),
+            last_size: (0., 0.),
             sheet: None,
             leaving: None,
             morphing: false,
@@ -283,7 +282,7 @@ impl Viewer {
 
     pub(crate) fn clear_phone_setup_preview(&mut self) {
         self.phone_setup_preview = None;
-        self.active_setup_code.set(None);
+        self.setup_controls = setup_view::Controls::default();
     }
 
     /// Preview a Setup screen for `debugShow phone-setup-<code>`.
@@ -298,7 +297,7 @@ impl Viewer {
 
     /// Code of the Setup screen the phone Viewer shows now, if any.
     pub(crate) fn setup_code(&self) -> Option<&'static str> {
-        self.active_setup_code.get()
+        self.setup_controls.code
     }
 
     /// Why the phone didn't take the user's last input, while it shows.
@@ -365,7 +364,7 @@ impl Viewer {
             }
         }
         if let Some(phone_id) = self.phone.clone() {
-            return self.render_phone(&phone_id, &theme, window, cx);
+            return self.render_phone(&phone_id, &theme, cx);
         }
         self.render_display(&theme, window, cx)
     }

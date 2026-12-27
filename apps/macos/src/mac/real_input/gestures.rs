@@ -1,15 +1,16 @@
 use super::buttons::LEFT;
 use super::{
-    AFTER_RELEASE, HOVER, Outcome, PRESS_HOLD, Poster, Release, SESSION_WAIT, STEP_GAP, TAG,
+    AFTER_RELEASE, HOVER, Outcome, PRESS_HOLD, Poster, Release, SESSION_WAIT, STEP_GAP,
     begin_poster, secure_blocked, touched,
 };
 use super::{come_forward, cursor_location};
 use crate::model::{Rect, WindowTarget};
+use agent_screen_model::menu_press::point_off_menus;
 use agent_screen_model::open_menu::Listed;
 use agent_screen_model::real_click;
 use agent_screen_model::real_click::Event;
 use objc2_core_foundation::CGPoint;
-use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags, CGEventType, CGMouseButton};
+use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventType, CGMouseButton};
 use std::thread;
 use std::time::Duration;
 
@@ -34,7 +35,7 @@ struct Travel {
 }
 
 struct Glide<'a, F> {
-    poster: &'a Poster,
+    poster: &'a Poster<'a>,
     target_pid: i32,
     points: &'a [(f64, f64)],
     drop_frame: Rect,
@@ -62,8 +63,8 @@ impl<F: Fn((f64, f64)) -> Result<(), &'static str>> Glide<'_, F> {
                 stopped = Some(why);
                 break;
             }
-            if !self.poster.post(CGEventType::LeftMouseDragged, next) {
-                stopped = Some("a drag event could not be created");
+            if let Err(err) = self.poster.post_gated(CGEventType::LeftMouseDragged, next) {
+                stopped = Some(err.reason("a drag event could not be created"));
                 break;
             }
             at = next;
@@ -108,7 +109,7 @@ impl<F: Fn((f64, f64)) -> Result<(), &'static str>> Glide<'_, F> {
 }
 
 fn abort_release(
-    poster: &Poster,
+    poster: &Poster<'_>,
     target_pid: i32,
     release: &mut Release,
     from: (f64, f64),
@@ -123,24 +124,14 @@ fn abort_release(
     };
     if let Some(safe_at) = find_safe_release(live_at) {
         if !touched() && safe_at != release.at {
-            let _ = poster.post(CGEventType::LeftMouseDragged, safe_at);
+            let _ = poster.post_abort(CGEventType::LeftMouseDragged, safe_at);
         }
         release.at = safe_at;
         return;
     }
-    if !secure_blocked() && can_escape() {
-        CGEvent::set_location(Some(&release.event), CGPoint::new(from.0, from.1));
-        CGEvent::set_integer_value_field(
-            Some(&release.event),
-            CGEventField::EventSourceUserData,
-            TAG,
-        );
-        crate::mac::ime::note_posted();
-        CGEvent::post_to_pid(target_pid, Some(&release.event));
-    }
-    release.pressed = false;
+    release.abort_to_source(Some(target_pid), from, can_escape);
     tracing::warn!(
-        "input queue: drag abort found no unprotected release point on any display; avoiding global mouse-up over protected destination"
+        "input queue: drag abort found no unprotected release point on the Agent Display; avoiding global mouse-up over protected destination"
     );
 }
 
@@ -204,6 +195,7 @@ pub(crate) fn drag(
     from: (f64, f64),
     to: (f64, f64),
     flags: CGEventFlags,
+    gate: crate::mac::armed_hold::LoanGate<'_>,
     guards: &Checks<
         impl Fn() -> Result<(), &'static str>,
         impl Fn((f64, f64)) -> Option<&'static str>,
@@ -211,7 +203,7 @@ pub(crate) fn drag(
     can_escape: impl Fn() -> bool,
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
 ) -> Outcome {
-    let (_session, poster) = match begin_poster(Some(target.pid), flags) {
+    let (_session, poster) = match begin_poster(Some(target.pid), flags, gate) {
         Ok(v) => v,
         Err(out) => return out,
     };
@@ -234,8 +226,8 @@ pub(crate) fn drag(
         return Outcome::Refused(why);
     }
     let forward = began.elapsed();
-    if !poster.post(CGEventType::MouseMoved, from) {
-        return Outcome::Refused("the mouse event could not be created");
+    if let Err(err) = poster.post_gated(CGEventType::MouseMoved, from) {
+        return err.outcome(false, "the mouse event could not be created");
     }
     thread::sleep(HOVER);
     let Some(up) = poster.event(CGEventType::LeftMouseUp, from) else {
@@ -253,8 +245,8 @@ pub(crate) fn drag(
     if let Err(why) = allowed(from).and_then(|()| check_front(target.pid)) {
         return Outcome::Refused(why);
     }
-    if !poster.post(CGEventType::LeftMouseDown, from) {
-        return Outcome::Refused("the press could not be created");
+    if let Err(err) = poster.post_gated(CGEventType::LeftMouseDown, from) {
+        return err.outcome(false, "the press could not be created");
     }
     release.pressed = true;
     let pressed = began.elapsed();
@@ -294,7 +286,7 @@ pub(crate) fn drag(
     // `!secure_blocked()`, and `can_escape()`. Then ALWAYS pick a verified
     // unprotected release point — even if `touched()` fired (the user may have
     // moved the pointer over a Protected App or pressed a key while the pointer
-    // sat over a newly protected destination). If every active display is
+    // sat over a newly protected destination). If the Agent Display is
     // covered by unapproved Protected Apps, deliver the release only directly to
     // `target.pid` when unprotected, or suppress global HID release.
     if stopped.is_some() {
@@ -336,7 +328,7 @@ pub(crate) fn drag(
 }
 
 fn abort_click(
-    poster: &Poster,
+    poster: &Poster<'_>,
     pid: i32,
     held: &mut Release,
     (dragged, button): (CGEventType, CGMouseButton),
@@ -350,7 +342,7 @@ fn abort_click(
     };
     if let Some(safe_at) = find_safe_release(live_at) {
         if !touched() && safe_at != held.at {
-            let _ = Poster::send(poster.mouse(dragged, safe_at, button, 1));
+            let _ = Poster::send_abort(poster.mouse(dragged, safe_at, button, 1));
         }
         held.at = safe_at;
         return;
@@ -361,7 +353,7 @@ fn abort_click(
     }
     held.pressed = false;
     tracing::warn!(
-        "input queue: click abort found no safe release point on any display; avoiding a global mouse-up"
+        "input queue: click abort found no safe release point on the Agent Display; avoiding a global mouse-up"
     );
 }
 
@@ -384,6 +376,7 @@ pub(crate) fn click_at(
     at: (f64, f64),
     click: real_click::Click,
     flags: CGEventFlags,
+    gate: crate::mac::armed_hold::LoanGate<'_>,
     guards: &Checks<
         impl Fn() -> Result<(), &'static str>,
         impl Fn(Option<&[Listed]>) -> Option<&'static str>,
@@ -392,7 +385,7 @@ pub(crate) fn click_at(
     find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
-    let (_session, poster) = match begin_poster(Some(target.pid), flags) {
+    let (_session, poster) = match begin_poster(Some(target.pid), flags, gate) {
         Ok(v) => v,
         Err(out) => return out,
     };
@@ -443,8 +436,8 @@ pub(crate) fn click_at(
         }
         match event {
             Event::Move => {
-                if !poster.post(CGEventType::MouseMoved, at) {
-                    return Outcome::Refused("the mouse event could not be created");
+                if let Err(err) = poster.post_gated(CGEventType::MouseMoved, at) {
+                    return err.outcome(pressed, "the mouse event could not be created");
                 }
                 thread::sleep(Duration::from_millis(60));
             }
@@ -459,8 +452,8 @@ pub(crate) fn click_at(
                     pressed: false,
                     button: bit,
                 });
-                if !Poster::send(poster.mouse(down, at, button, state)) {
-                    return Outcome::fail(pressed, "the press could not be created");
+                if let Err(err) = poster.send_gated(poster.mouse(down, at, button, state)) {
+                    return err.outcome(pressed, "the press could not be created");
                 }
                 held.pressed = true;
                 pressed = true;
@@ -475,26 +468,47 @@ pub(crate) fn click_at(
     Outcome::Done
 }
 
+/// From where the pointer is and the menus to stay off, where a button may
+/// go up.
+type FindRelease<'a> = &'a dyn Fn((f64, f64), &[Rect]) -> Option<(f64, f64)>;
+
 /// How a menu click that has to stop while its button is down ends.
 pub(super) struct Abort<'a> {
     pub(super) pid: i32,
-    /// Closes the open menu, so the release picks nothing.
-    pub(super) close: &'a dyn Fn(),
-    pub(super) find_safe_release: &'a dyn Fn((f64, f64)) -> Option<(f64, f64)>,
+    /// The Agent Display's bounds now, None once it is gone.
+    pub(super) area_now: &'a dyn Fn() -> Option<Rect>,
+    /// Closes the open menu, and gives the frames of the menus that may
+    /// still be on screen: a release there could choose an item.
+    pub(super) close: &'a dyn Fn() -> Vec<Rect>,
+    pub(super) find_safe_release: FindRelease<'a>,
     pub(super) can_post_to_target: &'a dyn Fn() -> bool,
 }
 
+/// Why a menu click stopped, and whether its button had gone down.
+pub(super) struct Halt {
+    pub(super) why: &'static str,
+    pub(super) pressed: bool,
+}
+
 /// One click at `at`. The button goes up however this ends: at `at` when
-/// the point is still allowed after the hold, else as `abort` says.
+/// the point is still allowed and `still_there` finds the target under it
+/// after the hold, else as `abort` says.
 pub(super) fn click(
-    poster: &Poster,
+    poster: &Poster<'_>,
     at: (f64, f64),
+    still_there: &dyn Fn() -> Result<(), &'static str>,
     allowed: &dyn Fn((f64, f64)) -> Result<(), &'static str>,
     abort: &Abort,
-) -> Result<(), &'static str> {
-    allowed(at)?;
+) -> Result<(), Halt> {
+    let unpressed = |why| Halt {
+        why,
+        pressed: false,
+    };
+    allowed(at).map_err(unpressed)?;
     let Some(up) = poster.event(CGEventType::LeftMouseUp, at) else {
-        return Err("the release event could not be created before pressing");
+        return Err(unpressed(
+            "the release event could not be created before pressing",
+        ));
     };
     let mut release = Release {
         event: up,
@@ -502,37 +516,44 @@ pub(super) fn click(
         pressed: false,
         button: LEFT,
     };
-    if !poster.post(CGEventType::LeftMouseDown, at) {
-        return Err("the press could not be created");
+    if let Err(err) = poster.post_gated(CGEventType::LeftMouseDown, at) {
+        return Err(unpressed(err.reason("the press could not be created")));
     }
     release.pressed = true;
     thread::sleep(Duration::from_millis(50));
     // The point may have gone under Agent Screen's own window or a
     // Protected App, or the approval ended, while the button was down.
-    if let Err(stopped) = allowed(at) {
-        (abort.close)();
+    if let Err(stopped) = still_there().and_then(|()| allowed(at)) {
+        let menus = (abort.close)();
         let live_at = if touched() {
             cursor_location().unwrap_or(at)
         } else {
             at
         };
-        if let Some(safe_at) = (abort.find_safe_release)(live_at) {
+        if let Some(safe_at) = (abort.find_safe_release)(live_at, &menus) {
             if !touched() && safe_at != at {
-                let _ = poster.post(CGEventType::LeftMouseDragged, safe_at);
+                let _ = poster.post_abort(CGEventType::LeftMouseDragged, safe_at);
             }
             release.at = safe_at;
         } else {
-            if !secure_blocked() && (abort.can_post_to_target)() {
+            if let Some(off) = (abort.area_now)().and_then(|area| point_off_menus(area, &menus))
+                && !secure_blocked()
+                && (abort.can_post_to_target)()
+            {
+                CGEvent::set_location(Some(&release.event), CGPoint::new(off.0, off.1));
                 crate::mac::ime::note_posted();
                 CGEvent::post_to_pid(abort.pid, Some(&release.event));
             }
             release.pressed = false;
             tracing::warn!(
-                "input queue: menu click abort found no safe release point on any display; avoiding a global mouse-up"
+                "input queue: menu click abort found no safe release point on the Agent Display; avoiding a global mouse-up"
             );
         }
         drop(release);
-        return Err(stopped);
+        return Err(Halt {
+            why: stopped,
+            pressed: true,
+        });
     }
     drop(release);
     thread::sleep(Duration::from_millis(30));

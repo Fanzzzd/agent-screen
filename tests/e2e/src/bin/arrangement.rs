@@ -10,9 +10,10 @@
 
 use std::process::ExitCode;
 
+use agent_screen_model::model::DisplayRole;
 use agent_screen_tests::{
-    Control, check, create_display_default as create, json, run_e2e_en, same_pt, sh, sleep_ms,
-    trunc_u64,
+    Control, OnlineDisplay as Shown, check, create_display_default as create, json,
+    online_displays as online, run_e2e_en, same_pt, sleep_ms,
 };
 use anyhow::{Context, Result};
 
@@ -20,58 +21,12 @@ fn main() -> ExitCode {
     run_e2e_en(test)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Shown {
-    id: u64,
-    vendor: u32,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-/// Every online display, AeroSpace's closet left out.
-fn online() -> Result<Vec<Shown>> {
-    let out = sh(
-        "/usr/bin/swift",
-        &[
-            "-e",
-            "import CoreGraphics
-var ids = [CGDirectDisplayID](repeating: 0, count: 32); var n: UInt32 = 0
-CGGetOnlineDisplayList(32, &ids, &n)
-for d in ids.prefix(Int(n)) { let b = CGDisplayBounds(d)
-print(d, CGDisplayVendorNumber(d), CGDisplayModelNumber(d), b.origin.x, b.origin.y, b.width, b.height) }",
-        ],
-    )?;
-    Ok(out
-        .lines()
-        .filter_map(|l| {
-            let v: Vec<f64> = l
-                .split_whitespace()
-                .filter_map(|p| p.parse().ok())
-                .collect();
-            let [id, vendor, model, x, y, width, height] = v[..] else {
-                return None;
-            };
-            let closet = trunc_u64(vendor) == 0x4145 && trunc_u64(model) == 1;
-            (!closet).then_some(Shown {
-                id: trunc_u64(id),
-                vendor: u32::try_from(trunc_u64(vendor)).ok()?,
-                x,
-                y,
-                width,
-                height,
-            })
-        })
-        .collect())
-}
-
 fn test() -> Result<()> {
     let before = online()?;
     let users: Vec<Shown> = before
         .iter()
         .copied()
-        .filter(|d| d.vendor != 0x5353)
+        .filter(|d| d.role == DisplayRole::User)
         .collect();
     let left = users.iter().map(|d| d.x).fold(f64::MAX, f64::min);
     let right = users.iter().map(|d| d.x + d.width).fold(f64::MIN, f64::max);

@@ -88,6 +88,7 @@ pub const METHODS: &[(&str, Reach)] = &[
     ("debugInputObserver", Reach::E2e),
     ("debugIosCd", Reach::E2e),
     ("debugLocale", Reach::E2e),
+    ("debugMenuWait", Reach::E2e),
     ("debugMoveApp", Reach::E2e),
     ("debugPhoneViewerPointer", Reach::E2e),
     ("debugPressDelay", Reach::E2e),
@@ -95,6 +96,8 @@ pub const METHODS: &[(&str, Reach)] = &[
     ("debugSnapshot", Reach::E2e),
     ("debugTransit", Reach::E2e),
     ("debugTurn", Reach::E2e),
+    ("debugViewerPick", Reach::E2e),
+    ("debugViewerResize", Reach::E2e),
 ];
 
 /// `debugShow` surfaces that only show something, as the user opening
@@ -126,6 +129,7 @@ const PREVIEW_SURFACES: &[&str] = &[
     "phone-peek",
     "phone-request",
     "phone-setup-ios-ddi",
+    "phone-setup-ios-ddi-cache",
     "phone-setup-ios-ddi-download",
     "phone-setup-ios-ddi-hash",
     "phone-setup-ios-ddi-install",
@@ -185,7 +189,14 @@ const PREVIEW_SURFACES: &[&str] = &[
     "transitSetting",
     "transitTile",
     "turn-line",
+    "update-available",
     "update-card",
+    "update-checking",
+    "update-current",
+    "update-downloading",
+    "update-failed",
+    "update-preparing",
+    "update-restarting",
     "viewer",
     "waiting-line",
 ];
@@ -238,7 +249,7 @@ const CONSENT_SURFACES: &[&str] = &[
 ];
 
 /// The rows `setup-jump:` scrolls Settings to: navigation only.
-const JUMP_ROWS: &[&str] = &["aerospace", "colorsync", "notifications", "park"];
+const JUMP_ROWS: &[&str] = &["aerospace", "colorsync", "notifications", "omniwm", "park"];
 
 /// Whether `row` is a Settings row `setup-jump:` may scroll to: a listed
 /// row, or a client's, `client-<id>` with a lowercase id.
@@ -481,7 +492,9 @@ mod tests {
             "input-queue-running",
             "input-bar-stop",
             "input-bar-keyboard",
+            "input-bar-locked",
             "glow-live",
+            "parking-edge",
             "displays-left",
             "update-nightly",
             "setup-autonomy",
@@ -533,6 +546,9 @@ mod tests {
             "wallpaper",
             "wallpaper-default",
             "update-card-restart",
+            "update-card-accept",
+            "update-card-cancel",
+            "update-menu-check",
             "report-card-off",
             "crash-card-report",
             "allow-displays",
@@ -563,6 +579,7 @@ mod tests {
             "ios-ddi-download",
             "ios-ddi-hash",
             "ios-ddi-install",
+            "ios-ddi-cache",
             "ios-ddi-tss-offline",
             "ios-ddi-tss-rejected",
             "ios-ddi-xcode-loop",
@@ -638,6 +655,7 @@ mod tests {
             "setup-pane-autonomy",
             "setup-jump:notifications",
             "setup-jump:aerospace",
+            "setup-jump:omniwm",
             "setup-jump:park",
             "setup-jump:client-claude-code",
         ] {

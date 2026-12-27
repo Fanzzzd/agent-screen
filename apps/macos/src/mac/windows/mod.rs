@@ -1,5 +1,6 @@
 //! App windows as the agent sees them, and moving them between displays.
 
+mod before_change;
 mod lanes;
 mod placement;
 mod presence;
@@ -8,26 +9,34 @@ mod restore;
 #[cfg(test)]
 mod tests;
 
+pub(crate) use before_change::{
+    apps_may_answer, before_change, change_begins, may_be_users_by_now, may_be_users_move,
+    note_at_rest, user_touched,
+};
 #[cfg(test)]
 pub(crate) use lanes::Lanes;
 pub(crate) use lanes::{
-    NOW_ON_SCREEN, SpaceMove, in_window_lane, is_users, move_to_space_unless_returned_if,
-    place_for_agent, place_for_agent_if, place_from_review_if, place_handed_over_if,
-    place_stranded_on_review_if, put_back_unless_returned, put_back_unless_returned_if,
-    raise_on_display_if, recover_own_if, return_home, return_reopened_if, still_stray_on_space,
-    times_returned, try_in_window_lane, write_frame_unless_returned,
+    NOW_ON_SCREEN, SpaceMove, file_for_agent_if, in_window_lane, is_users,
+    move_to_space_unless_returned_if, place_for_agent, place_for_agent_if, place_from_review_if,
+    place_handed_over_if, place_stranded_on_review_if, put_back_unless_returned,
+    put_back_unless_returned_if, raise_on_display_if, recover_own_if, return_home,
+    return_reopened_if, still_stray_on_space, times_returned, try_in_window_lane,
+    write_frame_unless_returned,
 };
 pub(crate) use placement::{keep_inside, keep_inside_window_if, place_if, place_returning};
 #[cfg(test)]
 pub(crate) use presence::physically_occupied_displays;
 pub(crate) use presence::{
-    counts, counts_and_physical, filter_on_display, forget_seen, has_record_serial,
-    held_off_screen, menus_after_input, menus_on, on_display, on_user_display,
-    online_display_areas, physical_display_of, physically_on_display, presence,
-    record_serials_handle, recorded_owner, recorded_owners_handle, recorded_owners_snapshot,
-    seen_on, space_eligible_handle, space_eligible_owner, window_presence,
+    LeftWhen, already_left, any_still_shows, counts, counts_and_physical, departure,
+    filter_on_display, forget_seen, has_record_serial, held_off_screen, hosted_panels_on,
+    menus_after_input, menus_on, on_display, on_display_in, on_user_display, online_display_areas,
+    physical_display_of, physically_on_display, presence, record_serials_handle, recorded_owner,
+    recorded_owners_handle, recorded_owners_snapshot, seen_on, space_eligible_handle,
+    space_eligible_owner, window_presence,
 };
-pub(crate) use presence::{unheld_handle, unheld_lifetime};
+pub(crate) use presence::{
+    session_displays_handle, session_siblings, unheld_handle, unheld_lifetime,
+};
 pub(crate) use recovery::{Recovered, app_state, recover_if};
 pub(crate) use restore::{PutBackError, put_back};
 
@@ -53,6 +62,19 @@ pub(crate) struct Window {
     /// True when the window belongs to an Agent Display via an active record
     /// while its global frame currently sits outside that display's viewport.
     pub off_display: bool,
+}
+
+impl From<cg::WindowInfo> for Window {
+    fn from(w: cg::WindowInfo) -> Self {
+        Self {
+            target: w.target,
+            app: w.owner_name,
+            title: w.title,
+            bounds: w.bounds,
+            layer: w.layer,
+            off_display: false,
+        }
+    }
 }
 
 impl Window {
@@ -212,14 +234,7 @@ pub(crate) fn all() -> Vec<Window> {
         (0..=8).contains(&layer) && bounds.width > 40.0 && bounds.height > 40.0
     })
     .into_iter()
-    .map(|w| Window {
-        target: w.target,
-        app: w.owner_name,
-        title: w.title,
-        bounds: w.bounds,
-        layer: w.layer,
-        off_display: false,
-    })
+    .map(Window::from)
     .collect()
 }
 
@@ -268,14 +283,7 @@ pub(crate) fn find_any(window_id: u32) -> Option<Window> {
         cg::all_windows()
             .into_iter()
             .find(|w| w.target.window_id == window_id)
-            .map(|w| Window {
-                target: w.target,
-                app: w.owner_name,
-                title: w.title,
-                bounds: w.bounds,
-                layer: w.layer,
-                off_display: false,
-            })
+            .map(Window::from)
     })
 }
 
@@ -289,14 +297,7 @@ pub(crate) fn put_away(mut keep: impl FnMut(&Window) -> bool) -> Vec<(Window, Pu
     let candidates = cg::all_windows()
         .into_iter()
         .filter(|w| w.target.pid != own && !on.contains(&w.target.window_id))
-        .map(|w| Window {
-            target: w.target,
-            app: w.owner_name,
-            title: w.title,
-            bounds: w.bounds,
-            layer: w.layer,
-            off_display: false,
-        })
+        .map(Window::from)
         .filter(|w| keep(w))
         .collect::<Vec<_>>();
     away_by_app(
@@ -462,19 +463,6 @@ pub(crate) fn kept_on(displays: &[DisplayId]) -> HashSet<u32> {
     on
 }
 
-/// Move a window onto a display in whatever way the user's window manager
-/// respects. AeroSpace re-tiles any window moved behind its back, so with
-/// AeroSpace running it moves the window to the workspace shown on the
-/// display. AeroSpace with `ignored-monitors` doesn't list the display and
-/// leaves windows on it alone; then, or without AeroSpace, the Accessibility
-/// API moves it.
-///
-/// Blocking. `screen_name` is the display's localized name, read on the
-/// main thread.
-/// Whether a window placed on a display stays there. AeroSpace can take a
-/// move for a window it hasn't registered yet, then lay the window out in
-/// the user's workspace once it does: the window must sit in the workspace
-/// AeroSpace shows on the display, not just inside the display's bounds.
 /// Whether a window placed on a display physically stays there. Checks actual
 /// CG window geometry (never trusting pre-installed logical owner records in
 /// `RECORDED_OWNERS`) and, when AeroSpace manages the display, verifies the
@@ -504,4 +492,11 @@ pub(crate) fn held(target: WindowTarget, display: DisplayId, screen_name: Option
         Ok(None) => true,
         Err(_) => false,
     }
+}
+
+/// On-screen host proxy window IDs that are out-of-process hosted open/save
+/// panels (`Fit::Exact`) and therefore absent from the host app's `AXWindows`
+/// (#694).
+pub(crate) fn hosted_panel_ids() -> HashSet<u32> {
+    crate::mac::input::hosted_panel_host_ids()
 }

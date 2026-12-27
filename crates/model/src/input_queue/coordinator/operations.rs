@@ -1,21 +1,28 @@
 use super::status::peer_label;
 use super::{
-    Direct, DirectAction, Front, FrontMethod, InputQueue, OPERATION_CHARS, Outcome, Plan,
-    REASON_CHARS, WAITING_LINE_MS, compact_front_operation, compact_front_operation_owned,
+    Front, FrontMethod, InputQueue, OPERATION_CHARS, Outcome, Plan, REASON_CHARS, WAITING_LINE_MS,
+    compact_front_operation, compact_front_operation_owned,
 };
 use crate::front_hold;
-use crate::input_queue::{EnqueueError, Owner, RequestId, Status};
+use crate::input_queue::{EnqueueError, Owner, Request, RequestId, Seat, Status, Stop};
 use crate::model::{DisplayId, Displays, Owner as DisplayOwner};
 #[cfg(not(test))]
 use crate::prelude::*;
 use alloc::collections::BTreeSet;
-use serde_json::json;
+use alloc::sync::Arc;
+use core::sync::atomic::AtomicBool;
+use serde_json::{Value, json};
 
 fn trim_owned(mut text: String) -> String {
     text.truncate(text.trim_end().len());
     let lead = text.len() - text.trim_start().len();
     text.drain(..lead);
     text
+}
+
+/// Whether a front request's run may be sending it now.
+fn sending(r: &Request) -> bool {
+    matches!(r.status, Status::Running | Status::Stopping(_))
 }
 
 impl InputQueue {
@@ -47,12 +54,6 @@ impl InputQueue {
         ok
     }
 
-    /// Drain `DirectAction::Element` stash tokens whose plans were retired
-    /// so the macOS loan module can drop their `AXUIElement` references.
-    pub fn drain_retired_element_tokens(&mut self) -> Vec<u64> {
-        core::mem::take(&mut self.retired_element_tokens)
-    }
-
     /// The front request a retry of `operation` by `owner` joins
     /// (`Queue::retry_of`), using the same collision-free key as `submit_front`.
     pub fn retry_front(&self, owner: &Owner, operation: &str) -> Option<RequestId> {
@@ -66,6 +67,15 @@ impl InputQueue {
             .filter(|owner| owner.connection == connection)
             .cloned()
             .ok_or_else(|| "this connection does not own the queue's display lifetime".into())
+    }
+
+    /// The request that `operation` of `owner` names, for the same call made
+    /// again (`Queue::retry_of`): the call waits on it, or reads how it
+    /// ended, without asking for anything new.
+    pub fn join(&mut self, owner: &Owner, operation: &str) -> Option<RequestId> {
+        let id = self.queue.retry_of(owner, operation, false)?;
+        self.attach(id);
+        Some(id)
     }
 
     pub fn submit(
@@ -127,22 +137,16 @@ impl InputQueue {
         // The caller waits for a request it can run. One without a plan
         // only asks, and must not hold a grant.
         match plan {
-            Some(plan) => match self.plans.entry(id) {
-                alloc::collections::btree_map::Entry::Vacant(e) => {
-                    e.insert(plan);
+            Some(plan) => {
+                self.plans.entry(id).or_insert(plan);
+            }
+            None => {
+                if !self.plans.contains_key(&id)
+                    && let Some(seat) = self.queue.seat(id)
+                {
+                    self.queue.detach(id, seat, now);
                 }
-                alloc::collections::btree_map::Entry::Occupied(_) => {
-                    if let Plan::Direct(Direct {
-                        action: DirectAction::Element { token, .. },
-                        ..
-                    }) = plan
-                    {
-                        self.retired_element_tokens.push(token);
-                    }
-                }
-            },
-            None if !self.plans.contains_key(&id) => self.queue.detach(id, now),
-            None => {}
+            }
         }
         if upgraded_to_each {
             self.approved.remove(&id);
@@ -184,50 +188,55 @@ impl InputQueue {
     }
 
     /// The app display `display`'s front requests wait on: the app a front
-    /// hold takes the front from. None when none waits there.
+    /// hold takes the front from. None when none waits there, or only one
+    /// no call waits for, which a hold can't run.
     pub fn waits_on(&self, display: DisplayId) -> Option<i32> {
         front_hold::waits_on(
             display,
-            self.queue
-                .fronts()
+            self.runnable_fronts()
                 .filter_map(|r| Some((r.owner.display, self.fronts.get(&r.id)?.pid))),
         )
     }
 
     /// The oldest waiting front request's display and the app it waits
     /// on, for a front hold the mode starts: oldest first, one at a time.
+    /// Only one a call waits for: the mode sends nothing after the agent's
+    /// call answered (#698).
     pub fn first_front(&self) -> Option<(DisplayId, i32)> {
-        self.queue
-            .fronts()
-            .filter(|r| r.status == Status::Queued)
-            .find_map(|r| {
-                let pid = self.fronts.get(&r.id)?.pid;
-                (pid > 0).then_some((r.owner.display, pid))
-            })
-    }
-
-    /// Display `display`'s front requests on app `app` still waiting or
-    /// running.
-    pub fn pending_on(&self, display: DisplayId, app: i32) -> usize {
-        self.held_requests(display, app, |s| {
-            matches!(s, Status::Queued | Status::Running)
+        self.runnable_fronts().find_map(|r| {
+            let pid = self.fronts.get(&r.id)?.pid;
+            (pid > 0).then_some((r.owner.display, pid))
         })
     }
 
-    /// Display `display`'s front requests on app `app` running now.
+    /// The front requests that may start now, as far as the queue goes: a
+    /// call waits for each, outside a Takeover.
+    fn runnable_fronts(&self) -> impl Iterator<Item = &Request> {
+        self.queue.fronts().filter(|r| self.queue.runnable(r))
+    }
+
+    /// Display `display`'s front requests on app `app` that may still start
+    /// or are running.
+    pub fn pending_on(&self, display: DisplayId, app: i32) -> usize {
+        self.held_requests(display, app, |r| self.queue.runnable(r) || sending(r))
+    }
+
+    /// Display `display`'s front requests on app `app` running now. A
+    /// withdrawn one counts until its run lets go of it: the front must
+    /// not go back while it may still send.
     pub fn running_on(&self, display: DisplayId, app: i32) -> usize {
-        self.held_requests(display, app, |s| s == Status::Running)
+        self.held_requests(display, app, sending)
     }
 
     fn held_requests(
         &self,
         display: DisplayId,
         app: i32,
-        status: impl Fn(Status) -> bool,
+        counts: impl Fn(&Request) -> bool,
     ) -> usize {
         self.queue
             .requests()
-            .filter(|r| r.front && r.owner.display == display && status(r.status))
+            .filter(|r| r.front && r.owner.display == display && counts(r))
             .filter(|r| self.fronts.get(&r.id).is_some_and(|f| f.pid == app))
             .count()
     }
@@ -277,10 +286,41 @@ impl InputQueue {
         started
     }
 
-    /// Front request `id` started, but its app came back to the front
-    /// first: it waits again.
+    /// A call that waits for front request `id` (`seat`) starts it, after a
+    /// look at the screen that took a while. One whose time is up by now
+    /// (`expired`) leaves instead, so nothing starts past the deadline the
+    /// agent gave. One that may not decide on it (`may_decide`) keeps its
+    /// seat, and hears why at its next look. The flag turns true, for good, once the
+    /// run may send no more: the agent withdrew the request, the user took
+    /// the display over, even for a moment, or its display or session
+    /// ended. The run reads it on its input thread before each event.
+    pub fn claim_front(
+        &mut self,
+        id: RequestId,
+        expired: bool,
+        seat: &mut Option<Seat>,
+    ) -> Option<Arc<AtomicBool>> {
+        if !self.may_decide(id, seat.as_ref()) {
+            return None;
+        }
+        if expired {
+            self.leave(id, seat);
+            return None;
+        }
+        if !self.start_front(id) {
+            return None;
+        }
+        let stop = Arc::<AtomicBool>::default();
+        self.front_stops.insert(id, stop.clone());
+        Some(stop)
+    }
+
+    /// Front request `id` started and sent nothing, as when its app came
+    /// back to the front first: it waits again, or, withdrawn meanwhile, it
+    /// is over.
     pub fn requeue_front(&mut self, id: RequestId) {
-        self.queue.requeue_front(id);
+        let now = self.now();
+        self.queue.requeue_front(id, now);
         self.tick();
     }
 
@@ -290,20 +330,28 @@ impl InputQueue {
         self.tick();
     }
 
-    /// Whether a background run should start for front request `id`:
-    /// once per request.
-    pub fn drive(&mut self, id: RequestId) -> bool {
-        self.driven.insert(id)
-    }
-
-    /// What front request `id`'s background run came to, for the call
-    /// that reads it.
+    /// What front request `id`'s run came to, for each call that waits
+    /// for it.
     pub fn keep_outcome(&mut self, id: RequestId, outcome: Outcome) {
         self.outcomes.insert(id, outcome);
     }
 
-    pub fn take_outcome(&mut self, id: RequestId) -> Option<Outcome> {
-        self.outcomes.remove(&id)
+    /// A call that waits for front request `id` (`seat`) reads what
+    /// came of it, and leaves. The request goes with its last waiter; a
+    /// withdrawn one stays until the agent's next action, so its status
+    /// still says so.
+    pub fn read_front(&mut self, id: RequestId, seat: &mut Option<Seat>) -> Option<Outcome> {
+        let outcome = self.outcomes.get(&id).cloned();
+        self.queue.read_front(id);
+        self.leave(id, seat);
+        if self
+            .queue
+            .request(id)
+            .is_some_and(|r| r.waiters.count() == 0 && r.status != Status::Stopped(Stop::Withdrawn))
+        {
+            self.forget(id);
+        }
+        outcome
     }
 
     /// How long ago front request `id` was asked, in ms.
@@ -312,14 +360,16 @@ impl InputQueue {
         Some(self.now().saturating_sub(asked))
     }
 
-    /// Front request `id` ran, or `failure` says why it could not.
-    pub fn finish_front(&mut self, id: RequestId, failure: Option<String>) {
+    /// Front request `id` ran, or `failure` says why it could not. `sent`
+    /// is what its run knows of the input that went out: text can stop
+    /// with some of it typed.
+    pub fn finish_front(&mut self, id: RequestId, failure: Option<String>, sent: Option<bool>) {
         let now = self.now();
-        let sent = failure.is_none();
+        let completed = failure.is_none();
         if let Some(why) = failure {
             self.failures.insert(id, why);
         }
-        self.queue.finish_front(id, sent, now);
+        self.queue.finish_front(id, completed, sent, now);
         self.tick();
     }
 
@@ -331,8 +381,9 @@ impl InputQueue {
 
     /// The app a front request of `display` has waited on for at least
     /// `WAITING_LINE_MS`, for the display's card: a quiet line, with no
-    /// notification. The agent's next action replaces the request, and the
-    /// line goes with it.
+    /// notification. It goes once no call waits for the request, as "Let
+    /// the agent continue" would run nothing, or the agent's next action
+    /// replaces it.
     pub fn waiting_line(&self, display: DisplayId) -> Option<String> {
         let now = self.now();
         self.queue
@@ -340,7 +391,8 @@ impl InputQueue {
             .filter(|r| {
                 r.owner.display == display
                     && (self.previews.contains(&r.id)
-                        || now.saturating_sub(r.times.asked) >= self.line_ms)
+                        || (self.queue.runnable(r)
+                            && now.saturating_sub(r.times.asked) >= self.line_ms))
             })
             .find_map(|r| Some(self.fronts.get(&r.id)?.app.clone()))
     }
@@ -368,11 +420,12 @@ impl InputQueue {
                 pid: 0,
                 app,
                 look: None,
+                element: None,
             },
         );
-        let now = self.now();
-        self.queue.detach(id, now);
-        self.tick();
+        if let Some(seat) = self.queue.seat(id) {
+            self.detach(id, seat);
+        }
         Ok(id)
     }
 
@@ -428,67 +481,105 @@ impl InputQueue {
         self.plans.get(&id)
     }
 
-    /// The agent's call waits for `id` again, if it can run.
-    /// Whether this call now counts as one of the request's waiters: it
-    /// has a plan to run, and is still queued.
-    pub fn attach(&mut self, id: RequestId) -> bool {
-        let queued = self
-            .queue
-            .request(id)
-            .is_some_and(|r| r.status == Status::Queued);
-        if queued && (self.plans.contains_key(&id) || self.fronts.contains_key(&id)) {
-            let now = self.now();
-            self.queue.attach(id, now);
-            self.tick();
-            return true;
+    /// Join a loan through cleanup, or a front request until its result is read.
+    pub fn attach(&mut self, id: RequestId) -> Option<Seat> {
+        if !self.fronts.contains_key(&id) && !self.plans.contains_key(&id) {
+            return None;
         }
-        false
+        let now = self.now();
+        let seat = self.queue.attach(id, now);
+        self.tick();
+        seat
     }
 
-    /// Whether a request counts the call that submitted it as a waiter: one
-    /// with a plan, still queued.
-    pub fn counts_submitter(&self, id: RequestId) -> bool {
-        self.plans.contains_key(&id)
-            && self
-                .queue
-                .request(id)
-                .is_some_and(|r| r.status == Status::Queued && r.attached())
+    /// The seat counted by submission or retry, including during cleanup.
+    pub fn submitter_seat(&self, id: RequestId) -> Option<Seat> {
+        let r = self
+            .queue
+            .request(id)
+            .filter(|r| r.attached() && r.counts_waiter())?;
+        let waits = r.front || self.plans.contains_key(&id);
+        waits.then(|| self.queue.seat(id)).flatten()
+    }
+
+    /// Whether front request `id` waits, and the call of `seat` may start or
+    /// end it: not one from before a Takeover, also while a newer call
+    /// waits.
+    pub fn may_decide(&self, id: RequestId, seat: Option<&Seat>) -> bool {
+        self.queue
+            .request(id)
+            .is_some_and(|r| r.front && r.status == Status::Queued)
+            && seat.is_some_and(|s| !self.queue.outdated(id, s))
+    }
+
+    /// Whether front request `id` waits, and the call of `seat` may not
+    /// start it: it came before a Takeover of the display, and leaves.
+    pub fn outdated(&self, id: RequestId, seat: Option<&Seat>) -> bool {
+        self.queue
+            .request(id)
+            .is_some_and(|r| r.front && r.status == Status::Queued)
+            && seat.is_some_and(|s| self.queue.outdated(id, s))
     }
 
     /// One look by a call waiting on `id`: whether it keeps waiting. It
     /// waits while the request does, until `expired`, and past it while a
     /// started loan releases its inputs. A call that leaves, however it
-    /// leaves, first gives up its place among the waiters (`registered`),
-    /// so its request can't run after the call answered (#342).
+    /// leaves, first gives up its place among the waiters (`seat`), so its
+    /// request can't run after the call answered (#342).
     pub fn wait_look(
         &mut self,
         id: Option<RequestId>,
         waits: bool,
-        registered: &mut bool,
+        seat: &mut Option<Seat>,
         expired: bool,
         paused: bool,
     ) -> bool {
-        let waiting = waits && id.is_some_and(|r| self.awaits(r, paused));
+        let waiting =
+            waits && id.is_some_and(|r| self.awaits(r, paused) && !self.outdated(r, seat.as_ref()));
         let running = id.is_some_and(|r| {
             self.queue
                 .request(r)
                 .is_some_and(|r| matches!(r.status, Status::Running | Status::Stopping(_)))
         });
         let keep = waiting && (running || !expired);
-        if !keep
-            && core::mem::take(registered)
-            && let Some(r) = id
-        {
-            self.detach(r);
+        if !keep && let Some(r) = id {
+            self.leave(r, seat);
         }
         keep
     }
 
+    /// Return the last observer's answer before retiring a one-shot loan.
+    pub fn read_wait_result<H>(
+        &mut self,
+        displays: &Displays<H>,
+        owner: &Owner,
+        id: RequestId,
+        paused: bool,
+    ) -> Value {
+        let state = self.status_with_queue(displays, owner, Some(id), paused);
+        if self.request_for(owner, id).is_ok() {
+            self.finish_unattended_loan(id);
+        }
+        state
+    }
+
     /// The agent's call gave up waiting; the request keeps its place.
-    pub fn detach(&mut self, id: RequestId) {
+    pub fn detach(&mut self, id: RequestId, seat: Seat) {
         let now = self.now();
-        self.queue.detach(id, now);
+        self.queue.detach(id, seat, now);
         self.tick();
+    }
+
+    /// Release a cancelled call's seat before the next loan can start.
+    pub fn cancel_wait(&mut self, id: RequestId, seat: Seat) {
+        self.detach(id, seat);
+        self.finish_unattended_loan(id);
+    }
+
+    fn leave(&mut self, id: RequestId, seat: &mut Option<Seat>) {
+        if let Some(seat) = seat.take() {
+            self.detach(id, seat);
+        }
     }
 
     pub fn request_for(&self, owner: &Owner, id: RequestId) -> Result<(), String> {
@@ -558,11 +649,13 @@ impl InputQueue {
         self.tick();
     }
 
+    /// Forget what `matches`' requests came to, except a front request a
+    /// call has yet to read.
     pub(super) fn forget_terminal(&mut self, matches: impl Fn(&Owner) -> bool) {
         let terminal: Vec<_> = self
             .queue
             .requests()
-            .filter(|r| r.status.terminal() && matches(&r.owner))
+            .filter(|r| r.status.terminal() && matches(&r.owner) && !r.unread())
             .map(|r| r.id)
             .collect();
         for id in terminal {

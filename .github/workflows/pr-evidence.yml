@@ -1,6 +1,7 @@
 # Checks what a pull request's description must show: Before and After
-# screenshots for a UI change, and a changeset (or a checked "Not needed")
-# for an app change. CONTRIBUTING.md, Commits and pull requests, says how.
+# screenshots for a UI change, a changeset (or a checked "Not needed") for
+# an app change, and a reason for adding much code. CONTRIBUTING.md, Commits
+# and pull requests, says how.
 name: PR evidence
 
 # No paths filter: a required check whose workflow never starts stays
@@ -100,4 +101,20 @@ jobs:
           files="$(mktemp)"
           gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --paginate \
             --jq '.[] | "\(.status)\t\(.filename)\t\(.previous_filename // "")"' > "$files"
+          "$check" < "$files"
+      - name: Does a pull request that adds much code say why?
+        env:
+          GH_TOKEN: ${{ github.token }}
+          PR_NUMBER: ${{ github.event.pull_request.number }}
+          PR_BODY: ${{ github.event.pull_request.body }}
+        run: |
+          set -euo pipefail
+          check=.github/scripts/check-pr-growth.sh
+          if [[ ! -f "$check" ]]; then
+            echo "$check is not on the base commit yet: nothing to check."
+            exit 0
+          fi
+          files="$(mktemp)"
+          gh api "repos/${GITHUB_REPOSITORY}/pulls/${PR_NUMBER}/files" --paginate \
+            --jq '.[] | "\(.additions)\t\(.deletions)\t\(.filename)"' > "$files"
           "$check" < "$files"

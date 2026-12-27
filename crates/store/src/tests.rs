@@ -3,6 +3,139 @@ use crate::migration::legacy_files;
 use crate::part::{prune_set_aside, quarantine, set_aside_exists};
 
 #[test]
+fn app_notes_publish_successful_edits_only_in_their_instance() {
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Store::open(dir.path(), Some("e2e"));
+    let store = open();
+    let app = "test.editor";
+    assert!(store.app_note(app).is_none());
+    let save = || store.write_app_note(app, "Use Tab", false).unwrap().1;
+    assert!(save());
+    assert!(!save());
+    assert!(!store.write_app_note(app, "Use Tab", true).unwrap().1);
+    assert!(
+        store
+            .change_app_notes(|notes| {
+                notes.delete(app);
+                notes.set(app, "")
+            })
+            .is_err()
+    );
+    assert_eq!(store.app_notes_revision(), 1);
+    assert_eq!(store.app_note(app).unwrap().text, "Use Tab");
+    assert_eq!(open().app_notes(), store.app_notes());
+    assert!(Store::open(dir.path(), None).app_note(app).is_none());
+    assert_eq!(store.remove_app_note(app, false), Ok((true, None)));
+    assert!(open().app_note(app).is_none());
+}
+
+#[test]
+fn a_failed_first_read_never_replaces_the_saved_app_notes() {
+    use agent_screen_model::{app_notes::NoteError, display_drag::Layouts};
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Store::open(dir.path(), Some("e2e"));
+    let saved = open();
+    saved.write_app_note("test.one", "Use Tab", false).unwrap();
+    saved
+        .write_app_note("test.two", "Use Return", false)
+        .unwrap();
+    drop(saved);
+
+    let store = open();
+    assert!(store.get::<Layouts>().is_none());
+    let other = rusqlite::Connection::open(dir.path().join("state-e2e.sqlite3")).unwrap();
+    other
+        .execute_batch("ALTER TABLE record RENAME TO away")
+        .unwrap();
+    assert!(store.app_note("test.one").is_none());
+    assert_eq!(
+        store.write_app_note("test.three", "Use Esc", false),
+        Err(NoteError::Unreadable)
+    );
+    assert_eq!(store.remove_app_note("test.one", false), Err(Unreadable));
+    other
+        .execute_batch("ALTER TABLE away RENAME TO record")
+        .unwrap();
+
+    store
+        .write_app_note("test.three", "Use Esc", false)
+        .unwrap();
+    let after = open();
+    assert_eq!(after.app_note("test.one").unwrap().text, "Use Tab");
+    assert_eq!(after.app_note("test.two").unwrap().text, "Use Return");
+}
+
+#[test]
+fn display_layouts_survive_restart_only_in_their_own_instance() {
+    use agent_screen_model::display_drag::Layouts;
+
+    let dir = tempfile::tempdir().unwrap();
+    let open = || Store::open(dir.path(), Some("e2e"));
+    let text = r#"[{"left":[-1920.0,0.0,1920.0,1080.0],"main":[0.0,0.0,1728.0,1117.0]}]"#;
+    let layouts = Layouts::decode(text).unwrap();
+    assert!(open().put(&layouts));
+    assert_eq!(open().get::<Layouts>().unwrap().encode(), text);
+    assert!(Store::open(dir.path(), None).get::<Layouts>().is_none());
+}
+
+#[test]
+fn display_layouts_decode_caps_oversized_records_and_rejects_corrupted_json() {
+    use agent_screen_model::display_drag::Layouts;
+
+    let entry = |i: usize| {
+        format!(r#"{{"main-{i}":[0.0,0.0,1728.0,1117.0],"side-{i}":[1728.0,0.0,1920.0,1080.0]}}"#)
+    };
+    let oversized = format!("[{}]", (0..40).map(entry).collect::<Vec<_>>().join(","));
+    let decoded = Layouts::decode(&oversized).unwrap();
+    assert_eq!(decoded.len(), Layouts::MAX);
+    let expected = format!(
+        "[{}]",
+        (0..Layouts::MAX).map(entry).collect::<Vec<_>>().join(",")
+    );
+    assert_eq!(decoded.encode(), expected);
+
+    let dir = tempfile::tempdir().unwrap();
+    assert!(Store::open(dir.path(), Some("e2e")).put(&Layouts::default()));
+    let db = rusqlite::Connection::open(dir.path().join("state-e2e.sqlite3")).unwrap();
+    db.execute(
+        "INSERT OR REPLACE INTO record (key, value, updated_ms) VALUES ('display-layouts', ?1, 1)",
+        rusqlite::params![oversized],
+    )
+    .unwrap();
+    let from_disk = Store::open(dir.path(), Some("e2e"))
+        .get::<Layouts>()
+        .unwrap();
+    assert_eq!(from_disk.len(), Layouts::MAX);
+    assert_eq!(from_disk.encode(), expected);
+
+    db.execute(
+        "INSERT OR REPLACE INTO record (key, value, updated_ms) VALUES ('display-layouts', 'not json', 2)",
+        [],
+    )
+    .unwrap();
+    assert!(
+        Store::open(dir.path(), Some("e2e"))
+            .get::<Layouts>()
+            .is_none()
+    );
+
+    let duplicate = format!("[{},{}]", entry(0), entry(0));
+    assert_eq!(Layouts::decode(&duplicate).unwrap().len(), 1);
+
+    assert!(Layouts::decode("not json").is_none());
+    assert!(Layouts::decode("{}").is_none());
+    assert!(Layouts::decode(r#"[{"main":[0.0,0.0]}]"#).is_none());
+    assert!(Layouts::decode(r#"[{"main":["x",0.0,100.0,100.0]}]"#).is_none());
+    let trailing_corrupt = format!(
+        "[{},{}]",
+        (0..Layouts::MAX).map(entry).collect::<Vec<_>>().join(","),
+        r#"{"bad":[1.0,2.0]}"#
+    );
+    assert!(Layouts::decode(&trailing_corrupt).is_none());
+}
+
+#[test]
 fn markers_match_without_case() {
     let dir = tempfile::tempdir().unwrap();
     let dir = dir.path();

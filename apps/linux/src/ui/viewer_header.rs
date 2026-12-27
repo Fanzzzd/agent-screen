@@ -1,179 +1,250 @@
-//! Viewer header bar: display switcher pills, Takeover / Hand-back CTA,
-//! Takeover-gated clipboard sync buttons, and End Display action.
-
-use super::Viewer;
-use crate::ui::i18n::t;
-use crate::ui::theme::Theme;
+//! Linux display adapter and clipboard controls for the shared desktop pages.
+use super::{DisplayId, LinuxMouseButton, UiDisplaySnapshot, Viewer, t};
+use agent_screen_ui::{
+    Theme, desktop,
+    viewer::{self, Action, Mode},
+};
 use gpui::{
-    AnyElement, Context, InteractiveElement, IntoElement, ParentElement, SharedString,
-    StatefulInteractiveElement, Styled, div, px,
+    AnyElement, Context, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, Window, canvas, div, px,
 };
 
 impl Viewer {
-    pub(super) fn render_header(&self, theme: &Theme, cx: &mut Context<Self>) -> AnyElement {
-        let tabs = self.render_display_tabs(theme, cx);
-        let actions = self.render_header_actions(theme, cx);
-        div()
-            .flex_none()
-            .h(px(50.0))
-            .px(px(14.0))
-            .border_b_1()
-            .border_color(theme.hairline)
-            .flex()
-            .items_center()
-            .justify_between()
-            .gap(px(12.0))
-            .child(tabs)
-            .child(actions)
+    fn display<'a>(&'a self, d: &'a UiDisplaySnapshot) -> desktop::Display<'a> {
+        let mode = if d.user_takeover {
+            Mode::Takeover
+        } else if d.help_reason.is_some() {
+            Mode::Help
+        } else {
+            Mode::Agent
+        };
+        desktop::Display {
+            id: u64::from(d.id),
+            label: &d.label,
+            agent: &d.client,
+            mode,
+            frame: if self.peeking {
+                self.thumbs.get(&d.id)
+            } else {
+                self.frame.as_ref()
+            },
+            t,
+        }
+    }
+
+    pub(super) fn peek(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        let tiles = self.displays.iter().map(|d| {
+            let id = d.id;
+            let view = cx.weak_entity();
+            self.display(d).tile(theme, move |window, cx| {
+                view.update(cx, |this, cx| {
+                    if this.displays.iter().any(|d| d.id == id) {
+                        this.select_display(Some(id), window, cx);
+                    }
+                })
+                .ok();
+            })
+        });
+        desktop::peek_page(
+            theme,
+            tiles,
+            desktop::peek_tools(theme, t("Hide Viewer", "隐藏 Viewer")),
+        )
+    }
+
+    pub(super) fn viewer(
+        &self,
+        disp: &UiDisplaySnapshot,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+    ) -> AnyElement {
+        let id = disp.id;
+        let mut details = Vec::new();
+        if self.closing {
+            let view = cx.weak_entity();
+            details.push(desktop::confirmation(theme, t, move |yes, cx| {
+                view.update(cx, |this, cx| {
+                    this.closing = false;
+                    if yes && this.selected_id == Some(id) {
+                        this.core.ui_end_display(id).ok();
+                    }
+                    cx.notify();
+                })
+                .ok();
+            }));
+        }
+        if let Some(reason) = &disp.help_reason {
+            details.push(
+                div()
+                    .id(("help-details", u64::from(id)))
+                    .flex_none()
+                    .max_h(px(92.))
+                    .overflow_y_scroll()
+                    .px(px(16.))
+                    .pb(px(8.))
+                    .text_size(px(12.))
+                    .text_color(theme.label)
+                    .child(reason.clone())
+                    .into_any_element(),
+            );
+        }
+        if let Some(note) = &self.status_notice {
+            details.push(
+                div()
+                    .px(px(16.))
+                    .pb(px(6.))
+                    .text_size(px(12.))
+                    .text_color(theme.accent)
+                    .child(note.clone())
+                    .into_any_element(),
+            );
+        }
+        if self.password_focused {
+            details.push(
+                div()
+                    .px(px(16.))
+                    .pb(px(6.))
+                    .text_size(px(12.))
+                    .text_color(theme.orange)
+                    .child(t(
+                        "Password field focused (keystrokes private)",
+                        "密码输入框已聚焦（按键保密）",
+                    ))
+                    .into_any_element(),
+            );
+        }
+        let bounds_cell = self.screen_bounds.clone();
+        let tracker = canvas(
+            move |bounds, _, _| bounds_cell.set(Some(bounds)),
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .size_full();
+        let view = cx.weak_entity();
+        let extra = (disp.user_takeover && self.frame.is_some())
+            .then(|| Self::clipboard_actions(id, theme, cx).into_any_element());
+        self.display(disp)
+            .viewer(
+                theme,
+                extra,
+                details,
+                |screen| {
+                    if self.frame.is_none() {
+                        return screen;
+                    }
+                    screen
+                        .track_focus(&self.focus_handle)
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::on_screen_mouse_down))
+                        .on_mouse_down(MouseButton::Right, cx.listener(Self::on_screen_mouse_down))
+                        .on_mouse_down(MouseButton::Middle, cx.listener(Self::on_screen_mouse_down))
+                        .on_mouse_up(MouseButton::Left, cx.listener(Self::on_screen_mouse_up))
+                        .on_mouse_up(MouseButton::Right, cx.listener(Self::on_screen_mouse_up))
+                        .on_mouse_up(MouseButton::Middle, cx.listener(Self::on_screen_mouse_up))
+                        .on_mouse_up_out(MouseButton::Left, cx.listener(Self::on_screen_mouse_up))
+                        .on_mouse_up_out(MouseButton::Right, cx.listener(Self::on_screen_mouse_up))
+                        .on_mouse_up_out(MouseButton::Middle, cx.listener(Self::on_screen_mouse_up))
+                        .on_mouse_move(cx.listener(Self::on_screen_mouse_move))
+                        .on_scroll(cx.listener(Self::on_screen_scroll))
+                        .on_key_down(cx.listener(Self::on_screen_key_down))
+                        .child(tracker)
+                },
+                move |action, window, cx| {
+                    view.update(cx, |this, cx| {
+                        if this.selected_id != Some(id) || this.peeking {
+                            return;
+                        }
+                        this.handle_action(id, action, window, cx);
+                    })
+                    .ok();
+                },
+            )
             .into_any_element()
     }
-
-    fn render_display_tabs(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
-        let mut tabs = div().flex().items_center().gap(px(6.0));
-        for disp in &self.displays {
-            let id = disp.id;
-            let is_active = Some(id) == self.selected_id;
-            let dot = if disp.help_reason.is_some() {
-                theme.orange
-            } else if disp.in_takeover {
-                theme.green
-            } else {
-                theme.accent
-            };
-            tabs = tabs.child(
-                div()
-                    .id(gpui::ElementId::NamedInteger("tab".into(), u64::from(id)))
-                    .px(px(10.0))
-                    .py(px(5.0))
-                    .rounded(px(8.0))
-                    .bg(if is_active {
-                        theme.control_hover
-                    } else {
-                        theme.control
-                    })
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .cursor_pointer()
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.select_display(Some(id), window, cx);
-                    }))
-                    .child(div().w(px(7.0)).h(px(7.0)).rounded(px(4.0)).bg(dot))
-                    .child(
-                        div()
-                            .text_size(px(12.0))
-                            .text_color(theme.label)
-                            .child(disp.label.clone()),
-                    ),
-            );
+    fn handle_action(
+        &mut self,
+        id: DisplayId,
+        action: Action,
+        window: &mut Window,
+        cx: &mut Context<Self>,
+    ) {
+        self.closing = action == Action::Close;
+        match action {
+            Action::TakeOver => {
+                if self.core.ui_take_over(id).is_ok() {
+                    window.focus(&self.focus_handle, cx);
+                }
+            }
+            Action::Resume => {
+                self.release_pressed_buttons();
+                self.core.ui_hand_back(id).ok();
+            }
+            Action::Collapse => self.show_peek(window, cx),
+            Action::Close | Action::Pause | Action::Review => {}
         }
-        tabs
+        self.sync_displays(self.core.ui_snapshots(), window, cx);
     }
 
-    fn render_header_actions(&self, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
-        let mut actions = div().flex().items_center().gap(px(8.0));
-        let Some(disp) = self.current_display().cloned() else {
-            return actions;
-        };
-        let id = disp.id;
-        let status_text = if disp.help_reason.is_some() {
-            t("Help Requested", "请求协助")
-        } else if disp.in_takeover {
-            t("You are in control", "已接管")
-        } else {
-            t("Agent working", "Agent 运行中")
-        };
-        actions = actions.child(
-            div()
-                .text_size(px(12.0))
-                .text_color(theme.secondary)
-                .child(status_text),
-        );
-
-        if disp.in_takeover {
-            actions = actions
-                .child(
-                    action_button(
-                        "paste-clip",
-                        t("Paste -> Display", "粘贴到屏幕"),
-                        theme.control,
-                        theme.label,
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.paste_host_clipboard(id, cx);
-                    })),
-                )
-                .child(
-                    action_button(
-                        "copy-clip",
-                        t("Copy -> Host", "复制到本机"),
-                        theme.control,
-                        theme.label,
-                    )
-                    .on_click(cx.listener(move |this, _, window, cx| {
-                        this.copy_display_clipboard(id, window, cx);
-                    })),
-                )
-                .child(
-                    action_button(
-                        "hand-back",
-                        t("Let Agent Continue", "交还给 Agent"),
-                        theme.accent,
-                        gpui::rgb(0x00ff_ffff).into(),
-                    )
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.core.ui_hand_back(id).ok();
-                        this.displays = this.core.ui_snapshots();
-                        this.password_focused = false;
-                        cx.notify();
-                    })),
-                );
-        } else {
-            actions = actions.child(
-                action_button(
-                    "take-over",
-                    t("Take Over", "接管屏幕"),
-                    theme.accent,
-                    gpui::rgb(0x00ff_ffff).into(),
+    fn clipboard_actions(id: DisplayId, theme: &Theme, cx: &mut Context<Self>) -> gpui::Div {
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(6.))
+            .child(
+                viewer::circle(
+                    "paste-clip",
+                    "icons/clipboard-in.svg",
+                    t("Copy to Display Clipboard", "复制到显示器剪贴板"),
+                    theme,
                 )
                 .on_click(cx.listener(move |this, _, window, cx| {
-                    window.focus(&this.focus_handle, cx);
-                    this.core.ui_take_over(id).ok();
-                    this.displays = this.core.ui_snapshots();
-                    cx.notify();
+                    this.paste_host_clipboard(id, window, cx);
                 })),
-            );
-        }
-
-        actions.child(
-            action_button(
-                "end-display",
-                t("End", "结束"),
-                theme.red,
-                gpui::rgb(0x00ff_ffff).into(),
             )
-            .on_click(cx.listener(move |this, _, window, cx| {
-                this.core.ui_end_display(id).ok();
-                this.sync_displays(this.core.ui_snapshots(), window, cx);
-            })),
-        )
+            .child(
+                viewer::circle(
+                    "copy-clip",
+                    "icons/clipboard-out.svg",
+                    t("Copy to Computer Clipboard", "复制到本机剪贴板"),
+                    theme,
+                )
+                .on_click(cx.listener(move |this, _, window, cx| {
+                    this.copy_display_clipboard(id, window, cx);
+                })),
+            )
+    }
+}
+pub(super) fn pick_selected(
+    displays: &[UiDisplaySnapshot],
+    preferred: Option<DisplayId>,
+) -> Option<DisplayId> {
+    if let Some(id) = preferred
+        && displays.iter().any(|d| d.id == id)
+    {
+        return Some(id);
+    }
+    displays
+        .iter()
+        .find(|d| d.help_reason.is_some())
+        .or_else(|| displays.first())
+        .map(|d| d.id)
+}
+
+pub(super) const fn map_mouse_button(button: MouseButton) -> Option<LinuxMouseButton> {
+    match button {
+        MouseButton::Left => Some(LinuxMouseButton::Left),
+        MouseButton::Right => Some(LinuxMouseButton::Right),
+        MouseButton::Middle => Some(LinuxMouseButton::Middle),
+        MouseButton::Navigate(_) => None,
     }
 }
 
-fn action_button(
-    id: &'static str,
-    label: &'static str,
-    bg: gpui::Hsla,
-    fg: gpui::Hsla,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-        .id(id)
-        .px(px(10.0))
-        .py(px(5.0))
-        .rounded(px(7.0))
-        .bg(bg)
-        .text_size(px(12.0))
-        .text_color(fg)
-        .cursor_pointer()
-        .child(SharedString::from(label))
+pub(super) const fn gpui_mods(m: gpui::Modifiers) -> agent_screen_model::keychord::Modifiers {
+    agent_screen_model::keychord::Modifiers {
+        control: m.control,
+        alt: m.alt,
+        shift: m.shift,
+        command: m.platform,
+        function: false,
+    }
 }

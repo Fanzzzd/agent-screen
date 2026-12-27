@@ -4,6 +4,9 @@
 //! window list's owner name, "`WeCom`", and every answer was the same
 //! `not_found`.
 
+mod candidates;
+pub use candidates::{CandidatePlan, CandidateWindow, WindowKind, select_candidates};
+
 use crate::model::Rect;
 #[cfg(not(test))]
 use crate::prelude::*;
@@ -124,6 +127,13 @@ pub enum WindowSighting {
     /// On the user's screen, but a panel, dialog or menu rather than a
     /// document window.
     NotDocument { app: String },
+    /// An out-of-process hosted open/save panel that Accessibility cannot
+    /// move (#694). `holder` is `Some` when stranded on an Agent Display, or
+    /// `None` on the user's screen.
+    HostedPanel {
+        app: Option<String>,
+        holder: Option<Holder>,
+    },
     /// On another Agent Display, which `Holder` has.
     OnAgentDisplay(Holder),
 }
@@ -215,6 +225,9 @@ pub fn no_window_named(id: i64, sighting: &WindowSighting, holder_label: Option<
         WindowSighting::NotDocument { app } => format!(
             "window {id} ({app}) is a panel or dialog; place_window moves document windows. Place the {app} window it belongs to"
         ),
+        WindowSighting::HostedPanel { app, holder } => {
+            hosted_panel_window_message(id, app.as_deref(), *holder, holder_label)
+        }
         WindowSighting::OnAgentDisplay(Holder::Mine) => format!(
             "window {id} is on another of your Agent Displays, and it moved or closed while place_window looked for it. Call list_windows on your displays, then place_window again"
         ),
@@ -255,6 +268,13 @@ pub enum AppSighting {
     PutAway { name: String, why: PutAway },
     /// Its only windows on screen are panels and dialogs.
     OnlyPanels { name: String },
+    /// Its only matching windows on screen are out-of-process hosted open/save
+    /// panels that Accessibility cannot move (#694). `holder` is `Some` when
+    /// stranded on Agent Display(s), or `None` on the user's screen.
+    OnlyHostedPanels {
+        name: String,
+        holder: Option<Holder>,
+    },
     /// Its document window is on this display already.
     OnThisDisplay { window_id: u32 },
     /// Its document windows on screen are on other Agent Displays, which
@@ -351,6 +371,9 @@ pub fn no_app_window_named(
         AppSighting::OnlyPanels { name } => format!(
             "{name}'s only windows on the user's screen are panels or dialogs; place_window moves document windows. Ask the user to open its main window"
         ),
+        AppSighting::OnlyHostedPanels { name, holder } => {
+            hosted_panel_app_message(name, *holder, holder_label, plural)
+        }
         AppSighting::OnThisDisplay { window_id } => format!(
             "its window {window_id} is on your display already; pass that window_id to set its frame"
         ),
@@ -499,6 +522,104 @@ pub fn system_window_note(window: u32, app: &str) -> String {
     format!(
         "Window {window} ({app}) is a macOS system window that opened on this display; it isn't part of your task. Don't click, close or place it. If it covers what you need, call request_help so the user can deal with it."
     )
+}
+
+fn hosted_panel_window_message(
+    id: i64,
+    app: Option<&str>,
+    holder: Option<Holder>,
+    holder_label: Option<&str>,
+) -> String {
+    let named = match app {
+        Some(app) if !app.is_empty() => format!(" ({app})"),
+        _ => String::new(),
+    };
+    match holder {
+        None => format!(
+            "window {id}{named} is an open or save panel hosted out of process, which Accessibility cannot move; place_window moves document windows. Dismiss the panel or place the document window it belongs to"
+        ),
+        Some(Holder::Mine) => format!(
+            "window {id}{named} is an open or save panel hosted out of process on {}, which Accessibility cannot move; dismiss it there or work on that display instead of calling place_window",
+            holder_label.unwrap_or("one of your Agent Displays")
+        ),
+        Some(Holder::OtherSession) => format!(
+            "window {id} is an open or save panel hosted out of process on {}, which another agent session holds. Accessibility cannot move a hosted panel, so place_window cannot bring it over",
+            holder_label.unwrap_or("another Agent Display")
+        ),
+        Some(Holder::Review) => format!(
+            "window {id}{named} is an open or save panel hosted out of process stranded on {}, an Agent Display whose session ended, waiting for review. Accessibility cannot move a hosted panel, so place_window cannot bring it over; review or dismiss the panel there",
+            holder_label.unwrap_or("an Agent Display")
+        ),
+        Some(Holder::Unheld) => format!(
+            "window {id}{named} is an open or save panel hosted out of process stranded on {}, an Agent Display no agent session uses. Accessibility cannot move a hosted panel, so place_window cannot bring it over; dismiss the panel there or open the app's document window",
+            holder_label.unwrap_or("an Agent Display")
+        ),
+        Some(Holder::Other) => format!(
+            "window {id} is an open or save panel hosted out of process on {}, a display this Agent Screen doesn't manage. Accessibility cannot move a hosted panel, so place_window cannot bring it over; dismiss it there",
+            holder_label.unwrap_or("a display this Agent Screen doesn't manage")
+        ),
+    }
+}
+
+fn hosted_panel_app_message(
+    name: &str,
+    holder: Option<Holder>,
+    holder_label: Option<&str>,
+    plural: bool,
+) -> String {
+    match holder {
+        None => format!(
+            "{name}'s only window on the user's screen is an open or save panel hosted out of process, which Accessibility cannot move; place_window moves document windows. Dismiss the panel or ask the user to open its main window"
+        ),
+        Some(Holder::Mine) => format!(
+            "{name}'s only window on {} is an open or save panel hosted out of process, which Accessibility cannot move; dismiss it there or open a document window",
+            holder_label.unwrap_or("your Agent Displays")
+        ),
+        Some(Holder::OtherSession) => match holder_label {
+            Some(label) if plural => format!(
+                "{name}'s only windows on screen are open or save panels hosted out of process on {label}, which other agent sessions hold. Accessibility cannot move a hosted panel; wait for those sessions to dismiss them"
+            ),
+            Some(label) => format!(
+                "{name}'s only window on screen is an open or save panel hosted out of process on {label}, which another agent session holds. Accessibility cannot move a hosted panel; wait for that session to dismiss it"
+            ),
+            None => format!(
+                "{name}'s only windows on screen are open or save panels hosted out of process on other Agent Displays, which other agent sessions hold. Accessibility cannot move a hosted panel; wait for those sessions to dismiss them"
+            ),
+        },
+        Some(Holder::Review) => match holder_label {
+            Some(label) if plural => format!(
+                "{name}'s only windows on screen are open or save panels hosted out of process stranded on {label}, Agent Displays whose sessions ended, waiting for review. Accessibility cannot move a hosted panel; review or dismiss the panels there"
+            ),
+            Some(label) => format!(
+                "{name}'s only window on screen is an open or save panel hosted out of process stranded on {label}, an Agent Display whose session ended, waiting for review. Accessibility cannot move a hosted panel; review or dismiss the panel there"
+            ),
+            None => format!(
+                "{name}'s only window on screen is an open or save panel hosted out of process stranded on an Agent Display whose session ended, waiting for review. Accessibility cannot move a hosted panel; review or dismiss the panel there"
+            ),
+        },
+        Some(Holder::Unheld) => match holder_label {
+            Some(label) if plural => format!(
+                "{name}'s only windows on screen are open or save panels hosted out of process stranded on {label}, Agent Displays no agent session uses. Accessibility cannot move a hosted panel; dismiss the panels there or open a document window"
+            ),
+            Some(label) => format!(
+                "{name}'s only window on screen is an open or save panel hosted out of process stranded on {label}, an Agent Display no agent session uses. Accessibility cannot move a hosted panel; dismiss the panel there or open a document window"
+            ),
+            None => format!(
+                "{name}'s only window on screen is an open or save panel hosted out of process stranded on an Agent Display no agent session uses. Accessibility cannot move a hosted panel; dismiss the panel there or open a document window"
+            ),
+        },
+        Some(Holder::Other) => match holder_label {
+            Some(label) if plural => format!(
+                "{name}'s only windows on screen are open or save panels hosted out of process on {label}, displays this Agent Screen doesn't manage. Accessibility cannot move a hosted panel; dismiss the panels there"
+            ),
+            Some(label) => format!(
+                "{name}'s only window on screen is an open or save panel hosted out of process on {label}, a display this Agent Screen doesn't manage. Accessibility cannot move a hosted panel; dismiss the panel there"
+            ),
+            None => format!(
+                "{name}'s only window on screen is an open or save panel hosted out of process on a display this Agent Screen doesn't manage. Accessibility cannot move a hosted panel; dismiss the panel there"
+            ),
+        },
+    }
 }
 
 #[cfg(test)]

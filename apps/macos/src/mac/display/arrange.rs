@@ -14,8 +14,8 @@ pub(super) static FILLERS: parking_lot::Mutex<Vec<VirtualDisplay>> =
 pub(super) const MAX_FILLERS: usize = 2;
 
 /// Whether `id` is one of this instance's displays, Spares included: an
-/// Agent Screen display whose serial this app holds. Serial ranges differ
-/// per instance.
+/// Agent Screen display whose serial this app holds. `Serial::lease` skips
+/// the serials of other instances' displays.
 pub(crate) fn is_ours(id: u32) -> bool {
     cg::is_agent_screen(id) && SERIALS.lock().contains(&cg::serial(id))
 }
@@ -23,6 +23,25 @@ pub(crate) fn is_ours(id: u32) -> bool {
 /// Ids of the kept twins.
 pub(crate) fn filler_ids() -> Vec<u32> {
     FILLERS.lock().iter().map(|d| d.id).collect()
+}
+
+/// The fillers, each with its serial and the first of its range.
+pub(crate) fn fillers() -> Vec<(u32, (u32, u32))> {
+    let fillers = FILLERS.lock();
+    fillers
+        .iter()
+        .filter_map(|d| Some((d.id, d.lease()?)))
+        .collect()
+}
+
+/// They went, whatever the old side says.
+pub(crate) fn drop_fillers() {
+    let gone = std::mem::take(&mut *FILLERS.lock());
+    drop(gone);
+}
+
+pub(crate) fn add_filler(display: VirtualDisplay) {
+    FILLERS.lock().push(display);
 }
 
 /// Whether `id` shares its unit number with a display of Agent Screen's,
@@ -83,9 +102,6 @@ pub(crate) fn release_fillers(old: &arrangement::OldSide) -> bool {
 /// WindowServer has only just added ignores the configuration, so callers
 /// try again.
 pub(crate) fn tuck_away(id: u32, virtual_ids: &[u32]) -> bool {
-    if knob("AGENTSCREEN_NO_PARK").is_some() {
-        return true;
-    }
     tuck_away_restoring(id, virtual_ids, &[], &[])
 }
 

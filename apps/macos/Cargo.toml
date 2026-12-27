@@ -1,6 +1,6 @@
 [package]
 name = "agent-screen"
-version = "0.1.59"
+version = "0.1.63"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -28,6 +28,8 @@ parking_lot.workspace = true
 plist.workspace = true
 rustc-hash.workspace = true
 scopeguard = "1"
+sha2.workspace = true
+tempfile.workspace = true
 thiserror.workspace = true
 tokio = { workspace = true, features = ["rt", "rt-multi-thread", "macros", "net", "io-util", "sync", "time", "fs"] }
 tokio-util.workspace = true
@@ -38,7 +40,9 @@ log.workspace = true
 regex.workspace = true
 agent-screen-mcp.workspace = true
 agent-screen-colorsync.workspace = true
+agent-screen-revision.workspace = true
 agent-screen-store.workspace = true
+agent-screen-ui.workspace = true
 
 uuid = { version = "1", features = ["v4"] }
 idevice = { version = "0.1.68", default-features = false, features = [
@@ -58,7 +62,7 @@ idevice = { version = "0.1.68", default-features = false, features = [
 
 [dev-dependencies]
 insta.workspace = true
-tempfile.workspace = true
+rusqlite.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation.workspace = true

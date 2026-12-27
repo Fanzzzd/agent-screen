@@ -19,6 +19,8 @@ use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt};
 
 const INSTANCE: &str = "clients";
+/// Long enough for a Mac under a heavy load to start the pipe.
+const REPLY_WAIT: Duration = Duration::from_secs(60);
 
 /// One pipe, spoken to as a client would.
 struct Pipe {
@@ -111,7 +113,7 @@ impl Pipe {
         loop {
             let line = self
                 .lines
-                .recv_timeout(Duration::from_secs(10))
+                .recv_timeout(REPLY_WAIT)
                 .expect("expected reply before timeout");
             let reply: Value = serde_json::from_str(&line).expect("the pipe writes JSON lines");
             if reply["id"] == id {
@@ -275,6 +277,44 @@ fn each_client_gets_its_own_session_by_the_documented_rules() {
     ];
     let distinct: std::collections::HashSet<_> = keys.iter().collect();
     assert_eq!(distinct.len(), keys.len(), "{keys:?}");
+}
+
+#[test]
+fn tree_feedback_is_private_to_the_session_and_connection() {
+    let fixture = Fixture::new("clients-feedback");
+    let runtime = tokio::runtime::Runtime::new().unwrap();
+    let _requests = start_app(&fixture, &runtime);
+    let mut shared = Pipe::stateless(&fixture, &[], "codex-mcp-client");
+    let mut other = Pipe::stateless(&fixture, &[], "codex-mcp-client");
+    let meta = |id: &str| json!({"x-codex-turn-metadata":{"session_id":id}});
+    let press = |pipe: &mut Pipe, id: &str| {
+        let reply = pipe.request(
+            "tools/call",
+            json!({
+                "_meta":meta(id), "name":"act_on_element",
+                "arguments":{"display_id":7,"window_id":8,"element":1,"action":"press"}
+            }),
+        );
+        let content = &reply["result"]["content"];
+        assert_eq!(content[1]["type"], "image", "{reply}");
+        content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("[1] button Open")
+    };
+    assert!(press(&mut shared, "a"));
+    assert!(press(&mut shared, "b"));
+    assert!(!press(&mut shared, "a"));
+    assert!(press(&mut other, "a"));
+    shared.request(
+        "tools/call",
+        json!({
+            "_meta":meta("b"), "name":"end_display", "arguments":{"display_id":7}
+        }),
+    );
+    assert!(press(&mut shared, "b"));
+    assert!(!press(&mut shared, "a"));
+    assert!(!press(&mut other, "a"));
 }
 
 #[test]

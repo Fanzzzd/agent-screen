@@ -14,7 +14,7 @@ use crate::ui::kit::{
     Badge, GAP, PADDING, Panel, RADIUS, Tone, button_row, card_button, clock, label_row, painted,
     reason_text, title_row, zh,
 };
-use crate::ui::shell::{hint, tell};
+use crate::ui::shell::tell;
 use crate::ui::theme::{self, Theme};
 use gpui::{
     Context, HighlightStyle, InteractiveElement, IntoElement, ParentElement, Role, SharedString,
@@ -132,7 +132,7 @@ impl HelpCard {
             let row = row.when(i == 0, |d| d.child(painted("input-request")));
             row.when(i + 1 == count, |d| d.child(painted("input-request-last")))
         });
-        let (allow, decline) = (self.shell.clone(), self.shell.clone());
+        let target = self.shell.clone();
         let approval = core.input_queue.queue.approval();
         let scope = approval_scope(can_approve, count, zh, theme);
         queue_window(
@@ -168,39 +168,10 @@ impl HelpCard {
             .children(waiting)
             .child(scope)
             .child(
-                button_row()
-                    .mt(px(if zh { 3. } else { 2. }))
-                    .child(
-                        card_button("input-allow", t("Allow", "允许"), Tone::Orange, theme)
-                            .flex_1()
-                            .when(!can_approve, |d| {
-                                // Dimmed while the user holds the display: say why
-                                // to VoiceOver and on hover.
-                                let why = t(
-                                    "Unavailable. Hand control back first.",
-                                    "暂不可用。请先交还控制。",
-                                );
-                                d.opacity(0.5)
-                                    .aria_description(why)
-                                    .tooltip(move |_, cx| hint(why, cx))
-                            })
-                            .on_click(move |_, _, cx| {
-                                if can_approve {
-                                    tell(&allow, cx, move |shell, cx| {
-                                        shell.answer_input(approval, true, cx);
-                                    });
-                                }
-                            }),
-                    )
-                    .child(
-                        card_button("input-decline", t("Not Now", "暂不"), Tone::Plain, theme)
-                            .px(px(16.))
-                            .on_click(move |_, _, cx| {
-                                tell(&decline, cx, move |shell, cx| {
-                                    shell.answer_input(approval, false, cx);
-                                });
-                            }),
-                    ),
+                agent_screen_ui::card::approval_actions(theme,t,can_approve,
+                    |id,button|button.child(painted(id)),
+                    move |allow,cx|tell(&target,cx,move |shell,cx|shell.answer_input(approval,allow,cx))
+                ).mt(px(if zh {3.}else{2.})),
             ),
         )
     }
@@ -259,7 +230,18 @@ impl HelpCard {
                 .children(picture)
                 .child(label_row(label, right, theme))
                 .children(waiting)
-                .child(scope_lines(None, stop_hint(), zh, theme))
+                .child(scope_lines(
+                    None,
+                    stop_hint(
+                        crate::mac::armed_hold::locked()
+                            || matches!(
+                                view.phase,
+                                Phase::Running { .. } | Phase::Waiting { popup: true, .. }
+                            ),
+                    ),
+                    zh,
+                    theme,
+                ))
                 .child(
                     button_row().mt(px(if zh { 3. } else { 2. })).child(
                         card_button("input-revoke", t("Stop", "停止"), Tone::Stop, theme)
@@ -329,8 +311,8 @@ fn approval_scope(can_approve: bool, count: usize, zh: bool, theme: &Theme) -> g
         scope_lines(
             Some((strong, rest)),
             t(
-                "Ends after 30 s idle. Mouse or keyboard stops it.",
-                "空闲 30 秒后自动结束，动鼠标或按键即可停止。",
+                "Ends after 30 s idle. Press ⌃⌥⌘. while locked, or move/type between steps.",
+                "空闲 30 秒后自动结束。锁定期间按 ⌃⌥⌘. 停止，步骤间隙动鼠标或按键也可停止。",
             ),
             zh,
             theme,
@@ -349,11 +331,18 @@ fn approval_scope(can_approve: bool, count: usize, zh: bool, theme: &Theme) -> g
 }
 
 /// How to take the mouse back, on the card during a grant.
-fn stop_hint() -> &'static str {
-    t(
-        "Move the mouse or press a key to stop.",
-        "动鼠标或按任意键即可停止。",
-    )
+fn stop_hint(locked: bool) -> &'static str {
+    if locked {
+        t(
+            "Input locked. Press ⌃⌥⌘. to stop.",
+            "输入已锁定，按 ⌃⌥⌘. 停止。",
+        )
+    } else {
+        t(
+            "Move the mouse or press a key to stop.",
+            "动鼠标或按任意键即可停止。",
+        )
+    }
 }
 
 /// The window around the queue card. GPUI gives the window's root the
@@ -420,13 +409,14 @@ fn scope_lines(
 fn popup_hold_copy_explains_renewal_in_both_languages() {
     use crate::i18n::{Lang, set_for_test};
 
+    let max_s = agent_screen_model::popup_hold::POPUP_HOLD_MAX_MS / 1_000;
     set_for_test(Lang::En);
     let en = popup_wait_reason();
     assert!(en.contains("Typing resets the timer"), "{en}");
-    assert!(en.contains("60 s from the click"), "{en}");
+    assert!(en.contains(&format!("{max_s} s from the click")), "{en}");
 
     set_for_test(Lang::ZhHans);
     let zh = popup_wait_reason();
     assert!(zh.contains("键入会重新计时"), "{zh}");
-    assert!(zh.contains("从点击起最多 60 秒"), "{zh}");
+    assert!(zh.contains(&format!("从点击起最多 {max_s} 秒")), "{zh}");
 }

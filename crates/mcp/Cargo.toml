@@ -1,6 +1,6 @@
 [package]
 name = "agent-screen-mcp"
-version = "0.1.59"
+version = "0.1.63"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -34,7 +34,7 @@ strum.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 toml_edit = "0.25"
-url = "2"
+url = { workspace = true, features = ["std"] }
 yaml-rust2 = { version = "0.13", default-features = false }
 
 [dev-dependencies]

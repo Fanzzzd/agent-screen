@@ -123,7 +123,7 @@ fn this_holder() -> Option<Holder> {
     Some(Holder {
         pid,
         started_us: started_us(i32::try_from(pid).ok()?)?,
-        session: cg::session_uuid(),
+        session: session().to_owned(),
         instance: agent_screen_mcp::endpoint::instance().unwrap_or_default(),
     })
 }
@@ -138,7 +138,6 @@ fn connect_policy_path() -> std::path::PathBuf {
 /// sibling; nothing without the lock, and with `wait` false nothing while
 /// another holds it.
 fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) -> T) -> Option<T> {
-    use std::os::fd::AsRawFd;
     let path = connect_policy_path();
     if let Some(dir) = path.parent()
         && let Err(error) = fs_err::create_dir_all(dir)
@@ -150,14 +149,14 @@ fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) 
         .truncate(false)
         .write(true)
         .open(path.with_extension("lock"))
-        .ok()?;
-    let how = if wait {
-        libc::LOCK_EX
+        .ok()?
+        .into_file();
+    let locked = if wait {
+        lock.lock().is_ok()
     } else {
-        libc::LOCK_EX | libc::LOCK_NB
+        lock.try_lock().is_ok()
     };
-    // SAFETY: `lock` is an open file for the whole call, so its descriptor is valid; `flock` takes only the descriptor and the operation flags.
-    if unsafe { libc::flock(lock.as_raw_fd(), how) } != 0 {
+    if !locked {
         tracing::warn!("couldn't lock {}", path.with_extension("lock").display());
         return None;
     }
@@ -168,7 +167,7 @@ fn with_policy<T>(wait: bool, job: impl FnOnce(&mut PolicyHold, &mut MacPolicy) 
         .unwrap_or_default();
     let mut system = MacPolicy {
         path,
-        session: cg::session_uuid(),
+        session: session().to_owned(),
     };
     let out = job(&mut hold, &mut system);
     // Dropping the file releases the lock.
@@ -294,10 +293,21 @@ static GUARD: parking_lot::Mutex<CreationGuard> = parking_lot::Mutex::new(Creati
 
 /// The login session's unique id, which a logout or restart changes along
 /// with WindowServer. Empty when CoreGraphics doesn't say: then no record
-/// matches.
+/// matches, and the next call asks again.
 fn session() -> &'static str {
     static SESSION: std::sync::OnceLock<String> = std::sync::OnceLock::new();
-    SESSION.get_or_init(cg::session_uuid)
+    known_session(&SESSION, cg::session_uuid)
+}
+
+fn known_session(known: &std::sync::OnceLock<String>, read: impl FnOnce() -> String) -> &str {
+    if let Some(session) = known.get() {
+        return session;
+    }
+    let session = read();
+    if session.is_empty() {
+        return "";
+    }
+    known.get_or_init(|| session)
 }
 
 /// Seconds since this process first asked.
@@ -401,5 +411,18 @@ pub(super) fn refusal_after(not_made: &NotMade) -> Option<String> {
     match not_made {
         NotMade::Refused(why) => Some(why.clone()),
         NotMade::OnUser { .. } | NotMade::Unparked | NotMade::MacRefused => creation_refusal(),
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_session_is_read_once_known_and_an_empty_answer_is_asked_again() {
+        let known = std::sync::OnceLock::new();
+        assert_eq!(known_session(&known, String::new), "");
+        assert_eq!(known_session(&known, || "A1".into()), "A1");
+        assert_eq!(known_session(&known, || unreachable!()), "A1");
     }
 }

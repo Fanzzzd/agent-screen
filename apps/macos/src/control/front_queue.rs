@@ -7,17 +7,20 @@
 //! anything was sent (`ControlError::front_blocked`), becomes a front
 //! request. It needs no approval and never takes the user's pointer: once
 //! the app is no longer in front, it runs through the usual background
-//! route, while the agent's call waits. A call that waits too long answers
-//! `input_pending`; the same call again, or `input_queue wait`, waits on.
+//! route, only while one of the agent's calls waits for it, as a loan does
+//! (#698). A call that waits too long answers `input_pending`, and nothing
+//! sends the request then; the same call again, or `input_queue wait`,
+//! waits on.
 
-use super::agent::{Args, Drive, Step, display, own_windows, target, wire};
+use super::agent::{Args, Drive, Pass, Step, Waiter, display, own_windows, target, wire};
 use super::off;
 use super::server::{ControlError, Reply};
 use crate::core::Core;
+use crate::mac::ax;
 use crate::model::DisplayId;
 use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::input_queue::{Front, FrontMethod, Look};
-use agent_screen_model::input_queue::{RequestId, Status, Stop};
+use agent_screen_model::input_queue::{RequestId, Seat, Stop};
 use agent_screen_model::real_click;
 use agent_screen_model::shared_app::bound_click_reaches;
 use gpui::{AsyncApp, Entity};
@@ -29,7 +32,7 @@ use std::time::{Duration, Instant};
 
 thread_local! {
     /// Front requests currently being probed (`look_kept`) before claiming
-    /// `start_front`, so two concurrent drivers cannot race `look_kept` while
+    /// `start_front`, so two calls waiting for one cannot race `look_kept` while
     /// keeping the request `Status::Queued` and withdrawable until replay.
     static PROBING: RefCell<HashSet<RequestId>> = RefCell::new(HashSet::new());
 }
@@ -51,9 +54,10 @@ impl Drop for ProbeGuard {
     }
 }
 
-/// How long one call waits for the user to leave the app before it
-/// answers `input_pending`: well under the tool timeouts of the MCP
-/// clients, of which Codex's 60 s default is the shortest.
+/// How long a click, key or type call waits for the user to leave the app
+/// before it answers `input_pending`: well under the tool timeouts of the
+/// MCP clients, of which Codex's 60 s default is the shortest. An
+/// `input_queue wait` waits as long as it asked to.
 const WAIT: Duration = Duration::from_secs(30);
 
 /// Test hook (`debugFrontWait`): a shorter wait, in milliseconds, so
@@ -64,8 +68,9 @@ pub(super) fn set_wait_for_tests(ms: u64) {
     WAIT_MS.store(ms, Ordering::Relaxed);
 }
 
-/// How long a front request may wait for its app to leave the front,
-/// from its ask, before it lapses unsent.
+/// How long after its ask a front request may still run: what the agent
+/// saw then is too old to act on, and the call that waits for it hears that
+/// it was not sent.
 pub(in crate::control) const MAX_AGE: Duration = Duration::from_secs(600);
 
 fn wait_limit() -> Duration {
@@ -75,26 +80,19 @@ fn wait_limit() -> Duration {
     }
 }
 
-/// Canonical operation identity for a front-queueable `click`, `key`, or `type`
-/// call: strips Agent Screen's internal popup marker and structured negotiation
-/// metadata so retries with or without intent fields rejoin the exact same
-/// queued request instead of sending input twice.
-pub(super) fn operation(method: ControlMethod, p: &Args<'_>) -> String {
-    wire::front_queue_operation(method, p)
-}
-
 /// `first`, the reply of a click, key or type call: unless the user's
 /// front app refused it before anything was sent, as it is. Else the
 /// action is queued, and this waits for it to run. `operation` names the
 /// call a retry repeats, when it isn't `method` with `p`, as for an
-/// element action that waits as a click (`rejoin`).
+/// element action that waits as a click (`rejoin`), and its element, which
+/// the click looks at again as it goes out.
 pub(super) async fn queue_if_blocked(
     core: &Entity<Core>,
     connection: u64,
     method: FrontMethod,
     p: &Args<'_>,
     first: Reply,
-    operation: Option<String>,
+    asked: Option<(String, ax::Named)>,
     cx: &mut AsyncApp,
 ) -> Reply {
     let control = ControlMethod::from_front_method(method);
@@ -109,7 +107,11 @@ pub(super) async fn queue_if_blocked(
         }
     };
     let refused = || ControlError::failed(why.clone());
-    let Some((pid, app)) = first.as_ref().err().and_then(|e| e.blocked.clone()) else {
+    let Some((pid, app)) = first
+        .as_ref()
+        .err()
+        .and_then(|e| e.blocked.as_deref().cloned())
+    else {
         return Err(refused());
     };
     let id = display(core, p, true, cx).map_err(|_| refused())?;
@@ -131,41 +133,41 @@ pub(super) async fn queue_if_blocked(
         FrontMethod::Type | FrontMethod::Key => None,
     };
     let params = wire::front_queue_params(p);
-    let operation = operation.unwrap_or_else(|| self::operation(control, p));
-    let (call_purpose, call_expect) = wire::turn_intent_arg(p)?;
+    let intent = wire::turn_intent_arg(p)?;
+    let (operation, named) = match asked {
+        Some((operation, named)) => (operation, Some(named)),
+        None => (wire::front_queue_operation(control, p), None),
+    };
     let reason = format!(
         "{} in {app} once the user's window there no longer has focus",
         control.front_queue_verb()
     );
+    let element = named.map(crate::loan::hold_element);
     let front = Front {
         method,
         params,
         pid,
         app,
         look,
+        element,
     };
-    let request = core
+    let place = core
         .update(cx, |c, cx| {
             let result = c
                 .input_queue
                 .submit_front(owner.clone(), operation, reason, front);
-            if let Ok(req_id) = result {
-                let (purpose, expect_secs) =
-                    super::agent::resolve_queue_intent(c, id, call_purpose.as_deref(), call_expect);
-                if purpose.is_some() || expect_secs.is_some() {
-                    c.input_queue
-                        .set_intent(&owner, req_id, purpose.as_deref(), expect_secs);
-                }
+            if let Ok(request) = result {
+                super::agent::set_intent(c, &owner, request, intent);
             }
             cx.notify();
-            result
+            result.map(|request| (request, c.input_queue.submitter_seat(request)))
         })
         .map_err(ControlError::failed)?;
-    run(core, connection, id, request, &why, cx).await
+    run(core, connection, id, place, (&why, wait_limit()), cx).await
 }
 
 /// The same call as one that waits in the Input Queue, or ran from it
-/// after the call answered `input_pending`: wait on that request or read
+/// while no call read its end: wait on that request or read
 /// what came of it, so the action never goes out twice. None when no such
 /// request is kept: the call runs as new.
 pub(super) async fn rejoin(
@@ -176,31 +178,27 @@ pub(super) async fn rejoin(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Option<Reply> {
-    let (call_purpose, call_expect) = wire::turn_intent_arg(p).unwrap_or((None, None));
+    let intent = wire::turn_intent_arg(p).unwrap_or((None, None));
     let (owner, request) = core.read_with(cx, |c, _| {
         let owner = c.input_queue.owner(id, connection).ok()?;
         let req = c.input_queue.retry_front(&owner, operation)?;
         Some((owner, req))
     })?;
-    core.update(cx, |c, cx| {
-        c.input_queue.attach(request);
-        if call_purpose.is_some() || call_expect.is_some() {
-            let (purpose, expect_secs) =
-                super::agent::resolve_queue_intent(c, id, call_purpose.as_deref(), call_expect);
-            if c.input_queue
-                .set_intent(&owner, request, purpose.as_deref(), expect_secs)
-            {
-                cx.notify();
-            }
+    let seat = core.update(cx, |c, cx| {
+        let seat = c.input_queue.attach(request);
+        if intent != (None, None) {
+            super::agent::set_intent(c, &owner, request, intent);
+            cx.notify();
         }
+        seat
     });
     Some(
         run(
             core,
             connection,
             id,
-            request,
-            "The action waits for the user's window of its app to lose focus",
+            (request, seat),
+            (WAITS, wait_limit()),
             cx,
         )
         .await,
@@ -278,25 +276,21 @@ pub(in crate::control) fn stopped(why: Stop) -> &'static str {
     }
 }
 
-/// `input_queue wait` on front request `request`: wait for it to run, as
-/// the call that queued it did.
+/// What blocks a request that a later call waits for.
+const WAITS: &str = "The action waits for the user's window of its app to lose focus";
+
+/// `input_queue wait` on front request `request`: wait up to `limit` for it
+/// to run, as the call that queued it did.
 pub(super) async fn wait(
     core: &Entity<Core>,
     connection: u64,
     id: DisplayId,
     request: RequestId,
+    limit: Duration,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    core.update(cx, |c, _| c.input_queue.attach(request));
-    let result = run(
-        core,
-        connection,
-        id,
-        request,
-        "The action waits for the user's window of its app to lose focus",
-        cx,
-    )
-    .await?;
+    let seat = core.update(cx, |c, _| c.input_queue.attach(request));
+    let result = run(core, connection, id, (request, seat), (WAITS, limit), cx).await?;
     let queue = core.read_with(cx, |c, _| c.input_queue.queue_summary(&c.displays));
     Ok(json!({
         "requests": [{ "requestId": request, "state": "completed" }],
@@ -305,157 +299,97 @@ pub(super) async fn wait(
     }))
 }
 
-/// Wait up to `WAIT` for front request `request`'s app to leave the front,
-/// then run it. `why` says what blocked it. Past `WAIT` the call answers
-/// `input_pending`, and a background run carries the request on.
+/// Wait up to `limit` for front request `request`'s app to leave the front,
+/// then run it. `why` says what blocked it. Past `limit` the call answers
+/// `input_pending` and leaves the request detached in the same step, so
+/// nothing sends it until a call waits for it again (#698). The caller has
+/// just counted this call among the request's waiters.
 async fn run(
     core: &Entity<Core>,
     connection: u64,
     id: DisplayId,
-    request: RequestId,
-    why: &str,
+    (request, seat): (RequestId, Option<Seat>),
+    (why, limit): (&str, Duration),
     cx: &mut AsyncApp,
 ) -> Reply {
-    drive(core, connection, id, request, Some(why), cx).await
-}
-
-/// The loop behind `run`, and behind a request's background run when
-/// `why` is None: that one never answers a call. It runs the request once
-/// the user's window leaves the front, within `MAX_AGE` of its ask, and
-/// keeps what came of it for the agent's next call.
-pub(in crate::control) async fn drive(
-    core: &Entity<Core>,
-    connection: u64,
-    id: DisplayId,
-    request: RequestId,
-    why: Option<&str>,
-    cx: &mut AsyncApp,
-) -> Reply {
+    let mut waiter = Waiter::new(core, seat.map(|seat| (request, seat)), cx);
     let initial = core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime)));
     let run = Drive {
         core,
         connection,
         id,
         request,
-        background: why.is_none(),
-        started: Instant::now(),
         initial,
+        until: Instant::now() + limit,
     };
     loop {
-        let (status, front, paused, age, same_live) = core.read_with(cx, |c, _| {
-            let same_live =
-                initial.is_some_and(|(_, lifetime)| c.displays.is_same_live_display(id, lifetime));
-            (
-                c.input_queue.queue.request(request).map(|r| r.status),
-                c.input_queue.front(request).cloned(),
-                c.displays.get(id).is_some_and(|d| d.takeover),
-                c.input_queue.age(request).unwrap_or_default(),
-                same_live,
-            )
+        waiter.check_cancelled()?;
+        let pass = core.update(cx, |c, cx| {
+            let pass = run.look(c, &mut waiter);
+            if matches!(pass, Pass::Pending(_) | Pass::Done(_)) {
+                cx.notify();
+            }
+            pass
         });
-        let (Some(status), Some(front)) = (status, front) else {
-            if !same_live {
-                return Err(super::agent::ended_during_lifetime(core, id, initial, cx));
-            }
-            return Err(ControlError::not_found(format!(
-                "input request {request} was replaced by a newer action of yours, or its display ended, so it was not sent. Take a screenshot before you act again."
-            )));
+        let front = match pass {
+            Pass::Start(front) => Some(front),
+            // Another call's loop is sending it: wait for what comes of it.
+            Pass::Running => None,
+            Pass::Pending(front) => return Err(run.pending(why, &front, cx)),
+            Pass::Done(reply) => return reply,
         };
-        let action = ControlMethod::from_front_method(front.method)
-            .front_queue_verb()
-            .to_lowercase();
-        match status {
-            Status::Queued => {}
-            // The other loop on it, a call's or the background run, is
-            // sending it: wait for what comes of it.
-            Status::Running => {
-                cx.background_executor()
-                    .timer(Duration::from_millis(100))
-                    .await;
-                continue;
-            }
-            ended => return run.on_ended(ended, same_live, &action, cx),
-        }
-        if paused {
-            if !run.background {
-                detach(core, request, cx);
-                return Err(ControlError::takeover(format!(
-                    "the user took over display {id}, so your queued {action} (input request {request}) waits. Call wait_for_control, then take a screenshot before you act again."
-                )));
-            }
-        } else {
-            match run.start_when_free(&front, age, cx).await {
+        if let Some(front) = front {
+            match run.start_when_free(&front, &mut waiter, cx).await {
                 Step::Done(reply) => return reply,
-                Step::Again => continue,
+                Step::Pending => return Err(run.pending(why, &front, cx)),
                 Step::Wait => {}
             }
         }
-        if let Some(why) = why
-            && run.started.elapsed() >= wait_limit()
-        {
-            return run.leave_pending(why, &front, cx);
-        }
-        if run.background
-            && let Some(lapsed) = run.lapse(&front, (paused, age), &action, cx)
-        {
-            return lapsed;
-        }
-        cx.background_executor()
-            .timer(Duration::from_millis(100))
-            .await;
+        waiter
+            .until(cx.background_executor().timer(Duration::from_millis(100)))
+            .await?;
     }
 }
 
-/// What came of front request `request`: a call reads it now, so it goes;
-/// a background run keeps it for the agent's next call.
+/// Note what came of front request `request` for every call that waits for
+/// it. This one reads it now and leaves; the request goes with the last.
 pub(in crate::control) fn settle(
-    core: &Entity<Core>,
+    c: &mut Core,
     request: RequestId,
-    background: bool,
-    outcome: Reply,
-    cx: &mut AsyncApp,
-) -> Reply {
-    let failure = outcome.as_ref().err().map(|e| e.message.clone());
-    if background {
-        core.update(cx, |c, cx| {
-            c.input_queue.finish_front(request, failure);
-            let kept = outcome.clone().map_err(|e| (e.code, e.message));
-            c.input_queue.keep_outcome(request, kept);
-            cx.notify();
-        });
-    } else {
-        finish(core, request, failure, cx);
+    waiter: &mut Waiter,
+    outcome: &Reply,
+) {
+    let (failure, sent) = receipt(outcome);
+    let kept = outcome.clone().map_err(|e| (e.code, e.message));
+    c.input_queue.finish_front(request, failure, sent);
+    c.input_queue.keep_outcome(request, kept);
+    waiter.look(c, |queue, seat| queue.read_front(request, seat));
+}
+
+/// Why a front request's run failed, if it did, and whether any of its
+/// input went out.
+fn receipt(outcome: &Reply) -> (Option<String>, Option<bool>) {
+    match outcome {
+        Ok(_) => (None, Some(true)),
+        Err(e) => (Some(e.message.clone()), e.sent),
     }
-    outcome
-}
-
-pub(in crate::control) fn detach(core: &Entity<Core>, request: RequestId, cx: &mut AsyncApp) {
-    core.update(cx, |c, cx| {
-        c.input_queue.detach(request);
-        cx.notify();
-    });
-}
-
-/// The request ran, or `failure` says why not; its call reads the result
-/// now, so it goes, and the same action again is a new request.
-fn finish(core: &Entity<Core>, request: RequestId, failure: Option<String>, cx: &mut AsyncApp) {
-    core.update(cx, |c, cx| {
-        c.input_queue.finish_front(request, failure);
-        cx.notify();
-    });
-    forget(core, request, cx);
-}
-
-pub(in crate::control) fn forget(core: &Entity<Core>, request: RequestId, cx: &mut AsyncApp) {
-    core.update(cx, |c, cx| {
-        c.input_queue.forget(request);
-        cx.notify();
-    });
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_failed_run_reports_what_it_sent_and_not_that_it_failed() {
+        let failed = |e: ControlError| receipt(&Err(e));
+        let why = || ControlError::failed("typed 3 of 5 characters");
+        let message = Some("typed 3 of 5 characters".to_string());
+        assert_eq!(failed(why().with_sent(true)), (message.clone(), Some(true)));
+        assert_eq!(failed(why().before_input()), (message.clone(), Some(false)));
+        assert_eq!(failed(why()), (message, None));
+        assert_eq!(failed(ControlError::app_busy("busy")).1, Some(false));
+        assert_eq!(receipt(&Ok(serde_json::Map::new())), (None, Some(true)));
+    }
 
     #[test]
     fn probe_guard_contention_returns_none_without_panicking_or_releasing_winner() {

@@ -1,14 +1,19 @@
-use super::{By, Shell, contains, fit_into, keep_inside, rect};
+use super::{By, Shell, differs, rect};
 use crate::mac::native;
 use crate::mac::viewer_input;
 use crate::model::{DisplayId, Rect};
 use crate::phone::stream::PhoneSurface;
 use crate::ui::viewer::{HEADER, INSET, Viewer};
+use agent_screen_model::viewer_frame;
 use gpui::{App, Context};
 use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
 use objc2_foundation::NSRect;
 use std::time::{Duration, Instant};
+
+fn bounds(r: NSRect) -> Rect {
+    Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height)
+}
 
 // Retain Retina detail even if the card moves between displays. Chroma
 // samples in a 420f frame cover two pixels in each direction.
@@ -29,6 +34,63 @@ fn viewer_capture_fits_the_picture_without_upscaling() {
 }
 
 impl Shell {
+    /// Queue a drag of the bottom-right corner without moving the pointer.
+    pub(crate) fn debug_viewer_resize(&self, (dx, dy): (f64, f64)) -> Result<(), String> {
+        use objc2_app_kit::NSEventType;
+        let Some((_, window)) = &self.viewer else {
+            return Err("no Viewer".into());
+        };
+        if !self.viewer_open || Instant::now() < self.viewer_settled_at {
+            return Err("the Viewer is not open and settled".into());
+        }
+        let frame = native::window_frame(window);
+        let card = native::frame(window);
+        let x = card.origin.x - frame.origin.x + card.size.width - 17.;
+        let y = frame.origin.y + frame.size.height - card.origin.y - 5.;
+        let to = (x + dx, y + dy);
+        native::post_mouse_event(window, NSEventType::LeftMouseDown, (x, y), 1.)?;
+        native::post_mouse_event(window, NSEventType::LeftMouseDragged, to, 1.)?;
+        native::post_mouse_event(window, NSEventType::LeftMouseUp, to, 0.)
+    }
+
+    /// Queue a click on a display's sidebar tile without moving the pointer.
+    pub(crate) fn debug_viewer_pick(&self, id: DisplayId, cx: &App) -> Result<(), String> {
+        let Some((viewer, window)) = &self.viewer else {
+            return Err("no Viewer".into());
+        };
+        if !self.viewer_open || Instant::now() < self.viewer_settled_at {
+            return Err("the Viewer is not open and settled".into());
+        }
+        let at = viewer
+            .read(cx)
+            .map_err(|error| error.to_string())?
+            .sidebar_tile(id)
+            .ok_or("the sidebar shows no such display")?;
+        native::post_click(window, at)
+    }
+
+    pub(super) fn viewer_resized(&mut self, cx: &mut Context<Self>) {
+        let Some((_, window)) = &self.viewer else {
+            return;
+        };
+        if !self.viewer_open {
+            return;
+        }
+        let frame = native::frame(window);
+        self.resting = Some(frame);
+        if let Some(id) = self.viewer_display
+            && let Some(display) = self.core.read(cx).displays.get(id)
+        {
+            let pixels = viewer_pixels(
+                (display.width, display.height),
+                (frame.size.width - self.sidebar_width(cx), frame.size.height),
+            );
+            self.streams.update(cx, |s, cx| {
+                s.want(id, "viewer", crate::mac::display::viewer_fps(), pixels, cx);
+            });
+        }
+    }
+
     /// The display the Viewer shows, open or not.
     pub(crate) fn viewer_display(&self) -> Option<DisplayId> {
         self.viewer_display
@@ -36,6 +98,17 @@ impl Shell {
 
     pub(crate) fn open_viewer(&mut self, id: DisplayId, by: By, cx: &mut Context<Self>) {
         self.open_viewer_from(id, None, by, cx);
+    }
+
+    /// Show Review Display `id`, where an Open or Save panel keeps an app
+    /// that went home from taking input (#700). An open Viewer stays on the
+    /// display the user has it on.
+    pub(crate) fn open_review_viewer(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+        if self.viewer_open {
+            tracing::info!("display {id}: a panel waits in review; the open Viewer stays as it is");
+        } else {
+            self.open_viewer(id, By::App, cx);
+        }
     }
 
     /// macOS can move an open Viewer when a display connects. Review
@@ -57,7 +130,6 @@ impl Shell {
             let Some((_, window)) = &shell.viewer else {
                 return;
             };
-            let bounds = |r: NSRect| Rect::new(r.origin.x, r.origin.y, r.size.width, r.size.height);
             let card = bounds(native::frame(window));
             // A new Agent Display or Spare may not be in shell.known yet.
             let visible = native::screens().into_iter().filter_map(|(id, _, area)| {
@@ -67,8 +139,7 @@ impl Shell {
                 };
                 user.then(|| bounds(area))
             });
-            if let Some(fit) = agent_screen_model::viewer_frame::after_screen_change(card, visible)
-            {
+            if let Some(fit) = viewer_frame::after_screen_change(card, visible) {
                 let frame = rect(fit.x, fit.y, fit.width, fit.height);
                 shell.resting = Some(frame);
                 native::set_frame_later(window, frame);
@@ -76,32 +147,50 @@ impl Shell {
         });
     }
 
-    fn viewer_card_frame(&self, w: f64, h: f64, visible: NSRect) -> NSRect {
-        let resting = self.resting.and_then(|r| {
-            let card = rect(
-                r.origin.x + r.size.width / 2.0 - w / 2.0,
-                r.origin.y + r.size.height - h,
-                w,
-                h,
-            );
-            let center = (
-                r.origin.x + r.size.width / 2.0,
-                r.origin.y + r.size.height / 2.0,
-            );
-            self.user_screens()
-                .into_iter()
-                .find(|(frame, _)| contains(*frame, center))
-                .map(|(_, visible)| keep_inside(card, visible))
-        });
-        match resting {
-            Some(frame) => frame,
-            None => rect(
-                (visible.origin.x + (visible.size.width - w) / 2.0).round(),
-                (visible.origin.y + (visible.size.height - h) / 2.0).round(),
-                w,
-                h,
-            ),
+    fn sidebar_width(&self, cx: &App) -> f64 {
+        self.viewer
+            .as_ref()
+            .and_then(|(viewer, _)| viewer.read(cx).ok())
+            .map_or(0., Viewer::sidebar_width)
+    }
+
+    /// Show the sidebar while the open Viewer has another display to switch
+    /// to. A change during the opening animation waits for the next recount.
+    pub(super) fn sync_sidebar(&mut self, cx: &mut Context<Self>) {
+        let Some((viewer, window)) = self.viewer.clone() else {
+            return;
+        };
+        if !self.viewer_open
+            || self.viewer_display.is_none()
+            || Instant::now() < self.viewer_settled_at
+        {
+            return;
         }
+        let Ok(grown) = viewer.update(cx, |viewer, _, cx| viewer.sync_sidebar(cx)) else {
+            return;
+        };
+        if !differs(grown, 0.) {
+            return;
+        }
+        let card = bounds(native::frame(&window));
+        let Some(visible) = viewer_frame::visible_around(card, &self.viewer_screens())
+            .or_else(|| self.host_screen().map(|(_, visible)| bounds(visible)))
+        else {
+            return;
+        };
+        viewer_input::finish_resize();
+        let fit = viewer_frame::with_sidebar_change(card, visible, grown);
+        let frame = rect(fit.x, fit.y, fit.width, fit.height);
+        self.resting = Some(frame);
+        native::set_frame_later(&window, frame);
+    }
+
+    /// The user's screens as `viewer_frame` takes them.
+    fn viewer_screens(&self) -> Vec<(Rect, Rect)> {
+        self.user_screens()
+            .into_iter()
+            .map(|(frame, visible)| (bounds(frame), bounds(visible)))
+            .collect()
     }
 
     /// Open the Viewer on a display. It grows out of `from`, or out of the
@@ -131,19 +220,15 @@ impl Shell {
             native::order_front(&window);
             return;
         }
-        if let Some(old) = self.viewer_display
-            && old != id
-        {
-            // The Give menu was for the display the Viewer leaves.
-            if self.picker_display(cx).is_some_and(|d| d != id) {
-                self.close_picker(false, cx);
-            }
-            self.streams
-                .update(cx, |s, cx| s.want(old, "viewer", 0, (0, 0), cx));
-            if self.viewer_open {
-                self.viewer_left(old, by, true, cx);
-            }
-        }
+        let last = viewer
+            .update(cx, |viewer, _, _| {
+                std::mem::replace(&mut viewer.last_size, size)
+            })
+            .unwrap_or_default();
+        let same_shape = self.viewer_open
+            && self.viewer_phone.is_none()
+            && !differs(last.0 * size.1, last.1 * size.0);
+        self.switch_viewer(&viewer, Some(id), by, cx);
         self.core.update(cx, |core, cx| {
             if core.displays.note_viewer_back(id, Instant::now()) {
                 tracing::info!("display {id}: the user is back; the Control Request goes");
@@ -151,17 +236,6 @@ impl Shell {
             }
         });
         let forwarder = self.core.update(cx, |core, _| core.forwarder(id));
-        let lift = viewer
-            .update(cx, |viewer, _, _| viewer.take_phone_touch_lift())
-            .ok()
-            .flatten();
-        if let Some((phone_id, input)) = lift {
-            self.phone_direct_input(phone_id, input, cx);
-        }
-        if self.viewer_phone.take().is_some() {
-            self.stop_phone_subscriber(PhoneSurface::Viewer, cx);
-        }
-        self.viewer_display = Some(id);
         let count = self
             .peek
             .handle()
@@ -171,15 +245,83 @@ impl Shell {
         show_display(&viewer, id, count, cx);
         viewer_input::show(Some((id, forwarder)));
 
-        let Some((_, visible)) = self.host_screen() else {
+        let Some((_, host)) = self.host_screen() else {
             return;
         };
-        let (w, h) = Viewer::card_size(size, (visible.size.width, visible.size.height));
-        if self.viewer_open {
-            // Switching displays: the card stays where the user dragged it.
-            self.remember_resting(&window);
+        let grown = viewer
+            .update(cx, |viewer, _, cx| viewer.sync_sidebar(cx))
+            .unwrap_or_default();
+        let sidebar = self.sidebar_width(cx);
+        self.remember_resting(&window);
+        let last = self.resting.map(bounds);
+        let kept = last
+            .filter(|_| same_shape)
+            .map(|card| (card.width + grown, card.height));
+        let screens = self.viewer_screens();
+        let card = viewer_frame::opening(last, grown, &screens, bounds(host), |room| {
+            kept.unwrap_or_else(|| {
+                let (w, h) = Viewer::card_size(size, room);
+                (w + sidebar, h)
+            })
+        });
+        let frame = rect(card.x, card.y, card.width, card.height);
+        self.present_viewer(window, frame, from, cx);
+        self.refresh_counts(cx);
+        self.streams.update(cx, |s, cx| {
+            s.want(
+                id,
+                "viewer",
+                crate::mac::display::viewer_fps(),
+                viewer_pixels(size, (card.width - sidebar, card.height)),
+                cx,
+            );
+        });
+        self.refresh_menu_bar(cx);
+    }
+
+    pub(super) fn switch_viewer(
+        &mut self,
+        viewer: &gpui::WindowHandle<Viewer>,
+        display: Option<DisplayId>,
+        by: By,
+        cx: &mut Context<Self>,
+    ) {
+        if let Some(old) = self.viewer_display
+            && Some(old) != display
+        {
+            if self.picker_display(cx).is_some_and(|d| Some(d) != display) {
+                self.close_picker(false, cx);
+            }
+            self.streams
+                .update(cx, |s, cx| s.want(old, "viewer", 0, (0, 0), cx));
+            if self.viewer_open {
+                self.viewer_left(old, by, true, cx);
+            }
         }
-        let frame = self.viewer_card_frame(w, h, visible);
+        self.release_viewer_touch(viewer, cx);
+        if self.viewer_phone.take().is_some() {
+            self.stop_phone_subscriber(PhoneSurface::Viewer, cx);
+        }
+        self.viewer_display = display;
+    }
+
+    fn release_viewer_touch(
+        &mut self,
+        viewer: &gpui::WindowHandle<Viewer>,
+        cx: &mut Context<Self>,
+    ) {
+        if let Ok(Some((id, input))) = viewer.update(cx, |v, _, _| v.take_phone_touch_lift()) {
+            self.phone_direct_input(id, input, cx);
+        }
+    }
+
+    pub(super) fn present_viewer(
+        &mut self,
+        window: Retained<NSWindow>,
+        frame: NSRect,
+        from: Option<NSRect>,
+        cx: &mut Context<Self>,
+    ) {
         self.viewer_generation += 1;
         if self.viewer_open {
             native::set_frame_later(&window, frame);
@@ -189,15 +331,31 @@ impl Shell {
             // Watching only: the keyboard stays with the user's app until
             // they click into the display.
             let from = from.unwrap_or_else(|| self.anchor());
+            let start = viewer_frame::morph_frame(
+                bounds(frame),
+                bounds(from),
+                &self.viewer_screens(),
+                native::margin(&window),
+            );
+            let start = rect(start.x, start.y, start.width, start.height);
             tracing::debug!(
-                "viewer opens at {frame:?} from {from:?}, resting {:?}",
+                "viewer opens at {frame:?} from {from:?} (start {start:?}), resting {:?}",
                 self.resting
             );
-            let shown = window.clone();
+            let shown = window;
             native::later(move || {
                 native::set_alpha(&shown, 0.0);
-                native::set_frame(&shown, fit_into(frame, from));
+                // Ordering out before placing prevents a rapid reopen that
+                // interrupts a closing morph from keeping the prior Space.
+                let was_key = native::is_key(&shown);
+                if native::is_visible(&shown) {
+                    native::order_out(&shown);
+                }
+                native::set_frame(&shown, start);
                 native::order_front(&shown);
+                if was_key {
+                    native::make_key(&shown);
+                }
                 native::animate_frame(&shown, frame, 0.45, native::Curve::Spring);
                 native::animate_alpha(&shown, 1.0, 0.16, native::Curve::Settle);
             });
@@ -210,25 +368,14 @@ impl Shell {
             });
         }
         self.viewer_open = true;
-        self.refresh_counts(cx);
         self.sync_card(cx);
         // Until the open animation lands, the window's frame is in flight.
         self.resting = Some(frame);
         self.viewer_settled_at = Instant::now() + Duration::from_millis(460);
-        self.streams.update(cx, |s, cx| {
-            s.want(
-                id,
-                "viewer",
-                crate::mac::display::viewer_fps(),
-                viewer_pixels(size, (w, h)),
-                cx,
-            );
-        });
-        self.refresh_menu_bar(cx);
         if let Some(peek) = self.peek.handle() {
             peek.update(cx, |peek, _, cx| {
-                peek.active = Some(id);
-                peek.active_phone = None;
+                peek.active = self.viewer_display;
+                peek.active_phone.clone_from(&self.viewer_phone);
                 cx.notify();
             })
             .ok();
@@ -259,8 +406,6 @@ impl Shell {
         });
     }
 
-    /// For `debugPhones`: the phone the Viewer shows, Peek's display tile
-    /// width and each phone tile's width as Peek lays them out.
     /// Tests: each floating panel, by name, with its whole window and its
     /// card in global top-left points, whether it shows, and whether
     /// WindowServer draws its shadow and outline.
@@ -326,17 +471,13 @@ impl Shell {
         // A display's card and a phone's collapse alike: the card keeps
         // drawing what it showed while it shrinks, and takes no input
         // (`Viewer::takes_input`) until the step below puts it away.
-        let lift = viewer
+        viewer
             .update(cx, |viewer, _, cx| {
                 viewer.collapsing = true;
                 cx.notify();
-                viewer.take_phone_touch_lift()
             })
-            .ok()
-            .flatten();
-        if let Some((phone_id, input)) = lift {
-            self.phone_direct_input(phone_id, input, cx);
-        }
+            .ok();
+        self.release_viewer_touch(&viewer, cx);
         self.remember_resting(&window);
         self.viewer_open = false;
         if let Some(id) = self.viewer_display {
@@ -353,9 +494,16 @@ impl Shell {
         }
         self.viewer_generation += 1;
         let generation = self.viewer_generation;
-        // It shrinks back into the menu bar icon, fading on the way.
-        // The fade waits 140 ms, so the card is seen shrinking first.
-        let into = fit_into(native::frame(&window), self.anchor());
+        // It shrinks back into the menu bar icon (or in place on another
+        // display), fading on the way. The fade waits 140 ms, so the card is
+        // seen shrinking first.
+        let into = viewer_frame::morph_frame(
+            bounds(native::frame(&window)),
+            bounds(self.anchor()),
+            &self.viewer_screens(),
+            native::margin(&window),
+        );
+        let into = rect(into.x, into.y, into.width, into.height);
         self.set_morphing(true, cx);
         native::animate_frame(&window, into, 0.34, native::Curve::Settle);
         let fading = window.clone();
@@ -369,14 +517,18 @@ impl Shell {
                 native::order_out(&window);
                 // The display stays, so reopening it keeps its menu bar and
                 // skips the switch crossfade.
-                viewer
+                let grown = viewer
                     .update(cx, |viewer, _, cx| {
                         viewer.collapsing = false;
                         viewer.phone = None;
                         viewer.clear_phone_setup_preview();
                         cx.notify();
+                        viewer.hide_sidebar(cx)
                     })
-                    .ok();
+                    .unwrap_or_default();
+                if let Some(resting) = &mut shell.resting {
+                    resting.size.width += grown;
+                }
             }
         });
     }

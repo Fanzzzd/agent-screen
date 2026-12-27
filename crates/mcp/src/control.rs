@@ -13,7 +13,15 @@
 //! The MCP server runs in the app and reaches it through an in-process
 //! stream; a v1 process (ADR 0021) reaches it through the control socket.
 
+mod app_notes;
+mod error;
 mod launch;
+mod trees;
+
+pub use app_notes::answer_app_notes;
+pub use error::{AbortOnDrop, Abortable, ControlError, ErrorCode};
+
+pub(crate) use trees::SeenTree;
 
 use crate::endpoint::{self, Reader, Writer};
 use crate::ledger::Ledger;
@@ -21,7 +29,6 @@ use crate::protocol::ControlMethod;
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
@@ -30,120 +37,11 @@ use tokio_util::sync::CancellationToken;
 
 pub(crate) type Object = Map<String, Value>;
 
-/// Control-socket error codes dispatched on by `crates/mcp` (ADR 0005).
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum ErrorCode {
-    NotFound,
-    OffScreen,
-    Ended,
-    Unavailable,
-    Other,
-}
-
-impl ErrorCode {
-    pub fn parse(code: &str) -> Self {
-        match code {
-            "not_found" => Self::NotFound,
-            "off_screen" => Self::OffScreen,
-            "ended" => Self::Ended,
-            "unavailable" => Self::Unavailable,
-            _ => Self::Other,
-        }
-    }
-}
-
-/// A request the Agent Screen app refused or could not serve.
-#[derive(Debug, Clone, thiserror::Error)]
-#[error("{code}: {message}")]
-pub struct ControlError {
-    /// `invalid`, `not_found`, `ended`, `takeover`, `failed`, or
-    /// `unavailable` when the app is not running.
-    pub code: String,
-    pub message: String,
-    /// For `ended`: true when the current running app confirmed this ending
-    /// applies to the calling session (its own display or closed by the user),
-    /// so a surviving v1 host must not rewrite it as a prior-run app quit.
-    pub current_run: bool,
-    /// For `input_pending`: structured shared Input Queue summary across sessions (#412).
-    pub queue: Option<Vec<Value>>,
-    /// The `turns` entries and `turnsNote` an error reply carried (ADR
-    /// 0030), as a result's: collected the same way (#542).
-    pub turns: Option<Box<Object>>,
-}
-
-impl ControlError {
-    pub fn new(code: &str, message: impl Into<String>) -> Self {
-        Self {
-            code: code.into(),
-            message: message.into(),
-            current_run: false,
-            queue: None,
-            turns: None,
-        }
-    }
-
-    pub fn with_current_run(mut self, current_run: bool) -> Self {
-        self.current_run = current_run;
-        self
-    }
-
-    /// The error reply's `turns` and `turnsNote`, when it has entries.
-    pub(crate) fn with_turns_of(mut self, error: &Value) -> Self {
-        if let Some(entries) = error.get("turns").filter(|t| t.is_array()) {
-            let mut turns = Object::new();
-            turns.insert("turns".into(), entries.clone());
-            if let Some(note) = error.get("turnsNote").filter(|n| n.is_string()) {
-                turns.insert("turnsNote".into(), note.clone());
-            }
-            self.turns = Some(Box::new(turns));
-        }
-        self
-    }
-
-    pub fn with_queue(mut self, queue: Option<Vec<Value>>) -> Self {
-        self.queue = queue;
-        self
-    }
-
-    pub fn invalid(message: impl Into<String>) -> Self {
-        Self::new("invalid", message)
-    }
-
-    pub fn code_kind(&self) -> ErrorCode {
-        ErrorCode::parse(&self.code)
-    }
-}
-
 type Reply = Result<Object, ControlError>;
-
-/// Task handle that can be aborted when an [`AbortOnDrop`] guard is dropped.
-pub trait Abortable {
-    fn abort_task(&self);
-}
-
-impl Abortable for tokio::task::AbortHandle {
-    fn abort_task(&self) {
-        self.abort();
-    }
-}
-
-impl<T> Abortable for tokio::task::JoinHandle<T> {
-    fn abort_task(&self) {
-        self.abort();
-    }
-}
-
-/// Aborts a spawned Tokio task on drop unless awaited to completion first.
-pub struct AbortOnDrop<H: Abortable>(pub H);
-
-impl<H: Abortable> Drop for AbortOnDrop<H> {
-    fn drop(&mut self) {
-        self.0.abort_task();
-    }
-}
 
 struct Connection {
     writer: Mutex<Writer>,
+    shutdown: CancellationToken,
     pending: Arc<parking_lot::Mutex<FxHashMap<u64, oneshot::Sender<Reply>>>>,
     open: Arc<AtomicBool>,
     _receive_task: Option<AbortOnDrop<tokio::task::AbortHandle>>,
@@ -159,12 +57,16 @@ pub enum AppLink {
     /// The app's own connection handler, in the app's process: the MCP host.
     /// Each call opens one connection.
     InProcess(Arc<dyn Fn() -> (Reader, Writer) + Send + Sync>),
+    /// One session stream (None) plus disposable input streams (Some).
+    /// All streams share the session's display ownership.
+    Session(Arc<dyn Fn(Option<CancellationToken>) -> (Reader, Writer) + Send + Sync>),
 }
 
 impl AppLink {
     async fn connect(&self, start: bool) -> Result<(Reader, Writer), ControlError> {
         match self {
             Self::InProcess(open) => Ok(open()),
+            Self::Session(open) => Ok(open(None)),
             Self::Socket => match endpoint::connect().await {
                 Ok(ends) => Ok(ends),
                 // The app isn't running: start it, as the user would, and
@@ -203,6 +105,8 @@ pub(crate) async fn connect_starting_app() -> Result<(Reader, Writer), ControlEr
     AppLink::Socket.connect(true).await
 }
 
+const CANCEL_ACK_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(2);
+
 #[derive(Default)]
 pub struct Control {
     link: AppLink,
@@ -214,10 +118,7 @@ pub struct Control {
     /// The displays sessions made here and the apps they started, for a
     /// display that ended when the app quit.
     ledger: Arc<Ledger>,
-    /// The last element tree each window sent, by display, window and read scope, for
-    /// `act_on_element`'s changes and `wait_for_change`, and whether its read
-    /// stopped at the element budget.
-    trees: parking_lot::Mutex<HashMap<TreeKey, (String, bool)>>,
+    trees: parking_lot::Mutex<trees::Trees>,
     /// The App Notes each session was shown (ADR 0037).
     notes_seen: crate::session::NotesSeen,
     /// Cancels background tasks owned by this `Control` when dropped.
@@ -229,9 +130,6 @@ impl Drop for Control {
         self.cancel.cancel();
     }
 }
-
-/// A window's tree in one read scope: display, window and scope.
-type TreeKey = (i64, i64, agent_screen_model::tree::Scope);
 
 tokio::task_local! {
     /// The Agent Session whose tool call is running. Every request to the
@@ -397,103 +295,238 @@ impl Control {
         &self.notes_seen
     }
 
-    /// Keep a window's latest tree, and whether its read was truncated;
-    /// the tree before it, if any.
-    pub fn swap_tree(
-        &self,
-        display: i64,
-        window: i64,
-        scope: agent_screen_model::tree::Scope,
-        tree: String,
-        truncated: bool,
-    ) -> Option<String> {
-        self.trees
-            .lock()
-            .insert((display, window, scope), (tree, truncated))
-            .map(|(tree, _)| tree)
-    }
-
-    /// A window's latest tree in a scope, and whether its read was
-    /// truncated, kept.
-    pub fn last_tree(
-        &self,
-        display: i64,
-        window: i64,
-        scope: agent_screen_model::tree::Scope,
-    ) -> Option<(String, bool)> {
-        self.trees.lock().get(&(display, window, scope)).cloned()
-    }
-
     /// Invoke a production control method with a typed serializable request.
     pub async fn call<R: Serialize>(
         &self,
         method: ControlMethod,
         params: &R,
     ) -> Result<Object, ControlError> {
-        let value =
-            serde_json::to_value(params).map_err(|e| ControlError::new("failed", e.to_string()))?;
-        let connection = self.open().await?;
-        self.call_on(&connection, method, value).await
+        self.call_inner(method, params, OnCancel::Ignore, &CancellationToken::new())
+            .await
     }
 
-    /// Call on the open connection only, never starting the app or opening
-    /// another: a cancel means nothing to an app that didn't get the call.
-    pub async fn call_open<R: Serialize>(
+    /// Invoke a production control method, stopping promptly if `cancel` fires.
+    pub async fn call_cancellable<R: Serialize>(
         &self,
         method: ControlMethod,
         params: &R,
+        cancel: &CancellationToken,
     ) -> Result<Object, ControlError> {
-        let value =
-            serde_json::to_value(params).map_err(|e| ControlError::new("failed", e.to_string()))?;
-        let connection = self
-            .connection
-            .lock()
+        self.call_inner(method, params, OnCancel::Ignore, cancel)
             .await
-            .clone()
-            .filter(|c| c.open.load(Ordering::Relaxed))
-            .ok_or_else(|| closed("no open connection"))?;
-        self.call_on(&connection, method, value).await
     }
 
+    pub(crate) async fn call_cancellable_wait<R: Serialize>(
+        &self,
+        method: ControlMethod,
+        params: &R,
+        cancel: &CancellationToken,
+    ) -> Result<Object, ControlError> {
+        self.call_inner(method, params, OnCancel::Disconnect, cancel)
+            .await
+    }
+
+    /// Invoke a long-running wait control method, sending `cancel_method` on
+    /// the same open connection if `cancel` fires after the wait request was
+    /// written to the wire.
+    pub async fn call_with_cancel_method<R: Serialize, C: Serialize>(
+        &self,
+        method: ControlMethod,
+        params: &R,
+        cancel_method: ControlMethod,
+        cancel_params: &C,
+        cancel: &CancellationToken,
+    ) -> Result<Object, ControlError> {
+        let cancel_value = serde_json::to_value(cancel_params)
+            .map_err(|e| ControlError::new("failed", e.to_string()))?;
+        self.call_inner(
+            method,
+            params,
+            OnCancel::Send(cancel_method, cancel_value),
+            cancel,
+        )
+        .await
+    }
+
+    async fn call_inner<R: Serialize>(
+        &self,
+        method: ControlMethod,
+        params: &R,
+        on_cancel: OnCancel,
+        cancel: &CancellationToken,
+    ) -> Result<Object, ControlError> {
+        if cancel.is_cancelled() {
+            return Err(ControlError::cancelled());
+        }
+        let value =
+            serde_json::to_value(params).map_err(|e| ControlError::new("failed", e.to_string()))?;
+        let connection = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Err(ControlError::cancelled()),
+            res = self.open() => res?,
+        };
+        if let (OnCancel::Disconnect, AppLink::Session(open)) = (&on_cancel, &self.link) {
+            let token = cancel.child_token();
+            let (reader, writer) = open(Some(token.clone()));
+            let _end = token.drop_guard();
+            return self
+                .call_on_cancellable(&attach(reader, writer), method, value, cancel)
+                .await;
+        }
+        let outcome = self.call_wire(&connection, method, value, cancel).await;
+        if matches!(outcome, Ok(WireCall::CancelledAfterSend))
+            && matches!(on_cancel, OnCancel::Disconnect)
+        {
+            invalidate(&connection, "the input wait was cancelled");
+        }
+        if !connection.open.load(Ordering::Acquire) {
+            let mut slot = self.connection.lock().await;
+            if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &connection)) {
+                *slot = None;
+                self.forget_trees();
+            }
+        }
+        match outcome? {
+            WireCall::Replied(reply) => reply,
+            WireCall::CancelledBeforeSend => Err(ControlError::cancelled()),
+            WireCall::CancelledAfterSend => {
+                if let OnCancel::Send(cancel_method, cancel_value) = on_cancel {
+                    self.send_cancel_bounded(
+                        &connection,
+                        cancel_method,
+                        cancel_value,
+                        CANCEL_ACK_TIMEOUT,
+                    )
+                    .await;
+                }
+                Err(ControlError::cancelled())
+            }
+        }
+    }
+
+    async fn send_cancel_bounded(
+        &self,
+        connection: &Connection,
+        cancel_method: ControlMethod,
+        cancel_value: Value,
+        timeout: std::time::Duration,
+    ) {
+        let ack_cancel = CancellationToken::new();
+        let ack_timer = ack_cancel.clone();
+        let _timer = AbortOnDrop(tokio::spawn(async move {
+            tokio::time::sleep(timeout).await;
+            ack_timer.cancel();
+        }));
+        self.call_on_cancellable(connection, cancel_method, cancel_value, &ack_cancel)
+            .await
+            .ok();
+    }
+
+    #[cfg(test)]
     async fn call_on(
         &self,
         connection: &Connection,
         method: ControlMethod,
         params: Value,
     ) -> Result<Object, ControlError> {
+        self.call_on_cancellable(connection, method, params, &CancellationToken::new())
+            .await
+    }
+
+    async fn call_on_cancellable(
+        &self,
+        connection: &Connection,
+        method: ControlMethod,
+        params: Value,
+        cancel: &CancellationToken,
+    ) -> Result<Object, ControlError> {
+        match self.call_wire(connection, method, params, cancel).await? {
+            WireCall::Replied(reply) => reply,
+            WireCall::CancelledBeforeSend | WireCall::CancelledAfterSend => {
+                Err(ControlError::cancelled())
+            }
+        }
+    }
+
+    async fn call_wire(
+        &self,
+        connection: &Connection,
+        method: ControlMethod,
+        params: Value,
+        cancel: &CancellationToken,
+    ) -> Result<WireCall, ControlError> {
+        let (id, rx) = match self
+            .send_cancellable(connection, method, params, cancel)
+            .await?
+        {
+            SentRequest::Sent { id, rx } => (id, rx),
+            SentRequest::CancelledBeforeWrite | SentRequest::CancelledDuringWrite => {
+                return Ok(WireCall::CancelledBeforeSend);
+            }
+        };
+        let mut reply = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                connection.pending.lock().remove(&id);
+                return Ok(WireCall::CancelledAfterSend);
+            }
+            reply = rx => reply.unwrap_or_else(|_| Err(closed("the connection dropped"))),
+        };
+        collect_reply_turns(&mut reply);
+        Ok(WireCall::Replied(reply))
+    }
+
+    async fn send_cancellable(
+        &self,
+        connection: &Connection,
+        method: ControlMethod,
+        params: Value,
+        cancel: &CancellationToken,
+    ) -> Result<SentRequest, ControlError> {
+        if cancel.is_cancelled() {
+            return Ok(SentRequest::CancelledBeforeWrite);
+        }
         let params = with_session(params);
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
+        let mut line =
+            serde_json::to_vec(&json!({ "id": id, "method": method.as_ref(), "params": params }))
+                .map_err(|e| ControlError::new("failed", e.to_string()))?;
+        line.push(b'\n');
+        let mut writer = tokio::select! {
+            biased;
+            () = cancel.cancelled() => return Ok(SentRequest::CancelledBeforeWrite),
+            () = connection.shutdown.cancelled() => return Err(closed("the connection closed")),
+            guard = connection.writer.lock() => guard,
+        };
+        if cancel.is_cancelled() {
+            return Ok(SentRequest::CancelledBeforeWrite);
+        }
         let (tx, rx) = oneshot::channel();
         {
             // Under the lock `receive` drains with at its end: a call that
             // comes after the drain hears the connection closed, instead of
             // waiting for an answer that never comes.
             let mut pending = connection.pending.lock();
-            if !connection.open.load(Ordering::Relaxed) {
+            if !connection.open.load(Ordering::Acquire) {
                 return Err(closed("the connection closed"));
             }
             pending.insert(id, tx);
         }
-        let mut line =
-            serde_json::to_vec(&json!({ "id": id, "method": method.as_ref(), "params": params }))
-                .map_err(|e| ControlError::new("failed", e.to_string()))?;
-        line.push(b'\n');
-        if let Err(error) = connection.writer.lock().await.write_all(&line).await {
-            connection.pending.lock().remove(&id);
+        let write_result = tokio::select! {
+            biased;
+            () = cancel.cancelled() => {
+                invalidate(connection, "the connection closed after a cancelled write");
+                return Ok(SentRequest::CancelledDuringWrite);
+            }
+            () = connection.shutdown.cancelled() => return Err(closed("the connection closed")),
+            res = writer.write_all(&line) => res,
+        };
+        if let Err(error) = write_result {
+            invalidate(connection, &error.to_string());
             return Err(closed(&error.to_string()));
         }
-        let mut reply = rx
-            .await
-            .unwrap_or_else(|_| Err(closed("the connection dropped")));
-        match &mut reply {
-            Ok(object) => Turns::collect(object),
-            Err(error) => {
-                // The tool's answer says the merged news once
-                // (`tools::with_turns`).
-                Turns::collect_error(&mut error.message, error.turns.as_deref());
-            }
-        }
-        reply
+        drop(writer);
+        Ok(SentRequest::Sent { id, rx })
     }
 
     /// Tell the app something now if it is running, without starting it,
@@ -523,7 +556,7 @@ impl Control {
                         .lock()
                         .await
                         .as_ref()
-                        .is_some_and(|c| c.open.load(Ordering::Relaxed));
+                        .is_some_and(|c| c.open.load(Ordering::Acquire));
                     if !open {
                         let _ = control.open_running().await;
                     }
@@ -532,7 +565,7 @@ impl Control {
         }
         *self.greeting.lock() = Some((method, params));
         let slot = self.connection.lock().await;
-        if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Relaxed)) {
+        if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Acquire)) {
             self.send_greeting(connection).await;
             return;
         }
@@ -553,7 +586,12 @@ impl Control {
             return;
         };
         line.push(b'\n');
-        connection.writer.lock().await.write_all(&line).await.ok();
+        connection
+            .shutdown
+            .run_until_cancelled(async {
+                connection.writer.lock().await.write_all(&line).await.ok();
+            })
+            .await;
     }
 
     async fn open_running(&self) -> Option<Arc<Connection>> {
@@ -566,10 +604,13 @@ impl Control {
 
     async fn open_with(&self, start: bool) -> Result<Arc<Connection>, ControlError> {
         let mut slot = self.connection.lock().await;
-        if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Relaxed)) {
+        if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Acquire)) {
             return Ok(connection.clone());
         }
         let (reader, writer) = self.link.connect(start).await?;
+        if slot.is_some() {
+            self.forget_trees();
+        }
         self.ledger.connected();
         let connection = attach(reader, writer);
         self.send_greeting(&connection).await;
@@ -578,16 +619,57 @@ impl Control {
     }
 }
 
+enum OnCancel {
+    Ignore,
+    Disconnect,
+    Send(ControlMethod, Value),
+}
+
+enum SentRequest {
+    Sent {
+        id: u64,
+        rx: oneshot::Receiver<Reply>,
+    },
+    CancelledBeforeWrite,
+    CancelledDuringWrite,
+}
+
+enum WireCall {
+    CancelledBeforeSend,
+    CancelledAfterSend,
+    Replied(Reply),
+}
+
+fn drain_pending(
+    pending: &parking_lot::Mutex<FxHashMap<u64, oneshot::Sender<Reply>>>,
+    open: &AtomicBool,
+    reason: &str,
+) {
+    let mut pending = pending.lock();
+    open.store(false, Ordering::Release);
+    for (_, reply) in pending.drain() {
+        reply.send(Err(closed(reason))).ok();
+    }
+}
+
+fn invalidate(connection: &Connection, reason: &str) {
+    drain_pending(&connection.pending, &connection.open, reason);
+    connection.shutdown.cancel();
+}
+
 fn attach(reader: Reader, writer: Writer) -> Arc<Connection> {
     let pending: Arc<parking_lot::Mutex<FxHashMap<u64, oneshot::Sender<Reply>>>> = Arc::default();
     let open = Arc::new(AtomicBool::new(true));
-    let receive_task = tokio::spawn(receive(
-        BufReader::new(reader),
-        pending.clone(),
-        open.clone(),
-    ));
+    let shutdown = CancellationToken::new();
+    let reader_shutdown = shutdown.clone();
+    let replies = receive(BufReader::new(reader), pending.clone(), open.clone());
+    let receive_task = tokio::spawn(async move {
+        reader_shutdown.run_until_cancelled(replies).await;
+        reader_shutdown.cancel();
+    });
     Arc::new(Connection {
         writer: Mutex::new(writer),
+        shutdown,
         pending,
         open,
         _receive_task: Some(AbortOnDrop(receive_task.abort_handle())),
@@ -642,12 +724,20 @@ async fn receive(
         };
         settle.send(outcome).ok();
     }
-    let mut pending = pending.lock();
-    open.store(false, Ordering::Relaxed);
-    for (_, settle) in pending.drain() {
-        settle
-            .send(Err(closed("The Agent Screen app closed the connection.")))
-            .ok();
+    drain_pending(
+        &pending,
+        &open,
+        "The Agent Screen app closed the connection.",
+    );
+}
+
+fn collect_reply_turns(reply: &mut Reply) {
+    match reply {
+        Ok(object) => Turns::collect(object),
+        Err(error) => {
+            // The tool's answer says the merged news once (`tools::with_turns`).
+            Turns::collect_error(&mut error.message, error.turns.as_deref());
+        }
     }
 }
 

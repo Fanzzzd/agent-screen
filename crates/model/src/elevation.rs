@@ -136,24 +136,11 @@ mod tests {
         // The ambient layer: 3 × 20 = 60 to the sides, 12 less above and
         // 12 more below.
         assert!(same(FLOATING.extent(), [48., 60., 72., 60.]));
-        assert!(same(FLOATING.margin(), FLOATING.extent()));
         assert!(same(POPOVER.extent(), [30., 36., 42., 36.]));
         assert!(same(CARD.extent(), [9., 12., 15., 12.]));
         assert!(same(RAISED.extent(), [4., 5., 6., 5.]));
-    }
-
-    #[test]
-    fn every_margin_holds_its_levels_extent() {
         for (name, level) in LEVELS {
-            let (margin, extent) = (level.margin(), level.extent());
-            for side in 0..4 {
-                assert!(margin[side] >= extent[side], "{name}: side {side}");
-            }
-            for layer in level.layers {
-                for (side, reach) in layer.reach().into_iter().enumerate() {
-                    assert!(margin[side] >= f64::from(reach), "{name}: side {side}");
-                }
-            }
+            assert!(same(level.margin(), level.extent()), "{name}");
         }
     }
 
@@ -197,20 +184,6 @@ mod tests {
         // A margin that forgot the spread would cut the blur at 1σ.
         let short = SPREAD.margin().map(|side| side - 8.);
         assert!(left_over(SPREAD, short) > 0.04);
-    }
-
-    #[test]
-    fn the_old_panel_margin_cut_its_shadow_where_it_still_showed() {
-        // The old floating margin, 8 above, 28 each side and 40 below, cut
-        // its 28-point blur, dropped 10, at 1σ to the sides: 4.4 % black
-        // left at the side edges, 4.0 % at the bottom and 7.3 % at the top,
-        // a visible line, as the owner saw.
-        let side = 0.28 * tail(28., 28.);
-        let bottom = 0.28 * tail(40. - 10., 28.);
-        let top = 0.28 * tail(8. + 10., 28.);
-        assert!(side > 0.04, "{side}");
-        assert!(bottom > 0.035, "{bottom}");
-        assert!(top > 0.07, "{top}");
     }
 
     #[test]

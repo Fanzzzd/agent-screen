@@ -270,8 +270,7 @@ impl Queue {
                     return false;
                 };
                 if r.ask_only && visible(r.id) {
-                    r.status = Status::Declined;
-                    r.times.ended = Some(now);
+                    r.end_unrun(Status::Declined, now);
                     false
                 } else {
                     true
@@ -285,8 +284,7 @@ impl Queue {
         self.approval = self.approval.saturating_add(1);
         for id in self.waiting.drain(..) {
             if let Some(r) = self.requests.get_mut(&id) {
-                r.status = Status::Declined;
-                r.times.ended = Some(now);
+                r.end_unrun(Status::Declined, now);
             }
         }
     }
@@ -307,6 +305,12 @@ impl Queue {
     }
 
     pub fn takeover(&mut self, display: DisplayId, user: bool, now: u64) {
+        if user != self.takeovers.contains(&display) {
+            self.requests
+                .values_mut()
+                .filter(|r| r.front && r.owner.display == display)
+                .for_each(|r| r.waiters.outdate());
+        }
         if user {
             let had_visible = self.waiting().any(|r| {
                 r.owner.display == display
@@ -344,6 +348,20 @@ impl Queue {
             Stop::Disconnected,
             now,
         );
+    }
+
+    /// Stop `display`'s running request. Its waiting requests and the grant stay.
+    pub fn stop_display(&mut self, display: DisplayId, now: u64) {
+        if self.active().is_some_and(|r| r.owner.display == display) {
+            self.stop_active(Stop::User);
+        }
+        self.tick(now);
+    }
+
+    /// The user took a window back from `display`: its running and waiting requests
+    /// stop and it leaves the grant. Other displays keep theirs.
+    pub fn revoke_display(&mut self, display: DisplayId, now: u64) {
+        self.remove_owners(|owner| owner.display == display, Stop::User, now);
     }
 
     pub fn end_display(&mut self, display: DisplayId, now: u64) {
@@ -409,8 +427,8 @@ impl Queue {
         }
     }
 
-    /// The call that asked for it is waiting, and its display is not in
-    /// a Takeover.
+    /// A call waits for it, since the last Takeover of its display for a
+    /// front request, and the display is not in one.
     pub fn runnable(&self, r: &Request) -> bool {
         r.status == Status::Queued && r.attached() && !self.takeovers.contains(&r.owner.display)
     }
@@ -486,8 +504,7 @@ impl Queue {
             };
             if matches(&r.owner) {
                 removed_ask_only |= r.ask_only;
-                r.status = Status::Stopped(why);
-                r.times.ended = Some(now);
+                r.end_unrun(Status::Stopped(why), now);
                 false
             } else {
                 true
@@ -499,10 +516,17 @@ impl Queue {
             self.approval = self.approval.saturating_add(1);
         }
         for r in self.requests.values_mut() {
-            if r.front && matches(&r.owner) && matches!(r.status, Status::Queued | Status::Running)
-            {
-                r.status = Status::Stopped(why);
-                r.times.ended = Some(now);
+            if !r.front || !matches(&r.owner) {
+                continue;
+            }
+            match r.status {
+                Status::Queued => r.end_unrun(Status::Stopped(why), now),
+                // Its run is in another call: what it sent isn't known.
+                Status::Running | Status::Stopping(_) => {
+                    r.status = Status::Stopped(why);
+                    r.times.ended = Some(now);
+                }
+                _ => {}
             }
         }
         if let Some(grant) = self.grant.as_mut() {

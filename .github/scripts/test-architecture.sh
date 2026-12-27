@@ -53,6 +53,25 @@ run() { "$check" --root "$tmp" --ratchet "$tmp/r.txt" --metadata "$tmp/meta.json
 good_crates
 expect "allowed crate and module edges pass; comments ignored" pass run
 
+portal="$src/mac/viewer_input/portal"
+mkdir -p "$portal/hid/replay"
+printf 'CGEvent::double_value_field(Some(cg), CGEventField::MouseEventDeltaX);\n' > "$portal/hid.rs"
+expect "Viewer routing cannot read the Quartz delta directly" fail run
+printf 'use objc2_core_graphics::CGEventField::EventUnacceleratedPointerMovementY as dy;\n' > "$portal/hid.rs"
+expect "Viewer routing cannot alias unaccelerated counts" fail run
+printf 'unsafe { CGEventCopyIOHIDEvent(event) };\n' > "$portal/hid.rs"
+expect "Viewer routing cannot decode HID twice" fail run
+printf '// MouseEventDeltaX belongs to the motion adapter.\n' > "$portal/hid.rs"
+printf 'let dx = F::MouseEventDeltaX;\n' > "$portal/motion.rs"
+printf 'let flags = F::EventUnacceleratedPointerMovementX;\n' > "$portal/hid/replay/drag.rs"
+expect "Viewer motion adapter and native replay can access pointer fields" pass run
+for bypass in 'let input = PortalInput {};' 'let out = MotionDeltas::new(p);' 'read_motion(kind, cg, true);' 'entry_motion(cg);'; do
+  printf '%s\n' "$bypass" > "$portal/hid/replay/drag.rs"
+  expect "Viewer replay must use the native delivery path ($bypass)" fail run
+done
+printf 'replay.send(&event, 20, Some(35));\n' > "$portal/hid/replay/drag.rs"
+expect "Viewer replay can submit a native event" pass run
+
 for feature in core_device xctest wda; do
   cat > "$tmp/meta.json" <<JSON
 {
@@ -138,10 +157,16 @@ for mac in objc2-app-kit objc apple-cf apple-metal cgl raw-window-metal gpui_ren
   metadata "$(pkg agent-screen-store agent-screen-model "$mac")"
   expect "store depending on macOS binding $mac fails" fail run
 done
-metadata "$(pkg agent-screen-linux agent-screen-model agent-screen-store agent-screen-mcp)"
-expect "linux crate depending on portable workspace crates passes" pass run
+metadata "$(pkg agent-screen-linux agent-screen-model agent-screen-store agent-screen-mcp agent-screen-ui)"
+expect "linux crate depending on portable workspace crates and ui passes" pass run
 metadata "$(pkg agent-screen-linux agent-screen-colorsync)"
 expect "linux crate depending on macOS colorsync fails" fail run
+metadata "$(pkg agent-screen-ui agent-screen-model gpui)"
+expect "ui crate depending on model and gpui passes" pass run
+for os_dep in objc2-app-kit windows-sys wayland-client gpui_platform_macos; do
+  metadata "$(pkg agent-screen-ui agent-screen-model "$os_dep")"
+  expect "ui crate depending on OS crate $os_dep fails" fail run
+done
 metadata "$(pkg agent-screen-new)"
 expect "a workspace crate without a rule fails" fail run
 good_crates

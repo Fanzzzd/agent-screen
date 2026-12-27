@@ -1,36 +1,51 @@
-//! GPUI 0.3 application runner for Windows: main shell window, floating
-//! non-activating Input Queue approval popup, Win32 system tray integration,
-//! and background WGC frame refresh loop.
+//! GPUI 0.3 application runner for Windows: main shell window, bottom-right
+//! floating non-activating Input Queue approval popup, Win32 system tray
+//! integration, embedded SVG icons, and background WGC frame refresh loop.
 
-use super::components::ApprovalPopupView;
+use super::popup::ApprovalPopupView;
 use super::state::{UiAction, UiTab, render_image_from_bgra};
 use super::views::WindowsShellView;
 use crate::core::WindowsCore;
 use crate::i18n::t;
-use crate::win::window_style::{PopupStyleError, SystemTrayHandle, TrayEvent, TrayLabels};
+use crate::win::window_style::{
+    PopupStyleError, SystemTrayHandle, TrayEvent, TrayLabels, compute_popup_rect, primary_work_area,
+};
+use agent_screen_ui::Assets;
 use gpui::{
-    App, AppContext, AsyncApp, Bounds, RenderImage, TitlebarOptions, WindowBounds, WindowHandle,
-    WindowKind, WindowOptions, point, px, size,
+    App, AppContext, AsyncApp, Bounds, Focusable as _, RenderImage, TitlebarOptions, WindowBounds,
+    WindowHandle, WindowKind, WindowOptions, point, px, size,
 };
 use std::sync::Arc;
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 const UI_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const POPUP_WIDTH: i32 = 396;
+const POPUP_HEIGHT: i32 = 296;
 
 /// Run the GPUI 0.3 desktop shell on the main thread until the user quits or
 /// `shutdown` is cancelled.
 pub fn run_desktop_app(core: Arc<WindowsCore>, shutdown: CancellationToken, initial_tab: UiTab) {
+    #[cfg(windows)]
+    crate::win::window_style::detach_private_console();
     let tray = match SystemTrayHandle::start(&tray_labels()) {
         Ok(handle) => Some(handle),
         Err(err) => {
-            tracing::warn!(%err, "windows ui: system tray unavailable; continuing with main window");
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                "windows ui: system tray unavailable; continuing with main window"
+            );
             None
         }
     };
 
     let platform = gpui_platform::current_platform(false);
-    let app = gpui::Application::with_platform(platform);
+    let app = gpui::Application::with_platform(platform).with_assets(Assets);
+    let app = if tray.is_some() {
+        app.with_quit_mode(gpui::QuitMode::Explicit)
+    } else {
+        app
+    };
     let shutdown_on_exit = shutdown.clone();
     app.run(move |cx: &mut App| {
         let core_bg = Arc::clone(&core);
@@ -46,11 +61,7 @@ pub fn run_desktop_app(core: Arc<WindowsCore>, shutdown: CancellationToken, init
 
 fn tray_labels() -> TrayLabels {
     TrayLabels {
-        tooltip: t(
-            "Agent Screen · Windows Beta",
-            "Agent Screen · Windows 测试版",
-        )
-        .to_owned(),
+        tooltip: agent_screen_ui::APP_NAME.to_owned(),
         show_panel: t("Show Agent Screen", "打开 Agent Screen").to_owned(),
         setup_diagnostics: t("Setup & Diagnostics", "设置与诊断").to_owned(),
         stop_autonomy: t("Stop Autonomy", "停止自动模式").to_owned(),
@@ -58,24 +69,52 @@ fn tray_labels() -> TrayLabels {
     }
 }
 
+#[expect(
+    clippy::cast_precision_loss,
+    reason = "desktop window pixel coordinates stay well within f32 exact integer range"
+)]
+pub(super) fn to_px(value: i32) -> gpui::Pixels {
+    px(value as f32)
+}
+
+#[expect(
+    clippy::cast_possible_truncation,
+    reason = "monitor bounds fit comfortably within i32 logical pixels"
+)]
+fn resolve_primary_work_area(cx: &mut AsyncApp) -> Option<crate::win::window_placement::WorkArea> {
+    let from_gpui = cx.update(|cx| {
+        let bounds = cx.primary_display()?.visible_bounds();
+        let left = f32::from(bounds.origin.x).round() as i32;
+        let top = f32::from(bounds.origin.y).round() as i32;
+        let width = f32::from(bounds.size.width).round() as i32;
+        let height = f32::from(bounds.size.height).round() as i32;
+        (width > 0 && height > 0).then_some(crate::win::window_placement::WorkArea {
+            left,
+            top,
+            right: left.saturating_add(width),
+            bottom: top.saturating_add(height),
+        })
+    });
+    from_gpui.or_else(primary_work_area)
+}
+
 async fn open_main_window(
     core: Arc<WindowsCore>,
     initial_tab: UiTab,
     cx: &mut AsyncApp,
 ) -> Option<WindowHandle<WindowsShellView>> {
+    let work = resolve_primary_work_area(cx);
+    let rect = super::panel::Panel::initial(initial_tab).rect(work);
     let options = WindowOptions {
+        window_background: gpui::WindowBackgroundAppearance::MicaBackdrop,
+        window_min_size: Some(size(px(264.), px(188.))),
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-            point(px(120.), px(90.)),
-            size(px(960.), px(640.)),
+            point(to_px(rect.x), to_px(rect.y)),
+            size(to_px(rect.width), to_px(rect.height)),
         ))),
         titlebar: Some(TitlebarOptions {
-            title: Some(
-                t(
-                    "Agent Screen · Windows Beta",
-                    "Agent Screen · Windows 测试版",
-                )
-                .into(),
-            ),
+            appears_transparent: true,
+            title: Some(agent_screen_ui::APP_NAME.into()),
             ..Default::default()
         }),
         focus: true,
@@ -83,16 +122,43 @@ async fn open_main_window(
         ..Default::default()
     };
     match cx
-        .open_window(options, move |_window, cx| {
-            cx.new(|_cx| WindowsShellView::new(core, initial_tab))
+        .open_window(options, move |window, cx| {
+            #[cfg(windows)]
+            request_panel_corners(window);
+            let view = cx.new(|cx| {
+                cx.observe_window_appearance(window, |_, _, cx| cx.notify())
+                    .detach();
+                cx.on_focus_lost(window, |view: &mut WindowsShellView, window, cx| {
+                    let focus = view.focus_handle(cx);
+                    window.focus(&focus, cx);
+                })
+                .detach();
+                WindowsShellView::new(core, initial_tab, cx)
+            });
+            let focus = view.read(cx).focus_handle(cx);
+            window.focus(&focus, cx);
+            view
         })
         .await
     {
         Ok(handle) => Some(handle),
         Err(err) => {
-            tracing::error!(%err, "windows ui: failed to open main window");
+            tracing::error!(
+                error = %format!("{err:#}"),
+                "windows ui: failed to open main window"
+            );
             None
         }
+    }
+}
+
+#[cfg(windows)]
+fn request_panel_corners(window: &gpui::Window) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    if let Ok(handle) = HasWindowHandle::window_handle(window)
+        && let RawWindowHandle::Win32(win) = handle.as_raw()
+    {
+        crate::win::window_style::request_panel_corners(win.hwnd.get());
     }
 }
 
@@ -100,10 +166,11 @@ async fn open_approval_popup(
     core: Arc<WindowsCore>,
     cx: &mut AsyncApp,
 ) -> Option<WindowHandle<ApprovalPopupView>> {
+    let rect = compute_popup_rect(resolve_primary_work_area(cx), POPUP_WIDTH, POPUP_HEIGHT);
     let options = WindowOptions {
         window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-            point(px(40.), px(40.)),
-            size(px(400.), px(320.)),
+            point(to_px(rect.x), to_px(rect.y)),
+            size(to_px(rect.width), to_px(rect.height)),
         ))),
         titlebar: None,
         kind: WindowKind::PopUp,
@@ -118,7 +185,7 @@ async fn open_approval_popup(
         .open_window(options, move |window, cx| {
             if let Err(err) = apply_win_no_activate(window) {
                 tracing::error!(
-                    %err,
+                    error = %format!("{err:#}"),
                     "windows ui: suppressing approval popup because WS_EX_NOACTIVATE could not be enforced"
                 );
                 styled_flag.store(false, std::sync::atomic::Ordering::Release);
@@ -136,7 +203,10 @@ async fn open_approval_popup(
             }
         }
         Err(err) => {
-            tracing::warn!(%err, "windows ui: failed to open non-activating approval popup");
+            tracing::warn!(
+                error = %format!("{err:#}"),
+                "windows ui: failed to open non-activating approval popup"
+            );
             None
         }
     }
@@ -174,11 +244,16 @@ async fn handle_tray_events(
     };
     for event in tray_handle.drain_events() {
         match event {
-            TrayEvent::TogglePanel => {
+            TrayEvent::TogglePanel | TrayEvent::Present => {
                 let activated = main_handle.as_ref().is_some_and(|handle| {
                     cx.update(|cx| {
                         handle
-                            .update(cx, |_, window, _| window.activate_window())
+                            .update(cx, |view, window, cx| {
+                                if event == TrayEvent::TogglePanel {
+                                    view.trigger(UiAction::SelectTab(UiTab::Peek), cx);
+                                }
+                                window.activate_window();
+                            })
                             .is_ok()
                     })
                 });
@@ -212,7 +287,10 @@ async fn handle_tray_events(
                     })
                 });
                 if !handled && let Err(err) = core.stop_autonomy() {
-                    tracing::error!(%err, "windows ui: tray Stop Autonomy persistence error");
+                    tracing::error!(
+                        error = %format!("{err:#}"),
+                        "windows ui: tray Stop Autonomy persistence error"
+                    );
                 }
             }
             TrayEvent::Quit => {
@@ -256,7 +334,7 @@ async fn run_ui_sync_loop(
                 frame_targets = targets;
             }
 
-            let has_pending = !core.ui_snapshot().queue.pending.is_empty();
+            let has_pending = !core.queue_ui_snapshot().pending.is_empty();
             if has_pending {
                 if let Some(popup) = approval_popup.as_ref() {
                     if popup

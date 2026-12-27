@@ -60,7 +60,7 @@ impl Core {
             .with_context(|| format!("display {id} not found"))?;
         display.set_user_control(true);
         let generation = display
-            .takeover_generation_if_active()
+            .user_takeover_generation()
             .with_context(|| format!("display {id} failed to enter Takeover"))?;
         self.persist_display_ownership();
         Ok(generation)
@@ -91,10 +91,10 @@ impl Core {
         display.capture.capture_now()
     }
 
-    /// Return the active Takeover generation for `id`, or `None` if Takeover is not active.
+    /// Return the generation only for explicit user control. Help alone pauses agent input.
     pub(crate) fn ui_takeover_generation(&self, id: DisplayId) -> Option<u64> {
         self.get_display(id)
-            .and_then(|d| d.takeover_generation_if_active())
+            .and_then(|d| d.user_takeover_generation())
     }
 
     /// Forward one user Viewer Pointer Portal input command bound to a specific Takeover generation.
@@ -135,7 +135,7 @@ impl Core {
         }
         let env = display.display_env();
         let text =
-            run_while_in_takeover(&display, generation, clipboard::read_display_text(&env)).await?;
+            run_while_in_takeover(&display, generation, clipboard::read_display_text(env)).await?;
         if !display.is_same_takeover(generation) {
             anyhow::bail!("Takeover ended before clipboard read completed");
         }
@@ -161,7 +161,7 @@ impl Core {
         run_while_in_takeover(
             &display,
             generation,
-            clipboard::write_display_text(&env, text),
+            clipboard::write_display_text(env, text),
         )
         .await
     }
@@ -171,7 +171,7 @@ impl Core {
         let Some(display) = self.get_display(id) else {
             return false;
         };
-        let env = display.display_env();
+        let env = display.display_env().clone();
         let Ok(windows) = tokio::task::spawn_blocking(move || display.windows()).await else {
             return false;
         };

@@ -29,7 +29,6 @@ pub(super) struct SharedTelemetry {
 struct TelemetryInner {
     state: SessionState,
     lease: LeaseState,
-    first_download: bool,
     ddi_build: Option<String>,
     ddi_version: Option<String>,
     video_stats: Option<Arc<VideoStats>>,
@@ -57,7 +56,6 @@ impl SharedTelemetry {
             inner: Arc::new(Mutex::new(TelemetryInner {
                 state: SessionState::Idle,
                 lease: LeaseState::Off,
-                first_download: false,
                 ddi_build: None,
                 ddi_version: None,
                 video_stats: None,
@@ -101,13 +99,6 @@ impl SharedTelemetry {
         self.update(|g| {
             if g.state == next {
                 return false;
-            }
-            match &next {
-                SessionState::Preparing(CdStage::Downloading { .. }) => g.first_download = true,
-                SessionState::Idle | SessionState::Ready | SessionState::Failed(_) => {
-                    g.first_download = false;
-                }
-                SessionState::Preparing(_) => {}
             }
             g.state = next;
             true
@@ -197,7 +188,6 @@ impl SharedTelemetry {
                     g.state = SessionState::Failed(CdFailure::UsbLost {
                         detail: "iPhone USB cable unplugged".into(),
                     });
-                    g.first_download = false;
                     g.usb_device_id = None;
                 }
                 Some(UsbChange::Replugged) => {
@@ -237,10 +227,6 @@ impl SharedTelemetry {
 
     pub(super) fn state(&self) -> SessionState {
         self.lock().state.clone()
-    }
-
-    pub(super) fn is_first_download(&self) -> bool {
-        self.lock().first_download
     }
 
     pub(super) fn debug_json(&self) -> Value {

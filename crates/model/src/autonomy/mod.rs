@@ -104,8 +104,7 @@ impl Setting {
     /// whose Protected Apps can't be read, with only the built-in ones: a
     /// damaged list never leaves Auto or YOLO acting on apps the user
     /// protected. Auto and YOLO also need `protected`, as `to_json` writes
-    /// it: a record without it loads as Ask with both switches off. The
-    /// `yoloEnded` field of older versions is ignored.
+    /// it: a record without it loads as Ask with both switches off.
     pub fn from_json(text: &str) -> Self {
         let Ok(value) = serde_json::from_str::<Value>(text) else {
             return Self::default();

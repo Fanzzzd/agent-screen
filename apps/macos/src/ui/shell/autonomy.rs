@@ -14,6 +14,12 @@ use gpui::{
 };
 use std::time::Duration;
 
+fn local_desktop_preview() -> bool {
+    cfg!(debug_assertions)
+        && agent_screen_mcp::endpoint::instance().as_deref() == Some("e2e")
+        && std::env::var("AGENTSCREEN_LOCAL_DESKTOP_PREVIEW").as_deref() == Ok("1")
+}
+
 impl Shell {
     /// Show the Red Glow as the Input Queue, a Keyboard Borrow, a front
     /// hold and a preview call for (`agent_screen_model::glow`). Returns
@@ -37,6 +43,7 @@ impl Shell {
             // From the workers: one can still type after its display ended.
             keyboard_borrow: crate::mac::ime::borrowing(),
             front_hold: input.hold().is_some(),
+            input_locked: crate::mac::armed_hold::locked(),
             preview: self.glow.previewing(),
         };
         let shown = self.glow.show(facts);
@@ -59,9 +66,7 @@ impl Shell {
                 });
             }
         }
-        // The bar names the agent during a Keyboard Borrow too; during a
-        // grant `drive_queue` shows it.
-        if facts.keyboard_borrow || input_bar::previewing() {
+        if facts.keyboard_borrow || facts.input_locked || input_bar::previewing() {
             self.sync_bar(true, cx);
         } else if !facts.grant_open {
             self.sync_bar(false, cx);
@@ -357,6 +362,7 @@ impl Shell {
     ) {
         let _ = crate::mac::viewer_input::portal::force_exit("stop_autonomy");
         crate::mac::ime::stop_typing();
+        self.release_loan_lock();
         let switched = self.core.update(cx, |core, cx| {
             if core.input_queue.hold().is_some() {
                 core.input_queue.end_hold();
@@ -364,7 +370,11 @@ impl Shell {
             core.stop_autonomy(source, cx)
         });
         if self.core.read(cx).input_queue.queue.grant().is_some() {
-            self.revoke_input(cx);
+            self.core.update(cx, |core, cx| {
+                core.input_queue.stop();
+                cx.notify();
+            });
+            self.drive_queue(cx);
         }
         // The Input Bar says "Switched to Ask" for 3 s, only when the mode
         // changed: in Ask the chord only stops input on a User Display.
@@ -392,6 +402,30 @@ impl Shell {
         self.push_setup(cx);
     }
 
+    pub(super) fn lock_timed_out(&mut self, cx: &mut Context<Self>) {
+        tracing::warn!(
+            "input lock: dead-man timeout reached; ending active grant or borrow and restoring"
+        );
+        crate::mac::ime::stop_typing();
+        self.release_loan_lock();
+        let had_grant = self.core.update(cx, |core, cx| {
+            let had = core.input_queue.queue.grant().is_some();
+            if had {
+                core.input_queue.stop();
+            }
+            if core.input_queue.hold().is_some() {
+                core.input_queue.end_hold();
+            }
+            cx.notify();
+            had
+        });
+        if had_grant {
+            self.sync_glow(cx);
+            self.sync_bar(false, cx);
+        }
+        self.drive_queue(cx);
+    }
+
     /// Whether an inline confirmation is active for a pane other than `pane`.
     pub(crate) fn confirm_for_other_pane(&self, pane: agent_screen_model::settings::Pane) -> bool {
         self.confirm.is_some_and(|c| c.pane() != pane)
@@ -411,10 +445,11 @@ impl Shell {
         activate: bool,
         cx: &mut Context<Self>,
     ) {
+        let desktops = self.stage.is_none() && (activate || local_desktop_preview());
         if let Some(handle) = self.displays
             && handle
                 .update(cx, |displays, window, cx| {
-                    displays.show(preview, cx);
+                    displays.show(preview, desktops, cx);
                     if activate {
                         window.activate_window();
                     }
@@ -466,7 +501,7 @@ impl Shell {
         self.dock_opens.displays_pending = None;
         let open = cx.open_window(options, move |window, cx| {
             cx.new(|cx| {
-                let mut displays = Displays::new(weak, preview, window, cx);
+                let mut displays = Displays::new(weak, preview, desktops, window, cx);
                 displays.set_park(park, cx);
                 displays
             })
@@ -481,8 +516,12 @@ impl Shell {
                 let should_activate = activate || pending.is_some_and(|(_, a)| a);
                 handle
                     .update(cx, |displays, window, cx| {
-                        if let Some((pending_preview, _)) = pending {
-                            displays.show(pending_preview, cx);
+                        if let Some((pending_preview, requested)) = pending {
+                            displays.show(
+                                pending_preview,
+                                shell.stage.is_none() && (requested || local_desktop_preview()),
+                                cx,
+                            );
                         }
                         displays.set_park(park, cx);
                         super::show_dock_window(window, should_activate);
@@ -522,8 +561,26 @@ impl Shell {
     /// What the Displays window shows, or None while it is closed.
     pub(crate) fn displays_state(&self, cx: &mut Context<Self>) -> Option<serde_json::Value> {
         let handle = self.displays?;
+        // GPUI stops the display link while the window is covered. Its
+        // Metal layer belongs to the child of AppKit's content view.
         handle
-            .read_with(cx, |displays, _| displays.debug_state())
+            .update(cx, |displays, window, _| {
+                if !window.is_visible()
+                    && let Some(view) = native::ns_window(window).and_then(|ns| ns.contentView())
+                {
+                    window.refresh();
+                    native::main_async(move || {
+                        if view.window().is_some() {
+                            for child in &view.subviews() {
+                                if let Some(layer) = child.layer() {
+                                    layer.display();
+                                }
+                            }
+                        }
+                    });
+                }
+                displays.debug_state()
+            })
             .ok()
     }
 

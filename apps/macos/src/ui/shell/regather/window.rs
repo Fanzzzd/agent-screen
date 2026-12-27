@@ -7,10 +7,12 @@ use crate::control::agent::{
     forget_reopened_for_pid, keep_reopened_with_user, reopened_can_return,
 };
 use crate::dismissal;
-use crate::mac::{cg, windows};
+use crate::mac::{cg, edge_mask, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::regather::{self, Place, Regather};
+use futures::future::{Either, select};
 use gpui::{App, AsyncApp, Context, WeakEntity};
+use std::time::Duration;
 
 /// Whether the pass goes on with the next window or ends.
 pub(super) enum Flow {
@@ -31,6 +33,11 @@ pub(super) struct Look {
     pub(super) own: Rect,
     pub(super) users: Vec<Rect>,
     pub(super) frame: Option<Rect>,
+    /// `Users` too for a window that shows only in part on a user's screen,
+    /// once it may be the user's move.
+    pub(super) place: Place,
+    pub(super) may_be_users_move: bool,
+    exposed: Option<Rect>,
     /// Absent from the frame lookup while alive on a Space its display
     /// doesn't show.
     pub(super) on_hidden_space: bool,
@@ -89,6 +96,19 @@ impl Subject<'_> {
                 let own = cg::display_bounds(id);
                 let users = user_screens();
                 let frame = cg::routing_window_bounds(target);
+                let exposed = frame
+                    .filter(|f| !own.contains(f.mid()) && users.iter().any(|s| s.intersects(f)))
+                    .and_then(|f| {
+                        let strip = edge_mask::exposed_strip(f)?;
+                        (cg::on_screen_window_frame(target.window_id) == Some((target.pid, 0, f)))
+                            .then_some(strip)
+                    });
+                let may_be_users_move = frame.is_some() && windows::may_be_users_by_now(target);
+                let place = if may_be_users_move {
+                    Place::Users
+                } else {
+                    regather::place(frame, own, &users)
+                };
                 // A window on a hidden Space can be absent from the frame
                 // lookup while still alive in SkyLight; never let regather
                 // count it as vanished.
@@ -100,6 +120,9 @@ impl Subject<'_> {
                     own,
                     users,
                     frame,
+                    place,
+                    may_be_users_move,
+                    exposed,
                     on_hidden_space,
                 }
             })
@@ -210,7 +233,24 @@ impl Subject<'_> {
         let Some(seen) = seen else {
             return Flow::Next;
         };
-        let (moved, after) = self.move_back(cx, look, seen, reopen).await;
+        let mask = if place == Place::Off && !windows::is_users(window) {
+            look.exposed.and_then(edge_mask::cover)
+        } else {
+            None
+        };
+        let movement = self.move_back(cx, look, seen, reopen);
+        let (moved, after) = if let Some(mask) = mask {
+            let limit = cx.background_executor().timer(Duration::from_millis(250));
+            let movement = std::pin::pin!(movement);
+            let first = select(movement, limit).await;
+            drop(mask);
+            match first {
+                Either::Left((result, _)) => result,
+                Either::Right(((), pending)) => pending.await,
+            }
+        } else {
+            movement.await
+        };
         if moved.is_err() && self.keep_if_user_took(cx, reopen).await {
             return Flow::Next;
         }
@@ -263,14 +303,18 @@ impl Subject<'_> {
         seen: u64,
         reopen: Reopen,
     ) -> (Result<(), String>, Place) {
-        let (id, target, window, own) = (self.id, self.target, self.window(), look.own);
+        let (id, target, own) = (self.id, self.target, look.own);
         let users = look.users.clone();
         let users_for_lane = look.users.clone();
         cx.background_executor()
             .spawn(async move {
-                let moved = windows::put_back_unless_returned_if(target, own, seen, move || {
-                    may_put_back(id, target, window, reopen, &users_for_lane)
-                });
+                let frame =
+                    windows::before_change(|before| before.put_back(target, id, &own)).flatten();
+                let moved =
+                    windows::put_back_unless_returned_if(target, own, frame, seen, move || {
+                        !windows::may_be_users_by_now(target)
+                            && may_put_back(id, target, reopen, &users_for_lane)
+                    });
                 let after = regather::place(
                     cg::routing_window_bounds(target),
                     cg::display_bounds(id),
@@ -349,6 +393,7 @@ impl Subject<'_> {
             tracing::info!(
                 "window {window} left display {id} on its own after the displays changed, now at {frame:?}: its app or the user moved it, and it stays there as a stray"
             );
+            windows::before_change(|before| before.leave_with_user(self.target));
             self.this
                 .update(cx, |shell, cx| shell.regather_mark(id, window, true, cx))
                 .ok();
@@ -390,7 +435,10 @@ impl Subject<'_> {
         };
         let returned = cx
             .background_executor()
-            .spawn(async move { dismissal::give_back(target, home.as_ref(), main_name.as_deref()) })
+            .spawn(async move {
+                !windows::may_be_users_by_now(target)
+                    && dismissal::give_back(target, home.as_ref(), main_name.as_deref())
+            })
             .await;
         let forget = state.handed(window, id, returned);
         tracing::warn!(
@@ -407,13 +455,7 @@ impl Subject<'_> {
     }
 }
 
-fn may_put_back(
-    id: DisplayId,
-    target: WindowTarget,
-    _window: u32,
-    reopen: Reopen,
-    users: &[Rect],
-) -> bool {
+fn may_put_back(id: DisplayId, target: WindowTarget, reopen: Reopen, users: &[Rect]) -> bool {
     reopen.may_return(id, target, || {
         // Live location check inside the move lane so a window that moved onto
         // the user's screen while waiting is never pulled away (#413).

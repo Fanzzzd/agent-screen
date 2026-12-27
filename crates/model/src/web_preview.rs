@@ -33,6 +33,10 @@ impl PreviewToken {
         Some(Self(out))
     }
 
+    pub fn bytes(self) -> [u8; TOKEN_BYTES] {
+        self.0
+    }
+
     pub fn to_hex(self) -> String {
         hex::encode(self.0)
     }

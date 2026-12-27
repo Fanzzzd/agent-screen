@@ -117,28 +117,17 @@ impl<H> Displays<H> {
         Some((d.requests.open(Ask::Window { window, held }, Some(tx)), rx))
     }
 
-    /// The Window Request `request` went unanswered for too long. False
-    /// when it had ended already.
-    pub fn time_out_window(&mut self, id: DisplayId, request: RequestId) -> bool {
-        let Some(d) = self.get_mut(id) else {
-            return false;
-        };
-        if d.requests.get(Kind::Window).map(|r| r.id) != Some(request) {
-            return false;
-        }
-        d.requests
-            .resolve(Kind::Window, Resolution::TimedOut)
-            .is_some()
-    }
-
-    /// Like `time_out_window`, but also requires display `id` to still belong
-    /// to `lifetime` so an expired timer from an ended display can never time
-    /// out a replacement display's request sharing the same handle and ID.
-    pub fn time_out_window_in_lifetime(
+    /// End the open Window Request `request` with `resolution`: it went
+    /// unanswered for too long, or a mode change (Ask -> Auto/YOLO or turning
+    /// on Unrestricted) makes the card unnecessary (#414). False when it had
+    /// ended already, or when display `id` belongs to another `lifetime`: a
+    /// timer from an ended display never ends the request of its replacement.
+    pub fn end_window_request_in_lifetime(
         &mut self,
         id: DisplayId,
         lifetime: u64,
         request: RequestId,
+        resolution: Resolution,
     ) -> bool {
         let Some(d) = self.get_mut(id) else {
             return false;
@@ -146,30 +135,7 @@ impl<H> Displays<H> {
         if d.lifetime != lifetime || d.requests.get(Kind::Window).map(|r| r.id) != Some(request) {
             return false;
         }
-        d.requests
-            .resolve(Kind::Window, Resolution::TimedOut)
-            .is_some()
-    }
-
-    /// Withdraw an open Window Request matching `(lifetime, request)` when a
-    /// mode change (Ask -> Auto/YOLO or turning on Unrestricted) makes the
-    /// card unnecessary (#414). Returns true if the matching request was
-    /// withdrawn.
-    pub fn withdraw_window_in_lifetime(
-        &mut self,
-        id: DisplayId,
-        lifetime: u64,
-        request: RequestId,
-    ) -> bool {
-        let Some(d) = self.get_mut(id) else {
-            return false;
-        };
-        if d.lifetime != lifetime || d.requests.get(Kind::Window).map(|r| r.id) != Some(request) {
-            return false;
-        }
-        d.requests
-            .resolve(Kind::Window, Resolution::Withdrawn)
-            .is_some()
+        d.requests.resolve(Kind::Window, resolution).is_some()
     }
 
     /// Replace any open Window Request on `id` when a newer request or Auto

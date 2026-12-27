@@ -1,12 +1,16 @@
-use super::actions::{element_at_in, try_action, try_element_at_in};
+use super::actions::{element_at, element_at_in, try_action, try_element_at_in};
 use super::ffi::{
     Budget, DOCK_NAMES, DOCK_NAMES_ARRAY, ITEM_NAMES, ITEM_NAMES_ARRAY, MENU_NAMES_ARRAY,
-    NEW_WINDOW_NAMES, NEW_WINDOW_NAMES_ARRAY, application, attribute, element_attribute, elements,
-    elements_attribute, multiple_values_with, pid_of, same, string_attribute,
-    try_element_attribute, try_string_attribute,
+    NEW_WINDOW_NAMES, NEW_WINDOW_NAMES_ARRAY, application, attribute, children_from_slot,
+    element_attribute, elements, elements_attribute, face_from, multiple_values_result,
+    multiple_values_with, string_attribute, string_from_slot, try_element_attribute,
+    try_elements_attribute, try_string_attribute,
 };
 use super::{Element, MenuEntry, Snapshot, pick_new_window};
+use crate::model::Rect;
+use crate::numbers::Face;
 use agent_screen_model::menu_press::{MenuWalkStep, menu_item_walk_step};
+use agent_screen_model::tree::{Completeness, TruncationReasons};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFBoolean, CFNumber, CFRetained, CFString};
 use std::fmt::Write as _;
@@ -223,56 +227,105 @@ pub(crate) fn menu_items(item: &AXUIElement, first: usize) -> Option<Snapshot> {
     if string_attribute(item, "AXRole")? != "AXMenuBarItem" {
         return None;
     }
-    let menu = elements_attribute(item, "AXChildren").into_iter().next()?;
-    let mut snapshot = Snapshot {
-        tree: String::new(),
-        elements: Vec::new(),
-        truncated: false,
-        depth_limited: false,
+    let menu = match try_elements_attribute(item, "AXChildren") {
+        Ok(children) => children.into_iter().next()?,
+        Err(AXError::AttributeUnsupported) => return None,
+        Err(_) => {
+            return Some(Snapshot {
+                tree: String::new(),
+                elements: Vec::new(),
+                faces: Vec::new(),
+                title: None,
+                completeness: Completeness::Truncated(TruncationReasons::PARTIAL_READ),
+                depth_limited: false,
+            });
+        }
     };
-    let mut lines = Vec::new();
-    list_menu(&menu, 0, first, &mut lines, &mut snapshot.elements);
-    snapshot.tree = lines.join("\n");
-    Some(snapshot)
+    let mut truncation = TruncationReasons::empty();
+    let mut listed = Listed::default();
+    list_menu(&menu, 0, first, &mut listed, &mut truncation);
+    Some(Snapshot {
+        tree: listed.lines.join("\n"),
+        elements: listed.elements,
+        faces: listed.faces,
+        title: None,
+        completeness: Completeness::from_reasons(truncation),
+        depth_limited: false,
+    })
 }
 
-pub(super) const MENU_NAMES: [&str; 6] = [
+pub(super) const MENU_NAMES: [&str; 9] = [
     "AXTitle",
     "AXChildren",
     "AXMenuItemCmdChar",
     "AXMenuItemCmdModifiers",
     "AXEnabled",
     "AXMenuItemMarkChar",
+    "AXRole",
+    "AXSubrole",
+    "AXDescription",
 ];
+
+#[derive(Default)]
+struct Listed {
+    lines: Vec<String>,
+    elements: Vec<Element>,
+    faces: Vec<(Face, Option<Rect>)>,
+}
 
 fn list_menu(
     menu: &AXUIElement,
     depth: usize,
     first: usize,
-    lines: &mut Vec<String>,
-    elements: &mut Vec<Element>,
+    listed: &mut Listed,
+    truncation: &mut TruncationReasons,
 ) {
     let indent = "  ".repeat(depth);
-    for element in elements_attribute(menu, "AXChildren") {
-        let Some(values) = multiple_values_with(&element, &MENU_NAMES, &MENU_NAMES_ARRAY) else {
+    let children = match try_elements_attribute(menu, "AXChildren") {
+        Ok(children) => children,
+        Err(AXError::AttributeUnsupported) => return,
+        Err(_) => {
+            *truncation |= TruncationReasons::PARTIAL_READ;
+            return;
+        }
+    };
+    for element in children {
+        let Ok(values) = multiple_values_result(&element, &MENU_NAMES, &MENU_NAMES_ARRAY) else {
+            *truncation |= TruncationReasons::PARTIAL_READ;
             continue;
         };
-        let Some(title) = values[0]
-            .downcast_ref::<CFString>()
-            .map(ToString::to_string)
-            .filter(|t| !t.is_empty())
-        else {
-            continue; // a separator
+        let title = match string_from_slot(&values[0]) {
+            Ok(Some(t)) if !t.is_empty() => t,
+            Ok(_) => continue, // a separator
+            Err(_) => {
+                *truncation |= TruncationReasons::PARTIAL_READ;
+                continue;
+            }
         };
-        let children = super::ffi::elements(&values[1]);
-        if let Some(sub) = children.first() {
+        let sub_children = children_from_slot(&values[1]).unwrap_or_else(|_| {
+            *truncation |= TruncationReasons::PARTIAL_READ;
+            Vec::new()
+        });
+        if let Some(sub) = sub_children.first() {
             if depth < 2 {
-                lines.push(format!("{indent}\"{title}\" submenu:"));
-                list_menu(sub, depth + 1, first, lines, elements);
+                listed.lines.push(format!("{indent}\"{title}\" submenu:"));
+                list_menu(sub, depth + 1, first, listed, truncation);
+            } else {
+                *truncation |= TruncationReasons::DEPTH_CAP;
             }
             continue;
         }
-        let mut line = format!("{indent}[{}] menuitem \"{title}\"", first + elements.len());
+        let face = match face_from([&values[6], &values[7], &values[0], &values[8]]) {
+            Ok(face) if face.role != Face::UNKNOWN => face,
+            _ => {
+                *truncation |= TruncationReasons::PARTIAL_READ;
+                continue;
+            }
+        };
+        let mut line = format!(
+            "{indent}[{}] menuitem \"{title}\"",
+            first + listed.elements.len()
+        );
         if let Some(key) = values[2]
             .downcast_ref::<CFString>()
             .map(ToString::to_string)
@@ -298,78 +351,10 @@ fn list_menu(
         {
             line += " checked";
         }
-        lines.push(line);
-        elements.push(element);
+        listed.lines.push(line);
+        listed.elements.push(element);
+        listed.faces.push((face, None));
     }
-}
-
-/// Where a menu item sits in its app's own menu bar: the app, and the
-/// index among its siblings and the title of each element from the menu
-/// bar title down to the item. None for an item of a context or pop-up
-/// menu, which hangs off no menu bar.
-pub(crate) fn menu_bar_path(item: &AXUIElement) -> Option<(i32, Vec<(usize, String)>)> {
-    let pid = pid_of(item)?;
-    let mut path = Vec::new();
-    // SAFETY: `item` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
-    let mut element: Element = unsafe { CFRetained::retain(NonNull::from(item)) };
-    for _ in 0..8 {
-        let role = string_attribute(&element, "AXRole")?;
-        let parent = element_attribute(&element, "AXParent")?;
-        let siblings = elements_attribute(&parent, "AXChildren");
-        let index = siblings.iter().position(|s| same(s, &element))?;
-        path.push((
-            index,
-            string_attribute(&element, "AXTitle").unwrap_or_default(),
-        ));
-        match role.as_str() {
-            "AXMenuBarItem" => {
-                let bar = element_attribute(&application(pid), "AXMenuBar")?;
-                if *bar != *parent {
-                    return None;
-                }
-                path.reverse();
-                return Some((pid, path));
-            }
-            "AXMenuItem" => {
-                // An item's parent is its menu, and the menu's the item
-                // or title that opens it.
-                if string_attribute(&parent, "AXRole").as_deref() != Some("AXMenu") {
-                    return None;
-                }
-                element = element_attribute(&parent, "AXParent")?;
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// The elements along `path` in `pid`'s menu bar, from its title down to
-/// the item, each with the title it had when the path was taken. None
-/// once the app rebuilt its menu differently.
-pub(crate) fn menu_bar_elements(pid: i32, path: &[(usize, String)]) -> Option<Vec<Element>> {
-    let mut parent = element_attribute(&application(pid), "AXMenuBar")?;
-    let mut found: Vec<Element> = Vec::new();
-    for (depth, (index, title)) in path.iter().enumerate() {
-        if depth > 0 {
-            parent = submenu(found.last()?)?;
-        }
-        let element = elements_attribute(&parent, "AXChildren")
-            .into_iter()
-            .nth(*index)?;
-        if string_attribute(&element, "AXTitle").unwrap_or_default() != *title {
-            return None;
-        }
-        found.push(element);
-    }
-    Some(found)
-}
-
-/// The menu a menu bar title or an item opens.
-pub(crate) fn submenu(element: &AXUIElement) -> Option<Element> {
-    elements_attribute(element, "AXChildren")
-        .into_iter()
-        .find(|e| string_attribute(e, "AXRole").as_deref() == Some("AXMenu"))
 }
 
 /// What came of asking a running app for a new window through its menus.
@@ -580,21 +565,7 @@ fn format_shortcut(key: &str, mods: i64) -> Option<String> {
 /// Dock shows it. None off the Dock and for its other items, such as
 /// folders and the Trash.
 pub(crate) fn dock_app_at(dock: i32, at: (f64, f64)) -> Option<String> {
-    let mut raw: *const AXUIElement = std::ptr::null();
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
-    let error = unsafe {
-        application(dock).copy_element_at_position(
-            crate::num::to_f32(at.0),
-            crate::num::to_f32(at.1),
-            NonNull::from(&mut raw),
-        )
-    };
-    if error != AXError::Success {
-        return None;
-    }
-    let raw = NonNull::new(raw.cast_mut())?;
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
-    let mut element = unsafe { CFRetained::from_raw(raw) };
+    let mut element = element_at(dock, at)?;
     // The icon, or a part of it, such as its running indicator.
     for _ in 0..4 {
         let values = multiple_values_with(&element, &DOCK_NAMES, &DOCK_NAMES_ARRAY)?;

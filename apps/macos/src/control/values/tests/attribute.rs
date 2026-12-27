@@ -1,6 +1,4 @@
-use super::{
-    APPLY, Confirm, Duration, Fake, MIN_READ_BUDGET, READ_SLICE, Set, VecDeque, run, unless_stopped,
-};
+use super::{APPLY, Confirm, Duration, Fake, MIN_READ_BUDGET, READ_SLICE, Set, VecDeque, run};
 
 #[test]
 fn a_combo_is_set_read_confirmed_and_read_again() {
@@ -101,15 +99,6 @@ fn an_unreadable_field_counts_as_set() {
     run(&mut fake, "Cherry").unwrap();
 }
 
-#[test]
-fn a_stop_after_the_check_keeps_the_job_from_acting() {
-    let stopped = std::cell::Cell::new(false);
-    let acted = std::cell::Cell::new(false);
-    stopped.set(true);
-    assert!(unless_stopped(|| stopped.get(), || acted.set(true)).is_none());
-    assert!(!acted.get());
-}
-
 pub(super) fn field(reads: &[Option<&'static str>]) -> Fake {
     let mut fake = Fake::new("AXTextField");
     fake.reads = reads.iter().copied().collect();
@@ -125,13 +114,6 @@ fn a_value_the_app_applies_late_is_waited_for() {
     let mut fake = field(&[Some("old"), Some("old"), Some("new")]);
     run(&mut fake, "new").unwrap();
     assert_eq!(reads(&fake), 3);
-}
-
-#[test]
-fn a_value_shown_at_once_is_read_once() {
-    let mut fake = field(&[Some("new")]);
-    run(&mut fake, "new").unwrap();
-    assert_eq!(fake.trace, ["role", "set", "read"]);
 }
 
 #[test]
@@ -253,4 +235,51 @@ fn plain_field_matches_crlf_and_cr_line_endings() {
         let mut fake = field(&[Some("old"), Some(stored)]);
         run(&mut fake, "line1\nline2").unwrap();
     }
+}
+
+#[test]
+fn a_plain_text_field_returns_no_note() {
+    let mut fake = field(&[Some("report")]);
+    assert_eq!(run(&mut fake, "report").unwrap(), None);
+    assert_eq!(fake.trace, ["role", "set", "read"]);
+}
+
+#[test]
+fn a_search_field_writes_without_confirm_and_returns_a_note() {
+    for (role, subrole) in [
+        ("AXTextField", Some("AXSearchField")),
+        ("AXSearchField", None),
+    ] {
+        let mut fake = Fake::new(role);
+        fake.subrole = subrole;
+        fake.reads = VecDeque::from([Some("invoice")]);
+        let note = run(&mut fake, "invoice")
+            .unwrap()
+            .expect("search field set_value should return a note");
+        assert!(
+            note.contains("may not start filtering until they receive keyboard input"),
+            "{note}"
+        );
+        assert!(note.contains("Return"), "{note}");
+        assert_eq!(fake.trace, ["role", "set", "read"]);
+        assert!(!fake.trace.contains(&"confirm"));
+    }
+}
+
+#[test]
+fn clearing_a_search_field_returns_no_note() {
+    let mut fake = Fake::new("AXTextField");
+    fake.subrole = Some("AXSearchField");
+    fake.reads = VecDeque::from([Some("")]);
+    assert_eq!(run(&mut fake, "").unwrap(), None);
+    assert_eq!(fake.trace, ["role", "set", "read"]);
+}
+
+#[test]
+fn a_failed_search_field_write_returns_an_error_without_confirm() {
+    let mut fake = Fake::new("AXTextField");
+    fake.subrole = Some("AXSearchField");
+    fake.set = Set::NotSettable;
+    assert!(run(&mut fake, "invoice").is_err());
+    assert_eq!(fake.trace, ["role", "set"]);
 }

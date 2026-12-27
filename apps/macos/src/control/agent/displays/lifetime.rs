@@ -59,7 +59,7 @@ pub(in crate::control) fn display(
 }
 
 /// A live display the user isn't operating.
-fn acting_display(
+pub(in crate::control::agent) fn acting_display(
     core: &Entity<Core>,
     p: &Args<'_>,
     cx: &mut AsyncApp,
@@ -138,7 +138,7 @@ pub(in crate::control::agent) fn ended_error(
 pub(in crate::control) fn ended_during_lifetime_in(
     c: &Core,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
 ) -> ControlError {
     let found = if let Some((kind, lifetime)) = initial {
         c.displays
@@ -162,10 +162,23 @@ pub(in crate::control) fn ended_during_lifetime_in(
     }
 }
 
+/// Display `id` is live, and still the one the call began on.
+pub(in crate::control) fn still_live_in(
+    c: &Core,
+    id: DisplayId,
+    initial: Option<crate::model::Lifetime>,
+) -> Result<(), ControlError> {
+    if initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
+        Ok(())
+    } else {
+        Err(ended_during_lifetime_in(c, id, initial))
+    }
+}
+
 pub(in crate::control) fn ended_during_lifetime(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     cx: &AsyncApp,
 ) -> ControlError {
     core.read_with(cx, |c, _| ended_during_lifetime_in(c, id, initial))

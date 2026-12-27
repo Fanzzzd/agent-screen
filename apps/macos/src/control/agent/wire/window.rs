@@ -6,7 +6,7 @@ use crate::control::agent::launch::open_target;
 use crate::control::server::{ControlError, cast};
 use crate::model::{Disposition, FrameRequest};
 use agent_screen_model::access;
-use agent_screen_model::tree::Scope;
+use agent_screen_model::tree::{Completeness, Scope};
 use agent_screen_model::{watch, window_turn};
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -268,6 +268,15 @@ pub(in crate::control) struct ElementActionBody {
     pub(in crate::control) value: Option<String>,
 }
 
+pub(in crate::control) fn reads_element(p: &Args<'_>) -> bool {
+    use agent_screen_model::direct_input::{ElementOpKind, classify_element_action};
+    p.raw()
+        .get("action")
+        .and_then(Value::as_str)
+        .and_then(classify_element_action)
+        == Some(ElementOpKind::ReadOnly)
+}
+
 pub(in crate::control) fn element_action_body(
     p: &Args<'_>,
 ) -> Result<ElementActionBody, ControlError> {
@@ -290,7 +299,7 @@ pub(in crate::control) fn real_input_param(
         Some(Value::Bool(value)) => Some(*value),
         Some(_) => return Err(ControlError::invalid("realInput must be true or false")),
     };
-    if real_input.is_some() && !matches!(action, "press" | "right_click") {
+    if real_input == Some(true) && !matches!(action, "press" | "right_click") {
         return Err(ControlError::invalid(
             "real_input applies to right_click or press on a menu item of an Electron app's menu bar",
         ));
@@ -349,7 +358,7 @@ pub(in crate::control) struct WaitForChangeParams {
     pub(in crate::control) conditions: watch::Conditions,
     pub(in crate::control) timeout: Duration,
     pub(in crate::control) baseline: Option<String>,
-    pub(in crate::control) baseline_truncated: bool,
+    pub(in crate::control) baseline_completeness: Completeness,
 }
 
 pub(in crate::control) fn wait_for_change_params(
@@ -360,12 +369,16 @@ pub(in crate::control) fn wait_for_change_params(
         watch::Conditions::from_json(p.raw().get("conditions").unwrap_or(&Value::Null))
             .map_err(ControlError::invalid)?;
     let timeout = watch::timeout(p.number("timeoutSeconds")).map_err(ControlError::invalid)?;
+    let baseline_completeness = Completeness::from_wire_json(
+        p.raw().get("baselineTruncated").and_then(Value::as_bool),
+        p.raw().get("baselineTruncationReasons"),
+    );
     Ok(WaitForChangeParams {
         window_id: p.int("windowId").map(cast::id32),
         scope,
         conditions,
         timeout,
         baseline: p.string("baseline"),
-        baseline_truncated: p.flag("baselineTruncated"),
+        baseline_completeness,
     })
 }

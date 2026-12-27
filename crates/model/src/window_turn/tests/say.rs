@@ -97,17 +97,17 @@ fn the_holders_wait_hears_arriving_only_while_a_move_to_it_runs() {
     // Display 7 asks for its window back while display 10 still uses it.
     d.turn_join(123, 10, 30, "WeCom", 7, 4_000);
     assert_eq!(d.turn_next(123, 4_000), Next::Stay);
-    assert!(!d.turns.arriving(123, 7));
+    assert!(!d.turns.moving_to(123, 7));
     // Display 10's 30 s of use pass: the window goes back, and only the
     // move that runs then makes the wait say it is arriving.
     let idle = 3_000 + IDLE;
     assert_eq!(d.turn_next(123, idle), Next::To(7, Why::Idle));
-    assert!(!d.turns.arriving(123, 7));
+    assert!(!d.turns.moving_to(123, 7));
     let back = transfer(&mut d, 10, 7, wecom(), "WeCom", idle).unwrap();
-    assert!(d.turns.arriving(123, 7));
+    assert!(d.turns.moving_to(123, 7));
     assert!(d.turn_moved_if(123, 7, Why::Idle, None, idle + 1_000, back.move_token, None));
     d.finish_transfer(&back);
-    assert!(!d.turns.arriving(123, 7));
+    assert!(!d.turns.moving_to(123, 7));
     assert!(d.turn_landed(123, 7));
 }
 

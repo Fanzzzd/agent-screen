@@ -1,4 +1,5 @@
 use super::Shell;
+use super::window_menus::below_button;
 use crate::mac::native;
 use crate::mac::{notify, windows};
 use crate::model::DisplayId;
@@ -72,15 +73,9 @@ impl Shell {
         button: Option<gpui::Bounds<gpui::Pixels>>,
         cx: &mut Context<Self>,
     ) {
-        let at = button.zip(self.card.as_ref()).map(|(b, (_, window))| {
-            let frame = native::frame(window);
-            (
-                frame.origin.x + f64::from(f32::from(b.origin.x)),
-                frame.origin.y + frame.size.height
-                    - f64::from(f32::from(b.origin.y + b.size.height))
-                    - 4.0,
-            )
-        });
+        let at = button
+            .zip(self.card.as_ref())
+            .map(|(b, (_, window))| below_button(b, native::frame(window)));
         self.pop_window_menu(id, WindowMenu::Give, at, None, cx);
     }
 
@@ -222,6 +217,7 @@ impl Shell {
         if !self.peek.shown() && !self.viewer_open {
             return;
         }
+        self.sync_sidebar(cx);
         let ids: Vec<DisplayId> = self.known.iter().copied().collect();
         // The window list can wait on WindowServer; count off the UI thread.
         cx.spawn(async move |shell, cx| {
@@ -262,6 +258,7 @@ impl Shell {
         if let Some((viewer, _)) = &self.viewer {
             viewer
                 .update(cx, |viewer, _, cx| {
+                    viewer.count_sidebar(&self.window_counts, cx);
                     if viewer.count != viewer_count {
                         viewer.count = viewer_count;
                         cx.notify();

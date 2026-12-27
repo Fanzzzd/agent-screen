@@ -27,8 +27,7 @@ pub use self::adb::{
 };
 pub use self::attachment::{AttachAttempt, UsbAttachError};
 pub use self::keys::PhoneKey;
-pub use self::registry::Phones;
-pub use self::registry::owner_matches;
+pub use self::registry::{ElementError, PhoneInput, Phones, TreeRead, owner_matches};
 pub use self::session::{PhonePointer, PhoneSession, choose, hidden_duplicates, mirrored_usb};
 pub use self::simulator::{
     BootedSimulator, SimulatorWindowLookup, lookup_simulator_window,
@@ -245,14 +244,6 @@ impl PhoneInfo {
             (w, h) if w > 0 && h > 0 => (f64::from(w), f64::from(h)),
             _ => UNKNOWN_SCREEN,
         }
-    }
-
-    pub fn platform_label_en(&self) -> &'static str {
-        self.platform.display_name_en()
-    }
-
-    pub fn platform_label_zh(&self) -> &'static str {
-        self.platform.display_name_zh()
     }
 }
 

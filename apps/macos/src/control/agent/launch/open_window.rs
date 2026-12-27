@@ -1,6 +1,6 @@
 //! Opens a window in a running app, including background reopen.
 
-use super::{LaunchAttempt, PendingWindow, execute::OpenOutcome};
+use super::{LaunchAttempt, PendingWindow, running::OpenOutcome};
 
 use super::super::input::keyboard::app_turn;
 use super::super::windows::recovery::{Recovery, probe_windowless, recover_onto};
@@ -261,9 +261,10 @@ async fn reopen_windowless(
             may_reopen,
         );
         if reopen {
-            // A stale record's window may come back as the
-            // reopened one; every other record is an old one.
-            before.retain(|w| !stale_wids.contains(w));
+            // A window the reopen may show again is no old one,
+            // with a stale record or with one that went as its
+            // display ended.
+            before.retain(|w| !reshow.contains(w));
             before.extend(recorded_after.difference(&stale_wids).copied());
         } else {
             before.extend(recorded_after);
@@ -309,6 +310,8 @@ async fn open_url_in_window(
     cx: &mut AsyncApp,
 ) -> Result<Launched, ControlError> {
     let LaunchAttempt {
+        core,
+        id,
         name,
         ref path,
         target,
@@ -316,13 +319,19 @@ async fn open_url_in_window(
     } = *attempt;
     let url = target.expect("a URL to open");
     if let Some(c) = catch.as_ref() {
-        c.pause(false);
+        c.authority().pause(false);
     }
+    // From before the browser can navigate until its numbers heard of it.
+    let going = core.update(cx, |c, _| c.navigating(id));
     let opened = super::open_url_in_background(path.clone(), url.to_string(), cx).await;
     // Give the catch time to place a new window the URL opens.
     cx.background_executor()
         .timer(Duration::from_millis(500))
         .await;
+    core.update(cx, |c, _| {
+        c.note_sent(id, crate::numbers::Sent::Navigate, None);
+    });
+    drop(going);
     drop(catch);
     if !opened {
         return Err(ControlError::failed(format!(
@@ -333,16 +342,7 @@ async fn open_url_in_window(
         "launch: {name} has no new window; opened the URL in its window {} on this display",
         window.target.window_id
     );
-    Ok(Launched {
-        window: Some(window),
-        was_running: true,
-        reason: Some("display_window"),
-        pid: None,
-        shared: false,
-        turns: None,
-        tab: None,
-        windows_on: Vec::new(),
-    })
+    Ok(Launched::placed(window, true, Some("display_window"), None))
 }
 
 async fn no_window_reply(
@@ -421,15 +421,11 @@ async fn no_window_reply(
                     "launch: {name} opened no window ({reason}); its windows are on {windows_on:?}, none on the user's screen"
                 );
             }
+            let final_reason = refusal.unwrap_or(reason);
             Ok(Launched {
-                window: None,
-                was_running,
-                reason: Some(refusal.unwrap_or(reason)),
-                pid: None,
-                shared: false,
                 turns,
-                tab: None,
                 windows_on,
+                ..Launched::without_window(was_running, final_reason)
             })
         }
     }
@@ -475,16 +471,12 @@ async fn recover_put_away(
                     "launch: {name}'s window {} was off the user's screen; brought it onto display {id}",
                     target.window_id
                 );
-                return Ok(Recovered::Launched(Box::new(Launched {
-                    window: Some(window),
-                    was_running: true,
-                    reason: Some("recovered"),
-                    pid: None,
-                    shared: false,
-                    turns: None,
-                    tab: None,
-                    windows_on: Vec::new(),
-                })));
+                return Ok(Recovered::Launched(Box::new(Launched::placed(
+                    window,
+                    true,
+                    Some("recovered"),
+                    None,
+                ))));
             }
         }
         Recovery::NeedsConsent(..) => {

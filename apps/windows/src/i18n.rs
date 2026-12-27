@@ -55,6 +55,52 @@ pub(crate) fn set_for_test(lang: Lang) {
 
 #[cfg(windows)]
 fn preferred_languages() -> Vec<String> {
+    let ui_langs = preferred_ui_languages();
+    if !ui_langs.is_empty() {
+        return ui_langs;
+    }
+    if let Some(locale) = default_locale_name() {
+        return vec![locale];
+    }
+    env_languages()
+}
+
+#[cfg(windows)]
+fn preferred_ui_languages() -> Vec<String> {
+    use windows_sys::Win32::Globalization::{GetUserPreferredUILanguages, MUI_LANGUAGE_NAME};
+    let mut num_langs: u32 = 0;
+    let mut buf_len: u32 = 0;
+    // SAFETY: Querying required UTF-16 buffer length with a null output buffer.
+    let ok = unsafe {
+        GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &raw mut num_langs,
+            std::ptr::null_mut(),
+            &raw mut buf_len,
+        )
+    };
+    if ok == 0 || buf_len == 0 {
+        return Vec::new();
+    }
+    let mut buf = vec![0u16; buf_len as usize];
+    // SAFETY: `buf` has space for `buf_len` UTF-16 code units as returned above.
+    let ok = unsafe {
+        GetUserPreferredUILanguages(
+            MUI_LANGUAGE_NAME,
+            &raw mut num_langs,
+            buf.as_mut_ptr(),
+            &raw mut buf_len,
+        )
+    };
+    if ok == 0 {
+        return Vec::new();
+    }
+    let valid_len = (buf_len as usize).min(buf.len());
+    parse_multi_sz_utf16(&buf[..valid_len])
+}
+
+#[cfg(windows)]
+fn default_locale_name() -> Option<String> {
     use windows_sys::Win32::Globalization::GetUserDefaultLocaleName;
     // LOCALE_NAME_MAX_LENGTH is 85 UTF-16 code units including NUL.
     let mut buf = [0u16; 85];
@@ -64,10 +110,18 @@ fn preferred_languages() -> Vec<String> {
         let end = usize::try_from(len - 1).unwrap_or(0).min(buf.len());
         let name = String::from_utf16_lossy(&buf[..end]);
         if !name.is_empty() {
-            return vec![name];
+            return Some(name);
         }
     }
-    env_languages()
+    None
+}
+
+#[cfg(any(windows, test))]
+fn parse_multi_sz_utf16(buf: &[u16]) -> Vec<String> {
+    buf.split(|&unit| unit == 0)
+        .filter(|slice| !slice.is_empty())
+        .map(String::from_utf16_lossy)
+        .collect()
 }
 
 #[cfg(not(windows))]
@@ -112,5 +166,17 @@ mod tests {
         set_for_test(Lang::ZhHans);
         assert_eq!(t("Peek", "预览"), "预览");
         assert_eq!(tf!("Display {}", "显示器 {}", 2), "显示器 2");
+    }
+
+    #[test]
+    fn multi_sz_utf16_parses_preferred_ui_language_lists() {
+        let mut raw: Vec<u16> = "zh-Hans-CN".encode_utf16().collect();
+        raw.push(0);
+        raw.extend("en-US".encode_utf16());
+        raw.push(0);
+        raw.push(0);
+        let parsed = parse_multi_sz_utf16(&raw);
+        assert_eq!(parsed, vec!["zh-Hans-CN", "en-US"]);
+        assert_eq!(choose(&parsed), Lang::ZhHans);
     }
 }

@@ -99,23 +99,34 @@ pub(crate) fn on_screen_ids_where(keep: impl Fn(i32, i64, Rect) -> bool) -> Vec<
 /// `agent_screen_model::open_menu` and `popup_hold` tell pop-ups from.
 pub(crate) fn on_screen_listed() -> Vec<agent_screen_model::open_menu::Listed> {
     let me = own_pid();
-    let mut out = Vec::new();
-    list_raw(
+    listed_where(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
-        0,
-        |pid, window, layer, bounds, info| {
-            if pid != me {
-                let alpha = alpha_of(info);
-                out.push(agent_screen_model::open_menu::Listed {
-                    window,
-                    pid,
-                    layer,
-                    alpha,
-                    bounds,
-                });
-            }
-        },
-    );
+        |pid| pid != me,
+    )
+}
+
+/// A targeted CG lookup can omit hidden windows. Read the whole app in one pass.
+pub(crate) fn listed_for_pid(owner: i32) -> Vec<agent_screen_model::open_menu::Listed> {
+    listed_where(ALL_BUT_DESKTOP, |pid| pid == owner)
+}
+
+fn listed_where(
+    options: CGWindowListOption,
+    keep: impl Fn(i32) -> bool,
+) -> Vec<agent_screen_model::open_menu::Listed> {
+    let mut out = Vec::new();
+    list_raw(options, 0, |pid, window, layer, bounds, info| {
+        if keep(pid) {
+            let alpha = alpha_of(info);
+            out.push(agent_screen_model::open_menu::Listed {
+                window,
+                pid,
+                layer,
+                alpha,
+                bounds,
+            });
+        }
+    });
     out
 }
 
@@ -148,6 +159,54 @@ pub(crate) fn listed(window: u32) -> Option<agent_screen_model::open_menu::Liste
         },
     );
     out
+}
+
+/// Confirm both the owner of a retained window and its absence on screen.
+pub(crate) fn retained_off_screen(target: WindowTarget) -> bool {
+    if window_owners().and_then(|owners| owners.get(&target.window_id).copied()) != Some(target.pid)
+    {
+        return false;
+    }
+    let mut shown = false;
+    list_raw(
+        CGWindowListOption::OptionOnScreenOnly,
+        0,
+        |_, id, _, _, _| {
+            shown |= id == target.window_id;
+        },
+    ) && !shown
+}
+
+/// Capture owner names from the same window entries as their IDs and PIDs,
+/// including windows that have been ordered out.
+pub(crate) fn owner_names(
+    targets: &std::collections::HashSet<WindowTarget>,
+) -> std::collections::HashMap<WindowTarget, String> {
+    let mut names = std::collections::HashMap::new();
+    if !targets.is_empty() {
+        list_raw(ALL_BUT_DESKTOP, 0, |pid, window_id, _, _, info| {
+            let target = WindowTarget { pid, window_id };
+            if targets.contains(&target) {
+                let name = owner_of(info);
+                if !name.is_empty() {
+                    names.insert(target, name);
+                }
+            }
+        });
+    }
+    names
+}
+
+/// The app that owns each window in the entire window list. Unlike the
+/// targeted lookup, this includes an app whose window the window manager hid.
+pub(crate) fn window_owners() -> Option<std::collections::HashMap<u32, i32>> {
+    let mut owners = std::collections::HashMap::new();
+    if !list_raw(ALL_BUT_DESKTOP, 0, |pid, id, _, _, _| {
+        owners.insert(id, pid);
+    }) {
+        return None;
+    }
+    Some(owners)
 }
 
 /// On-screen windows input can reach, front to back, without reading window
@@ -316,6 +375,51 @@ pub(crate) fn windows_of(pid: i32) -> Vec<WindowInfo> {
     window_list_where(CGWindowListOption::OptionAll, 0, |p, _, _| p == pid)
 }
 
+/// The ID, layer and frame of every window of `pid`, hidden or on screen.
+pub(crate) fn frames_of(pid: i32) -> Vec<(u32, i64, Rect)> {
+    windows_of(pid)
+        .into_iter()
+        .map(|w| (w.target.window_id, w.layer, w.bounds))
+        .collect()
+}
+
+/// Whether `windows` holds a normal layer-0 window larger than 40×40 points,
+/// apart from the hidden 500×500 one `AppKit` keeps for every app in the
+/// bottom left corner of the main display.
+pub(crate) fn any_normal_window(windows: &[(u32, i64, Rect)]) -> bool {
+    let main = super::display_bounds(super::main_display());
+    let placeholder = Rect::new(main.x, main.y + main.height - 500.0, 500.0, 500.0);
+    windows.iter().any(|&(_, layer, frame)| {
+        layer == 0 && frame.width > 40.0 && frame.height > 40.0 && frame != placeholder
+    })
+}
+
+/// Pure check that every moved Accessibility window id appears in WindowServer
+/// with a non-empty frame centered inside `bounds`, and at least one is a normal
+/// layer-0 window larger than 40×40 points.
+pub(crate) fn all_windows_in_frames(
+    ids: &[u32],
+    windows: &[(u32, i64, Rect)],
+    bounds: Rect,
+) -> bool {
+    if ids.is_empty() {
+        return false;
+    }
+    let mut saw_normal = false;
+    for &id in ids {
+        let Some(&(_, layer, frame)) = windows.iter().find(|&&(wid, _, _)| wid == id) else {
+            return false;
+        };
+        if frame.width <= 0.0 || frame.height <= 0.0 || !bounds.contains(frame.mid()) {
+            return false;
+        }
+        if layer == 0 && frame.width > 40.0 && frame.height > 40.0 {
+            saw_normal = true;
+        }
+    }
+    saw_normal
+}
+
 /// Every window, on screen or not, desktop elements left out. WindowServer
 /// keeps a "Display N Backstop" window at desktop level for every display
 /// connected since login, Agent Displays included, so on a Mac that made
@@ -338,12 +442,49 @@ pub(in crate::mac) fn remote_panels_in(options: CGWindowListOption) -> Vec<Windo
     // The full list runs to a couple of thousand windows: the pid, layer and
     // size sort out all but a few before anything else is read.
     window_list_where(options, 0, |pid, layer, b| {
-        // Normal windows, and modal panels at their own level, as Firefox's.
+        // Normal windows, modal panels (as Firefox's), and compact sub-sheets
+        // such as NSOpenPanel's collapsed Go-to-Folder sheet (~450x80 pt, #696).
         (0..1000).contains(&layer)
-            && b.width > 100.0
-            && b.height > 100.0
+            && b.width > 40.0
+            && b.height > 40.0
             && is_remote_view_service(pid)
     })
+}
+
+unsafe extern "C" {
+    safe fn SSWindowExists(window: u32) -> i32;
+    fn SSWindowParent(window: u32, parent: *mut u32) -> bool;
+}
+
+/// Whether the window server has `window`, on screen or not: false once it
+/// closed, None when SkyLight can't say.
+pub(crate) fn window_exists(window: u32) -> Option<bool> {
+    match SSWindowExists(window) {
+        0 => Some(false),
+        1 => Some(true),
+        _ => None,
+    }
+}
+
+/// The windows `window` is attached to, nearest first, as a sheet to its
+/// document: empty for one that stands alone, None when SkyLight can't say.
+pub(crate) fn window_ancestors(window: u32) -> Option<Vec<u32>> {
+    const DEEPEST: usize = 8;
+    let mut ancestors = Vec::new();
+    let mut child = window;
+    while ancestors.len() < DEEPEST {
+        let mut parent = 0;
+        // SAFETY: `parent` is a live `u32` the shim writes through for the duration of the call; `child` is a plain id.
+        if !unsafe { SSWindowParent(child, &raw mut parent) } {
+            return None;
+        }
+        if parent == 0 || parent == window || ancestors.contains(&parent) {
+            break;
+        }
+        ancestors.push(parent);
+        child = parent;
+    }
+    Some(ancestors)
 }
 
 fn is_remote_service_path(path: &str) -> bool {
@@ -517,9 +658,9 @@ pub(super) fn list_raw(
     options: CGWindowListOption,
     relative: u32,
     mut each: impl FnMut(i32, u32, i64, Rect, cf::Ref),
-) {
+) -> bool {
     let Some(list) = CGWindowListCopyWindowInfo(options, relative) else {
-        return;
+        return false;
     };
     // SAFETY: `list` is a live CFArray that this function holds.
     let count = unsafe { cf::CFArrayGetCount(&list) };
@@ -532,6 +673,7 @@ pub(super) fn list_raw(
         };
         each(pid, window_id, layer, bounds, info);
     }
+    true
 }
 
 fn entry(info: cf::Ref) -> Option<(i32, u32, i64, Rect)> {

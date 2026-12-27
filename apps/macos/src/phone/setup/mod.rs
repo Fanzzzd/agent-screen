@@ -5,6 +5,7 @@
 
 mod android;
 mod coredevice;
+mod handoff;
 #[cfg(test)]
 mod tests;
 mod window;
@@ -17,18 +18,6 @@ use crate::i18n::t;
 use agent_screen_model::ios_coredevice::CdStage;
 use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
 use gpui::SharedString;
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(crate) enum SetupTone {
-    Neutral,
-    Secondary,
-    Warning,
-    #[expect(
-        dead_code,
-        reason = "the Viewer paints it, but no setup plan uses it yet"
-    )]
-    Error,
-}
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum SetupAction {
@@ -58,20 +47,22 @@ pub(crate) struct SetupPlan {
     pub steps: Vec<SharedString>,
     pub note: Option<SharedString>,
     /// Raw technical error detail (never translated).
-    pub detail: Option<(String, SetupTone)>,
+    pub detail: Option<String>,
+    pub status: Option<String>,
     pub progress: Option<f32>,
     pub actions: Vec<SetupButton>,
 }
 
 impl SetupPlan {
     /// An empty plan with just a code and title; callers fill in the rest.
-    fn new(code: &'static str, title: impl Into<SharedString>) -> Self {
+    pub(crate) fn new(code: &'static str, title: impl Into<SharedString>) -> Self {
         Self {
             code,
             title: title.into(),
             steps: Vec::new(),
             note: None,
             detail: None,
+            status: None,
             progress: None,
             actions: Vec::new(),
         }
@@ -83,7 +74,7 @@ fn remote_actions(retrying: bool) -> Vec<SetupButton> {
     vec![
         SetupButton {
             id: "setup-retry-remote",
-            label: retry_label(retrying),
+            label: retry_label(retrying, t("Retry Connection", "重试连接")),
             action: SetupAction::RetryEndpoint,
             primary: true,
             busy: retrying,
@@ -98,62 +89,13 @@ fn remote_actions(retrying: bool) -> Vec<SetupButton> {
     ]
 }
 
-/// The secondary Reconnect button the local iOS routes offer.
-fn reconnect_button(retrying: bool) -> SetupButton {
-    SetupButton {
-        id: "setup-reconnect",
-        label: reconnect_label(retrying),
-        action: SetupAction::Retry,
-        primary: false,
-        busy: retrying,
-    }
-}
-
-fn retry_label(retrying: bool) -> SharedString {
+fn retry_label(retrying: bool, label: &'static str) -> SharedString {
     if retrying {
-        t("Checking…", "正在检测…").into()
+        t("Checking…", "正在检测…")
     } else {
-        t("Retry Connection", "重试连接").into()
+        label
     }
-}
-
-fn reconnect_label(retrying: bool) -> SharedString {
-    if retrying {
-        t("Checking…", "正在检测…").into()
-    } else {
-        t("Reconnect", "重新连接").into()
-    }
-}
-
-fn remote_detail(
-    target_addr: String,
-    status_note: Option<&str>,
-    retrying: bool,
-) -> (String, SetupTone) {
-    if retrying {
-        return (
-            tf!("Checking {target_addr}…", "正在检测 {target_addr}…"),
-            SetupTone::Neutral,
-        );
-    }
-    if let Some(note) = status_note.map(str::trim).filter(|s| !s.is_empty()) {
-        let text = if note.contains(&target_addr) {
-            note.to_string()
-        } else {
-            format!("{target_addr}\n{note}")
-        };
-        (text, SetupTone::Warning)
-    } else {
-        (target_addr, SetupTone::Secondary)
-    }
-}
-
-fn try_again_label(retrying: bool) -> SharedString {
-    if retrying {
-        t("Checking…", "正在检测…").into()
-    } else {
-        t("Try Again", "重试").into()
-    }
+    .into()
 }
 
 fn mirroring_button(label: &str, primary: bool) -> SetupButton {
@@ -166,19 +108,21 @@ fn mirroring_button(label: &str, primary: bool) -> SetupButton {
     }
 }
 
-fn try_again_button(retrying: bool) -> SetupButton {
+pub(crate) fn retry_button(id: &'static str, retrying: bool, primary: bool) -> SetupButton {
     SetupButton {
-        id: "setup-reconnect",
-        label: try_again_label(retrying),
+        id,
+        label: retry_label(
+            retrying,
+            if primary {
+                t("Try Again", "重试")
+            } else {
+                t("Reconnect", "重新连接")
+            },
+        ),
         action: SetupAction::Retry,
-        primary: true,
+        primary,
         busy: retrying,
     }
-}
-
-fn non_empty(text: &str) -> Option<String> {
-    let text = text.trim();
-    (!text.is_empty()).then(|| text.to_string())
 }
 
 /// Build a setup plan for a synthetic phone simulating `simulated_route`.
@@ -200,9 +144,9 @@ pub(crate) fn plan_for_route(
         )),
         PhoneRoute::IphoneMirroring => plan_for_mirroring(&routed, retrying),
         PhoneRoute::IosSimulator => plan_for_simulator(&routed, retrying),
-        PhoneRoute::IosCoreDevice => plan_for_coredevice_stage(&CdStage::Checking, false, retrying),
+        PhoneRoute::IosCoreDevice => plan_for_coredevice_stage(&CdStage::Checking, retrying),
         PhoneRoute::IosUsbPending => {
-            plan_for_coredevice_stage(&CdStage::TrustNeeded { denied: false }, false, retrying)
+            plan_for_coredevice_stage(&CdStage::TrustNeeded { denied: false }, retrying)
         }
         PhoneRoute::Synthetic => None,
     }

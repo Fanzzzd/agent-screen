@@ -1,13 +1,14 @@
 // Read-only lookups for the end-to-end tests.
 //
 //   probe windows PID         on-screen windows of PID as JSON lines
+//   probe axwindows PID       accessibility window IDs, including minimized windows, as JSON
 //   probe allwindows PID      as windows, with windows not on screen too
 //   probe hideloop PID S      hide PID whenever it shows, every 20 ms for S seconds
 //   probe unhide PID          unhide PID without activating it; "shown" once it isn't hidden
 //   probe displays            how many Agent Screen virtual displays are active
 //   probe bounds ID           display ID's global bounds in points
 //   probe closet              AeroSpace's closet display's global bounds, or nothing
-//   probe idle                seconds since the user last touched a key or the pointer
+//   probe touched           what the user first did with the mouse or keyboard from now on, once they do; 1 when it can't watch
 //   probe locked              1 while the screen is locked, else 0
 //   probe pixel PNG X Y       the average color of a 5x5 square, "r g b" 0-255
 //   probe span PNG Y R G B    first and last x in row Y within 40 of the color, or nothing
@@ -18,6 +19,7 @@
 //   probe focused PID         the window number of PID's focused window, as Accessibility names it, or 0
 //   probe close PID ID        press the close button of PID's window ID through accessibility: "closed", "refused" or "no window"
 //   probe openmenus PID       each title of PID's menu bar whose menu is open, "title x y w h" per line
+//   probe openmenu PID TITLE DISPLAY S opens TITLE's menu in PID's menu bar once PID was in front for 0.3 s, within S seconds: "opened" once DISPLAY shows it, then "closed" when it goes, within S seconds more; exits 1 with why, also if it opens again within 300 ms
 //   probe fronts SECONDS      the front app now and at each change for SECONDS, notified or polled every 10 ms, "epoch-ms pid name" per line
 //   probe frontsources S [PID] the front app as AppKit notices, NSWorkspace, LaunchServices and WindowServer name it, polled every 5 ms for S seconds: "epoch-ms note|ns|ls|ws pid name" at each change of each; with PID, also "epoch-ms key window" as PID's focused window changes
 //   probe above PID SECONDS   every 10 ms for SECONDS, whether PID's top window on the main screen is above the front app's there: "epoch-ms above|below|apart" at each change
@@ -69,6 +71,19 @@ case "popup":
     }
     usleep(50000)
   }
+case "axwindows":
+  let app = AXUIElementCreateApplication(pid_t(args[2])!)
+  var value: CFTypeRef?
+  guard AXUIElementCopyAttributeValue(app, "AXWindows" as CFString, &value) == .success,
+    let windows = value as? [AXUIElement]
+  else { exit(1) }
+  var ids: [CGWindowID] = []
+  for window in windows {
+    var id: CGWindowID = 0
+    guard _AXUIElementGetWindow(window, &id) == .success, id != 0 else { exit(1) }
+    ids.append(id)
+  }
+  print(String(decoding: try JSONEncoder().encode(ids), as: UTF8.self))
 case "windows":
   let pid = Int32(args[2])!
   let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
@@ -134,16 +149,43 @@ case "closet":
     print("\(b.origin.x) \(b.origin.y) \(b.size.width) \(b.size.height)")
     break
   }
-case "idle":
-  // Seconds since the user last used the mouse, scroll or keys. Not any
-  // event: a trackpad sends gesture events about once a second while a
-  // finger or palm only rests on it, and the user then never reads idle.
-  let used: [CGEventType] = [
-    .leftMouseDown, .leftMouseUp, .rightMouseDown, .rightMouseUp, .mouseMoved,
-    .leftMouseDragged, .rightMouseDragged, .otherMouseDown, .otherMouseUp,
-    .otherMouseDragged, .scrollWheel, .keyDown, .keyUp, .flagsChanged,
+case "touched":
+  // Waits for the user's mouse or keyboard, says what they did and exits.
+  // An event a process posted names it; a device's, or Universal Control's
+  // from another Mac, names none. Exits with 1 when it can't watch.
+  let watched: [CGEventType] = [
+    .leftMouseDown, .rightMouseDown, .otherMouseDown, .mouseMoved, .leftMouseDragged,
+    .scrollWheel, .keyDown, .flagsChanged,
   ]
-  print(Int(used.map { CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0) }.min()!))
+  guard let tap = CGEvent.tapCreate(
+    tap: .cghidEventTap, place: .headInsertEventTap, options: .listenOnly,
+    eventsOfInterest: watched.reduce(0) { $0 | (1 << CGEventMask($1.rawValue)) },
+    callback: { _, type, event, moved in
+      guard event.getIntegerValueField(.eventSourceUnixProcessID) == 0 else {
+        return Unmanaged.passUnretained(event)
+      }
+      // A finger resting on a trackpad still reports a point or two. Only
+      // the device's own travel counts: a script moves the pointer too.
+      let travel = moved!.assumingMemoryBound(to: CGPoint.self)
+      travel.pointee.x += event.getDoubleValueField(.mouseEventDeltaX)
+      travel.pointee.y += event.getDoubleValueField(.mouseEventDeltaY)
+      if type != .mouseMoved || hypot(travel.pointee.x, travel.pointee.y) > 4 {
+        print("event type \(type.rawValue) at \(Int(event.location.x)),\(Int(event.location.y))")
+        exit(0)
+      }
+      return Unmanaged.passUnretained(event)
+    }, userInfo: {
+      let kept = UnsafeMutablePointer<CGPoint>.allocate(capacity: 1)
+      kept.initialize(to: .zero)
+      return UnsafeMutableRawPointer(kept)
+    }())
+  else { exit(1) }
+  CFRunLoopAddSource(CFRunLoopGetMain(), CFMachPortCreateRunLoopSource(nil, tap, 0), .commonModes)
+  DispatchQueue.global().async {
+    _ = FileHandle.standardInput.readDataToEndOfFile()
+    exit(0)
+  }
+  CFRunLoopRun()
 case "locked":
   let session = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
   print((session["CGSSessionScreenIsLocked"] as? Bool ?? false) ? 1 : 0)
@@ -326,6 +368,96 @@ case "openmenus":
       }
     }
   }
+case "openmenu":
+  let app = AXUIElementCreateApplication(pid_t(args[2])!)
+  let display = CGDisplayBounds(CGDirectDisplayID(args[4])!)
+  let until = Date().addingTimeInterval(Double(args[5])!)
+  func read(_ e: AXUIElement, _ name: String) -> CFTypeRef? {
+    var v: CFTypeRef?
+    AXUIElementCopyAttributeValue(e, name as CFString, &v)
+    return v
+  }
+  // The open menu's frame. A closed one has no size.
+  func shown(_ title: AXUIElement) -> CGRect? {
+    guard let menu = (read(title, "AXChildren") as? [AXUIElement])?.first,
+      let p = read(menu, "AXPosition"), let s = read(menu, "AXSize")
+    else { return nil }
+    var origin = CGPoint.zero, size = CGSize.zero
+    AXValueGetValue(p as! AXValue, .cgPoint, &origin)
+    AXValueGetValue(s as! AXValue, .cgSize, &size)
+    return size.width > 10 && size.height > 10 ? CGRect(origin: origin, size: size) : nil
+  }
+  func title() -> AXUIElement? {
+    guard let bar = read(app, "AXMenuBar") else { return nil }
+    let titles = (read(bar as! AXUIElement, "AXChildren") as? [AXUIElement]) ?? []
+    return titles.first { read($0, "AXTitle") as? String == args[3] }
+  }
+  // The menu stays open until something closes it, and stays closed after.
+  func watchClose() -> Never {
+    let watched = Date()
+    // A title that isn't there is a menu bar the app rebuilds right now.
+    while title().map({ shown($0) != nil }) ?? true {
+      if Date().timeIntervalSince(watched) > Double(args[5])! {
+        print("the menu stayed open")
+        exit(1)
+      }
+      usleep(2000)
+    }
+    let closed = Date()
+    while Date().timeIntervalSince(closed) < 0.3 {
+      if title().flatMap(shown) != nil {
+        print("the menu closed and opened again")
+        exit(1)
+      }
+      usleep(2000)
+    }
+    print("closed")
+    exit(0)
+  }
+  // An app that swaps its menus as it comes to the front has done so by then.
+  var front: Date?
+  while Date() < until {
+    guard read(app, "AXFrontmost") as? Bool == true, let target = title() else {
+      front = nil
+      usleep(2000)
+      continue
+    }
+    let since = front ?? Date()
+    front = since
+    guard Date().timeIntervalSince(since) > 0.3 else {
+      usleep(2000)
+      continue
+    }
+    if let frame = shown(target) {
+      print("already open at", frame)
+      exit(1)
+    }
+    // The press may answer only once the menu closes, so a timeout counts
+    // as sent and the frame decides.
+    AXUIElementSetMessagingTimeout(target, 0.05)
+    let pressed = AXUIElementPerformAction(target, "AXPress" as CFString)
+    guard pressed == .success || pressed == .cannotComplete else {
+      print("AXPress failed", pressed.rawValue)
+      exit(1)
+    }
+    let asked = Date()
+    while Date().timeIntervalSince(asked) < 1 {
+      if let frame = title().flatMap(shown) {
+        guard display.contains(frame) else {
+          print("opened off the display at", frame)
+          exit(1)
+        }
+        print("opened")
+        fflush(stdout)
+        watchClose()
+      }
+      usleep(5000)
+    }
+    print("the menu never opened")
+    exit(1)
+  }
+  print("never in front")
+  exit(1)
 case "fronts":
   // Each activation as it is notified, and the front app polled every
   // 10 ms, so a change the notifications miss still shows.

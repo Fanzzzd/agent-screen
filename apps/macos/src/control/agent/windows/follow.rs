@@ -1,10 +1,10 @@
 //! Settles a Placement while following the requested window or its replacement.
 
 use super::super::access::request::same_lifetime_in;
-use super::super::displays::lifetime::{ended_during, takes_windows};
+use super::super::displays::lifetime::{ended_during, ended_during_lifetime, takes_windows};
 use super::opened::same_action;
 use super::place_lifecycle::{
-    REOPEN_USER_TAKEN_MSG, ReopenCheck, claim, guard_placed_with, held, place,
+    MoveAuth, REOPEN_USER_TAKEN_MSG, ReopenCheck, claim, guard_placed_with, held, place,
     place_once_for_lifetime, replacement,
 };
 use super::reopen::{
@@ -14,6 +14,7 @@ use super::reopen::{
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
+use crate::mac::catch::MoveGuard;
 use crate::mac::{app, ax, windows};
 use crate::model::{DisplayId, Origin, WindowTarget};
 use agent_screen_model::new_window;
@@ -21,15 +22,38 @@ use agent_screen_model::new_window::{Follow, Next};
 use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
-/// Place a new window and wait until it is really on the display. A window
-/// manager may not know about a window for a moment after it appears.
-pub(in crate::control::agent) async fn settle(
+/// How a launch places a window it opened.
+pub(in crate::control::agent) struct Placing<'a> {
+    pub(in crate::control::agent) follow: Follow,
+    /// The display lifetime the launch began on, which a reused display id
+    /// doesn't share, and what its cancellation revokes.
+    pub(in crate::control::agent) launch: (u64, MoveGuard),
+    /// A reopened window's token, and the records of its closed windows.
+    pub(in crate::control::agent) reopen: Option<(u64, &'a [(DisplayId, u32)])>,
+}
+
+/// Claim and place `target` on display `id` for a launch, following its app
+/// to another window per `follow`, and wait until it is really there. Once
+/// the launch is revoked or its display ends, nothing moves. A reopened
+/// window is claimed only while no display has it but by one of its stale
+/// records: that record moves here with its Origin and Home, so a Handover
+/// stays one, and goes back if the window can't be placed.
+pub(in crate::control::agent) async fn settle_launched(
     core: &Entity<Core>,
     target: WindowTarget,
     id: DisplayId,
+    placing: Placing<'_>,
     cx: &mut AsyncApp,
 ) -> Result<windows::Window, ControlError> {
-    settle_following(core, target, id, Follow::App, None, None, &[], cx).await
+    let Placing {
+        follow,
+        launch,
+        reopen,
+    } = placing;
+    Settling::begin(core, target, id, (follow, None), Some(launch), reopen, cx)
+        .await?
+        .run(cx)
+        .await
 }
 
 /// `settle` for this window only, adopted after the action that started
@@ -43,32 +67,11 @@ pub(in crate::control::agent) async fn settle_exact(
     acted: Instant,
     cx: &mut AsyncApp,
 ) -> Result<windows::Window, ControlError> {
-    settle_following(core, target, id, Follow::Exact, Some(acted), None, &[], cx).await
-}
-
-/// Claim and place `target` on display `id`, following its app to another
-/// window per `follow`. A reopened window (`reopen_token`) is claimed only
-/// while no display has it but by a record in `stale`, those a reopen found
-/// of its closed windows: that record moves here with its Origin and Home,
-/// so a Handover stays one. None is touched unless the claim goes ahead,
-/// and one put back if the window can't be placed.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "follow-up window settle threads core, display, session, and placement context"
-)]
-pub(in crate::control::agent) async fn settle_following(
-    core: &Entity<Core>,
-    target: WindowTarget,
-    id: DisplayId,
-    follow: Follow,
-    action: Option<Instant>,
-    reopen_token: Option<u64>,
-    stale: &[(DisplayId, u32)],
-    cx: &mut AsyncApp,
-) -> Result<windows::Window, ControlError> {
-    let mut run =
-        Settling::begin(core, target, id, (follow, action), reopen_token, stale, cx).await?;
-    run.run(cx).await
+    let follow = (Follow::Exact, Some(acted));
+    Settling::begin(core, target, id, follow, None, None, cx)
+        .await?
+        .run(cx)
+        .await
 }
 
 fn superseded(id: DisplayId, window: u32) -> ControlError {
@@ -78,6 +81,8 @@ fn superseded(id: DisplayId, window: u32) -> ControlError {
 }
 
 const OWNERSHIP_CHANGED: &str = "the window's ownership changed before reopen settled";
+const LAUNCH_AUTH_REVOKED: &str =
+    "launch authorization expired or was revoked before placement settled";
 
 struct Settling<'a> {
     core: &'a Entity<Core>,
@@ -87,6 +92,7 @@ struct Settling<'a> {
     follow: Follow,
     action: Option<Instant>,
     reopen_token: Option<u64>,
+    launch_guard: Option<MoveGuard>,
     origin: Origin,
     claimed_serial: Option<u64>,
     /// The stale records the reopen's claim took over, to put back if the
@@ -100,20 +106,39 @@ impl<'a> Settling<'a> {
         target: WindowTarget,
         id: DisplayId,
         (follow, action): (Follow, Option<Instant>),
-        reopen_token: Option<u64>,
-        stale: &[(DisplayId, u32)],
+        launch: Option<(u64, MoveGuard)>,
+        reopen: Option<(u64, &[(DisplayId, u32)])>,
         cx: &mut AsyncApp,
     ) -> Result<Self, ControlError> {
+        let (expected_lifetime, launch_guard) = launch.unzip();
+        let reopen_token = reopen.map(|(token, _)| token);
         let Some(initial) = core.read_with(cx, |c, _| {
             c.displays
                 .get(id)
-                .filter(|d| d.is_live() && !d.takeover)
+                .filter(|d| {
+                    d.is_live()
+                        && !d.takeover
+                        && expected_lifetime.is_none_or(|exp| d.lifetime == exp)
+                })
                 .map(|d| (d.kind, d.lifetime))
         }) else {
-            return Err(ended_during(core, id, cx));
+            return Err(match expected_lifetime {
+                Some(lifetime) => ended_during_lifetime(
+                    core,
+                    id,
+                    Some((crate::model::DisplayKind::Virtual, lifetime)),
+                    cx,
+                ),
+                None => ended_during(core, id, cx),
+            });
         };
         if !action.is_none_or(|at| same_action(id, at)) {
             return Err(superseded(id, target.window_id));
+        }
+        if let Some(guard) = launch_guard.clone()
+            && !off(cx, move || guard()).await
+        {
+            return Err(ControlError::failed(LAUNCH_AUTH_REVOKED));
         }
         if let Some(tok) = reopen_token
             && off(cx, move || {
@@ -124,9 +149,18 @@ impl<'a> Settling<'a> {
             forget_reopened_if_token(target, tok);
             return Err(ControlError::failed(REOPEN_USER_TAKEN_MSG));
         }
+        let still_live = core.read_with(cx, |c, _| {
+            same_lifetime_in(c, id, Some(initial))
+                && c.displays
+                    .get(id)
+                    .is_some_and(|d| d.is_live() && !d.takeover)
+        });
+        if !still_live {
+            return Err(ended_during_lifetime(core, id, Some(initial), cx));
+        }
         let origin = core.read_with(cx, |c, _| c.displays.adopted_origin(id, target.pid));
-        let (claimed_serial, moved_stale) = match reopen_token {
-            Some(tok) => {
+        let (claimed_serial, moved_stale) = match reopen {
+            Some((tok, stale)) => {
                 claim_reopened(core, (id, initial), target, (tok, origin), stale, cx).await?
             }
             None => (claim(core, id, target, origin, cx), Vec::new()),
@@ -139,6 +173,7 @@ impl<'a> Settling<'a> {
             follow,
             action,
             reopen_token,
+            launch_guard,
             origin,
             claimed_serial,
             moved_stale,
@@ -149,13 +184,34 @@ impl<'a> Settling<'a> {
         self.action.is_none_or(|at| same_action(self.id, at))
     }
 
-    fn owned_check(&self) -> impl Fn() -> bool + Copy + Send + 'static {
+    fn still_same_live_display(&self, cx: &mut AsyncApp) -> bool {
+        if self.launch_guard.is_none() {
+            return takes_windows(self.core, self.id, cx);
+        }
+        self.core.read_with(cx, |c, _| {
+            same_lifetime_in(c, self.id, Some(self.initial))
+                && c.displays
+                    .get(self.id)
+                    .is_some_and(|d| d.is_live() && !d.takeover)
+        })
+    }
+
+    async fn check_launch_auth(&self, cx: &mut AsyncApp) -> bool {
+        let Some(guard) = self.launch_guard.clone() else {
+            return true;
+        };
+        off(cx, move || guard()).await
+    }
+
+    fn owned_check(&self) -> impl Fn() -> bool + Clone + Send + Sync + 'static {
         let (id, target, serial) = (self.id, self.target, self.claimed_serial);
-        let (lifetime, token) = (self.initial.1, self.reopen_token);
+        let (lifetime, token, launch_guard) =
+            (self.initial.1, self.reopen_token, self.launch_guard.clone());
         move || {
             serial.is_none_or(|ser| {
                 windows::has_record_serial(id, lifetime, target.window_id, ser, None)
             }) && token.is_none_or(|tok| reopened_can_return(target, tok))
+                && launch_guard.as_ref().is_none_or(|guard| guard())
         }
     }
 
@@ -174,21 +230,13 @@ impl<'a> Settling<'a> {
     }
 
     fn release_claim(&self, cx: &mut AsyncApp) {
-        self.core.update(cx, |c, cx| {
+        self.core.update(cx, |c, _| {
             if self.claimed_serial.is_none() && same_lifetime_in(c, self.id, Some(self.initial)) {
                 c.displays
                     .forget_on_if(self.id, self.target.window_id, None);
             }
-            release_reopen_claim(
-                c,
-                self.id,
-                self.initial,
-                self.target.window_id,
-                self.claimed_serial,
-                &self.moved_stale,
-            );
-            cx.notify();
         });
+        self.release_stale(cx);
     }
 
     async fn keep_with_user(&self, tok: u64, cx: &mut AsyncApp) -> bool {
@@ -291,25 +339,27 @@ impl<'a> Settling<'a> {
     }
 
     async fn place_once(&self, cx: &mut AsyncApp) -> Result<(), String> {
-        match self.reopen_token {
-            Some(tok) => {
-                place_once_for_lifetime(
-                    self.core,
-                    self.target,
-                    self.id,
-                    Some(self.initial),
-                    None,
-                    None,
-                    None,
-                    self.claimed_serial,
-                    None,
-                    ReopenCheck::Token(tok),
-                    cx,
-                )
-                .await
-            }
-            None => place(self.target, self.id, cx).await,
+        let move_auth = self.launch_guard.clone().map(MoveAuth::Launch);
+        if self.reopen_token.is_none() && move_auth.is_none() {
+            return place(self.target, self.id, cx).await;
         }
+        let reopen_check = self
+            .reopen_token
+            .map_or(ReopenCheck::None, ReopenCheck::Token);
+        place_once_for_lifetime(
+            self.core,
+            self.target,
+            self.id,
+            Some(self.initial),
+            move_auth,
+            None,
+            None,
+            self.claimed_serial,
+            None,
+            reopen_check,
+            cx,
+        )
+        .await
     }
 
     async fn adopt_placed(
@@ -329,23 +379,24 @@ impl<'a> Settling<'a> {
             if self.reopen_token.is_some() {
                 return Err(ControlError::failed(OWNERSHIP_CHANGED));
             }
+            if self.launch_guard.is_some() {
+                return Err(ControlError::failed(LAUNCH_AUTH_REVOKED));
+            }
             return Ok(placed);
         }
-        if aerospace_takes {
-            guard_placed_with(self.core, target, id, None, None, self.reopen_token, cx);
-        }
         // The new app's window takes the keys, not the last one clicked,
-        // only while this display still owns the window (rechecked inside
-        // the input worker after App Turn acquisition) (#413).
+        // only while this display still owns the window and launch auth holds
+        // (rechecked inside the input worker after App Turn acquisition) (#413).
         if still_owned() {
             let forwarder = self.core.update(cx, |c, _| c.forwarder(id));
-            forwarder.focus_if(target, still_owned).await;
+            forwarder.focus_if(target, still_owned.clone()).await;
         }
         // A window bigger than the display gets pulled inside only while
-        // this display still owns it, gated inside the move lane (#413).
+        // this display still owns it and launch auth holds (#413).
         let moved = if still_owned() {
+            let keep_owned = still_owned.clone();
             cx.background_executor()
-                .spawn(async move { windows::keep_inside_window_if(id, target, still_owned) })
+                .spawn(async move { windows::keep_inside_window_if(id, target, keep_owned) })
                 .await
         } else {
             false
@@ -355,13 +406,54 @@ impl<'a> Settling<'a> {
         } else {
             placed
         };
-        // Ownership may change while focus or the resize awaited: the
-        // worker then cancels them, and a reopen must not report
-        // success for a window that is no longer this display's (#413).
-        if self.reopen_token.is_some() && !still_owned() {
-            return Err(ControlError::failed(OWNERSHIP_CHANGED));
+        // Ownership or launch auth may change while focus or the resize awaited:
+        // the worker then cancels them, and neither a reopen nor a guarded
+        // launch may report success once revoked (#413).
+        if !still_owned() {
+            if self.reopen_token.is_some() {
+                return Err(ControlError::failed(OWNERSHIP_CHANGED));
+            }
+            if self.launch_guard.is_some() {
+                return Err(ControlError::failed(LAUNCH_AUTH_REVOKED));
+            }
+        }
+        if aerospace_takes {
+            let guard_auth = self.launch_guard.clone().map(MoveAuth::Launch);
+            guard_placed_with(
+                self.core,
+                target,
+                id,
+                guard_auth,
+                None,
+                self.reopen_token,
+                cx,
+            );
         }
         Ok(settled)
+    }
+
+    async fn check_display_live(&self, cx: &mut AsyncApp) -> Result<(), ControlError> {
+        if !self.still_same_live_display(cx) {
+            if !held(self.target, self.id, cx).await {
+                self.release_claim(cx);
+            }
+            return Err(if self.launch_guard.is_some() {
+                ended_during_lifetime(self.core, self.id, Some(self.initial), cx)
+            } else {
+                ended_during(self.core, self.id, cx)
+            });
+        }
+        Ok(())
+    }
+
+    async fn abort_if_revoked(&self, cx: &mut AsyncApp) -> Result<(), ControlError> {
+        if !self.check_launch_auth(cx).await {
+            if !held(self.target, self.id, cx).await {
+                self.release_claim(cx);
+            }
+            return Err(ControlError::failed(LAUNCH_AUTH_REVOKED));
+        }
+        Ok(())
     }
 
     async fn run(&mut self, cx: &mut AsyncApp) -> Result<windows::Window, ControlError> {
@@ -378,12 +470,8 @@ impl<'a> Settling<'a> {
         let look = if aerospace_takes { 200 } else { 30 };
         let mut last_error = None;
         for _ in 0..12 {
-            if !takes_windows(self.core, self.id, cx) {
-                if !self.moved_stale.is_empty() && !held(self.target, self.id, cx).await {
-                    self.release_stale(cx);
-                }
-                return Err(ended_during(self.core, self.id, cx));
-            }
+            self.check_display_live(cx).await?;
+            self.abort_if_revoked(cx).await?;
             self.follow_app(cx).await?;
             if !self.current() {
                 // Claimed but not on the display: not the agent's after all.
@@ -399,11 +487,13 @@ impl<'a> Settling<'a> {
                 if self.reopen_token.is_some() && e == REOPEN_USER_TAKEN_MSG {
                     return Err(ControlError::failed(e));
                 }
+                self.abort_if_revoked(cx).await?;
                 last_error = Some(e);
             }
             cx.background_executor()
                 .timer(Duration::from_millis(look))
                 .await;
+            self.abort_if_revoked(cx).await?;
             if !held(self.target, self.id, cx).await {
                 continue;
             }
@@ -418,6 +508,7 @@ impl<'a> Settling<'a> {
                 return self.adopt_placed(placed, aerospace_takes, cx).await;
             }
         }
+        self.abort_if_revoked(cx).await?;
         match self.reopen_token {
             Some(tok) => Err(self.unplaced_reopen(tok, last_error, cx).await),
             None => Err(self.unplaced(last_error, cx).await),

@@ -6,8 +6,9 @@
 // building its main window is: Accessibility gets no answer from it
 // meanwhile. LATE_FLUSH=1 puts the main window on screen before the main
 // thread goes busy, so it shows while the app can't describe it. SIGUSR1
-// hides it, as Command-H does. It never activates
-// itself.
+// hides it, as Command-H does. LATE_HIDE_MAIN=1 hides the app as soon as
+// its main window is on screen, before any main-thread wait. It never
+// activates itself.
 import AppKit
 
 final class Delegate: NSObject, NSApplicationDelegate {
@@ -40,7 +41,14 @@ final class Delegate: NSObject, NSApplicationDelegate {
         window.display()
         CATransaction.flush()
       }
-      if busy > 0 {
+      if ProcessInfo.processInfo.environment["LATE_HIDE_MAIN"] == "1" {
+        NSApp.hide(nil)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) {
+          if busy > 0 {
+            Thread.sleep(forTimeInterval: busy / 1000)
+          }
+        }
+      } else if busy > 0 {
         Thread.sleep(forTimeInterval: busy / 1000)
       }
     }

@@ -1,9 +1,11 @@
 use super::menus::name;
 use super::{By, Shell, main_screen_name};
+use crate::core::Core;
+use crate::core::handover::in_flight::{Moving, owed};
 use crate::dismissal::{self, Item};
 use crate::i18n::t;
 use crate::mac::native;
-use crate::mac::windows;
+use crate::mac::windows::{self, LeftWhen};
 use crate::model::{DisplayId, EndReason, GivenBack, WindowTarget};
 use crate::ui::peek;
 use crate::ui::viewer::Sheet;
@@ -181,7 +183,7 @@ impl Shell {
             let snap = cx
                 .background_executor()
                 .spawn(async move {
-                    let snap = crate::core::Core::probe_spares(&probe_ids, &scope);
+                    let snap = Core::probe_spares(&probe_ids, &scope);
                     probe_ids.clear();
                     snap
                 })
@@ -326,7 +328,7 @@ impl Shell {
         given: Option<GivenBack>,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
-        self.send_home_from(target, id, given, false, cx)
+        self.send_home_from(target, id, given, None, cx)
     }
 
     /// As `send_home`, but a window no longer on display `id` stays where it
@@ -337,9 +339,10 @@ impl Shell {
         target: WindowTarget,
         id: DisplayId,
         given: Option<GivenBack>,
+        when: LeftWhen,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
-        self.send_home_from(target, id, given, true, cx)
+        self.send_home_from(target, id, given, Some(when), cx)
     }
 
     fn send_home_from(
@@ -347,7 +350,7 @@ impl Shell {
         target: WindowTarget,
         id: DisplayId,
         given: Option<GivenBack>,
-        only_from_display: bool,
+        only_from_display: Option<LeftWhen>,
         cx: &mut Context<Self>,
     ) -> Task<bool> {
         let home = given.as_ref().and_then(GivenBack::home);
@@ -355,7 +358,8 @@ impl Shell {
             // Taking a window back says the app is the user's now: its
             // later windows stay on the user's screen, even one it opens
             // beside a window of its own still on the display.
-            core.kept_catches.retain(|(_, k)| k.pid() != target.pid);
+            core.kept_catches.forget_app(target.pid);
+            core.window_left(id, target.window_id);
             let lt = core.displays.get(id).map(|d| d.lifetime);
             if let Some(lt) = lt {
                 core.begin_returning_handover(id, lt, target.window_id);
@@ -369,6 +373,15 @@ impl Shell {
         // Keys typed in the Viewer must not follow the window home.
         let forwarder = self.core.update(cx, |core, _| core.forwarder(id));
         let main_name = main_screen_name();
+        let moving = Moving {
+            id,
+            window: target.window_id,
+            lifetime: return_lt,
+            given,
+            ticket: Some(ticket),
+        };
+        let core = self.core.downgrade();
+        let mut moving = owed(moving, core, &cx.to_async(), Core::move_cancelled);
         cx.spawn(async move |this, cx| {
             // After the agent's input already queued for the display.
             forwarder.forget_target(target).await;
@@ -397,8 +410,7 @@ impl Shell {
                     // A minimized window, or one of a hidden app, is off the
                     // on-screen list and still moves home.
                     if only_from_display
-                        && windows::find(target.window_id).is_some()
-                        && !windows::physically_on_display(id, target)
+                        .is_some_and(|when| windows::already_left(id, target, when))
                     {
                         tracing::info!(
                             "display {id}: window {} already left the display; it stays where it is",
@@ -407,9 +419,12 @@ impl Shell {
                         return (true, screen);
                     }
                     let left = windows::return_home(target.window_id, || {
-                        dismissal::give_back(target, home.as_ref(), main_name.as_deref())
+                        return_or_release(
+                            only_from_display,
+                            || dismissal::release_ordered_out(id, target),
+                            || dismissal::give_back(target, home.as_ref(), main_name.as_deref()),
+                        )
                     });
-                    // A live window on a hidden Space may have no bounds.
                     let left = left || dismissal::window_gone(target);
                     (left, screen)
                 })
@@ -421,20 +436,13 @@ impl Shell {
                 );
                 this.update(cx, |shell, cx| {
                     shell.core.update(cx, |core, cx| {
-                        if let Some(given) = given {
-                            core.displays.give_back_failed_on(id, given);
-                        }
-                        if let Some(lt) = return_lt {
-                            core.end_returning_handover(id, lt, target.window_id);
-                        }
+                        core.settle_move(&mut moving, false);
                         cx.notify();
                     });
                 }).ok();
-            } else if let Some(lt) = return_lt {
+            } else {
                 this.update(cx, |shell, cx| {
-                    shell.core.update(cx, |core, _| {
-                        core.end_returning_handover(id, lt, target.window_id);
-                    });
+                    shell.core.update(cx, |core, _| core.settle_move(&mut moving, true));
                 }).ok();
             }
             // The app is the user's either way. Armed once the window is
@@ -449,7 +457,8 @@ impl Shell {
                     // latest Take Back's. The latest replaces the app's
                     // earlier catch, so its screen wins whatever the
                     // order; if it failed to register, the earlier stays.
-                    let latest = core.pending_returns.complete(ticket);
+                    let ticket = moving.ticket.take();
+                    let latest = ticket.is_some_and(|t| core.pending_returns.complete(t));
                     if let Some(catch) = catch.filter(|_| latest) {
                         core.returning
                             .retain(|(d, k)| !(*d == id && k.pid() == target.pid));
@@ -466,4 +475,45 @@ impl Shell {
             left
         })
     }
+}
+
+fn return_or_release(
+    when: Option<LeftWhen>,
+    release_closed: impl FnOnce() -> Option<bool>,
+    give_back: impl FnOnce() -> bool,
+) -> bool {
+    if when == Some(LeftWhen::OffDisplay)
+        && let Some(released) = release_closed()
+    {
+        return released;
+    }
+    give_back()
+}
+
+#[test]
+fn a_failed_transit_move_cannot_turn_a_live_window_into_a_closed_one() {
+    let released = || Some(true);
+    let stayed = || false;
+    assert!(return_or_release(
+        Some(LeftWhen::OffDisplay),
+        released,
+        stayed
+    ));
+    for when in [
+        Some(LeftWhen::AfterTransit),
+        Some(LeftWhen::OnAnother),
+        None,
+    ] {
+        assert!(!return_or_release(when, released, stayed));
+    }
+    assert!(return_or_release(
+        Some(LeftWhen::OffDisplay),
+        || None,
+        || true
+    ));
+    assert!(!return_or_release(
+        Some(LeftWhen::OffDisplay),
+        || Some(false),
+        || true
+    ));
 }

@@ -161,6 +161,13 @@ pub(super) async fn popup(
                 "another window or control of its app took key focus, as an action that focuses the next field does, or its window left the display; the rest of the keys were not sent",
             ),
         ),
+        Typed::Fronted(done) => (
+            done,
+            Some(
+                "its app came to the front, or macOS couldn't say whether it had, so the rest of the keys could have reached the user's window",
+            ),
+        ),
+        Typed::Unbuilt(done) => (done, Some("macOS couldn't make the next key event")),
         Typed::Slow(done) => (
             done,
             Some("the next key would have gone out too late to continue the search"),

@@ -14,6 +14,9 @@ use crate::model::{DisplayId, Rect};
 #[cfg(not(test))]
 use crate::prelude::*;
 
+mod layouts;
+pub use layouts::{Layout, Layouts};
+
 /// How close, in points, an edge must come to an aligned position to
 /// catch on it.
 pub const MAGNET: f64 = 24.;
@@ -92,7 +95,8 @@ pub fn connected(tiles: &[Tile]) -> bool {
 /// every tile attached. None when `id` is unknown or no spot keeps the
 /// arrangement whole, as with a lone tile.
 pub fn snap(tiles: &[Tile], id: DisplayId, to: (f64, f64), magnet: f64) -> Option<Rect> {
-    let moving = tiles.iter().find(|t| t.id == id)?;
+    let index = tiles.iter().position(|t| t.id == id)?;
+    let moving = &tiles[index];
     let others: Vec<&Tile> = tiles.iter().filter(|t| t.id != id).collect();
     if others.is_empty() {
         return None;
@@ -104,13 +108,9 @@ pub fn snap(tiles: &[Tile], id: DisplayId, to: (f64, f64), magnet: f64) -> Optio
     let aligned_x = aligned(&others, w, true);
     let dist_sq = |r: Rect| (r.x - to.0).powi(2) + (r.y - to.1).powi(2);
     let make = |x: f64, y: f64| Rect::new(x.round(), y.round(), w, h);
-    let is_valid = |rect: Rect| {
-        let mut after: Vec<Tile> = tiles.to_vec();
-        for t in &mut after {
-            if t.id == id {
-                t.rect = rect;
-            }
-        }
+    let mut after = tiles.to_vec();
+    let mut is_valid = |rect: Rect| {
+        after[index].rect = rect;
         valid(&after)
     };
     for o in &others {
@@ -195,12 +195,12 @@ pub fn normalize(tiles: &[Tile], main: DisplayId) -> Vec<Tile> {
         .collect()
 }
 
-/// A drag in progress: the tile, where it was when it started, and its
-/// snapped spot now.
+/// The tile under the pointer. The draft separately holds its legal drop position.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub struct Drag {
     pub id: DisplayId,
     pub from: Rect,
+    pub free: Rect,
 }
 
 /// The editor: the arrangement as macOS has it (`live`), the one the user
@@ -282,12 +282,62 @@ impl Draft {
         self.tiles.iter().find(|t| t.id == id).map(|t| t.rect)
     }
 
+    /// Empty, centered positions beside the other screens that leave the
+    /// entire arrangement connected. Targets are identified by their centers.
+    pub fn placements(&self, id: DisplayId) -> Vec<Rect> {
+        let Some(index) = self.tiles.iter().position(|tile| tile.id == id) else {
+            return Vec::new();
+        };
+        let moving = self.tiles[index].rect;
+        let (w, h) = (moving.width, moving.height);
+        let mut targets = Vec::new();
+        let mut plan = self.tiles.clone();
+        for tile in self.tiles.iter().filter(|t| t.id != id) {
+            let anchor = tile.rect;
+            let x = (anchor.x + (anchor.width - w) / 2.).round();
+            let y = (anchor.y + (anchor.height - h) / 2.).round();
+            for (left, top) in [
+                (anchor.x - w, y),
+                (anchor.max_x(), y),
+                (x, anchor.y - h),
+                (x, anchor.max_y()),
+            ] {
+                let target = Rect::new(left, top, w, h);
+                if moving.contains(target.mid()) || targets.contains(&target) {
+                    continue;
+                }
+                plan[index].rect = target;
+                if valid(&plan) {
+                    targets.push(target);
+                }
+            }
+        }
+        targets
+    }
+
+    /// Stage a placement only while it is still offered for this display.
+    pub fn place(&mut self, id: DisplayId, target: Rect) -> bool {
+        if self.drag.is_some() || !self.placements(id).contains(&target) {
+            return false;
+        }
+        for tile in &mut self.tiles {
+            if tile.id == id {
+                tile.rect = target;
+            }
+        }
+        true
+    }
+
     /// Start dragging `id`. False when it can't be dragged.
     pub fn begin(&mut self, id: DisplayId) -> bool {
         let Some(from) = self.rect(id).filter(|_| self.arrangeable()) else {
             return false;
         };
-        self.drag = Some(Drag { id, from });
+        self.drag = Some(Drag {
+            id,
+            from,
+            free: from,
+        });
         true
     }
 
@@ -295,16 +345,9 @@ impl Draft {
     /// at `to`, and it takes the snapped spot nearest to that. Returns
     /// its spot.
     pub fn drag_to(&mut self, to: (f64, f64)) -> Option<Rect> {
-        let drag = self.drag?;
-        // Snap against the others as they are, the dragged one back where
-        // the drag started, so a spot is never judged against itself.
-        let mut base = self.tiles.clone();
-        for t in &mut base {
-            if t.id == drag.id {
-                t.rect = drag.from;
-            }
-        }
-        let rect = snap(&base, drag.id, to, MAGNET)?;
+        let drag = self.drag.as_mut()?;
+        drag.free = Rect::new(to.0, to.1, drag.from.width, drag.from.height);
+        let rect = snap(&self.tiles, drag.id, to, MAGNET)?;
         for t in &mut self.tiles {
             if t.id == drag.id {
                 t.rect = rect;
@@ -389,6 +432,46 @@ mod tests {
             tile(1, 0., 0., 1728., 1117.),
             tile(2, 1728., 0., 2560., 1440.),
         ]
+    }
+
+    #[test]
+    fn empty_positions_center_the_selected_screen_and_only_edit_the_draft() {
+        let mut draft = Draft::new(desk(), Some(1));
+        let targets = draft.placements(2);
+        assert_eq!(targets.len(), 3);
+        let above = Rect::new(-416., -1440., 2560., 1440.);
+        assert!(targets.contains(&above));
+        assert!(draft.place(2, above));
+        assert_eq!(draft.rect(2), Some(above));
+        assert!(valid(draft.tiles()));
+        assert_eq!(draft.live(), desk());
+        assert!(!draft.place(2, above));
+        draft.reset();
+        assert!(!draft.changed());
+        assert!(!draft.place(2, Rect::new(0., 0., 2560., 1440.)));
+    }
+
+    #[test]
+    fn no_empty_position_can_break_a_bridge_or_duplicate_another_target() {
+        let mut draft = Draft::new(
+            vec![
+                tile(1, -100., 0., 100., 100.),
+                tile(2, 0., 0., 100., 100.),
+                tile(3, 100., 0., 100., 100.),
+            ],
+            Some(2),
+        );
+        assert!(draft.placements(2).is_empty());
+        let targets = draft.placements(3);
+        assert_eq!(targets.len(), 5);
+        for (i, target) in targets.iter().enumerate() {
+            assert!(!targets[i + 1..].contains(target));
+            assert!(draft.place(3, *target));
+            assert!(valid(draft.tiles()));
+            draft.reset();
+        }
+        assert!(draft.begin(3));
+        assert!(!draft.place(3, targets[0]));
     }
 
     #[test]

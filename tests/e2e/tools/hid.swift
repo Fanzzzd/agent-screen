@@ -6,19 +6,21 @@
 //   hid scroll X Y STEPS       a trackpad gesture: began, STEPS changes, ended
 //   hid wheel X Y TICKS        mouse wheel ticks, no phases
 //   hid replay LOG FROM TO X Y replay scroll events recorded by `probe tap`
-//   hid key CODE [FLAGS]       press and release a key, the pointer untouched
+//   hid key CODE [FLAGS [PID]] press and release a key, the pointer untouched; with PID, only while that app is in front
 //   hid type TEXT MS           type ASCII TEXT with real key codes, MS between characters
 //   hid source [ID]            print the keyboard input source, or select ID
+//   hid sweep X Y MS          press the left button there and drag around it for MS, then release; in a VM it only counts as a drag
 //   hid where                  print the pointer's location "x y"
 //   hid warp X Y               put the pointer there
 //
 // HID_STAY=1 leaves the pointer where a command took it.
+import AppKit
 import Carbon
 import CoreGraphics
 import Foundation
 
 let args = CommandLine.arguments
-if !["where", "source", "type", "key"].contains(args[1]) {
+if !["where", "source", "type", "key", "sweep"].contains(args[1]) {
   var guest: Int32 = 0
   var length = MemoryLayout.size(ofValue: guest)
   if sysctlbyname("kern.hv_vmm_present", &guest, &length, nil, 0) != 0 || guest != 0 {
@@ -58,10 +60,33 @@ func field(_ line: Substring, _ key: String) -> String {
 }
 
 // key <keycode> [flags]: flags, as CGEventFlags' raw value, ride on both
-// events, as a chord pressed with its modifiers held.
+// events, as a chord pressed with its modifiers held. With a PID, a key
+// macOS would give to any other app is not pressed.
+if args[1] == "sweep" {
+  let x = Double(args[2])!, y = Double(args[3])!
+  let until = Date() + Double(args[4])! / 1000
+  post(.leftMouseDown, CGPoint(x: x, y: y))
+  var step = 0.0
+  while Date() < until {
+    step += 0.3
+    post(.leftMouseDragged, CGPoint(x: x + 20 * cos(step), y: y + 20 * sin(step)))
+    usleep(30_000)
+  }
+  post(.leftMouseUp, CGPoint(x: x, y: y))
+  CGWarpMouseCursorPosition(saved)
+  exit(0)
+}
+
 if args[1] == "key" {
   let code = CGKeyCode(Int(args[2])!)
-  let flags = args.count > 3 ? CGEventFlags(rawValue: UInt64(args[3])!) : nil
+  let flags = args.count > 3 && args[3] != "0" ? CGEventFlags(rawValue: UInt64(args[3])!) : nil
+  if args.count > 4 {
+    let front = NSWorkspace.shared.frontmostApplication?.processIdentifier ?? 0
+    guard front == pid_t(args[4])! else {
+      fputs("app \(front) is in front, not \(args[4]): no key pressed\n", stderr)
+      exit(1)
+    }
+  }
   for down in [true, false] {
     let event = CGEvent(keyboardEventSource: nil, virtualKey: code, keyDown: down)!
     if let flags { event.flags = flags }
@@ -196,6 +221,7 @@ if args[1] == "portal" || args[1] == "viewer" {
   }
   func checkWindowEdges(_ window: CGWindowID) throws {
     var reached = Set<Int>()
+    var grab: [String] = []
     func sample() throws {
       guard let row = (CGWindowListCopyWindowInfo(.optionIncludingWindow, window) as? [[String: Any]])?.first,
             let bounds = row[kCGWindowBounds as String] as? NSDictionary,
@@ -205,8 +231,21 @@ if args[1] == "portal" || args[1] == "viewer" {
       let distances = [frame.minX - display.minX, frame.minY - display.minY,
                        display.maxX - frame.maxX, display.maxY - frame.maxY]
       for (side, distance) in distances.enumerated() {
-        if distance < 0 { throw Miss(description: "window escaped at side \(side): \(frame)") }
+        if distance < 0 {
+          throw Miss(description: "window escaped at side \(side): \(frame), grab \(grab.suffix(40))")
+        }
         if distance <= (side == 1 ? 55.0 : 2.0) { reached.insert(side) }
+      }
+      let p = live()
+      let offset = "\(Int((frame.minX - p.x).rounded())),\(Int((frame.minY - p.y).rounded()))"
+      if grab.last?.hasPrefix(offset) != true { grab.append("\(offset)@\(Int(distances[0]))") }
+    }
+    // A window held a few points from an edge sticks to it.
+    func linger(_ x: Double) throws {
+      for _ in 1...14 {
+        try relative(x * image.width / display.width, 0, held: true)
+        usleep(60000)
+        try sample()
       }
     }
     for (x, y) in [(-1.0, -1.0), (1.0, 0.0), (0.0, 1.0), (-1.0, 0.0)] {
@@ -216,7 +255,15 @@ if args[1] == "portal" || args[1] == "viewer" {
       }
       usleep(90000)
       try sample()
+      if x < 0 && y < 0 {
+        try linger(1)
+        try linger(-1)
+        try linger(1)
+        for _ in 1...4 { try relative(-image.width / display.width, 0, held: true) }
+        usleep(60000)
+      }
     }
+    print("grab \(grab)")
     if reached.count != 4 { throw Miss(description: "did not reach every edge: \(reached)") }
   }
   func runPortal() throws {

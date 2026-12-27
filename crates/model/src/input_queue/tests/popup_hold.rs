@@ -3,8 +3,9 @@ use crate::popup_hold::{Next, POPUP_HOLD_CAP_MS, POPUP_HOLD_MAX_MS};
 
 #[test]
 fn a_pop_up_holds_a_mode_opened_grant_after_its_click() {
+    let cap = 100 + POPUP_HOLD_CAP_MS;
     let (mut q, click) = clicking(Mode::Auto);
-    assert!(q.hold_popup(click, 77, 20_100));
+    assert!(q.hold_popup(click, 77, cap));
     assert!(q.finish(click, 100));
     // The click's own done, as every real click sends, ends nothing.
     q.done(&owner("a", 1), 100);
@@ -15,8 +16,8 @@ fn a_pop_up_holds_a_mode_opened_grant_after_its_click() {
     assert_eq!(hold.owner, owner("a", 1));
     // Ticks leave it, until the cap.
     assert!(!q.tick(5_000));
-    assert!(!q.tick(20_099));
-    assert!(q.tick(20_100));
+    assert!(!q.tick(cap - 1));
+    assert!(q.tick(cap));
     assert!(q.grant().is_none());
     let end = q.pending_end().unwrap();
     assert!(end.restore && end.armed);
@@ -190,28 +191,30 @@ fn the_same_sessions_other_display_waits_too() {
 
 #[test]
 fn the_hold_ends_at_its_cap_whatever_waits() {
+    let cap = 100 + POPUP_HOLD_CAP_MS;
     let (mut q, _) = held();
     let drag = add(&mut q, "b", 2, "drag", 200);
-    assert!(!q.tick(20_099));
+    assert!(!q.tick(cap - 1));
     assert!(q.grant().is_some());
     // Work waits, so the grant is not idle: the cap ends it all the same.
-    assert!(q.tick(20_100));
+    assert!(q.tick(cap));
     assert!(q.grant().is_none());
     assert!(q.pending_end().unwrap().restore);
     assert_eq!(q.request(drag).unwrap().status, Status::Queued);
     // Nothing starts before the front is back.
-    assert_eq!(q.start(20_100), None);
+    assert_eq!(q.start(cap), None);
     restored(&mut q);
-    assert!(q.open_by_mode(Mode::Auto, 20_200));
-    assert_eq!(q.start(20_200), Some(drag));
+    assert!(q.open_by_mode(Mode::Auto, cap + 100));
+    assert_eq!(q.start(cap + 100), Some(drag));
 }
 
 #[test]
 fn a_start_at_the_cap_ends_the_grant_rather_than_running_another_loan() {
+    let cap = 100 + POPUP_HOLD_CAP_MS;
     let (mut q, _) = held();
     let drag = add(&mut q, "b", 2, "drag", 200);
     // The first look after the cap is the one for the next loan.
-    assert_eq!(q.start(20_100), None);
+    assert_eq!(q.start(cap), None);
     assert!(q.grant().is_none());
     assert!(q.pending_end().unwrap().restore);
     assert_eq!(q.request(drag).unwrap().status, Status::Queued);
@@ -283,9 +286,10 @@ fn a_hold_left_on_by_an_unsent_loan_still_ends_at_its_cap_and_when_released() {
         assert!(q.finish_unsent(more, 400));
         (q, click, drag)
     };
+    let cap = 100 + POPUP_HOLD_CAP_MS;
     let (mut q, _, drag) = unsent();
-    assert!(!q.tick(20_099));
-    assert!(q.tick(20_100));
+    assert!(!q.tick(cap - 1));
+    assert!(q.tick(cap));
     assert!(q.pending_end().unwrap().restore);
     assert_eq!(q.request(drag).unwrap().status, Status::Queued);
     // The pop-up closed.
@@ -395,9 +399,9 @@ fn typing_into_a_search_box_keeps_the_hold_until_a_result_is_chosen() {
     assert_eq!(q.popup_hold().map(|hold| hold.request), Some(click));
     assert_eq!(q.start(300), None);
     assert_eq!(q.request(drag).unwrap().status, Status::Queued);
-    // The cap counts from the last typing.
-    assert_eq!(q.popup_hold().unwrap().until_ms, 300 + POPUP_HOLD_CAP_MS);
-    assert!(!q.tick(20_100));
+    let renewed = (300 + POPUP_HOLD_CAP_MS).min(100 + POPUP_HOLD_MAX_MS);
+    assert_eq!(q.popup_hold().unwrap().until_ms, renewed);
+    assert!(!q.tick(renewed - 1));
     assert!(q.popup_hold().is_some());
     // Down to a result, with its results still open: the hold stays.
     assert!(!q.next_input(click, Next::MovesOn, Input::Sent, true, 400));
@@ -424,10 +428,11 @@ fn a_click_after_typing_ends_the_hold() {
 #[test]
 fn typing_never_holds_past_the_absolute_bound() {
     let (mut q, click) = held();
-    // The click began the hold at 100; typing every 15 s.
+    // The click began the hold at 100; typing repeatedly never stretches past the bound.
+    let step = (POPUP_HOLD_CAP_MS / 2).max(1);
     let mut now = 100;
-    while now + 15_000 < 100 + POPUP_HOLD_MAX_MS {
-        now += 15_000;
+    while now + step < 100 + POPUP_HOLD_MAX_MS {
+        now += step;
         assert!(!q.next_input(click, Next::Typing, Input::Sent, true, now));
         assert!(!q.tick(now));
     }

@@ -1,13 +1,15 @@
 //! Makes a Window Request and interprets its answer.
 
-use super::super::displays::lifetime::{ended_during_lifetime, ended_during_lifetime_in};
+use super::super::displays::lifetime::{
+    ended_during_lifetime, ended_during_lifetime_in, still_live_in,
+};
 use super::current_window::{
-    Now, WindowReading, read_window_activity, where_now, window_subject, window_timed_out,
+    WindowReading, read_window_activity, where_now, window_subject, window_timed_out,
 };
 use super::handover::hand_over;
 use super::mode_grant::after_mode_grant;
 use super::request::card_note;
-use super::transfer::transfer_window_with_seq;
+use super::transfer::Transfer;
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
@@ -59,7 +61,7 @@ pub(in crate::control::agent) enum Asked {
 async fn after_hand_over(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     app: &str,
     named: Option<&Held>,
@@ -77,13 +79,7 @@ async fn after_hand_over(
     if !still_current(cx) {
         return Err(replaced_err());
     }
-    let state = match where_now(core, id, target, cx).await {
-        Now::Here => held::NowState::Here,
-        Now::Held(now) => held::NowState::Held(now),
-        Now::Users(window) => held::NowState::Users(window),
-        Now::Unheld => held::NowState::Unheld,
-        Now::Gone => held::NowState::Gone,
-    };
+    let state = where_now(core, id, target, cx).await;
     if !same_live(cx) {
         return Err(ended_during_lifetime(core, id, initial, cx));
     }
@@ -92,19 +88,20 @@ async fn after_hand_over(
     }
     let result = match held::decide_after_hand_over(state, named) {
         held::HandOverAction::AlreadyHere => Ok(Asked::Done(Map::new())),
-        held::HandOverAction::Transfer(now) => transfer_window_with_seq(
+        held::HandOverAction::Transfer(now) => Transfer {
             core,
-            now.display,
-            &now.label,
-            id,
-            initial,
+            from: now.display,
+            label: &now.label,
+            to: id,
+            to_initial: initial,
             target,
             app,
-            window_turn::Why::User,
-            None,
-            Some(seq),
-            cx,
-        )
+            why: window_turn::Why::User,
+            due: None,
+            request_seq: Some(seq),
+            auto_review: false,
+        }
+        .run(cx)
         .await
         .map(Asked::Done),
         held::HandOverAction::AskAgain(now) => Ok(Asked::Again(now)),
@@ -120,12 +117,8 @@ async fn after_hand_over(
         )
         .await
         .map(Asked::Done),
-        held::HandOverAction::MovedUnheld => Err(ControlError::failed(format!(
-            "the {app} window moved to another display while the user decided, so nothing moved. Call list_windows on your displays, then place_window again"
-        ))),
-        held::HandOverAction::Closed => Err(ControlError::failed(format!(
-            "the {app} window closed while the user decided"
-        ))),
+        held::HandOverAction::MovedUnheld => Err(super::moved_error(app, "the user decided")),
+        held::HandOverAction::Closed => Err(super::closed_error(app, "the user decided")),
     };
     if !same_live(cx) {
         return Err(ended_during_lifetime(core, id, initial, cx));
@@ -133,12 +126,10 @@ async fn after_hand_over(
     result
 }
 
-type Initial = Option<(crate::model::DisplayKind, u64)>;
-
 struct Ask<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    initial: Initial,
+    initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     app: String,
     held: Option<Held>,
@@ -231,9 +222,10 @@ impl Ask<'_> {
         cx: &mut gpui::Context<Core>,
         request: agent_screen_model::request::RequestId,
     ) -> bool {
-        let withdrew = self
-            .initial
-            .is_some_and(|(_, lt)| c.displays.withdraw_window_in_lifetime(self.id, lt, request));
+        let withdrew = self.initial.is_some_and(|(_, lt)| {
+            c.displays
+                .end_window_request_in_lifetime(self.id, lt, request, Resolution::Withdrawn)
+        });
         if withdrew {
             c.window_notes.remove(&self.id);
             cx.notify();
@@ -249,9 +241,7 @@ impl Ask<'_> {
         named: NamedWindow,
     ) -> Result<Open, ControlError> {
         let (id, initial, app) = (self.id, self.initial, &self.app);
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
+        still_live_in(c, id, initial)?;
         if !c.is_current_window_request(id, self.seq) {
             return Err(self.withdrawn());
         }
@@ -334,8 +324,12 @@ impl Ask<'_> {
                 WaitEvent::Timeout => {
                     let timed_out = self.core.update(cx, |c, cx| {
                         let timed_out = self.initial.is_some_and(|(_, lifetime)| {
-                            c.displays
-                                .time_out_window_in_lifetime(self.id, lifetime, request)
+                            c.displays.end_window_request_in_lifetime(
+                                self.id,
+                                lifetime,
+                                request,
+                                Resolution::TimedOut,
+                            )
                         });
                         if timed_out {
                             cx.notify();
@@ -568,7 +562,7 @@ impl Ask<'_> {
 pub(in crate::control::agent) async fn ask_window(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Initial,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     held: Option<Held>,
     seq: u64,

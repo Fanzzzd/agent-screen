@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use agent_screen_tests::{
     Control, McpClient, ToolResult, Value, Window, allow_on_your_screen, check, check_within, cut,
     e2e_println, in_test_app, instance, json, load_average, now_ms, quit_app, quit_discarding,
-    quoted, run, running, sh, sh_lenient, skip, sleep_ms, tool, try_osa, wait_for_idle,
+    quoted, run, running, sh, sh_lenient, skip, sleep_ms, tool, try_osa, wait_for_unlocked,
     watch_flash,
 };
 use anyhow::{Context, Result};
@@ -695,7 +695,7 @@ fn main() -> ExitCode {
         skip("TextEdit or Calculator is the user's");
     }
     // Launching windows can show them on the user's screen for a moment.
-    if instance().is_some() && !wait_for_idle() {
+    if instance().is_some() && !wait_for_unlocked() {
         return ExitCode::FAILURE;
     }
     run(|| in_test_app(test))

@@ -4,7 +4,7 @@ use self::watchers::{spawn_housekeeping_loop, spawn_permission_watcher};
 use super::{
     CURRENT, GlowState, PeekState, PermissionWait, Previews, Shell, cursor_guard, main_screen_name,
 };
-use crate::core::Core;
+use crate::core::{Core, kept};
 use crate::dismissal::{self, Item};
 use crate::mac::native::{self, Native, StatusIcon};
 use crate::mac::permissions::{self, Permission};
@@ -33,13 +33,27 @@ use gpui::{
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::collections::{HashMap, HashSet};
+use std::rc::Rc;
 use std::time::{Duration, Instant};
+
+/// The longest a quit waits for queued saves: a slow disk has taken 4.8 s.
+const QUIT_SAVES: Duration = Duration::from_secs(6);
+/// Then for the displays being removed, and for a claim being published. The
+/// process's end removes what is left of the displays.
+const QUIT_RELEASES: Duration = Duration::from_secs(3);
+const QUIT_CLAIMS: Duration = Duration::from_secs(1);
+/// And before an update's restart, for the calls agents have under way.
+const QUIT_REQUESTS: Duration = Duration::from_secs(1);
+
+type LastTurn = Box<dyn FnOnce(Option<kept::Offer>)>;
 
 thread_local! {
     /// Windows already went back before quitting.
     pub(super) static TIDIED: Cell<bool> = const { Cell::new(false) };
+    /// What `keep_displays` ends the app with.
+    static LAST_TURN: RefCell<Option<LastTurn>> = const { RefCell::new(None) };
 }
 
 /// Back to a menu bar app, out of the Dock. A regular app also takes part
@@ -327,58 +341,93 @@ async fn open_panels(
     Ok(closing)
 }
 
+/// An update opens the app again: the displays, their windows and the
+/// agents' browsers wait for it.
+fn keep_displays(core: Entity<Core>, app: AsyncApp) {
+    // One turn of the main thread notes the displays, hands them over and
+    // ends the app, so no change to them comes too late for the note.
+    let last_turn = move |offer: Option<kept::Offer>| {
+        let kept = offer.is_some_and(|offer| {
+            let note = app.update(|cx| core.read(cx).note(crate::control::server::client_of));
+            kept::hand_over(offer, note)
+        });
+        if kept || !dismiss_displays(&core, &app) {
+            native::reply_terminate_now(true);
+        }
+    };
+    LAST_TURN.with(|l| *l.borrow_mut() = Some(Box::new(last_turn)));
+    std::thread::spawn(|| {
+        crate::control::server::close_intake(QUIT_REQUESTS);
+        crate::mac::recording::stop_all();
+        let offer = kept::offer();
+        native::main_runloop(move || {
+            if let Some(last_turn) = LAST_TURN.with(|l| l.borrow_mut().take()) {
+                last_turn(offer);
+            }
+        });
+    });
+}
+
+/// Every display's windows go where Dismissal sends them, as if each display
+/// were closed. It runs on its own thread: the AeroSpace CLI it calls
+/// queries this app over AX. True when `reply_terminate` follows.
+fn dismiss_displays(core: &Entity<Core>, app: &AsyncApp) -> bool {
+    let plans: Vec<Item> = app.update(|cx| {
+        core.read(cx)
+            .displays
+            .virtual_displays()
+            .flat_map(dismissal::plan)
+            .collect()
+    });
+    if plans.is_empty()
+        && !crate::mac::recording::any_active()
+        && !crate::mac::devtools::any_agents()
+    {
+        return false;
+    }
+    let main = main_screen_name();
+    std::thread::spawn(move || {
+        // A recording in progress is finished and saved first: writing the
+        // video takes a moment.
+        crate::mac::recording::stop_all();
+        if !plans.is_empty() {
+            dismissal::execute(&plans, main.as_deref());
+        }
+        // Left running, the agents' browser would take the user's Dock click
+        // and links (ADR 0022). It may take seconds to quit.
+        crate::mac::devtools::end_agents(true);
+        native::reply_terminate(true);
+    });
+    true
+}
+
 /// A normal quit, the menu's or a logout's, tidies up as Dismissal would,
 /// without asking: each window follows its Disposition. A crash leaves the
 /// windows to macOS.
 fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut App) {
     {
-        // Before the app exits, every display's windows go where Dismissal
-        // sends them, as if each display were closed. It runs on its own
-        // thread: the AeroSpace CLI it calls queries this app over AX.
+        // Nothing calls the quit off any more. True when `reply_terminate`
+        // follows.
         let (core, app) = (core.clone(), cx.to_async());
-        native::intercept_terminate(mtm, move || {
+        let tidy = Rc::new(move || {
             viewer_input::portal::shutdown();
-            let plans: Vec<Item> = app.update(|cx| {
-                core.read(cx)
-                    .displays
-                    .virtual_displays()
-                    .flat_map(dismissal::plan)
-                    .collect()
-            });
             TIDIED.with(|t| t.set(true));
-            // A recording in progress is finished and saved first, off the
-            // main thread: writing the video takes a moment.
-            let recording = crate::mac::recording::any_active();
-            if plans.is_empty() {
-                if !recording && !crate::mac::devtools::any_agents() {
-                    if update::disarming() {
-                        update::when_disarmed(native::reply_terminate);
-                        return true;
-                    }
-                    return false;
-                }
-                // Left running, the agents' browser would take the user's
-                // Dock click and links (ADR 0022). Off the main thread: it
-                // may take seconds to quit.
-                std::thread::spawn(|| {
-                    crate::mac::recording::stop_all();
-                    crate::mac::devtools::end_agents(true);
-                    native::main_runloop(|| {
-                        update::when_disarmed(native::reply_terminate);
-                    });
-                });
+            if update::relaunches() {
+                keep_displays(core.clone(), app.clone());
                 return true;
             }
-            let main = main_screen_name();
-            std::thread::spawn(move || {
-                crate::mac::recording::stop_all();
-                dismissal::execute(&plans, main.as_deref());
-                crate::mac::devtools::end_agents(true);
-                native::main_runloop(|| {
-                    update::when_disarmed(native::reply_terminate);
-                });
+            dismiss_displays(&core, &app)
+        });
+        native::intercept_terminate(mtm, move || {
+            // An update may call the quit off, and nothing can once `tidy`
+            // has begun.
+            let tidy_later = tidy.clone();
+            let waits = update::begin_quit(move |goes| {
+                if !goes || !tidy_later() {
+                    native::reply_terminate(goes);
+                }
             });
-            true
+            waits || tidy()
         });
     }
     {
@@ -391,8 +440,8 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             crate::mac::recording::stop_all();
             // A Stop just before the quit is what the next launch reads.
             crate::autonomy::drain_saves();
-            // Display identities and serials queued to save.
-            if !crate::state::store().settle(Duration::from_secs(1)) {
+            // Display identities, serials and the ledger queued to save.
+            if !crate::state::store().settle(QUIT_SAVES) {
                 tracing::warn!("state: queued saves still waiting at quit");
             }
             let plans: Vec<Item> = core
@@ -407,13 +456,18 @@ fn install_quit_handlers(core: &Entity<Core>, mtm: MainThreadMarker, cx: &mut Ap
             if !TIDIED.with(Cell::get) {
                 crate::mac::devtools::end_agents(true);
             }
-            crate::mac::claims::delete();
+            if !crate::mac::display::finish_releases(QUIT_RELEASES) {
+                tracing::warn!("displays: a release still runs at quit");
+            }
+            crate::mac::claims::close(QUIT_CLAIMS);
             crate::web::delete_state();
             crate::crash::clean_quit();
             // Every display goes with the process: the log says so, as
             // each is a display change all apps handle.
-            for id in core.read(cx).virtual_ids() {
-                crate::lifecycle::critical_note("released", id, "quit");
+            if !crate::mac::display::holder::keeps() {
+                for id in core.read(cx).virtual_ids() {
+                    crate::lifecycle::critical_note("released", id, "quit");
+                }
             }
             crate::lifecycle::critical_line(&format!("app quit pid={}", std::process::id()));
             let _ = crate::lifecycle::flush();
@@ -451,7 +505,7 @@ impl Shell {
             card_phone: None,
             reply_draft: None,
             card_input: false,
-            card_frame: None,
+            card_placement: None,
             bar: None,
             bar_shown: false,
             reminded: HashMap::new(),
@@ -466,6 +520,7 @@ impl Shell {
             launch_here: None,
             viewer_settled_at: Instant::now(),
             ended: HashSet::new(),
+            review_lifetimes: HashMap::new(),
             viewer_open: false,
             viewer_generation: 0,
             resting: None,
@@ -485,10 +540,12 @@ impl Shell {
             space_gather_again: false,
             space_epoch: std::sync::Arc::new(std::sync::atomic::AtomicU64::new(0)),
             asking_count: 0,
-            permissions: permissions::status(),
+            permissions: permissions::last(),
             notifications: notify::Auth::Unknown,
             real_saved: None,
             loan_running: false,
+            loan_lock_id: None,
+            grant_emergency_seq: None,
             quiet_check: false,
             mode_opening: false,
             mode_opened: false,
@@ -509,7 +566,7 @@ impl Shell {
             displays: None,
             dock_opens: super::DockOpens::default(),
             park_seen: Default::default(),
-            app_notes_seen: crate::app_notes::revision(),
+            app_notes_seen: crate::state::store().app_notes_revision(),
             agent_ready: Vec::new(),
             tools_last: native::tools_last_loaded(),
             report_card: None,
@@ -536,7 +593,6 @@ impl Shell {
             perm_wait: PermissionWait::default(),
             previews: Previews::default(),
             permissions_seen: crate::state::store().get().unwrap_or_default(),
-            restart: false,
             debug_menu_at: None,
             debug_phone: None,
             setup_shown_for: None,
@@ -550,7 +606,6 @@ impl Shell {
             prompt_copied: false,
             prompt_shown: false,
             tools_never: native::tools_last_loaded().is_none(),
-            rechecking: false,
             registered: Vec::new(),
             location: crate::mac::relocate::location(),
             moving: setup::MoveStep::Idle,
@@ -562,6 +617,6 @@ impl Shell {
     pub(super) fn quit(&mut self, cx: &mut Context<Self>) {
         self.hide_peek(cx);
         self.peek.stop();
-        cx.quit();
+        native::quit();
     }
 }

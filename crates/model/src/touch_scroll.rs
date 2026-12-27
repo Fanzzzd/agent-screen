@@ -124,11 +124,6 @@ impl TouchScroll {
         self.active.is_some()
     }
 
-    /// Whether a real pointer press is currently active (suppressing wheel input).
-    pub fn is_pointer_active(&self) -> bool {
-        self.pointer_active
-    }
-
     /// Notify whether a direct pointer press is currently active.
     ///
     /// Entering pointer-active state immediately lifts any active scroll finger so
@@ -396,7 +391,6 @@ mod tests {
         assert!(ts.is_active());
         all.extend(ts.on_pointer_active(true));
         assert!(!ts.is_active());
-        assert!(ts.is_pointer_active());
 
         // Wheel events while pointer is held are completely ignored.
         assert!(

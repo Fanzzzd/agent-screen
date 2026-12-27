@@ -1,15 +1,11 @@
 use super::glow::forget_glow_screens;
-use super::{Native, forget_menu_bars, keep, send};
+use super::{Native, forget_menu_bars, keep, observe, send};
 use block2::RcBlock;
 use objc2::MainThreadMarker;
-use objc2::rc::Retained;
-use objc2::runtime::AnyObject;
 use objc2_app_kit::{NSEvent, NSEventMask, NSEventType, NSRunningApplication, NSWindow};
 use objc2_foundation::{NSPoint, NSRect, NSString};
 use std::cell::{Cell, RefCell};
 use std::ptr::NonNull;
-
-// MARK: Mouse monitors
 
 fn report_user_mouse(kind: NSEventType) -> Option<NSPoint> {
     use NSEventType as T;
@@ -192,7 +188,6 @@ pub(crate) fn forget_screens() {
     SCREENS_CACHE.with(|c| *c.borrow_mut() = None);
 }
 
-/// Every screen: display id, frame and visible frame, Cocoa coordinates.
 pub(super) fn screen_number(screen: &objc2_app_kit::NSScreen) -> Option<u32> {
     let number = screen
         .deviceDescription()
@@ -205,6 +200,7 @@ pub(super) fn screen_number(screen: &objc2_app_kit::NSScreen) -> Option<u32> {
     )
 }
 
+/// Every screen: display id, frame and visible frame, Cocoa coordinates.
 pub(crate) fn screens() -> Vec<(u32, NSRect, NSRect)> {
     let Some(mtm) = MainThreadMarker::new() else {
         return Vec::new();
@@ -241,18 +237,15 @@ pub(crate) fn watch_screens() {
         crate::mac::app::forget_screen_names();
         send(Native::ScreensChanged);
     });
-    // SAFETY: the handler `block` has the `void (^)(NSNotification *)` shape this API expects, the
-    // center retains it, and the observer it returns is kept alive by `keep`.
-    let observer = unsafe {
-        center.addObserverForName_object_queue_usingBlock(
-            Some(objc2_app_kit::NSApplicationDidChangeScreenParametersNotification),
-            None,
+    // SAFETY: `block` captures nothing, so it may run on the main thread.
+    unsafe {
+        observe(
+            &center,
+            objc2_app_kit::NSApplicationDidChangeScreenParametersNotification,
             Some(&objc2_foundation::NSOperationQueue::mainQueue()),
             &block,
-        )
+        );
     };
-    let observer: Retained<AnyObject> = observer.into();
-    keep(observer);
     // Unlocking and waking the screens can leave streams showing another
     // display with no screen parameter change after it: look again then.
     let again = RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| {
@@ -262,46 +255,37 @@ pub(crate) fn watch_screens() {
         send(Native::ScreensChanged);
     });
     let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
-    // SAFETY: the handler `block` has the `void (^)(NSNotification *)` shape this API expects, the
-    // center retains it, and the observer it returns is kept alive by `keep`.
-    let observer = unsafe {
-        workspace.addObserverForName_object_queue_usingBlock(
-            Some(objc2_app_kit::NSWorkspaceScreensDidWakeNotification),
-            None,
+    // SAFETY: `again` captures nothing, so it may run on the main thread.
+    unsafe {
+        observe(
+            &workspace,
+            objc2_app_kit::NSWorkspaceScreensDidWakeNotification,
             Some(&objc2_foundation::NSOperationQueue::mainQueue()),
             &again,
-        )
+        );
     };
-    let observer: Retained<AnyObject> = observer.into();
-    keep(observer);
     let space =
         RcBlock::new(|_: NonNull<objc2_foundation::NSNotification>| send(Native::SpaceChanged));
-    // SAFETY: the handler `block` has the `void (^)(NSNotification *)` shape this API expects, the
-    // center retains it, and the observer it returns is kept alive by `keep`.
-    let observer = unsafe {
-        workspace.addObserverForName_object_queue_usingBlock(
-            Some(objc2_app_kit::NSWorkspaceActiveSpaceDidChangeNotification),
-            None,
+    // SAFETY: `space` captures nothing, so it may run on the main thread.
+    unsafe {
+        observe(
+            &workspace,
+            objc2_app_kit::NSWorkspaceActiveSpaceDidChangeNotification,
             Some(&objc2_foundation::NSOperationQueue::mainQueue()),
             &space,
-        )
+        );
     };
-    let observer: Retained<AnyObject> = observer.into();
-    keep(observer);
     let distributed = objc2_foundation::NSDistributedNotificationCenter::defaultCenter();
     let unlocked = NSString::from_str("com.apple.screenIsUnlocked");
-    // SAFETY: the handler `block` has the `void (^)(NSNotification *)` shape this API expects, the
-    // center retains it, and the observer it returns is kept alive by `keep`.
-    let observer = unsafe {
-        distributed.addObserverForName_object_queue_usingBlock(
-            Some(&unlocked),
-            None,
+    // SAFETY: `again` captures nothing, so it may run on the main thread.
+    unsafe {
+        observe(
+            &distributed,
+            &unlocked,
             Some(&objc2_foundation::NSOperationQueue::mainQueue()),
             &again,
-        )
+        );
     };
-    let observer: Retained<AnyObject> = observer.into();
-    keep(observer);
 }
 
 static REOPEN_PID_ACTIVATED: std::sync::OnceLock<fn(i32)> = std::sync::OnceLock::new();
@@ -346,16 +330,13 @@ pub(crate) fn watch_activations() {
             });
         }
     });
-    // SAFETY: the handler `block` has the `void (^)(NSNotification *)` shape this API expects, the
-    // center retains it, and the observer it returns is kept alive by `keep`.
-    let observer = unsafe {
-        center.addObserverForName_object_queue_usingBlock(
-            Some(objc2_app_kit::NSWorkspaceDidActivateApplicationNotification),
-            None,
+    // SAFETY: `block` captures nothing, so it may run on any thread.
+    unsafe {
+        observe(
+            &center,
+            objc2_app_kit::NSWorkspaceDidActivateApplicationNotification,
             None,
             &block,
-        )
+        );
     };
-    let observer: Retained<AnyObject> = observer.into();
-    keep(observer);
 }

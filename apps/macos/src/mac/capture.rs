@@ -64,9 +64,15 @@ impl Latest {
                 ..
             }
         ) {
-            self.user_stopped.store(true, Ordering::Release);
-            self.clear();
+            self.stop();
         }
+    }
+
+    /// Reject queued starts and late frames. Returns true only on the first stop.
+    pub(crate) fn stop(&self) -> bool {
+        let first = !self.user_stopped.swap(true, Ordering::AcqRel);
+        self.clear();
+        first
     }
 
     pub(crate) fn user_stopped(&self) -> bool {

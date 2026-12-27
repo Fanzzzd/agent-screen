@@ -77,11 +77,13 @@ impl UserButtonState {
         self.update_slot(slot, timestamp, |b| b.on_delivered(bit, down));
     }
 
+    #[cfg(test)]
     pub(super) fn on_held(&self, slot: usize, down: bool) {
         let bit = Self::slot_bit(slot);
         self.update_slot(slot, None, |b| b.on_held(bit, down));
     }
 
+    #[cfg(test)]
     pub(super) fn on_replayed(&self, slot: usize, down: bool, timestamp: Option<Stamp>) {
         let bit = Self::slot_bit(slot);
         self.update_slot(slot, timestamp, |b| b.on_replayed(bit, down));
@@ -140,10 +142,18 @@ pub(crate) fn button_down_except(except: Option<u8>) -> bool {
     })
 }
 
-/// Test helper: note one delivered mouse button transition by event type alone.
-#[cfg(test)]
-pub(crate) fn user_buttons(kind: CGEventType) {
-    user_buttons_at(kind, default_button_number(kind), None);
+pub(crate) fn delivered_button_down() -> bool {
+    buttons().delivered != 0
+}
+
+pub(crate) fn delivered_buttons_mask() -> u32 {
+    let mut mask = 0u32;
+    for (idx, slot) in USER_DOWN.slots.iter().enumerate() {
+        if slot.load(Ordering::SeqCst) & UserButtonState::DELIVERED != 0 {
+            mask |= 1u32 << idx;
+        }
+    }
+    mask
 }
 
 /// Note the button transition carried by a real or held `CGEvent`, preserving
@@ -193,29 +203,6 @@ pub(crate) fn button_slot_change(kind: CGEventType, button_number: i64) -> Optio
         ),
         _ => return None,
     })
-}
-
-/// Note a button change the armed hold swallowed: macOS has not seen it, so
-/// a loan still releases its own button. Lock-free so callers invoke it inside
-/// `armed_hold`'s `STATE` critical section alongside `held.push`.
-pub(crate) fn held_user_buttons(event: &CGEvent) {
-    if let Some((down, slot)) = event_button_slot(event) {
-        USER_DOWN.on_held(slot, down);
-    }
-}
-
-/// Does macOS still need this specific button's release?
-pub(crate) fn owes_release(event: &CGEvent) -> bool {
-    event_button_slot(event).is_some_and(|(down, slot)| {
-        !down && USER_DOWN.slots[slot].load(Ordering::SeqCst) & UserButtonState::DELIVERED != 0
-    })
-}
-
-/// The armed hold posted a held button change to macOS.
-pub(crate) fn replayed_user_buttons(event: &CGEvent, timestamp: Option<Stamp>) {
-    if let Some((down, slot)) = event_button_slot(event) {
-        USER_DOWN.on_replayed(slot, down, timestamp);
-    }
 }
 
 /// The armed hold is over: presses it never replayed are gone.

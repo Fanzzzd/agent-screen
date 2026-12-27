@@ -4,20 +4,22 @@
 use super::Displays;
 use super::arrange::{Grab, Grip, STRIP_GRAB};
 use super::text::tile_name;
+use crate::i18n::t;
 use crate::mac::uc::Snapshot;
 use crate::num::to_f32;
-use crate::ui::kit::elevation;
+use crate::ui::kit::{Keyboard, elevation};
 use crate::ui::theme::Theme;
 use agent_screen_model::arrangement::Side;
 use agent_screen_model::model::{DisplayId, Rect};
 use agent_screen_model::uc::Diagnosis;
 use gpui::prelude::FluentBuilder;
 use gpui::{
-    AnyElement, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton, ParentElement,
-    Styled, canvas, div, px,
+    AnyElement, Context, CursorStyle, InteractiveElement, IntoElement, MouseButton, ObjectFit,
+    ParentElement, Role, StatefulInteractiveElement, Styled, StyledImage, canvas, div, img, px,
+    svg,
 };
 
-pub(super) const CANVAS: (f32, f32) = (592., 236.);
+pub(super) const CANVAS: (f32, f32) = (592., 264.);
 /// Room around the screens on the map, inside its clipping well: a
 /// dragged tile's shadow (`elevation::CARD`) fits in it.
 pub(super) const FIT_MARGIN: f64 = 16.;
@@ -33,6 +35,102 @@ impl Displays {
         cx: &mut Context<Self>,
     ) -> impl IntoElement {
         let fit = self.fit();
+        let at = self.canvas_at.clone();
+        let dot = theme.secondary.opacity(0.18);
+        let mut children = self.target_views(fit, theme, cx);
+        self.draw_tiles(snapshot, fit, theme, cx, &mut children);
+        div()
+            .id("displays-canvas")
+            .relative()
+            .flex_none()
+            .w(px(CANVAS.0))
+            .h(px(CANVAS.1))
+            .rounded(px(12.))
+            .overflow_hidden()
+            .bg(theme.sidebar)
+            .shadow(vec![elevation::inset_ring(theme.hairline, 1.)])
+            .child(
+                canvas(
+                    move |bounds, _, _| at.set(Some(bounds)),
+                    move |bounds, (), window, _| {
+                        for x in (8_u16..592).step_by(16) {
+                            for y in (8_u16..264).step_by(16) {
+                                let origin =
+                                    bounds.origin + gpui::point(px(f32::from(x)), px(f32::from(y)));
+                                window.paint_quad(
+                                    gpui::fill(
+                                        gpui::Bounds::new(origin, gpui::size(px(1.4), px(1.4))),
+                                        dot,
+                                    )
+                                    .corner_radii(px(0.7)),
+                                );
+                            }
+                        }
+                    },
+                )
+                .absolute()
+                .size_full(),
+            )
+            .children(children)
+            .child(self.parking_row(theme, cx))
+    }
+
+    fn target_views(&self, fit: Fit, theme: &Theme, cx: &mut Context<Self>) -> Vec<AnyElement> {
+        let mut children = Vec::new();
+        for (index, target) in self.targets().into_iter().enumerate() {
+            let (x, y, w, h) = fit.place(&target);
+            let entity = cx.entity().downgrade();
+            let accent = theme.accent;
+            let diameter = w.min(h).clamp(20., 26.);
+            children.push(
+                div()
+                    .id(("displays-place", index))
+                    .role(Role::Button)
+                    .aria_label(t("Place display here", "将显示器放在这里"))
+                    .absolute()
+                    .left(px(x + (w - diameter) / 2.))
+                    .top(px(y + (h - diameter) / 2.))
+                    .size(px(diameter))
+                    .rounded_full()
+                    .bg(theme.card)
+                    .border_1()
+                    .border_color(theme.card_border)
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .text_color(theme.secondary)
+                    .cursor_pointer()
+                    .hover(move |s| {
+                        s.bg(accent.opacity(0.12))
+                            .text_color(accent)
+                            .border_color(accent)
+                    })
+                    .keyboard(
+                        move |cx| {
+                            entity.update(cx, |d, cx| d.place(target, cx)).ok();
+                        },
+                        theme,
+                    )
+                    .child(
+                        svg()
+                            .path("icons/plus.svg")
+                            .size(px(14.))
+                            .text_color(accent),
+                    )
+                    .into_any_element(),
+            );
+        }
+        children
+    }
+
+    fn draw_tiles(
+        &self,
+        snapshot: &Snapshot,
+        fit: Fit,
+        theme: &Theme,
+        cx: &mut Context<Self>,
+        children: &mut Vec<AnyElement>,
+    ) {
         let tiles = snapshot.inventory.ui_tiles();
         let linked: Vec<(DisplayId, Option<Side>)> = snapshot
             .diagnoses
@@ -48,11 +146,27 @@ impl Displays {
             .drag()
             .filter(|_| self.grab.is_some_and(|g| g.moved));
         let main = self.draft.main();
-        let at = self.canvas_at.clone();
-        let mut children: Vec<AnyElement> = Vec::new();
-        // Where the dragged screen was when the drag began.
         if let Some(drag) = drag {
-            children.push(drag_origin(fit.place(&drag.from), theme));
+            children.push(drag_origin(
+                self.motion.projected(fit.place(&drag.from)),
+                theme,
+            ));
+            if let Some(rect) = self.draft.rect(drag.id) {
+                let (x, y, w, h) = self.motion.projected(fit.place(&rect));
+                children.push(
+                    div()
+                        .absolute()
+                        .left(px(x))
+                        .top(px(y))
+                        .w(px(w))
+                        .h(px(h))
+                        .rounded(px(8.))
+                        .border_2()
+                        .border_color(theme.accent)
+                        .bg(theme.accent.opacity(0.18))
+                        .into_any_element(),
+                );
+            }
         }
         // The dragged screen draws last, over the others.
         let mut order: Vec<&agent_screen_model::inventory::Tile> = tiles.iter().collect();
@@ -63,14 +177,16 @@ impl Displays {
             let edge = linked.iter().find(|(d, _)| *d == id).map(|(_, s)| *s);
             let movable = arranging && tile.active && self.draft.rect(id).is_some();
             let look = TileLook::User {
+                picture: self.pictures.get(&id).cloned(),
                 linked: edge.is_some(),
                 selected: movable && self.selected == Some(id),
                 dragging: drag.is_some_and(|d| d.id == id),
             };
             let menu_bar_away = matches!(self.grab.map(|g| g.grip), Some(Grip::MenuBar { .. }))
                 && self.grab.is_some_and(|g| g.moved);
+            let frame = self.motion.frame(id).unwrap_or_else(|| fit.place(&rect));
             let view = tile_view(
-                fit.place(&rect),
+                frame,
                 tile_name(&snapshot.inventory, id),
                 Some(size_text(&rect)),
                 id == main && !menu_bar_away,
@@ -78,11 +194,9 @@ impl Displays {
                 edge.flatten(),
                 theme,
             );
-            let view = div()
-                .id(gpui::ElementId::Name(format!("displays-tile-{id}").into()))
-                .child(view);
+            let view = view.id(gpui::ElementId::Name(format!("displays-tile-{id}").into()));
             let view = if movable {
-                let (_, ty, _, _) = fit.place(&rect);
+                let (_, ty, _, _) = frame;
                 view.cursor(CursorStyle::OpenHand).on_mouse_down(
                     MouseButton::Left,
                     cx.listener(move |this, e: &gpui::MouseDownEvent, _, cx| {
@@ -120,21 +234,6 @@ impl Displays {
                 .clamp(40., 160.);
             children.push(menu_bar_ghost((x, y), width, theme));
         }
-        div()
-            .id("displays-canvas")
-            .relative()
-            .flex_none()
-            .w(px(CANVAS.0))
-            .h(px(CANVAS.1))
-            .rounded(px(12.))
-            .overflow_hidden()
-            .bg(theme.control.opacity(0.5))
-            .child(
-                canvas(move |bounds, _, _| at.set(Some(bounds)), |_, (), _, _| {})
-                    .absolute()
-                    .size_full(),
-            )
-            .children(children)
     }
 }
 
@@ -173,9 +272,9 @@ fn size_text(r: &Rect) -> String {
     )
 }
 
-#[derive(Clone, Copy)]
 pub(super) enum TileLook {
     User {
+        picture: Option<std::sync::Arc<gpui::Image>>,
         linked: bool,
         selected: bool,
         dragging: bool,
@@ -193,73 +292,135 @@ pub(super) fn tile_view(
     look: TileLook,
     edge: Option<Side>,
     theme: &Theme,
-) -> impl IntoElement {
+) -> gpui::Div {
     let (x, y, w, h) = at;
-    let (bg, border, width) = match look {
-        TileLook::User { dragging: true, .. } => (theme.accent.opacity(0.22), theme.accent, 2.),
-        TileLook::User { selected: true, .. } => (theme.accent.opacity(0.1), theme.accent, 2.),
-        TileLook::User { linked: true, .. } => (theme.accent.opacity(0.14), theme.accent, 2.),
-        TileLook::User { .. } => (theme.card, theme.card_border, 1.),
-        TileLook::Hidden => (gpui::transparent_black(), theme.secondary.opacity(0.45), 1.),
-    };
-    let user = matches!(look, TileLook::User { .. });
-    let lifted = matches!(look, TileLook::User { dragging: true, .. });
-    div()
+    let frame = div()
         .absolute()
         .left(px(x))
         .top(px(y))
         .w(px(w))
         .h(px(h))
-        .rounded(px(6.))
-        .bg(bg)
-        .border(px(width))
-        .border_color(border)
+        .rounded(px(8.))
+        .overflow_hidden();
+    let TileLook::User {
+        picture,
+        linked,
+        selected,
+        dragging,
+    } = look
+    else {
+        return frame.border_1().border_color(theme.secondary.opacity(0.45));
+    };
+    let mut shadow = if dragging {
+        elevation::card()
+    } else {
+        elevation::raised()
+    };
+    if selected || dragging {
+        shadow.push(elevation::focus_ring(theme.accent));
+    }
+    let bezel = gpui::black().opacity(0.85);
+    let radius = px(6.);
+    let has_picture = picture.is_some();
+    let panel = div()
+        .size_full()
+        .relative()
+        .rounded(radius)
         .overflow_hidden()
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .when(lifted, |d| d.shadow(elevation::card()))
-        .when(main && user, |d| {
+        .bg(theme.menu_strip)
+        .when_some(picture, |d, image| {
+            d.child(
+                img(image)
+                    .absolute()
+                    .size_full()
+                    .rounded(radius)
+                    .object_fit(ObjectFit::Fill),
+            )
+            .child(
+                div()
+                    .absolute()
+                    .size_full()
+                    .rounded(radius)
+                    .bg(gpui::linear_gradient(
+                        180.,
+                        gpui::linear_color_stop(gpui::black().opacity(0.), 0.25),
+                        gpui::linear_color_stop(gpui::black().opacity(0.75), 1.),
+                    )),
+            )
+        })
+        .when(main, |d| {
             d.child(
                 div()
                     .absolute()
                     .top_0()
                     .left_0()
                     .right_0()
-                    .h(px((h * 0.06).clamp(3., 8.)))
-                    // Seen on a plain tile and on a tinted, selected one.
-                    .bg(theme.secondary.opacity(0.55)),
+                    .rounded_t(radius)
+                    .h(px((h * 0.06).clamp(4., 8.)))
+                    .bg(gpui::white().opacity(0.89)),
             )
         })
         .when_some(edge, |d, side| {
             let bar = div()
                 .absolute()
-                .top(px(h * 0.2))
-                .h(px(h * 0.6))
-                .w(px(4.))
+                .top(px(h * 0.32))
+                .h(px(h * 0.36))
+                .w(px(3.))
                 .rounded_full()
-                .bg(theme.accent);
+                .bg(theme.green);
             d.child(match side {
                 Side::Left => bar.left(px(2.)),
                 Side::Right => bar.right(px(2.)),
             })
         })
-        .when(!label.is_empty(), |d| {
+        .child(screen_label(w, h, label, size, has_picture, theme));
+    frame
+        .p(px(2.))
+        .bg(bezel)
+        .shadow(shadow)
+        .when(linked && edge.is_none(), |d| d.bg(theme.green))
+        .child(panel)
+}
+
+fn screen_label(
+    w: f32,
+    h: f32,
+    label: String,
+    size: Option<String>,
+    has_picture: bool,
+    theme: &Theme,
+) -> gpui::Div {
+    div()
+        .absolute()
+        .bottom(px((h * 0.10).clamp(4., 16.)))
+        .w_full()
+        .flex()
+        .flex_col()
+        .items_center()
+        .text_color(if has_picture {
+            gpui::white()
+        } else {
+            theme.label
+        })
+        .when(w >= 38. && h >= 22., |d| {
             d.child(
                 div()
-                    .max_w(px((w - 12.).max(0.)))
+                    .max_w(px((w - 14.).max(0.)))
                     .truncate()
-                    .text_size(px(11.5))
+                    .text_size(px(if w >= 140. { 12.5 } else { 11. }))
                     .font_weight(gpui::FontWeight::SEMIBOLD)
                     .child(label),
             )
         })
-        .when_some(size, |d, size| {
+        .when_some(size.filter(|_| w >= 84. && h >= 58.), |d, size| {
             d.child(
                 div()
                     .text_size(px(10.5))
-                    .text_color(theme.secondary)
+                    .text_color(if has_picture {
+                        gpui::white().opacity(0.82)
+                    } else {
+                        theme.secondary
+                    })
                     .child(size),
             )
         })
@@ -274,6 +435,13 @@ pub(super) struct Fit {
 }
 
 impl Fit {
+    pub(super) fn for_screens(rects: &[Rect]) -> Self {
+        let top = super::parking::HEIGHT;
+        let mut fit = Self::new(rects, (CANVAS.0, CANVAS.1 - top));
+        fit.offset.1 += f64::from(top);
+        fit
+    }
+
     pub(super) fn new(rects: &[Rect], (w, h): (f32, f32)) -> Self {
         let margin = FIT_MARGIN;
         let Some(first) = rects.first() else {
@@ -297,12 +465,14 @@ impl Fit {
     }
 
     pub(super) fn place(&self, r: &Rect) -> (f32, f32, f32, f32) {
-        let gap = 1.5;
+        let (x, y) = r.mid();
+        let width = (r.width * self.scale - 6.).max(4.);
+        let height = (r.height * self.scale - 6.).max(4.);
         (
-            to_f32((r.x - self.origin.0) * self.scale + self.offset.0 + gap),
-            to_f32((r.y - self.origin.1) * self.scale + self.offset.1 + gap),
-            to_f32((r.width * self.scale - gap * 2.).max(4.)),
-            to_f32((r.height * self.scale - gap * 2.).max(4.)),
+            to_f32((x - self.origin.0) * self.scale + self.offset.0 - width / 2.),
+            to_f32((y - self.origin.1) * self.scale + self.offset.1 - height / 2.),
+            to_f32(width),
+            to_f32(height),
         )
     }
 

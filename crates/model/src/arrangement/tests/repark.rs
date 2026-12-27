@@ -119,18 +119,6 @@ fn physical_display_layout_change_reanchors_displays_and_shifts_all_windows() {
 }
 
 #[test]
-fn record_backed_ownership_wins_over_transient_viewport_overlap() {
-    // While on a virtual display, an active placement/handover record on
-    // 379 keeps ownership with 379 even if 638 transiently occupies the
-    // window's coordinates.
-    assert_eq!(resolve_display_owner(Some(638), true, Some(379)), Some(379));
-    // Unrecorded dialogs fall back to geometric display.
-    assert_eq!(resolve_display_owner(Some(638), true, None), Some(638));
-    // Once returned to the user's physical screen, virtual ownership is None.
-    assert_eq!(resolve_display_owner(None, false, Some(379)), None);
-}
-
-#[test]
 fn overlapping_reparks_serialize_and_never_shift_unrecorded_windows_twice() {
     let user_rect = Rect::new(0., 0., 4288., 1440.);
     let r1 = Rect::new(4288., -800., 1280., 800.);
@@ -188,7 +176,7 @@ fn overlapping_reparks_serialize_and_never_shift_unrecorded_windows_twice() {
     // Finish first pass: rerun was requested, so a second pass runs against
     // the updated baseline and shifts unrecorded_a zero times (stays at 5668,
     // never carried onto display 20 at 6948).
-    assert!(repark.finish(gen1));
+    assert!(repark.finish_with_failures(gen1, &[]).0);
     let (gen2, _) = repark.begin(&[10, 20]).expect("coalesced rerun starts");
     let windows2 = [
         (unrecorded_a, frame_unrec, None),
@@ -198,7 +186,7 @@ fn overlapping_reparks_serialize_and_never_shift_unrecorded_windows_twice() {
     assert!(moved2.is_empty());
     assert!(shifts2.is_empty());
     assert_eq!(frame_unrec.x, 5668.0);
-    assert!(!repark.finish(gen2));
+    assert!(!repark.finish_with_failures(gen2, &[]).0);
 }
 
 /// A display that goes leaves no baseline and no failed shift behind,

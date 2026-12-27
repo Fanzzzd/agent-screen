@@ -66,15 +66,7 @@ impl Shell {
             phone::enqueue_viewer_scroll(info, input, move |res| {
                 tx.send(res).ok();
             });
-            cx.spawn(async move |this, cx| {
-                if let Ok(Err(why)) = rx.await {
-                    this.update(cx, |shell, cx| {
-                        shell.phone_refused(&id, "pointer input", &why, cx);
-                    })
-                    .ok();
-                }
-            })
-            .detach();
+            Self::report_refusal(id, "pointer input", rx, cx);
             return;
         }
         if let phone::DirectInput::PointerDrag { x, y } = input {
@@ -82,15 +74,7 @@ impl Shell {
             phone::enqueue_viewer_drag(info, x, y, move |res| {
                 tx.send(res).ok();
             });
-            cx.spawn(async move |this, cx| {
-                if let Ok(Err(why)) = rx.await {
-                    this.update(cx, |shell, cx| {
-                        shell.phone_refused(&id, "pointer input", &why, cx);
-                    })
-                    .ok();
-                }
-            })
-            .detach();
+            Self::report_refusal(id, "pointer input", rx, cx);
             return;
         }
         Self::phone_viewer_job(id, "pointer input", cx, move || {
@@ -110,6 +94,15 @@ impl Shell {
         phone::enqueue_viewer_job(&id, move || {
             tx.send(job()).ok();
         });
+        Self::report_refusal(id, what, rx, cx);
+    }
+
+    fn report_refusal(
+        id: PhoneId,
+        what: &'static str,
+        rx: futures::channel::oneshot::Receiver<Result<(), String>>,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             if let Ok(Err(why)) = rx.await {
                 this.update(cx, |shell, cx| shell.phone_refused(&id, what, &why, cx))
@@ -239,13 +232,7 @@ impl Shell {
             phone::enqueue_viewer_type(info, text, move |res| {
                 tx.send(res).ok();
             });
-            cx.spawn(async move |this, cx| {
-                if let Ok(Err(why)) = rx.await {
-                    this.update(cx, |shell, cx| shell.phone_refused(&id, what, &why, cx))
-                        .ok();
-                }
-            })
-            .detach();
+            Self::report_refusal(id, what, rx, cx);
             return;
         }
         Self::phone_viewer_job(id, what, cx, move || {

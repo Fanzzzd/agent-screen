@@ -64,6 +64,9 @@ fn handle_chrome(event: &NSEvent, mtm: MainThreadMarker) -> bool {
     let Some(window) = event.window(mtm) else {
         return false;
     };
+    if super::resize::track(&window, event) {
+        return true;
+    }
     let picture = STATE.with(|s| {
         let s = s.try_borrow().ok()?;
         if s.window != &raw const *window as usize || s.blocked {

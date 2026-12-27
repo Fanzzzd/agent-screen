@@ -21,6 +21,10 @@ _Avoid_: mobile display, mirrored window, device bay
 **Phone Route** (连接方式):
 The selected connection to a Phone Screen. An Android device can have several routes through USB, LAN, Tailscale or EraMesh. The user can link an iPhone Mirroring window to its USB phone. Switching ends the current attachment. USB control requires iOS 27 or later and uses CoreDevice. Earlier versions can use iPhone Mirroring on compatible devices. The route stays fixed until the device disconnects.
 
+**Display Holder**:
+The process of Agent Screen's that owns every virtual display. It ends with the app, except while an update restarts it: then it keeps the displays for the new version.
+_Avoid_: display server, daemon, helper
+
 **Spare**:
 An Agent Display that closed while empty and stays connected, out of sight, for the next display of its size to reuse.
 _Avoid_: pooled display, idle display
@@ -42,7 +46,7 @@ How the user tells Agent Displays apart: the client's name plus the agent's task
 _Avoid_: display name, title
 
 **Displays Window** (显示器窗口):
-The window that draws the user's screens to scale, lets them arrange them and holds the Park Side selector.
+The window where the user arranges their screens to scale, loads the last layout they applied for those screens and chooses a Park Side. A marker represents the Park Side. Individual Agent Displays stay off the map.
 _Avoid_: display settings, arrangement panel
 
 **Park Side** (停放侧):
@@ -128,7 +132,7 @@ The card where an agent's bug report waits for the user's review: Open on GitHub
 _Avoid_: report dialog, consent popup
 
 **Update Card**:
-The card naming a downloaded update, once per version, with Restart to Update and Later.
+The card for an update of Agent Screen. It names a downloaded update once per version, with Restart to Update and Later. After Check for Updates… it shows each step, from the check to the restart, until the user closes it.
 _Avoid_: update dialog, update banner
 
 **Crash Card**:
@@ -142,8 +146,12 @@ Moving an app window onto or off an Agent Display, by the Agent Session or the u
 _Avoid_: pull, move, send back
 
 **Handover** (交给):
-The user giving one of their windows to an Agent Display, or the Autonomy Mode taking it. It always returns to the user, who can also Take Back (取回) it.
+The user giving one of their windows to an Agent Display, or the Autonomy Mode taking it. It always returns to the user, who can also Take Back (取回) it. When the session stops using the display, a Hosted Panel attached to it, or one that stands alone and stops its app, returns with it.
 _Avoid_: share, assign. Its buttons are Give (交给) in the Viewer, Give a Window (交给它一个窗口) on the Help Card and Hand Over (交给它) on a Window Request card.
+
+**Hosted Panel** (打开或存储面板):
+An Open or Save panel that another process draws at the frame of an empty window of the app that shows it. Accessibility can't move it, and the app takes no input until it closes. A sheet belongs to the window it is attached to and stays for review with one that does. When macOS doesn't show which window that is, it stays with any that may be it. If its app returns from an ended display and it can't, or macOS doesn't show that it did, the Viewer opens on the Review Display it is on, unless a Viewer is open.
+_Avoid_: remote window, sheet (only some are), file dialog
 
 **Window Request**:
 An Agent Session asking the user for one of their windows: Hand Over or Keep. A window another live session holds moves by Window Turn instead.
@@ -172,6 +180,10 @@ _Avoid_: cleanup flag, keep/delete mark
 **Kept Window** (留下的窗口):
 A user window the user took back or answered Keep for. No Autonomy Mode takes it unless No restrictions is on. Window Recovery still asks first, even when No restrictions is on.
 _Avoid_: excluded window, pinned, locked
+
+**Element Number**:
+The number `get_window_state` gives an element, never used again for another in the same window. It is stale once the element, its window's title or later input says the element may show another view, as when a chat app reuses one text field for every conversation. An agent acts only on what it saw, so a stale number is refused.
+_Avoid_: element id, index
 
 **App Note** (应用笔记):
 What agents learned about operating one Mac app, per bundle id: Built-in (内置) or Learned (已学习). Never messages, personal data or credentials.

@@ -5,10 +5,24 @@
 //! parent of every app `LaunchServices` starts, with exactly the arguments
 //! asked for.
 
-use crate::host::{Path, PathBuf};
 #[cfg(not(test))]
 use crate::prelude::*;
+use percent_encoding::{AsciiSet, percent_decode_str, utf8_percent_encode};
 
+pub mod coordinator;
+mod lookup;
+pub use coordinator::{
+    BeginError, FailureKind, KEEP as LAUNCH_HISTORY_KEEP, LateWindowProbe, LateWindowRejection,
+    LateWindowRevocation, LateWindowVerdict, LaunchApp, LaunchCoordinator, LaunchId, LaunchMode,
+    LaunchOutcome, LaunchOutcomeKind, LaunchPhase, LaunchRequest, LaunchSpec,
+    LaunchTransitionError, LaunchedKind, PendingReason, ProcessIdentity, TimeoutStage,
+    UnsupportedReason, UserIntervention, normalize_slot_key, resolve_polled_launch,
+};
+pub use lookup::{AppCandidate, AppLookup, AppLookupError, InstalledBundle, resolve_app};
+
+#[cfg(test)]
+use crate::host::Path;
+use crate::host::PathBuf;
 use crate::model::{Rect, WindowTarget};
 
 #[derive(Clone, Copy, Debug)]
@@ -427,80 +441,11 @@ pub fn browser_window_switches(display: Rect) -> Vec<String> {
     ]
 }
 
-/// What `launch_app` asks macOS while it finds the app an agent named.
-pub trait AppLookup {
-    fn by_bundle_id(&self, id: &str) -> Option<PathBuf>;
-    /// The app bundle at `path`, spelled as on disk: the file system
-    /// ignores case, and "finder" should name Finder.app.
-    fn bundle_at(&self, path: &Path) -> Option<PathBuf>;
-    fn by_name(&self, name: &str) -> Option<PathBuf>;
-}
-
-/// The folders searched for `<name>.app` before `LaunchServices` is asked by
-/// name, in order. `LaunchServices` reports some apps at a path other than the
-/// one the user knows, as Safari in its cryptex, so the familiar folders
-/// come first.
-pub fn app_folders(home: &str) -> Vec<PathBuf> {
-    let system = [
-        "/System/Applications",
-        "/System/Applications/Utilities",
-        "/System/Library/CoreServices",
-        "/System/Library/CoreServices/Applications",
-    ];
-    ["/Applications", "/Applications/Utilities"]
-        .iter()
-        .map(PathBuf::from)
-        .chain([Path::new(home).join("Applications")])
-        .chain(system.iter().map(PathBuf::from))
-        .collect()
-}
-
-/// The app bundle `launch_app` opens for `app`: an .app path (absolute or
-/// from `~/`), a bundle id, or a name, with or without `.app`, found in
-/// [`app_folders`] or by `LaunchServices`. Finder lives in
-/// /System/Library/CoreServices, which the folders used to leave out
-/// (#168).
-pub fn find_app(app: &str, home: &str, lookup: &impl AppLookup) -> Option<PathBuf> {
-    let app = app.trim();
-    if app.is_empty() {
-        return None;
-    }
-    let by_path = match app.strip_prefix("~/") {
-        Some(rest) => Some(Path::new(home).join(rest)),
-        None => app.starts_with('/').then(|| PathBuf::from(app)),
-    };
-    if let Some(path) = by_path {
-        return lookup.bundle_at(&path);
-    }
-    if let Some(path) = lookup.by_bundle_id(app) {
-        return Some(path);
-    }
-    let name = app.strip_suffix(".app").unwrap_or(app);
-    // A name with a slash isn't a name; Path::join would read it as a path.
-    if name.is_empty() || name.contains('/') {
-        return None;
-    }
-    let bundle = format!("{name}.app");
-    app_folders(home)
-        .into_iter()
-        .find_map(|folder| lookup.bundle_at(&folder.join(&bundle)))
-        .or_else(|| lookup.by_name(name))
-}
-
 /// A file URL for an absolute path, as a browser takes it in its address
 /// field: everything but unreserved characters and `/` percent-encoded.
 pub fn file_url(path: &str) -> String {
-    use core::fmt::Write as _;
-
-    let mut url = String::from("file://");
-    for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            url.push(byte as char);
-        } else {
-            write!(url, "%{byte:02X}").expect("a String takes any write");
-        }
-    }
-    url
+    const PATH: &AsciiSet = &crate::report::UNRESERVED.remove(b'/');
+    format!("file://{}", utf8_percent_encode(path, PATH))
 }
 
 /// The path of a file URL, with its percent escapes decoded.
@@ -508,23 +453,7 @@ pub fn file_url_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
     let rest = rest.split(['?', '#']).next().unwrap_or(rest);
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    let bytes = rest.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(byte) = rest
-                .get(i + 1..i + 3)
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    let path = String::from_utf8(out).ok()?;
+    let path = percent_decode_str(rest).decode_utf8().ok()?;
     Some(PathBuf::from(path.trim_end_matches('/')))
 }
 
@@ -649,23 +578,11 @@ pub fn same_page(asked: &str, shown: &str) -> bool {
 
 /// Whether a catch keeps a window its app couldn't describe as it showed,
 /// as a busy running app's (#270), for the launch to take once the app
-/// describes it, and how many windows the catch may take after. Only a
-/// launch's own catch on a running app keeps one: not kept past the
-/// launch, not returning windows to the user, not waiting for a file, and
-/// with a window still to take. A catch on an app the launch starts takes
-/// any number of windows (`left` None); its launch watches the app start
-/// instead. The window kept uses up the one, so the next window the app
-/// makes, such as the user's Command-N, stays where it opens.
-pub fn keep_undescribed(
-    kept: bool,
-    returning: bool,
-    for_document: bool,
-    left: Option<usize>,
-) -> (bool, Option<usize>) {
-    match left {
-        Some(n) if n > 0 && !kept && !returning && !for_document => (true, Some(n - 1)),
-        _ => (false, left),
-    }
+/// describes it. Only a launch's own catch does: not kept past the launch,
+/// not returning windows to the user, not waiting for a file. The window
+/// must also be one the launch asked for (`Asked::enter_undescribed`).
+pub fn keep_undescribed(kept: bool, returning: bool, for_document: bool) -> bool {
+    !kept && !returning && !for_document
 }
 
 /// A window of the app, as accessibility lists it once the app answers.
@@ -702,5 +619,7 @@ pub fn undescribed_window(known: Option<u32>, listed: &[Listed]) -> Option<u32> 
     }
 }
 
+#[cfg(test)]
+mod lookup_tests;
 #[cfg(test)]
 mod tests;

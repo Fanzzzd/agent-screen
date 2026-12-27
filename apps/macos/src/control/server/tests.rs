@@ -206,7 +206,7 @@ fn a_connection_the_host_opens_after_its_pipe_ended_serves_nothing() {
         let fake = Arc::new(Fake::default());
         let (shared, mut events) = shared(&fake, Ledger::default());
         let closed = CancellationToken::new();
-        let AppLink::InProcess(open) = in_process(shared.clone(), closed.clone()) else {
+        let AppLink::Session(open) = in_process(shared.clone(), closed.clone(), None) else {
             panic!("not in process");
         };
         closed.cancel();
@@ -216,7 +216,7 @@ fn a_connection_the_host_opens_after_its_pipe_ended_serves_nothing() {
         // then the write finds the pipe broken; either way nothing may
         // be served.
         for _ in 0..20 {
-            let (reader, mut writer) = open();
+            let (reader, mut writer) = open(None);
             match writer
                 .write_all(b"{\"id\":1,\"method\":\"listDisplays\"}\n")
                 .await
@@ -410,21 +410,22 @@ fn cancelling_closed_token_aborts_pending_responders_immediately() {
     runtime().block_on(async {
         let (client_writes, server_reads) = tokio::io::duplex(4096);
         let (server_writes, client_reads) = tokio::io::duplex(4096);
-        let (events_tx, mut events_rx) = mpsc::unbounded();
+        let fake = orphan(&[]);
+        let (shared, mut events_rx) = shared(&fake, Ledger::default());
         let closed = CancellationToken::new();
-        let serve_closed = closed.clone();
-        let task = tokio::spawn(async move {
-            serve(
-                BufReader::new(server_reads),
-                server_writes,
-                None,
-                99,
-                &events_tx,
-                Some(serve_closed),
-                || {},
-            )
-            .await;
-        });
+        let requests = Requests {
+            shared,
+            connection: 99,
+            session: true,
+        };
+        let task = tokio::spawn(serve::serve_v1(
+            BufReader::new(server_reads),
+            server_writes,
+            None,
+            requests,
+            closed.clone(),
+            None,
+        ));
         let mut client_writes = client_writes;
         client_writes
             .write_all(b"{\"id\":1,\"method\":\"waitForControl\",\"params\":{}}\n")
@@ -459,15 +460,62 @@ fn cancelling_closed_token_aborts_pending_responders_immediately() {
 }
 
 #[test]
+fn input_eof_cancels_only_its_wait_and_keeps_the_session() {
+    runtime().block_on(async {
+        let fake = Arc::new(Fake::default());
+        let (shared, mut events) = shared(&fake, Ledger::default());
+        let closed = CancellationToken::new();
+        let AppLink::Session(open) = in_process(shared, closed.clone(), None) else {
+            panic!("not in process");
+        };
+        let (_session, mut main) = open(None);
+        let (_reader, mut input) = open(Some(CancellationToken::new()));
+        input
+            .write_all(b"{\"id\":1,\"method\":\"key\"}\n")
+            .await
+            .unwrap();
+        let Some(Event::Request {
+            connection,
+            input_wait,
+            reply,
+            ..
+        }) = events.next().await
+        else {
+            panic!("missing input")
+        };
+        assert!(!input_wait.is_cancelled());
+        drop(input);
+        tokio::time::timeout(Duration::from_secs(1), input_wait.cancelled())
+            .await
+            .expect("wait detached");
+        assert!(until(|| reply.is_canceled()).await);
+        main.write_all(b"{\"id\":2,\"method\":\"listWindows\"}\n")
+            .await
+            .unwrap();
+        let Some(Event::Request {
+            connection: next,
+            input_wait,
+            ..
+        }) = events.next().await
+        else {
+            panic!("input closed the session")
+        };
+        assert_eq!(next, connection);
+        assert!(!input_wait.is_cancelled());
+        closed.cancel();
+    });
+}
+
+#[test]
 fn in_process_cancel_mid_request_exits_serve_and_writer_cleanly() {
     runtime().block_on(async {
         let fake = Arc::new(Fake::default());
         let (shared, mut events_rx) = shared(&fake, Ledger::default());
         let closed = CancellationToken::new();
-        let AppLink::InProcess(open) = in_process(shared, closed.clone()) else {
+        let AppLink::Session(open) = in_process(shared, closed.clone(), None) else {
             panic!("not in process");
         };
-        let (reader, mut writer) = open();
+        let (reader, mut writer) = open(None);
         writer
             .write_all(b"{\"id\":1,\"method\":\"waitForControl\",\"params\":{}}\n")
             .await
@@ -493,5 +541,88 @@ fn in_process_cancel_mid_request_exits_serve_and_writer_cleanly() {
             until(|| reply_tx.is_canceled()).await,
             "in_process responder task must abort on cancel"
         );
+    });
+}
+
+/// One display of session "s", which the ledger saves.
+fn one_display() -> crate::model::Displays<()> {
+    let mut displays = crate::model::Displays::default();
+    let owner = crate::model::Owner {
+        session_key: "s".into(),
+        client: "Claude Code".into(),
+        title: String::new(),
+        connection: 1,
+    };
+    displays.add(3, "Agent".into(), (1280.0, 800.0), Some(owner), ());
+    displays
+}
+
+/// The main thread keeps the ledger on every change of the model, and a
+/// request's reply waits for what an earlier call left to write.
+#[tokio::test]
+async fn a_reply_waits_for_the_ledger_and_the_main_thread_does_not() {
+    let store: &'static agent_screen_store::Store =
+        Box::leak(Box::new(agent_screen_store::Store::open_in_memory()));
+    let ledger = Ledger::persistent(store);
+    let seen = Mutex::default();
+    let displays = one_display();
+    let (go, wait) = std::sync::mpsc::channel::<()>();
+    store.later(move || {
+        wait.recv().ok();
+    });
+
+    drop(keep(&ledger, &seen, &displays));
+    let reply = tokio::spawn(keep(&ledger, &seen, &displays).wait());
+    tokio::time::sleep(Duration::from_millis(30)).await;
+    assert!(!reply.is_finished());
+
+    drop(go);
+    reply.await.unwrap();
+    let next_run = Ledger::persistent(store);
+    assert_eq!(next_run.orphans("s"), Some(vec![(3, Vec::new())]));
+}
+
+/// The displays often stay as they are after a write that failed, so the
+/// next look at them has to save them.
+#[tokio::test]
+async fn a_ledger_the_store_failed_to_write_is_saved_by_the_next_unchanged_keep() {
+    let dir = tempfile::tempdir().unwrap();
+    let store: &'static agent_screen_store::Store =
+        Box::leak(Box::new(agent_screen_store::Store::open(dir.path(), None)));
+    let ledger = Ledger::persistent(store);
+    let seen = Mutex::default();
+    let displays = one_display();
+    let db = rusqlite::Connection::open(dir.path().join("state.sqlite3")).unwrap();
+    let saved = || {
+        let session = "SELECT count(*) FROM record WHERE value LIKE '%\"session\":\"s\"%'";
+        db.query_row(session, [], |row| row.get::<_, i64>(0))
+            .unwrap()
+    };
+    db.execute_batch(
+        "CREATE TRIGGER disk_full BEFORE INSERT ON record
+         BEGIN SELECT RAISE(ABORT, 'disk full'); END;",
+    )
+    .unwrap();
+
+    // The replies go out all the same.
+    keep(&ledger, &seen, &displays).wait().await;
+    keep(&ledger, &seen, &displays).wait().await;
+    assert_eq!(saved(), 0);
+
+    db.execute_batch("DROP TRIGGER disk_full").unwrap();
+    keep(&ledger, &seen, &displays).wait().await;
+    assert_eq!(saved(), 1);
+    assert!(!ledger.save_failed());
+}
+
+#[test]
+fn a_restart_waits_for_running_requests_and_takes_no_more() {
+    let intake = Intake::default();
+    let running = intake.begin().unwrap();
+    assert!(!intake.close(Duration::from_millis(1)), "one still runs");
+    assert!(intake.begin().is_none());
+    std::thread::scope(|scope| {
+        scope.spawn(|| drop(running));
+        assert!(intake.close(Duration::from_secs(20)));
     });
 }

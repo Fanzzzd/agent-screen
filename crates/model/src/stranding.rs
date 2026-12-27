@@ -15,7 +15,7 @@ use core::time::Duration;
 /// An active display, by its hardware role: another Agent Screen
 /// instance's displays are Agent Displays too, though this one doesn't
 /// claim them.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct Screen {
     pub id: u32,
     pub serial: u32,
@@ -25,7 +25,7 @@ pub struct Screen {
 
 /// The source screen at Handover. An Agent Display can reuse both the
 /// hardware id and serial of an earlier one, so keep its lifetime too.
-#[derive(Clone, Copy, Debug, PartialEq)]
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize, serde::Deserialize)]
 pub struct HomeDisplay {
     screen: Screen,
     unheld_lifetime: Option<u64>,
@@ -127,10 +127,7 @@ pub fn unheld_home(
 /// or whose bounds didn't parse, reads as an empty rect at 0,0, which
 /// would sit on the user's main display.
 pub fn usable_frame(frame: Rect) -> Option<Rect> {
-    let finite = [frame.x, frame.y, frame.width, frame.height]
-        .iter()
-        .all(|v| v.is_finite());
-    (finite && frame.width > 0.0 && frame.height > 0.0).then_some(frame)
+    frame.has_finite_area().then_some(frame)
 }
 
 /// The windows Agent Screen still holds, whose claims a self-heal leaves
@@ -388,10 +385,29 @@ pub fn landed(frame: Option<Rect>, screens: &[Screen]) -> bool {
         .is_some_and(|frame| users_only_at(frame.mid(), screens))
 }
 
+/// Before a Handover moves, its app may have closed the window while
+/// retaining its window number and old frame. Check for a reappearance
+/// after the app answers. Never infer closure from a failed lookup.
+pub fn ordered_out_before_return(
+    spaces: impl Fn() -> i32,
+    omitted_by_app: impl FnOnce() -> bool,
+    off_screen: impl FnOnce() -> bool,
+) -> bool {
+    spaces() == 0 && omitted_by_app() && off_screen() && spaces() == 0
+}
+
 /// Give-back and the Transit sweep keep a window missing from the list
-/// unless the window server confirms that no Space holds it.
-pub fn window_gone(frame: Option<Rect>, membership: impl FnOnce() -> Option<Vec<u64>>) -> bool {
-    frame.is_none() && membership().is_some_and(|spaces| spaces.is_empty())
+/// unless the window server confirms that no Space holds it and that it has
+/// no such window (`exists`). One its app ordered out is on no Space either,
+/// and may show again.
+pub fn window_gone(
+    frame: Option<Rect>,
+    membership: impl FnOnce() -> Option<Vec<u64>>,
+    exists: impl FnOnce() -> Option<bool>,
+) -> bool {
+    frame.is_none()
+        && membership().is_some_and(|spaces| spaces.is_empty())
+        && exists() == Some(false)
 }
 
 /// After a verified landing and a move to another Space, the window list
@@ -436,27 +452,17 @@ pub fn landed_within<T: PartialOrd + Copy>(
 /// Whether `point` is on a display of the user's and on no Agent Display
 /// or closet.
 pub fn users_only_at(point: (f64, f64), screens: &[Screen]) -> bool {
-    let mut on_user = false;
-    for screen in screens.iter().filter(|s| s.bounds.contains(point)) {
-        if screen.role != DisplayRole::User {
-            return false;
-        }
-        on_user = true;
-    }
-    on_user
+    let mut at = screens.iter().filter(|s| s.bounds.contains(point));
+    at.clone().next().is_some() && at.all(|s| s.role == DisplayRole::User)
 }
 
 /// Whether `point` is on a display of the user's and on no display that
 /// isn't, where displays overlap.
 fn only_users_at(point: (f64, f64), claims: &Claims, screens: &[Screen]) -> bool {
-    let mut user = false;
-    for screen in screens.iter().filter(|s| s.bounds.contains(point)) {
-        if screen.role != DisplayRole::User || claims.has_display(screen.id) {
-            return false;
-        }
-        user = true;
-    }
-    user
+    users_only_at(point, screens)
+        && !screens
+            .iter()
+            .any(|s| s.bounds.contains(point) && claims.has_display(s.id))
 }
 
 /// Stranded claims wait `grace` within one display layout before they go,

@@ -78,9 +78,7 @@ fn fixed_point_matches_the_client() {
 }
 
 #[test]
-fn back_or_screen_on_is_two_bytes() {
-    assert_eq!(back_or_screen_on(KeyAction::Down), vec![4, 0]);
-    assert_eq!(back_or_screen_on(KeyAction::Up), vec![4, 1]);
+fn reset_video_is_one_byte() {
     assert_eq!(reset_video(), vec![17]);
 }
 

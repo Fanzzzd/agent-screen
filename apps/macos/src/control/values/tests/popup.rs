@@ -283,6 +283,24 @@ fn a_takeover_mid_title_says_what_the_popup_shows() {
 }
 
 #[test]
+fn a_front_app_or_an_unmade_key_event_says_how_many_keys_went_in() {
+    for (typed, done, why) in [
+        (Typed::Fronted(0), 0, "came to the front"),
+        (Typed::Fronted(2), 2, "came to the front"),
+        (Typed::Unbuilt(1), 1, "couldn't make the next key event"),
+    ] {
+        let mut fake = popup("Banana");
+        fake.typed = Some(typed);
+        let message = run(&mut fake, "Blueberry").unwrap_err().message;
+        assert!(message.contains(why), "{message}");
+        assert!(
+            message.contains(&format!("typed {done} of 9 keys")),
+            "{message}"
+        );
+    }
+}
+
+#[test]
 fn a_focus_move_mid_title_fails_and_says_what_it_shows() {
     let mut fake = popup("Banana");
     fake.typed = Some(Typed::Interrupted(1));

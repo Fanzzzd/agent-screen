@@ -95,6 +95,7 @@ pub(super) fn tools() -> Vec<Value> {
                 "verdict or null. offDisplay: true means the window is yours but not on the display: call place_window.",
                 "offScreen means the window is yours and open but shows nowhere: minimized, hidden (its app is hidden) or",
                 "otherSpace (on a macOS Space the display isn't showing); the note says what to do.",
+                "pendingRecovery lists hidden windows from a cold launch that still need place_window.",
                 "With strays: true it lists instead your apps' windows that opened off the display, and your windows that left it.",
                 "On a virtual Agent Display it never lists the user's windows (call place_window to ask for one); on a User Display it lists the windows on that physical screen.",
                 "On a phone, its screen is window 1, and apps lists launchable IDs on Android and iOS Simulator.",

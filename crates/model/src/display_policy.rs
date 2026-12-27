@@ -6,6 +6,7 @@
 //! leaking into scattered `if is_user_display` branches across control
 //! handlers and UI views.
 
+use crate::control_method::ControlMethod;
 use crate::model::DisplayKind;
 
 /// Lifecycle and UI capabilities derived from [`DisplayKind`].
@@ -67,166 +68,120 @@ impl DisplayKind {
     }
 }
 
-/// Every display-scoped control operation the app can receive over the
-/// control socket. Adding a new operation forces an explicit policy decision
-/// for both virtual Agent Displays and physical User Displays.
-#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
-pub enum ControlOp {
-    EndDisplay,
-    Settle,
-    RecordStart,
-    RecordStop,
-    Screenshot,
-    CursorPosition,
-    Click,
-    Drag,
-    Move,
-    Scroll,
-    Type,
-    Key,
-    HoldKey,
-    MouseDown,
-    MouseUp,
-    ListWindows,
-    WindowState,
-    ElementAction,
-    WaitForChange,
-    PlaceWindow,
-    LaunchApp,
-    SetDisposition,
-    RequestHelp,
-    WithdrawHelp,
-    AnswerHelp,
-    RequestControl,
-    WithdrawControlRequest,
-    WaitForControl,
-    WindowAccess,
-    InputQueue,
-}
-
-impl ControlOp {
-    pub const ALL: [Self; 30] = [
-        Self::EndDisplay,
-        Self::Settle,
-        Self::RecordStart,
-        Self::RecordStop,
-        Self::Screenshot,
-        Self::CursorPosition,
-        Self::Click,
-        Self::Drag,
-        Self::Move,
-        Self::Scroll,
-        Self::Type,
-        Self::Key,
-        Self::HoldKey,
-        Self::MouseDown,
-        Self::MouseUp,
-        Self::ListWindows,
-        Self::WindowState,
-        Self::ElementAction,
-        Self::WaitForChange,
-        Self::PlaceWindow,
-        Self::LaunchApp,
-        Self::SetDisposition,
-        Self::RequestHelp,
-        Self::WithdrawHelp,
-        Self::AnswerHelp,
-        Self::RequestControl,
-        Self::WithdrawControlRequest,
-        Self::WaitForControl,
-        Self::WindowAccess,
-        Self::InputQueue,
-    ];
-}
-
 /// Admission check executed at the single control-dispatch seam before any
 /// display-scoped handler runs.
-pub fn admit(kind: DisplayKind, op: ControlOp) -> Result<(), &'static str> {
+pub fn admit(kind: DisplayKind, method: ControlMethod) -> Result<(), &'static str> {
     match kind {
         DisplayKind::Virtual => Ok(()),
-        DisplayKind::User => match op {
-            ControlOp::EndDisplay
-            | ControlOp::Settle
-            | ControlOp::Screenshot
-            | ControlOp::CursorPosition
-            | ControlOp::Click
-            | ControlOp::Drag
-            | ControlOp::Move
-            | ControlOp::Scroll
-            | ControlOp::Type
-            | ControlOp::Key
-            | ControlOp::HoldKey
-            | ControlOp::ListWindows
-            | ControlOp::WindowState
-            | ControlOp::ElementAction
-            | ControlOp::WaitForChange
-            | ControlOp::RequestHelp
-            | ControlOp::WithdrawHelp
-            | ControlOp::AnswerHelp
-            | ControlOp::WaitForControl
-            | ControlOp::InputQueue => Ok(()),
-            ControlOp::MouseDown | ControlOp::MouseUp => Err(
+        DisplayKind::User => match method {
+            ControlMethod::EndDisplay
+            | ControlMethod::Settle
+            | ControlMethod::Screenshot
+            | ControlMethod::CursorPosition
+            | ControlMethod::Click
+            | ControlMethod::Drag
+            | ControlMethod::Move
+            | ControlMethod::Scroll
+            | ControlMethod::Type
+            | ControlMethod::Key
+            | ControlMethod::HoldKey
+            | ControlMethod::ListWindows
+            | ControlMethod::WindowState
+            | ControlMethod::ElementAction
+            | ControlMethod::WaitForChange
+            | ControlMethod::RequestHelp
+            | ControlMethod::WithdrawHelp
+            | ControlMethod::AnswerHelp
+            | ControlMethod::WaitForControl
+            | ControlMethod::InputQueue => Ok(()),
+            ControlMethod::MouseDown | ControlMethod::MouseUp => Err(
                 "left_mouse_down and left_mouse_up are not supported on a User Display; use left_click_drag to drag in one call",
             ),
-            ControlOp::LaunchApp => Err(
+            ControlMethod::LaunchApp => Err(
                 "launch_app is not supported on a User Display; open apps on the user's screen with `open -a` from the shell, or use create_display for an isolated Agent Display",
             ),
-            ControlOp::PlaceWindow => Err(
+            ControlMethod::PlaceWindow => Err(
                 "place_window is not supported on a User Display; use create_display for an isolated Agent Display",
             ),
-            ControlOp::SetDisposition => Err(
+            ControlMethod::SetDisposition => Err(
                 "set_disposition is not supported on a User Display; end_display detaches without closing or moving any window",
             ),
-            ControlOp::RequestControl | ControlOp::WithdrawControlRequest => Err(
+            ControlMethod::RequestControl | ControlMethod::WithdrawControlRequest => Err(
                 "request_control is not supported on a User Display; Takeover applies only to virtual Agent Displays",
             ),
-            ControlOp::WindowAccess => Err(
+            ControlMethod::WindowAccess => Err(
                 "window_access is not supported on a User Display; Handover applies only to virtual Agent Displays",
             ),
-            ControlOp::RecordStart | ControlOp::RecordStop => {
+            ControlMethod::RecordStart | ControlMethod::RecordStop => {
                 Err("record_display is not supported on a User Display")
             }
+            ControlMethod::GetDiagnostics
+            | ControlMethod::CreateDisplay
+            | ControlMethod::UseDisplay
+            | ControlMethod::CancelWaitForChange
+            | ControlMethod::CancelWaitForControl
+            | ControlMethod::ReportContext
+            | ControlMethod::FileReport
+            | ControlMethod::ResetPermissions
+            | ControlMethod::AgentReady
+            | ControlMethod::AppNotesGet
+            | ControlMethod::AppNotesSet
+            | ControlMethod::AppNotesDelete => Ok(()),
         },
-        DisplayKind::Phone => match op {
-            ControlOp::EndDisplay
-            | ControlOp::Settle
-            | ControlOp::Screenshot
-            | ControlOp::Click
-            | ControlOp::Drag
-            | ControlOp::Scroll
-            | ControlOp::Type
-            | ControlOp::Key
-            | ControlOp::ListWindows
-            | ControlOp::WindowState
-            | ControlOp::ElementAction
-            | ControlOp::LaunchApp
-            | ControlOp::RequestHelp
-            | ControlOp::WithdrawHelp
-            | ControlOp::AnswerHelp
-            | ControlOp::RequestControl
-            | ControlOp::WaitForControl => Ok(()),
-            ControlOp::Move | ControlOp::CursorPosition => {
+        DisplayKind::Phone => match method {
+            ControlMethod::EndDisplay
+            | ControlMethod::Settle
+            | ControlMethod::Screenshot
+            | ControlMethod::Click
+            | ControlMethod::Drag
+            | ControlMethod::Scroll
+            | ControlMethod::Type
+            | ControlMethod::Key
+            | ControlMethod::ListWindows
+            | ControlMethod::WindowState
+            | ControlMethod::ElementAction
+            | ControlMethod::LaunchApp
+            | ControlMethod::RequestHelp
+            | ControlMethod::WithdrawHelp
+            | ControlMethod::AnswerHelp
+            | ControlMethod::RequestControl
+            | ControlMethod::WaitForControl => Ok(()),
+            ControlMethod::Move | ControlMethod::CursorPosition => {
                 Err("a phone has no pointer; tap with left_click or swipe with left_click_drag")
             }
-            ControlOp::MouseDown | ControlOp::MouseUp => Err(
+            ControlMethod::MouseDown | ControlMethod::MouseUp => Err(
                 "left_mouse_down and left_mouse_up are not supported on a phone; swipe with left_click_drag, long-press with right_click",
             ),
-            ControlOp::HoldKey => Err("hold_key is not supported on a phone; use key"),
-            ControlOp::WaitForChange => {
+            ControlMethod::HoldKey => Err("hold_key is not supported on a phone; use key"),
+            ControlMethod::WaitForChange => {
                 Err("wait_for_change is not supported on a phone; take a screenshot with computer")
             }
-            ControlOp::PlaceWindow | ControlOp::SetDisposition | ControlOp::WindowAccess => Err(
+            ControlMethod::PlaceWindow
+            | ControlMethod::SetDisposition
+            | ControlMethod::WindowAccess => Err(
                 "a phone has no Mac windows; place_window, set_disposition and window_access apply to Agent Displays",
             ),
-            ControlOp::WithdrawControlRequest => Err(
+            ControlMethod::WithdrawControlRequest => Err(
                 "a Control Request on a phone can't be withdrawn; wait_for_control waits for the hand-back",
             ),
-            ControlOp::InputQueue => {
+            ControlMethod::InputQueue => {
                 Err("a phone takes input directly, never through the Input Queue")
             }
-            ControlOp::RecordStart | ControlOp::RecordStop => {
+            ControlMethod::RecordStart | ControlMethod::RecordStop => {
                 Err("record_display is not supported on a phone")
             }
+            ControlMethod::GetDiagnostics
+            | ControlMethod::CreateDisplay
+            | ControlMethod::UseDisplay
+            | ControlMethod::CancelWaitForChange
+            | ControlMethod::CancelWaitForControl
+            | ControlMethod::ReportContext
+            | ControlMethod::FileReport
+            | ControlMethod::ResetPermissions
+            | ControlMethod::AgentReady
+            | ControlMethod::AppNotesGet
+            | ControlMethod::AppNotesSet
+            | ControlMethod::AppNotesDelete => Ok(()),
         },
     }
 }
@@ -234,16 +189,11 @@ pub fn admit(kind: DisplayKind, op: ControlOp) -> Result<(), &'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn control_op_all_has_unique_entries() {
-        let unique: std::collections::HashSet<_> = ControlOp::ALL.into_iter().collect();
-        assert_eq!(unique.len(), ControlOp::ALL.len());
-    }
+    use strum::IntoEnumIterator as _;
 
     #[test]
     fn virtual_display_admits_every_operation() {
-        for op in ControlOp::ALL {
+        for op in ControlMethod::iter() {
             assert_eq!(admit(DisplayKind::Virtual, op), Ok(()));
         }
     }
@@ -251,22 +201,22 @@ mod tests {
     #[test]
     fn user_display_refuses_virtual_only_and_recording_operations() {
         let refused = [
-            (ControlOp::MouseDown, "left_mouse_down"),
-            (ControlOp::MouseUp, "left_mouse_up"),
-            (ControlOp::LaunchApp, "open -a"),
-            (ControlOp::PlaceWindow, "place_window"),
-            (ControlOp::SetDisposition, "set_disposition"),
-            (ControlOp::RequestControl, "request_control"),
-            (ControlOp::WithdrawControlRequest, "request_control"),
-            (ControlOp::WindowAccess, "window_access"),
-            (ControlOp::RecordStart, "record_display"),
-            (ControlOp::RecordStop, "record_display"),
+            (ControlMethod::MouseDown, "left_mouse_down"),
+            (ControlMethod::MouseUp, "left_mouse_up"),
+            (ControlMethod::LaunchApp, "open -a"),
+            (ControlMethod::PlaceWindow, "place_window"),
+            (ControlMethod::SetDisposition, "set_disposition"),
+            (ControlMethod::RequestControl, "request_control"),
+            (ControlMethod::WithdrawControlRequest, "request_control"),
+            (ControlMethod::WindowAccess, "window_access"),
+            (ControlMethod::RecordStart, "record_display"),
+            (ControlMethod::RecordStop, "record_display"),
         ];
         for (op, expected_substr) in refused {
             let err = admit(DisplayKind::User, op).expect_err("must be refused on User Display");
             assert!(err.contains(expected_substr), "{op:?}: {err}");
         }
-        for op in ControlOp::ALL {
+        for op in ControlMethod::iter() {
             let is_refused = refused.iter().any(|(r, _)| *r == op);
             assert_eq!(admit(DisplayKind::User, op).is_err(), is_refused, "{op:?}");
         }
@@ -275,29 +225,42 @@ mod tests {
     #[test]
     fn phone_admits_touch_keys_tree_apps_and_help_only() {
         let admitted = [
-            ControlOp::EndDisplay,
-            ControlOp::Settle,
-            ControlOp::Screenshot,
-            ControlOp::Click,
-            ControlOp::Drag,
-            ControlOp::Scroll,
-            ControlOp::Type,
-            ControlOp::Key,
-            ControlOp::ListWindows,
-            ControlOp::WindowState,
-            ControlOp::ElementAction,
-            ControlOp::LaunchApp,
-            ControlOp::RequestHelp,
-            ControlOp::WithdrawHelp,
-            ControlOp::AnswerHelp,
-            ControlOp::RequestControl,
-            ControlOp::WaitForControl,
+            ControlMethod::EndDisplay,
+            ControlMethod::Settle,
+            ControlMethod::Screenshot,
+            ControlMethod::Click,
+            ControlMethod::Drag,
+            ControlMethod::Scroll,
+            ControlMethod::Type,
+            ControlMethod::Key,
+            ControlMethod::ListWindows,
+            ControlMethod::WindowState,
+            ControlMethod::ElementAction,
+            ControlMethod::LaunchApp,
+            ControlMethod::RequestHelp,
+            ControlMethod::WithdrawHelp,
+            ControlMethod::AnswerHelp,
+            ControlMethod::RequestControl,
+            ControlMethod::WaitForControl,
+            // Not addressed to a display.
+            ControlMethod::GetDiagnostics,
+            ControlMethod::CreateDisplay,
+            ControlMethod::UseDisplay,
+            ControlMethod::CancelWaitForChange,
+            ControlMethod::CancelWaitForControl,
+            ControlMethod::ReportContext,
+            ControlMethod::FileReport,
+            ControlMethod::ResetPermissions,
+            ControlMethod::AgentReady,
+            ControlMethod::AppNotesGet,
+            ControlMethod::AppNotesSet,
+            ControlMethod::AppNotesDelete,
         ];
-        for op in ControlOp::ALL {
+        for op in ControlMethod::iter() {
             let result = admit(DisplayKind::Phone, op);
             assert_eq!(result.is_ok(), admitted.contains(&op), "{op:?}: {result:?}");
         }
-        let refused = admit(DisplayKind::Phone, ControlOp::MouseDown).unwrap_err();
+        let refused = admit(DisplayKind::Phone, ControlMethod::MouseDown).unwrap_err();
         assert!(refused.contains("left_click_drag"), "{refused}");
     }
 

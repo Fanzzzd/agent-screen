@@ -3,13 +3,17 @@
 
 use super::*;
 use crate::autonomy::Mode;
+use crate::menu_press::MenuStep;
 use crate::model;
 use std::sync::atomic::Ordering;
 
 mod app;
 mod approvals;
+mod elements;
 mod execution;
+mod front_runs;
 mod protected_apps;
+mod sent;
 
 mod gate {
     use super::{Gate, Mode};
@@ -53,6 +57,12 @@ use gate::{protect, set_mode};
 
 fn queue() -> InputQueue {
     InputQueue::new(gate::THREAD)
+}
+
+/// A call that joined since the last Takeover stops waiting.
+fn leave(input: &mut InputQueue, id: RequestId) {
+    let seat = input.queue.seat(id).unwrap();
+    input.detach(id, seat);
 }
 
 fn owner(connection: u64) -> model::Owner {
@@ -204,15 +214,18 @@ fn front(method: FrontMethod, params: Value, pid: i32, app: &str) -> Front {
         pid,
         app: app.into(),
         look: None,
+        element: None,
     }
 }
 
 fn menu_item(pid: i32, app: &str) -> Plan {
+    let steps = ["Go", "Previous view"]
+        .map(|title| MenuStep::new(vec![title.into()], 0).expect("a titled item"));
     Plan::MenuItem(MenuItem {
         target: WindowTarget { pid, window_id: 7 },
         area: Rect::new(0.0, 0.0, 800.0, 600.0),
         app: app.into(),
-        path: vec![(3, "Go".into()), (0, "Previous view".into())],
+        path: MenuPath::new(false, steps.into()).expect("a title and an item"),
     })
 }
 
@@ -239,6 +252,7 @@ fn click_plan(target: i32, menu: Option<i32>, ax_pid: i32, action: &str, app: &s
         region: Rect::new(0.0, 0.0, 4.0, 4.0),
         look: vec![0; 48],
         element: None,
+        named: None,
         asked_ms: 0,
         aim: None,
     })

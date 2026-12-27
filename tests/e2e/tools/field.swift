@@ -90,11 +90,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
     let env = ProcessInfo.processInfo.environment
     func testScreen(_ key: String) -> NSScreen? {
       guard let value = env[key] else { return nil }
-      guard let id = UInt32(value), CGDisplayVendorNumber(id) == 0x5353,
-            let screen = NSScreen.screens.first(where: {
-              ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
-            }) else { exit(2) }
-      return screen
+      guard let id = UInt32(value) else { exit(2) }
+      // macOS drops a display from the list for a moment as others change.
+      for _ in 0..<40 {
+        if CGDisplayVendorNumber(id) == 0x5353,
+           let screen = NSScreen.screens.first(where: {
+             ($0.deviceDescription[NSDeviceDescriptionKey("NSScreenNumber")] as? NSNumber)?.uint32Value == id
+           }) { return screen }
+        RunLoop.current.run(until: Date(timeIntervalSinceNow: 0.05))
+      }
+      exit(2)
     }
     if let screen = testScreen("FIELD_DISPLAY") {
       window.setFrameOrigin(NSPoint(x: screen.frame.minX + 80, y: screen.frame.minY + 80))
@@ -136,6 +141,25 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
     ) { [unowned self] _ in
       guard back, self.window.screen != destination() else { return }
       DispatchQueue.main.asyncAfter(deadline: .now() + 0.3) { self.window.setFrameOrigin(main()) }
+    }
+    // FIELD_BOUNCE_MS=ms: that long after each display change the window
+    // shrinks and moves to the main screen, as a browser that clamps its
+    // windows onto it does (#785).
+    if let ms = Double(env["FIELD_BOUNCE_MS"] ?? "") {
+      let bounce = { [unowned self] in
+        let area = NSScreen.screens[0].visibleFrame
+        self.window.setFrame(
+          NSRect(x: area.minX + 60, y: area.minY + 60, width: 420, height: 260), display: true)
+      }
+      NotificationCenter.default.addObserver(
+        forName: NSApplication.didChangeScreenParametersNotification, object: nil, queue: .main
+      ) { _ in
+        if ms > 0 {
+          DispatchQueue.main.asyncAfter(deadline: .now() + min(ms, 5000) / 1000, execute: bounce)
+        } else {
+          bounce()
+        }
+      }
     }
     signal(SIGUSR1, SIG_IGN)
     signal(SIGUSR2, SIG_IGN)
@@ -226,6 +250,10 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
     if away != "close" {
       signal(SIGHUP, SIG_IGN)
       hup.setEventHandler { [unowned self] in
+        if env["FIELD_HUP"] == "orderOut" {
+          self.window.orderOut(nil)
+          return
+        }
         self.window.styleMask.insert(.miniaturizable)
         self.window.miniaturize(nil)
       }
@@ -259,6 +287,16 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTextViewDelegate {
       fileItem.submenu = file
       bar.addItem(fileItem)
       NSApp.mainMenu = bar
+    }
+    // FIELD_POPUP=ms: start with a small borderless window as well, as a
+    // mail app's suggestions, and hide it after ms without closing it.
+    if let ms = Double(ProcessInfo.processInfo.environment["FIELD_POPUP"] ?? "") {
+      let popup = NSWindow(contentRect: NSRect(x: 220, y: 220, width: 380, height: 34),
+                           styleMask: [.borderless], backing: .buffered, defer: false)
+      popup.isReleasedWhenClosed = false
+      popup.title = "Field popup"
+      popup.orderFront(nil)
+      DispatchQueue.main.asyncAfter(deadline: .now() + ms / 1000) { popup.orderOut(nil) }
     }
     // FIELD_REOPEN=ms: close the window after ms and open a new one, titled
     // "Field again", as a VM viewer does when its guest reboots (#46).

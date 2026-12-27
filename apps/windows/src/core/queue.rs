@@ -14,7 +14,7 @@ use agent_screen_store::Store;
 use agent_screen_store::seal::{Sealed, Sealer};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Instant;
 
 /// Policy evaluation result for a target process.
@@ -30,7 +30,7 @@ impl TargetPolicy {
     }
 }
 
-/// Core state coordinating the Input Queue, sealed Autonomy setting, and CDP port bindings.
+/// Core state coordinating the Input Queue and the sealed Autonomy setting.
 pub(super) struct InputQueueState {
     pub(super) queue: Queue,
     pub(super) setting: Setting,
@@ -43,8 +43,6 @@ pub(super) struct InputQueueState {
     pub(super) clock_offset_ms: u64,
     pub(super) started_at: Instant,
     pub(super) next_op_seq: u64,
-    pub(super) cdp_pid_ports: HashMap<u32, u16>,
-    pub(super) cdp_hwnd_ports: HashMap<u64, u16>,
 }
 
 impl InputQueueState {
@@ -66,8 +64,6 @@ impl InputQueueState {
             clock_offset_ms: 0,
             started_at: Instant::now(),
             next_op_seq: 0,
-            cdp_pid_ports: HashMap::new(),
-            cdp_hwnd_ports: HashMap::new(),
         }
     }
 
@@ -144,14 +140,48 @@ pub(super) fn operation_base(operation: &str) -> &str {
         .map_or(operation, |(base, _)| base)
 }
 
+/// Withdraw waiting foreground input to `windows` on every display. An operation reads
+/// `pid:<pids>:<kind>:<windows>:<details>`, with `->` between two windows.
+pub(super) fn withdraw_input_to(queue_state: &Mutex<InputQueueState>, windows: &[u64]) {
+    let aims_at = |operation: &str| {
+        let targets = operation.split(':').nth(3).unwrap_or_default();
+        let mut targets = targets.split("->").filter_map(|hwnd| hwnd.parse().ok());
+        targets.any(|hwnd: u64| windows.contains(&hwnd))
+    };
+    let mut qs = queue_state.lock();
+    let now = qs.now_ms();
+    let stale: Vec<_> = qs
+        .queue
+        .waiting()
+        .filter(|r| aims_at(&r.operation))
+        .map(|r| (r.id, r.owner.clone()))
+        .collect();
+    for (id, owner) in stale {
+        qs.queue.withdraw(id, &owner, now);
+    }
+    reconcile_queue(&mut qs, now);
+}
+
+/// Unregister `display_id` from the Input Queue and cancel the active
+/// foreground loan while still holding the queue lock so a peer acquiring a
+/// permit right after cannot be interrupted by a stale trigger.
 pub(super) fn unregister_queue_display_locked(
     queue_state: &Mutex<InputQueueState>,
+    loan_cancel: &crate::win::input::LoanCancel,
     display_id: u64,
 ) {
     let mut qs = queue_state.lock();
     let now = qs.now_ms();
-    qs.queue.end_display(to_model_display_id(display_id), now);
+    let target = to_model_display_id(display_id);
+    let cancels_active_loan = qs
+        .queue
+        .active()
+        .is_some_and(|req| req.owner.display == target);
+    qs.queue.end_display(target, now);
     reconcile_queue(&mut qs, now);
+    if cancels_active_loan {
+        loan_cancel.trigger();
+    }
 }
 
 impl Drop for ActiveLoanGuard<'_> {
@@ -178,37 +208,6 @@ pub(super) fn to_model_display_id(display_id: u64) -> DisplayId {
 }
 
 impl WindowsCore {
-    /// Register a loopback CDP debugging port (`127.0.0.1:<port>`) for a specific window HWND.
-    pub fn register_cdp_window_port(&self, hwnd: u64, port: u16) -> Result<(), CoreError> {
-        if port == 0 {
-            return Err(CoreError::invalid("CDP port must be non-zero"));
-        }
-        self.queue_state.lock().cdp_hwnd_ports.insert(hwnd, port);
-        Ok(())
-    }
-
-    /// Register a loopback CDP debugging port (`127.0.0.1:<port>`) for a Chromium/Electron PID.
-    pub fn register_cdp_pid_port(&self, pid: u32, port: u16) -> Result<(), CoreError> {
-        if port == 0 {
-            return Err(CoreError::invalid("CDP port must be non-zero"));
-        }
-        self.queue_state.lock().cdp_pid_ports.insert(pid, port);
-        Ok(())
-    }
-
-    /// Remove any registered CDP port binding for `hwnd`.
-    pub fn unregister_cdp_window_port(&self, hwnd: u64) {
-        self.queue_state.lock().cdp_hwnd_ports.remove(&hwnd);
-    }
-
-    pub(super) fn lookup_cdp_port(&self, hwnd: u64, pid: u32) -> Option<u16> {
-        let qs = self.queue_state.lock();
-        qs.cdp_hwnd_ports
-            .get(&hwnd)
-            .copied()
-            .or_else(|| qs.cdp_pid_ports.get(&pid).copied())
-    }
-
     /// Current Input Queue approval revision (carried by user approval UI cards).
     pub fn input_queue_approval(&self) -> u64 {
         self.queue_state.lock().queue.approval()
@@ -224,6 +223,31 @@ impl WindowsCore {
         qs.queue.user_input();
         self.loan_cancel.trigger();
         reconcile_queue(&mut qs, now);
+    }
+
+    /// Stop `id`'s running foreground input. Other displays keep theirs.
+    pub(super) fn stop_display_input(&self, id: u64) {
+        self.end_display_input(id, Queue::stop_display);
+    }
+
+    /// Stop `id`'s running and waiting foreground input and take it out of the grant.
+    pub(super) fn revoke_display_input(&self, id: u64) {
+        self.end_display_input(id, Queue::revoke_display);
+    }
+
+    fn end_display_input(&self, id: u64, end: fn(&mut Queue, DisplayId, u64)) {
+        let mut qs = self.queue_state.lock();
+        let display = to_model_display_id(id);
+        let now = qs.now_ms();
+        let running = qs
+            .queue
+            .active()
+            .is_some_and(|request| request.owner.display == display);
+        end(&mut qs.queue, display, now);
+        reconcile_queue(&mut qs, now);
+        if running {
+            self.loan_cancel.trigger();
+        }
     }
 
     #[cfg(test)]
@@ -259,19 +283,21 @@ impl WindowsCore {
     }
 
     pub(super) fn unregister_queue_display(&self, display_id: u64) {
-        let mut qs = self.queue_state.lock();
-        let now = qs.now_ms();
-        qs.queue.end_display(to_model_display_id(display_id), now);
-        self.loan_cancel.trigger();
-        reconcile_queue(&mut qs, now);
+        unregister_queue_display_locked(&self.queue_state, &self.loan_cancel, display_id);
     }
 
     pub(super) fn disconnect_queue_connection(&self, connection: u64) {
         let mut qs = self.queue_state.lock();
         let now = qs.now_ms();
+        let active_owned = qs
+            .queue
+            .active()
+            .is_some_and(|req| req.owner.connection == connection);
         qs.queue.disconnect(connection, now);
-        self.loan_cancel.trigger();
         reconcile_queue(&mut qs, now);
+        if active_owned {
+            self.loan_cancel.trigger();
+        }
     }
 
     /// Rebuild and push the `WH_MOUSE_LL` cursor guard display layout from CCD + registry.
@@ -412,14 +438,10 @@ impl WindowsCore {
         let owner = qs
             .queue
             .owner(display)
-            .cloned()
-            .or_else(|| {
-                qs.queue.register(
-                    managed.session_key.clone(),
-                    managed.owner_connection,
-                    display,
-                )
+            .filter(|o| {
+                o.session == managed.session_key && o.connection == managed.owner_connection
             })
+            .cloned()
             .ok_or_else(|| CoreError::failed("display is no longer registered in input queue"))?;
 
         // Reuse an existing waiting request only when owner, `ask_only`, and exact
@@ -528,14 +550,10 @@ impl WindowsCore {
         let owner = qs
             .queue
             .owner(display)
-            .cloned()
-            .or_else(|| {
-                qs.queue.register(
-                    managed.session_key.clone(),
-                    managed.owner_connection,
-                    display,
-                )
+            .filter(|o| {
+                o.session == managed.session_key && o.connection == managed.owner_connection
             })
+            .cloned()
             .ok_or_else(|| CoreError::failed("display is not registered in input queue"))?;
 
         let mut out = Map::new();

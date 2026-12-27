@@ -94,9 +94,15 @@ pub struct ManagedDisplay {
     pub bounds: ScreenRect,
     pub session_key: String,
     #[serde(skip)]
+    pub label: String,
+    #[serde(skip)]
+    pub client: String,
+    #[serde(skip)]
     pub owner_connection: u64,
     #[serde(skip)]
     pub authorized_windows: HashMap<u64, u32>,
+    #[serde(skip)]
+    pub(super) handovers: HashMap<u64, super::handover::Home>,
     #[serde(skip)]
     pub focused_window: Option<u64>,
     #[serde(skip)]

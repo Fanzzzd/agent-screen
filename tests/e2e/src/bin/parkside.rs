@@ -1,6 +1,6 @@
 //! Agent Displays park on the side of the user's screens Settings picks
-//! (ADR 0026). Set to left, a new display touches the leftmost user
-//! display only at its top-left corner, shares no edge with a user display,
+//! (ADR 0026). Set to left, a new display parks at the top-left corner
+//! or beside the Agent Displays there, shares no edge with a user display,
 //! and leaves the right outer edge to the displays already there, where
 //! Universal Control attaches a Mac linked on the right. Set back to right
 //! while it is in use, it stays where it is; once it ends, it crosses to
@@ -24,9 +24,11 @@
 
 use std::process::ExitCode;
 
+use agent_screen_model::model::DisplayRole;
 use agent_screen_tests::{
-    Control, Value, check, create_display_default as create, e2e_println, json, park_side_file,
-    run_e2e, sh, sleep_ms, start_test_app, stop_test_app,
+    Control, OnlineDisplay as Shown, Value, check, create_display_default as create, e2e_println,
+    json, online_displays as online, park_side_file, run_e2e, sleep_ms, start_test_app,
+    stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -41,66 +43,6 @@ fn main() -> ExitCode {
         stop_test_app();
         result
     })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Shown {
-    id: u64,
-    vendor: u32,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-impl Shown {
-    fn max_x(&self) -> f64 {
-        self.x + self.width
-    }
-    fn max_y(&self) -> f64 {
-        self.y + self.height
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "display ids and vendor codes are small whole numbers printed as floats"
-)]
-/// Every online display, AeroSpace's closet left out.
-fn online() -> Result<Vec<Shown>> {
-    let out = sh(
-        "/usr/bin/swift",
-        &[
-            "-e",
-            "import CoreGraphics
-var ids = [CGDirectDisplayID](repeating: 0, count: 32); var n: UInt32 = 0
-CGGetOnlineDisplayList(32, &ids, &n)
-for d in ids.prefix(Int(n)) { let b = CGDisplayBounds(d)
-print(d, CGDisplayVendorNumber(d), CGDisplayModelNumber(d), b.origin.x, b.origin.y, b.width, b.height) }",
-        ],
-    )?;
-    Ok(out
-        .lines()
-        .filter_map(|l| {
-            let v: Vec<f64> = l
-                .split_whitespace()
-                .filter_map(|p| p.parse().ok())
-                .collect();
-            let [id, vendor, model, x, y, width, height] = v[..] else {
-                return None;
-            };
-            let closet = vendor as u32 == 0x4145 && model as u32 == 1;
-            (!closet).then_some(Shown {
-                id: id as u64,
-                vendor: vendor as u32,
-                x,
-                y,
-                width,
-                height,
-            })
-        })
-        .collect())
 }
 
 fn set_side(control: &Control, side: &str) -> Result<String> {
@@ -179,13 +121,36 @@ fn shares_edge(a: &Shown, b: &Shown) -> bool {
         || ((a.y == b.max_y() || a.max_y() == b.y) && overlap(a.x, a.max_x(), b.x, b.max_x()))
 }
 
+// Another instance may occupy the corner. Follow only the contiguous
+// row that meets it, leaving higher rows out of the anchor.
+fn check_left_corner(before: &[Shown], after: &[Shown], one: Shown, left: f64, top: f64) {
+    let mut anchor = left;
+    while let Some(neighbor) = before.iter().find(|d| {
+        d.role == DisplayRole::Agent && d.max_x() == anchor && d.x < anchor && d.max_y() == top
+    }) {
+        anchor = neighbor.x;
+    }
+    check(
+        "it meets the first free corner on the left",
+        one.max_x() == anchor && one.max_y() == top,
+        format!("{one:?}, expected corner ({anchor}, {top})"),
+    );
+    check(
+        "existing displays keep their positions",
+        before.iter().all(|d| after.contains(d)),
+        format!("before {before:?}, after {after:?}"),
+    );
+}
+
 fn test() -> Result<()> {
     let control = Control::connect()?;
     // A run that stopped halfway may have left the e2e instance on left.
     set_side(&control, "right")?;
-    let users: Vec<Shown> = online()?
-        .into_iter()
-        .filter(|d| d.vendor != 0x5353)
+    let before = online()?;
+    let users: Vec<Shown> = before
+        .iter()
+        .copied()
+        .filter(|d| d.role == DisplayRole::User)
         .collect();
     let left = users.iter().map(|d| d.x).fold(f64::MAX, f64::min);
     let right = users.iter().map(Shown::max_x).fold(f64::MIN, f64::max);
@@ -218,11 +183,7 @@ fn test() -> Result<()> {
         one.max_x() <= left && one.max_y() <= top_left,
         format!("{one:?}, user's displays span x {left}..{right}, leftmost top {top_left}"),
     );
-    check(
-        "it touches the leftmost user display only at its top-left corner",
-        one.max_x() == left && one.max_y() == top_left,
-        format!("{one:?}"),
-    );
+    check_left_corner(&before, &after, one, left, top_left);
     check(
         "it shares no edge with a user display",
         users.iter().all(|u| !shares_edge(&one, u)),
@@ -237,7 +198,7 @@ fn test() -> Result<()> {
     // The default instance's displays park by its own setting.
     let others_right: Vec<&Shown> = after
         .iter()
-        .filter(|d| d.vendor == 0x5353 && d.id != first && d.max_x() == widest)
+        .filter(|d| d.role == DisplayRole::Agent && d.id != first && d.max_x() == widest)
         .collect();
     if !others_right.is_empty() {
         e2e_println!("  note: another instance's display holds the right edge: {others_right:?}");

@@ -24,6 +24,19 @@ impl<H> Displays<H> {
         owner: Option<Owner>,
         handle: H,
     ) {
+        let display = self.new_virtual(id, name, size, owner, handle);
+        self.list.push(display);
+        self.publish_recorded_owners();
+    }
+
+    pub(super) fn new_virtual(
+        &mut self,
+        id: DisplayId,
+        name: String,
+        size: (f64, f64),
+        owner: Option<Owner>,
+        handle: H,
+    ) -> Display<H> {
         // A spare display comes back under its old id.
         self.endings.forget(id);
         let mut owner = owner;
@@ -35,11 +48,23 @@ impl<H> Displays<H> {
             self.sessions
                 .note_connection(&owner.session_key, owner.connection);
         }
+        self.blank_display(id, DisplayKind::Virtual, name, size, owner, handle)
+    }
+
+    fn blank_display(
+        &mut self,
+        id: DisplayId,
+        kind: DisplayKind,
+        name: String,
+        size: (f64, f64),
+        owner: Option<Owner>,
+        handle: H,
+    ) -> Display<H> {
         self.next_lifetime += 1;
-        self.list.push(Display {
+        Display {
             id,
             lifetime: self.next_lifetime,
-            kind: DisplayKind::Virtual,
+            kind,
             name,
             width: size.0,
             height: size.1,
@@ -47,6 +72,7 @@ impl<H> Displays<H> {
             purpose: None,
             expect_secs: None,
             disconnected_at_ms: None,
+            awaits_client: false,
             ended: None,
             records: BTreeMap::new(),
             started: BTreeSet::new(),
@@ -68,8 +94,7 @@ impl<H> Displays<H> {
             handing_over: BTreeMap::new(),
             given: BTreeSet::new(),
             handle,
-        });
-        self.publish_recorded_owners();
+        }
     }
 
     /// Attach a physical User Display (`use_display`). User Displays do not
@@ -86,40 +111,8 @@ impl<H> Displays<H> {
         self.endings.forget(id);
         self.sessions
             .note_connection(&owner.session_key, owner.connection);
-        self.next_lifetime += 1;
-        self.list.push(Display {
-            id,
-            lifetime: self.next_lifetime,
-            kind: DisplayKind::User,
-            name,
-            width: size.0,
-            height: size.1,
-            owner: Some(owner),
-            purpose: None,
-            expect_secs: None,
-            disconnected_at_ms: None,
-            ended: None,
-            records: BTreeMap::new(),
-            started: BTreeSet::new(),
-            returned: BTreeSet::new(),
-            returned_records: BTreeMap::new(),
-            user_made: BTreeSet::new(),
-            released: BTreeSet::new(),
-            takeover: false,
-            takeover_watch: Watch::default(),
-            requests: Requests::default(),
-            keyboard_borrows: 0,
-            pointer: None,
-            reported_popup: None,
-            handover_serial: 0,
-            record_serial: BTreeMap::new(),
-            next_record_serial: 0,
-            given_back: BTreeMap::new(),
-            give_back_serial: 0,
-            handing_over: BTreeMap::new(),
-            given: BTreeSet::new(),
-            handle,
-        });
+        let display = self.blank_display(id, DisplayKind::User, name, size, Some(owner), handle);
+        self.list.push(display);
     }
 
     /// Remove a display; returns it so the caller can drop its handle.
@@ -362,9 +355,13 @@ impl<H> Displays<H> {
         use crate::session::{HolderStatus, Liveness};
         let d = self.get(id).filter(|d| d.is_live())?;
         let owner = d.owner.as_ref()?;
-        let liveness = if let Some(at) = d.disconnected_at_ms {
+        let liveness = if let Some(at) = d.grace_since_ms() {
             Liveness::Disconnected {
                 disconnected_secs: now_ms.saturating_sub(at) / 1000,
+            }
+        } else if let Some(at) = d.disconnected_at_ms {
+            Liveness::Idle {
+                idle_secs: now_ms.saturating_sub(at) / 1000,
             }
         } else if let Some(s) = self.sessions.get(&owner.session_key) {
             if s.in_flight > 0 {
@@ -465,6 +462,7 @@ impl<H> Displays<H> {
             {
                 owner.connection = connection;
                 d.disconnected_at_ms = None;
+                d.awaits_client = false;
                 rebound.push(d.id);
             }
         }
@@ -485,7 +483,7 @@ impl<H> Displays<H> {
             .iter()
             .filter(|d| {
                 d.is_live()
-                    && d.disconnected_at_ms
+                    && d.grace_since_ms()
                         .is_some_and(|at| now_ms.saturating_sub(at) >= grace_ms)
             })
             .map(|d| d.id)

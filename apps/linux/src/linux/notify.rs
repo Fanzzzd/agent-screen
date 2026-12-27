@@ -17,6 +17,7 @@ pub(crate) async fn send_notification(summary: &str, body: &str, urgent: bool) {
         let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
         let urgency: u8 = if urgent { 2 } else { 1 };
         hints.insert("urgency", Value::U8(urgency));
+        hints.insert("desktop-entry", Value::from("agent-screen"));
         let actions: Vec<&str> = Vec::new();
         let _id: u32 = conn
             .call_method(
@@ -27,7 +28,7 @@ pub(crate) async fn send_notification(summary: &str, body: &str, urgent: bool) {
                 &(
                     "Agent Screen",
                     0_u32,
-                    "video-display",
+                    "agent-screen",
                     summary,
                     body,
                     actions,

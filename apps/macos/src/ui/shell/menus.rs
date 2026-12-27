@@ -45,7 +45,7 @@ impl Shell {
                 MenuAction::OpenSettings,
             );
             menu.separator();
-        } else if self.restart {
+        } else if self.permissions.reopen {
             menu.action(
                 t(
                     "Finish Setup: Reopen Agent Screen…",
@@ -161,10 +161,12 @@ impl Shell {
                 MenuAction::InstallUpdate,
             );
         } else if update::available() {
-            menu.action(
-                t("Check for Updates…", "检查更新…"),
-                MenuAction::CheckForUpdates,
-            );
+            // While a download the user asked for goes on, this shows it.
+            let title = update::follow::stage()
+                .as_ref()
+                .and_then(crate::ui::cards::update::progress)
+                .unwrap_or_else(|| t("Check for Updates…", "检查更新…").to_string());
+            menu.action(&title, MenuAction::CheckForUpdates);
         }
         menu.separator();
         let quit = menu.action(
@@ -214,7 +216,7 @@ impl Shell {
                     core.end(display, EndReason::ClosedByUser, cx);
                 });
             }
-            MenuAction::CheckForUpdates => update::check(),
+            MenuAction::CheckForUpdates => self.check_for_updates(cx),
             MenuAction::InstallUpdate => self.install_update(cx),
             MenuAction::OpenAeroSpaceConfig => {
                 let pinned: Vec<String> = self
@@ -412,6 +414,7 @@ impl Shell {
     /// Each Agent Display and Phone Display, as the update's install gate
     /// sees it (ADR 0012). Spares aren't in the list: they block nothing.
     pub(super) fn display_uses(&self, cx: &App) -> Vec<agent_screen_model::update::DisplayUse> {
+        use agent_screen_model::update::Agent;
         let viewing = self.viewer_open.then_some(self.viewer_display).flatten();
         let viewing_phone = self
             .viewer_open
@@ -427,7 +430,11 @@ impl Shell {
             .iter()
             .filter(|d| Some(d.id) != stage)
             .map(|d| agent_screen_model::update::DisplayUse {
-                agent: d.is_live(),
+                agent: d.is_live().then_some(if d.is_virtual() {
+                    Agent::Display(d.lifetime)
+                } else {
+                    Agent::Screen(d.lifetime)
+                }),
                 user_made: d.owner.is_none() && !d.is_ended(),
                 viewed: viewing == Some(d.id),
                 review: d.is_ended(),
@@ -437,7 +444,7 @@ impl Shell {
                 .devices
                 .iter()
                 .map(|(id, p)| agent_screen_model::update::DisplayUse {
-                    agent: p.is_live(),
+                    agent: p.is_live().then_some(Agent::Phone(p.attachment_id)),
                     viewed: viewing_phone == Some(id),
                     ..Default::default()
                 });

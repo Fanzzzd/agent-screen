@@ -6,21 +6,56 @@
 //! 2. The ready card shows once per version, across restarts.
 //! 3. A display an agent uses blocks the install, a Phone Display too; so
 //!    does one the user made, and one the Viewer shows.
-//! 4. A Review Display blocks it as well: restarting would close or hand
-//!    back its windows mid-work. The card and the menu ask the user
-//!    instead. A spare blocks nothing.
+//! 4. A Review Display blocks it as well: its windows are mid-work. The
+//!    card and the menu ask the user instead. A spare blocks nothing.
 //! 5. The install runs after two idle checks in a row, so a display being
 //!    made isn't cut off.
-//! 6. Restart to Update warns only while an agent uses a display.
+//! 6. Agent Displays outlive the restart. Restart to Update warns only
+//!    while an agent uses what doesn't: a phone or the user's own screen.
 //! 7. The user picks a channel: Stable, the default, reads the latest
 //!    release's feed, and Nightly the rolling `nightly` pre-release's.
 //!    A value this version doesn't know reads as Stable.
 //! 8. A nightly build of the next patch ranks above the current release
 //!    and below that patch's release, and later nightlies rank above
 //!    earlier ones, as Sparkle compares them.
+//! 9. A downloaded update that waits is replaced once the channel offers a
+//!    newer one this Mac can run: the feed is read every
+//!    `CHECK_EVERY_SECS`, and again before an install when the last read is
+//!    older than `PEEK_FRESH_SECS`. A feed that can't be read changes
+//!    nothing, and a version replaces a waiting one only once.
+//! 10. The waiting update's installer is cancelled before the newer one is
+//!     fetched, and leaving Nightly cancels a nightly the same way. After
+//!     Restart to Update the newer one installs without another question.
+//!     It counts as cancelled only once its process is gone: a quit waits
+//!     `QUIT_WAIT` for that, then ends the process, and doesn't go ahead
+//!     while it runs or may run, or may yet start for a download the
+//!     channel refuses. From its start a quit lets no update begin
+//!     to move on, so that nothing calls it off once displays are dismissed.
+//! 11. The displays the user agreed to end don't warn a second time. Any
+//!     other does, also when an agent opens it while the feed is read, or
+//!     in place of one that closed.
+//! 12. An update the user asked for shows on the Update card from the check
+//!     to the restart. Only the user closes the card; a download goes on
+//!     without it, and the ready card or a failure shows again. An update
+//!     that comes by itself shows only once it is ready.
 
 #[cfg(not(test))]
 use crate::prelude::*;
+use alloc::collections::BTreeSet;
+
+mod feed;
+mod fetch;
+mod follow;
+mod refresh;
+
+pub use feed::{Build, Version, newest_offer};
+pub use fetch::Fetch;
+pub use follow::{Follow, Stage};
+pub use refresh::{
+    By, DISARM_CHECKS, Found, Next, PEEK_FRESH_SECS, Peeked, Phase, QUIT_END_WAIT, QUIT_WAIT, Quit,
+    Refresh,
+};
+
 /// How often Sparkle checks the feed while the app runs: every 4 hours.
 /// A release then reaches a user who keeps the app running within half a
 /// working day, where the daily check took up to a day, and the feed is
@@ -80,6 +115,25 @@ impl Channel {
             }
         }
     }
+
+    /// The `sparkle:channel` names Sparkle offers it on top of the items
+    /// that name none, which every channel gets.
+    pub fn sparkle_channels(self) -> &'static [&'static str] {
+        match self {
+            Self::Stable => &[],
+            Self::Nightly => &[NIGHTLY_TAG],
+        }
+    }
+}
+
+/// The page that says what changed in `version`.
+pub fn release_url(version: &str) -> String {
+    let tag = if is_nightly_version(version) {
+        NIGHTLY_TAG.to_string()
+    } else {
+        format!("v{version}")
+    };
+    format!("https://github.com/{REPO}/releases/tag/{tag}")
 }
 
 /// The version of a Nightly build (rule 8): the next patch of the crate's
@@ -92,39 +146,21 @@ pub fn nightly_version(
     date_yyyymmdd: &str,
     run_number: u64,
 ) -> Result<String, String> {
-    let parts: Vec<&str> = current_cargo_version.trim().split('.').collect();
-    let numbers: Vec<u64> = parts
-        .iter()
-        .map(|p| {
-            // Digits, without a leading zero, as SemVer has them.
-            (!p.is_empty()
-                && p.bytes().all(|b| b.is_ascii_digit())
-                && (*p == "0" || !p.starts_with('0')))
-            .then(|| p.parse::<u64>().ok())
-            .flatten()
-        })
-        .collect::<Option<_>>()
-        .filter(|n: &Vec<u64>| n.len() == 3)
+    let (major, minor, patch) = feed::parse_base(current_cargo_version.trim())
         .ok_or_else(|| format!("{current_cargo_version:?} is not X.Y.Z"))?;
-    let date = date_yyyymmdd.trim();
-    let month = date.get(4..6).and_then(|m| m.parse::<u32>().ok());
-    let day = date.get(6..8).and_then(|d| d.parse::<u32>().ok());
-    if date.len() != 8
-        || !date.bytes().all(|b| b.is_ascii_digit())
-        || !month.is_some_and(|m| (1..=12).contains(&m))
-        || !day.is_some_and(|d| (1..=31).contains(&d))
-    {
-        return Err(format!("{date_yyyymmdd:?} is not a YYYYMMDD date"));
-    }
+    let date = feed::parse_date(date_yyyymmdd.trim())
+        .ok_or_else(|| format!("{date_yyyymmdd:?} is not a YYYYMMDD date"))?;
     if run_number == 0 {
         return Err("the run number starts at 1".into());
     }
-    Ok(format!(
-        "{}.{}.{}-nightly.{date}.{run_number}",
-        numbers[0],
-        numbers[1],
-        numbers[2] + 1
-    ))
+    let version = Version {
+        base: (major, minor, patch + 1),
+        build: Build::Nightly {
+            date,
+            run: run_number,
+        },
+    };
+    Ok(version.to_string())
 }
 
 /// Whether `version` is a Nightly build's, in either form.
@@ -154,40 +190,51 @@ pub fn sparkle_version(version: &str) -> String {
     version.replacen("-nightly.", ".nightly.", 1)
 }
 
+/// An Agent Session's hold on one display or phone, numbered as it began
+/// and never again. macOS gives the display id of a closed display to a new
+/// one, so an id doesn't say which display the user agreed to end.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+pub enum Agent {
+    /// An Agent Display, which outlives an update's restart.
+    Display(u64),
+    /// The user's own screen.
+    Screen(u64),
+    Phone(u64),
+}
+
+/// What an update's restart ends under agents.
+pub type Agents = BTreeSet<Agent>;
+
 /// One Agent Display or Phone Display, as the install gate sees it.
 /// Spares aren't Agent Displays and never get here.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
-#[expect(
-    clippy::struct_excessive_bools,
-    reason = "independent facts of one display's use"
-)]
 pub struct DisplayUse {
-    /// An Agent Session uses it: live, Takeover or not.
-    pub agent: bool,
+    /// The Agent Session's hold on it while one uses it, Takeover or not.
+    pub agent: Option<Agent>,
     /// The user made it from Peek: it is theirs until they close it.
     pub user_made: bool,
     /// The Viewer shows it now.
     pub viewed: bool,
-    /// It waits for review: restarting would close its windows or hand
-    /// them back onto the user's screen.
+    /// It waits for review.
     pub review: bool,
 }
 
 impl DisplayUse {
-    /// Restarting would end it under someone (rules 3 and 4).
+    /// Restarting would interrupt someone (rules 3 and 4).
     pub fn in_use(&self) -> bool {
-        self.agent || self.user_made || self.viewed || self.review
+        self.agent.is_some() || self.user_made || self.viewed || self.review
     }
 }
 
-/// Displays restarting would end under someone.
+/// Displays whose use restarting would interrupt.
 pub fn in_use(displays: &[DisplayUse]) -> usize {
     displays.iter().filter(|d| d.in_use()).count()
 }
 
-/// Displays an agent uses: what Restart to Update warns about (rule 6).
-pub fn agents_using(displays: &[DisplayUse]) -> usize {
-    displays.iter().filter(|d| d.agent).count()
+/// What agents use and lose: Restart to Update warns about it (rule 6).
+pub fn agents_lose(displays: &[DisplayUse]) -> Agents {
+    let agents = displays.iter().filter_map(|d| d.agent);
+    agents.filter(|a| !matches!(a, Agent::Display(_))).collect()
 }
 
 /// The install by itself: a downloaded update installs once no display
@@ -242,9 +289,16 @@ impl Notice {
         self.warned = false;
     }
 
-    /// Later: the card goes. The menu still offers the update.
+    /// Later, or no update waits any more: the card goes. The menu still
+    /// offers an update that waits.
     pub fn dismiss(&mut self) {
         self.showing = None;
+        self.warned = false;
+    }
+
+    /// No agent uses a display now: what the card warned of is over, so the
+    /// next agent's display warns again.
+    pub fn agents_left(&mut self) {
         self.warned = false;
     }
 
@@ -274,12 +328,6 @@ impl Notice {
         false
     }
 
-    /// No update waits any more: the card goes.
-    pub fn clear(&mut self) {
-        self.showing = None;
-        self.warned = false;
-    }
-
     pub fn showing(&self) -> Option<&str> {
         self.showing.as_deref()
     }
@@ -298,23 +346,46 @@ mod tests {
     use super::*;
 
     const AGENT: DisplayUse = DisplayUse {
-        agent: true,
+        agent: Some(Agent::Phone(1)),
         user_made: false,
         viewed: false,
         review: false,
     };
     const REVIEW: DisplayUse = DisplayUse {
-        agent: false,
+        agent: None,
         user_made: false,
         viewed: false,
         review: true,
     };
     const IDLE: DisplayUse = DisplayUse {
-        agent: false,
+        agent: None,
         user_made: false,
         viewed: false,
         review: false,
     };
+
+    #[test]
+    fn a_warning_ends_with_the_agents_it_named() {
+        let mut notice = Notice::new(None);
+        notice.show("0.2.0");
+        assert!(!notice.restart(1), "it warns");
+        notice.agents_left();
+        assert_eq!(notice.showing(), Some("0.2.0"), "the card stays");
+        assert!(!notice.restart(1), "another agent's display warns again");
+        assert!(notice.restart(1), "and the second press installs");
+    }
+
+    #[test]
+    fn each_version_has_its_release_page() {
+        assert_eq!(
+            release_url("0.1.62"),
+            "https://github.com/Fanzzzd/agent-screen/releases/tag/v0.1.62"
+        );
+        assert_eq!(
+            release_url("0.1.63-nightly.20261223.270"),
+            "https://github.com/Fanzzzd/agent-screen/releases/tag/nightly"
+        );
+    }
 
     #[test]
     fn channels_name_themselves_and_their_feeds() {
@@ -364,7 +435,7 @@ mod tests {
     }
 
     #[test]
-    fn nightlies_rank_between_releases_as_sparkle_compares() {
+    fn only_nightly_takes_nightly_builds() {
         let v = nightly_version("0.1.49", "20261204", 1).unwrap();
         assert!(is_nightly_version(&v));
         assert!(is_nightly_version(&sparkle_version(&v)));
@@ -382,51 +453,6 @@ mod tests {
         );
         // Sparkle drops everything from a '-': no dash may reach it.
         assert!(!sparkle_version(&v).contains('-'));
-        // The order Sparkle 2.10.1 gave these, numbers compared as numbers
-        // and a trailing word ranking below the bare release.
-        let ordered = [
-            "0.1.49".to_string(),
-            sparkle_version(&nightly_version("0.1.49", "20261204", 1).unwrap()),
-            sparkle_version(&nightly_version("0.1.49", "20261204", 2).unwrap()),
-            sparkle_version(&nightly_version("0.1.49", "20261204", 10).unwrap()),
-            sparkle_version(&nightly_version("0.1.49", "20261205", 11).unwrap()),
-            "0.1.50".to_string(),
-        ];
-        for pair in ordered.windows(2) {
-            assert_eq!(
-                sparkle_order(&pair[0], &pair[1]),
-                std::cmp::Ordering::Less,
-                "{} < {}",
-                pair[0],
-                pair[1]
-            );
-        }
-    }
-
-    /// Sparkle's standard comparison for the versions above: dot-separated
-    /// parts, numbers as numbers, words as text, and a version with one
-    /// more word part ranking below the shorter one, as `1.0b1 < 1.0`.
-    /// The real one is checked by `check-sparkle-order.sh`.
-    fn sparkle_order(a: &str, b: &str) -> std::cmp::Ordering {
-        use std::cmp::Ordering;
-        let (a, b): (Vec<&str>, Vec<&str>) = (a.split('.').collect(), b.split('.').collect());
-        for (x, y) in a.iter().zip(&b) {
-            let order = match (x.parse::<u64>(), y.parse::<u64>()) {
-                (Ok(x), Ok(y)) => x.cmp(&y),
-                (Ok(_), Err(_)) => Ordering::Greater,
-                (Err(_), Ok(_)) => Ordering::Less,
-                (Err(_), Err(_)) => x.cmp(y),
-            };
-            if order != Ordering::Equal {
-                return order;
-            }
-        }
-        let word = |rest: &[&str]| rest.first().is_some_and(|p| p.parse::<u64>().is_err());
-        match a.len().cmp(&b.len()) {
-            Ordering::Greater if word(&a[b.len()..]) => Ordering::Less,
-            Ordering::Less if word(&b[a.len()..]) => Ordering::Greater,
-            order => order,
-        }
     }
 
     #[test]
@@ -466,7 +492,7 @@ mod tests {
         // Spares never reach the gate: none means nothing blocks.
         assert_eq!(in_use(&[]), 0);
         // Restart to Update still warns only about agents.
-        assert_eq!(agents_using(&[REVIEW]), 0);
+        assert_eq!(agents_lose(&[REVIEW]), Agents::new());
     }
 
     #[test]
@@ -507,6 +533,12 @@ mod tests {
         assert!(notice.restart(1));
         let mut notice = Notice::new(Some("1.0".into()));
         assert!(notice.restart_from_menu("1.0", 0));
-        assert_eq!(agents_using(&[AGENT, REVIEW]), 1);
+        assert_eq!(agents_lose(&[AGENT, REVIEW]).len(), 1);
+        let kept = DisplayUse {
+            agent: Some(Agent::Display(1)),
+            ..IDLE
+        };
+        assert_eq!(agents_lose(&[kept]), Agents::new());
+        assert!(kept.in_use(), "but no update installs by itself");
     }
 }

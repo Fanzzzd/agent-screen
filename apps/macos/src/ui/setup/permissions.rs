@@ -83,7 +83,7 @@ impl Setup {
             Permission::Accessibility => "setup-grant-ax",
         };
         let shell = self.shell.clone();
-        let restart_here = p == Permission::ScreenRecording && granted && self.restart;
+        let restart_here = p == Permission::ScreenRecording && self.status.reopen;
         let waiting = self.waiting == Some(p) && !granted;
         let stuck_reason = waiting.then_some(self.stuck_reason).flatten();
         let stuck = stuck_reason.is_some();

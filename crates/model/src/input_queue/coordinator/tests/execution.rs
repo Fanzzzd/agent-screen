@@ -1,6 +1,90 @@
 use super::*;
 
 #[test]
+fn cancelling_before_drive_detaches_the_seat_in_the_same_step() {
+    let (mut input, a) = one();
+    let id = submit(
+        &mut input,
+        &a,
+        "menu",
+        "Choose",
+        Some(menu_item(1, "Electron")),
+    );
+    let seat = input.submitter_seat(id).unwrap();
+    approve(&mut input);
+    input.cancel_wait(id, seat);
+    assert!(input.start_loan().is_none());
+    assert_eq!(state(&input, &a, id), "approved");
+    assert!(!input.queue.request(id).unwrap().attached());
+    assert!(input.queue.grant().is_some());
+}
+
+#[test]
+fn only_the_last_cancel_stops_a_loan_and_cleanup_precedes_grant_end() {
+    let (mut input, a) = one();
+    let id = submit(
+        &mut input,
+        &a,
+        "menu",
+        "Choose",
+        Some(menu_item(1, "Electron")),
+    );
+    let first = input.submitter_seat(id).unwrap();
+    approve(&mut input);
+    assert_eq!(start_id(&mut input), Some(id));
+    let last = input.attach(id).unwrap();
+    input.cancel_wait(id, first);
+    assert!(input.loan_ok.load(Ordering::Relaxed));
+    input.cancel_wait(id, last);
+    assert!(!input.loan_ok.load(Ordering::Relaxed));
+    assert_eq!(state(&input, &a, id), "stopping");
+    assert_eq!(input.queue.active().unwrap().id, id);
+    assert!(input.ending().is_none());
+    input.finish_loan(id, None, true);
+    assert!(input.queue.request(id).is_none());
+    assert!(input.ending().unwrap().restore);
+}
+
+#[test]
+fn the_last_observer_reads_a_cancelled_callers_click_before_the_grant_ends() {
+    let (mut input, a) = one();
+    let click = click_plan(1, None, 1, "left_click", "Editor");
+    let id = submit(&mut input, &a, "click", "Click", Some(click));
+    let primary = input.submitter_seat(id).unwrap();
+    approve(&mut input);
+    assert_eq!(start_id(&mut input), Some(id));
+    let mut observer = input.attach(id);
+    assert!(observer.is_some());
+    input.cancel_wait(id, primary);
+    assert!(input.loan_ok.load(Ordering::Relaxed));
+    input.finish_loan(id, None, true);
+    assert!(input.ending().is_none());
+    assert!(!input.wait_look(Some(id), true, &mut observer, false, false));
+    let result = input.read_wait_result(&displays(&[a.display]), &a, id, false);
+    assert_eq!(result["requests"][0]["state"], "completed");
+    assert!(input.queue.request(id).is_none());
+    assert!(input.ending().unwrap().restore);
+}
+
+#[test]
+fn cancellation_after_release_finishes_a_one_shot_grant() {
+    let (mut input, a) = one();
+    let id = submit(
+        &mut input,
+        &a,
+        "menu",
+        "Choose",
+        Some(menu_item(1, "Electron")),
+    );
+    let seat = input.submitter_seat(id).unwrap();
+    approve(&mut input);
+    run_loan(&mut input, id);
+    input.cancel_wait(id, seat);
+    assert!(input.queue.request(id).is_none());
+    assert!(input.ending().unwrap().restore);
+}
+
+#[test]
 fn real_input_keeps_display_geometry_from_submission_through_cleanup() {
     let (mut input, a) = one();
     let worker = input.display_geometry();
@@ -40,6 +124,23 @@ fn a_loan_waits_for_a_display_change_already_in_progress() {
 }
 
 #[test]
+fn a_forced_change_lets_the_running_loan_end_and_holds_the_next_one_back() {
+    let (mut input, a, b) = two();
+    let first = submit(&mut input, &a, "drag", "Drag", Some(plan(1.0)));
+    let second = submit(&mut input, &b, "drag", "Drag", Some(plan(2.0)));
+    approve(&mut input);
+    assert_eq!(start_id(&mut input), Some(first));
+    let geometry = input.display_geometry();
+    assert!(geometry.begin_change().is_none());
+    let change = geometry.begin_forced_change();
+    assert_eq!(req_status(&input, &a, first)["state"], "running");
+    input.finish_loan(first, None, true);
+    assert_eq!(start_id(&mut input), None);
+    drop(change);
+    assert_eq!(start_id(&mut input), Some(second));
+}
+
+#[test]
 fn detached_plans_do_not_pin_geometry_and_waiting_for_an_app_does_not() {
     for plan in [
         click_plan(1, None, 1, "left_click", "Notes"),
@@ -50,7 +151,7 @@ fn detached_plans_do_not_pin_geometry_and_waiting_for_an_app_does_not() {
         let (mut input, a) = one();
         let id = submit(&mut input, &a, "op", "Input", Some(plan));
         assert!(input.holds_geometry());
-        input.detach(id);
+        leave(&mut input, id);
         assert!(!input.holds_geometry());
         assert!(input.display_geometry().begin_change().is_some());
         input.withdraw(&a, id).unwrap();
@@ -132,7 +233,7 @@ fn the_executor_runs_allowed_drags_in_order_and_reports_how_they_ended() {
 fn a_detached_drag_does_not_run_until_its_call_waits_again() {
     let (mut input, a) = one();
     let id = submit(&mut input, &a, "a", "Drag", Some(plan(1.0)));
-    input.detach(id);
+    leave(&mut input, id);
     approve(&mut input);
     assert!(input.start_loan().is_none());
     input.attach(id);
@@ -181,6 +282,24 @@ fn a_takeover_or_an_ended_display_stops_the_running_loan() {
     );
 }
 
+/// A stopped request's status says whether its loan sent anything, so the
+/// reply claims a click only when there was one.
+#[test]
+fn a_stopped_menu_item_says_whether_anything_was_sent() {
+    for sent in [false, true] {
+        let (mut input, a, _) = two();
+        let item = Some(menu_item(1, "Electron"));
+        let id = submit(&mut input, &a, "menu", "Choose", item);
+        let status = |input: &InputQueue| input.status(&a, Some(id), true)["requests"][0].clone();
+        assert!(status(&input)["sent"].is_null());
+        approve(&mut input);
+        input.start_loan().unwrap();
+        input.finish_loan(id, Some("the menu item is disabled".into()), sent);
+        assert_eq!(status(&input)["state"], "stopped");
+        assert_eq!(status(&input)["sent"], sent);
+    }
+}
+
 /// A menu item chosen with a real click is a loan like a drag. Once its call
 /// has read the result, the result goes and the session is done: with
 /// nothing else waiting, the grant ends and puts the pointer and front app
@@ -190,7 +309,7 @@ fn a_menu_item_loan_ends_its_grant_when_nothing_else_waits() {
     let (mut input, a, b) = two();
     let item = menu_item(1, "Electron");
     if let Plan::MenuItem(menu) = &item {
-        assert_eq!(menu.titles(), ["Go", "Previous view"]);
+        assert_eq!(menu.path.titles(), ["Go", "Previous view"]);
     }
     let id = submit(&mut input, &a, "menu", "Choose", Some(item.clone()));
     let drag = submit(&mut input, &b, "drag", "Drag", Some(plan(1.0)));
@@ -376,22 +495,23 @@ fn a_front_request_runs_when_its_app_leaves_the_front_without_asking() {
     assert_eq!(input.front(id), Some(&req));
     assert_eq!(state(&input, &a, id), "waiting_for_app");
     assert!(input.awaits(id, false));
-    // Not yet 30 s: no line on the card.
+    // Not yet 15 s: no line on the card.
     assert_eq!(input.waiting_line(1), None);
     assert!(!input.waiting_changed());
     assert!(input.start_front(id));
     input.requeue_front(id);
     assert!(input.start_front(id));
-    input.finish_front(id, None);
+    input.finish_front(id, None, Some(true));
     assert_eq!(state(&input, &a, id), "completed");
     input.forget(id);
     assert!(input.front(id).is_none());
 }
 
 #[test]
-fn a_waiting_line_shows_after_30_s_and_goes_with_the_next_action() {
+fn a_waiting_line_shows_after_15_s_and_goes_with_the_next_action() {
     let (mut input, a) = one();
-    assert_eq!(WAITING_LINE_MS, 30_000);
+    // Half of a call's 30 s, so the user can let it continue meanwhile.
+    assert_eq!(WAITING_LINE_MS, 15_000);
     input.preview_waiting(a.clone(), "Dia".into()).unwrap();
     assert_eq!(input.waiting_line(1).as_deref(), Some("Dia"));
     assert_eq!(input.waiting_count(), 1);
@@ -413,40 +533,185 @@ fn a_failed_front_request_says_why() {
     );
     let id = submit_front(&mut input, &a, "key cmd+l", "Keys in Dia", req);
     assert!(input.start_front(id));
-    input.finish_front(id, Some("the window left the display".into()));
+    input.finish_front(id, Some("the window left the display".into()), Some(false));
     let r = req_status(&input, &a, id);
     assert_eq!(r["state"], "stopped");
     assert_eq!(r["failure"], "the window left the display");
 }
 
+/// A front request can stop with part of its text typed, and its status
+/// says so; one that never started sent nothing, whatever its run says.
 #[test]
-fn a_background_run_keeps_its_outcome_for_the_next_call() {
+fn a_stopped_front_request_says_what_its_run_knows_of_its_input() {
     let (mut input, a) = one();
-    let req = front(
-        FrontMethod::Key,
-        serde_json::json!({ "displayId": 1, "keys": "x" }),
-        42,
-        "Dia",
-    );
-    let id = submit_front(&mut input, &a, "key x", "Keys in Dia", req);
+    let mut end = |started: bool, sent: Option<bool>| {
+        let params = serde_json::json!({ "displayId": 1, "text": "hello" });
+        let req = front(FrontMethod::Type, params, 42, "Dia");
+        let id = submit_front(&mut input, &a, "type hello", "Text in Dia", req);
+        assert!(!started || input.start_front(id));
+        input.finish_front(id, Some("typed 3 of 5 characters".into()), sent);
+        let r = req_status(&input, &a, id);
+        assert_eq!(r["state"], "stopped");
+        input.forget(id);
+        r["sent"].clone()
+    };
+    assert_eq!(end(true, Some(true)), true);
+    assert_eq!(end(true, Some(false)), false);
+    assert!(end(true, None).is_null());
+    assert_eq!(end(false, None), false);
+}
+
+fn key_x(pid: i32) -> Front {
+    let params = serde_json::json!({ "displayId": 1, "keys": "x" });
+    front(FrontMethod::Key, params, pid, "Dia")
+}
+
+#[test]
+fn a_second_waiter_reads_the_same_outcome() {
+    let (mut input, a) = one();
+    let id = submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
     assert!(input.age(id).is_some());
-    input.detach(id);
-    // One background run per request.
-    assert!(input.drive(id));
-    assert!(!input.drive(id));
+    let mut first = input.submitter_seat(id);
+    let mut second = input.attach(id);
+    assert!(first.is_some() && second.is_some());
     assert!(input.start_front(id));
-    input.finish_front(id, None);
+    input.finish_front(id, None, Some(true));
     let mut answer = serde_json::Map::new();
     answer.insert("requestId".into(), serde_json::json!(id));
     input.keep_outcome(id, Ok(answer.clone()));
-    // Kept until a call reads it, once.
-    assert_eq!(input.take_outcome(id), Some(Ok(answer)));
-    assert_eq!(input.take_outcome(id), None);
-    // A newer action forgets the finished request and what it kept.
+    assert_eq!(
+        input.read_front(id, &mut first),
+        Some(Ok(answer.clone())),
+        "the call that ran it"
+    );
+    assert!(first.is_none() && input.queue.request(id).is_some());
+    // The first call's agent goes on: the same key again is a new one.
+    assert_eq!(input.retry_front(&a, "key x"), None);
+    submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
+    assert_eq!(input.read_front(id, &mut second), Some(Ok(answer)));
+    // Its last waiter read it: it is gone.
+    assert!(input.queue.request(id).is_none());
+    assert!(input.front(id).is_none());
+}
+
+#[test]
+fn an_outcome_no_call_read_waits_for_the_next_one() {
+    let (mut input, a) = one();
+    let id = submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
+    assert!(input.start_front(id));
+    // The call went away as its key went out.
+    input.finish_front(id, None, Some(true));
+    input.keep_outcome(id, Ok(serde_json::Map::new()));
+    leave(&mut input, id);
+    assert_eq!(input.retry_front(&a, "key x"), Some(id));
+    let mut again = input.attach(id);
+    assert!(input.read_front(id, &mut again).is_some());
+    assert!(input.queue.request(id).is_none());
+    // A newer action forgets one that nobody reads.
+    let id = submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
+    input.finish_front(id, Some("not sent".into()), Some(false));
     input.keep_outcome(id, Err(("failed", "not sent".into())));
+    leave(&mut input, id);
     input.replace_fronts(&a);
     assert!(input.front(id).is_none());
-    assert_eq!(input.take_outcome(id), None);
+}
+
+#[test]
+fn a_withdrawn_front_request_stays_until_the_next_action() {
+    let (mut input, a) = one();
+    let id = submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
+    let mut waits = input.submitter_seat(id);
+    let mut withdraws = input.attach(id);
+    assert_eq!(input.withdraw(&a, id), Ok(true));
+    // The call that waited reads it first, and the withdrawing one after.
+    assert_eq!(input.read_front(id, &mut waits), None);
+    assert!(!input.wait_look(Some(id), true, &mut withdraws, false, false));
+    let r = req_status(&input, &a, id);
+    assert_eq!(
+        (r["state"].as_str(), r["sent"].as_bool()),
+        (Some("stopped"), Some(false))
+    );
+    submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
+    assert!(input.queue.request(id).is_none());
+}
+
+#[test]
+fn a_front_wait_that_expires_detaches_in_the_same_step() {
+    let (mut input, a) = one();
+    let id = submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
+    let mut seat = input.submitter_seat(id);
+    assert!(seat.is_some());
+    assert!(input.wait_look(Some(id), true, &mut seat, false, false));
+    assert!(req_status(&input, &a, id)["waitingOn"].is_null());
+    // The deadline: the same step that decides the answer detaches it, so
+    // nothing sends the key between the answer and a withdraw.
+    assert!(!input.wait_look(Some(id), true, &mut seat, true, false));
+    assert!(seat.is_none());
+    assert!(!input.start_front(id));
+    let r = req_status(&input, &a, id);
+    assert_eq!(r["state"], "waiting_for_app");
+    assert_eq!(r["waitingOn"], "detached");
+    // `input_queue wait` makes it runnable again.
+    assert!(input.attach(id).is_some());
+    assert!(input.start_front(id));
+}
+
+#[test]
+fn a_front_wait_that_expires_mid_send_stays_until_the_run_ends() {
+    let (mut input, a) = one();
+    let id = submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
+    let mut seat = input.submitter_seat(id);
+    assert!(input.start_front(id));
+    assert!(input.wait_look(Some(id), true, &mut seat, true, false));
+    assert_eq!(input.withdraw(&a, id), Ok(true));
+    assert_eq!(state(&input, &a, id), "stopping");
+    assert!(input.wait_look(Some(id), true, &mut seat, true, true));
+    assert!(seat.is_some());
+    input.requeue_front(id);
+    assert!(!input.wait_look(Some(id), true, &mut seat, true, false));
+    assert!(seat.is_none());
+    assert_eq!(state(&input, &a, id), "stopped");
+}
+
+#[test]
+fn the_mode_and_the_waiting_line_skip_detached_fronts() {
+    let (mut input, a, b) = two();
+    let left = submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
+    submit_front(&mut input, &b, "key x", "Keys in Dia", key_x(43));
+    gate::advance_ms(WAITING_LINE_MS);
+    assert_eq!(input.first_front(), Some((1, 42)));
+    assert_eq!(input.waiting_line(1).as_deref(), Some("Dia"));
+    // The first call's time is up: no hold starts for it, the card has
+    // nothing to let continue, and a hold going on ends.
+    leave(&mut input, left);
+    assert_eq!(input.first_front(), Some((2, 43)));
+    assert_eq!(input.waits_on(1), None);
+    assert_eq!(input.waiting_line(1), None);
+    assert_eq!(input.pending_on(1, 42), 0);
+    assert_eq!(input.waiting_count(), 1);
+    input.attach(left);
+    assert_eq!(input.first_front(), Some((1, 42)));
+    assert_eq!(input.waits_on(1), Some(42));
+    assert_eq!(input.waiting_line(1).as_deref(), Some("Dia"));
+    assert_eq!(input.pending_on(1, 42), 1);
+    // Nor does either act on a display in a Takeover.
+    input.takeover(1, true);
+    assert_eq!(input.first_front(), Some((2, 43)));
+    assert_eq!(input.waits_on(1), None);
+}
+
+#[test]
+fn a_front_hold_keeps_the_front_while_a_withdrawn_action_still_stops() {
+    let (mut input, a) = one();
+    let id = submit_front(&mut input, &a, "key x", "Keys in Dia", key_x(42));
+    assert!(input.start_hold(1, 42));
+    assert!(input.start_front(id));
+    assert_eq!(input.withdraw(&a, id), Ok(true));
+    assert_eq!(input.running_on(1, 42), 1);
+    assert_eq!(input.pending_on(1, 42), 1);
+    input.requeue_front(id);
+    assert_eq!(input.running_on(1, 42), 0);
+    assert_eq!(input.pending_on(1, 42), 0);
 }
 
 #[test]
@@ -493,7 +758,7 @@ fn a_front_hold_counts_the_actions_on_its_app_and_stops_new_ones_as_it_ends() {
     input.end_hold();
     assert!(!input.may_start(1, 42));
     assert!(input.may_start(2, 43));
-    input.finish_front(on_dia, None);
+    input.finish_front(on_dia, None, Some(true));
     assert_eq!(input.running_on(1, 42), 0);
     assert_eq!(input.pending_on(1, 42), 0);
     input.clear_hold();

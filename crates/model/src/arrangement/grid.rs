@@ -496,9 +496,7 @@ pub const STAND_IN: u32 = 0;
 /// nothing parks off it, and creation fails as before.
 pub fn with_stand_in(screens: &[Screen], users_online: bool, closet: Option<Rect>) -> Vec<Screen> {
     let mut screens = screens.to_vec();
-    let Some(rect) = closet.filter(|r| {
-        [r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()) && r.width > 0. && r.height > 0.
-    }) else {
+    let Some(rect) = closet.filter(Rect::has_finite_area) else {
         return screens;
     };
     if users_online || screens.iter().any(|s| s.role == Role::User) {

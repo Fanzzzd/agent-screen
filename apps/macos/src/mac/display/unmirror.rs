@@ -271,7 +271,7 @@ pub(super) fn landed(id: u32, others: &[u32], before: &[arrangement::Screen]) ->
     let mirrored: Vec<u32> = online
         .iter()
         .copied()
-        .filter(|&d| cg::in_mirror_set(d))
+        .filter(|&d| cg::mirror_set(d) == cg::MirrorSet::Mirrored)
         .collect();
     let landed = landing::landing(id, before, &online_screens(&ids), &mirrored);
     if landed.takes_user_display() {
@@ -401,8 +401,10 @@ pub(super) fn use_mode(id: u32, width: u32, height: u32, scale: u32) -> bool {
             && mode.pixel_width() == width * scale as usize
     };
     // A display in a mirror set shares its mode with the display it
-    // mirrors: setting it would resize that one (#220).
-    if cg::in_mirror_set(id) {
+    // mirrors: setting it would resize that one (#220). Refuse on `Unknown`
+    // as well so a stale or uncertain display ID never risks resizing a
+    // mirrored display.
+    if cg::mirror_set(id) != cg::MirrorSet::NotMirrored {
         return false;
     }
     if Mode::current(id).is_some_and(|current| is_wanted(current.view())) {

@@ -15,8 +15,9 @@ mod desk;
 pub(crate) mod handback;
 mod idle;
 pub(crate) mod source;
-pub(crate) use borrow::{may_borrow, type_keys};
+pub(crate) use borrow::{Cancel, may_borrow, type_keys};
 pub(crate) use handback::return_front_unless;
+pub(in crate::mac) use idle::{commit_posted, hid_count, prepare_post_idle};
 pub(crate) use idle::{note_posted, tidy_user_idle, user_idle};
 pub(crate) use source::{current_kind, input_method_bundle, secure_input};
 
@@ -114,7 +115,7 @@ pub(crate) struct BorrowOutcome {
 
 impl Typed {
     /// How many of `total` keys went.
-    fn sent(self, total: usize) -> usize {
+    pub(crate) fn sent(self, total: usize) -> usize {
         match self {
             Self::All => total,
             Self::Halted(sent)
@@ -165,6 +166,15 @@ pub(crate) fn stop_typing() {
     super::armed_hold::with_state_lock(|| {
         STOP.store(STOP_USER, Ordering::SeqCst);
     });
+}
+
+/// Called by `armed_hold` while already holding `armed_hold::STATE` during an
+/// emergency unlock so an active Keyboard Borrow sees `STOP_USER` atomically
+/// with lock teardown.
+pub(in crate::mac) fn mark_emergency_stop() {
+    if borrowing() {
+        STOP.store(STOP_USER, Ordering::SeqCst);
+    }
 }
 
 /// The screen locked, the Mac is going to sleep, or the session was

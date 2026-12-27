@@ -1,11 +1,13 @@
 //! Waits for a request or an in-use window to become available.
 
-use super::super::displays::lifetime::{ended_during_lifetime, ended_during_lifetime_in};
+use super::super::displays::lifetime::{ended_during_lifetime, still_live_in};
 use super::ask::{Asked, ask_window};
 use super::current_window::{Now, where_now, window_autonomy_state};
 use super::handover::hand_over;
 use super::mode_grant::after_mode_grant;
-use super::request::{ByMode, HELD_ELSEWHERE, ask_from_now, card_note, subjects, take_by_mode};
+use super::request::{
+    ByMode, HELD_ELSEWHERE, ask_from_now, card_note, map_mode_take, subjects, take_by_mode,
+};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
@@ -31,7 +33,7 @@ use std::time::{Duration, Instant};
 pub(in crate::control::agent) async fn wait_for_window(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     candidates: &[(windows::Window, Option<String>)],
     index: usize,
     expected_seq: Option<u64>,
@@ -50,9 +52,7 @@ pub(in crate::control::agent) async fn wait_for_window(
     let initial = initial
         .or_else(|| core.read_with(cx, |c, _| c.displays.get(id).map(|d| (d.kind, d.lifetime))));
     let (seq, serial, mut answer) = core.update(cx, |c, cx| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
+        still_live_in(c, id, initial)?;
         c.wait_for_window(id, named, expected_seq, cx)
             .ok_or_else(|| super::withdrawn_error(&app))
     })?;
@@ -129,9 +129,11 @@ pub(in crate::control::agent) async fn wait_for_window(
                         }
                     }
                 }
-                break take_by_mode(core, id, initial, window.clone(), mode, Some(seq), cx)
-                    .await
-                    .map(|reply| ByMode::Took(reply, target));
+                break map_mode_take(
+                    index,
+                    target,
+                    take_by_mode(core, id, initial, window.clone(), mode, Some(seq), cx).await,
+                );
             }
             // Back in Ask, or the window became kept or protected: the
             // card shows.
@@ -164,7 +166,7 @@ pub(in crate::control::agent) async fn wait_for_window(
 struct WaitLine<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: &'a windows::Window,
     index: usize,
     seq: u64,
@@ -344,7 +346,7 @@ impl WaitLine<'_> {
 struct Requesting<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: &'a windows::Window,
     seq: u64,
     total_seconds: f64,
@@ -446,6 +448,7 @@ impl Requesting<'_> {
                 .await?
                 {
                     ByMode::Took(reply, _) => return Ok(Some(reply)),
+                    ByMode::NoWindow { error, .. } => return Err(error),
                     ByMode::Ask {
                         why,
                         held: next_held,
@@ -550,14 +553,10 @@ impl Requesting<'_> {
                 state.pending_asked = Some(self.after_grant(cx).await?);
             }
             Now::Unheld => {
-                return Err(ControlError::failed(format!(
-                    "the {app} window moved to another display while the user decided, so nothing moved. Call list_windows on your displays, then place_window again"
-                )));
+                return Err(super::moved_error(app, "the user decided"));
             }
             Now::Gone => {
-                return Err(ControlError::failed(format!(
-                    "the {app} window closed while the user decided"
-                )));
+                return Err(super::closed_error(app, "the user decided"));
             }
         }
         Ok(None)
@@ -594,14 +593,10 @@ impl Requesting<'_> {
                 state.pending_asked = Some(Asked::Reask { held: None, why });
             }
             Now::Unheld => {
-                return Err(ControlError::failed(format!(
-                    "the {app} window moved to another display while waiting, so nothing moved. Call list_windows on your displays, then place_window again"
-                )));
+                return Err(super::moved_error(app, "waiting"));
             }
             Now::Gone => {
-                return Err(ControlError::failed(format!(
-                    "the {app} window closed while waiting"
-                )));
+                return Err(super::closed_error(app, "waiting"));
             }
         }
         Ok(None)
@@ -615,7 +610,7 @@ impl Requesting<'_> {
 pub(in crate::control::agent) async fn request_window_loop(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     held: &mut Option<Held>,
     seq: u64,

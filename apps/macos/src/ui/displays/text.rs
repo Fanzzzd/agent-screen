@@ -194,10 +194,15 @@ impl Displays {
                 .into(),
                 LineLook::Plain,
             ),
+            _ if !self.targets().is_empty() => (
+                t("Click + to place the selected display, or drag it to adjust.",
+                    "点击 + 放置选中的显示器，也可以拖动微调。").into(),
+                LineLook::Plain,
+            ),
             _ => (
                 t(
-                    "Drag a display to arrange. Drag the menu bar to pick the main display.",
-                    "拖动显示器来排列，拖动菜单栏可设为主显示器。",
+                    "Click a display to see open positions, or drag it. Drag the menu bar to change the main display.",
+                    "点击显示器查看空位，或直接拖动。拖动菜单栏可设为主显示器。",
                 )
                 .into(),
                 LineLook::Plain,
@@ -267,6 +272,12 @@ impl Displays {
             && id != self.draft.main()
         {
             out.push(("displays-main", t("Set as Main", "设为主显示器").into()));
+        }
+        if self.recalled().is_some() {
+            out.push((
+                "displays-recall",
+                t("Load Saved Layout", "载入已存排列").into(),
+            ));
         }
         if self.draft.changed() {
             out.push(("displays-reset", t("Reset", "重置").into()));

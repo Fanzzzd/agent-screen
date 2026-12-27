@@ -26,6 +26,9 @@ pub struct Display<H> {
     /// Monotonic timestamp (ms) when `owner.connection` closed, while waiting
     /// out the disconnect grace period before ending (#189).
     pub disconnected_at_ms: Option<u64>,
+    /// Kept through a restart of the app, and its session hasn't called
+    /// since: no grace period runs while its client's process does.
+    pub awaits_client: bool,
     /// Set once the owning Agent Session stopped using the display.
     pub ended: Option<EndReason>,
     /// Windows Agent Screen put on this display, by id.
@@ -140,6 +143,11 @@ impl<H> Display<H> {
         }
     }
 
+    /// When its Disconnect Grace began, while it runs.
+    pub fn grace_since_ms(&self) -> Option<u64> {
+        self.disconnected_at_ms.filter(|_| !self.awaits_client)
+    }
+
     /// A live Agent Display: an Agent Session still uses it.
     pub fn is_live(&self) -> bool {
         self.owner.is_some() && !self.is_ended()
@@ -197,6 +205,34 @@ impl<H> Display<H> {
         self.record_serial.get(&window).copied()
     }
 
+    /// The serial of `target`'s record while the display holds that very
+    /// window: not returned, given away or being handed over. A window with
+    /// the same number in another process is not it.
+    pub fn settled_serial(&self, target: WindowTarget) -> Option<u64> {
+        let window = target.window_id;
+        self.records
+            .get(&window)
+            .filter(|r| r.target == target)
+            .filter(|_| !self.returned.contains(&window) && !self.given.contains(&window))
+            .filter(|_| !self.is_handing_over(window))?;
+        self.record_serial(window)
+    }
+
+    /// Every window with a `settled_serial`, with it.
+    pub fn settled_records(&self) -> Vec<(WindowTarget, u64)> {
+        self.records
+            .values()
+            .filter_map(|r| Some((r.target, self.settled_serial(r.target)?)))
+            .collect()
+    }
+
+    /// Monotonic stamp over record and give-back mutations on this display,
+    /// used to reject stale off-thread sweep probes when ownership changes
+    /// mid-probe.
+    pub fn record_serial_stamp(&self) -> (u64, u64) {
+        (self.next_record_serial, self.give_back_serial)
+    }
+
     pub fn is_handing_over(&self, window: WindowId) -> bool {
         self.handing_over.contains_key(&window)
     }
@@ -217,6 +253,7 @@ impl<H> Display<H> {
         {
             // Placed here again: no longer away on its own.
             handed.left = false;
+            handed.pending_recovery = false;
             self.bump_record_serial(target.window_id);
             return;
         }
@@ -231,6 +268,7 @@ impl<H> Display<H> {
                 disposition: None,
                 home,
                 left: false,
+                pending_recovery: false,
             },
         );
         self.bump_record_serial(target.window_id);
@@ -345,7 +383,22 @@ impl<H> Display<H> {
                 disposition: None,
                 home: None,
                 left: false,
+                pending_recovery: false,
             })
             .disposition = Some(disposition);
+    }
+
+    /// Mark a recorded window as waiting for an agent to recover its
+    /// placement. Bumps its record serial so older placements can't clear it.
+    pub fn set_pending_recovery(&mut self, window: WindowId, pending: bool) -> bool {
+        let Some(record) = self.records.get_mut(&window) else {
+            return false;
+        };
+        if record.pending_recovery == pending {
+            return true;
+        }
+        record.pending_recovery = pending;
+        self.bump_record_serial(window);
+        true
     }
 }

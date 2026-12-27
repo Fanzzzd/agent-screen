@@ -137,14 +137,14 @@ pub fn accept_line() -> Vec<u8> {
     reply_line(&json!({ "id": 0, "result": { "version": PIPE_PROTOCOL_VERSION } }))
 }
 
-fn reply_line(value: &Value) -> Vec<u8> {
+pub(crate) fn reply_line(value: &Value) -> Vec<u8> {
     let mut line = serde_json::to_vec(value).expect("reply");
     line.push(b'\n');
     line
 }
 
 /// Only the parts of a JSON-RPC line the pipe looks at.
-#[derive(Deserialize)]
+#[derive(Deserialize, Default)]
 struct Head {
     #[serde(default)]
     id: Option<Value>,
@@ -162,11 +162,7 @@ struct HeadParams {
 }
 
 fn head(line: &[u8]) -> Head {
-    serde_json::from_slice(line).unwrap_or(Head {
-        id: None,
-        method: None,
-        params: None,
-    })
+    serde_json::from_slice(line).unwrap_or_default()
 }
 
 /// A request the app hasn't answered: its id, its method and, for a tool
@@ -655,7 +651,7 @@ fn spawn_parent_watch(watch: impl FnOnce() + Send + 'static) {
 
 /// Block until `pid` exits, through kqueue.
 #[cfg(target_os = "macos")]
-fn watch_exit(pid: i32) -> std::io::Result<()> {
+pub fn watch_exit(pid: i32) -> std::io::Result<()> {
     let ident =
         usize::try_from(pid).map_err(|_| std::io::Error::from(std::io::ErrorKind::InvalidInput))?;
     // SAFETY: plain kqueue calls on a descriptor this function owns.
@@ -714,7 +710,7 @@ fn watch_exit(pid: i32) -> std::io::Result<()> {
 
 /// Block until `pid` exits, through `pidfd_open(2)` + `poll(2)`.
 #[cfg(target_os = "linux")]
-fn watch_exit(pid: i32) -> std::io::Result<()> {
+pub fn watch_exit(pid: i32) -> std::io::Result<()> {
     struct PidFd(libc::c_int);
     impl Drop for PidFd {
         fn drop(&mut self) {

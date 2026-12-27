@@ -141,7 +141,7 @@ fn test() -> Result<()> {
             && pressed.first_text().contains('7'),
         pressed.first_text(),
     );
-    check("and still shows the window", has_image(&pressed), "");
+    check("and leaves out the window image", !has_image(&pressed), "");
 
     let eight = button(&state, "8").context("no button 8")?;
     let quiet = client.tool(
@@ -155,15 +155,17 @@ fn test() -> Result<()> {
         quiet.first_text(),
     );
 
-    // The default stays the whole state.
     let default = client.tool(
         "act_on_element",
         at(json!({ "element": seven, "action": "press" })),
     )?;
     check(
-        "a press without result returns the whole window state",
-        default.first_text().contains("elements.") && default.first_text().len() * 2 > full_len,
-        format!("{} bytes", default.first_text().len()),
+        "a press returns a window image and just the changed calculator rows",
+        !default.is_error
+            && has_image(&default)
+            && default.first_text().contains("~ ")
+            && default.first_text().len() * 2 < full_len,
+        default.first_text(),
     );
 
     // end_display names the window left for review (#283).

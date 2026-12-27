@@ -73,11 +73,6 @@ pub(in crate::control::agent) async fn settle_display(
     .detach();
 }
 
-/// Wait until the display stops changing after an action, so the
-/// screenshot shows its result: no new frame for 120 ms, after the first
-/// change, or 500 ms with none; at most 1.5 s.
-/// While agents act, the display streams at 30 fps at thumbnail size, and
-/// ScreenCaptureKit only delivers a frame when something changed.
 /// The small stream that counts a display's changes, at the size it runs.
 fn change_pixels(size: (f64, f64)) -> (u32, u32) {
     (416, crate::num::round_u32(416.0 * size.1 / size.0))
@@ -201,6 +196,11 @@ fn keep_counting(id: DisplayId, cx: &mut AsyncApp) {
     .detach();
 }
 
+/// Wait until the display stops changing after an action, so the
+/// screenshot shows its result: no new frame for 120 ms, after the first
+/// change, or 500 ms with none; at most 1.5 s.
+/// While agents act, the display streams at 30 fps at thumbnail size, and
+/// ScreenCaptureKit only delivers a frame when something changed.
 async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
     if !crate::control::ui_bridge::stream_available() {
         cx.background_executor()

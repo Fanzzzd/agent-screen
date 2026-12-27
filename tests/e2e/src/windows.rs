@@ -154,12 +154,43 @@ pub fn card_of(pid: u32, width: f64) -> Option<Frame> {
         .map(|w| w.card())
 }
 
+/// Capture `card` under target/e2e as `name`, and print where as `label`;
+/// nothing without a card.
+pub fn capture_card(name: &str, label: &str, card: Option<&Frame>) -> anyhow::Result<()> {
+    if let Some(c) = card {
+        let file = crate::capture(name, [c.x, c.y, c.width, c.height])?;
+        crate::e2e_println!("     {label}: {}", file.display());
+    }
+    Ok(())
+}
+
 pub fn windows_of(pid: u32) -> Vec<Frame> {
     probe(&["windows", &pid.to_string()])
         .unwrap_or_default()
         .lines()
         .filter_map(|line| serde_json::from_str(line).ok())
         .collect()
+}
+
+/// Reject incomplete results before quitting an app. AX includes minimized
+/// windows without the private backing surfaces in Core Graphics' full list.
+pub fn app_window_ids(pid: u32) -> anyhow::Result<Vec<u64>> {
+    let pid = pid.to_string();
+    parse_windows(probe(&["windows", &pid]), probe(&["axwindows", &pid]))
+}
+
+fn parse_windows(
+    visible: anyhow::Result<String>,
+    ax: anyhow::Result<String>,
+) -> anyhow::Result<Vec<u64>> {
+    let mut ids: Vec<u64> = serde_json::from_str(&ax?)?;
+    for line in visible?.lines() {
+        let frame: Frame = serde_json::from_str(line)?;
+        if frame.layer == 0 && !ids.contains(&frame.id) {
+            ids.push(frame.id);
+        }
+    }
+    Ok(ids)
 }
 
 pub fn pid_of(pattern: &str) -> Option<u32> {
@@ -322,8 +353,30 @@ pub fn restore(before: &Snapshot) {
 
 #[cfg(test)]
 mod tests {
-    use super::names_profile;
+    use super::{names_profile, parse_windows};
     use std::path::Path;
+
+    #[test]
+    fn only_a_successful_empty_probe_means_no_windows() {
+        let failed = || Err(anyhow::anyhow!("probe failed"));
+        assert!(parse_windows(failed(), Ok("[]".into())).is_err());
+        assert!(parse_windows(Ok(String::new()), failed()).is_err());
+        assert!(
+            parse_windows(Ok(String::new()), Ok("[]".into()))
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn a_malformed_window_invalidates_the_whole_list() {
+        let frame = r#"{"id":1,"layer":0,"x":0,"y":0,"width":50,"height":50}"#;
+        let ax = || Ok("[2]".into());
+        assert_eq!(parse_windows(Ok(frame.into()), ax()).unwrap(), [2, 1]);
+        assert!(parse_windows(Ok(format!("{frame}\n{{}}")), ax()).is_err());
+        assert!(parse_windows(Ok(format!("{frame}\nbroken")), ax()).is_err());
+        assert!(parse_windows(Ok(frame.into()), Ok("[2,null]".into())).is_err());
+    }
 
     #[test]
     fn a_profile_with_parentheses_and_spaces_matches_only_as_a_whole_argument() {

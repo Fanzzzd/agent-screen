@@ -9,8 +9,6 @@ mod overlay;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod portal;
 #[cfg(target_os = "linux")]
-mod theme;
-#[cfg(target_os = "linux")]
 mod viewer;
 
 #[cfg(target_os = "linux")]
@@ -51,6 +49,12 @@ const VIEWER_WIDTH: f32 = 1040.0;
 const VIEWER_HEIGHT: f32 = 680.0;
 #[cfg(target_os = "linux")]
 const TRAY_RPC_TIMEOUT: Duration = Duration::from_secs(2);
+#[cfg(target_os = "linux")]
+const WINDOW_CLOSE_SETTLE: Duration = Duration::from_millis(50);
+#[cfg(target_os = "linux")]
+const GPU_TEARDOWN_WAIT_MAX: Duration = Duration::from_millis(1000);
+#[cfg(target_os = "linux")]
+const GPU_TEARDOWN_POLL: Duration = Duration::from_millis(10);
 
 /// Startup behavior options for the Linux desktop shell.
 #[cfg(target_os = "linux")]
@@ -62,7 +66,8 @@ pub(crate) struct DesktopOptions {
 
 #[cfg(target_os = "linux")]
 enum UiEvent {
-    DisplaysChanged(Vec<UiDisplaySnapshot>),
+    DisplaysChanged,
+    Present,
     OpenViewer(Option<DisplayId>),
     Quit,
 }
@@ -83,7 +88,9 @@ impl ShellState {
         if let Some(handle) = self.viewer {
             let updated = cx.update(|cx| {
                 handle.update(cx, |view, window, cx| {
-                    view.select_display(display_id, window, cx);
+                    if display_id.is_some() {
+                        view.select_display(display_id, window, cx);
+                    }
                     window.activate_window();
                 })
             });
@@ -102,7 +109,7 @@ impl ShellState {
                     cx,
                 ))),
                 titlebar: Some(TitlebarOptions {
-                    title: Some("Agent Screen".into()),
+                    title: Some(agent_screen_ui::APP_NAME.into()),
                     ..Default::default()
                 }),
                 focus: true,
@@ -111,7 +118,12 @@ impl ShellState {
                 is_movable: true,
                 is_resizable: true,
                 is_minimizable: true,
+                window_decorations: Some(gpui::WindowDecorations::Client),
                 app_id: Some("agent-screen".into()),
+                icon: image::load_from_memory(agent_screen_ui::APP_ICON)
+                    .ok()
+                    .and_then(|source| gpui::BgraImage::from_rgba(source.into_rgba8()).ok())
+                    .map(Arc::new),
                 ..Default::default()
             };
             cx.open_window(options, move |window, cx| {
@@ -128,18 +140,22 @@ impl ShellState {
         }
     }
 
-    async fn sync_displays(&mut self, displays: Vec<UiDisplaySnapshot>, cx: &mut AsyncApp) {
+    async fn sync_displays(&mut self, cx: &mut AsyncApp) {
+        let displays = self.core.ui_snapshots();
+
         let should_open_overlay = cx.update(|cx| {
+            let mut viewer_active = false;
             if let Some(handle) = self.viewer {
                 let ok = handle.update(cx, |view, window, cx| {
                     view.sync_displays(displays.clone(), window, cx);
+                    viewer_active = window.is_window_active();
                 });
                 if ok.is_err() {
                     self.viewer = None;
                 }
             }
 
-            if displays.is_empty() {
+            if displays.is_empty() || viewer_active {
                 if let Some(handle) = self.overlay.take() {
                     handle
                         .update(cx, |_, window, _| window.remove_window())
@@ -185,12 +201,12 @@ impl ShellState {
         }
     }
 
-    fn shutdown(&mut self, cx: &mut AsyncApp) {
+    async fn shutdown(&mut self, cx: &mut AsyncApp) {
         cx.update(|cx| {
             if let Some(handle) = self.viewer.take() {
                 handle
-                    .update(cx, |view, window, cx| {
-                        view.prepare_close(window, cx);
+                    .update(cx, |view, window, _| {
+                        view.prepare_close();
                         window.remove_window();
                     })
                     .ok();
@@ -200,8 +216,19 @@ impl ShellState {
                     .update(cx, |_, window, _| window.remove_window())
                     .ok();
             }
-            cx.quit();
+            // Close any remaining GPUI windows before quitting so no
+            // WaylandWindow outlives WaylandConnection when App drops.
+            for window in cx.windows() {
+                window
+                    .update(cx, |_, window, _| window.remove_window())
+                    .ok();
+            }
         });
+        // Let GPUI's foreground executor run WaylandWindow::drop's deferred
+        // `close()` tasks and flush Wayland destroy requests before stopping
+        // the event loop.
+        cx.background_executor().timer(WINDOW_CLOSE_SETTLE).await;
+        cx.update(|cx| cx.quit());
     }
 }
 
@@ -234,7 +261,9 @@ pub(crate) fn run_desktop(
     }
 
     let rt_handle = rt.clone();
-    let app = gpui_platform::application().with_quit_mode(QuitMode::Explicit);
+    let app = gpui_platform::application()
+        .with_assets(agent_screen_ui::Assets)
+        .with_quit_mode(QuitMode::Explicit);
     app.run(move |cx: &mut App| {
         // Pinned GPUI treats WindowKind::LayerShell as a managed window on X11,
         // so only enable the passive Peek overlay when running on Wayland.
@@ -257,20 +286,25 @@ pub(crate) fn run_desktop(
             if opts.open_viewer_on_start {
                 shell.open_or_focus_viewer(None, cx).await;
             }
-            let initial = shell.core.ui_snapshots();
-            if !initial.is_empty() {
-                shell.sync_displays(initial, cx).await;
-            }
+            shell.sync_displays(cx).await;
             while let Some(event) = ui_rx.recv().await {
                 match event {
-                    UiEvent::DisplaysChanged(displays) => {
-                        shell.sync_displays(displays, cx).await;
+                    UiEvent::DisplaysChanged => {
+                        shell.sync_displays(cx).await;
+                    }
+                    UiEvent::Present => {
+                        shell.open_or_focus_viewer(None, cx).await;
+                        shell.sync_displays(cx).await;
                     }
                     UiEvent::OpenViewer(id) => {
                         shell.open_or_focus_viewer(id, cx).await;
+                        if id.is_none() && let Some(handle) = shell.viewer {
+                            cx.update(|cx| handle.update(cx, Viewer::show_peek)).ok();
+                        }
+                        shell.sync_displays(cx).await;
                     }
                     UiEvent::Quit => {
-                        shell.shutdown(cx);
+                        shell.shutdown(cx).await;
                         break;
                     }
                 }
@@ -279,6 +313,7 @@ pub(crate) fn run_desktop(
         .detach();
     });
 
+    wait_for_gpu_teardown_threads();
     shutdown.cancel();
 }
 
@@ -292,10 +327,20 @@ fn spawn_bridge(
     ui_tx: mpsc::UnboundedSender<UiEvent>,
     mut open_viewer_rx: mpsc::UnboundedReceiver<Option<DisplayId>>,
 ) {
+    // Subscribe synchronously before GPUI starts its initial sync and before
+    // awaiting tray registration so no display revision in the startup gap
+    // can be missed.
+    let present = ui_tx.clone();
+    let stop = shutdown.clone();
     rt.spawn(async move {
-        // Subscribe before awaiting tray registration so startup display updates
-        // are never missed while D-Bus is initializing.
-        let mut rev_rx = core.subscribe_ui();
+        match crate::linux::activation::serve(move || present.send(UiEvent::Present).is_ok()).await
+        {
+            Ok(_service) => stop.cancelled().await,
+            Err(err) => tracing::info!("desktop activation unavailable: {err}"),
+        }
+    });
+    let mut rev_rx = core.subscribe_ui();
+    rt.spawn(async move {
         let (tray_tx, mut tray_rx) = mpsc::unbounded_channel::<TrayAction>();
         let initial_snaps = core.ui_snapshots();
         let tray = tokio::select! {
@@ -306,7 +351,7 @@ fn spawn_bridge(
             }
             res = tokio::time::timeout(
                 TRAY_RPC_TIMEOUT,
-                TrayHandle::spawn(to_tray_snapshot(&initial_snaps), tray_tx),
+                TrayHandle::spawn(to_tray_snapshot(&initial_snaps), tray_tx, agent_screen_ui::APP_ICON),
             ) => match res {
                 Ok(Ok(handle)) => {
                     tracing::info!("ksni StatusNotifierItem tray registered");
@@ -327,7 +372,6 @@ fn spawn_bridge(
         for snap in &initial_snaps {
             seen_help.insert(snap.id, snap.help_reason.clone());
         }
-        ui_tx.send(UiEvent::DisplaysChanged(initial_snaps)).ok();
 
         loop {
             tokio::select! {
@@ -346,7 +390,7 @@ fn spawn_bridge(
                         break;
                     }
                     let snaps = core.ui_snapshots();
-                    ui_tx.send(UiEvent::DisplaysChanged(snaps.clone())).ok();
+                    ui_tx.send(UiEvent::DisplaysChanged).ok();
                     notify_new_help_requests(&snaps, &mut seen_help);
                     if let Some(ref handle) = tray {
                         tokio::select! {
@@ -389,12 +433,13 @@ fn handle_tray_action(
         TrayAction::OpenViewer(id) => {
             ui_tx.send(UiEvent::OpenViewer(id)).ok();
         }
-        TrayAction::ToggleTakeover(id) => {
-            let is_takeover = core.get_display(id).is_some_and(|d| d.is_in_takeover());
-            let res = if is_takeover {
+        TrayAction::SetTakeover(id, active) => {
+            let res = if !active {
                 core.ui_hand_back(id)
             } else {
-                core.ui_take_over(id).map(|_| ())
+                core.ui_take_over(id).map(|_| {
+                    ui_tx.send(UiEvent::OpenViewer(Some(id))).ok();
+                })
             };
             if let Err(err) = res {
                 tracing::warn!("tray takeover toggle failed for {id}: {err}");
@@ -418,7 +463,7 @@ fn to_tray_snapshot(displays: &[UiDisplaySnapshot]) -> TraySnapshot {
         .map(|d| TrayDisplayItem {
             id: d.id,
             label: d.label.clone(),
-            in_takeover: d.in_takeover,
+            in_takeover: d.user_takeover,
             help_requested: d.help_reason.is_some(),
         })
         .collect();
@@ -435,10 +480,10 @@ fn to_tray_snapshot(displays: &[UiDisplaySnapshot]) -> TraySnapshot {
             help_requested: t("Help Requested", "请求协助"),
             takeover: t("Takeover", "已接管"),
             working: t("Working", "运行中"),
-            open_viewer: t("Open Viewer", "打开查看器"),
-            let_agent_continue: t("Let Agent Continue", "交还给 Agent"),
+            open_viewer: t("Open Viewer", "打开 Viewer"),
+            let_agent_continue: t("Let Agent Continue", "让 Agent 继续"),
             take_over: t("Take Over", "接管"),
-            end_display: t("End Display", "结束屏幕"),
+            end_display: t("End Display", "结束显示器"),
             quit: t("Quit Agent Screen", "退出 Agent Screen"),
         },
     }
@@ -464,4 +509,78 @@ fn notify_new_help_requests(
         seen.insert(snap.id, snap.help_reason.clone());
     }
     seen.retain(|id, _| snaps.iter().any(|s| s.id == *id));
+}
+
+#[cfg(any(target_os = "linux", test))]
+fn is_gpu_teardown_thread(comm: &str) -> bool {
+    comm.trim() == "wgpu-atlas-recl"
+}
+
+/// Wait briefly after GPUI exits for its detached atlas reclaim thread to finish.
+///
+/// GPUI's `WgpuAtlas` spawns a detached `wgpu-atlas-reclaim` thread holding an
+/// `Arc<wgpu::Device>` that sleeps up to 250 ms between polls and is not joined
+/// on drop. Letting `main()` return into `libc::exit` while that thread still
+/// holds or destroys a Mesa `lavapipe` device races with `libLLVM` / Mesa
+/// process-exit destructors and can `SIGSEGV`. Waiting only on `wgpu-atlas-recl`
+/// covers device teardown (including Mesa's synchronous `vkDestroyDevice` join
+/// of `llvmpipe-*` workers) without stalling on drivers whose global `:disk$`
+/// cache threads stay alive until process exit.
+#[cfg(target_os = "linux")]
+fn wait_for_gpu_teardown_threads() {
+    let start = std::time::Instant::now();
+    let deadline = start + GPU_TEARDOWN_WAIT_MAX;
+    let mut waited = false;
+    loop {
+        let active = active_gpu_teardown_threads();
+        if active.is_empty() {
+            tracing::debug!(
+                elapsed_ms = start.elapsed().as_millis(),
+                waited,
+                "GPUI atlas reclaim teardown check complete"
+            );
+            return;
+        }
+        waited = true;
+        if std::time::Instant::now() >= deadline {
+            tracing::warn!(
+                threads = ?active,
+                "GPU teardown threads still active after {} ms; continuing exit",
+                GPU_TEARDOWN_WAIT_MAX.as_millis()
+            );
+            return;
+        }
+        std::thread::sleep(GPU_TEARDOWN_POLL);
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn active_gpu_teardown_threads() -> Vec<String> {
+    let Ok(entries) = fs_err::read_dir("/proc/self/task") else {
+        return Vec::new();
+    };
+    let mut active = Vec::new();
+    for entry in entries.flatten() {
+        let Ok(comm) = fs_err::read_to_string(entry.path().join("comm")) else {
+            continue;
+        };
+        if is_gpu_teardown_thread(&comm) {
+            active.push(comm.trim().to_owned());
+        }
+    }
+    active
+}
+
+#[cfg(test)]
+mod tests {
+    use super::is_gpu_teardown_thread;
+
+    #[test]
+    fn recognizes_gpu_teardown_thread_names() {
+        assert!(is_gpu_teardown_thread("wgpu-atlas-recl\n"));
+        assert!(!is_gpu_teardown_thread("llvmpipe-0\n"));
+        assert!(!is_gpu_teardown_thread("agent-s:disk$0\n"));
+        assert!(!is_gpu_teardown_thread("tokio-rt-worker\n"));
+        assert!(!is_gpu_teardown_thread("Worker-0\n"));
+    }
 }

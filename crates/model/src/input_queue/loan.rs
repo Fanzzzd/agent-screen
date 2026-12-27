@@ -16,8 +16,7 @@ impl Queue {
             };
             let admitted = self.grant.as_ref().is_some_and(|g| g.admits(&r.owner));
             if refuse(*id, admitted) {
-                r.status = Status::Stopped(Stop::Failed);
-                r.times.ended = Some(now);
+                r.end_unrun(Status::Stopped(Stop::Failed), now);
                 return false;
             }
             true
@@ -48,8 +47,7 @@ impl Queue {
         let id = self.waiting.remove(index)?;
         let r = self.requests.get_mut(&id)?;
         if !eligible(id) {
-            r.status = Status::Stopped(Stop::Failed);
-            r.times.ended = Some(now);
+            r.end_unrun(Status::Stopped(Stop::Failed), now);
             self.refresh_idle(now);
             self.tick(now);
             return None;
@@ -72,76 +70,116 @@ impl Queue {
         Some(id)
     }
 
-    /// The front request `id` runs now: its app is no longer in front.
-    /// A call waits for it, or, once the call answered `input_pending`, the
-    /// request's background run sends it, unless a newer action of the
-    /// agent replaced it first. False when it can't: it isn't queued, or
-    /// its display is in a Takeover.
+    /// The front request `id` runs now: its app is no longer in front. Only
+    /// while a call waits for it, as a loan does (`runnable`): the agent
+    /// whose call answered `input_pending` may withdraw it, and must not
+    /// race it (#698). False when it can't: it isn't queued, no call waits
+    /// for it, or its display is in a Takeover.
     pub fn start_front(&mut self, id: RequestId, now: u64) -> bool {
-        let paused = self
-            .requests
-            .get(&id)
-            .is_some_and(|r| self.takeovers.contains(&r.owner.display));
+        if !self
+            .request(id)
+            .is_some_and(|r| r.front && self.runnable(r))
+        {
+            return false;
+        }
         let Some(r) = self.requests.get_mut(&id) else {
             return false;
         };
-        if !r.front || r.status != Status::Queued || paused {
-            return false;
-        }
         r.status = Status::Running;
         r.times.started = Some(now);
         true
     }
 
-    /// The front request `id` ran (`sent`) or could not. One still queued
-    /// can only fail: its run ended before sending, as when it lapsed or
-    /// the window under its click changed.
-    pub fn finish_front(&mut self, id: RequestId, sent: bool, now: u64) -> bool {
-        let Some(r) = self.requests.get_mut(&id) else {
+    /// Checked right before a started front request sends its first event:
+    /// it may have been withdrawn, or its display taken over or ended,
+    /// since `start_front`. When false, `requeue_front` lets go of it.
+    pub fn front_may_send(&self, id: RequestId) -> bool {
+        self.request(id).is_some_and(|r| {
+            r.front
+                && r.status == Status::Running
+                && self.owners.get(&r.owner.display) == Some(&r.owner)
+                && !self.takeovers.contains(&r.owner.display)
+        })
+    }
+
+    /// The front request `id` ran to its end (`completed`) or could not.
+    /// `sent` says whether any of its input went out, None when its run
+    /// can't tell. One still queued can only fail, with nothing sent: its
+    /// run ended first, as when it lapsed or the window under its click
+    /// changed. One withdrawn while it ran reads completed if it ran all
+    /// the same, else withdrawn. One stopped while it ran, as when its
+    /// owner left, stays stopped for that reason, and its run still says
+    /// what it sent.
+    pub fn finish_front(
+        &mut self,
+        id: RequestId,
+        completed: bool,
+        sent: Option<bool>,
+        now: u64,
+    ) -> bool {
+        let Some(r) = self.requests.get_mut(&id).filter(|r| r.front) else {
             return false;
         };
-        let ends = match r.status {
-            Status::Running => true,
-            Status::Queued => !sent,
-            _ => false,
+        let (status, sent) = match r.status {
+            Status::Running | Status::Stopping(_) if completed => (Status::Completed, sent),
+            Status::Running => (Status::Stopped(Stop::Failed), sent),
+            Status::Stopping(why) => (Status::Stopped(why), sent),
+            Status::Queued if !completed => (Status::Stopped(Stop::Failed), Some(false)),
+            Status::Stopped(_) if r.sent.is_none() => {
+                r.sent = sent;
+                return sent.is_some();
+            }
+            _ => return false,
         };
-        if !r.front || !ends {
-            return false;
-        }
-        r.status = if sent {
-            Status::Completed
-        } else {
-            Status::Stopped(Stop::Failed)
-        };
+        r.status = status;
+        r.sent = sent;
         r.times.ended = Some(now);
         true
     }
 
-    /// The front request `id` started, but its app came back to the front
-    /// before it sent anything: it waits again.
-    pub fn requeue_front(&mut self, id: RequestId) -> bool {
-        let Some(r) = self.requests.get_mut(&id) else {
+    /// The front request `id` started and sent nothing: its app came back
+    /// to the front, or `front_may_send` said no. It waits again, or, when
+    /// it was withdrawn meanwhile, it is over.
+    pub fn requeue_front(&mut self, id: RequestId, now: u64) -> bool {
+        let Some(r) = self.requests.get_mut(&id).filter(|r| r.front) else {
             return false;
         };
-        if !r.front || r.status != Status::Running {
-            return false;
+        match r.status {
+            Status::Running => {
+                r.status = Status::Queued;
+                r.times.started = None;
+            }
+            Status::Stopping(why) => r.end_unrun(Status::Stopped(why), now),
+            _ => return false,
         }
-        r.status = Status::Queued;
-        r.times.started = None;
         true
     }
 
-    /// `owner` acted on its display another way: what it queued earlier no
-    /// longer applies, as when a newer action replaces it.
-    pub fn replace_fronts(&mut self, owner: &Owner) {
-        self.drop_fronts(owner);
+    /// A call read how the front request `id` ended: the same action again
+    /// is a new one (`retry_of`), even while another call has yet to read
+    /// this one's end.
+    pub fn read_front(&mut self, id: RequestId) {
+        if let Some(r) = self.requests.get_mut(&id)
+            && r.front
+            && r.status.terminal()
+        {
+            r.read = true;
+        }
     }
 
-    /// Forget `owner`'s front requests still waiting, and those that ended:
-    /// a newer action replaced them, and no call reads them any more.
-    pub(super) fn drop_fronts(&mut self, owner: &Owner) {
+    /// `owner` acted on its display another way: what it queued earlier no
+    /// longer applies, as when a newer action replaces it. Forgets its front
+    /// requests still waiting, and those that ended. One that ended stays
+    /// while a call has yet to read how, a withdrawn one too: it may have
+    /// sent something. Those of an owner that is gone go here once read, as
+    /// no action of its own follows.
+    pub fn replace_fronts(&mut self, owner: &Owner) {
+        let owners = &self.owners;
         self.requests.retain(|_, r| {
-            !(r.front && r.owner == *owner && (r.status == Status::Queued || r.status.terminal()))
+            let ended = r.status.terminal() && !r.unread();
+            let gone = owners.get(&r.owner.display) != Some(&r.owner);
+            let replaced = r.owner == *owner && (r.status == Status::Queued || ended);
+            !(r.front && (replaced || (gone && ended)))
         });
     }
 
@@ -201,6 +239,7 @@ impl Queue {
             _ => return false,
         };
         r.times.ended = Some(now);
+        r.sent = Some(input == Input::Sent);
         self.active = None;
         // The holding session's next loan is over, with no pop-up of its
         // own to hold for (`hold_popup` would have begun a new hold): what

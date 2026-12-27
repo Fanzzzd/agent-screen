@@ -1,5 +1,5 @@
 use super::bootstrap::{TIDIED, leave_dock};
-use super::{By, Shell, contains, thumbnail_pixels};
+use super::{By, Shell, contains};
 use crate::core::Core;
 use crate::mac::native::{self, Native};
 use crate::mac::notify::Note;
@@ -13,7 +13,18 @@ use agent_screen_model::request::{Ask, Kind};
 use agent_screen_model::{card, peek as peek_intent};
 use gpui::{App, AppContext, Bounds, Context, size};
 use std::cell::Cell;
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
+
+fn review_lifetime<H>(
+    display: &crate::model::Display<H>,
+    opening: Option<crate::transit::Opening>,
+) -> Option<u64> {
+    let checking = crate::transit::Opening::Checking(display.id, display.lifetime);
+    (display.owner.is_some()
+        && display.ended.is_some_and(EndReason::returns_handovers)
+        && opening != Some(checking))
+    .then_some(display.lifetime)
+}
 
 impl Shell {
     pub(super) fn native(&mut self, event: Native, cx: &mut Context<Self>) {
@@ -63,9 +74,13 @@ impl Shell {
             }
             Native::Menu(action) => self.menu(&action, cx),
             Native::UserTookInput => self.user_took_input(cx),
-            Native::SessionPaused(why) => self.session_paused(why, cx),
+            Native::SessionPaused(why) => {
+                crate::mac::viewer_input::finish_resize();
+                self.session_paused(why, cx);
+            }
             Native::StopChord => self.stop_autonomy(crate::autonomy::Source::Chord, cx),
-            Native::GraceOver => self.grace_over(cx),
+            Native::LockTimedOut => self.lock_timed_out(cx),
+            Native::LockModsChanged => self.repaint_bar(cx),
             Native::NotificationClicked {
                 display,
                 request,
@@ -80,7 +95,10 @@ impl Shell {
             Native::LauncherTyped => self.launcher_typed(cx),
             Native::Activated { pid, previous, at } => self.activated(pid, previous, at, cx),
             Native::UserClicked { x, y } => self.user_clicked((x, y), cx).detach(),
-            Native::UpdateReady => self.update_ready(cx),
+            Native::UpdateReady { followed } => self.update_ready(followed, cx),
+            Native::DisplaysLost => self.core.update(cx, Core::displays_lost),
+            Native::UpdateChanged => self.update_changed(cx),
+            Native::ViewerResized => self.viewer_resized(cx),
             Native::MenuBarClick { display, x } => self.menu_bar(display, x, cx),
             // A press in the Viewer: it takes the keyboard, as a click there
             // does.
@@ -92,6 +110,7 @@ impl Shell {
             Native::SpaceChanged => {
                 self.space_epoch
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::mac::viewer_input::refresh_spaces();
                 self.gather_stray_spaces(cx);
             }
             Native::ColorsChanged => {
@@ -150,23 +169,9 @@ impl Shell {
         }
     }
 
-    fn grace_over(&mut self, cx: &mut Context<Self>) {
-        // An armed grant, even one Allow made the user's.
-        if self
-            .core
-            .read(cx)
-            .input_queue
-            .queue
-            .grant()
-            .is_some_and(|g| g.armed)
-        {
-            crate::mac::activity::interrupted();
-            tracing::info!("autonomy: YOLO's grace is over; the grant ends");
-            self.revoke_input(cx);
-        }
-    }
-
     fn screens_changed(&mut self, cx: &mut Context<Self>) {
+        crate::mac::viewer_input::finish_resize();
+        crate::mac::viewer_input::refresh_spaces();
         self.refit_viewer(cx);
         self.space_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -180,7 +185,7 @@ impl Shell {
             self.revoke_input(cx);
         }
         self.core.update(cx, |core, cx| {
-            core.repark(cx);
+            core.displays_changed(cx);
             core.hold_modes(cx);
             core.relabel();
             core.read_uc(cx);
@@ -245,7 +250,7 @@ impl Shell {
             && (self.autonomy_seen != Some(seen)
                 || self.settings_displays != self.settings_displays_of(core));
         self.autonomy_seen = Some(seen);
-        self.notify_displays(core, cx);
+        self.review_lifetimes = self.notify_displays(core, cx);
         let gone_all: Vec<DisplayId> = self.known_all.difference(&all_ids).copied().collect();
         for id in &gone_all {
             notify::update(*id, "", "", None);
@@ -253,13 +258,7 @@ impl Shell {
         }
         self.known_all = all_ids;
         let gone: Vec<DisplayId> = self.known.difference(&ids).copied().collect();
-        let new: Vec<(DisplayId, (f64, f64))> = core
-            .displays
-            .virtual_displays()
-            .filter(|d| !self.known.contains(&d.id))
-            .map(|d| (d.id, (d.width, d.height)))
-            .collect();
-        let added = !new.is_empty();
+        let added = !ids.is_subset(&self.known);
         let ended: HashSet<DisplayId> = core
             .displays
             .virtual_displays()
@@ -270,13 +269,6 @@ impl Shell {
         let newly_ended = ended.difference(&self.ended).count() > 0;
         self.ended = ended;
         self.known.clone_from(&ids);
-        // Every virtual display keeps a 1 fps thumbnail stream, so Peek and the
-        // Viewer open on a frame at most a second old.
-        for (id, size) in new {
-            self.streams.update(cx, |s, cx| {
-                s.want(id, "warm", 1, thumbnail_pixels(size), cx);
-            });
-        }
         for id in &gone {
             self.streams.update(cx, |s, cx| s.drop_display(*id, cx));
         }
@@ -345,7 +337,7 @@ impl Shell {
             (core.park_setting(), core.uc_recommended)
         };
         // An agent changed an App Note (ADR 0037).
-        let notes = crate::app_notes::revision();
+        let notes = crate::state::store().app_notes_revision();
         if notes != self.app_notes_seen {
             self.app_notes_seen = notes;
             self.push_setup(cx);
@@ -357,14 +349,15 @@ impl Shell {
                 handle.update(cx, |d, _, cx| d.set_park(park, cx)).ok();
             }
         }
-        // Sparkle's Install and Relaunch asks this count on the main thread,
+        // Sparkle's delegate asks this count on the main thread,
         // whenever the user clicks it: keep it current, not only while an
         // update waits (ADR 0012).
         let uses = self.display_uses(cx);
-        update::set_agents_using(agent_screen_model::update::agents_using(&uses));
+        update::set_agents_lose(agent_screen_model::update::agents_lose(&uses));
     }
 
-    fn notify_displays(&self, core: &Core, cx: &Context<Self>) {
+    fn notify_displays(&self, core: &Core, cx: &Context<Self>) -> HashMap<DisplayId, u64> {
+        let mut reviews = HashMap::new();
         for display in &core.displays.list {
             let task = display.owner.as_ref().map_or("", |o| o.title.as_str());
             let input = core.input_queue.queue.waiting().find(|r| {
@@ -438,21 +431,35 @@ impl Shell {
                 ),
                 _ => notify::withdraw_control(display.id),
             }
-            // An agent left windows on its display: tell the user once.
-            if display.owner.is_some()
-                && display.is_ended()
-                && !self.ended.contains(&display.id)
-                && display.ended != Some(EndReason::ClosedByUser)
-            {
-                let id = display.id;
+            let id = display.id;
+            let review = review_lifetime(display, core.transit_opening);
+            let previous = self.review_lifetimes.get(&id).copied();
+            if previous.is_some() && previous != review {
+                notify::withdraw_review(id);
+            }
+            if let Some(lifetime) = review {
+                reviews.insert(id, lifetime);
+                if previous == review {
+                    continue;
+                }
                 let agent = display.agent_name().to_string();
                 let task = task.to_string();
                 let disconnected = display.ended == Some(EndReason::Disconnected);
-                cx.spawn(async move |_, cx| {
+                cx.spawn(async move |this, cx| {
                     let windows = cx
                         .background_spawn(async move { windows::on_display(id).len() })
                         .await;
-                    if windows > 0 {
+                    if windows > 0
+                        && this
+                            .read_with(cx, |shell, cx| {
+                                let core = shell.core.read(cx);
+                                core.displays
+                                    .get(id)
+                                    .and_then(|d| review_lifetime(d, core.transit_opening))
+                                    == Some(lifetime)
+                            })
+                            .unwrap_or(false)
+                    {
                         let note = if disconnected {
                             Note::Disconnected { windows }
                         } else {
@@ -464,6 +471,7 @@ impl Shell {
                 .detach();
             }
         }
+        reviews
     }
 
     /// Record whether every display shares one Space ("Displays have
@@ -543,7 +551,7 @@ impl Shell {
         while let Some(display) = self.notices.front().map(|n| n.display) {
             self.notices.dismiss(display);
         }
-        self.update_later(cx);
+        self.update_close(cx);
         if !self.dock_windows_open() {
             leave_dock(cx);
         }
@@ -578,4 +586,34 @@ impl Shell {
             }
         }
     }
+}
+
+#[test]
+fn review_waits_for_the_probe_and_expires_on_display_reuse() {
+    use crate::model::{DEFAULT_SIZE, Displays, Owner};
+    use crate::transit::Opening;
+
+    let mut displays = Displays::default();
+    let owner = Owner {
+        session_key: "session".into(),
+        client: "Codex".into(),
+        title: "Task".into(),
+        connection: 1,
+    };
+    displays.add(7, "Source".into(), DEFAULT_SIZE, Some(owner.clone()), ());
+    assert!(displays.end(7, EndReason::Disconnected));
+    let display = displays.get(7).unwrap();
+    let lifetime = display.lifetime;
+    let pending = Some(Opening::Checking(7, lifetime));
+    assert_eq!(review_lifetime(display, pending), None);
+    assert_eq!(review_lifetime(display, None), Some(lifetime));
+    displays.remove(7);
+    displays.add(7, "Transit".into(), DEFAULT_SIZE, None, ());
+    assert_eq!(review_lifetime(displays.get(7).unwrap(), None), None);
+    displays.remove(7);
+    displays.add(7, "Next".into(), DEFAULT_SIZE, Some(owner), ());
+    assert!(displays.end(7, EndReason::Finished));
+    let next = displays.get(7).unwrap();
+    assert_ne!(next.lifetime, lifetime);
+    assert_eq!(review_lifetime(next, pending), Some(next.lifetime));
 }

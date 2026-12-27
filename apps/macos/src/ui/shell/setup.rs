@@ -14,7 +14,7 @@ impl Shell {
     /// Permissions on and no restart pending, as Settings shows them: its
     /// panes rather than the setup.
     pub(super) fn setup_ready(&self) -> bool {
-        !self.previews.setup && self.permissions.complete() && !self.restart
+        !self.previews.setup && self.permissions.ready()
     }
 
     /// Open Settings at `pane`.
@@ -55,8 +55,8 @@ impl Shell {
     /// Anyway. A preview never installs.
     pub(crate) fn settings_restart(&mut self, anyway: bool, cx: &mut Context<Self>) {
         use agent_screen_model::settings::Confirm;
-        let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
-        if !anyway && (agents > 0 || self.previews.update) {
+        let agents = agent_screen_model::update::agents_lose(&self.display_uses(cx));
+        if !anyway && (!agents.is_empty() || self.previews.update) {
             self.open_confirm(Confirm::Restart, cx);
             return;
         }
@@ -67,7 +67,7 @@ impl Shell {
             return;
         }
         tracing::info!("update: the user chose Restart to Update in Settings");
-        update::install();
+        update::restart(agents);
     }
 
     /// Settings came to the front: fixes made in System Settings, Finder
@@ -172,12 +172,8 @@ impl Shell {
 
     /// An agent's call failed for want of `state`'s permissions or a
     /// reopen: show the setup window, once per state, so closing it sticks.
-    pub(crate) fn setup_for_agent(
-        &mut self,
-        state: (Vec<Permission>, bool),
-        cx: &mut Context<Self>,
-    ) {
-        if self.setup_shown_for.as_ref() == Some(&state) {
+    pub(crate) fn setup_for_agent(&mut self, state: permissions::Status, cx: &mut Context<Self>) {
+        if self.setup_shown_for == Some(state) {
             return;
         }
         self.setup_shown_for = Some(state);
@@ -294,7 +290,8 @@ impl Shell {
             } else {
                 update::pending()
             },
-            agents_using: agent_screen_model::update::agents_using(&self.display_uses(cx)),
+            stage: update::follow::stage(),
+            agents_lose: agent_screen_model::update::agents_lose(&self.display_uses(cx)).len(),
         };
         if update_state.pending.is_none()
             && self.confirm == Some(agent_screen_model::settings::Confirm::Restart)
@@ -305,14 +302,10 @@ impl Shell {
     }
 
     pub(super) fn push_setup(&mut self, cx: &mut Context<Self>) {
-        let (status, waiting, restart) = if self.previews.setup {
-            let none = permissions::Status {
-                screen: false,
-                accessibility: false,
-            };
-            (none, Some(Permission::ALL[0]), false)
+        let (status, waiting) = if self.previews.setup {
+            (permissions::Status::default(), Some(Permission::ALL[0]))
         } else {
-            (self.permissions, self.perm_wait.permission, self.restart)
+            (self.permissions, self.perm_wait.permission)
         };
         let stuck_reason = if self.previews.setup {
             self.previews.stuck
@@ -326,7 +319,7 @@ impl Shell {
             .as_ref()
             .map(|(client, at)| (shown_client(client), crate::i18n::day(*at)));
         let Some(handle) = self.setup else { return };
-        let ready = status.complete() && !restart;
+        let ready = status.ready();
         let agents = self.setup_agents(ready);
         let registered = self.registered.clone();
         let notifications = if self.previews.notifications {
@@ -340,6 +333,7 @@ impl Shell {
             self.colorsync_error.clone(),
         );
         let aerospace = self.aerospace;
+        let omniwm = crate::mac::omniwm::status();
         let pinned: Vec<String> = self.conflicts.iter().map(|(w, _)| w.clone()).collect();
         let wallpaper = (
             crate::mac::app::custom_wallpaper(),
@@ -373,13 +367,14 @@ impl Shell {
                 setup.displays = displays;
                 setup.glow_caption = glow_caption;
                 setup.aerospace = aerospace;
+                setup.omniwm = omniwm;
                 setup.pinned = pinned;
                 (setup.wallpaper, setup.wallpaper_choice) = wallpaper;
                 (setup.park, setup.uc_recommended) = park;
                 setup.update_channel = update_channel;
                 setup.reports_on = reports_on;
                 setup.transit_on = transit_on;
-                setup.app_notes = crate::app_notes::all();
+                setup.app_notes = crate::state::store().app_notes();
                 setup.temporary = temporary;
                 setup.moving = moving;
                 setup.reset = reset;
@@ -389,7 +384,6 @@ impl Shell {
                 (setup.colorsync, setup.colorsync_busy, setup.colorsync_error) = colorsync;
                 setup.waiting = waiting;
                 setup.stuck_reason = stuck_reason;
-                setup.restart = restart;
                 setup.agent = agent;
                 setup.earlier = earlier;
                 setup.agents = agents;

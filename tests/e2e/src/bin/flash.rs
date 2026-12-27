@@ -9,7 +9,7 @@ use std::process::ExitCode;
 
 use agent_screen_tests::{
     McpClient, e2e_println, env_count, env_is, in_test_app, instance, json, now_ms,
-    quit_discarding, run, running, sh, skip, sleep_ms, tool, wait_for_idle, watch_flash,
+    quit_discarding, run, running, sh, skip, sleep_ms, tool, wait_for_unlocked, watch_flash,
 };
 use anyhow::{Context, Result};
 
@@ -17,7 +17,7 @@ fn main() -> ExitCode {
     if running("TextEdit") {
         skip("TextEdit is the user's");
     }
-    if instance().is_some() && !wait_for_idle() {
+    if instance().is_some() && !wait_for_unlocked() {
         return ExitCode::FAILURE;
     }
     run(|| {

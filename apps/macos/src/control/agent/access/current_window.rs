@@ -5,21 +5,14 @@ use crate::control::off;
 use crate::core::Core;
 use crate::mac::{app, windows};
 use crate::model::{DisplayId, WindowTarget};
-use agent_screen_model::{autonomy, held::Held};
+use agent_screen_model::{autonomy, held::Held, held::NowState};
 use gpui::{AsyncApp, Entity};
 
 /// Where a window `place_window` asked for is when the user answers.
-pub(in crate::control::agent) enum Now {
-    Gone,
-    /// On the asking display already.
-    Here,
-    Held(Held),
-    /// On the user's screen, and no other session holds it.
-    Users(windows::Window),
-    /// On one of the asker's own other displays, or a display no session
-    /// uses.
-    Unheld,
-}
+/// `Here`: on the asking display already. `Users`: on the user's screen, and
+/// no other session holds it. `Unheld`: on one of the asker's own other
+/// displays, or a display no session uses.
+pub(in crate::control::agent) type Now = NowState<windows::Window>;
 
 /// Where window `target` is now, as the session of display `id` sees it.
 pub(in crate::control::agent) async fn where_now(

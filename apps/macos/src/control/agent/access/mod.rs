@@ -23,7 +23,6 @@ use agent_screen_model::access;
 use agent_screen_model::access::{ChatAction, Instruction};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value, json};
-use std::time::Duration;
 
 /// Error answered when a newer `place_window` request supersedes an in-flight one.
 pub(in crate::control) fn withdrawn_error(app: &str) -> ControlError {
@@ -32,9 +31,17 @@ pub(in crate::control) fn withdrawn_error(app: &str) -> ControlError {
     ))
 }
 
-/// How long a wait for control's look at the display may take before it
-/// tells the agent without a screenshot (ADR 0027).
-pub(super) const LOOK_LIMIT: Duration = Duration::from_secs(3);
+/// Error answered when the window left for another display while `phase`.
+fn moved_error(app: &str, phase: &str) -> ControlError {
+    ControlError::failed(format!(
+        "the {app} window moved to another display while {phase}, so nothing moved. Call list_windows on your displays, then place_window again"
+    ))
+}
+
+/// Error answered when the window closed while `phase`.
+fn closed_error(app: &str, phase: &str) -> ControlError {
+    ControlError::failed(format!("the {app} window closed while {phase}"))
+}
 
 /// A wait for control's look at display `id` after a Done Signal: the
 /// whole display, as a screenshot call gives it. None when it can't be
@@ -67,6 +74,10 @@ pub(super) fn look_at(
     }
 }
 
+fn agent_resumed_note(signal_tag: &str) -> Value {
+    json!({ "action": "agentResumed", "signal": signal_tag })
+}
+
 /// requestControl with `resume`: the agent ends the Takeover itself after
 /// a Done Signal, having seen its step done (ADR 0027). The user sees the
 /// Resumed card with Take Over.
@@ -81,10 +92,7 @@ pub(super) fn resume_control(
     let resumed = core.update(cx, |c, cx| c.agent_resume(id, signal, &why, cx));
     match resumed {
         Ok(signal) => {
-            crate::mac::recording::note(
-                id,
-                json!({ "action": "agentResumed", "signal": signal.tag(), "reason": why }),
-            );
+            crate::mac::recording::note(id, agent_resumed_note(signal.tag()));
             crate::control::ui_bridge::agent_resumed(id, why, cx);
             json!({ "resumed": true, "signal": signal.tag() })
         }
@@ -416,5 +424,23 @@ impl AccessAsk<'_> {
             );
         }
         Ok(extra)
+    }
+}
+
+#[cfg(test)]
+mod resume_timeline_tests {
+    use super::agent_resumed_note;
+    use agent_screen_model::recording_playback::{Support, Timeline};
+
+    #[test]
+    fn agent_resumed_note_omits_reason_and_parses_in_timeline() {
+        let note = agent_resumed_note("idle");
+        let serialized = note.to_string();
+        assert_eq!(
+            note,
+            serde_json::json!({ "action": "agentResumed", "signal": "idle" })
+        );
+        assert!(!serialized.contains("reason"));
+        assert_eq!(Timeline::parse(Some(&serialized)).support, Support::Legacy);
     }
 }

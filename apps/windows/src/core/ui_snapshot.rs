@@ -20,7 +20,8 @@ use std::collections::HashSet;
 #[serde(rename_all = "camelCase")]
 pub struct DisplaySummary {
     pub display_id: u64,
-    pub session_key: String,
+    pub label: String,
+    pub client: String,
     pub width: u32,
     pub height: u32,
     pub refresh_hz: u32,
@@ -64,7 +65,7 @@ impl WindowsCore {
     /// and pending Input Queue approvals.
     pub fn ui_snapshot(&self) -> CoreUiSnapshot {
         let diagnostics = self.diagnostics();
-        let all_windows = self.backend.list_windows().unwrap_or_default();
+        let all_windows = self.agent_windows().unwrap_or_default();
         let takeover = self.takeover_displays.lock().clone();
         let mut displays: Vec<DisplaySummary> = self
             .registry
@@ -78,7 +79,8 @@ impl WindowsCore {
                     .count();
                 DisplaySummary {
                     display_id: disp.display_id,
-                    session_key: disp.session_key.clone(),
+                    label: disp.label.clone(),
+                    client: disp.client.clone(),
                     width: disp.width,
                     height: disp.height,
                     refresh_hz: disp.refresh_hz,
@@ -134,9 +136,15 @@ impl WindowsCore {
         {
             let mut set = self.takeover_displays.lock();
             if active {
-                set.insert(display_id);
-            } else {
-                set.remove(&display_id);
+                if set.insert(display_id) {
+                    self.elements.lock().taken_over(display_id);
+                }
+            } else if set.remove(&display_id) {
+                self.elements.lock().sent(
+                    display_id,
+                    agent_screen_model::numbers::Sent::Navigate,
+                    None,
+                );
             }
         }
         self.apply_queue_takeover(display_id, active);
@@ -150,21 +158,29 @@ impl WindowsCore {
 
     /// End a managed display directly from the user UI (Peek / Viewer).
     pub fn end_display_from_ui(&self, display_id: u64) -> Result<(), CoreError> {
-        let managed = self
-            .registry
-            .lock()
-            .displays
-            .get(&display_id)
-            .cloned()
-            .ok_or_else(|| CoreError::not_found(format!("display {display_id} does not exist")))?;
-        self.backend
-            .remove_display(managed.monitor_guid)
-            .map_err(|e| CoreError::failed(e.to_string()))?;
+        self.display_for_transfer(display_id)?;
+        // Leave the queue before waiting for agent input that is already running:
+        // this interrupts a held key and stops a request that is still being admitted.
+        self.unregister_queue_display(display_id);
+        let mut revision = self.placement.write();
+        *revision = revision.wrapping_add(1);
+        let managed = self.display_for_transfer(display_id)?;
+        // Restoring may succeed where removing fails: old element numbers must not outlive it.
+        self.elements.lock().retire_display(display_id);
+        let removed = self.restore_handovers(&managed).and_then(|()| {
+            self.backend
+                .remove_display(managed.monitor_guid)
+                .map_err(|e| CoreError::failed(e.to_string()))
+        });
+        if let Err(err) = removed {
+            self.register_queue_display(&managed);
+            self.apply_queue_takeover(display_id, self.is_takeover_active(display_id));
+            return Err(err);
+        }
         self.registry.lock().displays.remove(&managed.display_id);
         self.takeover_displays.lock().remove(&managed.display_id);
         self.elements.lock().clear_display(managed.display_id);
         self.unregister_queue_display(managed.display_id);
-        self.loan_cancel.trigger();
         self.refresh_cursor_guard();
         let (_, cvar) = &*self.watchdog_state;
         cvar.notify_all();
@@ -247,17 +263,6 @@ impl WindowsCore {
         qs.queue.approval() != before
     }
 
-    /// Decline all currently waiting Input Queue requests matching `approval`.
-    pub fn decline_input_queue(&self, approval: u64) -> bool {
-        let reviewed_ids: Vec<u64> = {
-            let mut qs = self.queue_state.lock();
-            let now = qs.now_ms();
-            reconcile_queue(&mut qs, now);
-            qs.queue.waiting().map(|r| r.id).collect()
-        };
-        self.decline_input_queue_reviewed(approval, &reviewed_ids)
-    }
-
     /// Stop Autonomy Mode (resets to Ask, revokes active/open loans, and persists
     /// sealed state). On persistence failure, retires the stored seal domain so a
     /// permissive setting cannot reload after restart, and returns an error.
@@ -333,7 +338,7 @@ impl WindowsCore {
     }
 
     /// Snapshot Input Queue state and pending user approval items for the desktop UI.
-    fn queue_ui_snapshot(&self) -> QueueUiSnapshot {
+    pub(crate) fn queue_ui_snapshot(&self) -> QueueUiSnapshot {
         let mut qs = self.queue_state.lock();
         let now = qs.now_ms();
         reconcile_queue(&mut qs, now);

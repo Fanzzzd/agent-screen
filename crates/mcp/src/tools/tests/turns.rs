@@ -4,6 +4,7 @@ use super::{args as object, scripted, shot};
 use crate::control::{Control, ControlError, TURNS, Turns};
 use crate::session::Session;
 use crate::tools::{Output, run, with_turns};
+use tokio_util::sync::CancellationToken;
 
 /// The app's refusal of a turn: the `turns` line in its text, for an
 /// older `AgentScreen mcp`, and the same entries as fields.
@@ -24,14 +25,7 @@ async fn tool(
     };
     let (outcome, turns) = TURNS
         .scope(std::cell::RefCell::default(), async {
-            let outcome = run(
-                name,
-                &args,
-                &session,
-                control,
-                Box::pin(std::future::pending()),
-            )
-            .await;
+            let outcome = run(name, &args, &session, control, CancellationToken::new()).await;
             (outcome, TURNS.with(std::cell::RefCell::<Turns>::take))
         })
         .await;

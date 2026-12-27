@@ -33,10 +33,7 @@ pub(in crate::control) use input::{
     key_text, modifiers, mouse_button_params, phone_click_params, point_hint, point_xy,
     popup_click_or_drag_point, popup_hold_next, popup_point, scroll_params, type_params,
 };
-pub(in crate::control) use report::{
-    AppNotesDeleteParams, AppNotesSetParams, app_notes_delete_params, app_notes_get_params,
-    app_notes_set_params, file_report_params, report_context_session_key,
-};
+pub(in crate::control) use report::{file_report_params, report_context_session_key};
 pub(in crate::control) use takeover::{
     RequestControlParams, RequestHelpParams, WaitForControlParams, agent_ready_client,
     answer_help_params, request_control_is_chat, request_control_params, request_help_params,
@@ -48,7 +45,7 @@ pub(in crate::control) use window::{
     WindowStateParams, cancel_wait_params, copy_element_click_context, element_action_body,
     element_operation, has_disposition, launch_fields, launch_process_params, launch_target_params,
     list_windows_strays, own_windows, place_consent_params, place_target_params, read_scope,
-    real_input_param, set_disposition_params, wait_for_change_params, wait_id_arg,
+    reads_element, real_input_param, set_disposition_params, wait_for_change_params, wait_id_arg,
     window_access_params, window_state_params,
 };
 #[cfg(test)]
@@ -66,7 +63,7 @@ impl<'a> Args<'a> {
         Self(params)
     }
 
-    fn raw(&self) -> &'a Params {
+    pub(in crate::control) fn raw(&self) -> &'a Params {
         self.0
     }
 
@@ -158,9 +155,11 @@ fn negotiation_secs(p: &Args<'_>, key: &str) -> Result<Option<u64>, ControlError
     match p.raw().get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(raw) => {
-            let secs = raw.as_u64().ok_or_else(|| {
-                ControlError::invalid(format!("{key} must be a positive integer"))
-            })?;
+            let secs = int_gate::whole(raw)
+                .and_then(|secs| u64::try_from(secs).ok())
+                .ok_or_else(|| {
+                    ControlError::invalid(format!("{key} must be a positive integer"))
+                })?;
             window_turn::clean_expect_secs(secs)
                 .map(Some)
                 .ok_or_else(|| {

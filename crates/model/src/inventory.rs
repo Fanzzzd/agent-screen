@@ -5,7 +5,7 @@
 //! hardware ids and hands the list over.
 
 use crate::arrangement::Side;
-use crate::model::{DisplayId, Rect};
+use crate::model::{DisplayId, DisplayRole, Rect};
 #[cfg(not(test))]
 use crate::prelude::*;
 
@@ -51,23 +51,32 @@ impl Class {
 
 /// Agent Screen's vendor number, every instance's.
 pub const AGENT_VENDOR: u32 = 0x5353;
+pub const AGENT_PRODUCT: u32 = 1;
 /// `AeroSpace`'s closet: this vendor with model 1.
 pub const CLOSET_VENDOR: u32 = 0x4145;
+
+/// Only query CoreGraphics for a model when the vendor could be a hidden
+/// display. Keep the old protection for an unknown Agent Screen model (0).
+pub fn hardware_role(vendor: u32, model: impl Fn() -> u32) -> DisplayRole {
+    match vendor {
+        AGENT_VENDOR if matches!(model(), 0 | AGENT_PRODUCT) => DisplayRole::Agent,
+        CLOSET_VENDOR if model() == 1 => DisplayRole::Closet,
+        _ => DisplayRole::User,
+    }
+}
 
 /// The class of a display from its hardware ids. `ours` says it is one of
 /// this instance's displays or fillers; `mirror_of` names the display it
 /// mirrors.
 pub fn classify(vendor: u32, model: u32, ours: bool, mirror_of: Option<DisplayId>) -> Class {
     if ours {
-        Class::Ours
-    } else if vendor == AGENT_VENDOR {
-        Class::OtherInstance
-    } else if vendor == CLOSET_VENDOR && model == 1 {
-        Class::Closet
-    } else if mirror_of.is_some() {
-        Class::MirrorSecondary
-    } else {
-        Class::User
+        return Class::Ours;
+    }
+    match hardware_role(vendor, || model) {
+        DisplayRole::Agent => Class::OtherInstance,
+        DisplayRole::Closet => Class::Closet,
+        DisplayRole::User if mirror_of.is_some() => Class::MirrorSecondary,
+        DisplayRole::User => Class::User,
     }
 }
 
@@ -284,6 +293,44 @@ pub(crate) mod tests {
         mirror.name = "Projector".into();
         displays.push(mirror);
         Inventory::new(displays)
+    }
+
+    #[test]
+    fn a_vendor_match_alone_does_not_hide_another_product() {
+        for (vendor, model) in [(0x5353, 999), (0x4145, 2)] {
+            assert_eq!(classify(vendor, model, false, None), Class::User);
+            assert_eq!(
+                classify(vendor, model, false, Some(7)),
+                Class::MirrorSecondary
+            );
+            assert_eq!(
+                DisplayRole::from_hardware(vendor, model, false),
+                DisplayRole::User
+            );
+        }
+    }
+
+    #[test]
+    fn hidden_displays_stay_hidden_during_mirroring_and_staging() {
+        for model in [0, 1] {
+            assert_eq!(
+                classify(0x5353, model, false, Some(7)),
+                Class::OtherInstance
+            );
+            assert_eq!(
+                DisplayRole::from_hardware(0x5353, model, false),
+                DisplayRole::Agent
+            );
+            assert_eq!(
+                DisplayRole::from_hardware(0x5353, model, true),
+                DisplayRole::User
+            );
+        }
+        assert_eq!(classify(0x4145, 1, false, Some(7)), Class::Closet);
+        assert_eq!(
+            DisplayRole::from_hardware(0x4145, 1, true),
+            DisplayRole::Closet
+        );
     }
 
     #[test]

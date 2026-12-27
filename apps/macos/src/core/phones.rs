@@ -2,6 +2,7 @@ use super::Core;
 use crate::model::Owner;
 use agent_screen_model::phone::{PhoneId, PhonePlatform};
 use gpui::Context;
+use rustc_hash::FxHashSet;
 
 impl Core {
     /// Queue a user approval card for an agent asking to control a phone.
@@ -68,12 +69,16 @@ impl Core {
         let req = self.phones.take_request(request_id)?;
         let lookup = self.catalog.lookups.remove(&request_id).is_some();
         let tx = self.phone_access_waiters.remove(&request_id);
-        let allow = allow && (!lookup || self.choose_route(&req.phone_id, None, cx));
+        let granted = match (allow, lookup) {
+            (false, _) => None,
+            (true, false) => Some(req.phone_id.clone()),
+            (true, true) => self.add_requested(&req.phone_id, cx),
+        };
         if !allow && !lookup {
             self.phones.kept.insert(req.phone_id.clone());
         }
         if let Some(tx) = tx {
-            tx.send(allow.then(|| req.phone_id.clone())).ok();
+            tx.send(granted).ok();
         }
         cx.notify();
         Some(req.phone_id)
@@ -126,7 +131,6 @@ impl Core {
         cx: &mut Context<Self>,
     ) -> bool {
         let had = self.phones.detach(phone_id, by_user);
-        self.phone_trees.remove(phone_id);
         // The user may still watch it in the Viewer or Peek: their
         // tunnel stays until those close (`Shell::stop_phone_subscriber`).
         if !self.phone_streams.read(cx).wanted(phone_id) {
@@ -142,6 +146,23 @@ impl Core {
             cx.notify();
         }
         had
+    }
+
+    /// Fail any access waiters whose requests were removed with their phone.
+    pub(super) fn fail_stale_access_waiters(&mut self) {
+        let active_reqs: FxHashSet<u64> = self.phones.requests.iter().map(|r| r.id).collect();
+        let stale: Vec<u64> = self
+            .phone_access_waiters
+            .keys()
+            .copied()
+            .filter(|id| !active_reqs.contains(id))
+            .collect();
+        for req_id in stale {
+            self.catalog.lookups.remove(&req_id);
+            if let Some(tx) = self.phone_access_waiters.remove(&req_id) {
+                tx.send(None).ok();
+            }
+        }
     }
 
     pub(crate) fn wait_for_phone_control(
@@ -183,7 +204,6 @@ impl Core {
             if !self.phone_streams.read(cx).wanted(id) {
                 crate::phone::released(id);
             }
-            self.phone_trees.remove(id);
             self.wake_phone_control(id, &serde_json::json!({ "event": "disconnected" }));
         }
         if !released.is_empty() || !cancelled_reqs.is_empty() {

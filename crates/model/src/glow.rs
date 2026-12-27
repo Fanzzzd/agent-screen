@@ -50,6 +50,8 @@ pub struct Facts {
     pub keyboard_borrow: bool,
     /// A front hold has the front.
     pub front_hold: bool,
+    /// User mouse and keyboard input are hard-locked.
+    pub input_locked: bool,
     /// A preview `debugShow` asked for.
     pub preview: Option<Glow>,
 }
@@ -57,7 +59,7 @@ pub struct Facts {
 /// The state the facts call for. The real state wins over a preview: the
 /// result is the stronger of the two.
 pub fn state(f: &Facts) -> Glow {
-    let real = if f.loan || f.keyboard_borrow || f.front_hold {
+    let real = if f.loan || f.keyboard_borrow || f.front_hold || f.input_locked {
         Glow::Live
     } else if f.grant_open || f.restoring {
         Glow::Armed
@@ -444,6 +446,43 @@ mod tests {
         );
     }
 
+    #[test]
+    fn auto_lead_requires_unlocked_armed_phase_before_hard_lock_starts() {
+        let lead = Duration::from_millis(crate::user_activity::LEAD_MS);
+        let t0 = crate::test_instant();
+        let mut tracker = ArmedLead::default();
+
+        // Auto opens its grant without locking immediately so the glow starts
+        // Armed and counts down the full 400 ms user-cancellation window.
+        assert!(!crate::input_lock::lock_at_grant_open(
+            crate::autonomy::Mode::Auto
+        ));
+        let open_facts = Facts {
+            grant_open: true,
+            input_locked: false,
+            ..facts()
+        };
+        assert_eq!(state(&open_facts), Glow::Armed);
+        tracker.sync(state(&open_facts), true, true, t0);
+        assert_eq!(
+            tracker.remaining(t0 + Duration::from_millis(200), lead),
+            Some(Duration::from_millis(200))
+        );
+        assert_eq!(tracker.remaining(t0 + lead, lead), None);
+
+        // Once the lead finishes, acquiring the lock promotes the glow to Live.
+        let locked_facts = Facts {
+            grant_open: true,
+            loan: true,
+            input_locked: true,
+            ..facts()
+        };
+        assert_eq!(state(&locked_facts), Glow::Live);
+        tracker.loan_started();
+        tracker.sync(state(&locked_facts), true, false, t0 + lead);
+        assert_eq!(tracker.remaining(t0 + lead, lead), None);
+    }
+
     fn facts() -> Facts {
         Facts::default()
     }
@@ -467,6 +506,11 @@ mod tests {
             },
             Facts {
                 front_hold: true,
+                ..facts()
+            },
+            Facts {
+                grant_open: true,
+                input_locked: true,
                 ..facts()
             },
             // A loan stopping after the grant ended.

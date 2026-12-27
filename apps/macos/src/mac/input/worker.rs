@@ -1,6 +1,9 @@
+use super::forwarder::AgentStop;
+use super::hand_back::Restore;
+use super::held_chord::HeldKey;
 use super::routing::{Hit, hits, topmost_hit_in};
 use super::stamping::stamp_routing;
-use super::{Button, Refused, SSEventSetIntegerField};
+use super::{Admit, Button, Refused, SSEventSetIntegerField};
 use crate::model::WindowTarget;
 use agent_screen_model::key_window::{Focus, Lost};
 use objc2_core_foundation::{CFRetained, CGPoint};
@@ -44,11 +47,12 @@ pub(super) struct Worker {
     pub(super) focused_at: Option<u64>,
     /// The window that last had a click, and `ACTIVATIONS` then.
     pub(super) woken: Option<(u32, u64)>,
-    /// The user's window in a shared app whose key focus the agent's keys
-    /// took, with its failed hand-backs; handed back when they are done.
-    pub(super) restore: Vec<(WindowTarget, u8)>,
-    /// When a failed hand-back runs again.
-    pub(super) retry_at: Option<Instant>,
+    /// The user's windows whose key focus keys here took, one per app;
+    /// handed back when the keys are done.
+    pub(super) restore: Vec<Restore>,
+    /// When the hand-backs that are `owed` run again, and what stops the
+    /// agent's: a Takeover since the first try, too.
+    pub(super) retry: Option<(Instant, AgentStop)>,
     /// The display's windows when keys last went out, to tell one a
     /// shortcut opened since.
     pub(super) known: Vec<u32>,
@@ -59,6 +63,10 @@ pub(super) struct Worker {
     pub(super) refused: Option<Refused>,
 
     pub(super) posted: Option<PostedDown>,
+    /// Chords an agent holds down, each owed its release.
+    pub(super) held_keys: Vec<HeldKey>,
+    /// The id the last held chord got.
+    pub(super) last_held: u64,
     pub(super) cache: Option<(Vec<Hit>, Instant)>,
     /// For a click that stands for an element's press: the element's own
     /// windows. A press whose window there, by the window its panels
@@ -67,6 +75,9 @@ pub(super) struct Worker {
     /// For an agent's click on an element (`Forwarder::click_in`): check
     /// the user's focus again as the press goes out.
     pub(super) check_front: bool,
+    /// For an agent's click on a numbered element: the last look at it,
+    /// which holds the press back unless it still is what the agent saw.
+    pub(super) admit: Option<Admit>,
     /// The window whose app's user window took focus as a click checked for
     /// it was about to go out, so nothing was sent.
     pub(super) front_took: Option<WindowTarget>,
@@ -96,15 +107,18 @@ impl Worker {
             focused_at: None,
             woken: None,
             restore: Vec::new(),
-            retry_at: None,
+            retry: None,
             known: Vec::new(),
             pressed_panels: Vec::new(),
             refused: None,
 
             posted: None,
+            held_keys: Vec::new(),
+            last_held: 0,
             cache: None,
             expect: None,
             check_front: false,
+            admit: None,
             aim: None,
             closed: false,
             front_took: None,

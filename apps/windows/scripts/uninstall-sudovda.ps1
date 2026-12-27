@@ -9,7 +9,7 @@
 .PARAMETER DisableTestSigning
     Run `bcdedit /set testsigning off` after removing the driver.
 .PARAMETER PurgeState
-    Also delete `%LOCALAPPDATA%\AgentScreen` (SQLite state and DPAPI-sealed settings).
+    Also delete `%LOCALAPPDATA%\Agent Screen` (SQLite state and DPAPI-sealed settings).
 #>
 [CmdletBinding(SupportsShouldProcess)]
 param(
@@ -107,11 +107,13 @@ if ($DisableTestSigning) {
 }
 
 if ($PurgeState) {
-    $stateDir = Join-Path $env:LOCALAPPDATA "AgentScreen"
-    if (Test-Path -LiteralPath $stateDir) {
-        if ($PSCmdlet.ShouldProcess($stateDir, "Remove local Agent Screen state directory")) {
-            Remove-Item -LiteralPath $stateDir -Recurse -Force
-            Write-Host "Removed $stateDir."
+    foreach ($folder in @("Agent Screen", "AgentScreen")) {
+        $stateDir = Join-Path $env:LOCALAPPDATA $folder
+        if (Test-Path -LiteralPath $stateDir) {
+            if ($PSCmdlet.ShouldProcess($stateDir, "Remove local Agent Screen state directory")) {
+                Remove-Item -LiteralPath $stateDir -Recurse -Force
+                Write-Host "Removed $stateDir."
+            }
         }
     }
 }

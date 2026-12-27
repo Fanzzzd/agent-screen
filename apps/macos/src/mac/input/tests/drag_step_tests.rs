@@ -203,6 +203,7 @@ fn takeover_timeout_cannot_resume_a_drag_after_handback() {
         // The next job is the cleanup queued by Takeover, also refused.
         forwarder
             .stopped
+            .display
             .store(true, std::sync::atomic::Ordering::Relaxed);
         let pending = forwarder
             .run(move |w| {
@@ -320,14 +321,16 @@ fn agent_up_survives_a_refused_turn_and_takeover_cleanup() {
     assert!(!worker.mouse_up((50.0, 60.0), Button::Left, 1, CGEventFlags::empty()));
     assert_eq!(worker.posted.as_ref().map(|g| g.group), Some(1));
     worker.release_agent_button();
-    let stopped = std::sync::atomic::AtomicBool::new(true);
+    let withdrawn = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(true));
+    let display = super::super::Forwarder::for_display(96);
+    let forwarder = display.clone().for_run(Some(&display.run_stop(withdrawn)));
     assert_eq!(
         worker.mouse_down(
             PREVIOUS,
             Button::Left,
             1,
             CGEventFlags::empty(),
-            PointerSource(&stopped),
+            PointerSource(&forwarder.stopped),
         ),
         None
     );

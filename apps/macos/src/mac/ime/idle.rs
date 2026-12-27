@@ -64,7 +64,12 @@ fn raw_hid_idle() -> f64 {
 /// and tablet types. Agent Screen never posts these types, so any change is
 /// genuine user input even 1 ms after an Agent Screen post.
 pub(super) fn untapped_hid_counter() -> u64 {
-    UNTAPPED_HID_TYPES.iter().fold(0u64, |acc, &kind| {
+    hid_count(&UNTAPPED_HID_TYPES)
+}
+
+/// How many events of `kinds` the hardware sent, wrapping.
+pub(in crate::mac) fn hid_count(kinds: &[u32]) -> u64 {
+    kinds.iter().fold(0u64, |acc, &kind| {
         // SAFETY: plain enum and integer arguments; the call only reads the HID system's event counter for `kind`.
         let count =
             unsafe { CGEventSourceCounterForEventType(CGEventSourceStateID::HIDSystemState, kind) };
@@ -89,7 +94,7 @@ fn untapped_hid_idle() -> f64 {
 /// Compute the user's pre-post idle duration BEFORE a Keyboard Borrow key's
 /// final lock-free Stop / user-touch check so acquiring `POSTED` and reading
 /// CoreGraphics idle counters never run AFTER Stop was already checked.
-pub(super) fn prepare_post_idle() -> f64 {
+pub(in crate::mac) fn prepare_post_idle() -> f64 {
     let history = POSTED.lock();
     let raw = raw_hid_idle();
     let now = Instant::now();
@@ -104,7 +109,7 @@ pub(super) fn prepare_post_idle() -> f64 {
 }
 
 /// Record a pre-computed pre-post idle value in `POSTED` after posting.
-pub(super) fn commit_posted(idle: f64) {
+pub(in crate::mac) fn commit_posted(idle: f64) {
     let mut history = POSTED.lock();
     history.push(Instant::now(), idle);
 }

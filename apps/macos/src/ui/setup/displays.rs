@@ -131,6 +131,9 @@ impl Setup {
         if self.aerospace.is_some() || !self.pinned.is_empty() {
             system.push(self.aerospace_row(theme));
         }
+        if let Some(status) = self.omniwm {
+            system.push(self.omniwm_row(status, theme));
+        }
         blocks.add_with(
             widgets::section(
                 t("System", "系统与性能"),
@@ -140,7 +143,7 @@ impl Setup {
                 Frame::default(),
                 theme,
             ),
-            ["colorsync", "aerospace"].map(String::from),
+            ["colorsync", "aerospace", "omniwm"].map(String::from),
         );
         blocks.add(widgets::section(
             t("Experimental", "实验性"),
@@ -468,6 +471,44 @@ impl Setup {
             row = row.note(self.pinned_line(), theme.orange);
         }
         row.render(theme, false)
+    }
+
+    /// `OmniWM`'s generic External Claims setting: whether it leaves Agent
+    /// Displays and their windows alone.
+    fn omniwm_row(&self, status: crate::mac::omniwm::Status, theme: &Theme) -> AnyElement {
+        use crate::mac::omniwm::Status;
+        let (detail, action) = match status {
+            Status::Ready => (
+                t(
+                    "External Claims is on. OmniWM leaves these displays and their windows alone.",
+                    "外部声明已开启。OmniWM 不会管理这些显示器和其中的窗口。",
+                ),
+                widgets::done(t("On", "已开启"), theme),
+            ),
+            Status::Off => (
+                t(
+                    "Turn on External Claims in OmniWM's Advanced settings.",
+                    "请在 OmniWM 的高级设置中开启外部声明。",
+                ),
+                widgets::state(t("Off", "未开启"), theme.orange),
+            ),
+            Status::Unsupported => (
+                t(
+                    "This OmniWM build does not support External Claims.",
+                    "此版本的 OmniWM 不支持外部声明。",
+                ),
+                widgets::state(t("Off", "未开启"), theme.orange),
+            ),
+        };
+        widgets::row()
+            .title(t(
+                "Keep OmniWM Off Agent Displays",
+                "让 OmniWM 忽略 Agent 显示器",
+            ))
+            .detail(detail)
+            .action(action)
+            .flash(self.flashing("omniwm"))
+            .render(theme, false)
     }
 
     /// The Transit Display's experimental setting (ADR 0031): a Handover

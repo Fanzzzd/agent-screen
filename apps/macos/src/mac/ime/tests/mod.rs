@@ -73,10 +73,7 @@ impl Script {
             return None;
         }
         match (self.observer_dies_at, self.observer_recovers_at) {
-            (Some(dies), Some(recovers)) if self.clock >= recovers => {
-                let _ = dies;
-                Some(ObserverToken::for_test(3))
-            }
+            (Some(_), Some(recovers)) if self.clock >= recovers => Some(ObserverToken::for_test(3)),
             (Some(dies), _) if self.clock >= dies => None,
             _ => Some(ObserverToken::for_test(1)),
         }
@@ -209,7 +206,7 @@ impl Desk for Script {
             // Simulate hard-timeout releasing the hold and clearing grace state.
             return false;
         }
-        let grace = ms(agent_screen_model::user_activity::HELD_GRACE_MS);
+        let grace = ms(1_500);
         self.held_since
             .is_some_and(|since| self.clock >= since + grace)
     }

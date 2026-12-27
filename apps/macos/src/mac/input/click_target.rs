@@ -5,8 +5,6 @@ use crate::model::{Rect, WindowTarget};
 use agent_screen_model::open_menu::{AIM_GONE, Listed, Menu, press_reaches};
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 
-/// The app window at a global point, as a press there would hit it, and
-/// its frame. None for a menu, a pop-up, or a panel another process draws.
 /// The window at `at` by the window that hosts it, and the frame of what is
 /// there: the window a press at `at` goes to belongs to it. The rule for a
 /// click bound to an element's windows (`bound_click_reaches`).
@@ -14,6 +12,8 @@ pub(crate) fn host_at(at: (f64, f64)) -> Option<(WindowTarget, Rect)> {
     topmost_hit_in(&hits(), at).map(|h| (h.host, h.bounds))
 }
 
+/// The app window at a global point, as a press there would hit it, and
+/// its frame. None for a menu, a pop-up, or a panel another process draws.
 pub(crate) fn window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect)> {
     topmost_hit_in(&hits(), at)
         .filter(|h| h.layer == 0 && h.target == h.host)

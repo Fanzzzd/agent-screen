@@ -45,7 +45,8 @@ struct HttpResponse {
     body: Vec<u8>,
 }
 
-fn http_get(port: u16, path: &str) -> Result<HttpResponse> {
+/// Connect to the preview server and ask for `path`.
+fn open_get(port: u16, path: &str) -> Result<TcpStream> {
     let mut stream = TcpStream::connect(("127.0.0.1", port))
         .with_context(|| format!("connect 127.0.0.1:{port}"))?;
     stream.set_read_timeout(Some(Duration::from_secs(6)))?;
@@ -55,6 +56,11 @@ fn http_get(port: u16, path: &str) -> Result<HttpResponse> {
         "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
     )?;
     stream.flush()?;
+    Ok(stream)
+}
+
+fn http_get(port: u16, path: &str) -> Result<HttpResponse> {
+    let mut stream = open_get(port, path)?;
     let mut raw = Vec::new();
     stream.read_to_end(&mut raw)?;
     let split = raw
@@ -83,14 +89,7 @@ struct MjpegClient {
 
 impl MjpegClient {
     fn connect(port: u16, path: &str) -> Result<Self> {
-        let mut stream = TcpStream::connect(("127.0.0.1", port))?;
-        stream.set_read_timeout(Some(Duration::from_secs(6)))?;
-        stream.set_write_timeout(Some(Duration::from_secs(5)))?;
-        write!(
-            stream,
-            "GET {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nConnection: close\r\n\r\n"
-        )?;
-        stream.flush()?;
+        let mut stream = open_get(port, path)?;
 
         let mut head_buf = Vec::new();
         let mut byte = [0u8; 1];
@@ -563,8 +562,7 @@ fn check_disconnect_drops_want(rig: &Rig, mjpeg: MjpegClient, window_id: u64) ->
     let after_disconnect = control.call("debugWebPreview", json!({}))?;
     let final_stream = debug_stream_for(control, id)?;
     let web_want_gone = !stream_has_want(final_stream.as_ref(), "web");
-    // Other wants (the agent's own 30 fps settle wait after place_window, the
-    // warm stream) may keep the capture running; with none left it must stop.
+    // The agent's 30 fps settle wait after place_window can still be active.
     let capture_matches_wants = match &final_stream {
         None => true,
         Some(s) => {

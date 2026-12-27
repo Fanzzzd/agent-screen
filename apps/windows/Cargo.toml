@@ -13,7 +13,9 @@ path = "src/main.rs"
 [dependencies]
 agent-screen-mcp.workspace = true
 agent-screen-model.workspace = true
+agent-screen-revision.workspace = true
 agent-screen-store.workspace = true
+agent-screen-ui.workspace = true
 base64.workspace = true
 clap = { workspace = true, features = ["string"] }
 fs-err.workspace = true
@@ -43,6 +45,7 @@ windows-sys = { version = "0.61", features = [
     "Win32_Security_Authorization",
     "Win32_Security_Cryptography",
     "Win32_Storage_FileSystem",
+    "Win32_System_Console",
     "Win32_System_IO",
     "Win32_System_LibraryLoader",
     "Win32_System_Memory",
@@ -73,6 +76,11 @@ windows = { version = "0.62", features = [
     "Win32_System_WinRT_Graphics_Capture",
     "Win32_UI_Accessibility",
 ] }
+
+[build-dependencies]
+embed-resource = "3"
+fs-err.workspace = true
+image = { version = "0.25", default-features = false, features = ["png", "ico"] }
 
 [dev-dependencies]
 tempfile.workspace = true

@@ -12,6 +12,8 @@ pub(crate) mod keymap;
 pub(crate) mod sway_ipc;
 
 #[cfg(target_os = "linux")]
+pub(crate) mod activation;
+#[cfg(target_os = "linux")]
 pub(crate) mod atspi;
 #[cfg(target_os = "linux")]
 pub(crate) mod capture;
@@ -21,6 +23,8 @@ pub(crate) mod clipboard;
 pub(crate) mod compositor;
 #[cfg(target_os = "linux")]
 pub(crate) mod dbus;
+#[cfg(target_os = "linux")]
+pub(crate) mod elements;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod launcher;
 #[cfg(target_os = "linux")]
@@ -30,6 +34,8 @@ pub(crate) mod tray;
 
 #[cfg(target_os = "linux")]
 pub(crate) mod input;
+#[cfg(target_os = "linux")]
+pub(crate) mod sway_query;
 #[cfg(target_os = "linux")]
 pub(crate) mod wayland_io;
 
@@ -68,6 +74,11 @@ impl RawFrame {
             out.extend_from_slice(&[b, g, r, 0xff]);
         }
         out
+    }
+
+    /// Return `true` when two frames have identical dimensions and RGB pixel payloads.
+    pub(crate) fn same_pixels(&self, other: &Self) -> bool {
+        self.width == other.width && self.height == other.height && self.rgb == other.rgb
     }
 }
 

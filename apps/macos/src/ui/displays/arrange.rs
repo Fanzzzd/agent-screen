@@ -1,13 +1,14 @@
 //! The Displays Window's arrangement editor: dragging screens and the menu
 //! bar on the map, Apply, and the scripted drag behind `debugDisplaysArrange`.
 
-use super::map::{CANVAS, Fit};
+use super::map::Fit;
 use super::text::tile_name;
 use super::{Applied, Displays, live_tiles};
 use crate::i18n::t;
 use crate::mac::display::ArrangeError;
 use crate::mac::uc::Snapshot;
-use agent_screen_model::display_drag::Draft;
+use agent_screen_model::arrangement::Side;
+use agent_screen_model::display_drag::{Draft, Layout, Layouts};
 use agent_screen_model::inventory::{Class, Inventory};
 use agent_screen_model::model::{DisplayId, Rect};
 use gpui::Context;
@@ -20,11 +21,17 @@ pub(super) const STRIP_GRAB: f32 = 14.;
 /// What a press on the canvas holds.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(super) enum Grip {
+    Park {
+        from: Side,
+        at: (f32, f32),
+    },
     /// A screen, dragged to a new spot.
     Tile(DisplayId),
     /// The main screen's menu bar, dragged to another screen; `at` is the
     /// pointer in canvas points.
-    MenuBar { at: (f32, f32) },
+    MenuBar {
+        at: (f32, f32),
+    },
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -32,6 +39,7 @@ pub(super) struct Grab {
     pub(super) grip: Grip,
     /// The press, in window points.
     start: (f32, f32),
+    fit: Fit,
     pub(super) moved: bool,
     /// Held by a script (`debug_arrange`): the real pointer leaves it be.
     scripted: bool,
@@ -45,19 +53,29 @@ impl Displays {
 
     /// Begin a drag of `grip` at window point `at`.
     pub(super) fn press(&mut self, grip: Grip, at: (f32, f32), cx: &mut Context<Self>) {
-        if !self.arranging() {
+        if self.applying
+            || self.fix
+            || self.grab.is_some()
+            || (!matches!(grip, Grip::Park { .. }) && !self.arranging())
+        {
             return;
         }
+        let fit = self.fit();
         if let Grip::Tile(id) = grip {
-            self.selected = Some(id);
             if !self.draft.begin(id) {
                 return;
             }
+            self.selected = Some(id);
+            self.show_targets = false;
         }
-        self.held_fit = Some(self.fit());
+        if !matches!(grip, Grip::Park { .. }) {
+            self.motion
+                .settle(&self.draft, fit, std::time::Instant::now());
+        }
         self.grab = Some(Grab {
             grip,
             start: at,
+            fit,
             moved: false,
             scripted: false,
         });
@@ -71,7 +89,7 @@ impl Displays {
         };
         if !down {
             // The button came up where no mouse-up reached the window.
-            self.release(cx);
+            self.mouse_up(None, cx);
             return;
         }
         let (dx, dy) = (at.0 - grab.start.0, at.1 - grab.start.1);
@@ -79,10 +97,15 @@ impl Displays {
             return;
         }
         grab.moved = true;
-        let Some(fit) = self.held_fit else {
-            return;
-        };
+        let fit = grab.fit;
         match grab.grip {
+            Grip::Park { from, .. } => {
+                let origin = self.canvas_origin();
+                grab.grip = Grip::Park {
+                    from,
+                    at: (at.0 - origin.0, at.1 - origin.1),
+                };
+            }
             Grip::Tile(_) => {
                 if let Some(drag) = self.draft.drag() {
                     let to = (
@@ -104,34 +127,69 @@ impl Displays {
         cx.notify();
     }
 
+    pub(super) fn mouse_up(&mut self, at: Option<(f32, f32)>, cx: &mut Context<Self>) {
+        if self.grab.is_some_and(|g| g.scripted) {
+            return;
+        }
+        if let Some(at) = at {
+            self.pointer_moved(at, true, cx);
+        }
+        if let Some(Grab {
+            grip: Grip::Park { from, .. },
+            moved: true,
+            ..
+        }) = self.grab
+            && let Some((x, y)) = at
+        {
+            let origin = self.canvas_origin();
+            if super::parking::target((x - origin.0, y - origin.1)) == Some(from.other()) {
+                self.park_on(from.other(), cx);
+            }
+        }
+        self.release(cx);
+    }
+
     /// The button came up: the screen stays where it snapped, or the menu
     /// bar goes to the screen under the pointer.
     pub(super) fn release(&mut self, cx: &mut Context<Self>) {
-        let Some(grab) = self.grab.take() else {
+        let Some(grab) = self.grab else {
             return;
         };
         match grab.grip {
-            Grip::Tile(_) => self.draft.end(),
+            Grip::Tile(_) => {
+                self.draft.end();
+                self.show_targets = !grab.moved;
+            }
             Grip::MenuBar { at } if grab.moved => {
-                if let Some(fit) = self.held_fit {
-                    let point = fit.unplace(at);
-                    let target = self
-                        .draft
-                        .tiles()
-                        .iter()
-                        .find(|t| t.rect.contains(point))
-                        .map(|t| t.id);
-                    if let Some(id) = target
-                        && self.draft.set_main(id)
-                    {
-                        self.selected = Some(id);
-                        self.applied = None;
-                    }
+                let point = grab.fit.unplace(at);
+                let target = self
+                    .draft
+                    .tiles()
+                    .iter()
+                    .find(|t| t.rect.contains(point))
+                    .map(|t| t.id);
+                if let Some(id) = target
+                    && self.draft.set_main(id)
+                {
+                    self.selected = Some(id);
+                    self.applied = None;
                 }
             }
-            Grip::MenuBar { .. } => {}
+            Grip::MenuBar { .. } | Grip::Park { .. } => {}
         }
-        self.held_fit = None;
+        self.finish_grab(cx);
+    }
+
+    pub(super) fn cancel_pointer_drag(&mut self, cx: &mut Context<Self>) {
+        if self.grab.is_some_and(|g| !g.scripted) {
+            self.draft.cancel();
+            self.finish_grab(cx);
+        }
+    }
+
+    fn finish_grab(&mut self, cx: &mut Context<Self>) {
+        self.grab = None;
+        self.motion.release();
         // Apply any snapshot that arrived while the drag held the draft.
         if let Some(snapshot) = self.snapshot.take() {
             self.take(snapshot);
@@ -150,13 +208,28 @@ impl Displays {
 
     pub(super) fn reset(&mut self, cx: &mut Context<Self>) {
         self.draft.reset();
-        self.grab = None;
-        self.held_fit = None;
+        self.show_targets = false;
+        self.selected = None;
         self.applied = None;
-        if let Some(snapshot) = self.snapshot.take() {
-            self.take(snapshot);
+        self.finish_grab(cx);
+    }
+
+    pub(super) fn recalled(&self) -> Option<Draft> {
+        self.layouts
+            .recalled(&self.draft, &self.snapshot.as_ref()?.inventory)
+    }
+
+    pub(super) fn recall(&mut self, cx: &mut Context<Self>) {
+        if self.arranging()
+            && self.grab.is_none()
+            && let Some(draft) = self.recalled()
+        {
+            self.draft = draft;
+            self.selected = None;
+            self.show_targets = false;
+            self.applied = None;
+            cx.notify();
         }
-        cx.notify();
     }
 
     /// Apply the draft: one display configuration, run by Core off the
@@ -167,10 +240,18 @@ impl Displays {
             return;
         }
         let plan = self.draft.applied();
-        if self.preview.is_some() {
+        let layout = self
+            .snapshot
+            .as_ref()
+            .and_then(|s| Layout::capture(&self.draft, &s.inventory));
+        self.show_targets = false;
+        if self.source.example().is_some() {
             let result = if fail {
                 Err(ArrangeError::Refused(1001))
             } else {
+                if let Some(layout) = layout {
+                    self.layouts.remember(layout);
+                }
                 self.apply_made_up();
                 Ok(())
             };
@@ -187,6 +268,21 @@ impl Displays {
                 Ok(task) => task.await,
                 Err(_) => Err(ArrangeError::Changed),
             };
+            if result.is_ok()
+                && let Some(layout) = layout
+            {
+                cx.background_executor()
+                    .spawn(async move {
+                        let saved = crate::state::store().update(|mut layouts: Layouts| {
+                            layouts.remember(layout);
+                            ((), Some(layouts))
+                        });
+                        if let Err(error) = saved {
+                            tracing::warn!("could not save the display arrangement: {error}");
+                        }
+                    })
+                    .await;
+            }
             this.update(cx, |d, cx| {
                 d.applying = false;
                 d.finish(result, cx);
@@ -272,32 +368,61 @@ impl Displays {
         hold: bool,
         cx: &mut Context<Self>,
     ) -> Result<serde_json::Value, String> {
+        if self
+            .grab
+            .is_some_and(|g| !g.scripted || !matches!(action, "drag" | "drop" | "reset"))
+        {
+            return Err("a drag is in progress".into());
+        }
         match action {
+            "recall" => {
+                self.recall(cx);
+                Ok(serde_json::json!({}))
+            }
+            "place" => {
+                let point = to.ok_or("x and y are required")?;
+                let target = self
+                    .targets()
+                    .into_iter()
+                    .find(|r| r.mid() == point)
+                    .ok_or("no placement here")?;
+                self.place(target, cx);
+                Ok(serde_json::json!({}))
+            }
+            "park-left" | "park-right" if self.source.example().is_some() => {
+                let side = if action == "park-left" {
+                    Side::Left
+                } else {
+                    Side::Right
+                };
+                self.preview_park_drag(side, cx);
+                Ok(serde_json::json!({}))
+            }
             "drag" => {
                 let id = id.ok_or("id is required")?;
                 let to = to.ok_or("x and y are required")?;
-                if !self.arranging() || self.grab.is_some() {
+                if !self.arranging()
+                    || self
+                        .grab
+                        .is_some_and(|g| !g.scripted || g.grip != Grip::Tile(id))
+                {
                     return Err("this arrangement can't be dragged".into());
                 }
-                self.selected = Some(id);
-                if !self.draft.begin(id) {
-                    return Err(format!("no display {id} to drag"));
+                if self.grab.is_none() {
+                    self.press(Grip::Tile(id), (0., 0.), cx);
                 }
+                let Some(grab) = &mut self.grab else {
+                    return Err(format!("no display {id} to drag"));
+                };
+                grab.scripted = true;
+                grab.moved = true;
                 let rect = self.draft.drag_to(to);
                 self.applied = None;
                 if hold {
-                    // Held as under the pointer: the drag shows until drop.
-                    self.held_fit = Some(self.fit());
-                    self.grab = Some(Grab {
-                        grip: Grip::Tile(id),
-                        start: (0., 0.),
-                        moved: true,
-                        scripted: true,
-                    });
+                    cx.notify();
                 } else {
-                    self.draft.end();
+                    self.release(cx);
                 }
-                cx.notify();
                 Ok(serde_json::json!({ "snapped": rect.map(|r| [r.x, r.y, r.width, r.height]) }))
             }
             "drop" => {
@@ -310,6 +435,7 @@ impl Displays {
                     return Err(format!("no display {id}"));
                 }
                 self.selected = Some(id);
+                self.show_targets = true;
                 cx.notify();
                 Ok(serde_json::json!({}))
             }
@@ -322,7 +448,7 @@ impl Displays {
                 Ok(serde_json::json!({}))
             }
             "apply" => {
-                if self.preview.is_none() {
+                if self.source.example().is_none() {
                     return Err(
                         "Apply moves the user's real screens: scripts apply previews only".into(),
                     );
@@ -333,18 +459,42 @@ impl Displays {
             other => Err(format!("unknown action {other}")),
         }
     }
+    pub(super) fn targets(&self) -> Vec<Rect> {
+        match self.selected {
+            Some(id) if self.arranging() && self.grab.is_none() && self.show_targets => {
+                self.draft.placements(id)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    pub(super) fn place(&mut self, target: Rect, cx: &mut Context<Self>) {
+        if self.arranging()
+            && self.grab.is_none()
+            && let Some(id) = self.selected
+            && self.draft.place(id, target)
+        {
+            self.show_targets = false;
+            self.applied = None;
+            cx.notify();
+        }
+    }
+
     pub(super) fn fit(&self) -> Fit {
-        if let Some(fit) = self.held_fit {
-            return fit;
+        if let Some(grab) = self.grab {
+            return grab.fit;
         }
         let rects: Vec<Rect> = self
             .draft
             .tiles()
             .iter()
-            .chain(self.draft.live())
             .map(|t| t.rect)
+            .chain(self.targets().into_iter().map(|r| {
+                let (x, y) = r.mid();
+                Rect::new(x, y, 0., 0.)
+            }))
             .collect();
-        Fit::new(&rects, CANVAS)
+        Fit::for_screens(&rects)
     }
 
     pub(super) fn canvas_origin(&self) -> (f32, f32) {

@@ -5,6 +5,7 @@
 use crate::{Record, Scope};
 use agent_screen_model::app_notes::AppNotes;
 use agent_screen_model::autonomy::Setting;
+use agent_screen_model::display_drag::Layouts;
 use agent_screen_model::landing::{BadUnits, RecentMirrors, StoredSets};
 use agent_screen_model::model::SerialSizes;
 use agent_screen_model::remote_phone::RemotePhones;
@@ -15,6 +16,17 @@ use std::collections::BTreeMap;
 
 fn parse(text: &str) -> Option<Value> {
     serde_json::from_str(text).ok()
+}
+
+impl Record for Layouts {
+    const KEY: &'static str = "display-layouts";
+    const SCOPE: Scope = Scope::Instance;
+    fn decode(text: &str) -> Option<Self> {
+        Self::from_json(text)
+    }
+    fn encode(&self) -> String {
+        serde_json::json!(self).to_string()
+    }
 }
 
 /// The Autonomy Mode setting (ADR 0025).

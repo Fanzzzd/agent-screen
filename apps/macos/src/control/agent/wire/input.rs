@@ -6,7 +6,6 @@ use crate::control::server::ControlError;
 use crate::keychord::{KeyChord, Modifiers};
 use crate::mac::input::Button;
 use agent_screen_mcp::protocol::ControlMethod;
-use agent_screen_model::display_policy::ControlOp;
 use agent_screen_model::input_queue::Action;
 use agent_screen_model::popup_hold;
 use serde_json::Value;
@@ -272,11 +271,11 @@ pub(in crate::control) fn input_queue_params(
 }
 
 pub(in crate::control) fn popup_hold_next(
-    display_op: Option<ControlOp>,
+    method: Option<ControlMethod>,
     p: &Args<'_>,
 ) -> popup_hold::Next {
     popup_hold::Next::of(
-        display_op,
+        method,
         p.raw().get("keys").and_then(Value::as_str),
         p.raw().get("text").and_then(Value::as_str),
     )

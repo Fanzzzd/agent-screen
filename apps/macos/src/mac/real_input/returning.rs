@@ -1,5 +1,5 @@
 use super::turn::{associate, lock_turn, warp};
-use super::{cursor_location, observer_token, user_input_seq};
+use super::{UserStill, cursor_location};
 use crate::mac::cg::{self, DisplayChangeState};
 use agent_screen_model::model::Rect;
 use agent_screen_model::pointer_turn::{
@@ -48,13 +48,12 @@ fn execute(
 /// The caller retains Saved through both attempts. Leave TURN free during
 /// the delay so the observer can revoke the grant.
 pub(super) fn grant(id: Grant, by_mode: bool) -> bool {
-    let seq = user_input_seq();
-    let token = observer_token();
+    let still = UserStill::capture();
     let run = |attempt, allow_touch: bool| {
         let (change, users) = user_displays();
         let turn = lock_turn();
         execute(&turn, attempt, change, &users, cursor_location(), || {
-            allow_touch || (token.is_some() && token == observer_token() && seq == user_input_seq())
+            allow_touch || still.untouched()
         })
     };
     run(PointerReturn::grant(id, by_mode), by_mode)

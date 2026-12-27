@@ -2,6 +2,7 @@
 
 mod above;
 mod cf;
+mod tags;
 mod windows;
 
 pub(crate) use above::{WindowProbe, above};
@@ -9,14 +10,16 @@ pub(crate) use windows::is_remote_view_service;
 #[cfg(test)]
 pub(super) use windows::{ALL_BUT_DESKTOP, remote_panels_in, window_bounds_using, windows_listed};
 pub(crate) use windows::{
-    WindowInfo, all_ids, all_windows, listed, on_screen_frames, on_screen_frames_with_desktop,
-    on_screen_hit_candidates, on_screen_hit_listed, on_screen_ids, on_screen_ids_ordered,
-    on_screen_ids_where, on_screen_listed, on_screen_where, on_screen_window_frame,
-    on_screen_windows, own_ui_at, remote_panels, routing_window_bounds, user_display_hit_at,
-    window_bounds, window_frames, window_ids_of, windows_of,
+    WindowInfo, all_ids, all_windows, all_windows_in_frames, any_normal_window, frames_of, listed,
+    listed_for_pid, on_screen_frames, on_screen_frames_with_desktop, on_screen_hit_candidates,
+    on_screen_hit_listed, on_screen_ids, on_screen_ids_ordered, on_screen_ids_where,
+    on_screen_listed, on_screen_where, on_screen_window_frame, on_screen_windows, own_ui_at,
+    owner_names, remote_panels, retained_off_screen, routing_window_bounds, user_display_hit_at,
+    window_ancestors, window_bounds, window_exists, window_frames, window_ids_of, window_owners,
+    windows_of,
 };
 
-use crate::model::{DisplayId, Rect};
+use crate::model::{DisplayId, DisplayRole, Rect};
 use crate::num::{buffer_len_i32, millis, nonneg};
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
@@ -29,7 +32,7 @@ pub(crate) fn rect(r: CGRect) -> Rect {
 }
 
 // The `safe` functions take only integers and answer from WindowServer's
-// tables: an unknown display id gives 0, never a fault.
+// tables: an unknown display id returns 0 or a sentinel value, never a fault.
 unsafe extern "C" {
     safe fn CGDisplayVendorNumber(display: u32) -> u32;
     safe fn CGDisplaySerialNumber(display: u32) -> u32;
@@ -78,8 +81,6 @@ fn unpack_display_state(raw: u64) -> DisplayChangeState {
 }
 
 extern "C" fn display_changed(_: u32, flags: u32, _: *mut std::ffi::c_void) {
-    let now = millis(SINCE.elapsed());
-    CHANGED.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
     let begin = (flags & DISPLAY_BEGIN_CONFIGURATION_FLAG) != 0;
     let prev = DISPLAY_STATE
         .try_update(
@@ -88,13 +89,13 @@ extern "C" fn display_changed(_: u32, flags: u32, _: *mut std::ffi::c_void) {
             |raw| Some(pack_display_state((raw >> 1).wrapping_add(1), begin)),
         )
         .unwrap_or(0);
-    let next = DisplayChangeState {
-        generation: (prev >> 1).wrapping_add(1),
-        reconfiguring: begin,
-    };
+    let next = unpack_display_state(pack_display_state((prev >> 1).wrapping_add(1), begin));
     if begin {
+        super::windows::change_begins();
         super::viewer_input::portal::on_display_reconfiguring();
     }
+    let now = millis(SINCE.elapsed());
+    CHANGED.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
     super::cursor_guard::notify_displays_changed(next);
 }
 
@@ -152,6 +153,14 @@ mod display_state_tests {
         // Already clear: second call is a no-op.
         assert!(!clear_stale_reconfiguring(g + 1));
     }
+
+    #[test]
+    fn mirror_set_from_raw_classifies_boolean_and_sentinel_values() {
+        assert_eq!(MirrorSet::from_raw(0), MirrorSet::NotMirrored);
+        assert_eq!(MirrorSet::from_raw(1), MirrorSet::Mirrored);
+        assert_eq!(MirrorSet::from_raw(u32::MAX), MirrorSet::Unknown);
+        assert_eq!(MirrorSet::from_raw(2), MirrorSet::Unknown);
+    }
 }
 
 /// Start noting display changes, once. Call on the main thread, whose run
@@ -202,10 +211,28 @@ pub(crate) fn unit_twin(id: DisplayId) -> Option<DisplayId> {
         .find(|&other| other != id && CGDisplayUnitNumber(other) == unit)
 }
 
-/// Whether display `id` is in a mirror set: it mirrors another display,
-/// or another mirrors it.
-pub(crate) fn in_mirror_set(id: DisplayId) -> bool {
-    CGDisplayIsInMirrorSet(id) != 0
+/// Tri-state result of `CGDisplayIsInMirrorSet`: macOS returns `0` when not
+/// mirrored, `1` when mirrored, and `-1` (`u32::MAX`) for invalid or destroyed
+/// display IDs.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub(crate) enum MirrorSet {
+    NotMirrored,
+    Mirrored,
+    Unknown,
+}
+
+impl MirrorSet {
+    pub(crate) const fn from_raw(raw: u32) -> Self {
+        match raw {
+            0 => Self::NotMirrored,
+            1 => Self::Mirrored,
+            _ => Self::Unknown,
+        }
+    }
+}
+
+pub(crate) fn mirror_set(id: DisplayId) -> MirrorSet {
+    MirrorSet::from_raw(CGDisplayIsInMirrorSet(id))
 }
 
 /// The display `id` mirrors, None when it mirrors none (it may be the
@@ -220,28 +247,39 @@ pub(crate) fn is_online(id: DisplayId) -> bool {
     online().contains(&id)
 }
 
-/// The online displays, the closet included.
-pub(crate) fn online() -> Vec<DisplayId> {
+/// The online displays, the closet included, or `None` when CoreGraphics fails.
+pub(crate) fn try_online() -> Option<Vec<DisplayId>> {
     let mut ids = [0u32; 64];
     let mut count = 0u32;
     // SAFETY: `ids` has room for the 64 ids passed as `max` and `count` is a live `u32`; CoreGraphics writes at most 64 ids and the number written.
-    unsafe { CGGetOnlineDisplayList(64, ids.as_mut_ptr(), &raw mut count) };
-    ids[..count as usize].to_vec()
+    let status = unsafe { CGGetOnlineDisplayList(64, ids.as_mut_ptr(), &raw mut count) };
+    (status == 0).then(|| ids[..count as usize].to_vec())
 }
 
-/// Whether a display is one of Agent Screen's, from this app or another.
+/// The online displays, the closet included.
+pub(crate) fn online() -> Vec<DisplayId> {
+    try_online().unwrap_or_default()
+}
+
+fn hardware_role(id: DisplayId) -> DisplayRole {
+    agent_screen_model::inventory::hardware_role(CGDisplayVendorNumber(id), || {
+        CGDisplayModelNumber(id)
+    })
+}
+
+/// Whether a display matches Agent Screen's descriptor, from this app or another.
 pub(crate) fn is_agent_screen(id: DisplayId) -> bool {
-    CGDisplayVendorNumber(id) == 0x5353
+    hardware_role(id) == DisplayRole::Agent
 }
 
 /// Ownership classification only. Layout, capture and the independent e2e
 /// watcher keep using the actual hardware identity.
-pub(crate) fn window_display_role(id: DisplayId) -> crate::model::DisplayRole {
+pub(crate) fn window_display_role(id: DisplayId) -> DisplayRole {
     #[cfg(debug_assertions)]
     let simulated_user = debug_user_stage_slot().is_some_and(|(stage, _)| stage == id);
     #[cfg(not(debug_assertions))]
     let simulated_user = false;
-    crate::model::DisplayRole::from_hardware(
+    DisplayRole::from_hardware(
         CGDisplayVendorNumber(id),
         CGDisplayModelNumber(id),
         simulated_user,
@@ -305,7 +343,7 @@ pub(crate) fn is_builtin(id: DisplayId) -> bool {
 }
 
 pub(crate) fn is_closet(id: DisplayId) -> bool {
-    CGDisplayVendorNumber(id) == 0x4145 && CGDisplayModelNumber(id) == 1
+    hardware_role(id) == DisplayRole::Closet
 }
 
 /// A display's size in pixels, None when it isn't online.
@@ -330,14 +368,11 @@ pub(crate) fn screens() -> Vec<agent_screen_model::stranding::Screen> {
     active_displays()
         .into_iter()
         .chain(closets)
-        .map(|id| {
-            let (vendor, model) = vendor_model(id);
-            agent_screen_model::stranding::Screen {
-                id,
-                serial: serial(id),
-                bounds: display_bounds(id),
-                role: crate::model::DisplayRole::from_hardware(vendor, model, false),
-            }
+        .map(|id| agent_screen_model::stranding::Screen {
+            id,
+            serial: serial(id),
+            bounds: display_bounds(id),
+            role: hardware_role(id),
         })
         .collect()
 }
