@@ -311,7 +311,7 @@ impl DeviceCard {
             ));
         }
         let note = t(
-            "Agents can request or take control of added devices according to your Autonomy Mode.",
+            "Your Autonomy Mode decides how agents use added devices.",
             "添加后，Agent 可按当前自主模式请求或直接控制设备。",
         );
         list = list.child(note_line(note, theme));
@@ -524,7 +524,7 @@ impl DeviceCard {
                         "confirm-switch".into(),
                         route_detail(p),
                         t(
-                            "Switching ends current control. Agents need new approval.",
+                            "Ends current control. Agents must ask again.",
                             "切换将结束当前控制，Agent 需要重新申请。",
                         )
                         .into(),
