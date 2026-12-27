@@ -3,7 +3,7 @@ use crate::i18n::t;
 use crate::model::DisplayId;
 use crate::ui::kit;
 use crate::ui::peek;
-use crate::ui::shell::tell;
+use crate::ui::shell::{Dismissal, tell};
 use crate::ui::status::Status;
 use crate::ui::theme::Theme;
 use crate::ui::viewer::INSET;
@@ -166,7 +166,9 @@ impl Viewer {
                 );
                 let (shell, dismiss) = (self.shell.clone(), self.shell.clone());
                 let close = move |cx: &mut App| {
-                    tell(&dismiss, cx, move |shell, cx| shell.dismiss(other, cx));
+                    tell(&dismiss, cx, move |shell, cx| {
+                        shell.dismiss(Dismissal::Display(other), cx);
+                    });
                 };
                 Some(
                     tile(other, label, other == shown, theme, picture, &status, close)

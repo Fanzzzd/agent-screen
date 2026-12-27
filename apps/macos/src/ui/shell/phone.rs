@@ -421,11 +421,6 @@ impl Shell {
         self.sync_card(cx);
     }
 
-    pub(crate) fn phone_disconnect(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.core
-            .update(cx, |core, cx| core.disconnect_phone(id, true, cx));
-    }
-
     pub(crate) fn forget_endpoint(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(ep) = phone::endpoints::remove_endpoint_returning(id) {
             cx.background_executor()

@@ -25,7 +25,7 @@ fn without_turns(mut items: Vec<Item>, leaving: &[u32]) -> Vec<Item> {
 impl Shell {
     /// Close a display: ask on the Viewer what happens to its windows,
     /// unless there is nothing to ask.
-    pub(crate) fn dismiss(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_display(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         // Asked again while the question is up: keep the user's choices.
         let asking = self.viewer.as_ref().is_some_and(|(viewer, _)| {
             viewer

@@ -16,8 +16,13 @@
 //!   Control Request during a Takeover shows Let It Continue and Keep
 //!   Control; Keep Control keeps the Takeover, Let It Continue hands back.
 //! - `endDisplay` detaches, and the handle then answers `ended`.
+//! - Disconnect and Remove in the phone's Viewer, Quit and Reopen ask first
+//!   while an agent uses the phone, and name it. The agent goes on while the
+//!   alert is up and after Cancel; Disconnect asks again when another
+//!   session took the phone meanwhile, then cuts it off, and Quit no longer
+//!   asks.
 //!
-//! The access, help and control cards show on your screen for a moment. No virtual display,
+//! The access, help and control cards, the Viewer and the alerts show on your screen for a moment. No virtual display,
 //! nothing moves your pointer.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e phonescreen
@@ -25,13 +30,15 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, json, put_back_autonomy, run_e2e_only, set_autonomy_file, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, Value, capture_window, check, debug_pid, json, put_back_autonomy, run_e2e_only,
+    set_autonomy_file, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::Result;
 
 const SESSION: &str = "e2e-phonescreen";
+const OTHER_SESSION: &str = "e2e-phonescreen-other";
 const PHONE: &str = "android:e2e-phonescreen";
+const ENDED_PHONE: &str = "android:e2e-phonescreen-ended";
 
 fn main() -> ExitCode {
     run_e2e_only(|| {
@@ -41,9 +48,11 @@ fn main() -> ExitCode {
         }))?;
         let result = start_test_app(&[]).and_then(|()| test());
         if let Ok(control) = Control::connect() {
-            control
-                .call("debugRemovePhone", json!({ "phoneId": PHONE }))
-                .ok();
+            for phone in [PHONE, ENDED_PHONE] {
+                control
+                    .call("debugRemovePhone", json!({ "phoneId": phone }))
+                    .ok();
+            }
         }
         stop_test_app();
         put_back_autonomy(before);
@@ -61,20 +70,22 @@ fn code(reply: &agent_screen_tests::control::Reply) -> String {
 
 fn test() -> Result<()> {
     let control = Control::connect()?;
-    let d = attach_phone(&control)?;
+    let d = attach_phone(&control, PHONE, SESSION)?;
     input_reaches_phone(&control, d)?;
     mac_only_methods_refused(&control, d)?;
     element_tree(&control, d)?;
     takeover_refuses_input(&control, d)?;
     help_and_control_cards(&control, d)?;
-    detach(&control, d)
+    detach(&control, d)?;
+    let d = attach_phone(&control, ENDED_PHONE, SESSION)?;
+    ending_asks_first(&control, d)
 }
 
-fn attach_phone(control: &Control) -> Result<u64> {
+fn attach_phone(control: &Control, phone: &str, session: &str) -> Result<u64> {
     let registered = control.call(
         "debugRegisterPhone",
         json!({
-            "phoneId": PHONE, "name": "E2E Pixel", "platform": "android",
+            "phoneId": phone, "name": "E2E Pixel", "platform": "android",
             "width": 1080, "height": 2400, "isPhysical": false,
         }),
     )?;
@@ -88,7 +99,7 @@ fn attach_phone(control: &Control) -> Result<u64> {
     // Ask: the Phone Access Request card waits for the user's Allow.
     let asked = control.begin(
         "useDisplay",
-        json!({ "sessionKey": SESSION, "client": "e2e", "phone": PHONE, "title": "phonescreen" }),
+        json!({ "sessionKey": session, "client": "e2e", "phone": phone, "title": "phonescreen" }),
     )?;
     let mut answered = json!(null);
     for _ in 0..50 {
@@ -100,7 +111,7 @@ fn attach_phone(control: &Control) -> Result<u64> {
     }
     check(
         "Ask shows the Phone Access Request card",
-        answered["answered"] == true && answered["phoneId"] == PHONE,
+        answered["answered"] == true && answered["phoneId"] == phone,
         answered.to_string(),
     );
     let attached = asked.wait()?;
@@ -423,6 +434,103 @@ fn help_and_control_cards(control: &Control, d: u64) -> Result<()> {
         "Let It Continue hands the phone back",
         back["resolution"] == "handedBack",
         back.to_string(),
+    );
+    Ok(())
+}
+
+/// The alert on screen, once it shows; an error when none does.
+fn alert(control: &Control) -> Result<Value> {
+    for _ in 0..20 {
+        let shown = control.call("debugAlert", json!({}))?;
+        if shown["title"].is_string() {
+            return Ok(shown);
+        }
+        sleep_ms(100);
+    }
+    anyhow::bail!("no alert showed")
+}
+
+fn agent_clicks(control: &Control, d: u64) -> Result<Option<String>> {
+    let reply = control.send("click", json!({ "displayId": d, "x": 5, "y": 5 }))?;
+    Ok(reply.error.map(|e| e.code))
+}
+
+/// Dismissals through the user's own controls (`CONTEXT.md`).
+fn ending_asks_first(control: &Control, d: u64) -> Result<()> {
+    control.call(
+        "debugShow",
+        json!({ "surface": "phone-viewer", "phoneId": ENDED_PHONE }),
+    )?;
+    // The Viewer springs open from the menu bar.
+    sleep_ms(1500);
+    let press = |target: &str| match target {
+        "quit" | "reopen" => control.call("debugShow", json!({ "surface": target })),
+        _ => control.call("debugPhoneViewerClick", json!({ "control": target })),
+    };
+    for target in ["phone-disconnect", "phone-remove", "quit", "reopen"] {
+        press(target)?;
+        let shown = alert(control)?;
+        check(
+            &format!("{target} asks first and names the agent"),
+            shown["text"]
+                .as_str()
+                .is_some_and(|t| t.contains("e2e · phonescreen")),
+            shown.to_string(),
+        );
+        if let Some(id) = shown["windowId"].as_u64() {
+            capture_window(&format!("ending-{target}"), id)?;
+        }
+        control.call("debugShow", json!({ "surface": "quit" }))?;
+        sleep_ms(200);
+        let still = control.call("debugAlert", json!({}))?;
+        check(
+            &format!("{target}: no second question opens over it"),
+            still == shown,
+            still.to_string(),
+        );
+        let during = agent_clicks(control, d)?;
+        control.call("debugAlert", json!({ "answer": false }))?;
+        sleep_ms(300);
+        let after = agent_clicks(control, d)?;
+        check(
+            &format!("{target}: the agent goes on during the alert and after Cancel"),
+            during.is_none() && after.is_none(),
+            format!("during {during:?}, after {after:?}"),
+        );
+    }
+    press("phone-disconnect")?;
+    alert(control)?;
+    control.call("endDisplay", json!({ "displayId": d }))?;
+    let d = attach_phone(control, ENDED_PHONE, OTHER_SESSION)?;
+    control.call("debugAlert", json!({ "answer": true }))?;
+    sleep_ms(300);
+    let asked = alert(control)?;
+    let goes_on = agent_clicks(control, d)?;
+    check(
+        "another session of the same client that came meanwhile is asked about again",
+        asked["title"].is_string() && goes_on.is_none(),
+        format!("{asked}, {goes_on:?}"),
+    );
+    control.call("debugAlert", json!({ "answer": true }))?;
+    sleep_ms(300);
+    let after = agent_clicks(control, d)?;
+    check(
+        "Disconnect cuts the agent off once the user says so",
+        after.as_deref() == Some("ended"),
+        format!("{after:?}"),
+    );
+    // The app may be gone before it answers.
+    press("quit").ok();
+    for _ in 0..50 {
+        if debug_pid().is_none() {
+            break;
+        }
+        sleep_ms(100);
+    }
+    check(
+        "Quit asks nothing once no agent would lose a screen",
+        debug_pid().is_none(),
+        "",
     );
     Ok(())
 }

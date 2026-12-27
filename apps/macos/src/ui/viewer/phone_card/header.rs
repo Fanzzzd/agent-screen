@@ -3,7 +3,7 @@
 use super::super::controls::{button, icon_button};
 use super::super::{PHONE_HEADER, PHONE_INSET, Viewer, measure};
 use crate::i18n::t;
-use crate::ui::shell::tell;
+use crate::ui::shell::{Dismissal, tell};
 use crate::ui::theme::Theme;
 use agent_screen_model::phone::PhoneSession;
 use gpui::{
@@ -237,7 +237,7 @@ impl Viewer {
                     move |cx| {
                         let pid = pid_disconnect.clone();
                         tell(&shell_disconnect, cx, move |shell, cx| {
-                            shell.phone_disconnect(&pid, cx);
+                            shell.dismiss(Dismissal::PhoneAgent(pid), cx);
                         });
                     },
                 )
@@ -253,7 +253,7 @@ impl Viewer {
                 move |cx| {
                     let pid = pid_remove.clone();
                     tell(&shell_remove, cx, move |shell, cx| {
-                        shell.remove_phone(&pid, cx);
+                        shell.dismiss(Dismissal::Phone(pid), cx);
                     });
                 },
             )

@@ -97,6 +97,10 @@ _Avoid_: capture, screencast
 The user operating an Agent Display or Phone Screen while its session's input is refused. It begins with the user's first press or scroll in the Viewer, or Take Over (接手操作). It ends when the user hands control back, or, on an Agent Display, when the session ends it after a Done Signal.
 _Avoid_: pause, lock, manual mode
 
+**Dismissal**:
+The user ending what an Agent Session may be using: closing an Agent Display, detaching a User Display, removing a Phone Screen or disconnecting its agent, or quitting or reopening the app. It asks first while a session would lose access. A Takeover, which the user hands back, is not one, nor is turning a permission off, which applies at once.
+_Avoid_: close (for all of them), kill, revoke
+
 **Done Signal**:
 During a Takeover of an Agent Display, a sign the user may be done. The session may end the Takeover only when it sees its step done. Phone Screens have none.
 _Avoid_: auto hand-back, timeout
