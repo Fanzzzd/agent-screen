@@ -93,8 +93,9 @@ impl Shell {
 
     pub(super) fn dismiss_now(&mut self, id: DisplayId, items: Vec<Item>, cx: &mut Context<Self>) {
         // Ending a display moves it behind the live ones, so look first.
-        self.viewer_kept.next =
-            peek::beside(&peek::ordered(self.core.read(cx)), id).map(|n| (id, n));
+        self.viewer_kept
+            .closing
+            .begin(id, &peek::ordered(self.core.read(cx)));
         self.core
             .update(cx, |core, cx| core.end(id, EndReason::ClosedByUser, cx));
         // The agent may have opened windows while the sheet was up: plan
@@ -161,6 +162,8 @@ impl Shell {
                         tracing::info!(
                             "display {id}: a window stayed open without asking; keeping the display"
                         );
+                        this.update(cx, |shell, _| shell.viewer_kept.closing.give_up(id))
+                            .ok();
                         return;
                     }
                 }
@@ -170,8 +173,11 @@ impl Shell {
                     "display {id}: {} window(s) couldn't leave; keeping the display",
                     stayed.len()
                 );
-                this.update(cx, |shell, cx| shell.open_viewer(id, By::App, cx))
-                    .ok();
+                this.update(cx, |shell, cx| {
+                    shell.viewer_kept.closing.give_up(id);
+                    shell.open_viewer(id, By::App, cx);
+                })
+                .ok();
                 return;
             }
             let Ok((mut probe_ids, scope)) = this.update(cx, |shell, cx| {

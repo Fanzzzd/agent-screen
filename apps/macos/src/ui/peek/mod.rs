@@ -316,13 +316,6 @@ pub(crate) fn ordered(core: &Core) -> Vec<DisplayId> {
         .collect()
 }
 
-/// The display after `id` in the list, or before it when it is the last.
-pub(crate) fn beside(list: &[DisplayId], id: DisplayId) -> Option<DisplayId> {
-    let at = list.iter().position(|&d| d == id)?;
-    let before = at.checked_sub(1).and_then(|i| list.get(i));
-    list.get(at + 1).or(before).copied()
-}
-
 /// A display's name on its tile and in the menu bar: its Display Label, or
 /// for the Transit Display "Transit (n)" with its window count.
 pub(crate) fn label(core: &Core, id: DisplayId) -> String {

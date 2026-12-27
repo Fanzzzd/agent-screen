@@ -30,12 +30,3 @@ fn tiles_stop_shrinking_at_the_minimum() {
     let (_, _, tile) = Peek::size(30, &[], 1424.0);
     assert_eq!(tile, MIN_TILE);
 }
-
-#[test]
-fn closing_a_display_leads_to_the_one_beside_it() {
-    assert_eq!(beside(&[1, 2, 3], 1), Some(2));
-    assert_eq!(beside(&[1, 2, 3], 2), Some(3));
-    assert_eq!(beside(&[1, 2, 3], 3), Some(2));
-    assert_eq!(beside(&[1], 1), None);
-    assert_eq!(beside(&[1], 2), None);
-}

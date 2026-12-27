@@ -10,6 +10,7 @@ use gpui::{App, Context};
 use objc2::rc::Retained;
 use objc2_app_kit::NSWindow;
 use objc2_foundation::NSRect;
+use std::collections::HashMap;
 use std::time::Instant;
 
 /// What the Shell remembers of the Viewer's card.
@@ -18,9 +19,38 @@ pub(super) struct Kept {
     /// Where the card rests, so it comes back where the user dragged it.
     pub(super) resting: Option<NSRect>,
     folded: Option<Folded>,
-    /// The display the user is closing, and the one beside it, which the
-    /// Viewer shows next.
-    pub(super) next: Option<(DisplayId, DisplayId)>,
+    pub(super) closing: Closing,
+}
+
+/// The displays the user is closing, each with the others, nearest first. A
+/// window asking whether to save can keep several closing at once.
+#[derive(Default)]
+pub(super) struct Closing(HashMap<DisplayId, Vec<DisplayId>>);
+
+impl Closing {
+    /// `id` closes from its place in `listed`.
+    pub(super) fn begin(&mut self, id: DisplayId, listed: &[DisplayId]) {
+        let mut parts = listed.splitn(2, |&d| d == id);
+        let before = parts.next().unwrap_or_default();
+        let after = parts.next().unwrap_or_default();
+        let nearest = after.iter().chain(before.iter().rev()).copied();
+        self.0.insert(id, nearest.collect());
+    }
+
+    /// `id` is gone, or stays after all.
+    pub(super) fn give_up(&mut self, id: DisplayId) {
+        self.0.remove(&id);
+    }
+
+    /// The display the Viewer shows once `id` is gone: the nearest of those
+    /// `left`, or the first when the user didn't close `id`.
+    pub(super) fn next(&self, id: DisplayId, left: &[DisplayId]) -> Option<DisplayId> {
+        let nearest = self.0.get(&id).into_iter().flatten();
+        nearest
+            .chain(left)
+            .copied()
+            .find(|near| left.contains(near))
+    }
 }
 
 /// The card with the sidebar folded away, and the one it came from.
@@ -89,7 +119,7 @@ impl Shell {
         }
         let card = bounds(native::frame(&window));
         if let Some(visible) = self.room_around(card) {
-            let fit = viewer_frame::with_sidebar_change(card, visible, grown);
+            let fit = viewer_frame::with_sidebar_change(card, visible, grown, MIN_WIDTH);
             self.place_card(&window, fit);
         }
     }
@@ -111,14 +141,17 @@ impl Shell {
         let Some(visible) = self.room_around(card) else {
             return;
         };
-        let aspect = size.0 / size.1;
+        let limits = ResizeLimits {
+            minimum: (MIN_WIDTH, MIN_HEIGHT),
+            aspect: size.0 / size.1,
+        };
         let undo = self
             .viewer_kept
             .folded
             .take()
             .and_then(|folded| folded.undo(card));
         let fit = if grown < 0. {
-            let fit = viewer_frame::with_sidebar_folded(card, visible, -grown, aspect);
+            let fit = viewer_frame::with_sidebar_folded(card, visible, -grown, limits);
             self.viewer_kept.folded = Some(Folded {
                 card: fit,
                 from: card,
@@ -127,10 +160,6 @@ impl Shell {
         } else if let Some(from) = undo {
             from.kept_inside(&visible)
         } else {
-            let limits = ResizeLimits {
-                minimum: (MIN_WIDTH, MIN_HEIGHT),
-                aspect,
-            };
             viewer_frame::with_sidebar_unfolded(card, visible, grown, limits)
         };
         self.place_card(&window, fit);
@@ -155,5 +184,49 @@ impl Shell {
         let frame = rect(card.x, card.y, card.width, card.height);
         self.viewer_kept.resting = Some(frame);
         native::set_frame_later(window, frame);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn the_viewer_moves_on_to_the_nearest_display_left() {
+        let mut closing = Closing::default();
+        closing.begin(2, &[1, 2, 3, 4]);
+        assert_eq!(closing.next(2, &[1, 3, 4]), Some(3));
+        assert_eq!(closing.next(2, &[1, 4]), Some(4));
+        assert_eq!(closing.next(2, &[1]), Some(1));
+        assert_eq!(closing.next(2, &[]), None);
+        closing.begin(4, &[1, 2, 3, 4]);
+        assert_eq!(closing.next(4, &[1, 2, 3]), Some(3));
+    }
+
+    #[test]
+    fn closing_another_display_meanwhile_keeps_the_first_ones_neighbor() {
+        let mut closing = Closing::default();
+        closing.begin(2, &[1, 2, 3, 4]);
+        closing.begin(4, &[1, 3, 4, 2]);
+        closing.give_up(4);
+        assert_eq!(closing.next(2, &[1, 3]), Some(3));
+    }
+
+    #[test]
+    fn a_display_that_stayed_after_all_forgets_its_neighbors() {
+        let mut closing = Closing::default();
+        closing.begin(2, &[1, 2, 3]);
+        closing.give_up(2);
+        assert_eq!(closing.next(2, &[1, 3]), Some(1));
+    }
+
+    #[test]
+    fn unfolding_undoes_the_fold_only_while_the_card_stays_put() {
+        let from = Rect::new(500., 300., 1000., 560.);
+        let card = Rect::new(500., 185., 1000., 675.);
+        let folded = Folded { card, from };
+        assert_eq!(folded.undo(card), Some(from));
+        assert_eq!(folded.undo(card.offset(40., 0.)), None);
+        assert_eq!(folded.undo(Rect::new(500., 185., 900., 612.)), None);
     }
 }
