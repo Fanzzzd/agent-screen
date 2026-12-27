@@ -14,6 +14,7 @@ use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
 use agent_screen_model::phone_caps::{PhoneCaps, PointerMode};
 use agent_screen_model::phone_tree::PhoneTree;
 use serde_json::{Map, Value, json};
+use std::collections::BTreeMap;
 
 static ANDROID: android::AndroidDriver = android::AndroidDriver;
 static IOS_COREDEVICE: ios_cd::IosCoreDeviceDriver = ios_cd::IosCoreDeviceDriver;
@@ -59,7 +60,16 @@ mod scan_tests {
 #[derive(Default)]
 pub(crate) struct Discovery {
     pub(crate) devices: Vec<PhoneInfo>,
-    pub(crate) hardware: std::collections::BTreeMap<String, String>,
+    pub(crate) hardware: BTreeMap<String, String>,
+}
+
+impl From<Vec<PhoneInfo>> for Discovery {
+    fn from(devices: Vec<PhoneInfo>) -> Self {
+        Self {
+            devices,
+            hardware: BTreeMap::new(),
+        }
+    }
 }
 
 #[derive(Default)]
@@ -94,47 +104,48 @@ pub(crate) fn discover_all() -> Discovery {
 pub(crate) fn discover(scan: Scan) -> Discovery {
     let mut sources = Vec::new();
     if scan.wants("ios-usb:") {
-        sources.push(("ios_usb", std::thread::spawn(ios_usb::discover)));
+        sources.push(("ios_usb", std::thread::spawn(|| ios_usb::discover().into())));
     }
     if scan.wants("ios-mirror:") {
-        sources.push(("ios_mirroring", std::thread::spawn(ios_mirroring::discover)));
+        sources.push((
+            "ios_mirroring",
+            std::thread::spawn(|| ios_mirroring::discover().into()),
+        ));
     }
     if scan.wants("ios-sim:") {
         let selected = scan.selected.clone();
         sources.push((
             "ios_sim",
-            std::thread::spawn(move || ios_sim::discover(&selected)),
+            std::thread::spawn(move || ios_sim::discover(&selected).into()),
         ));
     }
     if scan.wants("android:") {
         sources.push((
             "android",
             std::thread::spawn(move || {
-                let mut devices = android::discover(&scan);
-                remote::merge_remote_android(&mut devices, &scan);
+                let mut identities = BTreeMap::new();
+                let mut devices = android::discover(&scan, &mut identities);
+                remote::merge_remote_android(&mut devices, &scan, &mut identities);
                 devices.retain(|p| scan.android(&p.id));
-                devices
+                let hardware = devices
+                    .iter()
+                    .filter(|p| p.available)
+                    .filter_map(|p| Some((p.id.clone(), identities.get(&p.serial)?.clone())))
+                    .collect();
+                Discovery { devices, hardware }
             }),
         ));
     }
-    let mut all = Vec::new();
+    let mut all = Discovery::from(synthetic::discover());
     for (label, handle) in sources {
-        if let Ok(list) = handle.join() {
-            all.extend(list);
+        if let Ok(found) = handle.join() {
+            all.devices.extend(found.devices);
+            all.hardware.extend(found.hardware);
         } else {
             tracing::warn!("phone: {label} discovery thread panicked");
         }
     }
-    all.extend(synthetic::discover());
-    let hardware = all
-        .iter()
-        .filter(|p| matches!(p.route, PhoneRoute::Adb | PhoneRoute::AdbEndpoint) && p.available)
-        .filter_map(|p| android::identity(&p.serial).map(|sn| (p.id.clone(), sn)))
-        .collect();
-    Discovery {
-        devices: all,
-        hardware,
-    }
+    all
 }
 
 /// Capabilities of `info`'s current connection (no I/O, main-thread safe).

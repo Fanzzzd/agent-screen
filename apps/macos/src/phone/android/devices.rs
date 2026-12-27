@@ -3,6 +3,7 @@
 use super::adb_exec::{run_adb, run_adb_checked};
 use super::{DISCOVER_TIMEOUT, warn_throttle};
 use agent_screen_model::phone::{PhoneInfo, PhonePlatform, android_id};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Structured transport state parsed from `adb devices -l`.
@@ -26,6 +27,7 @@ struct AdbDevice {
     state: AdbDeviceState,
     model: Option<String>,
     device: Option<String>,
+    transport_id: Option<String>,
 }
 
 fn parse_adb_device_line(line: &str) -> Option<AdbDevice> {
@@ -47,6 +49,7 @@ fn parse_adb_device_line(line: &str) -> Option<AdbDevice> {
     let mut head = trimmed;
     let mut model = None;
     let mut device = None;
+    let mut transport_id = None;
     while let Some(token) = head.split_whitespace().next_back() {
         let prefix = head[..head.len() - token.len()].trim_end();
         if !prefix.contains(char::is_whitespace) {
@@ -62,6 +65,8 @@ fn parse_adb_device_line(line: &str) -> Option<AdbDevice> {
             model = Some(val.replace('_', " "));
         } else if key == "device" && !val.is_empty() && device.is_none() {
             device = Some(val.to_string());
+        } else if key == "transport_id" && transport_id.is_none() {
+            transport_id = Some(val.to_string());
         }
         head = prefix;
     }
@@ -82,6 +87,7 @@ fn parse_adb_device_line(line: &str) -> Option<AdbDevice> {
                     state: AdbDeviceState::NoPermissions,
                     model,
                     device,
+                    transport_id,
                 });
             }
         }
@@ -108,6 +114,7 @@ fn parse_adb_device_line(line: &str) -> Option<AdbDevice> {
         state,
         model,
         device,
+        transport_id,
     })
 }
 
@@ -160,8 +167,13 @@ fn status_note_for_state(state: &AdbDeviceState) -> Option<String> {
     }
 }
 
-/// Discover all connected Android devices and running emulators.
-pub(crate) fn discover(scan: &crate::phone::hub::Scan) -> Vec<PhoneInfo> {
+/// Discover all connected Android devices and running emulators. `identities`
+/// gets what tells each one from others, by serial, read over the connection
+/// that `adb` listed: its number ends with it, while serials are reused.
+pub(crate) fn discover(
+    scan: &crate::phone::hub::Scan,
+    identities: &mut BTreeMap<String, String>,
+) -> Vec<PhoneInfo> {
     let out = match run_adb(&["devices", "-l"], DISCOVER_TIMEOUT) {
         Ok(out) => out,
         Err(err) => {
@@ -211,6 +223,15 @@ pub(crate) fn discover(scan: &crate::phone::hub::Scan) -> Vec<PhoneInfo> {
         let is_physical = !dev.serial.starts_with("emulator-");
         let available = dev.state == AdbDeviceState::Device;
         let status_note = status_note_for_state(&dev.state);
+        identities.remove(&dev.serial);
+        if let Some(key) = dev
+            .transport_id
+            .as_deref()
+            .filter(|_| available)
+            .and_then(|id| super::identity(&dev.serial, id))
+        {
+            identities.insert(dev.serial.clone(), key);
+        }
         let name = dev.model.or(dev.device).unwrap_or_else(|| {
             if is_physical {
                 format!("Android ({})", dev.serial)
@@ -337,12 +358,14 @@ adb server version (40) doesn't match this client (41); killing...
                     state: AdbDeviceState::Device,
                     model: Some("Pixel 9 Pro".into()),
                     device: Some("caiman".into()),
+                    transport_id: Some("1".into()),
                 },
                 AdbDevice {
                     serial: "192.168.1.2:5555".into(),
                     state: AdbDeviceState::Offline,
                     model: None,
                     device: None,
+                    transport_id: Some("2".into()),
                 },
             ]
         );
@@ -363,12 +386,14 @@ adb-0123456789abcdef-123456 (3)._adb-tls-connect._tcp unauthorized
                     state: AdbDeviceState::Device,
                     model: Some("SM S911U1".into()),
                     device: Some("dm1q".into()),
+                    transport_id: Some("4".into()),
                 },
                 AdbDevice {
                     serial: "adb-0123456789abcdef-123456 (3)._adb-tls-connect._tcp".into(),
                     state: AdbDeviceState::Unauthorized,
                     model: None,
                     device: None,
+                    transport_id: None,
                 },
             ]
         );

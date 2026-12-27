@@ -9,6 +9,8 @@
 //!   attaches when they press Add & Allow.
 //! - A phone stays on offer while the card waits through background scans.
 //! - Another device at the address of the phone on the card voids the card.
+//! - A device swapped between a scan's listing and its identity read is not
+//!   offered under the old one's name.
 //! - Switching the connection ends the session on the old one.
 //! - USB and network routes with one hardware serial are one device.
 //! - Removing the phone ends the session, and its old handle stays dead
@@ -33,11 +35,13 @@ use serde_json::Value;
 const USB: &str = "android:E2EPIXEL9";
 const LAN: &str = "android:192.168.254.42:5555";
 const OTHER: &str = "android:E2EGALAXY";
+const EMULATOR: &str = "android:emulator-5554";
 
 fn main() -> ExitCode {
     run_e2e_only(|| {
         let dir = std::env::temp_dir().join(format!("agentscreen-phoneadd-{}", std::process::id()));
         fs_err::create_dir_all(dir.join("devices"))?;
+        fs_err::create_dir_all(dir.join("swap"))?;
         write_picture(&dir.join("screen.png"))?;
         plug(&dir, USB, "PIXEL9HW", "Pixel_9")?;
         plug(&dir, LAN, "PIXEL9HW", "Pixel_9")?;
@@ -52,7 +56,7 @@ fn main() -> ExitCode {
         ])
         .and_then(|()| test(&dir));
         if let Ok(control) = Control::connect() {
-            for phone in [USB, LAN, OTHER] {
+            for phone in [USB, LAN, OTHER, EMULATOR] {
                 show(&control, "add-device-drop", phone).ok();
             }
             control
@@ -68,9 +72,12 @@ fn main() -> ExitCode {
 
 /// Connect a device to the stand-in adb.
 fn plug(dir: &Path, id: &str, hardware: &str, model: &str) -> Result<()> {
-    let address = id.trim_start_matches("android:");
+    device(&dir.join("devices"), id, hardware, model)
+}
+
+fn device(dir: &Path, id: &str, hardware: &str, model: &str) -> Result<()> {
     fs_err::write(
-        dir.join("devices").join(address),
+        dir.join(id.trim_start_matches("android:")),
         format!("{hardware}\n{model}\n"),
     )?;
     Ok(())
@@ -89,7 +96,8 @@ fn test(dir: &Path) -> Result<()> {
     replacing_the_phone_voids_the_card(&control, dir)?;
     switching_ends_the_session(&control)?;
     replacing_an_added_phone_voids_its_approval(&control, dir)?;
-    an_unread_device_gets_no_session_without_a_card(&control, dir)
+    an_unread_device_gets_no_session_without_a_card(&control, dir)?;
+    a_device_swapped_during_a_scan_is_not_offered(&control, dir)
 }
 
 fn show(control: &Control, surface: &str, phone: &str) -> Result<Value> {
@@ -319,6 +327,42 @@ fn switching_ends_the_session(control: &Control) -> Result<()> {
         format!("{added:?}"),
     );
     old_handle_is_dead(control, handle, "switching ends the session on the old one")
+}
+
+fn a_device_swapped_during_a_scan_is_not_offered(control: &Control, dir: &Path) -> Result<()> {
+    // No scan runs in between while nothing is added.
+    for phone in [LAN, OTHER] {
+        show(control, "add-device-drop", phone)?;
+    }
+    show(control, "add-device-close", OTHER)?;
+    plug(dir, EMULATOR, "Old_AVD", "Old_Tablet")?;
+    device(&dir.join("swap"), EMULATOR, "New_AVD", "New_Tablet")?;
+    let asked = control.begin(
+        "useDisplay",
+        json!({ "sessionKey": "e2e-phoneadd", "client": "e2e", "phone": "tablet", "title": "phoneadd" }),
+    )?;
+    let card = within_every(100, 3, || {
+        control
+            .call("debugCard", json!({}))
+            .is_ok_and(|card| !card["buttons"]["phone-allow"].is_null())
+    });
+    if card {
+        control.call("debugAnswerPhone", json!({ "allow": false }))?;
+    }
+    let refused = asked.reply()?.error.map(|e| e.message);
+    check(
+        "a device swapped during the scan brings no card",
+        !card && !dir.join("swap/emulator-5554").exists(),
+        format!("card {card}, {refused:?}"),
+    );
+    let reply = ask(control, "tablet", true, || Ok(()))?;
+    let name = reply.result.map(|r| r["name"].clone());
+    check(
+        "the next request offers the new device by its own name",
+        name == Some("New Tablet".into()),
+        format!("{name:?} {:?}", reply.error),
+    );
+    Ok(())
 }
 
 /// The user's own words skip the card, so the phone must be recognized.

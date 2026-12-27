@@ -1,9 +1,19 @@
 #!/bin/sh
 # Stands in for `adb` when the app starts with ADB=<this file>. FAKE_ADB_DIR
 # holds one file per connected device, named by its address, with the
-# hardware serial on line 1 and the model on line 2, and screen.png.
+# hardware serial (an emulator's AVD name) on line 1 and the model on line 2,
+# and screen.png. A file in swap/ replaces the device of that name right after
+# the next listing.
 dir=${FAKE_ADB_DIR:?}
-if [ "$1" = -s ]; then
+transport() { cksum <"$1" | cut -d ' ' -f 1; }
+if [ "$1" = -t ]; then
+  target=
+  for file in "$dir"/devices/*; do
+    [ -f "$file" ] && [ "$(transport "$file")" = "$2" ] && target=$(basename "$file")
+  done
+  [ -n "$target" ] || { echo "error: no device with transport id '$2'" >&2; exit 1; }
+  shift 2
+elif [ "$1" = -s ]; then
   target=$2
   shift 2
   [ -f "$dir/devices/$target" ] || { echo "error: device '$target' not found" >&2; exit 1; }
@@ -13,13 +23,16 @@ case "$*" in
     echo "List of devices attached"
     for file in "$dir"/devices/*; do
       [ -f "$file" ] || continue
-      printf '%s device model:%s\n' "$(basename "$file")" "$(sed -n 2p "$file")"
+      printf '%s device model:%s transport_id:%s\n' "$(basename "$file")" "$(sed -n 2p "$file")" "$(transport "$file")"
+    done
+    for file in "$dir"/swap/*; do
+      if [ -f "$file" ]; then mv "$file" "$dir/devices/"; fi
     done ;;
   "connect "*)
     if [ -f "$dir/devices/$2" ]; then echo "connected to $2"
     else echo "failed to connect to $2"; exit 1; fi ;;
   "disconnect "* | start-server | kill-server) ;;
-  "shell getprop ro.serialno") sed -n 1p "$dir/devices/$target" ;;
+  "shell getprop ro.serialno" | "shell getprop ro.boot.qemu.avd_name") sed -n 1p "$dir/devices/$target" ;;
   "shell getprop ro.build.version.release") echo 16 ;;
   "shell wm size") echo "Physical size: 720x1600" ;;
   "exec-out screencap -p") cat "$dir/screen.png" ;;

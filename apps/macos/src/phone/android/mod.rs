@@ -26,11 +26,11 @@ pub(crate) use devices::discover;
 pub(crate) use devices::probe_size;
 pub(crate) use driver::AndroidDriver;
 
-/// What tells the device behind `transport` from another one that later
-/// answers there. Emulators share serials and reuse ports, so theirs is the
+/// What tells the device `serial`, reached over the connection `transport`,
+/// from another one that later answers at that serial. Emulators share serials and reuse ports, so theirs is the
 /// name of the virtual device.
-pub(super) fn identity(transport: &str) -> Option<String> {
-    if transport.starts_with("emulator-") {
+fn identity(serial: &str, transport: &str) -> Option<String> {
+    if serial.starts_with("emulator-") {
         return property(transport, "ro.boot.qemu.avd_name")
             .or_else(|| property(transport, "ro.kernel.qemu.avd_name"))
             .map(|name| format!("avd:{name}"));
@@ -39,13 +39,13 @@ pub(super) fn identity(transport: &str) -> Option<String> {
 }
 
 fn property(transport: &str, name: &str) -> Option<String> {
-    let bytes = adb_exec::run_adb_checked(
-        transport,
-        &["shell", "getprop", name],
+    let out = adb_exec::run_adb(
+        &["-t", transport, "shell", "getprop", name],
         Duration::from_secs(2),
     )
-    .ok()?;
-    let value = std::str::from_utf8(&bytes).ok()?.trim();
+    .ok()
+    .filter(|out| out.status.success())?;
+    let value = std::str::from_utf8(&out.stdout).ok()?.trim();
     (!value.is_empty()
         && value.len() <= 128
         && value

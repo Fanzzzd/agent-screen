@@ -12,7 +12,7 @@ use agent_screen_model::remote_phone::{
     MeshNetwork, MeshSnapshot, RemoteEndpoint, format_host_port,
 };
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::time::Instant;
 
@@ -272,7 +272,11 @@ fn offline_android_card(id: String, ep: &RemoteEndpoint, note: String) -> PhoneI
 }
 
 /// Connect due remote Android endpoints in parallel and merge them into `all`.
-pub(crate) fn merge_remote_android(all: &mut Vec<PhoneInfo>, scan: &crate::phone::hub::Scan) {
+pub(crate) fn merge_remote_android(
+    all: &mut Vec<PhoneInfo>,
+    scan: &crate::phone::hub::Scan,
+    identities: &mut BTreeMap<String, String>,
+) {
     let mut android_endpoints: Vec<_> = endpoints()
         .into_iter()
         .filter(|e| scan.network || scan.selected.contains(&e.phone_id()))
@@ -304,11 +308,12 @@ pub(crate) fn merge_remote_android(all: &mut Vec<PhoneInfo>, scan: &crate::phone
             disconnect: disconnect_wireless_logged,
             connect: android::connect_wireless,
             rediscover: || {
-                android::discover(&crate::phone::hub::Scan {
+                let scan = crate::phone::hub::Scan {
                     local: true,
                     network: true,
                     ..Default::default()
-                })
+                };
+                android::discover(&scan, identities)
             },
         },
     );
