@@ -257,3 +257,41 @@ fn clicks_between_sweeps_never_move_the_pointer_by_their_correction() {
         }
     }
 }
+
+#[test]
+fn a_drag_queued_before_its_correction_keeps_its_travel_with_every_button() {
+    for (number, down, dragged) in [
+        (
+            1,
+            CGEventType::RightMouseDown,
+            CGEventType::RightMouseDragged,
+        ),
+        (
+            2,
+            CGEventType::OtherMouseDown,
+            CGEventType::OtherMouseDragged,
+        ),
+    ] {
+        let start = IMAGE.mid();
+        let mut portal = Replay::start(start, CGEventType::MouseMoved);
+        let entry = portal.target();
+        let old = (entry.0 + 12., entry.1);
+        portal.send(
+            &relative(CGEventType::MouseMoved, old, (12 << 16, 0)),
+            10,
+            None,
+        );
+        let press = mouse(down, old);
+        CGEvent::set_integer_value_field(Some(&press), Field::MouseEventButtonNumber, number);
+        portal.send(&press, 20, Some(25));
+        assert_eq!(portal.pointer.warp.get(), Some((old.0 + 12., old.1)));
+        let queued = mouse(dragged, (old.0 + 8., old.1));
+        CGEvent::set_integer_value_field(Some(&queued), Field::MouseEventButtonNumber, number);
+        set_motion(&queued, (8, 0), (8, 0));
+        portal.send(&queued, 22, None);
+        check(
+            portal.rt.model.surrogate().unwrap(),
+            (start.0 + 20., start.1),
+        );
+    }
+}
