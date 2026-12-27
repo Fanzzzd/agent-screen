@@ -584,3 +584,34 @@ fn queued_device_motion_leaves_the_correction_for_quartz() {
     let want = (rest.0 - 48., rest.1 + 25.);
     assert_close(p.surrogate().unwrap(), want, 1e-6);
 }
+
+#[test]
+fn a_stationary_repost_after_a_shaky_click_keeps_the_correction_out() {
+    let (mut p, rest, old, at) = click_after_sweep();
+    p.send_in(from_base(Drag(0), at, old, STILL, 30), drag::LAPTOP);
+    p.send_in(up(0, at, 40), drag::LAPTOP);
+    p.send_in(from_base(Move, at, at, STILL, 50), drag::LAPTOP);
+    let raw = (at.0 + 3., at.1 + 1.);
+    p.send_in(from_base(Move, raw, old, (3., 1.), 60), drag::LAPTOP);
+    assert_close(p.surrogate().unwrap(), (rest.0 + 3., rest.1 + 1.), 1e-6);
+}
+
+#[test]
+fn a_single_packet_queued_before_a_correction_keeps_travel_beyond_it() {
+    // 90 points along the same line pass the 79-point correction.
+    for (timing, travel) in [
+        (DragTiming::Single, (-90., 46.)),
+        (DragTiming::MayCoalesce, (-11., 6.)),
+    ] {
+        let (mut p, rest, old, at) = click_after_sweep();
+        p.send_in(up(0, at, 21), drag::LAPTOP);
+        let delta = (-90., 46.);
+        let packet = PortalInput {
+            motion: PortalMotion::quartz_directed(delta, (-9., 4.), timing),
+            ..ev(Move, (old.0 + delta.0, old.1 + delta.1), delta, 22)
+        };
+        p.send_in(packet, drag::LAPTOP);
+        let want = (rest.0 + travel.0, rest.1 + travel.1);
+        assert_close(p.surrogate().unwrap(), want, 1e-6);
+    }
+}

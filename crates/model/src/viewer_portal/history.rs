@@ -284,14 +284,6 @@ impl MotionHistory {
             {
                 at.map_or(delta, since)
             }
-            Origin::Quartz(old) | Origin::Device(old)
-                if uncorrected.is_some_and(|base| {
-                    close_pt(from, base, ABSOLUTE_TOLERANCE)
-                        && dist_sq(raw, old) < dist_sq(raw, base)
-                }) =>
-            {
-                since(at.unwrap_or(old))
-            }
             Origin::Warped(old) if whole_point(raw) => (
                 after_warp(raw.0 - old.0, delta.0),
                 after_warp(raw.1 - old.1, delta.1),
@@ -301,6 +293,14 @@ impl MotionHistory {
                     && dist_sq(raw, at) < dist_sq(raw, old) =>
             {
                 since(at)
+            }
+            Origin::Quartz(here) | Origin::Device(here) | Origin::Reposted { at: here, .. }
+                if uncorrected.is_some_and(|base| {
+                    close_pt(from, base, ABSOLUTE_TOLERANCE)
+                        && dist_sq(raw, here) < dist_sq(raw, base)
+                }) =>
+            {
+                since(at.unwrap_or(here))
             }
             _ => delta,
         }
@@ -315,7 +315,13 @@ impl MotionHistory {
     /// queued before the correction keeps its own travel from `old`.
     fn arrived(&self, raw: Point, old: Point, motion: PortalMotion, timed: usize) -> usize {
         let direction = match motion {
-            PortalMotion::QuartzDirected { direction, .. } if !direction.is_zero() => {
+            PortalMotion::QuartzDirected {
+                direction, timing, ..
+            } if !direction.is_zero() => {
+                let origin = timed.checked_sub(1).map_or(old, |i| self.pending[i].at);
+                if timing == DragTiming::Single && direction.agrees(raw, origin) {
+                    return timed;
+                }
                 Some(direction)
             }
             _ => None,
