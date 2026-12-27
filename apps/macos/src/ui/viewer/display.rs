@@ -7,7 +7,7 @@ use super::{HEADER_IN, IMAGE, RADIUS, SCREEN_RADIUS, SHEET_IN, SHEET_OUT, TITLES
 use crate::i18n::t;
 use crate::mac::viewer_input;
 use crate::model::DisplayId;
-use crate::ui::kit::corner_mask;
+use crate::ui::kit::{Panel, corner_mask};
 use crate::ui::pointer;
 use crate::ui::shell::{Shell, tell};
 use crate::ui::status::{AccessLine, Kind, Status};
@@ -65,6 +65,7 @@ impl Viewer {
             && self.sheet.is_none()
             && crate::mac::permissions::last().screen;
         let status_line = self.status_line(&status, agent, &theme);
+        let [_, left, _, right] = Panel::Floating.margin();
         let header = header(
             HeaderParts {
                 id,
@@ -75,6 +76,7 @@ impl Viewer {
                 waiting,
                 agent,
                 sidebar: &self.sidebar,
+                card_width: f64::from(window.viewport_size().width) - left - right,
             },
             &theme,
             &self.shell,
@@ -139,7 +141,7 @@ impl Viewer {
             ))
         });
         // The card draws the one outline and the one shadow (`native::own_shadow`).
-        theme::shadowed(crate::ui::kit::Panel::Floating, RADIUS, card).into_any_element()
+        theme::shadowed(Panel::Floating, RADIUS, card).into_any_element()
     }
 
     /// The line under the display's name: a drop hint, a Help reason in

@@ -430,7 +430,7 @@ pub const SCRIPTS: &[Script] = &[
     script("userscreens", &[Autonomy, Settings, Displays], Full, Hook, 0).hands_off(),
     script("viewerchatlist", &[ViewerInput], Core, Real, 1).hands_off(),
     script("viewerdrag", &[ViewerInput], Full, Real, 2).hands_off(),
-    script("viewerheader", &[Viewer, Takeover], Full, Hook, 1).hands_off(),
+    script("viewerheader", &[Viewer, Takeover], Full, Hook, 2).hands_off(),
     script("viewerime", &[InputMethod, ViewerInput], Core, Hook, 2).hands_off(),
     script("viewerkey", &[ViewerInput], Full, Hook, 2),
     script("viewerpicture", &[Viewer, Screenshots, Displays], Core, Hook, 3),
