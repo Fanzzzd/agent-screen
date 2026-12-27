@@ -283,7 +283,14 @@ impl Shell {
         {
             // The Viewer moves on to the next display, or collapses.
             self.viewer_display = None;
-            let next = peek::ordered(self.core.read(cx)).first().copied();
+            let left = peek::ordered(self.core.read(cx));
+            let next = self
+                .viewer_kept
+                .next
+                .take()
+                .filter(|(closed, next)| *closed == id && left.contains(next))
+                .map(|(_, next)| next)
+                .or_else(|| left.first().copied());
             match next {
                 Some(next) if self.viewer_open => self.open_viewer(next, By::App, cx),
                 _ => self.close_viewer(By::App, cx),

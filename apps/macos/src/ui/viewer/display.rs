@@ -74,6 +74,7 @@ impl Viewer {
                 kind: status.kind,
                 waiting,
                 agent,
+                sidebar: &self.sidebar,
             },
             &theme,
             &self.shell,
@@ -132,7 +133,7 @@ impl Viewer {
         let card = card.when(!self.morphing && !self.collapsing, |d| {
             d.child(super::resize::handles(
                 agent_screen_model::viewer_frame::ResizeLimits {
-                    minimum: (super::MIN_WIDTH + self.sidebar_width(), 360.),
+                    minimum: (super::MIN_WIDTH + self.sidebar_width(), super::MIN_HEIGHT),
                     aspect: size.0 / size.1,
                 },
             ))

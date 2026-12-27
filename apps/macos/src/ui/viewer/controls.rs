@@ -1,6 +1,7 @@
 //! The display Viewer's header and its buttons.
 
 use super::display::recording_badge;
+use super::sidebar::Sidebar;
 use super::{LET_CONTINUE, MENU_BUTTONS};
 use crate::i18n::t;
 use crate::model::DisplayId;
@@ -11,8 +12,8 @@ use agent_screen_ui::transfer::Direction;
 use agent_screen_ui::viewer::{self, Action, Mode};
 pub(super) use agent_screen_ui::viewer::{button, icon_button};
 use gpui::{
-    Bounds, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    StatefulInteractiveElement, Styled, WeakEntity, canvas, prelude::FluentBuilder,
+    Bounds, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, canvas, div, prelude::FluentBuilder, px,
 };
 use std::cell::Cell;
 
@@ -25,6 +26,7 @@ pub(super) struct HeaderParts<'a> {
     pub(super) kind: Kind,
     pub(super) waiting: Wait,
     pub(super) agent: &'a str,
+    pub(super) sidebar: &'a Sidebar,
 }
 
 /// The buttons that answer what the agent waits for: the user leaving an
@@ -140,6 +142,7 @@ pub(super) fn header(
         kind,
         waiting,
         agent,
+        sidebar,
     } = parts;
     let mode = match kind {
         Kind::Manual => Mode::Manual,
@@ -190,7 +193,20 @@ pub(super) fn header(
                 shell,
             )
         },
-        Some(menus.into_any_element()),
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .gap(px(8.))
+                .child(menus)
+                .when(!sidebar.shows(), |d| {
+                    d.child(close_button(id, label, theme, shell))
+                })
+                .when(sidebar.switches(), |d| {
+                    d.child(sidebar_button(sidebar.shows(), theme, shell))
+                })
+                .into_any_element(),
+        ),
         move |action, _, cx| {
             tell(&target, cx, move |shell, cx| match action {
                 Action::Close | Action::Review => shell.dismiss(id, cx),
@@ -200,6 +216,83 @@ pub(super) fn header(
             });
         },
     )
+}
+
+/// Close for the display in the picture, while no tile offers it.
+fn close_button(
+    id: DisplayId,
+    label: &str,
+    theme: &Theme,
+    shell: &WeakEntity<Shell>,
+) -> impl IntoElement + use<> {
+    let shell = shell.clone();
+    let name = crate::ui::peek::close_label(label);
+    let hint = name.clone();
+    button(
+        "close-display",
+        t("Close", "关闭").to_string(),
+        Some("icons/close.svg"),
+        None,
+        theme,
+        move |cx| tell(&shell, cx, move |shell, cx| shell.dismiss(id, cx)),
+    )
+    .relative()
+    .aria_label(SharedString::from(name))
+    .tooltip(move |_, cx| crate::ui::kit::hint(hint.clone(), cx))
+    .tooltip_show_delay(crate::ui::kit::HINT_DELAY)
+    .child(HeaderButton::Close.measure())
+}
+
+fn sidebar_button(
+    shown: bool,
+    theme: &Theme,
+    shell: &WeakEntity<Shell>,
+) -> impl IntoElement + use<> {
+    let shell = shell.clone();
+    let (icon, hint) = if shown {
+        ("icons/sidebar-shown.svg", t("Hide Sidebar", "收起侧栏"))
+    } else {
+        ("icons/sidebar.svg", t("Show Sidebar", "展开侧栏"))
+    };
+    viewer::circle("toggle-sidebar", icon, hint, theme)
+        .relative()
+        .on_click(move |_, _, cx| tell(&shell, cx, Shell::toggle_sidebar))
+        .child(HeaderButton::Sidebar.measure())
+}
+
+thread_local! {
+    static HEADER_BUTTONS: Cell<[Option<Bounds<Pixels>>; 2]> = const { Cell::new([None; 2]) };
+}
+
+/// The header's buttons for the display in the picture and the sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderButton {
+    Close,
+    Sidebar,
+}
+
+impl HeaderButton {
+    fn measure(self) -> impl IntoElement {
+        canvas(
+            move |bounds, _, _| {
+                HEADER_BUTTONS.with(|b| {
+                    let mut all = b.get();
+                    all[self as usize] = Some(bounds);
+                    b.set(all);
+                });
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// Where it was at the last paint that drew it.
+    pub(crate) fn bounds(self) -> Option<Bounds<Pixels>> {
+        HEADER_BUTTONS.with(Cell::get)[self as usize]
+    }
 }
 
 /// Where the header's "Let the agent continue" button was at the last

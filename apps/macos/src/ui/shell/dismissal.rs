@@ -92,6 +92,9 @@ impl Shell {
     }
 
     pub(super) fn dismiss_now(&mut self, id: DisplayId, items: Vec<Item>, cx: &mut Context<Self>) {
+        // Ending a display moves it behind the live ones, so look first.
+        self.viewer_kept.next =
+            peek::beside(&peek::ordered(self.core.read(cx)), id).map(|n| (id, n));
         self.core
             .update(cx, |core, cx| core.end(id, EndReason::ClosedByUser, cx));
         // The agent may have opened windows while the sheet was up: plan

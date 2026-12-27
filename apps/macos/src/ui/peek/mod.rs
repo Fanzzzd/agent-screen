@@ -9,7 +9,7 @@ mod tile;
 mod tests;
 
 pub(crate) use add::Remind;
-pub(crate) use tile::{Slide, thumb_height, waiting};
+pub(crate) use tile::{Slide, close_label, thumb_height, waiting};
 
 use add::add_tiles;
 use phone_tile::phone_tile;
@@ -314,6 +314,13 @@ pub(crate) fn ordered(core: &Core) -> Vec<DisplayId> {
                 .filter(|&t| core.displays.get(t).is_some() && core.displays.transit.count() > 0),
         )
         .collect()
+}
+
+/// The display after `id` in the list, or before it when it is the last.
+pub(crate) fn beside(list: &[DisplayId], id: DisplayId) -> Option<DisplayId> {
+    let at = list.iter().position(|&d| d == id)?;
+    let before = at.checked_sub(1).and_then(|i| list.get(i));
+    list.get(at + 1).or(before).copied()
 }
 
 /// A display's name on its tile and in the menu bar: its Display Label, or

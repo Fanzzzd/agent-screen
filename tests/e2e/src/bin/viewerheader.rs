@@ -1,6 +1,6 @@
 //! The Viewer's header at its narrowest, on a 640 × 1600 display: the
 //! primary button (Take Over, then Take Over for a Help Request, then
-//! Let the agent Continue during a Takeover) beside Give | Take Back.
+//! Let the agent Continue during a Takeover) beside Give | Take Back and Close.
 //! Captures each under target/e2e with the language in its name, and checks
 //! that the header's buttons end inside the Viewer. The Viewer shows on your
 //! screen for a few seconds.
@@ -61,17 +61,16 @@ fn test(control: &Control, client: &McpClient, id: u64) -> Result<()> {
             [card[0], card[1], card[2], 60.0],
         )?;
         e2e_println!("     {kind}: {} ({} pt wide)", file.display(), card[2]);
-        // Give | Take Back is the header's last text button. After it come
-        // two 28-pt icon buttons, 8-pt gaps and 12 pt of padding: 84 pt
-        // inside the card's right edge, in the window's coordinates.
-        if let Some(menu) = rect(&viewer["takeBack"]) {
-            let card_right = card[0] - frame[0] + card[2];
-            check(
-                &format!("{kind}: the header's buttons fit the Viewer"),
-                menu[0] + menu[2] <= card_right - 84.0 + 0.5,
-                format!("button {menu:?}, Viewer {frame:?}"),
-            );
-        }
+        // Close is the header's last text button. After it come a 28-pt icon
+        // button, an 8-pt gap and 12 pt of padding: 48 pt inside the card's
+        // right edge, in the window's coordinates.
+        let close = rect(&viewer["close"]).context("no Close in the header")?;
+        let card_right = card[0] - frame[0] + card[2];
+        check(
+            &format!("{kind}: the header's buttons fit the Viewer"),
+            close[0] + close[2] <= card_right - 48.0 + 0.5,
+            format!("button {close:?}, Viewer {frame:?}"),
+        );
         Ok(())
     };
     shoot("agent")?;
