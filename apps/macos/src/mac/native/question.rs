@@ -1,5 +1,7 @@
 //! Alerts that ask the user to go ahead.
 
+use std::cell::Cell;
+
 use objc2_app_kit::{NSAlert, NSAlertFirstButtonReturn, NSApplication};
 use objc2_foundation::{MainThreadMarker, NSString};
 
@@ -12,14 +14,24 @@ thread_local! {
         const { std::cell::RefCell::new(None) };
 }
 
-/// Ask to go ahead: true when the user picks `go`. The app goes on
-/// meanwhile, as the alert's modal loop runs outside any GPUI update.
+thread_local! {
+    static ASKING: Cell<bool> = const { Cell::new(false) };
+}
+
+/// Ask to go ahead: true when the user picks `go`, false at once while an
+/// earlier question is up. The app goes on meanwhile, as the alert's modal
+/// loop runs outside any GPUI update.
 pub(crate) async fn ask(title: String, text: String, go: &'static str) -> bool {
+    if ASKING.replace(true) {
+        return false;
+    }
     let (answer, answered) = futures::channel::oneshot::channel();
     super::later(move || {
         answer.send(confirm(&title, &text, go)).ok();
     });
-    answered.await.unwrap_or(false)
+    let agreed = answered.await.unwrap_or(false);
+    ASKING.set(false);
+    agreed
 }
 
 /// Ask to go ahead and hold the caller until the user answers: true when

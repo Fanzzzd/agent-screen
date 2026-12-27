@@ -728,6 +728,7 @@ impl Shell {
             }
             "select" => self.select(id, cx),
             "quit" => self.dismiss(Dismissal::App, cx),
+            "reopen" => self.relaunch(cx),
             surface => return Ok(self.debug_update_surface(surface, cx)),
         }
         Ok(true)

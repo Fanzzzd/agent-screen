@@ -233,6 +233,7 @@ const CONSENT_SURFACES: &[&str] = &[
     "primary",
     // Quits the app: never the user's own.
     "quit",
+    "reopen",
     "resumed-ok",
     "resumed-take-over",
     "stage",
@@ -525,6 +526,7 @@ mod tests {
             "phone-control-keep",
             "card-reply",
             "quit",
+            "reopen",
         ] {
             assert_eq!(reach("debugShow", Some(surface)), Some(Reach::Consent));
             assert!(!show(surface, None), "{surface}");
@@ -605,6 +607,7 @@ mod tests {
         // reach Test, so the user's own debug app never runs them.
         for surface in [
             "quit",
+            "reopen",
             "setup-pane-future-mutator",
             "setup-pane-autonomy-future",
             "displays-future",

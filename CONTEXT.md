@@ -98,7 +98,7 @@ The user operating an Agent Display or Phone Screen while its session's input is
 _Avoid_: pause, lock, manual mode
 
 **Dismissal**:
-The user ending what an Agent Session may be using: closing an Agent Display, detaching a User Display, removing a Phone Screen or disconnecting its agent, or quitting the app. It asks first while a session would lose access. A Takeover, which the user hands back, is not one, nor is turning a permission off, which applies at once.
+The user ending what an Agent Session may be using: closing an Agent Display, detaching a User Display, removing a Phone Screen or disconnecting its agent, or quitting or reopening the app. It asks first while a session would lose access. A Takeover, which the user hands back, is not one, nor is turning a permission off, which applies at once.
 _Avoid_: close (for all of them), kill, revoke
 
 **Done Signal**:

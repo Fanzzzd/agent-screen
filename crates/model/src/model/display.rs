@@ -111,7 +111,7 @@ impl<H> Display<H> {
     /// Display Label: "Claude Code · Book flights".
     pub fn label(&self) -> String {
         match &self.owner {
-            Some(owner) => format!("{} · {}", owner.client, owner.title),
+            Some(owner) => owner.label(),
             None => self.name.clone(),
         }
     }

@@ -4,10 +4,12 @@
 
 use super::Shell;
 use crate::i18n::t;
-use crate::mac::native;
+use crate::mac::{native, permissions};
 use crate::model::{DisplayId, EndReason};
 use agent_screen_model::phone::PhoneId;
 use gpui::{App, Context};
+use std::collections::BTreeMap;
+use std::path::PathBuf;
 
 /// What the user ends.
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -20,7 +22,12 @@ pub(crate) enum Dismissal {
     PhoneAgent(PhoneId),
     /// Agent Screen quits, and every display with it.
     App,
+    /// Agent Screen quits and this bundle opens.
+    Reopen(PathBuf),
 }
+
+/// Agents by session, as their labels.
+type Agents = BTreeMap<String, String>;
 
 impl Shell {
     pub(crate) fn dismiss(&mut self, what: Dismissal, cx: &mut Context<Self>) {
@@ -39,8 +46,9 @@ impl Shell {
         if losing.is_empty() {
             return self.end(what, cx);
         }
-        let (title, go) = self.question(&what, &losing, cx);
-        let text = losing_text(&losing);
+        let agents = names(&losing);
+        let (title, go) = self.question(&what, cx);
+        let text = losing_text(&agents);
         cx.spawn(async move |this, cx| {
             if !native::ask(title, text, go).await {
                 return;
@@ -48,7 +56,7 @@ impl Shell {
             this.update(cx, |shell, cx| {
                 // An agent that came meanwhile is not one the user agreed to cut off.
                 let now = shell.agents_losing(&what, cx);
-                if now.iter().all(|agent| losing.contains(agent)) {
+                if now.keys().all(|session| losing.contains_key(session)) {
                     shell.end(what, cx);
                 } else {
                     shell.dismiss(what, cx);
@@ -70,44 +78,43 @@ impl Shell {
                     .update(cx, |core, cx| core.disconnect_phone(&id, true, cx));
             }
             Dismissal::App => self.quit(cx),
+            Dismissal::Reopen(bundle) => {
+                permissions::relaunch_bundle(&bundle);
+                self.quit(cx);
+            }
         }
     }
 
-    /// The agents that can't go on once `what` ends, each named once.
-    fn agents_losing(&self, what: &Dismissal, cx: &App) -> Vec<String> {
+    /// The agents that can't go on once `what` ends.
+    fn agents_losing(&self, what: &Dismissal, cx: &App) -> Agents {
+        let whole_app = matches!(what, Dismissal::App | Dismissal::Reopen(_));
         let stage = self.test_stage(cx);
         let core = self.core.read(cx);
         let displays = core.displays.list.iter().filter(|d| match what {
             Dismissal::Display(id) => d.id == *id,
-            Dismissal::App => Some(d.id) != stage,
+            Dismissal::App | Dismissal::Reopen(_) => Some(d.id) != stage,
             Dismissal::Phone(_) | Dismissal::PhoneAgent(_) => false,
         });
         let removed = match what {
             Dismissal::Phone(id) => core.phones.removed_with(id),
             Dismissal::PhoneAgent(id) => vec![id.clone()],
-            Dismissal::Display(_) | Dismissal::App => Vec::new(),
+            Dismissal::Display(_) | Dismissal::App | Dismissal::Reopen(_) => Vec::new(),
         };
         let phones = core
             .phones
             .devices
             .iter()
-            .filter(|(id, _)| *what == Dismissal::App || removed.contains(id));
-        let mut names: Vec<String> = displays
+            .filter(|(id, _)| whole_app || removed.contains(id));
+        displays
             .filter(|d| d.is_live())
-            .map(|d| d.agent_name().to_owned())
-            .chain(
-                phones
-                    .filter(|(_, p)| p.is_live())
-                    .map(|(_, p)| p.agent_name().to_owned()),
-            )
-            .collect();
-        names.sort_unstable();
-        names.dedup();
-        names
+            .filter_map(|d| d.owner.as_ref())
+            .chain(phones.filter_map(|(_, p)| p.owner.as_ref()))
+            .map(|owner| (owner.session_key.clone(), owner.label()))
+            .collect()
     }
 
     /// The alert's title and its button.
-    fn question(&self, what: &Dismissal, losing: &[String], cx: &App) -> (String, &'static str) {
+    fn question(&self, what: &Dismissal, cx: &App) -> (String, &'static str) {
         let core = self.core.read(cx);
         let display = |id| {
             core.displays
@@ -132,9 +139,8 @@ impl Shell {
             ),
             Dismissal::PhoneAgent(id) => (
                 tf!(
-                    "Disconnect {} from “{}”?",
-                    "断开 {} 对“{}”的控制？",
-                    agents(losing),
+                    "Disconnect the agent from “{}”?",
+                    "断开 Agent 对“{}”的控制？",
                     phone(id)
                 ),
                 t("Disconnect", "断开"),
@@ -143,16 +149,28 @@ impl Shell {
                 t("Quit Agent Screen?", "退出 Agent Screen？").to_owned(),
                 t("Quit", "退出"),
             ),
+            Dismissal::Reopen(_) => (
+                t("Reopen Agent Screen?", "重新打开 Agent Screen？").to_owned(),
+                t("Reopen", "重新打开"),
+            ),
         }
     }
 }
 
-fn agents(names: &[String]) -> String {
+/// The agents' names for the alert, each once.
+fn names(agents: &Agents) -> Vec<&str> {
+    let mut names: Vec<&str> = agents.values().map(String::as_str).collect();
+    names.sort_unstable();
+    names.dedup();
+    names
+}
+
+fn listed(names: &[&str]) -> String {
     names.join(t(", ", "、"))
 }
 
-fn losing_text(names: &[String]) -> String {
-    let agents = agents(names);
+fn losing_text(names: &[&str]) -> String {
+    let agents = listed(names);
     if names.len() == 1 {
         tf!(
             "{agents} is still using it and can’t go on afterwards.",
