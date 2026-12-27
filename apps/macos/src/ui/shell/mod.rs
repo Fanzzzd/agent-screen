@@ -28,6 +28,7 @@ mod spaces;
 mod transit;
 mod update_card;
 mod viewer_ops;
+mod viewer_sidebar;
 mod window_menus;
 #[cfg(test)]
 include!("tests.rs");
@@ -70,6 +71,7 @@ use std::time::Instant;
 pub(crate) use bootstrap::{DEBUG_TICK_OFF, start};
 use glow::GlowState;
 use peek_state::PeekState;
+pub(crate) use viewer_sidebar::Pick;
 
 /// Runs `/usr/bin/open` with `args`. A failure to start it is logged, since
 /// the user can open the page or file by hand.
@@ -286,8 +288,8 @@ pub(crate) struct Shell {
     review_lifetimes: HashMap<DisplayId, u64>,
     viewer_open: bool,
     viewer_generation: u64,
-    /// Where the card rests, so it comes back where the user dragged it.
-    resting: Option<NSRect>,
+    /// Where the Viewer was, and what it shows next.
+    viewer_kept: viewer_sidebar::Kept,
 
     /// Virtual Agent Displays known to the shell (used for Peek, Viewer,
     /// `user_screens`, AeroSpace guard, and drag-out). Physical User Displays

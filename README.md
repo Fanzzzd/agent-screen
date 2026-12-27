@@ -64,7 +64,7 @@ With foreground computer use, your real mouse and keyboard are driven while an a
 
 - **Resize the Viewer on Mac.** Drag any edge or corner. Width and height change together to match the desktop or phone picture. The header and controls stay the same size. Resizing leaves the display resolution and the agent's control unchanged.
 
-- **Viewer sidebar on Mac.** With two or more Agent Displays open, the Viewer lists them on its right, live, with each task’s name and who controls it. Click one to switch. Browsing the list leaves the agents running. Your own screens never appear there.
+- **Viewer sidebar on Mac.** With two or more Agent Displays open, the Viewer lists them on its right, live, with each task’s name and who controls it. Click one to switch, or click its **×** to close that display. The button beside the collapse arrow folds the list away for a bigger picture and remembers your choice. **Close** then sits in the header and closes the display you are looking at. Browsing the list leaves the agents running. Your own screens never appear there.
 
 - **Takeover and Help Requests.** Click into the Viewer and the agent waits. It resumes when you click **Let … Continue**, when you tell it in chat, or when it sees you finished its step. When an agent runs into trouble or needs confirmation, it drops a Help Request card under the menu bar.
 

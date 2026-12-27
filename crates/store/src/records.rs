@@ -90,6 +90,24 @@ impl Record for Transit {
     }
 }
 
+/// Whether the user folded the Viewer's sidebar away: `{"folded": true}`.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct ViewerSidebar {
+    pub folded: bool,
+}
+
+impl Record for ViewerSidebar {
+    const KEY: &'static str = "viewer-sidebar";
+    const SCOPE: Scope = Scope::Instance;
+    fn decode(text: &str) -> Option<Self> {
+        let folded = parse(text)?.get("folded")?.as_bool()?;
+        Some(Self { folded })
+    }
+    fn encode(&self) -> String {
+        json!({ "folded": self.folded }).to_string()
+    }
+}
+
 /// Bug reports' setting, consents and the reports opened (ADR 0024).
 impl Record for Reports {
     const KEY: &'static str = "reports";

@@ -523,7 +523,7 @@ impl Shell {
             review_lifetimes: HashMap::new(),
             viewer_open: false,
             viewer_generation: 0,
-            resting: None,
+            viewer_kept: super::viewer_sidebar::Kept::default(),
             known: HashSet::new(),
             known_all: HashSet::new(),
             icon_home: Cell::new(None),

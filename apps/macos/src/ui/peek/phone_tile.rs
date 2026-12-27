@@ -1,7 +1,6 @@
 //! Peek tile for a connected Phone Screen: its picture at the phone's own shape, with name and status.
 
 use super::thumb_height;
-use super::tile::hover_close;
 use crate::i18n::t;
 use crate::ui::kit;
 use crate::ui::shell::{Shell, tell};
@@ -109,10 +108,9 @@ pub(super) fn phone_tile(
                                     })
                                 }),
                         )
-                        .child(hover_close(
+                        .child(kit::corner_close(
                             format!("remove-phone-{phone_id}"),
-                            &group,
-                            t("Remove Device", "移除设备"),
+                            tf!("Remove “{label}”", "移除“{label}”"),
                             move |cx| {
                                 let pid = remove_id.clone();
                                 tell(&remove, cx, move |shell, cx| shell.remove_phone(&pid, cx));

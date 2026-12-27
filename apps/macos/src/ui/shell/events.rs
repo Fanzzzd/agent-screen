@@ -284,11 +284,15 @@ impl Shell {
         {
             // The Viewer moves on to the next display, or collapses.
             self.viewer_display = None;
-            let next = peek::ordered(self.core.read(cx)).first().copied();
+            let left = peek::ordered(self.core.read(cx));
+            let next = self.viewer_kept.closing.next(id, &left);
             match next {
                 Some(next) if self.viewer_open => self.open_viewer(next, By::App, cx),
                 _ => self.close_viewer(By::App, cx),
             }
+        }
+        for id in &gone {
+            self.viewer_kept.closing.give_up(*id);
         }
         if viewer_phone_gone {
             self.close_viewer(By::App, cx);
