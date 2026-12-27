@@ -338,13 +338,11 @@ async fn attach_phone(
             {
                 return Ok(Err("Phone selection changed. Request access again.".into()));
             }
-            if user_approved
-                && !(c.catalog.recognized(&target.id)
-                    && c.catalog.still(&asked)
-                    && c.phones
-                        .get(&target.id)
-                        .is_some_and(|p| ready(&p.info, c.phones.is_absent(&target.id))))
-            {
+            let answers = !user_approved
+                || c.phones
+                    .get(&target.id)
+                    .is_some_and(|p| ready(&p.info, c.phones.is_absent(&target.id)));
+            if !(answers && c.catalog.recognized(&target.id) && c.catalog.still(&asked)) {
                 return Ok(Err(format!(
                     "{} is not answering. Request access again.",
                     target.name

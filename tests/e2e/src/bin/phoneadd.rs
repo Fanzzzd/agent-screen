@@ -88,7 +88,8 @@ fn test(dir: &Path) -> Result<()> {
     answering_after_background_scans(&control)?;
     replacing_the_phone_voids_the_card(&control, dir)?;
     switching_ends_the_session(&control)?;
-    replacing_an_added_phone_voids_its_approval(&control, dir)
+    replacing_an_added_phone_voids_its_approval(&control, dir)?;
+    an_unread_device_gets_no_session_without_a_card(&control, dir)
 }
 
 fn show(control: &Control, surface: &str, phone: &str) -> Result<Value> {
@@ -318,6 +319,46 @@ fn switching_ends_the_session(control: &Control) -> Result<()> {
         format!("{added:?}"),
     );
     old_handle_is_dead(control, handle, "switching ends the session on the old one")
+}
+
+/// The user's own words skip the card, so the phone must be recognized.
+fn an_unread_device_gets_no_session_without_a_card(control: &Control, dir: &Path) -> Result<()> {
+    show(control, "add-device", OTHER)?;
+    let found = within_every(200, 10, || {
+        ids(control, "foundPhones").is_ok_and(|found| found.iter().any(|id| id == OTHER))
+    });
+    show(control, "add-device-add", OTHER)?;
+    show(control, "add-device-close", OTHER)?;
+    let added = ids(control, "addedPhones")?;
+    check(
+        "the phone is added from Add Device",
+        found && added.iter().any(|id| id == OTHER),
+        format!("{added:?}"),
+    );
+    let use_it = || {
+        control
+            .begin(
+                "useDisplay",
+                json!({ "sessionKey": "e2e-phoneadd", "client": "e2e", "phone": "galaxy",
+                        "title": "phoneadd", "userInstruction": "use my Galaxy" }),
+            )?
+            .reply()
+    };
+    plug(dir, OTHER, "", "Galaxy_S25")?;
+    let refused = use_it()?.error.map(|e| e.message).unwrap_or_default();
+    check(
+        "an unread device at an added phone's address gets no session",
+        refused.contains("is not answering"),
+        &refused,
+    );
+    plug(dir, OTHER, "FOURTHHW", "Galaxy_S25")?;
+    let reply = use_it()?;
+    check(
+        "the added phone attaches once it is recognized",
+        reply.result.is_some(),
+        format!("{:?}", reply.error),
+    );
+    Ok(())
 }
 
 /// The card for a phone already added, answered before a background scan.
