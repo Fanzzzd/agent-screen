@@ -44,6 +44,7 @@ pub(super) fn card(
 pub(super) fn caption(label: impl Into<SharedString>, theme: &Theme) -> gpui::Div {
     div()
         .h(px(LABEL))
+        .line_height(px(LABEL))
         .truncate()
         .text_size(px(11.))
         .text_color(theme.secondary)
