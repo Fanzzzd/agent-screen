@@ -35,10 +35,13 @@ pub(crate) struct Asked {
     identity: Option<String>,
 }
 
-impl Asked {
-    /// Android reports the serial it uses on USB as its hardware serial.
-    fn plugged_in_as(&self, hardware: &str) -> bool {
-        self.id.strip_prefix("android:") == hardware.strip_prefix("hardware:")
+/// Whether `now` can be the device at `id` that `before` was read from. A
+/// device not read before is known by its USB serial, which Android also
+/// reports as its hardware serial.
+fn same_device(id: &str, before: Option<&String>, now: Option<&String>) -> bool {
+    match (before, now) {
+        (None, Some(now)) => id.strip_prefix("android:") == now.strip_prefix("hardware:"),
+        _ => before == now,
     }
 }
 
@@ -229,10 +232,7 @@ impl Catalog {
         }
         for (id, choice) in &self.added.0 {
             if id.starts_with("ios-mirror:") && !self.found.contains_key(id)
-                || choice
-                    .hardware
-                    .as_ref()
-                    .is_some_and(|key| self.hardware.get(id) != Some(key))
+                || !same_device(id, choice.hardware.as_ref(), self.hardware.get(id))
             {
                 revoked.push(id.clone());
             }
@@ -271,10 +271,7 @@ impl Catalog {
     /// Whether the device the agent asked for still answers at its address.
     pub(crate) fn still(&self, asked: &Asked) -> bool {
         let now = self.hardware.get(&asked.id);
-        match &asked.identity {
-            Some(identity) => now == Some(identity),
-            None => now.is_none_or(|key| asked.plugged_in_as(key)),
-        }
+        same_device(&asked.id, asked.identity.as_ref(), now)
     }
 
     /// Whether the latest scan recognized the added phone `id`, or it has
@@ -567,6 +564,17 @@ mod tests {
             catalog.update(scan(&[("usb", "second")]));
             assert!(!catalog.still(&asked));
             assert_eq!(catalog.replaced(), [1]);
+        }
+    }
+
+    #[test]
+    fn a_phone_added_unread_is_dropped_when_another_answers() {
+        for (serial, revoked) in [("usb", vec![]), ("second", vec!["android:usb".to_owned()])] {
+            let mut catalog = Catalog::default();
+            catalog.update(scan(&[("usb", "")]));
+            assert!(catalog.select("android:usb"));
+            assert_eq!(catalog.update(scan(&[("usb", serial)])), revoked);
+            assert_eq!(catalog.selected("android:usb"), revoked.is_empty());
         }
     }
 
