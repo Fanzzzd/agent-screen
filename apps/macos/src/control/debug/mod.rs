@@ -608,6 +608,9 @@ async fn app_methods(
                 .map_err(ControlError::invalid)
         }
         "debugInputObserver" => debug_input_observer(p, cx).await,
+        // The alert asking the user to go ahead, pressed when `answer` is given.
+        #[cfg(debug_assertions)]
+        "debugAlert" => Ok(json!(crate::mac::native::debug_alert(p.bool("answer")))),
         // The Help Card's width and its buttons' bounds at the last paint.
         "debugCard" => Ok(debug_card(cx)),
         // Which picture the menu bar icon shows: idle, working, asking or setup.

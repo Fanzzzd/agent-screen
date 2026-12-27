@@ -222,6 +222,13 @@ impl Phones {
         }
     }
 
+    /// The phones that go when the user removes `id`: it and, while both are
+    /// connected, the mirrored or USB twin of the same physical phone.
+    pub fn removed_with(&self, id: &str) -> Vec<PhoneId> {
+        let twin = self.paired_dismiss_twin(id);
+        core::iter::once(id.to_string()).chain(twin).collect()
+    }
+
     pub fn is_dismissed(&self, id: &str) -> bool {
         self.dismissed.contains(id)
     }
@@ -231,12 +238,7 @@ impl Phones {
     /// back. Detaches any live agent session and drops pending access requests
     /// for affected entries. Returns every affected `PhoneId`.
     pub fn dismiss(&mut self, id: &str) -> Vec<PhoneId> {
-        let mut affected = vec![id.to_string()];
-        if let Some(twin) = self.paired_dismiss_twin(id)
-            && !affected.contains(&twin)
-        {
-            affected.push(twin);
-        }
+        let affected = self.removed_with(id);
         self.dismiss_seq = self.dismiss_seq.saturating_add(1);
         let seq = self.dismiss_seq;
         for pid in &affected {

@@ -10,6 +10,7 @@ mod cards;
 mod cards_status;
 mod debug;
 mod dismissal;
+mod ending;
 mod events;
 mod glow;
 mod handover;
@@ -69,6 +70,7 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 pub(crate) use bootstrap::{DEBUG_TICK_OFF, start};
+pub(crate) use ending::Dismissal;
 use glow::GlowState;
 use peek_state::PeekState;
 pub(crate) use viewer_sidebar::Pick;

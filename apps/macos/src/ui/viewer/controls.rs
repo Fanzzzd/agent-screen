@@ -5,7 +5,7 @@ use super::sidebar::Sidebar;
 use super::{LET_CONTINUE, MENU_BUTTONS};
 use crate::i18n::t;
 use crate::model::DisplayId;
-use crate::ui::shell::{Shell, tell};
+use crate::ui::shell::{Dismissal, Shell, tell};
 use crate::ui::status::{Kind, Wait};
 use crate::ui::theme::Theme;
 use agent_screen_ui::transfer::Direction;
@@ -222,7 +222,7 @@ pub(super) fn header(
         ),
         move |action, _, cx| {
             tell(&target, cx, move |shell, cx| match action {
-                Action::Close | Action::Review => shell.dismiss(id, cx),
+                Action::Close | Action::Review => shell.dismiss(Dismissal::Display(id), cx),
                 Action::Collapse => shell.close_viewer(crate::ui::shell::By::User, cx),
                 Action::TakeOver | Action::Resume => shell.primary(id, cx),
                 Action::Pause => {}
@@ -244,7 +244,9 @@ fn close_button(
     let name = crate::ui::peek::close_label(label);
     let hint = name.clone();
     let close = move |cx: &mut App| {
-        tell(&shell, cx, move |shell, cx| shell.dismiss(id, cx));
+        tell(&shell, cx, move |shell, cx| {
+            shell.dismiss(Dismissal::Display(id), cx);
+        });
     };
     let icon = "icons/close.svg";
     let button = if tight {

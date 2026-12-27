@@ -1,4 +1,4 @@
-use super::{By, Shell, differs, rect};
+use super::{By, Dismissal, Shell, differs, rect};
 use crate::mac::native;
 use crate::mac::viewer_input;
 use crate::model::{DisplayId, Rect};
@@ -543,7 +543,7 @@ impl Shell {
             return;
         };
         if ended {
-            self.dismiss(id, cx);
+            self.dismiss(Dismissal::Display(id), cx);
         } else if takeover {
             self.core.update(cx, |core, cx| core.hand_back(id, cx));
         } else {

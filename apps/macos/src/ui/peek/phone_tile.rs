@@ -3,7 +3,7 @@
 use super::thumb_height;
 use crate::i18n::t;
 use crate::ui::kit;
-use crate::ui::shell::{Shell, tell};
+use crate::ui::shell::{Dismissal, Shell, tell};
 use crate::ui::theme::{self, Theme};
 use agent_screen_model::phone::PhoneSession;
 use agent_screen_ui::peek::label_row;
@@ -113,7 +113,7 @@ pub(super) fn phone_tile(
                             tf!("Remove “{label}”", "移除“{label}”"),
                             move |cx| {
                                 let pid = remove_id.clone();
-                                tell(&remove, cx, move |shell, cx| shell.remove_phone(&pid, cx));
+                                tell(&remove, cx, move |shell, cx| shell.dismiss(Dismissal::Phone(pid), cx));
                             },
                         )),
                 ),

@@ -402,15 +402,10 @@ impl Shell {
         self.sync_card(cx);
     }
 
-    pub(crate) fn phone_disconnect(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.core
-            .update(cx, |core, cx| core.disconnect_phone(id, true, cx));
-    }
-
     /// Remove a phone/device from Peek and Agent Screen until the user adds it
     /// back from Add Device. Closes its Viewer if open, detaches any live
     /// agent, stops streaming, and persists the removal.
-    pub(crate) fn remove_phone(&mut self, id: &str, cx: &mut Context<Self>) {
+    pub(super) fn remove_phone(&mut self, id: &str, cx: &mut Context<Self>) {
         if let Some(ep) = phone::endpoints::remove_endpoint_returning(id) {
             if self.viewer_open && self.viewer_phone.as_deref() == Some(id) {
                 self.close_viewer(By::User, cx);
