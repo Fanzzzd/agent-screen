@@ -55,7 +55,7 @@ fn hardware_drag_keeps_queued_travel_and_consumes_each_correction_once() {
     let (mut p, from) = grabbed();
     let point = |x| (from.0 + x, from.1);
     let sample = |x, delta, counts, ms| PortalInput {
-        motion: PortalMotion::quartz_drag((delta, 0.), (counts, 0.), DragTiming::MayCoalesce),
+        motion: PortalMotion::quartz_directed((delta, 0.), (counts, 0.), DragTiming::MayCoalesce),
         ..drag(0, point(x), (delta, 0.), ms)
     };
     assert_eq!(p.corrected(sample(5., 5., 8., 20), 35), point(10.));
@@ -484,4 +484,103 @@ fn window_edges_hold_through_reversal_and_up_without_limiting_the_next_drag() {
             route((2196., -264.), (558., 368.), true)
         );
     }
+}
+
+/// Click after a long sweep, with the hardware `lag` points behind the target.
+fn click_after_sweep() -> (ViewerPortal, Point, Point, Point) {
+    let mut p = drag::enter_laptop(
+        Rect::new(338.1, 268., 1052.8, 658.),
+        Rect::new(1728., -800., 1280., 800.),
+        (1097.1, 457.),
+    );
+    let entry = p.target().unwrap();
+    let old = (entry.0.round() - 365., entry.1.round() + 187.);
+    p.send_in(device(Move, old, (-365., 187.), 10), drag::LAPTOP);
+    let rest = p.surrogate().unwrap();
+    let mut corrected = None;
+    p.prepare(down(0, old, 20), drag::LAPTOP).deliver(
+        || None,
+        |at| {
+            corrected = Some(at);
+            Some(t(25))
+        },
+    );
+    let at = corrected.unwrap();
+    assert_eq!((at.0 - old.0, at.1 - old.1), (-79., 40.));
+    (p, rest, old, at)
+}
+
+fn from_base(
+    kind: PortalEventKind,
+    raw: Point,
+    base: Point,
+    counts: Point,
+    ms: u64,
+) -> PortalInput {
+    let delta = (raw.0 - base.0, raw.1 - base.1);
+    PortalInput {
+        motion: PortalMotion::quartz_directed(delta, counts, DragTiming::MayCoalesce),
+        ..ev(kind, raw, delta, ms)
+    }
+}
+
+#[test]
+fn motion_stamped_before_a_click_correction_excludes_it() {
+    for counts in [STILL, (3., 1.)] {
+        for kind in [Move, Drag(0)] {
+            let (mut p, rest, old, at) = click_after_sweep();
+            if kind == Move {
+                p.send_in(up(0, at, 21), drag::LAPTOP);
+            }
+            let raw = (at.0 + 4., at.1 + 1.);
+            p.send_in(from_base(kind, raw, old, counts, 22), drag::LAPTOP);
+            assert_close(p.surrogate().unwrap(), (rest.0 + 4., rest.1 + 1.), 1e-6);
+            let next = (raw.0 + 5., raw.1);
+            p.send_in(from_base(kind, next, raw, counts, 30), drag::LAPTOP);
+            assert_close(p.surrogate().unwrap(), (rest.0 + 9., rest.1 + 1.), 1e-6);
+        }
+    }
+}
+
+#[test]
+fn a_shaky_click_keeps_its_correction_out_of_the_first_move() {
+    for shake in [STILL, (1., 0.)] {
+        let (mut p, rest, old, at) = click_after_sweep();
+        let shaken = (at.0 + shake.0, at.1 + shake.1);
+        p.send_in(from_base(Drag(0), shaken, old, shake, 30), drag::LAPTOP);
+        p.send_in(up(0, shaken, 40), drag::LAPTOP);
+        let before = p.surrogate().unwrap();
+        assert_close(before, rest, 1e-6);
+        let raw = (shaken.0 + 3., shaken.1 + 1.);
+        p.send_in(from_base(Move, raw, old, (3., 1.), 60), drag::LAPTOP);
+        assert_close(p.surrogate().unwrap(), (rest.0 + 3., rest.1 + 1.), 1e-6);
+    }
+}
+
+#[test]
+fn motion_queued_before_a_click_correction_keeps_its_travel() {
+    // 50 of the 79 points towards the correction, so only the direction tells them apart.
+    for (travel, counts) in [((-10., 5.), STILL), ((-50., 25.), (-9., 4.))] {
+        let (mut p, rest, old, at) = click_after_sweep();
+        p.send_in(up(0, at, 21), drag::LAPTOP);
+        let raw = (old.0 + travel.0, old.1 + travel.1);
+        p.send_in(from_base(Move, raw, old, counts, 22), drag::LAPTOP);
+        let queued = (rest.0 + travel.0, rest.1 + travel.1);
+        assert_close(p.surrogate().unwrap(), queued, 1e-6);
+        let landed = (at.0 + 2., at.1);
+        p.send_in(from_base(Move, landed, raw, (2., 0.), 30), drag::LAPTOP);
+        assert_close(p.surrogate().unwrap(), (queued.0 + 2., queued.1), 1e-6);
+    }
+}
+
+#[test]
+fn queued_device_motion_leaves_the_correction_for_quartz() {
+    let (mut p, rest, old, at) = click_after_sweep();
+    p.send_in(up(0, at, 21), drag::LAPTOP);
+    let raw = (old.0 - 50., old.1 + 25.);
+    p.send_in(device(Move, raw, (-50., 25.), 22), drag::LAPTOP);
+    let landed = (at.0 + 2., at.1);
+    p.send_in(from_base(Move, landed, raw, (2., 0.), 30), drag::LAPTOP);
+    let want = (rest.0 - 48., rest.1 + 25.);
+    assert_close(p.surrogate().unwrap(), want, 1e-6);
 }

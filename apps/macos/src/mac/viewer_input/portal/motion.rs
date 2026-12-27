@@ -44,13 +44,13 @@ pub(super) fn read_motion(kind: PortalEventKind, cg: &CGEvent, active: bool) -> 
         field(CGEventField::MouseEventDeltaX),
         field(CGEventField::MouseEventDeltaY),
     );
-    if kind == PortalEventKind::Drag(0) {
+    if matches!(kind, PortalEventKind::Move | PortalEventKind::Drag(0)) {
         let timing = if CGEvent::flags(Some(cg)).contains(CGEventFlags::MaskNonCoalesced) {
             DragTiming::Single
         } else {
             DragTiming::MayCoalesce
         };
-        PortalMotion::quartz_drag(
+        PortalMotion::quartz_directed(
             delta,
             (
                 field(CGEventField::EventUnacceleratedPointerMovementX),

@@ -207,7 +207,7 @@ fn coalesced_drags_match_hover_at_each_scale_even_when_the_device_counts_change(
                 .deliver(|| None, |_| panic!("hover warp"));
             let mut held = drag(0, raw, delta, ms);
             held.motion =
-                PortalMotion::quartz_drag(delta, (dx * 3., dy * 3.), DragTiming::MayCoalesce);
+                PortalMotion::quartz_directed(delta, (dx * 3., dy * 3.), DragTiming::MayCoalesce);
             hardware = raw;
             pressed.prepare(held, USERS).deliver(
                 || None,

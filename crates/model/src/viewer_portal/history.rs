@@ -97,7 +97,7 @@ impl ActivePortal {
             PortalEventKind::Drag(button) => match motion {
                 PortalMotion::Absolute => !g.display_bounds.contains(raw),
                 PortalMotion::Relative(_) => !aligned(raw),
-                PortalMotion::Quartz(_) | PortalMotion::QuartzDrag { .. } => {
+                PortalMotion::Quartz(_) | PortalMotion::QuartzDirected { .. } => {
                     !g.display_bounds.contains(raw)
                         || (button == 0
                             && self.window_drag.is_some()
@@ -133,6 +133,10 @@ struct Correction {
 pub(super) struct MotionHistory {
     origin: Origin,
     pending: VecDeque<Correction>,
+    /// Where the hardware was before the first correction since the last move.
+    /// Quartz can measure the first move after a click from here, even when
+    /// the click's drags already reported the corrected location.
+    uncorrected: Option<Point>,
     device_observed: bool,
 }
 
@@ -141,6 +145,7 @@ impl MotionHistory {
         Self {
             origin: Origin::Entry { target, completed },
             pending: VecDeque::new(),
+            uncorrected: None,
             device_observed: false,
         }
     }
@@ -169,6 +174,7 @@ impl MotionHistory {
 
     fn corrected(&mut self, raw: Point, at: Point, completed: Stamp) {
         self.origin = Origin::Quartz(raw);
+        self.uncorrected.get_or_insert(raw);
         self.pending.push_back(Correction { completed, at });
     }
 
@@ -194,7 +200,10 @@ impl MotionHistory {
             || mode == MotionMode::Absolute
             || (stationary
                 && !self.pending.is_empty()
-                && matches!(input.motion, PortalMotion::Quartz(_)))
+                && matches!(
+                    input.motion,
+                    PortalMotion::Quartz(_) | PortalMotion::QuartzDirected { .. }
+                ))
         {
             // Stationary reposts and button events leave the last hardware correction in effect.
             self.pending.drain(..ready.saturating_sub(1));
@@ -210,7 +219,7 @@ impl MotionHistory {
         let since = |base: Point| (raw.0 - base.0, raw.1 - base.1);
         let drag = input.kind == PortalEventKind::Drag(0);
         if drag
-            && let PortalMotion::QuartzDrag {
+            && let PortalMotion::QuartzDirected {
                 direction, timing, ..
             } = input.motion
         {
@@ -222,7 +231,23 @@ impl MotionHistory {
                 return since(origin);
             }
         }
-        let at = self.consume(timed);
+        let arrived = match previous {
+            Origin::Quartz(old) | Origin::Device(old)
+                if !window_drag
+                    && !matches!(input.motion, PortalMotion::Relative(_))
+                    && mode == MotionMode::Relative
+                    && close_pt(from, old, ABSOLUTE_TOLERANCE) =>
+            {
+                self.arrived(raw, old, input.motion, timed)
+            }
+            _ => timed,
+        };
+        let at = self.consume(arrived);
+        let uncorrected = if input.kind == PortalEventKind::Move && !stationary {
+            self.uncorrected.take()
+        } else {
+            self.uncorrected
+        };
         if matches!(input.motion, PortalMotion::Relative(_)) {
             self.device_observed = true;
             self.origin = Origin::Device(raw);
@@ -259,6 +284,14 @@ impl MotionHistory {
             {
                 at.map_or(delta, since)
             }
+            Origin::Quartz(old) | Origin::Device(old)
+                if uncorrected.is_some_and(|base| {
+                    close_pt(from, base, ABSOLUTE_TOLERANCE)
+                        && dist_sq(raw, old) < dist_sq(raw, base)
+                }) =>
+            {
+                since(at.unwrap_or(old))
+            }
             Origin::Warped(old) if whole_point(raw) => (
                 after_warp(raw.0 - old.0, delta.0),
                 after_warp(raw.1 - old.1, delta.1),
@@ -275,6 +308,30 @@ impl MotionHistory {
 
     fn consume(&mut self, n: usize) -> Option<Point> {
         self.pending.drain(..n).next_back().map(|warp| warp.at)
+    }
+
+    /// Count the corrections already in `raw`. `WindowServer` can stamp a packet
+    /// before a correction and still locate it from there. A packet that was
+    /// queued before the correction keeps its own travel from `old`.
+    fn arrived(&self, raw: Point, old: Point, motion: PortalMotion, timed: usize) -> usize {
+        let direction = match motion {
+            PortalMotion::QuartzDirected { direction, .. } if !direction.is_zero() => {
+                Some(direction)
+            }
+            _ => None,
+        };
+        let includes = |at: Point| {
+            let agrees = |base| direction.map(|d| d.agrees(raw, base));
+            match (agrees(at), agrees(old)) {
+                (Some(true), Some(false)) => true,
+                (Some(false), Some(true)) => false,
+                _ => dist_sq(raw, at) < dist_sq(raw, old),
+            }
+        };
+        self.pending
+            .iter()
+            .rposition(|warp| includes(warp.at))
+            .map_or(timed, |index| timed.max(index + 1))
     }
 
     // WindowServer can stamp a coalesced drag before a warp but report

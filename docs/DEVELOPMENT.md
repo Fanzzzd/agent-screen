@@ -86,11 +86,11 @@ cargo test -p agent-screen-model --test viewer_portal
 cargo test -p agent-screen --bin AgentScreen portal::hid::replay
 ```
 
-The model compares every drag step with hover at several Viewer scales. The macOS replay feeds native events through the same input decoding, click handling, pointer correction and event rewriting as the tap. The replay supplies screen bounds, button state and pointer I/O. It checks the event delivered after each step, including drags that lose the HID payload. An absolute VM pointer exercises a different path from a Mac mouse or trackpad. Check which path ran before interpreting the result.
+The model compares every drag step with hover at several Viewer scales. The macOS replay feeds native events through the same input decoding, click handling, pointer correction and event rewriting as the tap. The replay supplies screen bounds, button state and pointer I/O. It checks the event delivered after each step, including drags that lose the HID payload. A VM's own pointer is absolute and exercises a different path from a Mac mouse or trackpad. `debugViewer`'s `portalMode` says which path ran; only `relative` counts.
 
 The HID tap routes pointer input through the Viewer Pointer Portal. Check `portalTap`, `portalActive`, `portalDisplay`, `portalMode` and `portalSurrogate` in `debugViewer`. A disabled tap cannot route a click into the display.
 
-Run `viewerchatlist` and `viewerdrag` on an idle local Mac. In a VM use only the virtual hardware mouse. Sample the window frame throughout the drag, including corners and reversals. Checking only the final frame misses temporary escapes. Staged keyboard tests provide no evidence of mouse delivery.
+Run `viewerchatlist` and `viewerdrag` on an idle local Mac. In a VM use only a relative virtual USB mouse. Sample the window frame throughout the drag, including corners and reversals. Checking only the final frame misses temporary escapes. Staged keyboard tests provide no evidence of mouse delivery.
 
 
 ### Remote-panel coordinate replay
@@ -244,7 +244,7 @@ Each script is listed under its first area. The lines with `AGENTSCREEN_INSTANCE
 
 ```sh
 # viewer-input: the user's clicks, keys, drags and scrolls in the Viewer
-AGENTSCREEN_INSTANCE=e2e cargo e2e viewerchatlist # local Mac only, moves the pointer. Replay relative motion from each live cursor position, check the path, six contact/avatar clicks with tremor, drag reversal, a native close button release with stale coordinates and exit. In a VM use only the virtual hardware mouse. A VM pass alone does not verify relative motion.
+AGENTSCREEN_INSTANCE=e2e cargo e2e viewerchatlist # local Mac only, moves the pointer. Replay relative motion from each live cursor position, check the path, six contact/avatar clicks with tremor, drag reversal, a native close button release with stale coordinates, clicks between long sweeps and exit. In a VM use only a relative virtual USB mouse. A VM pass counts only when `portalMode` is `relative`.
 cargo e2e run                 # the user's side: scrolling, the menu bar strip, focus, permission setup
 AGENTSCREEN_INSTANCE=e2e cargo e2e viewerdrag  # local Mac only. Drag native, tall, custom and sheet-bearing windows through the Portal and check pop-up menus.
 AGENTSCREEN_INSTANCE=e2e cargo e2e reviewtyping  # on a Disconnected display, a real click and real keys in the Viewer, and text an input method commits, reach the user's window, and nothing takes the display over

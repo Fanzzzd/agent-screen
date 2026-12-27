@@ -205,8 +205,8 @@ pub enum PortalMotion {
     Absolute,
     Relative(Point),
     Quartz(Point),
-    /// A drag with a separate unaccelerated direction signal.
-    QuartzDrag {
+    /// Quartz motion with a separate unaccelerated direction signal.
+    QuartzDirected {
         delta: Point,
         direction: DeviceDirection,
         timing: DragTiming,
@@ -215,9 +215,9 @@ pub enum PortalMotion {
 
 impl PortalMotion {
     /// Only the direction of unaccelerated device counts is meaningful in screen space.
-    pub fn quartz_drag(delta: Point, counts: Point, timing: DragTiming) -> Self {
+    pub fn quartz_directed(delta: Point, counts: Point, timing: DragTiming) -> Self {
         DeviceDirection::from_counts(counts).map_or(Self::Quartz(delta), |direction| {
-            Self::QuartzDrag {
+            Self::QuartzDirected {
                 delta,
                 direction,
                 timing,
@@ -227,7 +227,7 @@ impl PortalMotion {
 
     fn delta(self) -> Point {
         match self {
-            Self::Relative(d) | Self::Quartz(d) | Self::QuartzDrag { delta: d, .. }
+            Self::Relative(d) | Self::Quartz(d) | Self::QuartzDirected { delta: d, .. }
                 if is_finite_point(d) =>
             {
                 d

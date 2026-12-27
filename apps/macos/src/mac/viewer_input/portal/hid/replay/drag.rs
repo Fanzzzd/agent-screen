@@ -9,15 +9,19 @@ fn quartz(
 ) -> CFRetained<CGEvent> {
     let event = mouse(CGEventType::LeftMouseDragged, raw);
     CGEvent::set_flags(Some(&event), flags);
+    set_motion(&event, delta, counts);
+    event
+}
+
+fn set_motion(event: &CGEvent, delta: (i64, i64), counts: (i64, i64)) {
     for (field, value) in [
         (Field::MouseEventDeltaX, delta.0),
         (Field::MouseEventDeltaY, delta.1),
         (Field::EventUnacceleratedPointerMovementX, counts.0),
         (Field::EventUnacceleratedPointerMovementY, counts.1),
     ] {
-        CGEvent::set_integer_value_field(Some(&event), field, value);
+        CGEvent::set_integer_value_field(Some(event), field, value);
     }
-    event
 }
 
 fn after_hid_drag(dx: i32) -> (Replay<'static>, Point) {
@@ -207,5 +211,49 @@ fn coalesced_window_drag_keeps_each_physical_step_through_a_reversal() {
             agent_screen_model::viewer_portal::viewer_to_agent(expected, IMAGE, DISPLAY),
         );
         stamp += 17;
+    }
+}
+
+#[test]
+fn clicks_between_sweeps_never_move_the_pointer_by_their_correction() {
+    // The first packet after the press is stamped before its correction (true),
+    // or a drag reports the correction and the next move repeats it (false).
+    for early in [true, false] {
+        for counts in [0, 1] {
+            let start = IMAGE.mid();
+            let mut portal = Replay::start(start, CGEventType::MouseMoved);
+            let mut hardware = portal.target();
+            let mut expected = start;
+            let mut ms = 100;
+            for sweep in 0..10 {
+                let step = if sweep % 2 == 0 { -20 } else { 20 };
+                for _ in 0..10 {
+                    ms += 8;
+                    hardware.0 += f64::from(step);
+                    expected.0 += f64::from(step);
+                    let hid = relative(CGEventType::MouseMoved, hardware, (step << 16, 0));
+                    portal.send(&hid, ms, None);
+                }
+                let old = hardware;
+                ms += 60;
+                let press = mouse(CGEventType::LeftMouseDown, old);
+                portal.send(&press, ms, Some(ms + 5));
+                hardware = portal.pointer.warp.get().expect("a click correction");
+                let base = crate::num::round_i64(hardware.0 - old.0);
+                let stamp = if early { ms + 2 } else { ms + 40 };
+                if !early {
+                    let still = quartz(hardware, (base, 0), (0, 0), CGEventFlags::empty());
+                    portal.send(&still, ms + 20, None);
+                }
+                portal.send(&mouse(CGEventType::LeftMouseUp, hardware), stamp, None);
+                hardware.0 += 1.;
+                expected.0 += 1.;
+                let first = mouse(CGEventType::MouseMoved, hardware);
+                set_motion(&first, (base + 1, 0), (counts, 0));
+                portal.send(&first, stamp, None);
+                check(portal.rt.model.surrogate().unwrap(), expected);
+                ms += 60;
+            }
+        }
     }
 }
