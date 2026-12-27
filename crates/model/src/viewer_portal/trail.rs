@@ -123,6 +123,13 @@ impl PointerTrail {
     pub(super) fn travel(&mut self, input: PortalInput) -> Point {
         let delta = input.motion.delta();
         let is_move = input.kind == PortalEventKind::Move;
+        self.counted |= !matches!(
+            input.motion,
+            PortalMotion::Quartz {
+                direction: None,
+                ..
+            }
+        );
         if self.entered.take().is_some() && is_move {
             self.restart(input.raw);
             return delta;
@@ -138,13 +145,11 @@ impl PointerTrail {
                 return delta;
             }
             PortalMotion::Quartz { direction, .. } => {
-                self.counted |= direction.is_some();
                 let origin = self.quartz_origin(input, from, direction);
                 let travel = self.quartz_travel(origin.likeliest, input.raw, from, delta);
                 (origin, travel)
             }
             PortalMotion::Relative(_) | PortalMotion::Absolute => {
-                self.counted = true;
                 (self.device_origin(input, from), delta)
             }
         };
@@ -218,20 +223,22 @@ impl PointerTrail {
         let landed = self.landed(input.timestamp);
         let travel = |i| travel(self.place(i), input.raw);
         let still = |i| travel(i).0.abs() < 1. && travel(i).1.abs() < 1.;
+        // A packet without counts is at rest only if some place explains that.
+        let resting = self.counted && (0..self.places()).any(still);
         let contradicted = |i| match direction {
             Some(direction) => direction.opposes(travel(i)),
-            None => self.counted && !still(i),
+            None => resting && !still(i),
         };
         // A delta that starts at a correction shows that the correction landed.
-        let ambiguous = starts(from, self.here) || (direction.is_some() && self.starts_stale(from));
+        let ambiguous = starts(from, self.here) || self.starts_stale(from);
         let shown = |i| !ambiguous && starts(from, self.place(i));
         // Even slow motion moves the pointer by a fraction of a point.
         let unmoved = |i| direction.is_some() && travel(i) == (0., 0.) && i != landed;
         let against = |i| {
             (
                 contradicted(i),
-                self.passed(i),
                 !shown(i),
+                self.passed(i),
                 unmoved(i),
                 i < landed,
             )

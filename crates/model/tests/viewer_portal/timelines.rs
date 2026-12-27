@@ -26,6 +26,8 @@ struct Act {
     queued: usize,
     early: bool,
     device: bool,
+    /// The packet carries the device's counts, which tell its direction.
+    counted: bool,
     base: Base,
 }
 
@@ -36,20 +38,24 @@ fn acts() -> impl Strategy<Value = Vec<Act>> {
         prop_oneof![3 => Just(0_usize), 1 => 1..3_usize],
         any::<bool>(),
         prop::bool::weighted(0.4),
+        prop::bool::weighted(0.9),
         prop_oneof![
             2 => Just(Base::Last),
             1 => Just(Base::Physical),
             1 => Just(Base::Uncorrected)
         ],
     )
-        .prop_map(|(click, travel, queued, early, device, base)| Act {
-            click,
-            travel,
-            queued,
-            early,
-            device,
-            base,
-        });
+        .prop_map(
+            |(click, travel, queued, early, device, counted, base)| Act {
+                click,
+                travel,
+                queued,
+                early,
+                device,
+                counted,
+                base,
+            },
+        );
     prop::collection::vec(act, 1..24)
 }
 
@@ -199,10 +205,18 @@ fn replay(acts: &[Act]) -> Result<bool, TestCaseError> {
             Base::Physical => origin,
             Base::Uncorrected => hw.uncorrected.unwrap_or(hw.last),
         };
+        // Without counts, a move that ends on a place or reports no delta is
+        // the same packet as a report at rest.
+        let resting = same(raw, base) || hw.places.iter().any(|place| same(raw, place.0));
+        let counted = act.counted || resting;
         let input = if act.device {
             device(kind, at(raw), (travel, 0.), stamp)
         } else {
-            let counts = (travel.signum() * travel.abs().min(1.), 0.);
+            let counts = if counted {
+                (travel.signum() * travel.abs().min(1.), 0.)
+            } else {
+                STILL
+            };
             PortalInput {
                 motion: PortalMotion::quartz((raw - base, 0.), counts),
                 ..ev(kind, at(raw), STILL, stamp)
@@ -211,6 +225,7 @@ fn replay(acts: &[Act]) -> Result<bool, TestCaseError> {
         let fits = |&i: &usize| {
             let d = raw - hw.places[i].0;
             same(hw.places[i].0, origin)
+                || (!act.device && !counted)
                 || (!act.device && hw.end(i) > stamp && (d == 0. || d * travel > 0.))
         };
         let fitting: Vec<_> = (0..hw.places.len()).filter(fits).collect();
@@ -258,6 +273,7 @@ fn quartz(click: bool, travel: i32, queued: usize, early: bool, base: Base) -> A
         queued,
         early,
         device: false,
+        counted: true,
         base,
     }
 }
@@ -279,4 +295,20 @@ fn a_packet_that_fits_two_places_leaves_the_next_one_exact() {
         quartz(false, 1, 0, false, Base::Last),
     ];
     assert!(!replay(&acts).unwrap());
+}
+
+#[test]
+fn a_drag_without_counts_leaves_the_place_its_delta_names() {
+    let (mut p, from) = visit(geom(), CENTER, 0);
+    let at = |x: f64| (from.0 + x, from.1);
+    let drag = |x, delta, counts, time| PortalInput {
+        motion: PortalMotion::quartz((delta, 0.), (counts, 0.)),
+        ..ev(Drag(BUTTON), at(x), STILL, time)
+    };
+    p.send(device(Move, at(6.), (6., 0.), 10));
+    deliver(&mut p, down(BUTTON, at(6.), 11), 16);
+    p.send(drag(26., 20., 1., 12));
+    let before = p.surrogate().unwrap();
+    p.send(drag(13., 1., 0., 17));
+    assert_eq!(p.surrogate(), Some((before.0 + 1., before.1)));
 }
