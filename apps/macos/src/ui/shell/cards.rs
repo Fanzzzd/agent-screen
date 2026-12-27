@@ -219,13 +219,16 @@ impl Shell {
         let has_remote_error = card
             .read(cx)
             .is_ok_and(device_card::DeviceCard::has_remote_error);
-        let raw_h = device_card::height(
-            catalog.candidates().len(),
-            count,
-            remote_suggestions,
-            catalog.network,
-            has_remote_error,
-        );
+        let page = card.read(cx).ok().and_then(|c| c.page_height(catalog));
+        let raw_h = page.unwrap_or_else(|| {
+            device_card::height(
+                catalog.candidates().len(),
+                count,
+                remote_suggestions,
+                catalog.network,
+                has_remote_error,
+            )
+        });
         #[expect(
             clippy::cast_possible_truncation,
             reason = "a screen's height in points fits f32"

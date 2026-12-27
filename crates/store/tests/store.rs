@@ -193,12 +193,6 @@ fn legacy(instance: Option<&str>) -> Vec<(&'static str, Scope, String, &'static 
             r#"{"told":"0.1.40"}"#,
         ),
         (
-            "dismissed-phones",
-            Scope::Instance,
-            format!("dismissed-phones-{named}.json"),
-            r#"["usb:1"]"#,
-        ),
-        (
             "desktop-picture",
             Scope::Instance,
             format!("desktop-picture-{named}.txt"),

@@ -28,10 +28,14 @@ pub(crate) use routes::{route_detail, route_label};
 use rows::{GuideAction, guide_row, mesh_suggestion_row, section_label};
 
 pub(crate) const WIDTH: f32 = 412.;
-pub(crate) const MIN_HEIGHT: f32 = 320.;
+pub(crate) const MIN_HEIGHT: f32 = 140.;
 const SECTION_HEADER: f32 = 16.;
 const ROW_H: f32 = 46.;
 const ROW_GAP: f32 = 4.;
+/// A device or connection row: two lines of text.
+const ENTRY: f32 = 54.;
+const ENTRY_GAP: f32 = 6.;
+const TEXT_LINE: f32 = 20.;
 const GUIDE_ROW: f32 = 52.;
 const REMOTE_INPUT_H: f32 = ButtonSize::Large.height();
 const REMOTE_ERROR_H: f32 = 16.;
@@ -51,6 +55,16 @@ fn list_height(rows: usize) -> f32 {
     }
 }
 
+#[expect(clippy::cast_precision_loss, reason = "a few rows, exact in f32")]
+fn entries_height(rows: usize) -> f32 {
+    rows as f32 * ENTRY + rows.saturating_sub(1) as f32 * ENTRY_GAP
+}
+
+/// The card around `body`: title, body and footer.
+fn card_height(body: f32) -> f32 {
+    PADDING * 2. + TITLE + BUTTONS + GAP * 2. + body
+}
+
 /// Compute card height for the current device lists so the panel can be sized
 /// cleanly before painting.
 pub(crate) fn height(
@@ -60,15 +74,17 @@ pub(crate) fn height(
     network: bool,
     has_remote_error: bool,
 ) -> f32 {
-    let mut h = PADDING * 2. + TITLE + BUTTONS * 2. + GAP * 4. + 42.;
-    let candidate_h = list_height(candidates);
-    if candidate_h > 0. {
-        h += GAP + SECTION_HEADER + ROW_GAP + candidate_h;
+    let section = |rows: usize| SECTION_HEADER + ENTRY_GAP + entries_height(rows.min(MAX_ROWS));
+    let mut h = TEXT_LINE + ENTRY_GAP;
+    if active > 0 {
+        h += section(active) + ENTRY_GAP;
     }
-    let active_h = list_height(active);
-    if active_h > 0. {
-        h += GAP + SECTION_HEADER + ROW_GAP + active_h;
-    }
+    h += if candidates > 0 {
+        section(candidates)
+    } else {
+        SECTION_HEADER + ENTRY_GAP + TEXT_LINE
+    };
+    h += GAP + BUTTONS;
     if network {
         let suggestions = remote_suggestions.min(MAX_MESH_SUGGESTIONS);
         h += GAP + SECTION_HEADER + ROW_GAP + REMOTE_INPUT_H;
@@ -80,8 +96,8 @@ pub(crate) fn height(
         }
     }
     // Three concise platform connection tips (iPhone, Android, Simulator).
-    h += GAP + SECTION_HEADER + ROW_GAP + 3. * GUIDE_ROW + 12.;
-    h
+    h += GAP + SECTION_HEADER + 3. * (ROW_GAP + GUIDE_ROW);
+    card_height(h)
 }
 
 /// Give macOS key focus back to the user's app and clear this card window's
@@ -206,15 +222,16 @@ impl DeviceCard {
     fn card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::theme(window);
         let network = self.core.read(cx).catalog.network;
-        let title = t("Add Device", "添加设备");
-        let body = self.devices(&theme, cx);
-        let list = matches!(self.page, Page::List);
+        let page = self.page(&self.core.read(cx).catalog);
+        let list = matches!(page, Page::List);
+        let title = self.title(&page, cx);
+        let body = self.devices(&page, &theme, cx);
         let toggle = self.shell.clone();
 
         div()
             .id("device-card")
             .role(Role::Dialog)
-            .aria_label(SharedString::from(title))
+            .aria_label(SharedString::from(title.clone()))
             .size_full()
             .flex()
             .flex_col()
@@ -228,12 +245,11 @@ impl DeviceCard {
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 release_window_keys(window, cx);
             })
-            .child(title_row(
-                "icons/phone.svg",
-                theme.accent,
-                title.into(),
-                None,
-            ))
+            .child(if list {
+                title_row("icons/phone.svg", theme.accent, title, None).into_any_element()
+            } else {
+                Self::back_row(title, &theme, cx).into_any_element()
+            })
             .child(
                 div()
                     .id("device-card-body")
@@ -265,7 +281,7 @@ impl DeviceCard {
                         .child(self.guide_section(&theme))
                     }),
             )
-            .child(self.footer(&theme))
+            .child(self.footer(list, &theme))
     }
 
     /// The remote section: the address field, any parse error, and mesh
@@ -415,8 +431,8 @@ impl DeviceCard {
             ))
     }
 
-    /// Scan Again and Done.
-    fn footer(&self, theme: &Theme) -> impl IntoElement {
+    /// Done, with Scan Again beside it on the device list.
+    fn footer(&self, scan: bool, theme: &Theme) -> impl IntoElement {
         let scan_shell = self.shell.clone();
         let close_shell = self.shell.clone();
         div()
@@ -424,22 +440,25 @@ impl DeviceCard {
             .flex_none()
             .flex()
             .gap(px(8.))
-            .child(
-                card_button(
-                    "device-scan",
-                    t("Scan Again", "重新扫描"),
-                    Tone::Accent,
-                    theme,
+            .when(!scan, Styled::justify_end)
+            .when(scan, |d| {
+                d.child(
+                    card_button(
+                        "device-scan",
+                        t("Scan Again", "重新扫描"),
+                        Tone::Accent,
+                        theme,
+                    )
+                    .flex_1()
+                    .on_click(move |_, window, cx| {
+                        release_window_keys(window, cx);
+                        tell(&scan_shell, cx, |shell, cx| {
+                            shell.rescan_network(cx);
+                            shell.refresh_phones(cx);
+                        });
+                    }),
                 )
-                .flex_1()
-                .on_click(move |_, window, cx| {
-                    release_window_keys(window, cx);
-                    tell(&scan_shell, cx, |shell, cx| {
-                        shell.rescan_network(cx);
-                        shell.refresh_phones(cx);
-                    });
-                }),
-            )
+            })
             .child(
                 card_button("device-done", t("Done", "完成"), Tone::Plain, theme)
                     .px(px(14.))

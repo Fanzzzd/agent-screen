@@ -394,27 +394,6 @@ fn sync_with_grace_holds_transient_misses_and_evicts_on_limit() {
 }
 
 #[test]
-fn sync_with_grace_evicts_dismissed_phone_immediately_when_absent() {
-    let mut phones = Phones::default();
-    let info = PhoneInfo {
-        id: ios_usb_id("UDID-1"),
-        platform: PhonePlatform::IosUsb,
-        route: PhoneRoute::IosCoreDevice,
-        name: "iPhone".into(),
-        serial: "UDID-1".into(),
-        os_version: Some("18.2".into()),
-        screen_size: (1179, 2556),
-        available: true,
-        status_note: None,
-        is_physical: true,
-    };
-    phones.sync_with_grace(vec![info.clone()], 3, 0);
-    phones.dismiss(&info.id);
-    assert_eq!(phones.sync_with_grace(vec![], 3, 0), vec![info.id.clone()]);
-    assert!(phones.get(&info.id).is_none());
-}
-
-#[test]
 fn a_lost_connection_lists_the_phone_unavailable_until_discovery_sees_it_ready() {
     // #452: discovery called the iPhone ready, the attach's first
     // screenshot found its USB connection gone.

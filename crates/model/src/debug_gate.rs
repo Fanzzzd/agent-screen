@@ -106,6 +106,7 @@ const PREVIEW_SURFACES: &[&str] = &[
     "access",
     "add-device",
     "add-device-mirror",
+    "add-device-network",
     "add-device-remove",
     "add-device-routes",
     "add-device-switch",
@@ -205,7 +206,9 @@ const PREVIEW_SURFACES: &[&str] = &[
 /// change what an agent holds: Agent Screen's own consent controls.
 const CONSENT_SURFACES: &[&str] = &[
     "access-revoke",
+    "add-device-add",
     "add-device-close",
+    "add-device-drop",
     "answer",
     "card-continue",
     "card-give",

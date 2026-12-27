@@ -24,9 +24,6 @@ impl Shell {
             return;
         }
         let Some(info) = self.core.update(cx, |core, cx| {
-            if core.phones.is_dismissed(&id) {
-                return None;
-            }
             let info = core.phones.get(&id).map(|p| p.info.clone());
             if info.as_ref().is_some_and(|i| i.available) {
                 core.take_over_phone(&id, cx);
@@ -208,9 +205,6 @@ impl Shell {
             return;
         }
         let Some(info) = self.core.update(cx, |core, cx| {
-            if core.phones.is_dismissed(&id) {
-                return None;
-            }
             // Interacting with an agent-controlled phone in the Viewer starts Takeover.
             core.take_over_phone(&id, cx);
             core.phones.get(&id).map(|p| p.info.clone())

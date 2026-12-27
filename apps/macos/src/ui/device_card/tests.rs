@@ -7,6 +7,8 @@ fn card_height_grows_with_rows_and_caps_at_max() {
     let one_each = height(1, 1, 0, false, false);
     let with_mesh = height(1, 1, 2, true, false);
     let with_error = height(1, 1, 2, true, true);
+    // Two lines a row and one line of text, as the card draws them.
+    assert!((one_each - one_candidate - (16. + 6. + 54. + 6.)).abs() < 0.01);
     let with_network = height(1, 1, 0, true, false);
     assert!(one_candidate > base);
     assert!(one_each > one_candidate);

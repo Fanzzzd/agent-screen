@@ -91,8 +91,14 @@ pub(super) async fn resolve(
         ()=timeout.fuse()=>{core.update(cx,|c,cx|c.cancel_phone_access(req,cx));None}
     };
     answer
-        .and_then(|id| core.read_with(cx, |c, _| c.phones.get(&id).map(|p| p.info.clone())))
-        .map(|p| (p, true))
+        .and_then(|id| {
+            core.read_with(cx, |c, _| {
+                let phone = c.phones.get(&id)?;
+                // Another session can take the phone while this card waits.
+                // The usual access rules then decide, naming that session.
+                Some((phone.info.clone(), !phone.is_live()))
+            })
+        })
         .ok_or_else(|| {
             ControlError::failed(
                 "No phone was added. Ask the user to open Add Device in Agent Screen.",

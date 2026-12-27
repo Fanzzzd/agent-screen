@@ -86,6 +86,11 @@ impl Catalog {
     }
 
     pub(crate) fn scan(&self, local: bool, network: bool) -> crate::phone::hub::Scan {
+        // A request on screen names a phone the user has yet to add.
+        let local = local || !self.lookups.is_empty();
+        // A look for devices also checks the other ways to reach added ones.
+        let known = self.added.0.values().filter(|_| local);
+        let known = known.flat_map(|choice| choice.routes.iter().cloned());
         crate::phone::hub::Scan {
             selected: self
                 .added
@@ -93,6 +98,7 @@ impl Catalog {
                 .keys()
                 .cloned()
                 .chain(self.mirror.iter().map(|(mir, _)| mir.clone()))
+                .chain(known)
                 .collect(),
             local,
             network,
@@ -104,6 +110,12 @@ impl Catalog {
             .0
             .iter()
             .map(|(id, choice)| (id, choice.name.as_str()))
+    }
+
+    pub(crate) fn name(&self, id: &str) -> Option<&str> {
+        let added = self.added.0.get(id).map(|choice| &choice.name);
+        let found = || self.found.get(id).map(|p| &p.name);
+        added.or_else(found).map(String::as_str)
     }
 
     pub(crate) fn group<'a>(&'a self, id: &'a str) -> &'a str {
@@ -321,6 +333,15 @@ impl Core {
         true
     }
 
+    /// Add the phone an agent's request names, or return the connection the
+    /// user already added for it while the request waited.
+    pub(super) fn add_requested(&mut self, id: &str, cx: &mut Context<Self>) -> Option<PhoneId> {
+        if let Some(active) = self.catalog.active_for(id) {
+            return Some(active.clone());
+        }
+        self.choose_route(id, None, cx).then(|| id.to_owned())
+    }
+
     pub(crate) fn remove_device(&mut self, id: &str, cx: &mut Context<Self>) -> Vec<String> {
         let related = self.catalog.related(id);
         for key in &related {
@@ -443,6 +464,16 @@ mod tests {
         assert!(catalog.candidates().is_empty());
         assert_eq!(catalog.related("android:usb").len(), 3);
         assert_eq!(Added::decode(&catalog.added.encode()), Some(catalog.added));
+    }
+
+    #[test]
+    fn scans_keep_looking_for_a_requested_phone_until_it_is_answered() {
+        let mut catalog = Catalog::default();
+        assert!(!catalog.scan(false, false).local);
+        catalog.lookups.insert(7, vec![android_id("usb")]);
+        assert!(catalog.scan(false, false).local);
+        catalog.lookups.remove(&7);
+        assert!(!catalog.scan(false, false).local);
     }
 
     #[test]

@@ -173,9 +173,7 @@ pub(super) fn phones_json(core: &Entity<Core>, cx: &mut AsyncApp) -> Value {
                 let phone = c.phones.get(id)?;
                 let mut item = phone.to_json();
                 item["displayId"] = json!(handle);
-                if let Some(other) = c.phones.same_phone(id)
-                    && !c.phones.is_dismissed(other)
-                {
+                if let Some(other) = c.phones.same_phone(id) {
                     item["samePhoneAs"] = json!(other);
                 }
                 Some(item)
@@ -215,7 +213,7 @@ async fn await_phone_approval(
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
     let queued = core.update(cx, |c, cx| {
-        if !c.catalog.allows(&target.id) || c.phones.is_dismissed(&target.id) {
+        if !c.catalog.allows(&target.id) {
             return None;
         }
         Some(c.enqueue_phone_access(
@@ -318,7 +316,7 @@ async fn attach_phone(
             if c.closed.contains(&connection) {
                 return Ok(Err("the connection closed".to_string()));
             }
-            if !c.catalog.allows(&target.id) || c.phones.is_dismissed(&target.id) {
+            if !c.catalog.allows(&target.id) {
                 return Ok(Err("phone has been removed".to_string()));
             }
             if c.catalog.generation != generation

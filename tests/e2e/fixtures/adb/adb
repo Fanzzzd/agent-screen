@@ -1,0 +1,28 @@
+#!/bin/sh
+# Stands in for `adb` when the app starts with ADB=<this file>. FAKE_ADB_DIR
+# holds one file per connected device, named by its address, with the
+# hardware serial on line 1 and the model on line 2, and screen.png.
+dir=${FAKE_ADB_DIR:?}
+if [ "$1" = -s ]; then
+  target=$2
+  shift 2
+  [ -f "$dir/devices/$target" ] || { echo "error: device '$target' not found" >&2; exit 1; }
+fi
+case "$*" in
+  "devices -l")
+    echo "List of devices attached"
+    for file in "$dir"/devices/*; do
+      [ -f "$file" ] || continue
+      printf '%s device model:%s\n' "$(basename "$file")" "$(sed -n 2p "$file")"
+    done ;;
+  "connect "*)
+    if [ -f "$dir/devices/$2" ]; then echo "connected to $2"
+    else echo "failed to connect to $2"; exit 1; fi ;;
+  "disconnect "* | start-server | kill-server) ;;
+  "shell getprop ro.serialno") sed -n 1p "$dir/devices/$target" ;;
+  "shell getprop ro.build.version.release") echo 16 ;;
+  "shell wm size") echo "Physical size: 720x1600" ;;
+  "exec-out screencap -p") cat "$dir/screen.png" ;;
+  "shell input "*) echo "$target $*" >>"$dir/input.log" ;;
+  *) echo "unsupported by the test adb: $*" >&2; exit 1 ;;
+esac

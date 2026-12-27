@@ -138,22 +138,6 @@ impl Record for UpdateTold {
     }
 }
 
-/// The phones the user dismissed, as `Phones::dismissed_to_json` writes
-/// them and `Phones::load_dismissed_json` reads them.
-#[derive(Clone, Debug, Default, PartialEq)]
-pub struct DismissedPhones(pub Value);
-
-impl Record for DismissedPhones {
-    const KEY: &'static str = "dismissed-phones";
-    const SCOPE: Scope = Scope::Instance;
-    fn decode(text: &str) -> Option<Self> {
-        parse(text).map(DismissedPhones)
-    }
-    fn encode(&self) -> String {
-        self.0.to_string()
-    }
-}
-
 /// User-configured remote phones reachable over EraMesh or Tailscale (ADR 0035).
 impl Record for RemotePhones {
     const KEY: &'static str = "remote-phones";
