@@ -13,11 +13,13 @@ use crate::pointer_turn::visible;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-mod history;
+mod delivery;
 mod motion;
+mod trail;
 mod window;
 
-pub use history::{DeviceDirection, PointerDelivery};
+pub use delivery::PointerDelivery;
+pub use trail::DeviceDirection;
 pub use window::{WindowHit, WindowPress};
 
 pub type Point = (f64, f64);
@@ -191,47 +193,37 @@ pub struct PortalInput {
     pub any_button_down: bool,
 }
 
-/// Whether the location can reflect motion merged after the event was stamped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DragTiming {
-    Single,
-    MayCoalesce,
-}
-
 /// Absolute devices own the location. Accelerated relative samples exclude
 /// cursor warps. Quartz deltas alone do not identify the device.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PortalMotion {
     Absolute,
     Relative(Point),
-    Quartz(Point),
-    /// Quartz motion with a separate unaccelerated direction signal.
-    QuartzDirected {
+    Quartz {
         delta: Point,
-        direction: DeviceDirection,
-        timing: DragTiming,
+        /// Where the device's own counts point, when it reports any.
+        direction: Option<DeviceDirection>,
     },
 }
 
 impl PortalMotion {
+    /// No motion of its own, as for a click.
+    pub const STILL: Self = Self::Quartz {
+        delta: (0., 0.),
+        direction: None,
+    };
+
     /// Only the direction of unaccelerated device counts is meaningful in screen space.
-    pub fn quartz_directed(delta: Point, counts: Point, timing: DragTiming) -> Self {
-        DeviceDirection::from_counts(counts).map_or(Self::Quartz(delta), |direction| {
-            Self::QuartzDirected {
-                delta,
-                direction,
-                timing,
-            }
-        })
+    pub fn quartz(delta: Point, counts: Point) -> Self {
+        Self::Quartz {
+            delta,
+            direction: DeviceDirection::from_counts(counts),
+        }
     }
 
     fn delta(self) -> Point {
         match self {
-            Self::Relative(d) | Self::Quartz(d) | Self::QuartzDirected { delta: d, .. }
-                if is_finite_point(d) =>
-            {
-                d
-            }
+            Self::Relative(delta) | Self::Quartz { delta, .. } if is_finite_point(delta) => delta,
             _ => (0., 0.),
         }
     }
@@ -280,7 +272,7 @@ enum Primary {
 struct ActivePortal {
     geometry: PortalGeometry,
     virtual_pos: Point,
-    history: history::MotionHistory,
+    trail: trail::PointerTrail,
     motion_mode: MotionMode,
     last_target: Point,
     projection_dirty: bool,
@@ -361,7 +353,7 @@ impl ViewerPortal {
     /// `WindowServer` can omit HID metadata from a whole drag after entry.
     pub fn note_entry_warp(&mut self, completed: Stamp, motion: PortalMotion) {
         if let Some(active) = &mut self.active {
-            active.history.entry_completed(completed);
+            active.trail.entry_completed(completed);
             if motion == PortalMotion::Absolute {
                 active.motion_mode = MotionMode::Absolute;
             }
@@ -414,7 +406,7 @@ impl ViewerPortal {
         self.active = Some(ActivePortal {
             geometry,
             virtual_pos: at,
-            history: history::MotionHistory::new(target, timestamp),
+            trail: trail::PointerTrail::new(target, timestamp),
             motion_mode: MotionMode::Unknown,
             last_target: target,
             projection_dirty: false,
@@ -553,7 +545,7 @@ impl ActivePortal {
             return PortalStep::Exit { to, rewrite: true };
         }
         let relative = matches!(input.motion, PortalMotion::Relative(_));
-        let in_grace = self.history.in_entry_grace(input.timestamp);
+        let in_grace = self.trail.in_entry_grace(input.timestamp);
         if input.kind == PortalEventKind::Move && !input.any_button_down {
             self.primary = Primary::Idle;
             self.other_buttons = 0;

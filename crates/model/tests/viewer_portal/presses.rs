@@ -55,7 +55,7 @@ fn hardware_drag_keeps_queued_travel_and_consumes_each_correction_once() {
     let (mut p, from) = grabbed();
     let point = |x| (from.0 + x, from.1);
     let sample = |x, delta, counts, ms| PortalInput {
-        motion: PortalMotion::quartz_directed((delta, 0.), (counts, 0.), DragTiming::MayCoalesce),
+        motion: PortalMotion::quartz((delta, 0.), (counts, 0.)),
         ..drag(0, point(x), (delta, 0.), ms)
     };
     assert_eq!(p.corrected(sample(5., 5., 8., 20), 35), point(10.));
@@ -87,7 +87,7 @@ fn queued_window_drag_keeps_a_constant_speed_across_pointer_corrections() {
     let travel = [4.; 12].into_iter().chain([0., 0.]).chain([-4.; 12]);
     for (ms, dx) in (20..).step_by(8).zip(travel) {
         let raw = (hardware.0 + dx, hardware.1);
-        let input = drag(0, raw, (raw.0 - last.0, raw.1 - last.1), ms);
+        let input = from_base(Drag(0), raw, last, (dx, 0.), ms);
         hardware = pending.take().unwrap_or(raw);
         let step = p.prepare(input, USERS).deliver(
             || None,
@@ -147,10 +147,13 @@ fn a_drag_uses_only_the_latest_correction_at_sample_time() {
         assert_eq!(p.corrected(input, ms + 10), point(2. * x));
     }
     assert_eq!(
-        p.corrected(drag(0, point(13.), (1., 0.), 32), 42),
+        p.corrected(
+            from_base(Drag(0), point(13.), point(12.), (-3., 0.), 32),
+            42
+        ),
         point(18.)
     );
-    p.send(drag(0, point(22.), (9., 0.), 40));
+    p.send(from_base(Drag(0), point(22.), point(13.), (-2., 0.), 40));
     assert_eq!(p.target(), Some(point(14.)));
 }
 
@@ -401,7 +404,7 @@ fn a_queued_release_alone_never_turns_a_click_into_a_drag() {
 
     let at = (574.5, 318.5);
     let (mut p, target) = click_entry(at, 100);
-    p.note_entry_warp(t(280), PortalMotion::Quartz(STILL));
+    p.note_entry_warp(t(280), PortalMotion::STILL);
     assert_eq!(p.send(up(0, at, 180)), route(target, at, false));
     assert!(p.is_active());
     assert_eq!(p.send(mv(at, STILL, 321)), exit(at, false));
@@ -411,7 +414,7 @@ fn a_queued_release_alone_never_turns_a_click_into_a_drag() {
 fn queued_drag_retains_its_original_delta_and_expires_after_the_warp() {
     let start = (400., 300.);
     let (mut p, from) = visit(geom(), start, 10);
-    p.note_entry_warp(t(200), PortalMotion::Quartz(STILL));
+    p.note_entry_warp(t(200), PortalMotion::STILL);
     assert_eq!(p.send(down(0, start, 80)), route(from, start, true));
     let end = (410., 300.);
     let target = (1900., -400.);
@@ -519,7 +522,7 @@ fn from_base(
 ) -> PortalInput {
     let delta = (raw.0 - base.0, raw.1 - base.1);
     PortalInput {
-        motion: PortalMotion::quartz_directed(delta, counts, DragTiming::MayCoalesce),
+        motion: PortalMotion::quartz(delta, counts),
         ..ev(kind, raw, delta, ms)
     }
 }
@@ -597,23 +600,13 @@ fn a_stationary_repost_after_a_shaky_click_keeps_the_correction_out() {
 }
 
 #[test]
-fn a_single_packet_queued_before_a_correction_keeps_travel_beyond_it() {
+fn a_packet_two_places_explain_equally_moves_the_pointer_the_shorter_way() {
     // 90 points along the same line pass the 79-point correction.
-    for (timing, travel) in [
-        (DragTiming::Single, (-90., 46.)),
-        (DragTiming::MayCoalesce, (-11., 6.)),
-    ] {
-        let (mut p, rest, old, at) = click_after_sweep();
-        p.send_in(up(0, at, 21), drag::LAPTOP);
-        let delta = (-90., 46.);
-        let packet = PortalInput {
-            motion: PortalMotion::quartz_directed(delta, (-9., 4.), timing),
-            ..ev(Move, (old.0 + delta.0, old.1 + delta.1), delta, 22)
-        };
-        p.send_in(packet, drag::LAPTOP);
-        let want = (rest.0 + travel.0, rest.1 + travel.1);
-        assert_close(p.surrogate().unwrap(), want, 1e-6);
-    }
+    let (mut p, rest, old, at) = click_after_sweep();
+    p.send_in(up(0, at, 21), drag::LAPTOP);
+    let raw = (old.0 - 90., old.1 + 46.);
+    p.send_in(from_base(Move, raw, old, (-9., 4.), 22), drag::LAPTOP);
+    assert_close(p.surrogate().unwrap(), (rest.0 - 11., rest.1 + 6.), 1e-6);
 }
 
 #[test]
@@ -638,4 +631,21 @@ fn a_later_correction_is_weighed_against_the_one_already_landed() {
     let before = p.surrogate().unwrap();
     p.send(from_base(Move, hardware(95.), hardware(-8.), (-5., 0.), 27));
     assert_eq!(p.surrogate(), Some((before.0 - 5., before.1)));
+}
+
+#[test]
+fn a_move_measured_from_the_release_correction_keeps_its_direction() {
+    for counts in [(4., 0.), STILL] {
+        let (mut p, from) = visit(geom(), CENTER, 0);
+        let point = |x| (from.0 + x, from.1);
+        p.send(device(Move, point(12.), (12., 0.), 10));
+        assert_eq!(p.corrected(down(1, point(12.), 12), 15), point(24.));
+        p.send(from_base(Drag(1), point(18.), point(24.), (-6., 0.), 20));
+        assert_eq!(p.corrected(up(1, point(18.), 25), 30), point(12.));
+        let before = p.surrogate().unwrap();
+        p.send(from_base(Move, point(16.), point(12.), counts, 28));
+        assert_eq!(p.surrogate(), Some((before.0 + 4., before.1)));
+        p.send(from_base(Move, point(17.), point(16.), counts, 40));
+        assert_eq!(p.surrogate(), Some((before.0 + 5., before.1)));
+    }
 }

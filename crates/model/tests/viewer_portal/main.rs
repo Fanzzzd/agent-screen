@@ -2,6 +2,7 @@
 
 mod drag;
 mod presses;
+mod timelines;
 mod window;
 
 use PortalEventKind::{Down, Drag, Move, Scroll, Up};
@@ -28,7 +29,7 @@ fn ev(kind: PortalEventKind, raw: Point, delta: Point, ms: u64) -> PortalInput {
     PortalInput {
         kind,
         raw,
-        motion: PortalMotion::Quartz(delta),
+        motion: PortalMotion::quartz(delta, STILL),
         timestamp: t(ms),
         any_button_down: matches!(kind, Drag(_)),
     }
