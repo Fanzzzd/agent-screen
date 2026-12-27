@@ -94,7 +94,7 @@ fn test(dir: &Path) -> Result<()> {
     adding_while_the_card_waits(&control, handle)?;
     answering_after_background_scans(&control)?;
     replacing_the_phone_voids_the_card(&control, dir)?;
-    a_shared_serial_is_known_by_its_connection(&control, dir)?;
+    devices_sharing_a_serial_are_told_apart(&control, dir)?;
     switching_ends_the_session(&control)?;
     replacing_an_added_phone_voids_its_approval(&control, dir)?;
     an_unread_device_gets_no_session_without_a_card(&control, dir)?;
@@ -139,6 +139,28 @@ fn ask(
     meanwhile()?;
     control.call("debugAnswerPhone", json!({ "allow": allow }))?;
     asked.reply()
+}
+
+fn refused_without_card(control: &Control, phone: &str, name: &str) -> Result<()> {
+    let asked = control.begin(
+        "useDisplay",
+        json!({ "sessionKey": "e2e-phoneadd", "client": "e2e", "phone": phone, "title": "phoneadd" }),
+    )?;
+    let card = within_every(100, 3, || {
+        control
+            .call("debugCard", json!({}))
+            .is_ok_and(|card| !card["buttons"]["phone-allow"].is_null())
+    });
+    if card {
+        control.call("debugAnswerPhone", json!({ "allow": false }))?;
+    }
+    let refused = asked.reply()?.error.map(|e| e.message);
+    check(
+        name,
+        !card && refused.is_some(),
+        format!("card {card}, {refused:?}"),
+    );
+    Ok(())
 }
 
 fn refusing_adds_nothing(control: &Control) -> Result<()> {
@@ -294,22 +316,16 @@ fn replacing_the_phone_voids_the_card(control: &Control, dir: &Path) -> Result<(
         format!("{:?}, added {added:?}", reply.error),
     );
     plug(dir, OTHER, "unread", "Galaxy_S25")?;
-    let reply = ask(control, "galaxy", true, || {
-        plug(dir, OTHER, "THIRDHW", "Galaxy_S25")
-    })?;
-    let added = ids(control, "addedPhones")?;
-    check(
-        "a device that differs from an unread one is not added",
-        reply.result.is_none() && added.is_empty(),
-        format!("{:?}, added {added:?}", reply.error),
-    );
-    show(control, "add-device-drop", OTHER)?;
-    show(control, "add-device-close", OTHER)?;
-    Ok(())
+    refused_without_card(
+        control,
+        "galaxy",
+        "a device that can't be read brings no card",
+    )?;
+    plug(dir, OTHER, "THIRDHW", "Galaxy_S25")
 }
 
 /// Some makers ship every device with one serial.
-fn a_shared_serial_is_known_by_its_connection(control: &Control, dir: &Path) -> Result<()> {
+fn devices_sharing_a_serial_are_told_apart(control: &Control, dir: &Path) -> Result<()> {
     const SHARED: &str = "0123456789ABCDEF";
     plug(dir, OTHER, SHARED, "Galaxy_S25")?;
     let reply = ask(control, "galaxy", true, || {
@@ -362,23 +378,15 @@ fn a_device_swapped_during_a_scan_is_not_offered(control: &Control, dir: &Path) 
     show(control, "add-device-close", OTHER)?;
     plug(dir, EMULATOR, "Old_AVD", "Old_Tablet")?;
     device(&dir.join("swap"), EMULATOR, "New_AVD", "New_Tablet")?;
-    let asked = control.begin(
-        "useDisplay",
-        json!({ "sessionKey": "e2e-phoneadd", "client": "e2e", "phone": "tablet", "title": "phoneadd" }),
-    )?;
-    let card = within_every(100, 3, || {
-        control
-            .call("debugCard", json!({}))
-            .is_ok_and(|card| !card["buttons"]["phone-allow"].is_null())
-    });
-    if card {
-        control.call("debugAnswerPhone", json!({ "allow": false }))?;
-    }
-    let refused = asked.reply()?.error.map(|e| e.message);
-    check(
+    refused_without_card(
+        control,
+        "tablet",
         "a device swapped during the scan brings no card",
-        !card && refused.is_some() && !dir.join("swap/emulator-5554").exists(),
-        format!("card {card}, {refused:?}"),
+    )?;
+    check(
+        "the swap ran",
+        !dir.join("swap/emulator-5554").exists(),
+        EMULATOR,
     );
     let reply = ask(control, "tablet", true, || Ok(()))?;
     let name = reply.result.map(|r| r["name"].clone());
@@ -417,7 +425,7 @@ fn an_unread_device_gets_no_session_without_a_card(control: &Control, dir: &Path
     let refused = use_it()?.error.map(|e| e.message).unwrap_or_default();
     check(
         "an unread device at an added phone's address gets no session",
-        refused.contains("is not answering"),
+        refused.contains("Cannot confirm Android identity"),
         &refused,
     );
     plug(dir, OTHER, "FOURTHHW", "Galaxy_S25")?;
@@ -427,7 +435,30 @@ fn an_unread_device_gets_no_session_without_a_card(control: &Control, dir: &Path
         reply.result.is_some(),
         format!("{:?}", reply.error),
     );
-    Ok(())
+    let handle = reply.result.unwrap_or_default()["displayId"].clone();
+    let shot = || {
+        control
+            .send(
+                "screenshot",
+                json!({ "displayId": handle, "sessionKey": "e2e-phoneadd" }),
+            )
+            .map(|reply| reply.error.map(|e| e.message))
+    };
+    check(
+        "its session sees the screen",
+        shot()?.is_none(),
+        handle.to_string(),
+    );
+    plug(dir, OTHER, "unread", "Galaxy_S25")?;
+    let blind = within_every(500, 20, || {
+        shot().is_ok_and(|error| error.is_some_and(|e| e.contains("Cannot confirm")))
+    });
+    check(
+        "the session stops seeing a device that can't be read",
+        blind,
+        format!("{:?}", shot()?),
+    );
+    plug(dir, OTHER, "FOURTHHW", "Galaxy_S25")
 }
 
 /// The card for a phone already added, answered before a background scan.

@@ -277,7 +277,15 @@ impl DeviceCard {
                 route_detail(p)
             };
             if !cat.can_select(p) {
-                detail.push_str(t(" · Offline or unverified", " · 离线或身份未确认"));
+                let usb = p.is_physical && !p.serial.contains([':', '_']);
+                detail.push_str(if usb {
+                    t(
+                        " · Unlock and allow USB debugging",
+                        " · 请解锁并允许 USB 调试",
+                    )
+                } else {
+                    t(" · Offline or unverified", " · 离线或身份未确认")
+                });
             }
             let button = if !cat.can_select(p) && p.route != PhoneRoute::AdbEndpoint {
                 list = list.child(Self::entry(

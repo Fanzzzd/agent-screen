@@ -29,8 +29,8 @@ pub(crate) use driver::AndroidDriver;
 /// What tells the device `serial`, reached over the connection `transport`,
 /// from another one that later answers at that serial. Emulators share serials
 /// and reuse ports, so theirs is the name of the virtual device. Some makers
-/// ship every device with one serial; on USB, such a device is known by its
-/// connection, until it is unplugged.
+/// ship every device with one serial; such a device is known by the ID Linux
+/// makes at each start, until it restarts.
 fn identity(serial: &str, transport: &str) -> Option<String> {
     if serial.starts_with("emulator-") {
         return ["ro.boot.qemu.avd_name", "ro.kernel.qemu.avd_name"]
@@ -40,21 +40,23 @@ fn identity(serial: &str, transport: &str) -> Option<String> {
             .map(|name| format!("avd:{name}"));
     }
     let value = property(transport, "ro.serialno")?;
-    let wireless = serial.contains(':') || serial.contains("_adb-tls-");
     if is_unique(&value) {
-        Some(value)
-    } else {
-        (!wireless).then(|| format!("connection:{transport}"))
+        return Some(value);
     }
+    read(transport, &["cat", "/proc/sys/kernel/random/boot_id"])
+        .filter(|id| is_unique(id))
+        .map(|id| format!("boot:{id}"))
 }
 
 fn property(transport: &str, name: &str) -> Option<String> {
-    let out = adb_exec::run_adb(
-        &["-t", transport, "shell", "getprop", name],
-        Duration::from_secs(2),
-    )
-    .ok()
-    .filter(|out| out.status.success())?;
+    read(transport, &["getprop", name])
+}
+
+fn read(transport: &str, command: &[&str]) -> Option<String> {
+    let args = [&["-t", transport, "shell"], command].concat();
+    let out = adb_exec::run_adb(&args, Duration::from_secs(2))
+        .ok()
+        .filter(|out| out.status.success())?;
     Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())
 }
 

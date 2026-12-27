@@ -35,16 +35,6 @@ pub(crate) struct Asked {
     identity: Option<String>,
 }
 
-/// Whether `now` can be the device at `id` that `before` was read from. A
-/// device not read before is known by its USB serial, which Android also
-/// reports as its hardware serial.
-fn same_device(id: &str, before: Option<&String>, now: Option<&String>) -> bool {
-    match (before, now) {
-        (None, Some(now)) => id.strip_prefix("android:") == now.strip_prefix("hardware:"),
-        _ => before == now,
-    }
-}
-
 #[derive(Default)]
 pub(crate) struct Catalog {
     added: Added,
@@ -65,13 +55,6 @@ impl Catalog {
         if let Sealed::Good(added) =
             crate::state::store().get_sealed::<Added>(crate::state::sealer())
         {
-            let mut added = added;
-            added.0.retain(|_, choice| {
-                !choice
-                    .hardware
-                    .as_deref()
-                    .is_some_and(|key| key.starts_with("hardware:connection:"))
-            });
             catalog.hardware = added
                 .0
                 .iter()
@@ -214,7 +197,7 @@ impl Catalog {
                 || self.added.0.values().any(|entry| entry.routes.contains(id))
         });
         for p in self.found.values_mut() {
-            if requires_serial(p) && !scan.hardware.contains_key(&p.id) {
+            if is_android(p) && !scan.hardware.contains_key(&p.id) {
                 p.available = false;
                 p.status_note.get_or_insert_with(|| {
                     "Cannot confirm Android identity. Enable USB debugging and reconnect."
@@ -239,7 +222,7 @@ impl Catalog {
         }
         for (id, choice) in &self.added.0 {
             if id.starts_with("ios-mirror:") && !self.found.contains_key(id)
-                || !same_device(id, choice.hardware.as_ref(), self.hardware.get(id))
+                || choice.hardware.as_ref() != self.hardware.get(id)
             {
                 revoked.push(id.clone());
             }
@@ -277,19 +260,13 @@ impl Catalog {
 
     /// Whether the device the agent asked for still answers at its address.
     pub(crate) fn still(&self, asked: &Asked) -> bool {
-        let now = self.hardware.get(&asked.info.id);
-        same_device(&asked.info.id, asked.identity.as_ref(), now)
+        asked.identity.as_ref() == self.hardware.get(&asked.info.id)
     }
 
     /// Whether the latest scan read which device answers as `id`. Only
     /// Android devices can take each other's place there.
     pub(crate) fn recognized(&self, id: &str) -> bool {
-        let known = self.added.0.get(id).and_then(|c| c.hardware.as_ref());
-        let android = self
-            .found
-            .get(id)
-            .is_some_and(|p| matches!(p.route, PhoneRoute::Adb | PhoneRoute::AdbEndpoint));
-        self.identified.contains(id) || (known.is_none() && !android)
+        self.identified.contains(id) || !self.found.get(id).is_some_and(is_android)
     }
 
     /// Requests that offer a phone whose address another device now answers.
@@ -304,7 +281,7 @@ impl Catalog {
     }
 
     pub(crate) fn can_select(&self, info: &PhoneInfo) -> bool {
-        !requires_serial(info) || (info.available && self.hardware.contains_key(&info.id))
+        !is_android(info) || (info.available && self.identified.contains(&info.id))
     }
 
     fn select(&mut self, id: &str) -> bool {
@@ -331,12 +308,8 @@ impl Catalog {
     }
 }
 
-fn requires_serial(info: &PhoneInfo) -> bool {
+fn is_android(info: &PhoneInfo) -> bool {
     matches!(info.route, PhoneRoute::Adb | PhoneRoute::AdbEndpoint)
-        && (!info.is_physical
-            || info.serial.contains(':')
-            || info.serial.contains("_adb-tls-")
-            || info.route == PhoneRoute::AdbEndpoint)
 }
 
 impl Core {
@@ -504,7 +477,7 @@ mod tests {
     #[test]
     fn discovered_does_not_mean_added() {
         let mut catalog = Catalog::default();
-        catalog.update(scan(&[("a", ""), ("b", "")]));
+        catalog.update(scan(&[("a", "one"), ("b", "two")]));
         assert_eq!(catalog.candidates().len(), 2);
         assert!(!catalog.tracking());
         assert!(!catalog.selected("android:a"));
@@ -564,39 +537,16 @@ mod tests {
     }
 
     #[test]
-    fn an_android_phone_never_read_is_not_recognized() {
+    fn an_android_device_that_cannot_be_read_is_not_usable() {
         let mut catalog = Catalog::default();
         catalog.update(scan(&[("usb", "")]));
-        assert!(catalog.select("android:usb"));
-        assert!(!catalog.recognized("android:usb"));
+        assert!(!catalog.select("android:usb") && !catalog.recognized("android:usb"));
         assert!(catalog.recognized("ios-usb:phone"));
-    }
-
-    #[test]
-    fn a_phone_read_only_after_the_request_must_match_its_usb_serial() {
-        for unread in [scan(&[("usb", "")]), scan(&[])] {
-            let mut catalog = Catalog::default();
-            catalog.update(unread);
-            let asked = catalog.asked(&android("usb"));
-            catalog.lookups.insert(1, vec![asked.clone()]);
-            assert!(catalog.still(&asked) && catalog.replaced().is_empty());
-            catalog.update(scan(&[("usb", "usb")]));
-            assert!(catalog.still(&asked) && catalog.replaced().is_empty());
-            catalog.update(scan(&[("usb", "second")]));
-            assert!(!catalog.still(&asked));
-            assert_eq!(catalog.replaced(), [1]);
-        }
-    }
-
-    #[test]
-    fn a_phone_added_unread_is_dropped_when_another_answers() {
-        for (serial, revoked) in [("usb", vec![]), ("second", vec!["android:usb".to_owned()])] {
-            let mut catalog = Catalog::default();
-            catalog.update(scan(&[("usb", "")]));
-            assert!(catalog.select("android:usb"));
-            assert_eq!(catalog.update(scan(&[("usb", serial)])), revoked);
-            assert_eq!(catalog.selected("android:usb"), revoked.is_empty());
-        }
+        catalog.update(scan(&[("usb", "first")]));
+        assert!(catalog.select("android:usb"));
+        assert!(catalog.update(scan(&[("usb", "")])).is_empty());
+        assert!(!catalog.found["android:usb"].available);
+        assert_eq!(catalog.update(scan(&[("usb", "second")])), ["android:usb"]);
     }
 
     #[test]

@@ -35,6 +35,8 @@ case "$*" in
   "shell getprop ro.serialno" | "shell getprop ro.boot.qemu.avd_name")
     [ "$(sed -n 1p "$dir/devices/$target")" != unread ] || exit 1
     sed -n 1p "$dir/devices/$target" ;;
+  "shell cat /proc/sys/kernel/random/boot_id")
+    echo "boot-$(transport "$dir/devices/$target")" ;;
   "shell getprop ro.build.version.release") echo 16 ;;
   "shell wm size") echo "Physical size: 720x1600" ;;
   "exec-out screencap -p") cat "$dir/screen.png" ;;
