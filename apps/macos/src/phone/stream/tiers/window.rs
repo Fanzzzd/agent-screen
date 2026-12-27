@@ -185,7 +185,7 @@ fn mirror_source(
 
 fn lookup_stream_window(info: &PhoneInfo) -> StreamWindow {
     match info.route {
-        PhoneRoute::IphoneMirroring => match ios_mirroring::stream_window() {
+        PhoneRoute::IphoneMirroring => match ios_mirroring::stream_window(info) {
             Some((wid, bounds)) => mirror_source(
                 wid,
                 bounds,

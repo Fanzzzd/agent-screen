@@ -240,6 +240,9 @@ pub fn mirrored_usb<'a>(
         .iter()
         .copied()
         .find(|p| p.info.platform == PhonePlatform::IphoneMirroring)?;
+    if mirroring.info.id.starts_with("ios-mirror:window:") {
+        return None;
+    }
     let iphones: Vec<&PhoneSession> = phones
         .iter()
         .copied()

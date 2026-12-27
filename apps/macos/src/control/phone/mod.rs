@@ -11,6 +11,7 @@
 mod actions;
 mod elements;
 mod first_shot;
+mod lookup;
 mod takeover;
 #[cfg(test)]
 mod tests;
@@ -214,7 +215,7 @@ async fn await_phone_approval(
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
     let queued = core.update(cx, |c, cx| {
-        if c.phones.is_dismissed(&target.id) {
+        if !c.catalog.allows(&target.id) || c.phones.is_dismissed(&target.id) {
             return None;
         }
         Some(c.enqueue_phone_access(
@@ -239,7 +240,7 @@ async fn await_phone_approval(
         .background_executor()
         .timer(Duration::from_secs_f64(params.timeout_secs));
     let allowed = futures::select! {
-        ans = rx.fuse() => ans.unwrap_or(false),
+        ans = rx.fuse() => ans.ok().flatten().is_some(),
         () = deadline.fuse() => {
             core.update(cx, |c, cx| c.cancel_phone_access(req_id, cx));
             return Err(ControlError::failed(format!(
@@ -268,9 +269,11 @@ async fn attach_phone(
     target: &PhoneInfo,
     owner: &Owner,
     params: &UsePhoneParams,
+    approved: bool,
     cx: &mut AsyncApp,
 ) -> Result<Attachment, ControlError> {
     let caller_key = &owner.session_key;
+    let generation = core.read_with(cx, |c, _| c.catalog.generation);
     loop {
         let (already_mine, kept, held_by_other) = core.read_with(cx, |c, _| {
             let current = c.phones.get(&target.id);
@@ -282,9 +285,9 @@ async fn attach_phone(
             (mine, c.phones.kept.contains(&target.id), other)
         });
 
-        let mut user_approved = false;
+        let mut user_approved = approved;
         let had_other = held_by_other.is_some();
-        if !already_mine {
+        if !already_mine && !approved {
             let mode = crate::autonomy::mode();
             let at_rest = off(cx, || crate::mac::activity::hands().at_rest().is_ok()).await;
             let decision = decide_access(
@@ -315,8 +318,13 @@ async fn attach_phone(
             if c.closed.contains(&connection) {
                 return Ok(Err("the connection closed".to_string()));
             }
-            if c.phones.is_dismissed(&target.id) {
+            if !c.catalog.allows(&target.id) || c.phones.is_dismissed(&target.id) {
                 return Ok(Err("phone has been removed".to_string()));
+            }
+            if c.catalog.generation != generation
+                || (approved && c.phones.get(&target.id).is_some_and(PhoneSession::is_live))
+            {
+                return Ok(Err("Phone selection changed. Request access again.".into()));
             }
             if !user_approved {
                 let current = c.phones.get(&target.id);
@@ -409,24 +417,13 @@ pub(super) async fn use_phone(
         });
     }
 
-    // Discovery runs each time, so a phone plugged in or booted a moment
-    // ago is there.
-    let discovered = off(cx, phone::discover_all).await;
-    core.update(cx, |c, cx| {
-        c.sync_phones_with_grace(discovered, 3, cx);
-    });
-    let phones = phones_json(core, cx);
-
-    let target: PhoneInfo = core
-        .read_with(cx, |c, _| {
-            let ordered = c.phones.ordered();
-            agent_screen_model::phone::choose(&ordered, &params.selector, |p| {
-                p.held_by(&caller_key, connection)
-            })
-            .map(|p| p.info.clone())
-        })
-        .map_err(|message| with_phones(ControlError::not_found(message), &phones))?;
-
+    let owner = Owner {
+        session_key: caller_key,
+        client: params.client.clone(),
+        title: params.title.clone(),
+        connection,
+    };
+    let (target, approved) = lookup::resolve(core, &owner, &params, cx).await?;
     if !target.available
         && (!phone::caps(&target).prepares_on_capture
             || core.read_with(cx, |c, _| c.phones.is_absent(&target.id)))
@@ -439,14 +436,7 @@ pub(super) async fn use_phone(
         ));
     }
 
-    let owner = Owner {
-        session_key: caller_key,
-        client: params.client.clone(),
-        title: params.title.clone(),
-        connection,
-    };
-
-    let attachment = attach_phone(core, connection, &target, &owner, &params, cx).await?;
+    let attachment = attach_phone(core, connection, &target, &owner, &params, approved, cx).await?;
 
     let shot = first_shot::capture(core, &target, attachment.attempt, cx).await;
     // Re-verify the phone is still on the exact same attachment generation

@@ -34,6 +34,10 @@ impl HelpCard {
         };
         let agent = crate::ui::shell::shown_client(&req.owner.client);
         let phone_name = req.phone_name.clone();
+        let choices = core.catalog.lookups.get(&req_id);
+        let adding = choices.is_some();
+        let multiple = choices.is_some_and(|ids| ids.len() > 1);
+        let next_shell = self.shell.clone();
         let platform_label = t(
             req.platform.display_name_en(),
             req.platform.display_name_zh(),
@@ -59,19 +63,51 @@ impl HelpCard {
         if req.kept_note {
             body = format!("{body} {}", t("You kept this phone.", "你保留了这台手机。"));
         }
+        let caption_text = if adding {
+            let route = core
+                .catalog
+                .found
+                .get(&req.phone_id)
+                .map(crate::ui::device_card::route_detail)
+                .unwrap_or_default();
+            tf!(
+                "Visible until removed · {route}",
+                "添加后对 Agent 可见，直到移除 · {route}"
+            )
+        } else {
+            format!("{platform_label} · {phone_name}")
+        };
         let (allow_shell, decline_shell) = (self.shell.clone(), self.shell.clone());
         card(title, body, Badge::Approval, theme)
-            .child(caption(format!("{platform_label} · {phone_name}"), theme))
+            .child(caption(caption_text, theme))
             .child(
                 buttons()
-                    .child(
-                        card_button("phone-allow", t("Allow", "允许"), Tone::Orange, theme)
-                            .flex_1()
+                    .children(multiple.then(|| {
+                        card_button("phone-next", t("Next", "下一台"), Tone::Plain, theme)
+                            .px(px(8.))
                             .on_click(move |_, _, cx| {
-                                tell(&allow_shell, cx, move |shell, cx| {
-                                    shell.answer_phone_access(req_id, true, cx);
+                                tell(&next_shell, cx, move |shell, cx| {
+                                    shell.next_phone_candidate(req_id, cx);
                                 });
-                            }),
+                            })
+                    }))
+                    .child(
+                        card_button(
+                            "phone-allow",
+                            if adding {
+                                t("Add & Allow", "添加并允许")
+                            } else {
+                                t("Allow", "允许")
+                            },
+                            Tone::Orange,
+                            theme,
+                        )
+                        .flex_1()
+                        .on_click(move |_, _, cx| {
+                            tell(&allow_shell, cx, move |shell, cx| {
+                                shell.answer_phone_access(req_id, true, cx);
+                            });
+                        }),
                     )
                     .child(
                         card_button("phone-decline", t("Decline", "拒绝"), Tone::Plain, theme)

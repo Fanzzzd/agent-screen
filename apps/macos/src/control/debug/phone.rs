@@ -86,16 +86,7 @@ pub(super) async fn handle(
             let (actions, keys, direct) = crate::phone::test_phone_record(&id);
             Ok(json!({ "actions": actions, "keys": keys, "direct": direct }))
         }
-        "debugAnswerPhone" => {
-            let allow = p.bool("allow").unwrap_or(true);
-            let req_id = p
-                .int("requestId")
-                .map(|v| u64::try_from(v).unwrap_or(u64::MAX))
-                .or_else(|| core.read_with(cx, |c, _| c.phones.front_request().map(|r| r.id)));
-            let answered =
-                req_id.and_then(|id| core.update(cx, |c, cx| c.answer_phone_access(id, allow, cx)));
-            Ok(json!({ "answered": answered.is_some(), "phoneId": answered }))
-        }
+        "debugAnswerPhone" => Ok(answer_phone(core, p, cx)),
         // Every connected phone as agents see it, the ones Peek shows (one
         // per physical phone), the phone the Viewer shows and Peek's tile
         // widths.
@@ -244,4 +235,24 @@ async fn debug_phone_viewer_pointer(
             "op is tap, drag, scroll or click, not {other}"
         ))),
     }
+}
+
+fn answer_phone(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value {
+    let allow = p.bool("allow").unwrap_or(true);
+    let req_id = p
+        .int("requestId")
+        .map(|v| u64::try_from(v).unwrap_or(u64::MAX))
+        .or_else(|| core.read_with(cx, |c, _| c.phones.front_request().map(|r| r.id)));
+    let answered = req_id.and_then(|id| {
+        core.update(cx, |c, cx| {
+            if c.catalog.lookups.contains_key(&id)
+                && agent_screen_mcp::endpoint::instance().as_deref() != Some("e2e")
+            {
+                return None;
+            }
+            c.answer_phone_access(id, allow, cx)
+        })
+    });
+
+    json!({"answered":answered.is_some(),"phoneId":answered})
 }

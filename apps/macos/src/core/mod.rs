@@ -5,6 +5,7 @@ mod autonomy;
 mod handover;
 pub(crate) mod hooks;
 mod lifecycle;
+mod phone_catalog;
 mod phones;
 mod repark;
 mod spares;
@@ -26,11 +27,11 @@ use crate::model::{DisplayId, Displays, WindowId};
 use crate::numbers::Numbers;
 use agent_screen_model::arrangement::OldSide;
 use agent_screen_model::budget::{ColorState, Holds, Keeper, Keeps, MadeLimit, Making, Room};
-use agent_screen_model::phone::{PhoneId, PhoneInfo, Phones};
+use agent_screen_model::phone::{PhoneId, Phones};
 use agent_screen_model::phone_tree::PhoneTree;
 use agent_screen_model::retry::Backoff;
 use gpui::{App, AppContext, AsyncApp, Context, Entity};
-use phones::{load_dismissed_phones_into, save_dismissed_phones};
+use phone_catalog::Catalog;
 use rustc_hash::{FxHashMap, FxHashSet};
 use spares::{MADE, MADE_WINDOW, evacuate_spare_windows};
 use std::collections::{HashMap, HashSet};
@@ -74,11 +75,12 @@ pub(crate) struct Core {
     /// Connected physical and simulated phones (Android ADB, iPhone USB,
     /// iPhone Mirroring, iOS Simulator).
     pub phones: Phones,
+    pub(crate) catalog: Catalog,
     pub phone_streams: Entity<crate::phone::stream::PhoneStreams>,
     /// Last UI accessibility tree read per phone, used by `elementAction` on a phone handle.
     pub phone_trees: HashMap<PhoneId, PhoneTree>,
     /// Pending user approval cards for `useDisplay` with `phone`, keyed by request id.
-    phone_access_waiters: FxHashMap<u64, futures::channel::oneshot::Sender<bool>>,
+    phone_access_waiters: FxHashMap<u64, futures::channel::oneshot::Sender<Option<PhoneId>>>,
     /// Agent calls waiting in `waitForControl` on a phone handle.
     phone_control_waiters:
         HashMap<PhoneId, Vec<futures::channel::oneshot::Sender<serde_json::Value>>>,
@@ -226,12 +228,12 @@ impl Core {
         displays.bind_record_serials(windows::record_serials_handle());
         displays.bind_unheld(windows::unheld_handle());
         displays.transit = agent_screen_model::transit::Transit::new(crate::transit::load());
-        let mut phones = Phones::default();
-        load_dismissed_phones_into(&mut phones);
+        let phones = Phones::default();
         crate::phone::remote::load_from_store();
         Self {
             displays,
             phones,
+            catalog: Catalog::load(),
             phone_streams: cx.new(|_| crate::phone::stream::PhoneStreams::new()),
             phone_trees: HashMap::new(),
             phone_access_waiters: FxHashMap::default(),
@@ -492,33 +494,17 @@ impl Core {
     /// Merge freshly discovered phones without dropping live session/Takeover state.
     pub(crate) fn sync_phones(
         &mut self,
-        discovered: Vec<PhoneInfo>,
+        discovered: crate::phone::hub::Discovery,
         cx: &mut Context<Self>,
     ) -> Vec<PhoneId> {
         self.sync_phones_with_grace(discovered, 1, cx)
     }
 
-    pub(crate) fn sync_phones_with_grace(
-        &mut self,
-        discovered: Vec<PhoneInfo>,
-        max_misses: u8,
-        cx: &mut Context<Self>,
-    ) -> Vec<PhoneId> {
-        let dismissed_before = self.phones.dismissed.clone();
-        let persisted_before = self.phones.dismissed_to_json();
-        let gone = self
-            .phones
-            .sync_with_grace(discovered, max_misses, self.elapsed_ms());
-        let newly_dismissed: Vec<PhoneId> = self
-            .phones
-            .dismissed
-            .difference(&dismissed_before)
-            .cloned()
-            .collect();
-        if self.phones.dismissed_to_json() != persisted_before {
-            save_dismissed_phones(&self.phones);
-        }
-        for id in gone.iter().chain(newly_dismissed.iter()) {
+    fn sync_selected(&mut self, max_misses: u8, cx: &mut Context<Self>) -> Vec<PhoneId> {
+        let gone =
+            self.phones
+                .sync_with_grace(self.selected_devices(), max_misses, self.elapsed_ms());
+        for id in &gone {
             crate::phone::disconnected(id);
             self.phone_trees.remove(id);
             self.wake_phone_control(id, &serde_json::json!({ "event": "disconnected" }));
@@ -532,8 +518,9 @@ impl Core {
             .filter(|id| !active_reqs.contains(id))
             .collect();
         for req_id in stale {
+            self.catalog.lookups.remove(&req_id);
             if let Some(tx) = self.phone_access_waiters.remove(&req_id) {
-                tx.send(false).ok();
+                tx.send(None).ok();
             }
         }
         cx.notify();

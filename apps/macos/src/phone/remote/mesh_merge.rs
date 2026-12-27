@@ -216,6 +216,7 @@ fn label_endpoints(
         if let Some(idx) = find_matching_android_index(all, ep, aliases) {
             android_last_errors().lock().remove(&id);
             let existing = &mut all[idx];
+            existing.id = id;
             existing.route = PhoneRoute::AdbEndpoint;
             if ep.name.is_some() || ep.network != MeshNetwork::Direct {
                 let badge = ep.network.label();
@@ -254,8 +255,11 @@ fn label_endpoints(
 }
 
 /// Connect due remote Android endpoints in parallel and merge them into `all`.
-pub(crate) fn merge_remote_android(all: &mut Vec<PhoneInfo>) {
-    let android_endpoints = endpoints();
+pub(crate) fn merge_remote_android(all: &mut Vec<PhoneInfo>, scan: &crate::phone::hub::Scan) {
+    let android_endpoints: Vec<_> = endpoints()
+        .into_iter()
+        .filter(|e| scan.network || scan.selected.contains(&e.phone_id()))
+        .collect();
     if android_endpoints.is_empty() {
         return;
     }
@@ -281,7 +285,13 @@ pub(crate) fn merge_remote_android(all: &mut Vec<PhoneInfo>) {
         AndroidMergeOps {
             disconnect: disconnect_wireless_logged,
             connect: android::connect_wireless,
-            rediscover: android::discover,
+            rediscover: || {
+                android::discover(&crate::phone::hub::Scan {
+                    local: true,
+                    network: true,
+                    ..Default::default()
+                })
+            },
         },
     );
     // Preserve stable remote phone IDs and display names for bridged endpoints.

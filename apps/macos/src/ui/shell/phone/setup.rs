@@ -116,11 +116,7 @@ impl Shell {
         endpoint: agent_screen_model::remote_phone::RemoteEndpoint,
         cx: &mut Context<Self>,
     ) {
-        let added = phone::endpoints::add_endpoint(endpoint);
-        let pid = added.phone_id();
-        self.core.update(cx, |core, cx| {
-            core.restore_phone(&pid, cx);
-        });
+        phone::endpoints::add_endpoint(endpoint);
         if let Some((card, _)) = &self.device_card {
             card.update(cx, |_, _, cx| cx.notify()).ok();
         }

@@ -95,6 +95,7 @@ pub struct Phones {
     /// Display handles by phone, stable for the app's run so a phone
     /// unplugged and plugged back keeps its `display_id`.
     handles: BTreeMap<PhoneId, u32>,
+    next_handle: u32,
     /// Last session `(session_key, connection)` that attached each phone in
     /// this app run, preserved across detach/unplug so an ended-display reply
     /// knows whether the calling session owned it in the current run.
@@ -264,13 +265,17 @@ impl Phones {
         if let Some(handle) = self.handles.get(phone_id) {
             return *handle;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "one app run sees far fewer than u32::MAX phones"
-        )]
-        let handle = PHONE_HANDLE_BASE + (self.handles.len() as u32 % PHONE_HANDLE_SPAN);
+        let handle = PHONE_HANDLE_BASE + self.next_handle;
+        self.next_handle = (self.next_handle + 1) % PHONE_HANDLE_SPAN;
         self.handles.insert(phone_id.to_string(), handle);
         handle
+    }
+
+    /// Retire a removed or switched route so re-adding it never revives an old handle.
+    pub fn retire_handle(&mut self, id: &str) {
+        self.handles.remove(id);
+        self.last_owner.remove(id);
+        self.absent.remove(id);
     }
 
     /// The phone a display handle names, if it was ever assigned.

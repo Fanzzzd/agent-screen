@@ -102,6 +102,10 @@ pub const METHODS: &[(&str, Reach)] = &[
 const PREVIEW_SURFACES: &[&str] = &[
     "access",
     "add-device",
+    "add-device-mirror",
+    "add-device-remove",
+    "add-device-routes",
+    "add-device-switch",
     "assist-hide",
     "assist-preview",
     "assist-preview-duplicate",

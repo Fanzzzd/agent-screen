@@ -34,22 +34,85 @@ fn driver(route: PhoneRoute) -> &'static dyn PhoneDriver {
     }
 }
 
+#[cfg(test)]
+mod scan_tests {
+    use super::Scan;
+    #[test]
+    fn idle_and_local_discovery_skip_unselected_network_transports() {
+        let mut scan = Scan::default();
+        let network = "android:10.0.0.2:5555";
+        assert!(!scan.wants("android:"));
+        scan.local = true;
+        assert!(scan.android("android:usb"));
+        assert!(!scan.android(network));
+        scan.network = true;
+        assert!(scan.android(network));
+        scan.selected.insert(network.into());
+        scan.local = false;
+        scan.network = false;
+        assert!(scan.android(network));
+        assert!(!scan.android("android:usb"));
+        assert!(!scan.wants("ios-usb:"));
+    }
+}
+
+#[derive(Default)]
+pub(crate) struct Discovery {
+    pub(crate) devices: Vec<PhoneInfo>,
+    pub(crate) hardware: std::collections::BTreeMap<String, String>,
+}
+
+#[derive(Default)]
+pub(crate) struct Scan {
+    pub(crate) selected: std::collections::BTreeSet<String>,
+    pub(crate) local: bool,
+    pub(crate) network: bool,
+}
+
+impl Scan {
+    fn wants(&self, prefix: &str) -> bool {
+        self.local || self.selected.iter().any(|id| id.starts_with(prefix))
+    }
+    pub(super) fn android(&self, id: &str) -> bool {
+        self.selected.contains(id)
+            || (self.local
+                && (self.network
+                    || (!id.trim_start_matches("android:").contains(':')
+                        && !id.contains("_adb-tls-"))))
+    }
+}
+
+pub(crate) fn discover_all() -> Discovery {
+    discover(Scan {
+        local: true,
+        ..Scan::default()
+    })
+}
+
 /// Discovery sources run concurrently. A single USB scan selects the driver
 /// for each iPhone. Device drivers operate on already selected routes.
-pub(crate) fn discover_all() -> Vec<PhoneInfo> {
-    let sources = [
-        (
+pub(crate) fn discover(scan: Scan) -> Discovery {
+    let mut sources = Vec::new();
+    if scan.wants("ios-usb:") {
+        sources.push(("ios_usb", std::thread::spawn(ios_usb::discover)));
+    }
+    if scan.wants("ios-mirror:") {
+        sources.push(("ios_mirroring", std::thread::spawn(ios_mirroring::discover)));
+    }
+    if scan.wants("ios-sim:") {
+        sources.push(("ios_sim", std::thread::spawn(ios_sim::discover)));
+    }
+    if scan.wants("android:") {
+        sources.push((
             "android",
-            std::thread::spawn(|| {
-                let mut devices = android::discover();
-                remote::merge_remote_android(&mut devices);
+            std::thread::spawn(move || {
+                let mut devices = android::discover(&scan);
+                remote::merge_remote_android(&mut devices, &scan);
+                devices.retain(|p| scan.android(&p.id));
                 devices
             }),
-        ),
-        ("ios_usb", std::thread::spawn(ios_usb::discover)),
-        ("ios_mirroring", std::thread::spawn(ios_mirroring::discover)),
-        ("ios_sim", std::thread::spawn(ios_sim::discover)),
-    ];
+        ));
+    }
     let mut all = Vec::new();
     for (label, handle) in sources {
         if let Ok(list) = handle.join() {
@@ -59,8 +122,19 @@ pub(crate) fn discover_all() -> Vec<PhoneInfo> {
         }
     }
     all.extend(synthetic::discover());
-
-    all
+    let hardware = all
+        .iter()
+        .filter(|p| {
+            matches!(p.route, PhoneRoute::Adb | PhoneRoute::AdbEndpoint)
+                && p.available
+                && p.is_physical
+        })
+        .filter_map(|p| android::hardware_serial(&p.serial).map(|sn| (p.id.clone(), sn)))
+        .collect();
+    Discovery {
+        devices: all,
+        hardware,
+    }
 }
 
 /// Capabilities of `info`'s current connection (no I/O, main-thread safe).

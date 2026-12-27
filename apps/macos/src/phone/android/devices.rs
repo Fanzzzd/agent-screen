@@ -161,7 +161,7 @@ fn status_note_for_state(state: &AdbDeviceState) -> Option<String> {
 }
 
 /// Discover all connected Android devices and running emulators.
-pub(crate) fn discover() -> Vec<PhoneInfo> {
+pub(crate) fn discover(scan: &crate::phone::hub::Scan) -> Vec<PhoneInfo> {
     let out = match run_adb(&["devices", "-l"], DISCOVER_TIMEOUT) {
         Ok(out) => out,
         Err(err) => {
@@ -205,6 +205,9 @@ pub(crate) fn discover() -> Vec<PhoneInfo> {
     }
     let mut phones = Vec::new();
     for dev in parse_adb_devices(&text) {
+        if !scan.android(&android_id(&dev.serial)) {
+            continue;
+        }
         let is_physical = !dev.serial.starts_with("emulator-");
         let available = dev.state == AdbDeviceState::Device;
         let status_note = status_note_for_state(&dev.state);

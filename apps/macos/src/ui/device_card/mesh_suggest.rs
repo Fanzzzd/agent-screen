@@ -50,7 +50,7 @@ pub(super) fn collect_mesh_suggestions(
             MeshSuggestion {
                 id: format!("mesh-peer-{}", ep.phone_id()),
                 title: peer.name.clone(),
-                detail: format!("{} · ADB", ep.host),
+                detail: ep.addr_string(),
                 badge: peer.network.label(),
                 online: peer.online,
                 endpoint: ep,
@@ -91,10 +91,7 @@ pub(super) fn mesh_header(mesh: &MeshSnapshot) -> &'static str {
             "远程 Android（EraMesh 代理）",
         ),
         (true, false, false) => t("Remote Android (EraMesh)", "远程 Android（EraMesh）"),
-        (false, false, _) => t(
-            "Remote Android (Tailscale / EraMesh)",
-            "远程 Android（Tailscale / EraMesh）",
-        ),
+        (false, false, _) => t("Android · LAN / Direct TCP", "Android · 局域网 / TCP 直连"),
     }
 }
 
