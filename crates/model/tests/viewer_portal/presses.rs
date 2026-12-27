@@ -615,3 +615,27 @@ fn a_single_packet_queued_before_a_correction_keeps_travel_beyond_it() {
         assert_close(p.surrogate().unwrap(), want, 1e-6);
     }
 }
+
+#[test]
+fn a_later_correction_is_weighed_against_the_one_already_landed() {
+    let (mut p, from) = visit(geom(), CENTER, 0);
+    let point = |x| (from.0 + x, from.1);
+    p.send(device(Move, point(50.), (50., 0.), 10));
+    p.send(down(1, point(100.), 12));
+    let hardware = |x| point(100. + x);
+    assert_eq!(
+        p.corrected(device(Drag(1), hardware(0.), (50., 0.), 20), 25),
+        hardware(100.)
+    );
+    p.send(from_base(
+        Drag(1),
+        hardware(-8.),
+        hardware(0.),
+        (-8., 0.),
+        22,
+    ));
+    assert_eq!(p.corrected(up(1, hardware(-8.), 24), 30), hardware(84.));
+    let before = p.surrogate().unwrap();
+    p.send(from_base(Move, hardware(95.), hardware(-8.), (-5., 0.), 27));
+    assert_eq!(p.surrogate(), Some((before.0 - 5., before.1)));
+}

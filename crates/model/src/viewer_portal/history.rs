@@ -312,32 +312,27 @@ impl MotionHistory {
 
     /// Count the corrections already in `raw`. `WindowServer` can stamp a packet
     /// before a correction and still locate it from there. A packet that was
-    /// queued before the correction keeps its own travel from `old`.
+    /// queued before the correction keeps its travel from the origin its stamp gives.
     fn arrived(&self, raw: Point, old: Point, motion: PortalMotion, timed: usize) -> usize {
         let direction = match motion {
             PortalMotion::QuartzDirected {
                 direction, timing, ..
-            } if !direction.is_zero() => {
-                let origin = timed.checked_sub(1).map_or(old, |i| self.pending[i].at);
-                if timing == DragTiming::Single && direction.agrees(raw, origin) {
-                    return timed;
-                }
-                Some(direction)
-            }
+            } if !direction.is_zero() => Some((direction, timing)),
             _ => None,
         };
-        let includes = |at: Point| {
-            let agrees = |base| direction.map(|d| d.agrees(raw, base));
-            match (agrees(at), agrees(old)) {
-                (Some(true), Some(false)) => true,
-                (Some(false), Some(true)) => false,
-                _ => dist_sq(raw, at) < dist_sq(raw, old),
-            }
-        };
-        self.pending
-            .iter()
-            .rposition(|warp| includes(warp.at))
-            .map_or(timed, |index| timed.max(index + 1))
+        let origin = |n: usize| n.checked_sub(1).map_or(old, |i| self.pending[i].at);
+        let disagrees = |n| direction.is_some_and(|(d, _)| !d.agrees(raw, origin(n)));
+        if direction.is_some_and(|(_, timing)| timing == DragTiming::Single) && !disagrees(timed) {
+            return timed;
+        }
+        (timed..=self.pending.len())
+            .min_by(|&a, &b| {
+                let distance = |n| dist_sq(raw, origin(n));
+                disagrees(a)
+                    .cmp(&disagrees(b))
+                    .then(distance(a).total_cmp(&distance(b)))
+            })
+            .unwrap_or(timed)
     }
 
     // WindowServer can stamp a coalesced drag before a warp but report
