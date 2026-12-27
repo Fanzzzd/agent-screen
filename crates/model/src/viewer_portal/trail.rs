@@ -32,6 +32,15 @@ impl DeviceDirection {
 struct Correction {
     to: Point,
     landed: Stamp,
+    /// The pointer has probably moved on from here.
+    passed: bool,
+}
+
+/// The places a packet can have left, as numbered by [`PointerTrail`].
+#[derive(Clone, Copy, Debug, Default)]
+struct Origin {
+    earliest: usize,
+    likeliest: usize,
 }
 
 /// Where the hardware pointer can be, which tells how far each packet moved it.
@@ -50,7 +59,7 @@ struct Correction {
 pub(super) struct PointerTrail {
     /// Where the last packet left the pointer.
     here: Point,
-    /// Corrections no packet has shown yet, oldest first.
+    /// Corrections the next packet can still leave from, oldest first.
     corrections: VecDeque<Correction>,
     /// A stationary event can name a place the pointer never went.
     reposted: Option<Point>,
@@ -90,7 +99,9 @@ impl PointerTrail {
 
     /// The pointer is at `at`, whatever led there.
     pub(super) fn restart(&mut self, at: Point) {
-        self.leave(self.corrections.len(), at);
+        self.corrections.clear();
+        self.reposted = None;
+        self.here = at;
     }
 
     /// Agent Screen moved the pointer after this packet.
@@ -98,9 +109,14 @@ impl PointerTrail {
         self.uncorrected.get_or_insert(input.raw);
         if !input.kind.moves_pointer() {
             let shown = self.corrections.iter().rposition(|c| c.to == input.raw);
-            self.leave(shown.map_or(0, |i| i + 1), input.raw);
+            self.corrections.drain(..shown.map_or(0, |i| i + 1));
+            self.leave(Origin::default(), input);
         }
-        self.corrections.push_back(Correction { to, landed });
+        self.corrections.push_back(Correction {
+            to,
+            landed,
+            passed: false,
+        });
     }
 
     /// The packet's travel in screen points.
@@ -112,7 +128,7 @@ impl PointerTrail {
             return delta;
         }
         let from = (input.raw.0 - delta.0, input.raw.1 - delta.1);
-        let (place, travel) = match input.motion {
+        let (origin, travel) = match input.motion {
             PortalMotion::Quartz {
                 direction: None, ..
             } if is_move && delta == (0., 0.) => {
@@ -123,15 +139,16 @@ impl PointerTrail {
             }
             PortalMotion::Quartz { direction, .. } => {
                 self.counted |= direction.is_some();
-                let place = self.quartz_origin(input, from, direction);
-                (place, self.quartz_travel(place, input.raw, from, delta))
+                let origin = self.quartz_origin(input, from, direction);
+                let travel = self.quartz_travel(origin.likeliest, input.raw, from, delta);
+                (origin, travel)
             }
             PortalMotion::Relative(_) | PortalMotion::Absolute => {
                 self.counted = true;
                 (self.device_origin(input, from), delta)
             }
         };
-        self.leave(place, input.raw);
+        self.leave(origin, input);
         if is_move {
             self.uncorrected = None;
         }
@@ -150,14 +167,29 @@ impl PointerTrail {
         correction.or(self.reposted).unwrap_or(self.here)
     }
 
-    fn leave(&mut self, place: usize, at: Point) {
-        self.corrections.drain(..place.min(self.corrections.len()));
+    /// The likeliest place can be wrong, so the corrections up to it stay as
+    /// unlikely places until a stamp shows that they landed.
+    fn leave(&mut self, origin: Origin, input: PortalInput) {
+        let mut gone = self.landed(input.timestamp);
+        if origin.likeliest > 0 {
+            gone = gone.min(origin.likeliest);
+            for (i, correction) in self.corrections.iter_mut().enumerate() {
+                correction.passed = i < origin.likeliest;
+            }
+        }
+        let gone = gone.max(origin.earliest).min(self.corrections.len());
+        self.corrections.drain(..gone);
         self.reposted = None;
-        self.here = at;
+        self.here = input.raw;
     }
 
-    /// The last correction that had landed by `time`. Packets without a time
-    /// follow every correction.
+    fn passed(&self, place: usize) -> bool {
+        let correction = place.checked_sub(1).and_then(|i| self.corrections.get(i));
+        correction.is_some_and(|c| c.passed)
+    }
+
+    /// How many corrections had landed by `time`. Packets without a time follow
+    /// every correction.
     fn landed(&self, time: Stamp) -> usize {
         if time.0.is_zero() {
             return self.corrections.len();
@@ -166,11 +198,14 @@ impl PointerTrail {
     }
 
     /// A device's own delta excludes corrections, so it names the place it left.
-    fn device_origin(&self, input: PortalInput, from: Point) -> usize {
+    fn device_origin(&self, input: PortalInput, from: Point) -> Origin {
         let landed = self.landed(input.timestamp);
-        (landed..=self.corrections.len())
-            .find(|&i| self.place(i) == from)
-            .unwrap_or(landed)
+        let mut named = (0..=self.corrections.len()).filter(|&i| self.place(i) == from);
+        let likeliest = named.clone().min_by_key(|&i| i < landed).unwrap_or(landed);
+        Origin {
+            earliest: named.next().unwrap_or(landed),
+            likeliest,
+        }
     }
 
     /// The place with the least evidence against it, strongest first.
@@ -179,12 +214,14 @@ impl PointerTrail {
         input: PortalInput,
         from: Point,
         direction: Option<DeviceDirection>,
-    ) -> usize {
+    ) -> Origin {
         let landed = self.landed(input.timestamp);
         let travel = |i| travel(self.place(i), input.raw);
-        let opposed = |i| direction.is_some_and(|d| d.opposes(travel(i)));
         let still = |i| travel(i).0.abs() < 1. && travel(i).1.abs() < 1.;
-        let resting = self.counted && direction.is_none();
+        let contradicted = |i| match direction {
+            Some(direction) => direction.opposes(travel(i)),
+            None => self.counted && !still(i),
+        };
         // A delta that starts at a correction shows that the correction landed.
         let ambiguous = starts(from, self.here) || (direction.is_some() && self.starts_stale(from));
         let shown = |i| !ambiguous && starts(from, self.place(i));
@@ -192,8 +229,8 @@ impl PointerTrail {
         let unmoved = |i| direction.is_some() && travel(i) == (0., 0.) && i != landed;
         let against = |i| {
             (
-                opposed(i),
-                resting && !still(i),
+                contradicted(i),
+                self.passed(i),
                 !shown(i),
                 unmoved(i),
                 i < landed,
@@ -201,14 +238,20 @@ impl PointerTrail {
         };
         let length = |i| travel(i).0.hypot(travel(i).1);
         // Most packets leave the latest place, unless an earlier one is clearly nearer.
-        (0..self.places())
+        let likeliest = (0..self.places())
             .rev()
             .reduce(|best, i| match against(i).cmp(&against(best)) {
                 Ordering::Less => i,
                 Ordering::Equal if length(i) + ABSOLUTE_TOLERANCE < length(best) => i,
                 _ => best,
             })
-            .unwrap_or(landed)
+            .unwrap_or(landed);
+        Origin {
+            earliest: (0..likeliest)
+                .find(|&i| !contradicted(i))
+                .unwrap_or(likeliest),
+            likeliest,
+        }
     }
 
     fn quartz_travel(&self, place: usize, raw: Point, from: Point, delta: Point) -> Point {

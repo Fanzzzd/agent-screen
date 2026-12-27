@@ -58,99 +58,140 @@ fn same(a: f64, b: f64) -> bool {
     (a - b).abs() < 0.5
 }
 
+/// The hardware pointer, and what the packets so far leave open about it.
 struct Hardware {
-    /// The pointer's location, then each correction no packet has shown yet.
+    /// Each place a packet can still leave, and when the correction to it ended.
     places: Vec<(f64, u64)>,
+    /// The place the pointer is really at.
+    at: usize,
+    /// How many places after the first one packets really passed.
+    passed: usize,
+    /// How many places after the first one packets can have passed.
+    passable: usize,
     last: f64,
     uncorrected: Option<f64>,
-    /// Places an aligned click left behind, and when each correction away from them ended.
-    unsure: Vec<(f64, u64)>,
     clock: u64,
     held: bool,
 }
 
 impl Hardware {
-    fn left_behind(&self, landed: usize) -> Vec<(f64, u64)> {
-        let ends = self.places.iter().skip(1).map(|place| place.1);
-        let places = self.places.iter().map(|place| place.0);
-        places.zip(ends).take(landed).collect()
+    /// The places the pointer really has ahead, starting with its own.
+    fn ahead(&self) -> Vec<usize> {
+        let next = self.at.max(self.passed) + 1;
+        [self.at]
+            .into_iter()
+            .chain(next..self.places.len())
+            .collect()
+    }
+
+    fn end(&self, i: usize) -> u64 {
+        let next = if i == 0 { self.passable + 1 } else { i + 1 };
+        self.places.get(next).map_or(u64::MAX, |place| place.1)
+    }
+
+    fn correction_ends(&self) -> u64 {
+        self.places.last().unwrap().1.max(self.clock) + 5
+    }
+
+    fn corrected(&mut self, raw: f64, to: Option<f64>, done: u64) {
+        if let Some(to) = to {
+            self.uncorrected.get_or_insert(raw);
+            self.places.push((to, done));
+        }
+    }
+
+    /// A packet left `real`, and nothing tells the places from `first` to `last` apart.
+    fn left(&mut self, real: usize, (first, last): (usize, usize), raw: f64) {
+        self.passed = if real == 0 { self.passed } else { real - first };
+        self.passable = if first == 0 {
+            self.passable.max(last)
+        } else {
+            last - first
+        };
+        self.places.drain(..first);
+        self.places[0].0 = raw;
+        self.at = 0;
+        // A stamp after a correction ended proves that it landed.
+        let ended = self.places.iter().skip(1);
+        let landed = ended.take_while(|place| place.1 <= self.clock).count();
+        self.places.drain(1..=landed);
+        self.passed = self.passed.saturating_sub(landed);
+        self.passable = self.passable.saturating_sub(landed);
     }
 
     fn press_or_release(&mut self, p: &mut ViewerPortal, at: impl Fn(f64) -> Point) {
         self.clock += 1;
         // Packets arrive in order: none after this one can start further back.
-        // An aligned click corrects nothing, so it can't tell that they landed.
-        let landed = self.places.len() - 1;
-        let left = self.left_behind(landed);
-        self.places.drain(..landed);
-        let raw = self.places.last().unwrap().0;
+        self.at = *self.ahead().last().unwrap();
+        let raw = self.places[self.at].0;
         let input = if self.held {
             up(BUTTON, at(raw), self.clock)
         } else {
             down(BUTTON, at(raw), self.clock)
         };
         self.held = !self.held;
-        let done = self.places.last().unwrap().1.max(self.clock) + 5;
-        let mut moved = None;
-        p.prepare(input, USERS).deliver(
-            || None,
-            |to| {
-                moved = Some(to.0 - at(0.).0);
-                Some(t(done))
-            },
-        );
-        if moved.is_some() {
-            self.unsure.clear();
-        } else {
-            self.unsure.extend(left);
-        }
-        if let Some(to) = moved {
-            self.uncorrected.get_or_insert(raw);
+        let done = self.correction_ends();
+        // An aligned click corrects nothing, so it can't tell where it was.
+        if let Some(to) = deliver(p, input, done) {
+            self.left(self.at, (self.at, self.at), raw);
             self.last = raw;
-            self.places.push((to, done));
+            self.corrected(raw, Some(to - at(0.).0), done);
         }
     }
 }
 
-/// `Ok(false)` when the packets themselves leave two origins possible.
+fn deliver(p: &mut ViewerPortal, input: PortalInput, done: u64) -> Option<f64> {
+    let mut moved = None;
+    p.prepare(input, USERS).deliver(
+        || None,
+        |to| {
+            moved = Some(to.0);
+            Some(t(done))
+        },
+    );
+    moved
+}
+
+/// `Ok(false)` when some packet fits several places. Its travel is not checked,
+/// but the packets after it are.
 fn replay(acts: &[Act]) -> Result<bool, TestCaseError> {
     let (mut p, from) = visit(geom(), CENTER, 0);
     let at = |x: f64| (from.0 + x, from.1);
     p.send(device(Move, at(6.), (6., 0.), 10));
     let mut hw = Hardware {
         places: vec![(6., 0)],
+        at: 0,
+        passed: 0,
+        passable: 0,
         last: 6.,
         uncorrected: None,
-        unsure: vec![],
         clock: 10,
         held: false,
     };
     let mut expected = 6.;
+    let mut clear = true;
     for (step, act) in acts.iter().enumerate() {
         if act.click {
             hw.press_or_release(&mut p, at);
         }
-        let landed = hw.places.len() - 1 - act.queued.min(hw.places.len() - 1);
-        let next = hw.places.get(landed + 1).map(|place| place.1);
+        let ahead = hw.ahead();
+        let chosen = ahead.len() - 1 - act.queued.min(ahead.len() - 1);
+        let real = ahead[chosen];
+        let next = ahead.get(chosen + 1).map(|&i| hw.places[i].1);
         let stamp = if act.early || next.is_some() {
             hw.clock + 1
         } else {
-            hw.clock.max(hw.places[landed].1) + 1
+            hw.clock.max(hw.places[real].1) + 1
         };
         if next.is_some_and(|done| done <= stamp) {
             continue;
         }
         hw.clock = stamp;
-        let origin = hw.places[landed].0;
+        let origin = hw.places[real].0;
         let travel = f64::from(act.travel);
         let raw = origin + travel;
         if raw.abs() > 500. || (expected + travel).abs() > 240. {
-            return Ok(true);
-        }
-        // Two corrections to one point look the same until the second lands.
-        let places = hw.places.iter().chain(&hw.unsure);
-        if places.filter(|place| same(place.0, origin)).count() > 1 {
-            return Ok(false);
+            return Ok(clear);
         }
         let kind = if hw.held { Drag(BUTTON) } else { Move };
         let base = match act.base {
@@ -161,59 +202,44 @@ fn replay(acts: &[Act]) -> Result<bool, TestCaseError> {
         let input = if act.device {
             device(kind, at(raw), (travel, 0.), stamp)
         } else {
-            let ends = hw.places.iter().skip(1).map(|place| place.1);
-            let places = hw.places.iter().map(|place| place.0);
-            let possible = places.zip(ends.chain([u64::MAX])).chain(hw.unsure.clone());
-            let possible = possible.filter(|&(place, end)| {
-                let d = raw - place;
-                end > stamp && (d == 0. || d * travel > 0.)
-            });
-            if possible.count() > 1 {
-                return Ok(false);
-            }
+            let counts = (travel.signum() * travel.abs().min(1.), 0.);
             PortalInput {
-                motion: PortalMotion::quartz(
-                    (raw - base, 0.),
-                    (travel.signum() * travel.abs().min(1.), 0.),
-                ),
+                motion: PortalMotion::quartz((raw - base, 0.), counts),
                 ..ev(kind, at(raw), STILL, stamp)
             }
         };
-        let mut moved = None;
-        let done = hw.places.last().unwrap().1.max(stamp) + 5;
-        p.prepare(input, USERS).deliver(
-            || None,
-            |to| {
-                moved = Some(to.0 - at(0.).0);
-                Some(t(done))
-            },
-        );
-        expected += travel;
+        let fits = |&i: &usize| {
+            let d = raw - hw.places[i].0;
+            same(hw.places[i].0, origin)
+                || (!act.device && hw.end(i) > stamp && (d == 0. || d * travel > 0.))
+        };
+        let fitting: Vec<_> = (0..hw.places.len()).filter(fits).collect();
+        let range = (fitting[0], fitting[fitting.len() - 1]);
+        // It moves nothing, wherever it was.
+        let report = kind == Move && !act.device && travel == 0. && same(raw, base);
+        let done = hw.correction_ends();
+        let moved = deliver(&mut p, input, done).map(|to| to - at(0.).0);
         let got = p.surrogate().unwrap().0 - CENTER.0;
+        let unsure = !act.device && !report && range.0 != range.1;
         prop_assert!(
-            (got - expected).abs() < 1e-6,
+            unsure || (got - expected - travel).abs() < 1e-6,
             "step {step} {act:?}: travelled {} instead of {travel}",
-            got - expected + travel
+            got - expected
         );
-        if kind == Move && !act.device && travel == 0. && same(raw, base) {
-            // A stationary report doesn't prove that a correction landed either.
-            let left = hw.left_behind(landed);
-            hw.unsure.extend(left);
-        } else {
-            hw.unsure.clear();
-        }
-        hw.places.drain(..landed);
-        hw.places[0].0 = raw;
+        clear &= !unsure;
+        expected = got;
         hw.last = raw;
-        if kind == Move && (act.device || travel != 0. || !same(raw, base)) {
-            hw.uncorrected = None;
+        if report {
+            hw.at = real;
+        } else {
+            hw.left(real, range, raw);
+            if kind == Move {
+                hw.uncorrected = None;
+            }
         }
-        if let Some(to) = moved {
-            hw.uncorrected.get_or_insert(raw);
-            hw.places.push((to, done));
-        }
+        hw.corrected(raw, moved, done);
     }
-    Ok(true)
+    Ok(clear)
 }
 
 proptest! {
@@ -225,20 +251,32 @@ proptest! {
     }
 }
 
-#[test]
-fn a_stationary_report_queued_behind_a_correction_is_no_repost() {
-    let act = |click, travel, queued, early, base| Act {
+fn quartz(click: bool, travel: i32, queued: usize, early: bool, base: Base) -> Act {
+    Act {
         click,
         travel,
         queued,
         early,
         device: false,
         base,
-    };
+    }
+}
+
+#[test]
+fn a_stationary_report_queued_behind_a_correction_is_no_repost() {
     let acts = [
-        act(true, 1, 2, true, Base::Uncorrected),
-        act(true, 0, 1, false, Base::Last),
-        act(false, 11, 0, false, Base::Last),
+        quartz(true, 1, 2, true, Base::Uncorrected),
+        quartz(true, 0, 1, false, Base::Last),
+        quartz(false, 11, 0, false, Base::Last),
     ];
     assert!(replay(&acts).unwrap());
+}
+
+#[test]
+fn a_packet_that_fits_two_places_leaves_the_next_one_exact() {
+    let acts = [
+        quartz(true, 20, 1, true, Base::Last),
+        quartz(false, 1, 0, false, Base::Last),
+    ];
+    assert!(!replay(&acts).unwrap());
 }
