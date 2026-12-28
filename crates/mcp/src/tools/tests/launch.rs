@@ -231,7 +231,10 @@ async fn launch_app_without_a_display_makes_one_and_shows_the_window() {
         ),
         (
             "screenshot",
-            Ok(json!({ "data": "AAAA", "mimeType": "image/jpeg" })),
+            Ok(json!({
+                "data": "AAAA", "mimeType": "image/jpeg", "popupNote": "A pop-up is open.",
+                "strayed": [{ "app": "Notes", "windowId": 6 }],
+            })),
         ),
     ]);
     let session = Session {
@@ -258,6 +261,12 @@ async fn launch_app_without_a_display_makes_one_and_shows_the_window() {
     assert_eq!(out["display"]["display_id"], 7);
     assert_eq!(out["window"]["windowId"], 5);
     assert_eq!(image["data"], "AAAA");
+    let note = out["note"].as_str().unwrap();
+    assert!(
+        note.contains("A new Notes window, 6, opened on the user's screen")
+            && note.ends_with("A pop-up is open."),
+        "{note}"
+    );
 }
 
 #[tokio::test]

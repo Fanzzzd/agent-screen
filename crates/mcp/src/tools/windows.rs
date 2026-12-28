@@ -131,7 +131,7 @@ pub(super) async fn launch_app(
     }
     let shown = !phone && reply.get("window").is_some_and(Value::is_object);
     // The launch worked, so a picture that fails is only left out.
-    let picture = if shown {
+    let shot = if shown {
         let request = FollowUpRequest {
             display_id: display,
             settle: true,
@@ -140,12 +140,26 @@ pub(super) async fn launch_app(
         control
             .call_cancellable(ControlMethod::Screenshot, &request, cancel)
             .await
-            .ok()
-            .as_ref()
-            .and_then(reply_image)
+            .unwrap_or_default()
     } else {
-        None
+        Object::new()
     };
+    let picture = reply_image(&shot);
+    // The app tells of a stray window or a pop-up once, with this screenshot.
+    let told = [
+        out["note"].as_str().unwrap_or_default(),
+        strayed_note(&shot).trim(),
+        shot.get("popupNote")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    ]
+    .into_iter()
+    .filter(|note| !note.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ");
+    if !told.is_empty() {
+        out["note"] = json!(told);
+    }
     Ok(match picture {
         Some(image) => Output::ObjectWithImage(out, image),
         None => Output::Object(out),
