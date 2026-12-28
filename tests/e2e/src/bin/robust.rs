@@ -98,7 +98,7 @@ impl Robust {
             .windows()
             .context("list_windows gave no windows")?
             .into_iter()
-            .filter(|w| w.app == app && w.kind == "window")
+            .filter(|w| w.app == app && w.kind != "panel")
             .collect())
     }
 
