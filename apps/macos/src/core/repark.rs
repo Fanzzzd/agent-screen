@@ -335,6 +335,10 @@ impl Core {
             .filter(|w| !windows::is_users(w.target.window_id))
             .filter(|w| !bounced.iter().any(|b| b.target == w.target))
             .filter(|w| {
+                windows::before_change(|b| b.went_along(w.target, &w.frame, settled_rects))
+                    != Some(true)
+            })
+            .filter(|w| {
                 w.follows_display(
                     on_users(&w.frame),
                     self.repark_state.is_pending(w.target.window_id),

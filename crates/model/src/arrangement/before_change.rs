@@ -106,6 +106,20 @@ impl BeforeChange {
             .map(|s| carried(&s.at, &s.area, area))
     }
 
+    /// Whether `target`, at `frame`, is where its display took it: macOS moves
+    /// a display's windows along itself. `agents` lists where they are now.
+    pub fn went_along(
+        &self,
+        target: WindowTarget,
+        frame: &Rect,
+        agents: &[(DisplayId, Rect)],
+    ) -> bool {
+        agents.iter().any(|(display, area)| {
+            self.frame_on(target, *display, area)
+                .is_some_and(|there| same_frame(&there, frame))
+        })
+    }
+
     /// `target` is on a User Display on its own: it stays there, also when a
     /// move back is already planned.
     pub fn leave_with_user(&mut self, target: WindowTarget) {

@@ -57,6 +57,17 @@ fn a_window_that_hung_over_the_edge_goes_back_as_it_was() {
     );
 }
 
+/// A display that moves less than its size leaves the window over its old
+/// area, as when a lid opens (#796).
+#[test]
+fn only_a_window_macos_left_behind_still_has_to_follow_its_display() {
+    let nudged = PARKED.offset(-416., -100.);
+    let before = before(&[(window(1), PLACED)]);
+    let went_along = |frame| before.went_along(window(1), &frame, &[(OURS, nudged)]);
+    assert!(went_along(PLACED.offset(-416., -100.)));
+    assert!(!went_along(PLACED));
+}
+
 #[test]
 fn a_window_on_the_users_screen_before_the_change_stays() {
     let mut before = before(&[(window(1), Rect::new(200., 200., 600., 400.))]);
