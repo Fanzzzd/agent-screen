@@ -1,4 +1,5 @@
 use super::args::{parse_expect_seconds, parse_user_instruction};
+use super::feedback::forget_trees;
 use super::queue::add_app_note;
 use super::schema::apps::{LaunchAppParams, SetDispositionParams};
 use super::schema::displays::CreateDisplayParams;
@@ -113,7 +114,8 @@ pub(super) async fn launch_app(
         )
         .await
         .map_err(|mut error| {
-            if made.is_some() {
+            // An ended or taken-over display says itself what to do next.
+            if made.is_some() && !matches!(error.code.as_str(), "ended" | "takeover") {
                 write!(
                     error.message,
                     " Display {display} is open for this session: pass its display_id to try again, or call end_display."
@@ -130,7 +132,7 @@ pub(super) async fn launch_app(
         out["display"] = made;
     }
     let shown = !phone && reply.get("window").is_some_and(Value::is_object);
-    // The launch worked, so a picture that fails is only left out.
+    let mut failed = String::new();
     let shot = if shown {
         let request = FollowUpRequest {
             display_id: display,
@@ -140,7 +142,14 @@ pub(super) async fn launch_app(
         control
             .call_cancellable(ControlMethod::Screenshot, &request, cancel)
             .await
-            .unwrap_or_default()
+            .unwrap_or_else(|error| {
+                forget_trees(control, display, &error);
+                failed = format!(
+                    "The app opened, but its screenshot failed: {}",
+                    error.message
+                );
+                Object::new()
+            })
     } else {
         Object::new()
     };
@@ -148,6 +157,7 @@ pub(super) async fn launch_app(
     // The app tells of a stray window or a pop-up once, with this screenshot.
     let told = [
         out["note"].as_str().unwrap_or_default(),
+        &failed,
         strayed_note(&shot).trim(),
         shot.get("popupNote")
             .and_then(Value::as_str)

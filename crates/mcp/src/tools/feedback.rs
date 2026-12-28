@@ -250,7 +250,7 @@ impl Feedback<'_> {
     }
 }
 
-fn forget_trees(control: &Control, display: i64, error: &ControlError) {
+pub(super) fn forget_trees(control: &Control, display: i64, error: &ControlError) {
     if matches!(error.code.as_str(), "ended" | "takeover") {
         control.invalidate_display_trees(display);
     }

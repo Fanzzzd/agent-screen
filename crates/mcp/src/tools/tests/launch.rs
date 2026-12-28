@@ -291,3 +291,41 @@ async fn a_failed_launch_names_the_display_it_opened() {
         error.message
     );
 }
+
+#[tokio::test]
+async fn a_launch_says_when_the_user_takes_the_display_before_its_picture() {
+    let (control, _) = scripted(vec![
+        (
+            "launchApp",
+            Ok(json!({ "window": { "windowId": 5 }, "wasRunning": false, "outcome": "launched" })),
+        ),
+        ("screenshot", Err("takeover|the user has the display")),
+    ]);
+    let launch = args(json!({ "display_id": 7, "app": "Notes" }));
+    let Output::Object(out) = call("launch_app", &launch, &control).await.unwrap() else {
+        panic!("there is no picture");
+    };
+    assert_eq!(out["window"]["windowId"], 5);
+    assert_eq!(
+        out["note"],
+        "The app opened, but its screenshot failed: the user has the display"
+    );
+}
+
+#[tokio::test]
+async fn a_launch_on_a_display_the_user_closed_does_not_say_to_try_it_again() {
+    let (control, _) = scripted(vec![
+        (
+            "createDisplay",
+            Ok(
+                json!({ "displayId": 7, "width": 1280, "height": 800, "scale": 1, "reused": false }),
+            ),
+        ),
+        ("launchApp", Err("ended|the user closed display 7")),
+    ]);
+    let Err(error) = call("launch_app", &args(json!({ "app": "Notes" })), &control).await else {
+        panic!("the display ended");
+    };
+    assert_eq!(error.code, "ended");
+    assert!(!error.message.contains("try again"), "{}", error.message);
+}
