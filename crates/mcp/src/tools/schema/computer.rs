@@ -57,7 +57,7 @@ pub(crate) struct NextAction {
 }
 
 impl NextAction {
-    pub(crate) fn on(self, display_id: DisplayIdParam, screenshot: Option<bool>) -> ComputerParams {
+    pub(crate) fn on(self, display_id: DisplayIdParam) -> ComputerParams {
         ComputerParams {
             display_id,
             action: self.action,
@@ -69,7 +69,7 @@ impl NextAction {
             scroll_amount: self.scroll_amount,
             then: None,
             duration: self.duration,
-            screenshot,
+            screenshot: None,
             real_input: None,
             via_input_method: None,
             input_source: None,
@@ -96,7 +96,7 @@ pub(crate) struct ComputerParams {
     /// Scroll wheel clicks, each about 10 points in a Mac app and 40 in a web page. Default 3.
     #[serde(default, deserialize_with = "opt_whole_i64")]
     pub(crate) scroll_amount: Option<i64>,
-    /// More actions to run after this one, in order, in the same call: use it whenever you already know the next steps, such as filling in a form. Leave waits out: each action waits for the app to take the one before, and the screenshot at the end waits for the result to show. It stops at the first that fails.
+    /// More actions to run after this one, in order, in the same call: use it whenever you already know the next steps, such as filling in a form. Leave waits out: the display settles between actions, and before the screenshot at the end. It stops at the first that fails. Any action but screenshot, zoom and cursor_position.
     #[schemars(length(max = 20))]
     pub(crate) then: Option<Vec<NextAction>>,
     /// Seconds: for wait, at most 30; for hold_key, at most 10.

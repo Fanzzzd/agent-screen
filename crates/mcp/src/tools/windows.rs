@@ -87,12 +87,11 @@ pub(super) async fn launch_app(
     if app.is_none() && p.display_id.is_none() {
         return Err(ControlError::invalid("app is required"));
     }
-    let (display, made) = match p.display_id {
-        Some(id) => (id.0, None),
-        None => {
-            let made = own_display(session, control, cancel).await?;
-            (made.0, Some(made.1))
-        }
+    let (display, made) = if let Some(id) = p.display_id {
+        (id.0, None)
+    } else {
+        let made = own_display(session, control, cancel).await?;
+        (made.0, Some(made.1))
     };
     // A phone opens a URL in its default app, so app is optional there.
     let phone = u32::try_from(display).is_ok_and(agent_screen_model::phone::is_phone_handle);
@@ -112,7 +111,16 @@ pub(super) async fn launch_app(
             },
             cancel,
         )
-        .await?;
+        .await
+        .map_err(|mut error| {
+            if made.is_some() {
+                write!(
+                    error.message,
+                    " Display {display} is open for this session: pass its display_id to try again, or call end_display."
+                ).ok();
+            }
+            error
+        })?;
     if let Some(pid) = reply.get("pid").and_then(Value::as_i64) {
         control.ledger().started_app(display.cast_unsigned(), pid);
     }

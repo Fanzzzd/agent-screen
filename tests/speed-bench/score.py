@@ -41,16 +41,19 @@ def wanted(name):
 
 
 def did_it(row, before):
-    """`before` is the text the field held; a click puts the caret anywhere in it."""
+    """`before` is the text and the scroll offset at the start; a click puts the caret anywhere in the text."""
+    before, offset = before
     want, typed = wanted(row["scenario"])
     seen = {}
     for event in row["events"]:
         seen.setdefault(event["e"], []).append(event["v"])
     after = seen.get("text", [before])[-1]
-    if "miss" in seen or typed not in after or len(after) != len(before) + len(typed):
+    if "miss" in seen or all(
+        before[:i] + typed + before[i:] != after for i in range(len(before) + 1)
+    ):
         return False
     return all(
-        name in seen if name == "scroll" else len(seen.get(name, [])) == times
+        seen.get(name, [offset])[-1] > offset if name == "scroll" else len(seen.get(name, [])) == times
         for name, times in want.items()
     )
 
@@ -94,10 +97,10 @@ def main():
     table = {}
     for engine in engines:
         run = json.loads((out / f"{engine}.json").read_text())
-        text, before = "", []
+        last, before = {"text": "", "scroll": 0}, []
         for row in run["rows"]:
-            before.append(text)
-            text = next((e["v"] for e in reversed(row.get("events", [])) if e["e"] == "text"), text)
+            before.append((last["text"], last["scroll"]))
+            last.update({e["e"]: e["v"] for e in row.get("events", []) if e["e"] in last})
         with ThreadPoolExecutor(6) as pool:
             judged = list(pool.map(lambda r, b: judge(r, b, run["window"], out / engine), run["rows"], before))
         table[engine] = {}

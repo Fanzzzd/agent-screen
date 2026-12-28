@@ -295,9 +295,10 @@ async fn wait_until_still(id: DisplayId, size: (f64, f64), purpose: SettleFor, c
 static AGENT_ACTIVE: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<DisplayId, Instant>>,
 > = std::sync::LazyLock::new(Default::default);
-/// When the latest action began, and the changes counted by then.
+/// When an action began, and the changes counted by then.
+type ActionBase = (Instant, Option<u64>);
 static ACTION_BASE: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<DisplayId, (Instant, Option<u64>)>>,
+    parking_lot::Mutex<std::collections::HashMap<DisplayId, ActionBase>>,
 > = std::sync::LazyLock::new(Default::default);
 static AGENT_COUNT_AT: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<DisplayId, Instant>>,

@@ -2,7 +2,7 @@
 //! outcomes, structured metadata propagation, and legacy wire compatibility.
 
 use super::super::windows::launch_output;
-use super::{args, methods, scripted};
+use super::{args, call, methods, scripted};
 use crate::session::Session;
 use crate::tools::{Output, run};
 use serde_json::json;
@@ -258,4 +258,27 @@ async fn launch_app_without_a_display_makes_one_and_shows_the_window() {
     assert_eq!(out["display"]["display_id"], 7);
     assert_eq!(out["window"]["windowId"], 5);
     assert_eq!(image["data"], "AAAA");
+}
+
+#[tokio::test]
+async fn a_failed_launch_names_the_display_it_opened() {
+    let (control, called) = scripted(vec![
+        (
+            "createDisplay",
+            Ok(
+                json!({ "displayId": 7, "width": 1280, "height": 800, "scale": 1, "reused": false }),
+            ),
+        ),
+        ("launchApp", Err("not_found|no app named Nots")),
+    ]);
+    let Err(error) = call("launch_app", &args(json!({ "app": "Nots" })), &control).await else {
+        panic!("the app does not exist");
+    };
+    assert_eq!(methods(&called), ["createDisplay", "launchApp"]);
+    assert_eq!(error.code, "not_found");
+    assert!(
+        error.message.contains("no app named Nots") && error.message.contains("Display 7 is open"),
+        "{}",
+        error.message
+    );
 }

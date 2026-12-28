@@ -36,9 +36,7 @@ impl Feedback<'_> {
             return Err(ControlError::cancelled());
         }
         if let Err(error) = result {
-            if matches!(error.code.as_str(), "ended" | "takeover") {
-                control.invalidate_display_trees(display);
-            }
+            forget_trees(control, display, &error);
             if matches!(self, Self::Screenshot) {
                 return Err(error);
             }
@@ -55,6 +53,35 @@ impl Feedback<'_> {
             put_first(&mut content, &mut pending, note);
         }
         Ok((Output::Content(content), pending))
+    }
+
+    /// What there is to say of an action more follow in the same call. A
+    /// failed follow-up, as when the user takes over, stops them.
+    pub(super) async fn before_more(
+        self,
+        control: &Control,
+        display: i64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>, ControlError> {
+        let mut content = Vec::new();
+        let result = self
+            .collect(control, display, cancel, &mut content, &mut None)
+            .await;
+        if let Err(mut error) = result {
+            forget_trees(control, display, &error);
+            let mut details = String::new();
+            self.add_details(&mut details);
+            if !details.is_empty() {
+                error.message = format!("{}\n{}", error.message, details.trim());
+            }
+            return Err(error);
+        }
+        let said = content.iter().find_map(|part| part["text"].as_str());
+        Ok(said
+            .and_then(|said| said.strip_prefix(&done_without_picture(display)))
+            .map(str::trim)
+            .filter(|said| !said.is_empty())
+            .map(String::from))
     }
 
     async fn collect(
@@ -223,7 +250,13 @@ impl Feedback<'_> {
     }
 }
 
-pub(super) fn done_without_picture(display: i64) -> String {
+fn forget_trees(control: &Control, display: i64, error: &ControlError) {
+    if matches!(error.code.as_str(), "ended" | "takeover") {
+        control.invalidate_display_trees(display);
+    }
+}
+
+fn done_without_picture(display: i64) -> String {
     format!("Done on display {display}, without a screenshot.")
 }
 
