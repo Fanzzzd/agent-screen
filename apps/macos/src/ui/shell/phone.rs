@@ -268,6 +268,7 @@ impl Shell {
                 let current = shell.phone_scan(cx);
                 if generation != shell.core.read(cx).catalog.generation
                     || scope != (current.local, current.network)
+                    || shell.core.read(cx).catalog.outdated(&discovered)
                 {
                     shell.phone_refresh_pending = false;
                     shell.refresh_phones(cx);

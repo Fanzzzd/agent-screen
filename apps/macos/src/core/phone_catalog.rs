@@ -42,6 +42,8 @@ pub(crate) struct Catalog {
     hardware: BTreeMap<PhoneId, String>,
     /// Phones whose identity the latest scan read.
     identified: BTreeSet<PhoneId>,
+    /// When the latest applied scan started, as `Discovery::started`.
+    scanned: u64,
     mirror: Option<(PhoneId, PhoneId)>,
     pub(crate) lookups: BTreeMap<u64, Vec<Asked>>,
     pub(crate) network: bool,
@@ -187,6 +189,7 @@ impl Catalog {
 
     fn update(&mut self, scan: Discovery) -> Vec<PhoneId> {
         let mut revoked = Vec::new();
+        self.scanned = scan.started;
         self.found = scan
             .devices
             .into_iter()
@@ -266,7 +269,15 @@ impl Catalog {
     /// Whether the latest scan read which device answers as `id`. Only
     /// Android devices can take each other's place there.
     pub(crate) fn recognized(&self, id: &str) -> bool {
-        self.identified.contains(id) || !self.found.get(id).is_some_and(is_android)
+        self.identified.contains(id)
+            || !id.starts_with("android:")
+            || crate::phone::is_test_phone(id)
+    }
+
+    /// Whether a scan that started after `scan` has been applied, so `scan`
+    /// would bring back devices that have since been replaced.
+    pub(crate) fn outdated(&self, scan: &Discovery) -> bool {
+        scan.started < self.scanned
     }
 
     /// Requests that offer a phone whose address another device now answers.
@@ -420,6 +431,9 @@ impl Core {
         misses: u8,
         cx: &mut Context<Self>,
     ) -> Vec<PhoneId> {
+        if self.catalog.outdated(&scan) {
+            return Vec::new();
+        }
         let before = self.catalog.added.clone();
         let mut gone = self.catalog.update(scan);
         for id in &gone {
@@ -471,6 +485,7 @@ mod tests {
                 .filter(|(_, key)| !key.is_empty())
                 .map(|(addr, key)| (android_id(addr), (*key).to_owned()))
                 .collect(),
+            ..Discovery::default()
         }
     }
 
@@ -537,11 +552,23 @@ mod tests {
     }
 
     #[test]
+    fn a_scan_that_ends_after_a_later_one_is_outdated() {
+        let mut catalog = Catalog::default();
+        let at = |started| Discovery {
+            started,
+            ..scan(&[("usb", "first")])
+        };
+        assert!(!catalog.outdated(&at(1)));
+        catalog.update(at(2));
+        assert!(catalog.outdated(&at(1)) && !catalog.outdated(&at(3)));
+    }
+
+    #[test]
     fn an_android_device_that_cannot_be_read_is_not_usable() {
         let mut catalog = Catalog::default();
         catalog.update(scan(&[("usb", "")]));
         assert!(!catalog.select("android:usb") && !catalog.recognized("android:usb"));
-        assert!(catalog.recognized("ios-usb:phone"));
+        assert!(catalog.recognized("ios-usb:phone") && !catalog.recognized("android:gone"));
         catalog.update(scan(&[("usb", "first")]));
         assert!(catalog.select("android:usb"));
         assert!(catalog.update(scan(&[("usb", "")])).is_empty());

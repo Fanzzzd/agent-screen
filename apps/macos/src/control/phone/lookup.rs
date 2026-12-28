@@ -14,22 +14,27 @@ pub(super) async fn rescan(
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
     let generation = core.read_with(cx, |c, _| c.catalog.generation);
-    let scope = core.read_with(cx, |c, _| c.catalog.scan(true, false));
-    let scan = off(cx, move || phone::hub::discover(scope)).await;
-    let current = core.update(cx, |c, cx| {
-        if generation != c.catalog.generation || c.closed.contains(&owner.connection) {
-            return false;
+    // A scan that a later one overtook tells nothing about now.
+    for _ in 0..3 {
+        let scope = core.read_with(cx, |c, _| c.catalog.scan(true, false));
+        let scan = off(cx, move || phone::hub::discover(scope)).await;
+        let applied = core.update(cx, |c, cx| {
+            if generation != c.catalog.generation || c.closed.contains(&owner.connection) {
+                return None;
+            }
+            let applies = !c.catalog.outdated(&scan);
+            c.sync_phones_with_grace(scan, 3, cx);
+            Some(applies)
+        });
+        match applied {
+            Some(true) => return Ok(()),
+            Some(false) => {}
+            None => break,
         }
-        c.sync_phones_with_grace(scan, 3, cx);
-        true
-    });
-    if current {
-        Ok(())
-    } else {
-        Err(ControlError::failed(
-            "Phone selection changed. Request access again.",
-        ))
     }
+    Err(ControlError::failed(
+        "Phone selection changed. Request access again.",
+    ))
 }
 
 pub(super) async fn resolve(

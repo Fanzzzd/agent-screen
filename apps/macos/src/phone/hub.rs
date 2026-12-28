@@ -15,6 +15,7 @@ use agent_screen_model::phone_caps::{PhoneCaps, PointerMode};
 use agent_screen_model::phone_tree::PhoneTree;
 use serde_json::{Map, Value, json};
 use std::collections::BTreeMap;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 static ANDROID: android::AndroidDriver = android::AndroidDriver;
 static IOS_COREDEVICE: ios_cd::IosCoreDeviceDriver = ios_cd::IosCoreDeviceDriver;
@@ -59,6 +60,8 @@ mod scan_tests {
 
 #[derive(Default)]
 pub(crate) struct Discovery {
+    /// Later scans have larger numbers, in the order they started.
+    pub(crate) started: u64,
     pub(crate) devices: Vec<PhoneInfo>,
     pub(crate) hardware: BTreeMap<String, String>,
 }
@@ -67,7 +70,7 @@ impl From<Vec<PhoneInfo>> for Discovery {
     fn from(devices: Vec<PhoneInfo>) -> Self {
         Self {
             devices,
-            hardware: BTreeMap::new(),
+            ..Self::default()
         }
     }
 }
@@ -102,6 +105,8 @@ pub(crate) fn discover_all() -> Discovery {
 /// Discovery sources run concurrently. A single USB scan selects the driver
 /// for each iPhone. Device drivers operate on already selected routes.
 pub(crate) fn discover(scan: Scan) -> Discovery {
+    static STARTED: AtomicU64 = AtomicU64::new(1);
+    let started = STARTED.fetch_add(1, Ordering::Relaxed);
     let mut sources = Vec::new();
     if scan.wants("ios-usb:") {
         sources.push(("ios_usb", std::thread::spawn(|| ios_usb::discover().into())));
@@ -132,7 +137,11 @@ pub(crate) fn discover(scan: Scan) -> Discovery {
                     .filter(|p| p.available)
                     .filter_map(|p| Some((p.id.clone(), identities.get(&p.serial)?.clone())))
                     .collect();
-                Discovery { devices, hardware }
+                Discovery {
+                    devices,
+                    hardware,
+                    ..Discovery::default()
+                }
             }),
         ));
     }
@@ -145,6 +154,7 @@ pub(crate) fn discover(scan: Scan) -> Discovery {
             tracing::warn!("phone: {label} discovery thread panicked");
         }
     }
+    all.started = started;
     all
 }
 
