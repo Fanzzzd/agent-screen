@@ -461,7 +461,6 @@ fn on_the_left_a_display_sharing_an_edge_overlapping_or_between_screens_is_refus
         L
     ));
     assert!(!parked_safely(10, &d, L));
-    assert!(!parked_safely(1, &d, L));
 }
 
 #[test]

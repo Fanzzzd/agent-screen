@@ -61,15 +61,12 @@ impl Core {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
+                    if !display::can_verify_parking() {
                         return Parking::Asleep;
                     }
                     Self::probe_strays(&scope);
                     display::configure(move || {
-                        // With the user's displays asleep or the screen locked,
-                        // no spot can be verified out of their way and
-                        // reconfiguring displays can stall CoreDisplay (#286, #423).
-                        if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
+                        if !display::can_verify_parking() {
                             return Parking::Asleep;
                         }
                         let Some(_change) = geometry.begin_change() else {
