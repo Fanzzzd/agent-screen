@@ -90,13 +90,15 @@ impl Robust {
         self.client.tool("list_windows", args)
     }
 
+    /// The app's windows without its panels: with Caps Lock on, macOS shows
+    /// an indicator panel beside the text the app is editing.
     fn windows_of(&self, app: &str) -> Result<Vec<Window>> {
         Ok(self
             .list(false)?
             .windows()
             .context("list_windows gave no windows")?
             .into_iter()
-            .filter(|w| w.app == app)
+            .filter(|w| w.app == app && w.kind == "window")
             .collect())
     }
 
