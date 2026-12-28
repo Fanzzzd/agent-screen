@@ -61,15 +61,12 @@ impl Core {
             let outcome = cx
                 .background_executor()
                 .spawn(async move {
-                    if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
+                    if !display::can_verify_parking() {
                         return Parking::Asleep;
                     }
                     Self::probe_strays(&scope);
                     display::configure(move || {
-                        // With the user's displays asleep or the screen locked,
-                        // no spot can be verified out of their way and
-                        // reconfiguring displays can stall CoreDisplay (#286, #423).
-                        if !crate::mac::cg::users_awake() || crate::mac::cg::screen_locked() {
+                        if !display::can_verify_parking() {
                             return Parking::Asleep;
                         }
                         let Some(_change) = geometry.begin_change() else {
@@ -333,10 +330,16 @@ impl Core {
             .unwrap_or_default();
         let on_users =
             |frame: &crate::model::Rect| stationary.iter().any(|r| r.contains(frame.mid()));
+        let moved: Vec<_> = settled_rects
+            .iter()
+            .filter(|(id, now)| self.repark_state.has_moved(*id, now))
+            .copied()
+            .collect();
         let annotated: Vec<_> = seen
             .iter()
             .filter(|w| !windows::is_users(w.target.window_id))
             .filter(|w| !bounced.iter().any(|b| b.target == w.target))
+            .filter(|w| windows::before_change(|b| b.went_along(w, &moved)) != Some(true))
             .filter(|w| {
                 w.follows_display(
                     on_users(&w.frame),

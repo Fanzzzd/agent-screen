@@ -106,6 +106,23 @@ impl BeforeChange {
             .map(|s| carried(&s.at, &s.area, area))
     }
 
+    /// Whether `window` is where its display took it: macOS moves a display's
+    /// windows along itself. `moved` lists the displays that moved, where they
+    /// are now. One opened too late to be noted counts once it is on one of them.
+    pub fn went_along(&self, window: &Seen, moved: &[(DisplayId, Rect)]) -> bool {
+        let (target, frame) = (window.target, &window.frame);
+        let spot = self.spots.get(&target.window_id);
+        let noted = spot.is_some_and(|s| s.target == target);
+        moved.iter().any(|(display, area)| {
+            if noted {
+                self.frame_on(target, *display, area)
+                    .is_some_and(|there| same_frame(&there, frame))
+            } else {
+                window.owner.is_none_or(|owner| owner == *display) && area.contains(frame.mid())
+            }
+        })
+    }
+
     /// `target` is on a User Display on its own: it stays there, also when a
     /// move back is already planned.
     pub fn leave_with_user(&mut self, target: WindowTarget) {

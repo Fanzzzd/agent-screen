@@ -54,6 +54,13 @@ impl ReparkState {
         self.parked_rects.get(&id).copied()
     }
 
+    /// Whether display `id`, at `now`, moved since its windows last followed it.
+    pub fn has_moved(&self, id: DisplayId, now: &Rect) -> bool {
+        self.parked_rects
+            .get(&id)
+            .is_some_and(|old| origin_moved(old, now))
+    }
+
     pub fn has_pending_retries(&self, adopted: &[DisplayId]) -> bool {
         self.pending_shifts
             .values()
@@ -114,7 +121,7 @@ impl ReparkState {
         let active_moves: Vec<DisplayMove> = moved
             .iter()
             .copied()
-            .filter(|&(_, old, now)| (now.x - old.x).abs() > 0.5 || (now.y - old.y).abs() > 0.5)
+            .filter(|(_, old, now)| origin_moved(old, now))
             .collect();
 
         // Rebase any pending failed shifts whose display moved again.
@@ -251,6 +258,10 @@ impl ReparkState {
     }
 }
 
+fn origin_moved(old: &Rect, now: &Rect) -> bool {
+    (now.x - old.x).abs() > 0.5 || (now.y - old.y).abs() > 0.5
+}
+
 /// Whether two samples of a window's frame are the same frame, within the
 /// rounding AX and CoreGraphics differ by. A repark shift runs only while
 /// the window is still at the frame its pass sampled (`L1`, #413).
@@ -269,11 +280,7 @@ pub(super) fn window_shifts_with_owner(
     let active_moves: Vec<(DisplayId, Rect, Rect)> = moved
         .iter()
         .copied()
-        .filter(|&(_, old, new)| {
-            new.width > 0.0
-                && new.height > 0.0
-                && ((new.x - old.x).abs() > 0.5 || (new.y - old.y).abs() > 0.5)
-        })
+        .filter(|&(_, old, new)| new.width > 0.0 && new.height > 0.0 && origin_moved(&old, &new))
         .collect();
     if active_moves.is_empty() {
         return Vec::new();

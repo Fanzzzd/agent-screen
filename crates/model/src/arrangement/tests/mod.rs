@@ -84,7 +84,8 @@ fn applied(screens: &[Screen], side: Side) -> Vec<Screen> {
 /// (#363).
 const MAIN: (f64, f64) = (1728., 1117.);
 
-const CLOSET: Rect = Rect::new(0., 0., MAIN.0, MAIN.1);
+/// The closet as the main display, which no list of screens holds.
+const CLOSET: (u32, Rect) = (1759, Rect::new(0., 0., MAIN.0, MAIN.1));
 
 fn at(id: u32, x: f64, y: f64, w: f64, h: f64) -> Screen {
     Screen {
