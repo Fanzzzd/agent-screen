@@ -1,7 +1,7 @@
 use super::super::args::decode;
 use super::super::elements::{WindowState, act_on_element, get_window_state};
 use super::{ScriptStep, args, call, first_text, methods, scripted, session, shot, wait_output};
-use crate::control::Control;
+use crate::control::{Control, Object};
 use crate::protocol::{ControlMethod, DisplayOnlyRequest};
 use crate::tools::Output;
 use agent_screen_model::tree::{Scope, TreeSnapshot, TruncationReasons};
@@ -627,5 +627,77 @@ async fn real_input_right_click_forwards_display_screenshot_news() {
     assert_eq!(
         methods,
         ["elementAction", "windowState", "listWindows", "screenshot"]
+    );
+}
+
+fn known_steps() -> Object {
+    args(json!({
+        "display_id": 7, "action": "left_click", "coordinate": [10, 20],
+        "then": [
+            { "action": "type", "text": "Ada" },
+            { "action": "scroll", "coordinate": [30, 40], "scroll_amount": 5 },
+        ],
+    }))
+}
+
+#[tokio::test]
+async fn known_steps_run_in_one_call_with_one_picture_and_keep_their_notes() {
+    let (control, calls) = scripted(vec![
+        ("click", Ok(json!({ "note": "A pop-up opened." }))),
+        ("settle", Ok(json!({}))),
+        ("type", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        ("scroll", Ok(json!({}))),
+        ("screenshot", Ok(shot())),
+    ]);
+    let Output::Content(content) = call("computer", &known_steps(), &control).await.unwrap() else {
+        panic!("computer answers with content");
+    };
+    assert_eq!(
+        methods(&calls),
+        ["click", "settle", "type", "settle", "scroll", "screenshot"]
+    );
+    let notes = content[0]["text"].as_str().unwrap();
+    assert!(
+        notes.starts_with("Action 1 (left_click): ") && notes.contains("A pop-up opened."),
+        "{notes}"
+    );
+    assert_eq!(content.iter().filter(|c| c["type"] == "image").count(), 1);
+}
+
+#[tokio::test]
+async fn known_steps_may_wait_and_still_end_with_a_picture() {
+    let (control, calls) = scripted(vec![
+        ("click", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        ("screenshot", Ok(shot())),
+    ]);
+    let steps = args(json!({
+        "display_id": 7, "action": "left_click", "coordinate": [10, 20],
+        "then": [{ "action": "wait", "duration": 0.01 }],
+    }));
+    let Output::Content(content) = call("computer", &steps, &control).await.unwrap() else {
+        panic!("computer answers with content");
+    };
+    assert_eq!(methods(&calls), ["click", "settle", "screenshot"]);
+    assert_eq!(content.last().unwrap()["type"], "image");
+}
+
+#[tokio::test]
+async fn known_steps_stop_at_the_first_that_fails_and_say_what_ran() {
+    let (control, calls) = scripted(vec![
+        ("click", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        ("type", Err("takeover|the user has the display")),
+    ]);
+    let Err(error) = call("computer", &known_steps(), &control).await else {
+        panic!("the second action fails");
+    };
+    assert_eq!(methods(&calls), ["click", "settle", "type"]);
+    assert_eq!(error.code, "takeover");
+    assert!(
+        error.message.starts_with("Actions 1 to 1 of this call ran"),
+        "{}",
+        error.message
     );
 }

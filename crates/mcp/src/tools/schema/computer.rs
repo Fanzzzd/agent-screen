@@ -42,6 +42,46 @@ pub(crate) enum ScrollDirectionParam {
     Right,
 }
 
+/// An action of `then`; its fields mean what they mean for the first one.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NextAction {
+    pub(crate) action: ComputerActionParam,
+    pub(crate) coordinate: Option<Coordinate>,
+    pub(crate) start_coordinate: Option<Coordinate>,
+    pub(crate) text: Option<String>,
+    pub(crate) scroll_direction: Option<ScrollDirectionParam>,
+    #[serde(default, deserialize_with = "opt_whole_i64")]
+    pub(crate) scroll_amount: Option<i64>,
+    pub(crate) duration: Option<f64>,
+}
+
+impl NextAction {
+    pub(crate) fn on(self, display_id: DisplayIdParam, screenshot: Option<bool>) -> ComputerParams {
+        ComputerParams {
+            display_id,
+            action: self.action,
+            coordinate: self.coordinate,
+            start_coordinate: self.start_coordinate,
+            region: None,
+            text: self.text,
+            scroll_direction: self.scroll_direction,
+            scroll_amount: self.scroll_amount,
+            then: None,
+            duration: self.duration,
+            screenshot,
+            real_input: None,
+            via_input_method: None,
+            input_source: None,
+            expect_seconds: None,
+            turn: None,
+            purpose: None,
+            in_seconds: None,
+            at_step_end: None,
+        }
+    }
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct ComputerParams {
     pub(crate) display_id: DisplayIdParam,
@@ -53,9 +93,12 @@ pub(crate) struct ComputerParams {
     pub(crate) text: Option<String>,
     /// up, down, left or right. Default down.
     pub(crate) scroll_direction: Option<ScrollDirectionParam>,
-    /// Scroll wheel clicks. Default 3.
+    /// Scroll wheel clicks, each about 10 points in a Mac app and 40 in a web page. Default 3.
     #[serde(default, deserialize_with = "opt_whole_i64")]
     pub(crate) scroll_amount: Option<i64>,
+    /// More actions to run after this one, in order, in the same call: use it whenever you already know the next steps, such as filling in a form. Leave waits out: each action waits for the app to take the one before, and the screenshot at the end waits for the result to show. It stops at the first that fails.
+    #[schemars(length(max = 20))]
+    pub(crate) then: Option<Vec<NextAction>>,
     /// Seconds: for wait, at most 30; for hold_key, at most 10.
     pub(crate) duration: Option<f64>,
     /// false returns only the action's text, without the screenshot, for steps you don't need to see, such as a run of key presses. Default true.
@@ -83,6 +126,7 @@ pub(super) fn tools() -> Vec<Value> {
             "See and operate your Agent Display. Coordinates are screenshot pixels from the display's top-left corner.",
             "Each action returns a fresh screenshot, unless screenshot is false; wait and cursor_position return text only,",
             "and zoom returns a region at up to twice the detail, to read small text (aim with the full screenshot).",
+            "When you know the next steps already, send them together in then: one call, one screenshot at the end.",
             "For a result that takes time, such as a page load, a report or a sent message, call wait_for_change instead of wait:",
             "it returns as soon as the window's tree changes, with what changed. On a phone, or where wait_for_change is refused, use wait.",
             "type sends about 200 characters a second: for long text in a field, use act_on_element insert_text.",

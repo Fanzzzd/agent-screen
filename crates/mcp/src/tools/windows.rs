@@ -1,14 +1,15 @@
 use super::args::{parse_expect_seconds, parse_user_instruction};
 use super::queue::add_app_note;
 use super::schema::apps::{LaunchAppParams, SetDispositionParams};
+use super::schema::displays::CreateDisplayParams;
 use super::schema::windows::{
     ListWindowsParams, PlaceWindowParams, WindowAccessActionParam, WindowAccessParams,
 };
-use super::{Answer, Output};
+use super::{Answer, Output, reply_image};
 use crate::control::{Control, ControlError, Object};
 use crate::protocol::{
-    ControlMethod, LaunchAppRequest, ListWindowsRequest, PlaceWindowRequest, SetDispositionRequest,
-    WindowAccessRequest,
+    ControlMethod, FollowUpRequest, LaunchAppRequest, ListWindowsRequest, PlaceWindowRequest,
+    SetDispositionRequest, WindowAccessRequest,
 };
 use crate::session::Session;
 use serde_json::{Value, json};
@@ -82,11 +83,20 @@ pub(super) async fn launch_app(
     control: &Control,
     cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
-    let display = p.display_id.0;
     let app = p.app.filter(|s| !s.is_empty());
+    if app.is_none() && p.display_id.is_none() {
+        return Err(ControlError::invalid("app is required"));
+    }
+    let (display, made) = match p.display_id {
+        Some(id) => (id.0, None),
+        None => {
+            let made = own_display(session, control, cancel).await?;
+            (made.0, Some(made.1))
+        }
+    };
     // A phone opens a URL in its default app, so app is optional there.
-    let phone_url = u32::try_from(display).is_ok_and(agent_screen_model::phone::is_phone_handle)
-        && p.open.as_deref().is_some_and(|s| !s.is_empty());
+    let phone = u32::try_from(display).is_ok_and(agent_screen_model::phone::is_phone_handle);
+    let phone_url = phone && p.open.as_deref().is_some_and(|s| !s.is_empty());
     if app.is_none() && !phone_url {
         return Err(ControlError::invalid("app is required"));
     }
@@ -108,7 +118,49 @@ pub(super) async fn launch_app(
     }
     let mut out = launch_output(&Value::Object(reply.clone()));
     add_app_note(&mut out, &reply, session, control);
-    Ok(Output::Object(out))
+    if let Some(made) = made {
+        out["display"] = made;
+    }
+    let shown = !phone && reply.get("window").is_some_and(Value::is_object);
+    // The launch worked, so a picture that fails is only left out.
+    let picture = if shown {
+        let request = FollowUpRequest {
+            display_id: display,
+            settle: true,
+            news: false,
+        };
+        control
+            .call_cancellable(ControlMethod::Screenshot, &request, cancel)
+            .await
+            .ok()
+            .as_ref()
+            .and_then(reply_image)
+    } else {
+        None
+    };
+    Ok(match picture {
+        Some(image) => Output::ObjectWithImage(out, image),
+        None => Output::Object(out),
+    })
+}
+
+/// The session's display, made now if it has none, and what `create_display`
+/// says of it.
+async fn own_display(
+    session: &Session,
+    control: &Control,
+    cancel: &CancellationToken,
+) -> Result<(i64, Value), ControlError> {
+    let made =
+        super::displays::create_display(CreateDisplayParams::default(), session, control, cancel)
+            .await?;
+    let Output::Object(made) = made else {
+        return Err(ControlError::invalid("create_display gave no display"));
+    };
+    let id = made["display_id"]
+        .as_i64()
+        .ok_or_else(|| ControlError::invalid("create_display gave no display_id"))?;
+    Ok((id, made))
 }
 
 pub(super) async fn set_disposition(

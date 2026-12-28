@@ -190,7 +190,7 @@ impl Feedback<'_> {
             }
             (Self::Element { .. }, false) => "Done.".to_owned(),
             (Self::Element { .. }, true) => format!("Screenshot of display {display}."),
-            (_, false) => format!("Done on display {display}, without a screenshot."),
+            (_, false) => done_without_picture(display),
             (_, true) => {
                 let width = shot.get("width").unwrap_or(&Value::Null);
                 let height = shot.get("height").unwrap_or(&Value::Null);
@@ -221,6 +221,10 @@ impl Feedback<'_> {
         }
         add_note(header, reply.get("note"));
     }
+}
+
+pub(super) fn done_without_picture(display: i64) -> String {
+    format!("Done on display {display}, without a screenshot.")
 }
 
 fn add_note(header: &mut String, note: Option<&Value>) {

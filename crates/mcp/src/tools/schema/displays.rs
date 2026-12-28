@@ -7,7 +7,7 @@ use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Default, Deserialize, JsonSchema)]
 pub(crate) struct CreateDisplayParams {
     /// Short task title shown to the user, e.g. "Book flights". Give each of the session's displays its own.
     pub(crate) title: Option<String>,
@@ -77,6 +77,7 @@ pub(super) fn tools() -> Vec<Value> {
                 "Every tool takes the returned display_id, valid until end_display or until this session ends.",
                 "The result includes preview_url, a local read-only link to watch the display: give preview_url to the user.",
                 "width and height are in points; scale is screenshot pixels per point. Every other tool uses screenshot pixels.",
+                "To open an app at the default size, skip this call: launch_app without display_id makes the display and returns a screenshot.",
                 "Put windows on it with launch_app or place_window, then operate it with computer.",
                 "When a result takes time, call wait_for_change instead of a fixed wait.",
                 "When one of these tools fails with an internal error, call report_issue, even when another way then works.",

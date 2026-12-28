@@ -13,12 +13,99 @@ use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub(super) async fn computer(
-    p: ComputerParams,
+    mut p: ComputerParams,
     purpose: Option<String>,
     control: &Control,
     cancel: &CancellationToken,
 ) -> Result<Answer, ControlError> {
-    Request::parse(p, purpose, control, cancel)?.run().await
+    use ComputerActionParam as A;
+    let then = p.then.take().unwrap_or_default();
+    if then.is_empty() {
+        return Request::parse(p, purpose, control, cancel)?.run().await;
+    }
+    if then.len() > MOST_NEXT_ACTIONS {
+        return Err(ControlError::invalid(format!(
+            "then takes at most {MOST_NEXT_ACTIONS} actions"
+        )));
+    }
+    let looks = |a: A| matches!(a, A::Screenshot | A::Zoom | A::CursorPosition);
+    if looks(p.action) || then.iter().any(|next| looks(next.action)) {
+        return Err(ControlError::invalid(
+            "then takes input and wait; the call already ends with a screenshot",
+        ));
+    }
+    let (display, screenshot) = (p.display_id, p.screenshot);
+    p.screenshot = Some(false);
+    // A wait returns no picture of its own.
+    let look_after_wait =
+        screenshot != Some(false) && then.last().is_some_and(|next| next.action == A::Wait);
+    let last = then.len();
+    let mut steps = vec![p];
+    steps.extend(then.into_iter().enumerate().map(|(i, next)| {
+        let shown = if i + 1 == last {
+            screenshot
+        } else {
+            Some(false)
+        };
+        next.on(display, shown)
+    }));
+    let mut told = Vec::new();
+    for (done, step) in steps.into_iter().enumerate() {
+        let action = step.action;
+        let ran = match Request::parse(step, purpose.clone(), control, cancel) {
+            Ok(request) => request.run().await,
+            Err(error) => Err(error),
+        };
+        let (output, pending) = ran.map_err(|mut error| {
+            if done > 0 {
+                error.message = format!(
+                    "Actions 1 to {done} of this call ran; don't repeat them. Action {} ({}) didn't: {}",
+                    done + 1,
+                    action.as_ref(),
+                    error.message
+                );
+            }
+            error
+        })?;
+        if done == last {
+            let (output, pending) = if look_after_wait {
+                Feedback::Screenshot
+                    .read(control, display.0, cancel)
+                    .await?
+            } else {
+                (output, pending)
+            };
+            return Ok((with_notes(told, output), pending));
+        }
+        if action == A::Wait {
+            continue;
+        }
+        // What an action says beyond that it ran, such as a pop-up it opened.
+        let plain = super::feedback::done_without_picture(display.0);
+        if let Output::Content(content) = output {
+            told.extend(
+                content
+                    .iter()
+                    .filter_map(|part| part["text"].as_str())
+                    .filter(|said| *said != plain)
+                    .map(|said| format!("Action {} ({}): {said}", done + 1, action.as_ref())),
+            );
+        }
+    }
+    unreachable!("the last action returns")
+}
+
+/// The most actions one call runs after its first.
+const MOST_NEXT_ACTIONS: usize = 20;
+
+fn with_notes(told: Vec<String>, output: Output) -> Output {
+    match output {
+        Output::Content(mut content) if !told.is_empty() => {
+            content.insert(0, text(told.join("\n")));
+            Output::Content(content)
+        }
+        output => output,
+    }
 }
 
 struct Request<'a> {

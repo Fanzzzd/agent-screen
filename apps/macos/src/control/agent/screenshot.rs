@@ -1,7 +1,7 @@
 //! Display captures, screenshot coordinates, and recording commands.
 
 use super::Args;
-use super::displays::changes::settle_display;
+use super::displays::changes::{SettleFor, settle_display};
 use super::displays::lifetime::{acting_display, display};
 use super::input::popups::{add_popup_note, remember_shot};
 use super::user_display::{display_binding, display_size, live_user_display_guard};
@@ -130,13 +130,21 @@ pub(super) async fn settle_screenshot(
     let size = core
         .read_with(cx, |c, _| c.displays.get(id).map(|d| (d.width, d.height)))
         .unwrap_or(DEFAULT_SIZE);
-    settle_display(core, id, size, cx).await;
+    // Only computer's screenshot: false asks for the news here. Anyone else
+    // reads the tree next.
+    let news = super::wire::screenshot_params(p).news;
+    let purpose = if news {
+        SettleFor::NextInput
+    } else {
+        SettleFor::Result
+    };
+    settle_display(core, id, size, purpose, cx).await;
     acting_display(core, p, cx)?;
     // computer's screenshot: false still hears of windows that
     // strayed or were given away, as a screenshot would. Only when
     // asked: the news is told once, and other callers read it later.
     let mut result = json!({});
-    if super::wire::screenshot_params(p).news {
+    if news {
         add_strayed(core, id, &mut result, cx);
         add_popup_note(id, &mut result);
     }
@@ -181,7 +189,7 @@ pub(super) async fn screenshot(
     let opts = super::wire::screenshot_params(p);
     let format = opts.format;
     if opts.settle {
-        settle_display(core, id, size, cx).await;
+        settle_display(core, id, size, SettleFor::Result, cx).await;
         acting_display(core, p, cx)?;
     }
     if binding.kind == crate::model::DisplayKind::User {

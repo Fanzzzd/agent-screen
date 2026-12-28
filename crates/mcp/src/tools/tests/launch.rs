@@ -215,3 +215,47 @@ async fn launch_app_tool_round_trip_preserves_wire_fields_and_typed_outcome() {
     assert_eq!(out["wasRunning"], false);
     assert!(out["window"].is_null());
 }
+
+#[tokio::test]
+async fn launch_app_without_a_display_makes_one_and_shows_the_window() {
+    let (control, called) = scripted(vec![
+        (
+            "createDisplay",
+            Ok(
+                json!({ "displayId": 7, "width": 1280, "height": 800, "scale": 1, "reused": false }),
+            ),
+        ),
+        (
+            "launchApp",
+            Ok(json!({ "window": { "windowId": 5 }, "wasRunning": false, "outcome": "launched" })),
+        ),
+        (
+            "screenshot",
+            Ok(json!({ "data": "AAAA", "mimeType": "image/jpeg" })),
+        ),
+    ]);
+    let session = Session {
+        key: "k".into(),
+        client: "test".into(),
+        folder: "proj".into(),
+    };
+    let result = run(
+        "launch_app",
+        &args(json!({ "app": "Notes" })),
+        &session,
+        &control,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let Output::ObjectWithImage(out, image) = result else {
+        panic!("a launch that shows a window returns its picture");
+    };
+    assert_eq!(
+        methods(&called),
+        ["createDisplay", "launchApp", "screenshot"]
+    );
+    assert_eq!(out["display"]["display_id"], 7);
+    assert_eq!(out["window"]["windowId"], 5);
+    assert_eq!(image["data"], "AAAA");
+}
