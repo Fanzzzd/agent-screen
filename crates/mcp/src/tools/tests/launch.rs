@@ -323,9 +323,11 @@ async fn a_launch_on_a_display_the_user_closed_does_not_say_to_try_it_again() {
         ),
         ("launchApp", Err("ended|the user closed display 7")),
     ]);
+    let trees = control.tree_epoch();
     let Err(error) = call("launch_app", &args(json!({ "app": "Notes" })), &control).await else {
         panic!("the display ended");
     };
     assert_eq!(error.code, "ended");
+    assert!(control.tree_epoch() > trees, "its trees are dropped");
     assert!(!error.message.contains("try again"), "{}", error.message);
 }

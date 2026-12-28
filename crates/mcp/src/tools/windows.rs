@@ -114,6 +114,7 @@ pub(super) async fn launch_app(
         )
         .await
         .map_err(|mut error| {
+            forget_trees(control, display, &error);
             // An ended or taken-over display says itself what to do next.
             if made.is_some() && !matches!(error.code.as_str(), "ended" | "takeover") {
                 write!(
