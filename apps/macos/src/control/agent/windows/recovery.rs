@@ -141,6 +141,15 @@ pub(in crate::control::agent) async fn recover_onto(
                 );
                 consent.push(i);
             }
+            Err(e)
+                if core.read_with(cx, |c, _| {
+                    c.displays
+                        .get(id)
+                        .is_some_and(|d| d.records.contains_key(&target.window_id))
+                }) =>
+            {
+                return Err(e);
+            }
             Err(e) => {
                 tracing::info!(
                     "display {id}: window {} didn't come onto the display: {e:?}",
