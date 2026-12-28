@@ -484,6 +484,11 @@ fn finish(look: Look, wears: bool, _mtm: MainThreadMarker) -> bool {
         LABELS.with(|l| l.borrow_mut().note(display, &picture));
         return true;
     }
+    // macOS keeps a picture set while no display of the user's is online as
+    // its default: their desktop shows it too once the lid opens.
+    if crate::mac::display::users_online() != Some(true) {
+        return false;
+    }
     // macOS remembers a display's picture by its serial, and serials come
     // back: `Look::wears` saves setting it again, which costs up to seconds.
     let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&picture));

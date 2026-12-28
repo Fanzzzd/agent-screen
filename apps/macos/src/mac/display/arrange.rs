@@ -392,13 +392,14 @@ pub(super) fn screens(
         return screens;
     }
     let main = cg::main_display();
-    arrangement::with_stand_in(&screens, users_online(), (main, cg::display_bounds(main)))
+    let users_online = users_online() != Some(false);
+    arrangement::with_stand_in(&screens, users_online, (main, cg::display_bounds(main)))
 }
 
-/// Whether a display of the user's is online, awake or asleep. A list that
-/// can't be read may hold one.
-fn users_online() -> bool {
-    cg::try_online().is_none_or(|all| {
+/// Whether a display of the user's is online, awake or asleep. None when the
+/// list can't be read.
+pub(crate) fn users_online() -> Option<bool> {
+    cg::try_online().map(|all| {
         all.into_iter()
             .any(|d| !cg::is_closet(d) && !cg::is_agent_screen(d))
     })
@@ -409,7 +410,7 @@ fn users_online() -> bool {
 /// displays can stall `CoreDisplay` (#286, #423). With none online, the main
 /// display is there to check against (`screens`).
 pub(crate) fn can_verify_parking() -> bool {
-    (cg::users_awake() || !users_online()) && !cg::screen_locked()
+    (cg::users_awake() || users_online() == Some(false)) && !cg::screen_locked()
 }
 
 /// `screens` with every display in its own role.

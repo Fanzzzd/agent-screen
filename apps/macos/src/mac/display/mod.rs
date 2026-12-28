@@ -22,6 +22,7 @@ pub(crate) use arrange::{
     ArrangeError, add_filler, arrange, arrangement_connected, can_verify_parking, drop_fillers,
     filler_ids, fillers, is_ours, is_tucked, old_side, origins, release_fillers,
     release_fillers_twinning_ours, set_in_use, set_side, set_strays, side, switch_side, tuck_away,
+    users_online,
 };
 use arrange::{FILLERS, MAX_FILLERS, screens, tuck_away_restoring, tucked, twins_ours};
 use holder::{Held, Mode, Resumed, Spec};

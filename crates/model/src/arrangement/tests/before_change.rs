@@ -63,9 +63,29 @@ fn a_window_that_hung_over_the_edge_goes_back_as_it_was() {
 fn only_a_window_macos_left_behind_still_has_to_follow_its_display() {
     let nudged = PARKED.offset(-416., -100.);
     let before = before(&[(window(1), PLACED)]);
-    let went_along = |frame| before.went_along(window(1), &frame, &[(OURS, nudged)]);
-    assert!(went_along(PLACED.offset(-416., -100.)));
-    assert!(!went_along(PLACED));
+    let at = |target, frame| Seen {
+        target,
+        frame,
+        ..seen(Some(OURS))
+    };
+    let went_along = |frame, area| before.went_along(&at(window(1), frame), &[(OURS, area)]);
+    assert!(went_along(PLACED.offset(-416., -100.), nudged));
+    assert!(!went_along(PLACED, nudged));
+    // The display went there and back within one change.
+    let mut state = ReparkState::default();
+    state.note_adopted(OURS, nudged);
+    assert!(state.has_moved(OURS, &PARKED) && went_along(PLACED, PARKED));
+    // Opened too late to be noted.
+    for owner in [None, Some(OURS)] {
+        let late = |frame| Seen {
+            owner,
+            ..at(window(2), frame)
+        };
+        assert!(before.went_along(&late(PLACED), &[(OURS, PARKED)]));
+        assert!(!before.went_along(&late(CLAMPED), &[(OURS, PARKED)]));
+    }
+    // On a neighbor that stayed, it may still have to follow its own display.
+    assert!(!state.has_moved(OURS, &nudged));
 }
 
 #[test]
