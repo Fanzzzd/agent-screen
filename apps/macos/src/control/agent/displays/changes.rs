@@ -235,7 +235,12 @@ fn keep_counting(id: DisplayId, cx: &mut AsyncApp) {
 /// at most 1.5 s.
 /// While agents act, the display streams at 30 fps at thumbnail size, and
 /// ScreenCaptureKit only delivers a frame when something changed.
-async fn wait_until_still(id: DisplayId, size: (f64, f64), purpose: SettleFor, cx: &mut AsyncApp) {
+pub(in crate::control::agent) async fn wait_until_still(
+    id: DisplayId,
+    size: (f64, f64),
+    purpose: SettleFor,
+    cx: &mut AsyncApp,
+) {
     if !crate::control::ui_bridge::stream_available() {
         cx.background_executor()
             .timer(Duration::from_millis(350))

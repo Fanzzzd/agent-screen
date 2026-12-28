@@ -109,7 +109,8 @@ pub struct ZoomScreenshotRequest {
     pub region: [f64; 4],
 }
 
-/// Request for follow-up `screenshot` or `settle` after a `computer` step.
+/// Request for a `screenshot` or `settle` that waits for the display first:
+/// with `news` after an action, without it after a launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowUpRequest {

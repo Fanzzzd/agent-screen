@@ -1,7 +1,7 @@
 //! Display captures, screenshot coordinates, and recording commands.
 
 use super::Args;
-use super::displays::changes::{SettleFor, settle_display};
+use super::displays::changes::{SettleFor, settle_display, wait_until_still};
 use super::displays::lifetime::{acting_display, display};
 use super::input::popups::{add_popup_note, remember_shot};
 use super::user_display::{display_binding, display_size, live_user_display_guard};
@@ -189,7 +189,14 @@ pub(super) async fn screenshot(
     let opts = super::wire::screenshot_params(p);
     let format = opts.format;
     if opts.settle {
-        settle_display(core, id, size, SettleFor::Result, cx).await;
+        // Only a follow-up to an action asks for the news. After a launch,
+        // which places its own windows, settling as after an action would
+        // claim the next launch's window before that launch does.
+        if opts.news {
+            settle_display(core, id, size, SettleFor::Result, cx).await;
+        } else {
+            wait_until_still(id, size, SettleFor::Result, cx).await;
+        }
         acting_display(core, p, cx)?;
     }
     if binding.kind == crate::model::DisplayKind::User {
