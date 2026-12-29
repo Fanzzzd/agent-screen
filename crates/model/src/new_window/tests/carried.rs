@@ -69,3 +69,18 @@ fn a_carried_window_keeps_its_own_actions_deadline() {
     let late = LateScan::new(at(3300), [5, 7]).following(&first);
     assert!(!late.may_adopt(7));
 }
+
+#[test]
+fn a_window_whose_move_a_newer_action_stops_is_carried() {
+    let acted = crate::test_instant();
+    let at = |ms| acted + Duration::from_millis(ms);
+    let mut first = LateScan::new(acted, [5]);
+    first.observe(at(100), [5, 7, 9]);
+    first.start_moving([7, 9]);
+    assert!(!first.may_adopt(9), "another look of the same action");
+    first.stop_moving(7);
+    // The first action's look came late, and its moves later still.
+    let second = LateScan::new(at(4000), [5, 7, 9]).following(&first);
+    assert!(second.may_adopt(9) && !second.may_adopt(7));
+    assert_eq!(second.since(9), acted);
+}

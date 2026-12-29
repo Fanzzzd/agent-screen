@@ -184,8 +184,11 @@ pub(in crate::control::agent) async fn adopt_opened(
             c.left_alone.extend(left.iter().map(|w| (id, w.window_id)));
         });
     }
-    scan.lock()
-        .decide(left.iter().chain(&opened).map(|w| w.window_id));
+    {
+        let mut scan = scan.lock();
+        scan.decide(left.iter().map(|w| w.window_id));
+        scan.start_moving(opened.iter().map(|w| w.window_id));
+    }
     for target in opened {
         // A later action started while this one's windows moved: its own
         // looks decide the rest.
@@ -201,13 +204,17 @@ pub(in crate::control::agent) async fn adopt_opened(
         }
         let since = scan.lock().since(target.window_id);
         if !new_window::adopts(since, look, &presses) {
+            scan.lock().stop_moving(target.window_id);
             core.update(cx, |c, _| c.left_alone.push((id, target.window_id)));
             continue;
         }
         // Only this window: if it closed, nothing of its app takes its
         // place, as an older document of the user's. The action is checked
         // again before the claim and each move.
-        if let Err(e) = settle_exact(core, target, id, acted, cx).await {
+        let window = target.window_id;
+        let moved = settle_exact(core, target, id, acted, cx).await;
+        scan.lock().stop_moving(window);
+        if let Err(e) = moved {
             tracing::info!(
                 "could not bring an opened window to display {id}: {}",
                 e.message

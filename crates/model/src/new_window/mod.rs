@@ -451,6 +451,7 @@ pub struct LateScan {
     before: FxHashSet<u32>,
     seen: FxHashSet<u32>,
     decided: FxHashSet<u32>,
+    moving: FxHashSet<u32>,
     last_look: bool,
 }
 
@@ -463,6 +464,7 @@ impl LateScan {
             before: before.into_iter().collect(),
             seen: FxHashSet::default(),
             decided: FxHashSet::default(),
+            moving: FxHashSet::default(),
             last_look: false,
         }
     }
@@ -472,12 +474,16 @@ impl LateScan {
     /// to adopt, though it was there as this action started. A batch's next
     /// action can start that soon. Each window counts from its own action
     /// (`since`) and keeps that action's deadline. It is carried up to when
-    /// that action's last look would have come, which this one replaces.
+    /// that action's last look would have come, which this one replaces. One
+    /// `last` was still moving is carried whenever this action starts, since
+    /// that stops the move.
     #[must_use]
     pub fn following(mut self, last: &Self) -> Self {
-        for id in last.undecided(self.before.iter().copied()) {
+        let moving = last.moving.iter().copied();
+        let open = last.undecided(self.before.iter().copied());
+        for id in open.into_iter().chain(moving) {
             let since = last.since(id);
-            if self.acted <= since + ACTION_WINDOW + LAST_LOOK_AFTER {
+            if last.moving.contains(&id) || self.acted <= since + ACTION_WINDOW + LAST_LOOK_AFTER {
                 self.before.remove(&id);
                 self.carried.insert(id, since);
                 if last.seen.contains(&id) {
@@ -562,6 +568,17 @@ impl LateScan {
     /// them by.
     pub fn decide(&mut self, ids: impl IntoIterator<Item = u32>) {
         self.decided.extend(ids);
+    }
+
+    /// A look decided to move these windows to the display, one by one.
+    pub fn start_moving(&mut self, ids: impl IntoIterator<Item = u32> + Clone) {
+        self.decide(ids.clone());
+        self.moving.extend(ids);
+    }
+
+    /// The move of window `id` is over, whether it came or not.
+    pub fn stop_moving(&mut self, id: u32) {
+        self.moving.remove(&id);
     }
 
     /// Whether this scan's action is still the display's latest, which
