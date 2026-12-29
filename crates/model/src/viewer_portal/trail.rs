@@ -166,15 +166,16 @@ impl PointerTrail {
         travel
     }
 
-    /// An event an app posted: it starts where the last one was delivered. A
-    /// device with counts reports them on every move, so a packet without them
-    /// isn't its own. For any other device the nearer place decides.
+    /// An event an app posted: it starts where the last one was delivered,
+    /// nearer than to any place the hardware pointer was. A device with counts
+    /// reports them on every move, so a packet without them isn't its own.
     fn posted(&self, delivered: Point, from: Point, raw: Point) -> bool {
+        let nearer = |at| dist_sq(from, delivered) < dist_sq(from, at);
         self.corrections.is_empty()
             && (raw != self.here || raw != from)
-            && !self.starts_stale(from)
             && close_pt(from, delivered, 0.5)
-            && (self.counted || dist_sq(from, delivered) < dist_sq(from, self.here))
+            && self.uncorrected.is_none_or(nearer)
+            && (self.counted || nearer(self.here))
     }
 
     fn places(&self) -> usize {

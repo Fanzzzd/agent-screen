@@ -360,15 +360,28 @@ fn a_stationary_repost_can_rebase_quartz_but_not_device_motion() {
 /// carry no device counts, and Quartz rounds their deltas.
 #[test]
 fn a_posted_drag_keeps_its_travel_through_reversals() {
-    for scale in [0.8, 1.2167, 2., 3.] {
+    let presses = [
+        (false, [(1.625, 0.); 2]),
+        (true, [(-4.125, 0.), (-4.25, 0.)]),
+    ];
+    for (scale, (corrected, first)) in [0.8, 1.2167, 2., 3.]
+        .into_iter()
+        .flat_map(|scale| presses.map(|press| (scale, press)))
+    {
         let (width, height) = (AGENT_BOUNDS.width / scale, AGENT_BOUNDS.height / scale);
         let picture = Rect::new(0., 0., width, height);
         let geometry = PortalGeometry::new(7, 42, picture, AGENT_BOUNDS, 24., true);
         let start = picture.mid();
         let (mut portal, from) = visit(geometry, start, 0);
-        portal.send(device(Move, (from.0 + 4., from.1), (4., 0.), 10));
-        portal.send(down(0, portal.target().unwrap(), 20));
-        let mut point = (start.0 + 4., start.1);
+        portal.send(device(Move, (from.0 + 10., from.1), (10., 0.), 10));
+        if corrected {
+            portal.corrected(down(0, (from.0 + 10., from.1), 20), 21);
+        } else {
+            portal.send(down(0, portal.target().unwrap(), 20));
+        }
+        // A correction lands on a whole point, up to half a point from the target.
+        let rounding = if corrected { 0.5 } else { 0.01 };
+        let mut point = (start.0 + 10., start.1);
         let mut dragging = false;
         let eased = |(dx, dy): Point, count: u32| {
             let part = move |i: u32| {
@@ -380,7 +393,7 @@ fn a_posted_drag_keeps_its_travel_through_reversals() {
                 (dx * part, dy * part)
             })
         };
-        let steps = [(1.625, 0.); 2]
+        let steps = first
             .into_iter()
             .chain(eased((28., 6.), 6))
             .chain([(4., 0.), (-0.25, 0.)])
@@ -392,15 +405,15 @@ fn a_posted_drag_keeps_its_travel_through_reversals() {
                 ..ev(Drag(0), (at.0 + step.0, at.1 + step.1), STILL, time)
             });
             point = (point.0 + step.0, point.1 + step.1);
-            dragging |= (point.0 - start.0 - 4.).hypot(point.1 - start.1) >= 3.;
+            dragging |= (point.0 - start.0 - 10.).hypot(point.1 - start.1) >= 3.;
             assert_eq!(matches!(routed, Hold { .. }), !dragging);
             if !dragging {
                 continue;
             }
             let got = portal.surrogate().unwrap();
             assert!(
-                (got.0 - point.0).hypot(got.1 - point.1) < 0.01,
-                "scale {scale}, {time} ms: {got:?} expected {point:?}"
+                (got.0 - point.0).hypot(got.1 - point.1) < rounding,
+                "scale {scale}, corrected {corrected}, {time} ms: {got:?} expected {point:?}"
             );
         }
     }
