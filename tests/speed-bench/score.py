@@ -47,6 +47,8 @@ def did_it(row, before):
     seen = {}
     for event in row["events"]:
         seen.setdefault(event["e"], []).append(event["v"])
+    if any(name.startswith("count") and name not in want for name in seen):
+        return False  # another button than the one asked for
     after = seen.get("text", [before])[-1]
     if "miss" in seen or all(
         before[:i] + typed + before[i:] != after for i in range(len(before) + 1)

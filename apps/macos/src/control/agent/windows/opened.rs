@@ -108,7 +108,10 @@ pub(in crate::control::agent) async fn adopt_opened(
     let Some(scan) = BEFORE.with(|b| b.borrow().get(&id).map(|a| a.scan.clone())) else {
         return;
     };
-    let acted = scan.lock().acted();
+    let (acted, since) = {
+        let scan = scan.lock();
+        (scan.acted(), scan.since())
+    };
     if acted.elapsed() >= Duration::from_secs(10) {
         return;
     }
@@ -169,7 +172,7 @@ pub(in crate::control::agent) async fn adopt_opened(
                 // those of the last 3 s: the last look comes after them.
                 .partition::<Vec<_>, _>(|w| {
                     new_window::adopts(
-                        acted,
+                        since,
                         look,
                         &crate::mac::catch::opener_presses(w.pid),
                     )
@@ -199,7 +202,7 @@ pub(in crate::control::agent) async fn adopt_opened(
         if !same_action(id, acted) {
             return;
         }
-        if !new_window::adopts(acted, look, &presses) {
+        if !new_window::adopts(since, look, &presses) {
             core.update(cx, |c, _| c.left_alone.push((id, target.window_id)));
             continue;
         }
@@ -222,10 +225,12 @@ pub(in crate::control::agent) fn watch_opened(
 ) {
     // The action starts here, and so do the readings of what it opens:
     // the settle after it may wait out its whole 3 s (`LateScan`).
-    let scan = Scan::new(parking_lot::Mutex::new(new_window::LateScan::new(
-        Instant::now(),
-        before,
-    )));
+    let scan = new_window::LateScan::new(Instant::now(), before);
+    let scan = BEFORE.with(|b| match b.borrow().get(&id) {
+        Some(last) => scan.following(&last.scan.lock()),
+        None => scan,
+    });
+    let scan = Scan::new(parking_lot::Mutex::new(scan));
     crate::mac::catch::note_scan(id, &scan);
     let _reader = read_windows(scan.clone(), cx);
     BEFORE.with(|b| b.borrow_mut().insert(id, Acted { scan, _reader }));

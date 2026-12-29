@@ -227,6 +227,30 @@ fn a_decided_window_is_passed_by_and_still_counts_as_the_actions() {
 }
 
 #[test]
+fn a_window_that_shows_between_two_actions_is_still_the_agents() {
+    let acted = crate::test_instant();
+    let at = |ms| acted + Duration::from_millis(ms);
+    let mut first = LateScan::new(acted, [5]);
+    first.observe(at(100), [5, 7]);
+    first.decide([7]);
+    // 9 showed at 180 ms, after the first action's look and before the
+    // second action read what was there.
+    let mut second = LateScan::new(at(200), [5, 7, 9]).following(&first);
+    second.observe(at(300), [5, 7, 9]);
+    assert_eq!(second.undecided([5, 7, 9]), [9]);
+    assert!(second.may_adopt(9) && !second.may_adopt(7) && !second.may_adopt(5));
+    // The user's press 2.9 s before the first action still counts.
+    assert_eq!(second.since(), acted);
+    // With nothing left open, presses count from the action itself.
+    let quiet = LateScan::new(at(200), [5, 7]).following(&first);
+    assert_eq!(quiet.since(), at(200));
+    // Past the first action's time, the window may be the user's.
+    let mut late = LateScan::new(at(3100), [5, 7, 9]).following(&first);
+    late.observe(at(3200), [5, 7, 9]);
+    assert!(!late.may_adopt(9));
+}
+
+#[test]
 fn a_newer_action_supersedes_a_scan_before_it_moves_anything() {
     let acted = crate::test_instant();
     let scan = scan_from(acted);

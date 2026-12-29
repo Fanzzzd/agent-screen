@@ -447,6 +447,7 @@ pub const LAST_LOOK_AFTER: Duration = Duration::from_millis(250);
 #[derive(Clone, Debug)]
 pub struct LateScan {
     acted: Instant,
+    since: Instant,
     before: FxHashSet<u32>,
     seen: FxHashSet<u32>,
     decided: FxHashSet<u32>,
@@ -458,6 +459,7 @@ impl LateScan {
     pub fn new(acted: Instant, before: impl IntoIterator<Item = u32>) -> Self {
         Self {
             acted,
+            since: acted,
             before: before.into_iter().collect(),
             seen: FxHashSet::default(),
             decided: FxHashSet::default(),
@@ -465,9 +467,34 @@ impl LateScan {
         }
     }
 
+    /// This scan, for an action that follows `last`'s within its
+    /// `ACTION_WINDOW`: a window `last` may have opened and no look has
+    /// decided is still the agent's to adopt, though it was there as this
+    /// action started. A batch's next action can start that soon.
+    #[must_use]
+    pub fn following(mut self, last: &Self) -> Self {
+        if self.acted > last.deadline() {
+            return self;
+        }
+        let open = last.undecided(self.before.iter().copied());
+        if !open.is_empty() {
+            self.since = last.since;
+            for id in open {
+                self.before.remove(&id);
+            }
+        }
+        self
+    }
+
     /// When the action started.
     pub fn acted(&self) -> Instant {
         self.acted
+    }
+
+    /// When the first action started that may have opened a window this
+    /// scan may adopt: the user's presses count from before it (`adopts`).
+    pub fn since(&self) -> Instant {
+        self.since
     }
 
     /// The last instant a window may first be seen at and still be the

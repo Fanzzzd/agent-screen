@@ -449,7 +449,6 @@ def main():
                 except (RuntimeError, queue.Empty) as error:
                     row["error"] = repr(error)[:500]
                     row.setdefault("end", time.time())
-                    engine.look()
                 time.sleep(0.3)
                 row["events"] = events()[seen:]
                 row["front"] = front()

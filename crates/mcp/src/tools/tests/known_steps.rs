@@ -133,6 +133,20 @@ async fn are_all_checked_before_a_button_goes_down() {
 }
 
 #[tokio::test]
+async fn have_their_keys_checked_before_a_button_goes_down() {
+    let (error, ran) = steps_fail(
+        json!({
+            "display_id": 7, "action": "left_mouse_down", "coordinate": [10, 20],
+            "then": [{ "action": "key", "text": "cmd+nope" }, { "action": "left_mouse_up" }],
+        }),
+        vec![],
+    )
+    .await;
+    assert!(ran.is_empty());
+    insta::assert_snapshot!(error.message, @r#"Nothing ran. Action 2: unknown key "nope""#);
+}
+
+#[tokio::test]
 async fn say_when_the_button_may_still_be_down() {
     let (error, _) = steps_fail(
         json!({

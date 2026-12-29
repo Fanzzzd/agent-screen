@@ -8,6 +8,8 @@ use crate::protocol::{
     ClickRequest, ControlMethod, DisplayOnlyRequest, DragRequest, HoldKeyRequest, KeyRequest,
     MouseButtonRequest, MoveRequest, ScrollRequest, TypeRequest, ZoomScreenshotRequest,
 };
+use agent_screen_model::keychord::{KeyChord, ParseError};
+use agent_screen_model::phone::is_phone_handle;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -214,17 +216,32 @@ impl<'a> Request<'a> {
                 require_coordinate(p.start_coordinate, "left_click_drag start")?;
                 require_coordinate(p.coordinate, name)?;
             }
-            A::Type | A::Key => {
+            A::Type => {
                 require_text(p.text.clone(), name)?;
             }
+            A::Key => {
+                self.check_keys(KeyChord::parse_sequence)?;
+            }
             A::HoldKey => {
-                require_text(p.text.clone(), name)?;
+                self.check_keys(KeyChord::parse)?;
                 duration(p.duration, name, 10.0)?;
             }
             A::Wait => {
                 duration(p.duration, name, 30.0)?;
             }
             A::LeftMouseDown | A::LeftMouseUp | A::Screenshot | A::Zoom | A::CursorPosition => {}
+        }
+        Ok(())
+    }
+
+    fn check_keys<T>(
+        &self,
+        parse: impl FnOnce(&str) -> Result<T, ParseError>,
+    ) -> Result<(), ControlError> {
+        let keys = require_text(self.p.text.clone(), self.p.action.as_ref())?;
+        // A phone has keys of its own, such as home and recents.
+        if !u32::try_from(self.display()).is_ok_and(is_phone_handle) {
+            parse(&keys).map_err(|error| ControlError::invalid(error.to_string()))?;
         }
         Ok(())
     }

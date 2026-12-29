@@ -103,10 +103,10 @@ def judge(name, lines, events):
     right = {
         "text": (values("text") or [""])[-1] == "Ada",
         "instant": len(values("count0")) == 2,
-        "rows": max(values("scroll") or [0]) >= 300,
+        "rows": max(values("scroll") or [0]) >= 320,  # Row 30 ends 620 points down, in a view of 300
         "slow": len(values("count2")) == 1,
         "late": len(values("count1")) == 1,
-        "answer": "saving 1" in (result.get("result") or "").lower(),
+        "answer": (result.get("result") or "").strip(" .'\"`*\n").lower() == "saving 1",
     }
     return {
         "engine": name, "seconds": round(end - begin, 1), "model_replies": len(replies), "tool_calls": len(calls),
