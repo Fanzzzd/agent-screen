@@ -52,7 +52,10 @@ async fn may_wait_and_still_end_with_a_picture() {
     let Output::Content(content) = call("computer", &steps, &control).await.unwrap() else {
         panic!("computer answers with content");
     };
-    assert_eq!(methods(&calls), ["click", "settle", "screenshot"]);
+    assert_eq!(
+        methods(&calls),
+        ["click", "settle", "cursorPosition", "screenshot"]
+    );
     assert_eq!(content.last().unwrap()["type"], "image");
 }
 
@@ -184,7 +187,7 @@ async fn that_end_in_a_wait_settle_and_say_they_ran_without_a_picture() {
     let Output::Content(content) = call("computer", &steps, &control).await.unwrap() else {
         panic!("computer answers with content");
     };
-    assert_eq!(calls.lock()[2].1["settle"], true);
+    assert_eq!(calls.lock()[3].1["settle"], true);
     insta::assert_snapshot!(content[0]["text"].as_str().unwrap(), @"Done on display 7. The action ran, but the follow-up screenshot failed: no frame. Do not repeat the action.");
 }
 
