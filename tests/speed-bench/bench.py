@@ -416,9 +416,10 @@ def main():
     if options.engine != "agent-screen":
         target = subprocess.Popen([str(TARGET / "Contents/MacOS/SpeedTarget")])
         time.sleep(1.5)
-    engine = ENGINES[options.engine]()
+    engine = None
     rows, result = [], {"engine": options.engine, "reps": options.reps, "error": None}
     try:
+        engine = ENGINES[options.engine]()
         time.sleep(1)
         x, y, scale = find_window(engine.look())
         at = lambda p: (round(x + p[0] * scale), round(y + p[1] * scale))
@@ -459,7 +460,8 @@ def main():
         result["rows"] = rows
         (options.out / f"{options.engine}.json").write_text(json.dumps(result))
         try:
-            engine.close()
+            if engine:
+                engine.close()
         finally:
             if target:
                 target.terminate()
