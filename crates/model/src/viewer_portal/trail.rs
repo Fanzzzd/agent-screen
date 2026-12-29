@@ -184,7 +184,10 @@ impl PointerTrail {
             let (x, y) = travel(at, raw);
             close_pt((x.round(), y.round()), delta, 1e-6)
         };
-        let nearer = |at| !fits(at) || dist_sq(from, delivered) < dist_sq(from, at);
+        let nearer = |at| {
+            let same = close_pt(at, delivered, 1e-6);
+            same || !fits(at) || dist_sq(from, delivered) < dist_sq(from, at)
+        };
         let places = (0..self.places()).map(|i| self.place(i));
         // A report at rest measures from where it is or from an earlier place.
         let mut earlier = [raw, self.here].into_iter().chain(self.uncorrected);

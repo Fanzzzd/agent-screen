@@ -8,6 +8,8 @@ use proptest::prelude::*;
 enum Press {
     /// No device has moved the pointer yet, so none has shown its counts.
     OnEntry,
+    /// Where the hardware is, after a move without counts.
+    Uncounted,
     /// On the delivered location, after a counted move.
     Delivered,
     /// Where the hardware is, so Agent Screen corrects it.
@@ -29,6 +31,7 @@ fn sweeps() -> impl Strategy<Value = Sweep> {
     let axis = move || prop_oneof![-16..=16_i32, -160..=160_i32].prop_map(sixteenths);
     let press = prop_oneof![
         Just(Press::OnEntry),
+        Just(Press::Uncounted),
         Just(Press::Delivered),
         Just(Press::Corrected),
         Just(Press::Title)
@@ -77,15 +80,19 @@ impl Hand {
             corrected: Vec::new(),
             uncorrected: None,
             ambiguous: false,
-            counted: !matches!(press, Press::OnEntry),
+            counted: !matches!(press, Press::OnEntry | Press::Uncounted),
             ms: 10,
         };
         let moved = (from.0 + 10., from.1);
         if !matches!(press, Press::OnEntry) {
-            hand.send(device(Move, moved, (10., 0.), 10));
+            let mut input = device(Move, moved, (10., 0.), 10);
+            if matches!(press, Press::Uncounted) {
+                input.motion = PortalMotion::quartz((10., 0.), STILL);
+            }
+            hand.send(input);
         }
         let delivered = hand.portal.target().unwrap();
-        let at = if matches!(press, Press::Corrected) {
+        let at = if matches!(press, Press::Corrected | Press::Uncounted) {
             moved
         } else {
             delivered
@@ -218,4 +225,12 @@ fn half_steps_in_a_window_drag_add_up() {
         (start.0 + 1., start.1),
         1e-6,
     );
+}
+
+#[test]
+fn a_posted_drag_can_leave_the_place_the_press_was() {
+    let mut hand = Hand::new(2., Press::Uncounted);
+    hand.step((-5., 0.)).unwrap();
+    hand.step((0.75, 0.)).unwrap();
+    assert!(!hand.ambiguous);
 }
