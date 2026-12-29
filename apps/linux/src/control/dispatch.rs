@@ -42,7 +42,7 @@ pub(crate) async fn handle_request(
         }
         ControlMethod::EndDisplay => handle_end_display(&core, &ledger, connection, args),
         ControlMethod::FinishDisplay => Err(ControlError::invalid(
-            "finish is not yet available in Linux Beta; call end_display when done.",
+            "finish is not yet available in Linux Beta.",
         )),
         ControlMethod::UseDisplay => Err(ControlError::invalid(
             "User Display and Phone Screen attachment are not available in Linux Beta. Call create_display to start an isolated Linux Agent Display.",

@@ -197,7 +197,7 @@ async fn that_finish_tell_the_app_last_and_say_when_it_refuses() {
         ("click", Ok(json!({}))),
         ("screenshot", Ok(shot())),
         ("setDisposition", Ok(json!({}))),
-        ("finishDisplay", Err("call end_display when done")),
+        ("finishDisplay", Err("not on a phone")),
     ]);
     let last = args(json!({
         "display_id": 7, "action": "left_click", "coordinate": [10, 20], "turn": "free", "finish": "close",
@@ -210,7 +210,7 @@ async fn that_finish_tell_the_app_last_and_say_when_it_refuses() {
         ["click", "screenshot", "setDisposition", "finishDisplay"]
     );
     assert_eq!(calls.lock()[3].1["disposition"], "close");
-    insta::assert_snapshot!(content[0]["text"].as_str().unwrap(), @"The display stays open: call end_display when done");
+    insta::assert_snapshot!(content[0]["text"].as_str().unwrap(), @"finish failed, so call end_display when done: not on a phone");
 }
 
 #[tokio::test]

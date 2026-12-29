@@ -104,7 +104,7 @@ pub fn admit(kind: DisplayKind, method: ControlMethod) -> Result<(), &'static st
                 "place_window is not supported on a User Display; use create_display for an isolated Agent Display",
             ),
             ControlMethod::FinishDisplay => {
-                Err("finish is not supported on a User Display; call end_display to detach from it")
+                Err("finish is not supported on a User Display; end_display detaches from it")
             }
             ControlMethod::SetDisposition => Err(
                 "set_disposition is not supported on a User Display; end_display detaches without closing or moving any window",
@@ -160,7 +160,7 @@ pub fn admit(kind: DisplayKind, method: ControlMethod) -> Result<(), &'static st
                 Err("wait_for_change is not supported on a phone; take a screenshot with computer")
             }
             ControlMethod::FinishDisplay => {
-                Err("finish is not supported on a phone; call end_display when done")
+                Err("finish is not supported on a phone; end_display releases it")
             }
             ControlMethod::PlaceWindow
             | ControlMethod::SetDisposition

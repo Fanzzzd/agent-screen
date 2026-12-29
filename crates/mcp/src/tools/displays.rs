@@ -262,7 +262,10 @@ pub(super) async fn finish(
         .await
         && let Output::Content(content) = output
     {
-        let refused = format!("The display stays open: {}", error.message);
+        let refused = format!(
+            "finish failed, so call end_display when done: {}",
+            error.message
+        );
         content.insert(0, super::text(refused));
     }
 }

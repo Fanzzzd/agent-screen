@@ -52,7 +52,7 @@ pub(in crate::control::agent) async fn finish_display(
     });
     if !finished {
         return Err(ControlError::failed(
-            "another call used it meanwhile; pass finish on the last one, or call end_display",
+            "another call used the display meanwhile",
         ));
     }
     let core = core.downgrade();
