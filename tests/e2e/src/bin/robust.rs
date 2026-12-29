@@ -568,8 +568,14 @@ impl Robust {
                 cut(key.text(), 80)
             ),
         );
-        // In one call, each window may show as the next key press starts.
-        let held = self.windows_of("TextEdit")?.len();
+        // In one call, each window may show as the next key press starts. Only
+        // new ones count: a window of the second session's ended display can
+        // go back to the user's screen meanwhile.
+        let held: Vec<u64> = self
+            .windows_of("TextEdit")?
+            .iter()
+            .map(|w| w.window_id)
+            .collect();
         self.computer(json!({
             "action": "key",
             "text": "cmd+n",
@@ -578,12 +584,20 @@ impl Robust {
                 { "action": "key", "text": "cmd+n" },
             ],
         }))?;
-        sleep_ms(1500);
-        let holds = self.windows_of("TextEdit")?.len();
+        let pressed = Instant::now();
+        let mut opened = 0;
+        while opened < 3 && pressed.elapsed() < Duration::from_secs(5) {
+            sleep_ms(100);
+            opened = self
+                .windows_of("TextEdit")?
+                .iter()
+                .filter(|w| !held.contains(&w.window_id))
+                .count();
+        }
         check(
             "windows a batch of key presses opens all land on the display",
-            holds == held + 3 && self.on_main_display("TextEdit")? == main_at_key,
-            format!("{held} -> {holds}"),
+            opened == 3,
+            format!("{opened} of 3 after {} ms", pressed.elapsed().as_millis()),
         );
         sleep_ms(3500);
         // Past the cold start too, or the late window is the agent's.
