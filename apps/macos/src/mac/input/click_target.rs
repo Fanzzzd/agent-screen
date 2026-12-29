@@ -3,6 +3,7 @@ use super::routing::{Hit, hits, hits_fresh, topmost_hit_in};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::open_menu::{AIM_GONE, Listed, Menu, press_reaches};
+use agent_screen_model::popup_hold::visible;
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 
 /// The window at `at` by the window that hosts it, and the frame of what is
@@ -112,7 +113,7 @@ pub(super) fn checked_click_hit(
         && before
             .iter()
             .any(|w| w.window == window.window_id && w.pid == window.pid)
-        && !before.iter().any(|w| w.window == top.host.window_id)
+        && !visible(before, top.host.window_id)
         && is_popup(top, behind)
     {
         hit = topmost_hit_in(behind, at);
