@@ -302,21 +302,27 @@ impl Scene {
         }
     }
 
+    fn reads(&self, id: u32, pids: &[i32]) -> bool {
+        match self.known.get(&id) {
+            None => true,
+            Some(Some(window)) => {
+                (window.alpha == 0.0 || self.came.contains(&id)) && pids.contains(&window.pid)
+            }
+            Some(None) => false,
+        }
+    }
+
     /// The windows on screen now, front to back, as `cg::on_screen_listed`
     /// reads them: their ids, and the description only of a window not
     /// seen before, and of one of the apps watched (`pids`) that came on
-    /// screen while watching, which may still fade in or move.
+    /// screen while watching or was transparent, which may still fade in
+    /// or move.
     fn look(&mut self, pids: &[i32]) -> Vec<Listed> {
         let me = crate::num::own_pid();
         let ids = cg::on_screen_ids_ordered();
         let mut unlisted = false;
         for &id in &ids {
-            let read = match self.known.get(&id) {
-                None => true,
-                Some(Some(window)) => self.came.contains(&id) && pids.contains(&window.pid),
-                Some(None) => false,
-            };
-            if !read {
+            if !self.reads(id, pids) {
                 continue;
             }
             match cg::listed(id) {
@@ -493,7 +499,7 @@ pub(crate) fn opened_by_click(
                     .iter()
                     .filter(|w| w.pid == pid)
                     .map(|w| {
-                        let new = !before.iter().any(|b| b.window == w.window);
+                        let new = !popup_hold::visible(before, w.window);
                         (w.window, w.layer, w.alpha, w.bounds, new)
                     })
                     .collect::<Vec<_>>()
@@ -543,4 +549,26 @@ pub(crate) fn held_open(request: u64, window: u32) -> Option<u32> {
     }
     let area = cg::display_bounds(display);
     popup_hold::opened(&before, &cg::on_screen_listed(), pid, area).map(|found| found.window)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_look_reads_again_only_a_watched_apps_transparent_window() {
+        let window = |window, pid, alpha| Listed {
+            window,
+            pid,
+            layer: 3,
+            alpha,
+            bounds: Rect::new(0.0, 0.0, 180.0, 90.0),
+        };
+        let mut scene = Scene::default();
+        scene.learn(&[window(1, 7, 1.0), window(2, 7, 0.0), window(3, 9, 0.0)]);
+        assert_eq!(
+            [1, 2, 3].map(|id| scene.reads(id, &[7])),
+            [false, true, false]
+        );
+    }
 }

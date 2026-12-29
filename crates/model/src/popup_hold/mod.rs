@@ -67,18 +67,20 @@ fn on(display: &Rect, bounds: &Rect) -> bool {
     display.contains(bounds.mid())
 }
 
+/// Whether window `window` is in `listed` and shows at all. An app can keep
+/// a pop-up on screen fully transparent and only raise its alpha to open it.
+pub fn visible(listed: &[Listed], window: u32) -> bool {
+    listed.iter().any(|w| w.window == window && w.alpha > 0.0)
+}
+
 /// The pop-up a click in app `pid` opened on `display`: a window of that
-/// app, on screen after the click (`after`) and not before it (`before`),
+/// app, visible after the click (`after`) and not before it (`before`),
 /// both front to back, that is a menu or lies over a larger window of its
 /// app (`open_menu::Menu::of`). An app that keeps one panel and orders it
-/// in and out counts too: before the click it was not on screen.
+/// in and out counts too: before the click it was not visible.
 pub fn opened(before: &[Listed], after: &[Listed], pid: i32, display: Rect) -> Option<Transient> {
     after.iter().enumerate().find_map(|(i, w)| {
-        if w.pid != pid
-            || w.alpha <= 0.0
-            || !on(&display, &w.bounds)
-            || before.iter().any(|b| b.window == w.window)
-        {
+        if w.pid != pid || w.alpha <= 0.0 || !on(&display, &w.bounds) || visible(before, w.window) {
             return None;
         }
         Menu::of(w, &after[i + 1..]).map(|m| Transient {
@@ -383,7 +385,7 @@ impl Watch {
             if w.pid != pid
                 || w.alpha <= 0.0
                 || self.appeared.contains(&w.window)
-                || before.iter().any(|b| b.window == w.window)
+                || visible(before, w.window)
             {
                 continue;
             }
@@ -396,10 +398,7 @@ impl Watch {
                 self.appeared.push(w.window);
             }
         }
-        let closed = self
-            .appeared
-            .iter()
-            .any(|a| !now.iter().any(|w| w.window == *a));
+        let closed = self.appeared.iter().any(|a| !visible(now, *a));
         if closed && !self.seen_closed {
             self.seen_closed = true;
             self.closed_in_front = app_front();

@@ -80,18 +80,21 @@ fn only_right_up_accepts_a_new_menu_covering_the_original_hit() {
             "menu opened on rightMouseDown at level {layer}"
         );
         assert!(checked_click_hit(&now, at, owner, None, None, None).is_err());
-        let already_open = [
-            before[0],
-            Listed {
+        let kept = |alpha| {
+            let panel = Listed {
                 window: 2,
                 layer,
+                alpha,
                 bounds: panel,
                 ..before[0]
-            },
-        ];
-        assert!(
-            checked_click_hit(&now, at, owner, None, None, Some((&already_open, area))).is_err()
-        );
+            };
+            let listed = [before[0], panel];
+            checked_click_hit(&now, at, owner, None, None, Some((&listed, area)))
+        };
+        assert_eq!(kept(0.0), Ok(7), "transparent before the press");
+        for alpha in [0.01, 1.0] {
+            assert!(kept(alpha).is_err(), "already open at alpha {alpha}");
+        }
     }
     for cover in [
         hit(win(8, 2), win(8, 2), panel, MENU_LAYER),
