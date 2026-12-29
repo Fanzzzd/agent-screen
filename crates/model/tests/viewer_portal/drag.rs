@@ -369,21 +369,35 @@ fn a_posted_drag_keeps_its_travel_through_reversals() {
         portal.send(device(Move, (from.0 + 4., from.1), (4., 0.), 10));
         portal.send(down(0, portal.target().unwrap(), 20));
         let mut point = (start.0 + 4., start.1);
-        let turns = [(0.75, 0.25, 1), (31.25, 5.75, 6), (-44., -10., 7)];
-        let steps = turns.into_iter().flat_map(|(dx, dy, count)| {
-            let step = (dx / f64::from(count), dy / f64::from(count));
-            (0..count).map(move |_| step)
-        });
+        let mut dragging = false;
+        let eased = |(dx, dy): Point, count: u32| {
+            let part = move |i: u32| {
+                let t = f64::from(i) / f64::from(count);
+                t * t * (3. - 2. * t)
+            };
+            (1..=count).map(move |i| {
+                let part = part(i) - part(i - 1);
+                (dx * part, dy * part)
+            })
+        };
+        let steps = eased((0.75, 0.25), 1)
+            .chain(eased((31.25, 5.75), 6))
+            .chain(eased((-44., -10.), 7));
         for (time, step) in (30..).step_by(16).zip(steps) {
             let at = portal.target().unwrap();
-            portal.send(PortalInput {
+            let routed = portal.send(PortalInput {
                 motion: PortalMotion::quartz((step.0.round(), step.1.round()), STILL),
                 ..ev(Drag(0), (at.0 + step.0, at.1 + step.1), STILL, time)
             });
             point = (point.0 + step.0, point.1 + step.1);
+            dragging |= (point.0 - start.0 - 4.).hypot(point.1 - start.1) >= 3.;
+            assert_eq!(matches!(routed, Route { .. }), dragging);
+            if !dragging {
+                continue;
+            }
             let got = portal.surrogate().unwrap();
             assert!(
-                (got.0 - point.0).hypot(got.1 - point.1) < 1.,
+                (got.0 - point.0).hypot(got.1 - point.1) < 0.01,
                 "scale {scale}, {time} ms: {got:?} expected {point:?}"
             );
         }

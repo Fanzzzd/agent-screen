@@ -148,8 +148,7 @@ impl PointerTrail {
             PortalMotion::Quartz {
                 direction: None, ..
             } if self.posted(delivered, from, input.raw) => {
-                self.restart(input.raw);
-                return travel(delivered, input.raw);
+                (Origin::default(), travel(delivered, input.raw))
             }
             PortalMotion::Quartz { direction, .. } => {
                 let origin = self.quartz_origin(input, from, direction);
@@ -167,14 +166,21 @@ impl PointerTrail {
         travel
     }
 
-    /// The packet moved, and its rounded delta starts at `delivered`, nearer
-    /// than to anywhere the pointer was.
+    /// The packet moved, and its rounded delta starts at `delivered`, which is
+    /// no place of its own. A device with counts always reports them when it
+    /// moves; for any other, a nearer place explains the packet better.
     fn posted(&self, delivered: Point, from: Point, raw: Point) -> bool {
-        let places = (0..self.places()).map(|i| self.place(i));
+        let nearer = |at| dist_sq(from, delivered) < dist_sq(from, at);
         close_pt(from, delivered, 0.5)
-            && places
-                .chain(self.uncorrected)
-                .all(|at| at != raw && dist_sq(from, delivered) < dist_sq(from, at))
+            && self.here != delivered
+            && !self
+                .corrections
+                .iter()
+                .any(|c| close_pt(c.to, delivered, 0.5))
+            && self.uncorrected.is_none_or(|at| at != raw && nearer(at))
+            && (0..self.places())
+                .map(|i| self.place(i))
+                .all(|at| at != raw && (self.counted || nearer(at)))
     }
 
     fn places(&self) -> usize {
