@@ -171,7 +171,7 @@ impl PointerTrail {
     /// isn't its own. For any other device the nearer place decides.
     fn posted(&self, delivered: Point, from: Point, raw: Point) -> bool {
         self.corrections.is_empty()
-            && from != raw
+            && (raw != self.here || raw != from)
             && !self.starts_stale(from)
             && close_pt(from, delivered, 0.5)
             && (self.counted || dist_sq(from, delivered) < dist_sq(from, self.here))

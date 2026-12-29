@@ -383,6 +383,7 @@ fn a_posted_drag_keeps_its_travel_through_reversals() {
         let steps = [(1.625, 0.); 2]
             .into_iter()
             .chain(eased((28., 6.), 6))
+            .chain([(4., 0.), (-0.25, 0.)])
             .chain(eased((-44., -10.), 7));
         for (time, step) in (30..).step_by(16).zip(steps) {
             let at = portal.target().unwrap();
