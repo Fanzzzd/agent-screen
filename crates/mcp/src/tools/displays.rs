@@ -1,12 +1,13 @@
 use super::args::{parse_expect_seconds, parse_purpose, parse_user_instruction};
+use super::schema::apps::DispositionParam;
 use super::schema::displays::{
     CreateDisplayParams, EndDisplayParams, RecordActionParam, RecordDisplayParams, UseDisplayParams,
 };
 use super::{Output, reply_image};
 use crate::control::{Control, ControlError, Object};
 use crate::protocol::{
-    AdoptGroup, ControlMethod, CreateDisplayRequest, DisplayOnlyRequest, UsePhoneDisplayRequest,
-    UseScreenDisplayRequest,
+    AdoptGroup, ControlMethod, CreateDisplayRequest, DisplayOnlyRequest, FinishDisplayRequest,
+    UsePhoneDisplayRequest, UseScreenDisplayRequest,
 };
 use crate::session::Session;
 use agent_screen_model::end_transaction::TransactionSummary;
@@ -241,6 +242,32 @@ pub(super) async fn record_display(
         )
         .await?;
     Ok(Output::Object(Value::Object(reply)))
+}
+
+/// `computer`'s `finish`: the app ends the display once this session leaves
+/// it alone. The action has run, so a refusal only adds to its `output`.
+pub(super) async fn finish(
+    display_id: i64,
+    disposition: DispositionParam,
+    output: &mut Output,
+    control: &Control,
+    cancel: &CancellationToken,
+) {
+    let request = FinishDisplayRequest {
+        display_id,
+        disposition: disposition.as_ref().to_string(),
+    };
+    if let Err(error) = control
+        .call_cancellable(ControlMethod::FinishDisplay, &request, cancel)
+        .await
+        && let Output::Content(content) = output
+    {
+        let refused = format!(
+            "finish failed, so call end_display when done: {}",
+            error.message
+        );
+        content.insert(0, super::text(refused));
+    }
 }
 
 pub(super) async fn end_display(

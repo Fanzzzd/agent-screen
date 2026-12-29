@@ -65,6 +65,7 @@ struct CallGuard {
     started_at: Instant,
     key: String,
     finished: bool,
+    _running: Option<std::sync::Arc<()>>,
 }
 
 impl CallGuard {
@@ -271,6 +272,7 @@ fn begin_session_call(
             started_at: c.started_at_instant(),
             key,
             finished: false,
+            _running: shown.and_then(|id| Some(c.displays.get(id)?.running.clone())),
         })
     })
 }

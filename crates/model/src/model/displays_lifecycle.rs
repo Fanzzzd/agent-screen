@@ -73,6 +73,8 @@ impl<H> Displays<H> {
             expect_secs: None,
             disconnected_at_ms: None,
             awaits_client: false,
+            calls: 0,
+            running: alloc::sync::Arc::default(),
             ended: None,
             records: BTreeMap::new(),
             started: BTreeSet::new(),

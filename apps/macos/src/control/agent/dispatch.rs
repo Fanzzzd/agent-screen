@@ -2,6 +2,7 @@
 
 use super::access::window_access;
 use super::displays::changes::watch_for_changes;
+use super::displays::finish::finish_display;
 use super::displays::lifetime::ended_error;
 use super::displays::{create, end_display};
 use super::elements::watch::wait_for_change;
@@ -308,7 +309,8 @@ async fn route_plain(
         m if m.is_app_notes() => app_notes(core, m, p, cx),
         ControlMethod::UseDisplay => use_display(core, connection, p, cx).await,
         ControlMethod::CreateDisplay => create(core, connection, p, cx).await,
-        ControlMethod::EndDisplay => end_display(core, connection, p, cx).await,
+        ControlMethod::EndDisplay => end_display(core, connection, p, None, cx).await,
+        ControlMethod::FinishDisplay => finish_display(core, connection, p, cx).await,
         ControlMethod::RecordStart => record_start(core, p, cx).await,
         ControlMethod::RecordStop => record_stop(core, p, cx).await,
         ControlMethod::Settle => settle_screenshot(core, p, cx).await,

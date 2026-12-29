@@ -162,7 +162,8 @@ pub(crate) async fn run(
                 let turn = ValidatedTurn::parse(p.turn, p.purpose.take(), p.in_seconds, p.at_step_end)?;
                 let d = p.display_id.0;
                 let purpose = turn.purpose.clone();
-                with_turn(
+                let finish = p.finish.take();
+                let mut output = with_turn(
                     name,
                     (d, None),
                     turn,
@@ -170,7 +171,11 @@ pub(crate) async fn run(
                     &cancel,
                     computer::computer(p, purpose, control, &cancel),
                 )
-                .await
+                .await?;
+                if let Some(disposition) = finish {
+                    displays::finish(d, disposition, &mut output, control, &cancel).await;
+                }
+                Ok(output)
             }
             "place_window" => {
                 let mut p: PlaceWindowParams = decode(args)?;
@@ -324,4 +329,4 @@ mod log_label_tests {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

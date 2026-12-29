@@ -99,6 +99,8 @@ def main():
     table = {}
     for engine in engines:
         run = json.loads((out / f"{engine}.json").read_text())
+        if not run["rows"]:
+            sys.exit(f"{engine} did not run: {run['error']}")
         last, before = {"text": "", "scroll": 0}, []
         for row in run["rows"]:
             before.append((last["text"], last["scroll"]))

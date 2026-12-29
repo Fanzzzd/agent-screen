@@ -3,6 +3,7 @@ use crate::access::{Authority, Refusal};
 
 mod access;
 mod apps;
+mod finish;
 mod geometry;
 mod handover;
 mod kept;

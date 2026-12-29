@@ -81,7 +81,7 @@ pub(super) fn tools() -> Vec<Value> {
                 "Put windows on it with launch_app or place_window, then operate it with computer.",
                 "When a result takes time, call wait_for_change instead of a fixed wait.",
                 "When one of these tools fails with an internal error, call report_issue, even when another way then works.",
-                "Before your last message, call set_disposition with keep or close for each window you opened, then end_display.",
+                "Pass finish on the computer action you expect to be the last. If your last step was something else, call set_disposition with keep or close for each window you opened, then end_display, before your last message.",
             ],
             PLAIN,
         )),

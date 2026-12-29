@@ -2,6 +2,7 @@
 
 pub(super) mod changes;
 pub(super) mod end;
+pub(super) mod finish;
 pub(super) mod lifetime;
 
 use super::Args;

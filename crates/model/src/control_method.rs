@@ -14,6 +14,7 @@ pub enum ControlMethod {
     CreateDisplay,
     UseDisplay,
     EndDisplay,
+    FinishDisplay,
     RecordStart,
     RecordStop,
     Settle,
@@ -199,6 +200,7 @@ impl ControlMethod {
         !matches!(
             self,
             Self::EndDisplay
+                | Self::FinishDisplay
                 | Self::RequestHelp
                 | Self::RequestControl
                 | Self::WithdrawControlRequest

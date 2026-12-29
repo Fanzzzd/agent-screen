@@ -508,8 +508,17 @@ impl<'a> Request<'a> {
         }
     }
 
+    /// Runs here, so it first calls the app, which else ends a display the
+    /// agent said it had finished.
     async fn wait(&self) -> Result<Vec<Value>, ControlError> {
         let seconds = duration(self.p.duration, "wait", 30.0)?;
+        let request = DisplayOnlyRequest {
+            display_id: self.display(),
+        };
+        self.control
+            .call_cancellable(ControlMethod::CursorPosition, &request, self.cancel)
+            .await
+            .ok();
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(ControlError::cancelled()),
