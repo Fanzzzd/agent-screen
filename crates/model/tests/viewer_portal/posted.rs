@@ -134,14 +134,12 @@ impl Hand {
         let at = self.portal.target().unwrap();
         let raw = (at.0 + step.0, at.1 + step.1);
         let delta = (step.0.round(), step.1.round());
-        let from = (raw.0 - delta.0, raw.1 - delta.1);
-        let fits = |p: Point| (p.0 - from.0).abs() <= 0.5 && (p.1 - from.1).abs() <= 0.5;
+        let fits = |p: Point| ((raw.0 - p.0).round(), (raw.1 - p.1).round()) == delta;
         let earlier = [self.last].into_iter().chain(self.uncorrected);
         let places = earlier.clone().chain(self.corrected.iter().copied());
         let at_rest = places.clone().any(|p| p == raw) && earlier.chain([raw]).any(fits);
         // Without counts the device could have made the same move.
-        let rounds = |p: Point| ((raw.0 - p.0).round(), (raw.1 - p.1).round()) == delta;
-        let moved = !self.counted && places.into_iter().any(|p| p != at && rounds(p));
+        let moved = !self.counted && places.into_iter().any(|p| p != at && fits(p));
         self.ambiguous |= at_rest || moved;
         let routed = self.send(PortalInput {
             motion: PortalMotion::quartz(delta, STILL),
@@ -205,4 +203,19 @@ fn half_a_point_only_fits_the_place_that_rounds_to_the_delta() {
     hand.step((-1., 0.)).unwrap();
     hand.step((2.5, 2.)).unwrap();
     assert!(!hand.dragging && !hand.ambiguous);
+}
+
+#[test]
+fn half_steps_in_a_window_drag_add_up() {
+    let mut hand = Hand::new(3., Press::Title);
+    let start = hand.point;
+    for _ in 0..2 {
+        hand.step((0.5, 0.)).unwrap();
+        assert!(!hand.ambiguous);
+    }
+    assert_close(
+        hand.portal.surrogate().unwrap(),
+        (start.0 + 1., start.1),
+        1e-6,
+    );
 }

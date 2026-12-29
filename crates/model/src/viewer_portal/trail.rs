@@ -174,23 +174,25 @@ impl PointerTrail {
     }
 
     /// An event an app posted: it starts where the last one was delivered.
-    /// Quartz rounds a delta, so it fits any place within half a point. A
-    /// device with counts reports them on every move, so a packet without them
-    /// is posted or at rest. For any other device the nearest place decides.
+    /// Quartz rounds its delta, so it can start anywhere that rounds to the
+    /// same. A device with counts reports them on every move, so a packet
+    /// without them is posted or at rest. For any other device the nearest
+    /// place decides.
     fn posted(&self, delivered: Point, from: Point, raw: Point) -> bool {
-        let fits = |at| close_pt(from, at, QUARTZ_ROUNDING);
-        // A tie is no evidence unless the place rounds to the same delta.
         let delta = travel(from, raw);
-        let rounds = |at| {
+        let fits = |at| {
             let (x, y) = travel(at, raw);
             close_pt((x.round(), y.round()), delta, 1e-6)
         };
-        let nearer = |at| !rounds(at) || dist_sq(from, delivered) < dist_sq(from, at);
+        let nearer = |at| !fits(at) || dist_sq(from, delivered) < dist_sq(from, at);
         let places = (0..self.places()).map(|i| self.place(i));
         // A report at rest measures from where it is or from an earlier place.
         let mut earlier = [raw, self.here].into_iter().chain(self.uncorrected);
         let resting = places.clone().any(|at| at == raw) && earlier.any(fits);
-        fits(delivered) && !resting && (self.counted || places.chain(self.uncorrected).all(nearer))
+        // Not `fits`: arithmetic can push an exact half to the other side.
+        close_pt(from, delivered, QUARTZ_ROUNDING)
+            && !resting
+            && (self.counted || places.chain(self.uncorrected).all(nearer))
     }
 
     fn places(&self) -> usize {
