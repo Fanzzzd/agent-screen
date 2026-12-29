@@ -132,6 +132,7 @@ async fn are_all_checked_before_a_button_goes_down() {
     insta::assert_snapshot!(error.message, @"Nothing ran. Action 2: coordinate is required for mouse_move");
 }
 
+#[cfg(target_os = "macos")]
 #[tokio::test]
 async fn have_their_keys_checked_before_a_button_goes_down() {
     let (error, ran) = steps_fail(

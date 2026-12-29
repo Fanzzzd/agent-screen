@@ -108,10 +108,7 @@ pub(in crate::control::agent) async fn adopt_opened(
     let Some(scan) = BEFORE.with(|b| b.borrow().get(&id).map(|a| a.scan.clone())) else {
         return;
     };
-    let (acted, since) = {
-        let scan = scan.lock();
-        (scan.acted(), scan.since())
-    };
+    let acted = scan.lock().acted();
     if acted.elapsed() >= Duration::from_secs(10) {
         return;
     }
@@ -172,7 +169,7 @@ pub(in crate::control::agent) async fn adopt_opened(
                 // those of the last 3 s: the last look comes after them.
                 .partition::<Vec<_>, _>(|w| {
                     new_window::adopts(
-                        since,
+                        seen.since(w.window_id),
                         look,
                         &crate::mac::catch::opener_presses(w.pid),
                     )
@@ -202,6 +199,7 @@ pub(in crate::control::agent) async fn adopt_opened(
         if !same_action(id, acted) {
             return;
         }
+        let since = scan.lock().since(target.window_id);
         if !new_window::adopts(since, look, &presses) {
             core.update(cx, |c, _| c.left_alone.push((id, target.window_id)));
             continue;

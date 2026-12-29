@@ -9,7 +9,7 @@ use crate::host::Instant;
 #[cfg(not(test))]
 use crate::prelude::*;
 use core::time::Duration;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// How long after an action a new window counts as its result.
 pub const ACTION_WINDOW: Duration = Duration::from_secs(3);
@@ -447,7 +447,7 @@ pub const LAST_LOOK_AFTER: Duration = Duration::from_millis(250);
 #[derive(Clone, Debug)]
 pub struct LateScan {
     acted: Instant,
-    since: Instant,
+    carried: FxHashMap<u32, Instant>,
     before: FxHashSet<u32>,
     seen: FxHashSet<u32>,
     decided: FxHashSet<u32>,
@@ -459,7 +459,7 @@ impl LateScan {
     pub fn new(acted: Instant, before: impl IntoIterator<Item = u32>) -> Self {
         Self {
             acted,
-            since: acted,
+            carried: FxHashMap::default(),
             before: before.into_iter().collect(),
             seen: FxHashSet::default(),
             decided: FxHashSet::default(),
@@ -467,20 +467,18 @@ impl LateScan {
         }
     }
 
-    /// This scan, for an action that follows `last`'s within its
-    /// `ACTION_WINDOW`: a window `last` may have opened and no look has
-    /// decided is still the agent's to adopt, though it was there as this
-    /// action started. A batch's next action can start that soon.
+    /// This scan, for an action that follows `last`'s: a window an earlier
+    /// action may have opened and no look has decided is still the agent's
+    /// to adopt, though it was there as this action started. A batch's next
+    /// action can start that soon. Each window counts from its own action
+    /// (`since`), for that action's `ACTION_WINDOW`.
     #[must_use]
     pub fn following(mut self, last: &Self) -> Self {
-        if self.acted > last.deadline() {
-            return self;
-        }
-        let open = last.undecided(self.before.iter().copied());
-        if !open.is_empty() {
-            self.since = last.since;
-            for id in open {
+        for id in last.undecided(self.before.iter().copied()) {
+            let since = last.since(id);
+            if self.acted <= since + ACTION_WINDOW {
                 self.before.remove(&id);
+                self.carried.insert(id, since);
             }
         }
         self
@@ -491,10 +489,10 @@ impl LateScan {
         self.acted
     }
 
-    /// When the first action started that may have opened a window this
-    /// scan may adopt: the user's presses count from before it (`adopts`).
-    pub fn since(&self) -> Instant {
-        self.since
+    /// When the first action started that may have opened window `id`: the
+    /// user's presses count from before it (`adopts`).
+    pub fn since(&self, id: u32) -> Instant {
+        self.carried.get(&id).copied().unwrap_or(self.acted)
     }
 
     /// The last instant a window may first be seen at and still be the

@@ -239,8 +239,8 @@ impl<'a> Request<'a> {
         parse: impl FnOnce(&str) -> Result<T, ParseError>,
     ) -> Result<(), ControlError> {
         let keys = require_text(self.p.text.clone(), self.p.action.as_ref())?;
-        // A phone has keys of its own, such as home and recents.
-        if !u32::try_from(self.display()).is_ok_and(is_phone_handle) {
+        // A phone and Windows have keys of their own, such as home and win.
+        if cfg!(target_os = "macos") && !u32::try_from(self.display()).is_ok_and(is_phone_handle) {
             parse(&keys).map_err(|error| ControlError::invalid(error.to_string()))?;
         }
         Ok(())
