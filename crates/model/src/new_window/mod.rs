@@ -471,14 +471,18 @@ impl LateScan {
     /// action may have opened and no look has decided is still the agent's
     /// to adopt, though it was there as this action started. A batch's next
     /// action can start that soon. Each window counts from its own action
-    /// (`since`), for that action's `ACTION_WINDOW`.
+    /// (`since`) and keeps that action's deadline. It is carried up to when
+    /// that action's last look would have come, which this one replaces.
     #[must_use]
     pub fn following(mut self, last: &Self) -> Self {
         for id in last.undecided(self.before.iter().copied()) {
             let since = last.since(id);
-            if self.acted <= since + ACTION_WINDOW {
+            if self.acted <= since + ACTION_WINDOW + LAST_LOOK_AFTER {
                 self.before.remove(&id);
                 self.carried.insert(id, since);
+                if last.seen.contains(&id) {
+                    self.seen.insert(id);
+                }
             }
         }
         self
@@ -501,12 +505,14 @@ impl LateScan {
         self.acted + ACTION_WINDOW
     }
 
-    /// The window ids read at `at`: kept only by the deadline. `at` is
+    /// The window ids read at `at`: each kept only by its deadline. `at` is
     /// taken on the thread that read the ids, right after them, so a busy
     /// main thread can't date a reading later than it was.
     pub fn observe(&mut self, at: Instant, ids: impl IntoIterator<Item = u32>) {
-        if at <= self.deadline() {
-            self.seen.extend(ids);
+        for id in ids {
+            if at <= self.since(id) + ACTION_WINDOW {
+                self.seen.insert(id);
+            }
         }
     }
 

@@ -1,5 +1,7 @@
 use super::*;
 
+mod carried;
+
 /// A scan of an action that started with no window there.
 fn scan_from(acted: Instant) -> LateScan {
     LateScan::new(acted, [])
@@ -224,47 +226,6 @@ fn a_decided_window_is_passed_by_and_still_counts_as_the_actions() {
     // Another display's launch, asking whose it is, still hears it may be
     // this action's.
     assert!(scan.may_have_opened(9));
-}
-
-#[test]
-fn a_window_that_shows_between_two_actions_is_still_the_agents() {
-    let acted = crate::test_instant();
-    let at = |ms| acted + Duration::from_millis(ms);
-    let mut first = LateScan::new(acted, [5]);
-    first.observe(at(100), [5, 7]);
-    first.decide([7]);
-    // 9 showed at 180 ms, after the first action's look and before the
-    // second action read what was there.
-    let mut second = LateScan::new(at(200), [5, 7, 9]).following(&first);
-    second.observe(at(300), [5, 7, 9]);
-    assert_eq!(second.undecided([5, 7, 9]), [9]);
-    assert!(second.may_adopt(9) && !second.may_adopt(7) && !second.may_adopt(5));
-    // The user's press 2.9 s before the first action still counts.
-    assert_eq!(second.since(9), acted);
-    // Past the first action's time, the window may be the user's.
-    let mut late = LateScan::new(at(3100), [5, 7, 9]).following(&first);
-    late.observe(at(3200), [5, 7, 9]);
-    assert!(!late.may_adopt(9));
-}
-
-#[test]
-fn a_window_no_look_decides_leaves_later_windows_their_own_start() {
-    let acted = crate::test_instant();
-    let at = |ms| acted + Duration::from_millis(ms);
-    // 9 is another app's window, which no look ever decides.
-    let first = LateScan::new(acted, [5]);
-    let second = LateScan::new(at(2000), [5, 9]).following(&first);
-    let mut third = LateScan::new(at(2900), [5, 9, 11]).following(&second);
-    third.observe(at(3000), [5, 9, 11, 13]);
-    assert_eq!(
-        [9, 11, 13].map(|id| third.since(id)),
-        [acted, at(2000), at(2900)]
-    );
-    // Past its own action's time 9 is no longer carried, and 11 still is.
-    let mut fourth = LateScan::new(at(4000), [5, 9, 11, 13]).following(&third);
-    fourth.observe(at(4100), [5, 9, 11, 13]);
-    assert!(!fourth.may_adopt(9) && fourth.may_adopt(11));
-    assert_eq!(fourth.since(11), at(2000));
 }
 
 #[test]
