@@ -26,7 +26,7 @@ const INSTRUCTIONS: &[&str] = &[
     "Agent Screen gives this session its own virtual display for operating GUI apps in the background.",
     "Use it whenever a task needs a screen: to open, operate or test a Mac app or a web page, click, type into or check something on screen, take a screenshot of an app, or log in to a site.",
     "Use launch_app where you would use open -a, and these tools where you would use AppleScript, System Events or screencapture, which act on the user's screen. Use open -a only to show the user something on their own screen when they ask for it.",
-    "Call create_display only when a task needs a screen, then launch_app or place_window to put windows on it.",
+    "When a task needs an app, call launch_app without display_id: it makes your display, opens the app there and returns a screenshot. Call create_display first only for another size or to place_window.",
     "Only when a task must happen on the user's own screen (such as a macOS permission dialog or a window that cannot move), call use_display to attach to a physical screen; it requires the user's opt-in and sends real input through the Input Queue.",
     "For a connected phone, call use_display with phone. Use computer to operate it directly. On a USB iPhone, tap app icons using screenshot coordinates. If a dialog appears or the picture stalls, take a fresh screenshot and check the result before retrying.",
     "Use computer directly with screenshot pixels. No tree is required. Where controls are available, get_window_state and act_on_element also work.",

@@ -1,5 +1,7 @@
 use super::*;
 
+mod carried;
+
 /// A scan of an action that started with no window there.
 fn scan_from(acted: Instant) -> LateScan {
     LateScan::new(acted, [])

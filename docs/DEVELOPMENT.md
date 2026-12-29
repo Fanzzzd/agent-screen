@@ -16,6 +16,7 @@ crates/store/      the SQLite state store and sealed records
 tests/e2e/         macOS MCP scripts, user-side e2e tests and the README demo recorder
 tests/linux-e2e/   automated Linux Beta headless E2E and GPUI lavapipe UI smoke suite
 tests/agent-evals/ `claude -p` against the real MCP server and a simulated app, to score tool text and the skill
+tests/speed-bench/ times Agent Screen against open-source computer-use tools in a macOS VM
 fuzz/              standalone cargo-fuzz targets for parsers and control wire input (offline)
 vendor/            GPUI's Metal renderer (`gpui_renderer_metal`), patched for continuous corners
 docs/              the agent snippet, client setup, Linux and Windows feasibility notes

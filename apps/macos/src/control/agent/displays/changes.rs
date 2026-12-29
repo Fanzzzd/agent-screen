@@ -8,12 +8,46 @@ use crate::model::{DEFAULT_SIZE, DisplayId};
 use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
+/// What the wait after an action is for.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(in crate::control::agent) enum SettleFor {
+    /// The agent is about to see or read the result.
+    Result,
+    /// The agent asked for no picture: the app only has to have taken the
+    /// input before the next one arrives.
+    NextInput,
+}
+
+impl SettleFor {
+    /// Whether the wait is over: `changed` says the display changed since
+    /// the action, `still` how long ago it last did, `acted` how long ago
+    /// the action was.
+    ///
+    /// An app may draw what an action did a moment after its first change,
+    /// as a page that turns red 400 ms after a click whose counter updates
+    /// at once (issue #16), so a result waits half a second whatever changed.
+    pub(in crate::control::agent) fn is_over(
+        self,
+        changed: bool,
+        still: Duration,
+        acted: Duration,
+    ) -> bool {
+        let least = match self {
+            Self::Result => 500,
+            Self::NextInput if changed => 0,
+            Self::NextInput => 250,
+        };
+        still >= Duration::from_millis(120) && acted >= Duration::from_millis(least)
+    }
+}
+
 /// Wait for the display to stop changing after an action, then bring back
 /// any window the action grew past the display's edges.
 pub(in crate::control::agent) async fn settle_display(
     core: &Entity<Core>,
     id: DisplayId,
     size: (f64, f64),
+    purpose: SettleFor,
     cx: &mut AsyncApp,
 ) {
     if is_user_display(core, id, cx) {
@@ -23,14 +57,14 @@ pub(in crate::control::agent) async fn settle_display(
             .await;
         return;
     }
-    wait_until_still(id, size, cx).await;
+    wait_until_still(id, size, purpose, cx).await;
     adopt_opened(core, id, cx).await;
     let moved = cx
         .background_executor()
         .spawn(async move { windows::keep_inside(id) })
         .await;
     if moved {
-        wait_until_still(id, size, cx).await;
+        wait_until_still(id, size, purpose, cx).await;
     }
     // Some apps resize after the display looked still: Calculator takes
     // over 300 ms to switch to Scientific. Look again a little later.
@@ -98,7 +132,8 @@ pub(in crate::control::agent) fn watch_for_changes(
     crate::control::ui_bridge::stream_want(id, "agent-warm", 30, px, cx);
     crate::control::ui_bridge::stream_want(id, "agent", 30, px, cx);
     let at = Instant::now();
-    ACTION_BASE.lock().insert(id, at);
+    let counted = crate::control::ui_bridge::stream_latest(id, cx).and_then(|l| l.counted());
+    ACTION_BASE.lock().insert(id, (at, counted));
     AGENT_COUNT_AT.lock().insert(id, at);
     // Safety valve if an action is sent without a follow-up `wait_until_still`
     // (for example, direct control-socket `click`): stop CPU luma scanning
@@ -196,12 +231,16 @@ fn keep_counting(id: DisplayId, cx: &mut AsyncApp) {
     .detach();
 }
 
-/// Wait until the display stops changing after an action, so the
-/// screenshot shows its result: no new frame for 120 ms, after the first
-/// change, or 500 ms with none; at most 1.5 s.
+/// Wait until the display stops changing after an action, as `purpose` asks;
+/// at most 1.5 s.
 /// While agents act, the display streams at 30 fps at thumbnail size, and
 /// ScreenCaptureKit only delivers a frame when something changed.
-async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
+pub(in crate::control::agent) async fn wait_until_still(
+    id: DisplayId,
+    size: (f64, f64),
+    purpose: SettleFor,
+    cx: &mut AsyncApp,
+) {
     if !crate::control::ui_bridge::stream_available() {
         cx.background_executor()
             .timer(Duration::from_millis(350))
@@ -215,16 +254,12 @@ async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
     let hold = hold_change_counting(id);
     let start = Instant::now();
     // The stream has been counting since the action, so no change after it
-    // is lost to a stream still starting. An app may draw what an action
-    // did a moment after its first change, as a page that turns red 400 ms
-    // after a click whose counter updates at once (issue #16): so whatever
-    // changed, the wait lasts half a second from the action, then until
-    // the display has been still for 120 ms.
-    let since = ACTION_BASE
+    // is lost to a stream still starting.
+    let (since, base) = ACTION_BASE
         .lock()
         .remove(&id)
-        .filter(|at| at.elapsed() < Duration::from_secs(5))
-        .unwrap_or(start);
+        .filter(|(at, _)| at.elapsed() < Duration::from_secs(5))
+        .unwrap_or((start, None));
     // Watch `Latest::changes` off the main thread instead of hopping onto the
     // UI thread every 30 ms. Uses the executor's timer so no worker thread blocks.
     let bg = cx.background_executor().clone();
@@ -242,12 +277,12 @@ async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
                 if now != last {
                     last = now;
                     quiet_since = Instant::now();
-                } else if quiet_since.elapsed() >= Duration::from_millis(120)
-                    && since.elapsed() >= Duration::from_millis(500)
-                {
+                }
+                let changed = base.is_some() && now != base;
+                if purpose.is_over(changed, quiet_since.elapsed(), since.elapsed()) {
                     break;
                 }
-                bg.timer(Duration::from_millis(30)).await;
+                bg.timer(Duration::from_millis(10)).await;
             }
         })
         .await;
@@ -265,8 +300,10 @@ async fn wait_until_still(id: DisplayId, size: (f64, f64), cx: &mut AsyncApp) {
 static AGENT_ACTIVE: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<DisplayId, Instant>>,
 > = std::sync::LazyLock::new(Default::default);
+/// When an action began, and the changes counted by then.
+type ActionBase = (Instant, Option<u64>);
 static ACTION_BASE: std::sync::LazyLock<
-    parking_lot::Mutex<std::collections::HashMap<DisplayId, Instant>>,
+    parking_lot::Mutex<std::collections::HashMap<DisplayId, ActionBase>>,
 > = std::sync::LazyLock::new(Default::default);
 static AGENT_COUNT_AT: std::sync::LazyLock<
     parking_lot::Mutex<std::collections::HashMap<DisplayId, Instant>>,

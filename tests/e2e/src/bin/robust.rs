@@ -90,13 +90,15 @@ impl Robust {
         self.client.tool("list_windows", args)
     }
 
+    /// The app's windows without its panels: with Caps Lock on, macOS shows
+    /// an indicator panel beside the text the app is editing.
     fn windows_of(&self, app: &str) -> Result<Vec<Window>> {
         Ok(self
             .list(false)?
             .windows()
             .context("list_windows gave no windows")?
             .into_iter()
-            .filter(|w| w.app == app)
+            .filter(|w| w.app == app && w.kind != "panel")
             .collect())
     }
 
@@ -565,6 +567,37 @@ impl Robust {
                 self.on_main_display("TextEdit")?,
                 cut(key.text(), 80)
             ),
+        );
+        // In one call, each window may show as the next key press starts. Only
+        // new ones count: a window of the second session's ended display can
+        // go back to the user's screen meanwhile.
+        let held: Vec<u64> = self
+            .windows_of("TextEdit")?
+            .iter()
+            .map(|w| w.window_id)
+            .collect();
+        self.computer(json!({
+            "action": "key",
+            "text": "cmd+n",
+            "then": [
+                { "action": "key", "text": "cmd+n" },
+                { "action": "key", "text": "cmd+n" },
+            ],
+        }))?;
+        let pressed = Instant::now();
+        let mut opened = 0;
+        while opened < 3 && pressed.elapsed() < Duration::from_secs(5) {
+            sleep_ms(100);
+            opened = self
+                .windows_of("TextEdit")?
+                .iter()
+                .filter(|w| !held.contains(&w.window_id))
+                .count();
+        }
+        check(
+            "windows a batch of key presses opens all land on the display",
+            opened == 3,
+            format!("{opened} of 3 after {} ms", pressed.elapsed().as_millis()),
         );
         sleep_ms(3500);
         // Past the cold start too, or the late window is the agent's.
