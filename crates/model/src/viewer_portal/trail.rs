@@ -166,21 +166,15 @@ impl PointerTrail {
         travel
     }
 
-    /// The packet moved, and its rounded delta starts at `delivered`, which is
-    /// no place of its own. A device with counts always reports them when it
-    /// moves; for any other, a nearer place explains the packet better.
+    /// An event an app posted: it starts where the last one was delivered. A
+    /// device with counts reports them on every move, so a packet without them
+    /// isn't its own. For any other device the nearer place decides.
     fn posted(&self, delivered: Point, from: Point, raw: Point) -> bool {
-        let nearer = |at| dist_sq(from, delivered) < dist_sq(from, at);
-        close_pt(from, delivered, 0.5)
-            && self.here != delivered
-            && !self
-                .corrections
-                .iter()
-                .any(|c| close_pt(c.to, delivered, 0.5))
-            && self.uncorrected.is_none_or(|at| at != raw && nearer(at))
-            && (0..self.places())
-                .map(|i| self.place(i))
-                .all(|at| at != raw && (self.counted || nearer(at)))
+        self.corrections.is_empty()
+            && from != raw
+            && !self.starts_stale(from)
+            && close_pt(from, delivered, 0.5)
+            && (self.counted || dist_sq(from, delivered) < dist_sq(from, self.here))
     }
 
     fn places(&self) -> usize {

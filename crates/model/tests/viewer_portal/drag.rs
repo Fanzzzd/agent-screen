@@ -380,8 +380,9 @@ fn a_posted_drag_keeps_its_travel_through_reversals() {
                 (dx * part, dy * part)
             })
         };
-        let steps = eased((0.75, 0.25), 1)
-            .chain(eased((31.25, 5.75), 6))
+        let steps = [(1.625, 0.); 2]
+            .into_iter()
+            .chain(eased((28., 6.), 6))
             .chain(eased((-44., -10.), 7));
         for (time, step) in (30..).step_by(16).zip(steps) {
             let at = portal.target().unwrap();
@@ -391,7 +392,7 @@ fn a_posted_drag_keeps_its_travel_through_reversals() {
             });
             point = (point.0 + step.0, point.1 + step.1);
             dragging |= (point.0 - start.0 - 4.).hypot(point.1 - start.1) >= 3.;
-            assert_eq!(matches!(routed, Route { .. }), dragging);
+            assert_eq!(matches!(routed, Hold { .. }), !dragging);
             if !dragging {
                 continue;
             }
