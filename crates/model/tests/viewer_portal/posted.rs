@@ -140,7 +140,8 @@ impl Hand {
         let places = earlier.clone().chain(self.corrected.iter().copied());
         let at_rest = places.clone().any(|p| p == raw) && earlier.chain([raw]).any(fits);
         // Without counts the device could have made the same move.
-        let moved = !self.counted && places.into_iter().any(fits);
+        let rounds = |p: Point| ((raw.0 - p.0).round(), (raw.1 - p.1).round()) == delta;
+        let moved = !self.counted && places.into_iter().any(|p| p != at && rounds(p));
         self.ambiguous |= at_rest || moved;
         let routed = self.send(PortalInput {
             motion: PortalMotion::quartz(delta, STILL),
@@ -196,4 +197,12 @@ fn a_posted_drag_back_to_where_the_press_was_is_no_rest() {
     let mut hand = Hand::new(2., Press::Corrected);
     hand.step((-10., 0.)).unwrap();
     assert!(hand.dragging && !hand.ambiguous);
+}
+
+#[test]
+fn half_a_point_only_fits_the_place_that_rounds_to_the_delta() {
+    let mut hand = Hand::new(2., Press::OnEntry);
+    hand.step((-1., 0.)).unwrap();
+    hand.step((2.5, 2.)).unwrap();
+    assert!(!hand.dragging && !hand.ambiguous);
 }

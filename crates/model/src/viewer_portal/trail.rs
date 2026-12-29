@@ -179,7 +179,13 @@ impl PointerTrail {
     /// is posted or at rest. For any other device the nearest place decides.
     fn posted(&self, delivered: Point, from: Point, raw: Point) -> bool {
         let fits = |at| close_pt(from, at, QUARTZ_ROUNDING);
-        let nearer = |at| !fits(at) || dist_sq(from, delivered) < dist_sq(from, at);
+        // A tie is no evidence unless the place rounds to the same delta.
+        let delta = travel(from, raw);
+        let rounds = |at| {
+            let (x, y) = travel(at, raw);
+            close_pt((x.round(), y.round()), delta, 1e-6)
+        };
+        let nearer = |at| !rounds(at) || dist_sq(from, delivered) < dist_sq(from, at);
         let places = (0..self.places()).map(|i| self.place(i));
         // A report at rest measures from where it is or from an earlier place.
         let mut earlier = [raw, self.here].into_iter().chain(self.uncorrected);
