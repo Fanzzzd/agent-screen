@@ -213,10 +213,12 @@ fn replay(acts: &[Act]) -> Result<bool, TestCaseError> {
             Base::Uncorrected => hw.uncorrected.unwrap_or(hw.last),
         };
         // Without counts, a move that ends on a place or reports no delta is
-        // the same packet as a report at rest.
+        // the same packet as a report at rest. One that starts where the last
+        // was delivered is posted by an app, see `posted`.
+        let posted = (at(base).0 - p.target().unwrap().0).abs() <= 0.5;
         let resting = same(raw, base) || hw.places.iter().any(|place| same(raw, place.0));
         let source = match act.source {
-            Source::Uncounted if resting => Source::Counted,
+            Source::Uncounted if resting || posted => Source::Counted,
             source => source,
         };
         let is_device = source == Source::Device;

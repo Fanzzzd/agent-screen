@@ -1,6 +1,7 @@
 #![cfg(test)]
 
 mod drag;
+mod posted;
 mod presses;
 mod timelines;
 mod window;

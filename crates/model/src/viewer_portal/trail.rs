@@ -5,6 +5,9 @@ use super::{
 use alloc::collections::VecDeque;
 use core::cmp::Ordering;
 
+/// Half a point, and room for the arithmetic.
+const QUARTZ_ROUNDING: f64 = 0.5 + 1e-6;
+
 /// Direction only. The operating system applies its own speed curve to device counts.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct DeviceDirection(Ordering, Ordering);
@@ -148,7 +151,11 @@ impl PointerTrail {
             PortalMotion::Quartz {
                 direction: None, ..
             } if self.posted(delivered, from, input.raw) => {
-                (Origin::default(), travel(delivered, input.raw))
+                let origin = Origin {
+                    earliest: 0,
+                    likeliest: self.corrections.len(),
+                };
+                (origin, travel(delivered, input.raw))
             }
             PortalMotion::Quartz { direction, .. } => {
                 let origin = self.quartz_origin(input, from, direction);
@@ -166,16 +173,18 @@ impl PointerTrail {
         travel
     }
 
-    /// An event an app posted: it starts where the last one was delivered,
-    /// nearer than to any place the hardware pointer was. A device with counts
-    /// reports them on every move, so a packet without them isn't its own.
+    /// An event an app posted: it starts where the last one was delivered.
+    /// Quartz rounds a delta, so it fits any place within half a point. A
+    /// device with counts reports them on every move, so a packet without them
+    /// is posted or at rest. For any other device the nearest place decides.
     fn posted(&self, delivered: Point, from: Point, raw: Point) -> bool {
-        let nearer = |at| dist_sq(from, delivered) < dist_sq(from, at);
-        self.corrections.is_empty()
-            && (raw != self.here || raw != from)
-            && close_pt(from, delivered, 0.5)
-            && self.uncorrected.is_none_or(nearer)
-            && (self.counted || nearer(self.here))
+        let fits = |at| close_pt(from, at, QUARTZ_ROUNDING);
+        let nearer = |at| !fits(at) || dist_sq(from, delivered) < dist_sq(from, at);
+        let places = (0..self.places()).map(|i| self.place(i));
+        // A report at rest measures from where it is or from an earlier place.
+        let mut earlier = [raw, self.here].into_iter().chain(self.uncorrected);
+        let resting = places.clone().any(|at| at == raw) && earlier.any(fits);
+        fits(delivered) && !resting && (self.counted || places.chain(self.uncorrected).all(nearer))
     }
 
     fn places(&self) -> usize {
