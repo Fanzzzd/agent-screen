@@ -31,6 +31,7 @@ fn main() -> ExitCode {
         &[
             ("AGENTSCREEN_LANG", "en"),
             ("AGENTSCREEN_DISCONNECT_GRACE_MS", "800"),
+            ("AGENTSCREEN_FINISH_IDLE_MS", "1500"),
         ],
         test,
     )
@@ -41,7 +42,37 @@ fn client() -> Result<McpClient> {
     McpClient::start(&[("E2E_CLIENT_NAME", "endedreason")])
 }
 
+/// `finish` on the last action: the display ends by itself, unless the agent
+/// goes on.
+fn finished(client: &McpClient) -> Result<()> {
+    let id = client
+        .call("create_display", json!({ "title": "Finished" }))?
+        .display_id()
+        .context("create_display gave no display_id")?;
+    let look = json!({ "display_id": id, "action": "screenshot", "finish": "close" });
+    client.call("computer", look.clone())?;
+    client.call("list_windows", json!({ "display_id": id }))?;
+    sleep_ms(2500);
+    let open = client.tool("list_windows", json!({ "display_id": id }))?;
+    check(
+        "a call after finish keeps the display open",
+        !open.is_error,
+        open.text(),
+    );
+    client.call("computer", look)?;
+    sleep_ms(2500);
+    let over = client.tool("list_windows", json!({ "display_id": id }))?;
+    check(
+        "a finished display ends by itself",
+        over.is_error && over.text().contains("this session ended it"),
+        over.text(),
+    );
+    sleep_ms(1000);
+    Ok(())
+}
+
 fn test() -> Result<()> {
+    finished(&client()?)?;
     let from = log().len();
     let first = client()?;
     let a = first

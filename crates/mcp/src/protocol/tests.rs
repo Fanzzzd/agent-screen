@@ -27,6 +27,7 @@ fn control_method_catalog_snapshot_matches() {
       "createDisplay | acting=false rejoin=false replace=false move_replace=false notes=false",
       "useDisplay | acting=false rejoin=false replace=false move_replace=false notes=false",
       "endDisplay | acting=false rejoin=false replace=false move_replace=false notes=false",
+      "finishDisplay | acting=false rejoin=false replace=false move_replace=false notes=false",
       "recordStart | acting=false rejoin=false replace=false move_replace=false notes=false",
       "recordStop | acting=false rejoin=false replace=false move_replace=false notes=false",
       "settle | acting=false rejoin=false replace=false move_replace=false notes=false",
@@ -459,6 +460,7 @@ fn window_requests_serialize_to_expected_wire_json() {
             width: Some(800.0),
             height: Some(600.0),
         },
+        "finishDisplay": FinishDisplayRequest { display_id: 7, disposition: "close".into() },
         "setDisposition": SetDispositionRequest {
             display_id: 7,
             window_id: Some(12),
@@ -480,6 +482,10 @@ fn window_requests_serialize_to_expected_wire_json() {
     insta::with_settings!({ sort_maps => true }, {
         insta::assert_json_snapshot!(sample, @r###"
         {
+          "finishDisplay": {
+            "displayId": 7,
+            "disposition": "close"
+          },
           "launchApp": {
             "app": "Safari",
             "arguments": null,

@@ -1,6 +1,7 @@
 //! The computer tool: input to a whole display.
 
 use super::super::args::opt_whole_i64;
+use super::apps::DispositionParam;
 use super::parameters::{
     AtStepEndParam, Coordinate, DisplayIdParam, ExpectSecondsParam, InSecondsParam, PurposeParam,
     Region, TurnParam,
@@ -70,6 +71,7 @@ impl NextAction {
             then: None,
             duration: self.duration,
             screenshot: None,
+            finish: None,
             real_input: None,
             via_input_method: None,
             input_source: None,
@@ -103,6 +105,8 @@ pub(crate) struct ComputerParams {
     pub(crate) duration: Option<f64>,
     /// false returns only the action's text, without the screenshot, for steps you don't need to see, such as a run of key presses. Default true.
     pub(crate) screenshot: Option<bool>,
+    /// On your own Mac display, not a phone or the user's screen, with the action you expect to be the task's last there: close its windows once the user dismisses the display, or keep them for the user. It replaces set_disposition and end_display, so answer as soon as the screenshot shows the result: the display ends by itself after a minute. If it doesn't show it, go on: your next call on the display keeps it open, until you pass finish again or call end_display.
+    pub(crate) finish: Option<DispositionParam>,
     /// Use the real pointer after background input failed. Applies to left_click, double_click, triple_click, left_click_drag and left_mouse_down. On an Agent Display, right_click requires a grant opened by Auto or YOLO.
     pub(crate) real_input: Option<bool>,
     /// For type and key: send the keys through the user's input method (pinyin, Japanese, Korean) so they compose; text is then the keys to press, such as "nihao " for 你好. Compose and commit in one call, at most 250 keys. It briefly brings the app to the front and uses the user's keyboard: only to test input-method behavior.
@@ -127,6 +131,7 @@ pub(super) fn tools() -> Vec<Value> {
             "Each action returns a fresh screenshot, unless screenshot is false; wait and cursor_position return text only,",
             "and zoom returns a region at up to twice the detail, to read small text (aim with the full screenshot).",
             "When you know the next steps already, send them together in then: one call, one screenshot at the end.",
+            "On the last step you expect, pass finish too: it saves you the calls that tidy up.",
             "For a result that takes time, such as a page load, a report or a sent message, call wait_for_change instead of wait:",
             "it returns as soon as the window's tree changes, with what changed. On a phone, or where wait_for_change is refused, use wait.",
             "type sends about 200 characters a second: for long text in a field, use act_on_element insert_text.",

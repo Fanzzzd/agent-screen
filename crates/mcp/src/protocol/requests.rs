@@ -16,6 +16,14 @@ pub struct DisplayOnlyRequest {
     pub display_id: i64,
 }
 
+/// Request for `finishDisplay`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinishDisplayRequest {
+    pub display_id: i64,
+    pub disposition: String,
+}
+
 /// Request for `agentReady` greeting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

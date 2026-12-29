@@ -21,6 +21,9 @@ pub(super) async fn computer(
     cancel: &CancellationToken,
 ) -> Result<Answer, ControlError> {
     use ComputerActionParam as A;
+    if p.action == A::Wait {
+        stay_open(p.display_id.0, control, cancel).await;
+    }
     let then = p.then.take().unwrap_or_default();
     if then.is_empty() {
         return Request::parse(p, purpose, control, cancel)?.run().await;
@@ -50,6 +53,16 @@ pub(super) async fn computer(
         })?;
     }
     run_in_order(&steps, image).await
+}
+
+/// A wait runs here, so the app doesn't hear that the agent goes on with a
+/// display it had finished. Any call on the display says so.
+async fn stay_open(display_id: i64, control: &Control, cancel: &CancellationToken) {
+    let request = DisplayOnlyRequest { display_id };
+    control
+        .call_cancellable(ControlMethod::CursorPosition, &request, cancel)
+        .await
+        .ok();
 }
 
 /// The most actions one call runs after its first.

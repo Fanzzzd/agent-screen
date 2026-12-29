@@ -186,7 +186,7 @@ async fn cancelling_wait_for_control_sends_cancel_with_matching_wait_id() {
 }
 
 #[tokio::test]
-async fn cancelling_computer_wait_returns_promptly_without_control_calls() {
+async fn cancelling_computer_wait_returns_promptly_and_sends_no_input() {
     let app = gated_app("never", json!({}));
     let cancel = CancellationToken::new();
     let sess = session();
@@ -204,7 +204,11 @@ async fn cancelling_computer_wait_returns_promptly_without_control_calls() {
         .expect("cancelled wait must error");
     assert!(err.message.contains("cancelled"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(app.requests.lock().is_empty());
+    let sent = app.requests.lock().clone();
+    assert!(
+        sent.iter().all(|(method, _)| method == "cursorPosition"),
+        "{sent:?}"
+    );
 }
 
 async fn cancel_at(tool: &str, request: Value, expected: &[&'static str], reply: Value) {
