@@ -355,3 +355,37 @@ fn a_stationary_repost_can_rebase_quartz_but_not_device_motion() {
         938.,
     );
 }
+
+/// Posted events start at the location the last one was delivered at. They
+/// carry no device counts, and Quartz rounds their deltas.
+#[test]
+fn a_posted_drag_keeps_its_travel_through_reversals() {
+    for scale in [0.8, 1.2167, 2., 3.] {
+        let (width, height) = (AGENT_BOUNDS.width / scale, AGENT_BOUNDS.height / scale);
+        let picture = Rect::new(0., 0., width, height);
+        let geometry = PortalGeometry::new(7, 42, picture, AGENT_BOUNDS, 24., true);
+        let start = picture.mid();
+        let (mut portal, from) = visit(geometry, start, 0);
+        portal.send(device(Move, (from.0 + 4., from.1), (4., 0.), 10));
+        portal.send(down(0, portal.target().unwrap(), 20));
+        let mut point = (start.0 + 4., start.1);
+        let turns = [(0.75, 0.25, 1), (31.25, 5.75, 6), (-44., -10., 7)];
+        let steps = turns.into_iter().flat_map(|(dx, dy, count)| {
+            let step = (dx / f64::from(count), dy / f64::from(count));
+            (0..count).map(move |_| step)
+        });
+        for (time, step) in (30..).step_by(16).zip(steps) {
+            let at = portal.target().unwrap();
+            portal.send(PortalInput {
+                motion: PortalMotion::quartz((step.0.round(), step.1.round()), STILL),
+                ..ev(Drag(0), (at.0 + step.0, at.1 + step.1), STILL, time)
+            });
+            point = (point.0 + step.0, point.1 + step.1);
+            let got = portal.surrogate().unwrap();
+            assert!(
+                (got.0 - point.0).hypot(got.1 - point.1) < 1.,
+                "scale {scale}, {time} ms: {got:?} expected {point:?}"
+            );
+        }
+    }
+}

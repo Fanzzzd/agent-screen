@@ -1,6 +1,6 @@
 use super::{
     ABSOLUTE_TOLERANCE, ENTRY_WARP_GRACE, Point, PortalEventKind, PortalInput, PortalMotion, Stamp,
-    close_pt, is_finite_point,
+    close_pt, dist_sq, is_finite_point,
 };
 use alloc::collections::VecDeque;
 use core::cmp::Ordering;
@@ -119,8 +119,9 @@ impl PointerTrail {
         });
     }
 
-    /// The packet's travel in screen points.
-    pub(super) fn travel(&mut self, input: PortalInput) -> Point {
+    /// The packet's travel in screen points. The last packet was delivered at
+    /// `delivered`, whatever its own location.
+    pub(super) fn travel(&mut self, input: PortalInput, delivered: Point) -> Point {
         let delta = input.motion.delta();
         let is_move = input.kind == PortalEventKind::Move;
         self.counted |= !matches!(
@@ -144,6 +145,12 @@ impl PointerTrail {
                 }
                 return delta;
             }
+            PortalMotion::Quartz {
+                direction: None, ..
+            } if self.posted(delivered, from, input.raw) => {
+                self.restart(input.raw);
+                return travel(delivered, input.raw);
+            }
             PortalMotion::Quartz { direction, .. } => {
                 let origin = self.quartz_origin(input, from, direction);
                 let travel = self.quartz_travel(origin.likeliest, input.raw, from, delta);
@@ -158,6 +165,16 @@ impl PointerTrail {
             self.uncorrected = None;
         }
         travel
+    }
+
+    /// The packet moved, and its rounded delta starts at `delivered`, nearer
+    /// than to anywhere the pointer was.
+    fn posted(&self, delivered: Point, from: Point, raw: Point) -> bool {
+        let places = (0..self.places()).map(|i| self.place(i));
+        close_pt(from, delivered, 0.5)
+            && places
+                .chain(self.uncorrected)
+                .all(|at| at != raw && dist_sq(from, delivered) < dist_sq(from, at))
     }
 
     fn places(&self) -> usize {

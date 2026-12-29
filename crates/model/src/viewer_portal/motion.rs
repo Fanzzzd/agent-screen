@@ -53,7 +53,7 @@ impl ActivePortal {
         let delta = if self.motion_mode == MotionMode::Absolute {
             (0., 0.)
         } else {
-            self.trail.travel(input)
+            self.trail.travel(input, self.last_target)
         };
         match self.motion_mode {
             MotionMode::Absolute => self.user_screen(users).map_or(self.virtual_pos, |screen| {
