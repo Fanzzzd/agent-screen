@@ -48,7 +48,7 @@ pub(super) fn process_identity(pid: i32) -> Option<DaemonProcessId> {
         // SAFETY: `proc_bsdinfo` is a plain C struct; zero-initialization is valid.
         std::mem::zeroed()
     };
-    let size = i32::try_from(std::mem::size_of::<libc::proc_bsdinfo>()).ok()?;
+    let size = i32::try_from(size_of::<libc::proc_bsdinfo>()).ok()?;
     let read = unsafe {
         // SAFETY: `info` is valid and aligned for `size` bytes of `PROC_PIDTBSDINFO`.
         libc::proc_pidinfo(pid, libc::PROC_PIDTBSDINFO, 0, (&raw mut info).cast(), size)
@@ -162,7 +162,7 @@ fn list_all_pids() -> Vec<i32> {
     }
     let cap = usize::try_from(needed).unwrap_or(0).saturating_add(64);
     let mut pids = vec![0i32; cap];
-    let Ok(bytes) = i32::try_from(pids.len().saturating_mul(std::mem::size_of::<i32>())) else {
+    let Ok(bytes) = i32::try_from(pids.len().saturating_mul(size_of::<i32>())) else {
         return Vec::new();
     };
     let count = unsafe {
@@ -209,7 +209,7 @@ fn list_process_fds(pid: i32) -> Vec<libc::proc_fdinfo> {
     let Ok(bytes) = usize::try_from(bytes) else {
         return Vec::new();
     };
-    let entry_size = std::mem::size_of::<libc::proc_fdinfo>();
+    let entry_size = size_of::<libc::proc_fdinfo>();
     if bytes == 0 || entry_size == 0 {
         return Vec::new();
     }

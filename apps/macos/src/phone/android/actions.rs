@@ -38,7 +38,6 @@ pub(super) fn perform_adb(
     apps: &mut Option<Vec<String>>,
 ) -> Result<(), String> {
     check_generation(&info.id, expected_gen)?;
-    let serial = &info.serial;
     let px = |(x, y): (f64, f64)| (x.round().to_string(), y.round().to_string());
     let swipe = |from, to, dur: u64| {
         let ((x1, y1), (x2, y2)) = (px(from), px(to));
@@ -86,30 +85,7 @@ pub(super) fn perform_adb(
             duration_ms,
         } => swipe(*from, *to, duration_ms.unwrap_or(300).clamp(50, 5000))?,
         PhoneAction::Scroll(scroll) => {
-            let screen = if info.screen_size.0 > 0 && info.screen_size.1 > 0 {
-                info.screen_size
-            } else {
-                match adb_checked(
-                    info,
-                    expected_gen,
-                    &["shell", "wm", "size"],
-                    Duration::from_secs(3),
-                ) {
-                    Ok(bytes) => parse_wm_size(&bytes).unwrap_or_else(|| {
-                        tracing::warn!(
-                            "android {serial}: could not parse wm size; falling back to 1080x2400 for scroll"
-                        );
-                        (1080, 2400)
-                    }),
-                    Err(err) => {
-                        check_generation(&info.id, expected_gen)?;
-                        tracing::warn!(
-                            "android {serial}: screen size unknown and wm size probe failed ({err}); falling back to 1080x2400 for scroll"
-                        );
-                        (1080, 2400)
-                    }
-                }
-            };
+            let screen = scroll_screen_size(info, expected_gen)?;
             let (from, to, dur) = scroll.to_swipe(5, screen);
             swipe(from, to, dur)?;
         }
@@ -159,6 +135,35 @@ pub(super) fn perform_adb(
         }
     }
     Ok(())
+}
+
+/// Resolve the phone's screen size for scroll-to-swipe conversion, probing
+/// `wm size` once if discovery has not cached dimensions yet.
+fn scroll_screen_size(info: &PhoneInfo, expected_gen: u64) -> Result<(u32, u32), String> {
+    if info.screen_size.0 > 0 && info.screen_size.1 > 0 {
+        return Ok(info.screen_size);
+    }
+    let serial = &info.serial;
+    match adb_checked(
+        info,
+        expected_gen,
+        &["shell", "wm", "size"],
+        Duration::from_secs(3),
+    ) {
+        Ok(bytes) => Ok(parse_wm_size(&bytes).unwrap_or_else(|| {
+            tracing::warn!(
+                "android {serial}: could not parse wm size; falling back to 1080x2400 for scroll"
+            );
+            (1080, 2400)
+        })),
+        Err(err) => {
+            check_generation(&info.id, expected_gen)?;
+            tracing::warn!(
+                "android {serial}: screen size unknown and wm size probe failed ({err}); falling back to 1080x2400 for scroll"
+            );
+            Ok((1080, 2400))
+        }
+    }
 }
 
 /// Start `app` (a package or `package/activity` component) on the phone.

@@ -296,7 +296,7 @@ fn spawn_anchor_threads(listener: TcpListener, anchor: Arc<AnchorInner>) -> Resu
     let proxy_anchor = Arc::clone(&anchor);
     std::thread::Builder::new()
         .name(format!("adb-proxy-{}", anchor.adb_epoch))
-        .spawn(move || run_proxy_listener(listener, &proxy_anchor))
+        .spawn(move || run_proxy_listener(&listener, &proxy_anchor))
         .map_err(|e| format!("could not start ADB daemon proxy thread: {e}"))?;
 
     std::thread::Builder::new()
@@ -453,7 +453,7 @@ impl Drop for ListenerExitGuard<'_> {
     }
 }
 
-fn run_proxy_listener(listener: TcpListener, anchor: &Arc<AnchorInner>) {
+fn run_proxy_listener(listener: &TcpListener, anchor: &Arc<AnchorInner>) {
     let _exit_guard = ListenerExitGuard(anchor);
     loop {
         if anchor.retired.load(Ordering::Acquire)

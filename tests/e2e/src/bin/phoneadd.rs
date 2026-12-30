@@ -22,7 +22,7 @@
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e phoneadd
 
 use std::io::{Read, Write};
-use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::net::{Shutdown, SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::ExitCode;
 use std::sync::Arc;
@@ -128,6 +128,9 @@ impl FakeAdbDaemon {
                 if payload == b"host:track-devices" && conn.write_all(b"OKAY").is_ok() {
                     held.push(conn);
                 }
+            }
+            for conn in held {
+                conn.shutdown(Shutdown::Both).ok();
             }
         });
         Ok(Self {

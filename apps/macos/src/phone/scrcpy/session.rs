@@ -90,7 +90,7 @@ impl Session {
     ) -> Result<Self, String> {
         Self::start_with_target(
             serial,
-            AdbTarget::Transport {
+            &AdbTarget::Transport {
                 id: transport_id.to_owned(),
                 adb_epoch,
             },
@@ -111,7 +111,7 @@ impl Session {
     ) -> Result<Self, String> {
         Self::start_with_target(
             serial,
-            AdbTarget::Serial(serial.to_owned()),
+            &AdbTarget::Serial(serial.to_owned()),
             owner_id,
             startup_cancelled,
             control_revoked,
@@ -121,7 +121,7 @@ impl Session {
 
     fn start_with_target(
         serial: &str,
-        target: AdbTarget,
+        target: &AdbTarget,
         owner_id: u64,
         startup_cancelled: impl Fn() -> bool,
         control_revoked: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -138,7 +138,7 @@ impl Session {
         let jar = server_path().ok_or(
             "scrcpy-server is missing; run apps/macos/scripts/scrcpy.sh or set AGENTSCREEN_SCRCPY_SERVER",
         )?;
-        push_server(&target, serial, &jar)?;
+        push_server(target, serial, &jar)?;
         check_cancelled()?;
 
         let scid = random_scid();
@@ -158,7 +158,7 @@ impl Session {
             _daemon_lease: None,
         };
         check_cancelled()?;
-        let (child, daemon_lease) = spawn_server(&target, serial, scid)?;
+        let (child, daemon_lease) = spawn_server(target, serial, scid)?;
         half.child = Some(child);
         half._daemon_lease = daemon_lease;
 

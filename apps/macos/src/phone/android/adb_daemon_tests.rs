@@ -77,6 +77,9 @@ fn live_daemon_anchor_relays_and_rejects_host_kill() {
                 conn.write_all(b"OKAY00040029").unwrap();
             }
         }
+        for conn in trackers {
+            conn.shutdown(Shutdown::Both).ok();
+        }
     });
 
     let lease = attach_to_addrs(&[addr]).unwrap();
