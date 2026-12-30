@@ -479,17 +479,24 @@ pub(super) fn sent_note<'a>(r: &Value, nothing_sent: &'a str) -> &'a str {
     }
 }
 
+const NO_USER_SCREEN: &str = autonomy::Blocker::NoUserScreen.waiting_on();
+
 /// In Auto or YOLO, what an `input_pending` adds: the request asks no
 /// card and runs once the user's hands rest, while a call waits on it.
 pub(super) fn mode_note(state: &Value) -> String {
     let mode = crate::autonomy::mode();
-    let waiting = state["requests"][0]["waitingOn"].as_str();
-    match waiting {
+    let request = &state["requests"][0];
+    let last = request["lastWaitingOn"].as_str();
+    match request["waitingOn"].as_str() {
         Some("approval") | None => String::new(),
+        Some("detached") if mode.acts() && last == Some(NO_USER_SCREEN) => format!(
+            "No screen of the user's is on, as with the lid closed ({NO_USER_SCREEN}). Real input runs only while its red glow shows on their screen, so nothing runs this now, and a retry or input_queue wait answers the same until a screen is on: use a background action instead, or withdraw it and tell the user. "
+        ),
         // The call that waited on it timed out: nothing runs it now.
         Some(on @ "detached") if mode.acts() => format!(
-            "The user's Autonomy Mode is {}: no card asks them, but your call stopped waiting (waitingOn: {on}), and the request runs only while a call waits on it: retry the same action or call input_queue wait. ",
-            mode.as_str()
+            "The user's Autonomy Mode is {}: no card asks them, but your call stopped waiting (waitingOn: {on}, lastWaitingOn: {}), and the request runs only while a call waits on it: retry the same action or call input_queue wait. ",
+            mode.as_str(),
+            last.unwrap_or("pending"),
         ),
         Some(on) if mode.acts() => format!(
             "The user's Autonomy Mode is {}: no card asks them; the request runs once their hands rest (waitingOn: {on}), while the same call or input_queue wait waits. ",

@@ -16,8 +16,7 @@
 //! (`debugRegather`), the script moves the window onto the spare, as macOS
 //! drops a window when the displays change, and checks it stays there
 //! until the second spare's display change, whose regather must bring it
-//! back. The old regather
-//! counted a spare as an Agent Display and left it there, out of sight.
+//! back: a spare is no Agent Display, and the window is out of sight there.
 //! With `E2E_LOG=FILE` it also reads the app's log: the window is back, and
 //! nothing went to your screen or vanished. `E2E_DIA=1` uses a new window of
 //! your running Dia in place of Field, and closes only that window.
@@ -31,8 +30,9 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, check, e2e_main, e2e_println, field_app, fixture, json, kill_ours, our_binary, pid_of,
-    probe, run, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app,
+    Control, check, e2e_log_text as display_log, e2e_main, e2e_println, field_app, fixture, json,
+    kill_ours, our_binary, pid_of, probe, run, sh_lenient, skip, sleep_ms, start_test_app,
+    stop_test_app,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -71,14 +71,6 @@ fn dia_pid() -> Option<i64> {
         .lines()
         .next()
         .and_then(|l| l.trim().parse().ok())
-}
-
-fn display_log() -> String {
-    fs_err::read_to_string(
-        std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join("Library/Logs/Agent Screen/displays-e2e.log"),
-    )
-    .unwrap_or_default()
 }
 
 /// A display's frame in global points.

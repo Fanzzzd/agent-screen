@@ -5,7 +5,7 @@ use super::super::windows::frame_window;
 use super::super::windows::strays::{AppIds, is_named};
 use super::ask::Asked;
 use super::current_window::{Now, where_now};
-use super::request::{card_note, request_window, request_window_with};
+use super::request::{card_note, request_window};
 use super::transfer::Transfer;
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
@@ -191,6 +191,7 @@ pub(in crate::control::agent) async fn take_held(
                 None,
                 timeout,
                 intent,
+                None,
                 cx,
             )
             .await?
@@ -297,14 +298,10 @@ async fn via_window_turn(
                     Now::Held(h) => Some(h),
                     Now::Users(_) => None,
                     Now::Unheld => {
-                        return Err(ControlError::failed(format!(
-                            "the {app} window moved to another display while waiting, so nothing moved. Call list_windows on your displays, then place_window again"
-                        )));
+                        return Err(super::moved_error(&app, "waiting"));
                     }
                     Now::Gone => {
-                        return Err(ControlError::failed(format!(
-                            "the {app} window closed while waiting"
-                        )));
+                        return Err(super::closed_error(&app, "waiting"));
                     }
                 };
                 // The card waits only what the call has left: the timeout
@@ -325,6 +322,7 @@ async fn via_window_turn(
                     Some(seq),
                     Some(left),
                     intent,
+                    None,
                     cx,
                 )
                 .await?
@@ -335,7 +333,7 @@ async fn via_window_turn(
                 // ended source goes through the Review Display decision
                 // (card in Ask/Auto, direct in YOLO) (#414).
                 let rem = timeout.unwrap_or(120.0).clamp(1.0, 600.0);
-                request_window_with(
+                request_window(
                     core,
                     id,
                     initial,

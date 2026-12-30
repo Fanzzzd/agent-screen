@@ -1,5 +1,5 @@
-use super::Shell;
 use super::bootstrap::watch_input;
+use super::{Dismissal, Shell};
 use crate::core::Core;
 use crate::i18n::t;
 use crate::mac::permissions::{self, Permission};
@@ -276,8 +276,8 @@ impl Shell {
     }
 
     pub(crate) fn relaunch(&mut self, cx: &mut Context<Self>) {
-        permissions::relaunch();
-        self.quit(cx);
+        let what = crate::mac::relocate::bundle().map_or(Dismissal::App, Dismissal::Reopen);
+        self.dismiss(what, cx);
     }
 
     /// Move to Applications: copy the bundle there off the main thread,
@@ -312,8 +312,9 @@ impl Shell {
             shell
                 .update(cx, |shell, cx| match moved {
                     Ok(dest) => {
-                        permissions::relaunch_bundle(&dest);
-                        shell.quit(cx);
+                        shell.moving = setup::MoveStep::Idle;
+                        shell.push_setup(cx);
+                        shell.dismiss(Dismissal::Reopen(dest), cx);
                     }
                     Err(MoveError::Exists(_)) => {
                         shell.moving = setup::MoveStep::AskReplace;

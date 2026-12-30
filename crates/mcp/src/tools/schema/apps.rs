@@ -32,7 +32,8 @@ pub(crate) struct AppNotesParams {
 
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct LaunchAppParams {
-    pub(crate) display_id: DisplayIdParam,
+    /// The display to open on. Without it, the app opens on this session's own display, made at the default size if there is none.
+    pub(crate) display_id: Option<DisplayIdParam>,
     /// App name ("Safari", "Finder"), bundle id ("com.apple.Safari") or the absolute path of an .app bundle ("/tmp/build/MyApp.app"). Required, except on a phone with open.
     pub(crate) app: Option<String>,
     /// A URL (https://…, file://…) or a file path starting with / or ~/ to open in the app. Relative paths are refused.
@@ -86,7 +87,8 @@ pub(super) fn tools() -> Vec<Value> {
             "launch_app",
             "Launch an app on the display",
             &[
-                "Open an app in the background and put its new window on the display. If the app is already running,",
+                "Open an app in the background and put its new window on the display. The reply has a screenshot of the display with the window,",
+                "and, when you gave no display_id, display: what create_display returns. If the app is already running,",
                 "Agent Screen asks it for a new window and moves only that one, never a window of the user's.",
                 "open opens a URL or file in the window. For a running app that can't open a new window, such as System Settings,",
                 "a URL opens in its window once every window of the app is on your display (place_window first).",

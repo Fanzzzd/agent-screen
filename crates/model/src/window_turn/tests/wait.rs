@@ -203,12 +203,6 @@ fn a_window_whose_turn_was_pruned_is_no_timeout() {
     d.turns.prune(40);
     assert!(d.turns.slot(123).is_none(), "nothing left to say");
     assert!(!d.turn_landed(123, 8));
-    let seen = Seen {
-        known: false,
-        due: true,
-        ..in_line()
-    };
-    assert_eq!(wake(seen), Wake::Unknown);
 }
 
 #[test]

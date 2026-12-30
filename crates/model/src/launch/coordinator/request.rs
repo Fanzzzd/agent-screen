@@ -538,7 +538,6 @@ impl LaunchRequest {
                     LateWindowRejection::UserIntervened(why)
                 }
                 LateWindowRevocation::DisplayEnded => LateWindowRejection::DisplayEnded,
-                LateWindowRevocation::ProcessExited => LateWindowRejection::ProcessExited,
             });
         }
         if let Some(rejection) = self.reject_by_phase(probe.now_ms) {

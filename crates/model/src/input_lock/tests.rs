@@ -345,70 +345,33 @@ fn press_between_snapshot_and_tap_enable_still_releases_cleanly() {
 
 #[test]
 fn left_shift_pre_tap_and_right_shift_post_tap_pass_final_release_in_both_orders() {
-    // Order A (with union_post_enable): Left Shift (56) down pre-tap,
-    // Right Shift (60) down post-tap before snapshot, then release 56 -> 60.
-    let mut lock_a = InputLock::new(100, MAX_LOCK_MS, 0, Modifiers::empty());
-    assert_eq!(
-        lock_a.see(mod_ev(Modifiers::SHIFT, Some(R_SHIFT), Some(true)), 110),
-        LockAction::Swallow
-    );
-    lock_a.union_post_enable(0, Modifiers::SHIFT, &[L_SHIFT, R_SHIFT]);
-    // Releasing Left Shift while Right Shift is still down keeps SHIFT active.
-    assert_eq!(
-        lock_a.see(mod_ev(Modifiers::SHIFT, Some(L_SHIFT), Some(false)), 120),
-        LockAction::Swallow
-    );
-    // Releasing Right Shift clears SHIFT (1 -> 0): MUST pass through!
-    assert_eq!(
-        lock_a.see(mod_ev(Modifiers::empty(), Some(R_SHIFT), Some(false)), 130),
-        LockAction::PassModifiers(Modifiers::empty())
-    );
-
-    // Order B (with union_post_enable): Left Shift (56) down pre-tap,
-    // Right Shift (60) down post-tap before snapshot, then release 60 -> 56.
-    let mut lock_b = InputLock::new(100, MAX_LOCK_MS, 0, Modifiers::empty());
-    assert_eq!(
-        lock_b.see(mod_ev(Modifiers::SHIFT, Some(R_SHIFT), Some(true)), 110),
-        LockAction::Swallow
-    );
-    lock_b.union_post_enable(0, Modifiers::SHIFT, &[L_SHIFT, R_SHIFT]);
-    assert_eq!(
-        lock_b.see(mod_ev(Modifiers::SHIFT, Some(R_SHIFT), Some(false)), 120),
-        LockAction::Swallow
-    );
-    assert_eq!(
-        lock_b.see(mod_ev(Modifiers::empty(), Some(L_SHIFT), Some(false)), 130),
-        LockAction::PassModifiers(Modifiers::empty())
-    );
-
-    // Both release orders also pass even when releases happen BEFORE union_post_enable.
-    let mut lock_c = InputLock::new(100, MAX_LOCK_MS, 0, Modifiers::empty());
-    assert_eq!(
-        lock_c.see(mod_ev(Modifiers::SHIFT, Some(R_SHIFT), Some(true)), 110),
-        LockAction::Swallow
-    );
-    assert_eq!(
-        lock_c.see(mod_ev(Modifiers::SHIFT, Some(L_SHIFT), Some(false)), 120),
-        LockAction::Swallow
-    );
-    assert_eq!(
-        lock_c.see(mod_ev(Modifiers::empty(), Some(R_SHIFT), Some(false)), 130),
-        LockAction::PassModifiers(Modifiers::empty())
-    );
-
-    let mut lock_d = InputLock::new(100, MAX_LOCK_MS, 0, Modifiers::empty());
-    assert_eq!(
-        lock_d.see(mod_ev(Modifiers::SHIFT, Some(R_SHIFT), Some(true)), 110),
-        LockAction::Swallow
-    );
-    assert_eq!(
-        lock_d.see(mod_ev(Modifiers::SHIFT, Some(R_SHIFT), Some(false)), 120),
-        LockAction::Swallow
-    );
-    assert_eq!(
-        lock_d.see(mod_ev(Modifiers::empty(), Some(L_SHIFT), Some(false)), 130),
-        LockAction::PassModifiers(Modifiers::empty())
-    );
+    // Left Shift goes down pre-tap and Right Shift post-tap, before the
+    // snapshot, if one runs at all before the releases.
+    for (first_up, second_up) in [(L_SHIFT, R_SHIFT), (R_SHIFT, L_SHIFT)] {
+        for snapshot in [true, false] {
+            let mut lock = InputLock::new(100, MAX_LOCK_MS, 0, Modifiers::empty());
+            assert_eq!(
+                lock.see(mod_ev(Modifiers::SHIFT, Some(R_SHIFT), Some(true)), 110),
+                LockAction::Swallow
+            );
+            if snapshot {
+                lock.union_post_enable(0, Modifiers::SHIFT, &[L_SHIFT, R_SHIFT]);
+            }
+            // Releasing one Shift while the other is still down keeps SHIFT active.
+            assert_eq!(
+                lock.see(mod_ev(Modifiers::SHIFT, Some(first_up), Some(false)), 120),
+                LockAction::Swallow
+            );
+            // Releasing the other clears SHIFT (1 -> 0): MUST pass through!
+            assert_eq!(
+                lock.see(
+                    mod_ev(Modifiers::empty(), Some(second_up), Some(false)),
+                    130
+                ),
+                LockAction::PassModifiers(Modifiers::empty())
+            );
+        }
+    }
 }
 
 #[test]

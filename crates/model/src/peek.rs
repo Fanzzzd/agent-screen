@@ -15,19 +15,6 @@ pub fn reminder_due(elapsed_ms: Option<u64>, docked: bool) -> bool {
     docked || elapsed_ms.is_none_or(|elapsed| elapsed >= 60_000)
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub struct Timing {
-    pub open_ms: u64,
-    pub close_ms: u64,
-}
-impl Default for Timing {
-    fn default() -> Self {
-        Self {
-            open_ms: OPEN_DELAY_MS,
-            close_ms: CLOSE_DELAY_MS,
-        }
-    }
-}
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub enum Mode {
     #[default]
@@ -108,7 +95,7 @@ impl Intent {
             generation: self.generation,
         });
     }
-    pub fn pointer(&mut self, pointer: Pointer, now: u64, timing: Timing) {
+    pub fn pointer(&mut self, pointer: Pointer, now: u64) {
         self.pointer = pointer;
         if !pointer.icon {
             self.suppressed = false;
@@ -118,9 +105,9 @@ impl Intent {
         }
         match self.mode {
             Mode::Closed if pointer.icon && !self.suppressed => {
-                self.schedule(Kind::Open, now, timing.open_ms);
+                self.schedule(Kind::Open, now, OPEN_DELAY_MS);
             }
-            Mode::Hover if !pointer.inside() => self.schedule(Kind::Close, now, timing.close_ms),
+            Mode::Hover if !pointer.inside() => self.schedule(Kind::Close, now, CLOSE_DELAY_MS),
             _ => self.cancel_timer(),
         }
     }
@@ -391,7 +378,7 @@ mod tests {
     };
     fn hovered() -> Intent {
         let mut intent = Intent::default();
-        intent.pointer(ICON, 0, Timing::default());
+        intent.pointer(ICON, 0);
         let timer = intent.pending().unwrap();
         assert_eq!(intent.fire(timer, OPEN_DELAY_MS), Effect::Show);
         intent
@@ -422,10 +409,10 @@ mod tests {
     fn a_repeated_reminder_does_not_close_while_the_pointer_is_inside() {
         let mut intent = Intent::default();
         intent.remind(0, REMIND_MS);
-        intent.pointer(PEEK, 100, Timing::default());
+        intent.pointer(PEEK, 100);
         intent.remind(1000, REMIND_MS);
         assert!(intent.pending().is_none());
-        intent.pointer(OUT, 2000, Timing::default());
+        intent.pointer(OUT, 2000);
         let timer = intent.pending().unwrap();
         assert_eq!(timer.due_ms, 2000 + CLOSE_DELAY_MS);
     }
@@ -435,7 +422,7 @@ mod tests {
         let mut intent = Intent::default();
         assert_eq!(intent.remind(0, REMIND_MS), Effect::Show);
         // The pointer moving elsewhere doesn't shorten it.
-        intent.pointer(OUT, 100, Timing::default());
+        intent.pointer(OUT, 100);
         let timer = intent.pending().unwrap();
         assert_eq!(timer.due_ms, REMIND_MS);
         assert_eq!(intent.fire(timer, REMIND_MS), Effect::Hide);
@@ -443,10 +430,10 @@ mod tests {
         let mut intent = Intent::default();
         intent.remind(0, REMIND_MS);
         let early = intent.pending().unwrap();
-        intent.pointer(PEEK, 1000, Timing::default());
+        intent.pointer(PEEK, 1000);
         assert_eq!(intent.fire(early, REMIND_MS), Effect::None);
         assert_eq!(intent.mode(), Mode::Hover);
-        intent.pointer(OUT, 6000, Timing::default());
+        intent.pointer(OUT, 6000);
         let late = intent.pending().unwrap();
         assert_eq!(intent.fire(late, 6000 + CLOSE_DELAY_MS), Effect::Hide);
     }
@@ -468,7 +455,7 @@ mod tests {
     #[test]
     fn hover_age_does_not_turn_first_click_into_close() {
         let mut intent = hovered();
-        intent.pointer(ICON, 1_000_000, Timing::default());
+        intent.pointer(ICON, 1_000_000);
         assert_eq!(intent.activate(), Effect::Show);
         assert_eq!(intent.mode(), Mode::Pinned);
     }
@@ -477,12 +464,12 @@ mod tests {
         let mut intent = Intent::default();
         assert_eq!(intent.activate(), Effect::Show);
         assert_eq!(intent.activate(), Effect::Hide);
-        intent.pointer(OUT, 1, Timing::default());
+        intent.pointer(OUT, 1);
     }
     #[test]
     fn press_before_open_deadline_freezes_intent_until_release_once() {
         let mut intent = Intent::default();
-        intent.pointer(ICON, 0, Timing::default());
+        intent.pointer(ICON, 0);
         let old = intent.pending().unwrap();
         assert_eq!(intent.fire(old, OPEN_DELAY_MS - 1), Effect::None);
         intent.press(10);
@@ -505,7 +492,7 @@ mod tests {
         intent.press(5);
         assert_eq!(intent.outside_press(ICON), Effect::None);
         intent.press(5);
-        intent.pointer(OUT, 1000, Timing::default());
+        intent.pointer(OUT, 1000);
         assert!(intent.pending().is_none());
         assert_eq!(intent.release(true), Effect::Hide);
         assert_eq!(intent.release(true), Effect::None);
@@ -521,7 +508,7 @@ mod tests {
             intent.press(1);
             intent.dismiss();
             assert_eq!(intent.release(true), Effect::None);
-            intent.pointer(ICON, 1000, Timing::default());
+            intent.pointer(ICON, 1000);
             assert!(intent.pending().is_none());
             assert_eq!(intent.mode(), Mode::Closed);
         }
@@ -530,9 +517,9 @@ mod tests {
     #[test]
     fn cancelled_drag_out_does_not_activate_and_next_gesture_is_independent() {
         let mut intent = Intent::default();
-        intent.pointer(ICON, 0, Timing::default());
+        intent.pointer(ICON, 0);
         intent.press(1);
-        intent.pointer(OUT, 20, Timing::default());
+        intent.pointer(OUT, 20);
         assert_eq!(intent.release(false), Effect::None);
         assert_eq!(intent.mode(), Mode::Closed);
         intent.press(2);
@@ -542,12 +529,12 @@ mod tests {
     #[test]
     fn deadlines_have_exact_boundaries_and_union_crossing_keeps_hover_open() {
         let mut intent = Intent::default();
-        intent.pointer(ICON, 10, Timing::default());
+        intent.pointer(ICON, 10);
         let open = intent.pending().unwrap();
         assert_eq!(intent.fire(open, open.due_ms - 1), Effect::None);
         assert_eq!(intent.fire(open, open.due_ms), Effect::Show);
         assert_eq!(intent.fire(open, open.due_ms + 1), Effect::None);
-        intent.pointer(OUT, 400, Timing::default());
+        intent.pointer(OUT, 400);
         let crossing = intent.pending().unwrap();
         intent.pointer(
             Pointer {
@@ -555,11 +542,10 @@ mod tests {
                 peek: true,
             },
             450,
-            Timing::default(),
         );
         assert_eq!(intent.fire(crossing, 1000), Effect::None);
         assert_eq!(intent.mode(), Mode::Hover);
-        intent.pointer(OUT, 1100, Timing::default());
+        intent.pointer(OUT, 1100);
         let close = intent.pending().unwrap();
         assert_eq!(intent.fire(close, close.due_ms - 1), Effect::None);
         assert_eq!(intent.fire(close, close.due_ms), Effect::Hide);
@@ -569,15 +555,15 @@ mod tests {
     #[test]
     fn pinned_ignores_leaving_and_stale_open_or_close_callbacks() {
         let mut intent = Intent::default();
-        intent.pointer(ICON, 0, Timing::default());
+        intent.pointer(ICON, 0);
         let open = intent.pending().unwrap();
         intent.activate();
         assert_eq!(intent.fire(open, 1000), Effect::None);
-        intent.pointer(OUT, 1000, Timing::default());
+        intent.pointer(OUT, 1000);
         assert!(intent.pending().is_none());
         assert_eq!(intent.mode(), Mode::Pinned);
         let mut intent = hovered();
-        intent.pointer(OUT, 1000, Timing::default());
+        intent.pointer(OUT, 1000);
         let close = intent.pending().unwrap();
         intent.activate();
         assert_eq!(intent.fire(close, 2000), Effect::None);
@@ -589,10 +575,10 @@ mod tests {
         let mut intent = hovered();
         intent.activate();
         intent.activate();
-        intent.pointer(ICON, 1000, Timing::default());
+        intent.pointer(ICON, 1000);
         assert!(intent.pending().is_none());
-        intent.pointer(OUT, 1010, Timing::default());
-        intent.pointer(ICON, 1020, Timing::default());
+        intent.pointer(OUT, 1010);
+        intent.pointer(ICON, 1020);
         let open = intent.pending().unwrap();
         intent.stop();
         assert_eq!(intent.fire(open, 2000), Effect::None);
@@ -604,11 +590,11 @@ mod tests {
     #[test]
     fn pause_or_explicit_window_close_invalidates_queued_hover() {
         let mut intent = Intent::default();
-        intent.pointer(ICON, 0, Timing::default());
+        intent.pointer(ICON, 0);
         let old = intent.pending().unwrap();
         intent.cancel_timer();
         assert_eq!(intent.fire(old, 1000), Effect::None);
-        intent.pointer(ICON, 1100, Timing::default());
+        intent.pointer(ICON, 1100);
         let fresh = intent.pending().unwrap();
         intent.dismiss();
         assert_eq!(intent.fire(fresh, 2000), Effect::None);

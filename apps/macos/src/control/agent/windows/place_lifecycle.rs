@@ -460,7 +460,7 @@ pub(in crate::control::agent) async fn place_and_hold_for_lifetime_with(
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
     let reopen_check = reopen_check.resolve_initial(target);
-    let mut outcome = place_once_for_lifetime(
+    let placed = place_once_for_lifetime(
         core,
         target,
         id,
@@ -474,6 +474,57 @@ pub(in crate::control::agent) async fn place_and_hold_for_lifetime_with(
         cx,
     )
     .await;
+    let outcome = match placed {
+        Ok(()) => {
+            hold_for_lifetime_with(
+                core,
+                target,
+                id,
+                initial,
+                move_auth,
+                request_seq,
+                expected_record_serial,
+                own_handover_serial,
+                reopen_check,
+                |_| Ok(()),
+                cx,
+            )
+            .await
+        }
+        Err(e) => Err(e),
+    };
+    // The window primitives don't check the lock shield (the Viewer and
+    // background tidies call them too): ask once here, for the agent (#423).
+    match outcome {
+        Err(e) if e != "the display ended" => match off(cx, ax::lock_shield_error_message).await {
+            Some(why) => Err(format!("{e}: {why}")),
+            None => Err(e),
+        },
+        outcome => outcome,
+    }
+}
+
+/// Keep a window just moved onto display `id` there, as
+/// `place_and_hold_for_lifetime_with` does after its first move, moving it
+/// back only while `still_stands`.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "each retry is authorized as the first move was"
+)]
+pub(in crate::control::agent) async fn hold_for_lifetime_with(
+    core: &Entity<Core>,
+    target: WindowTarget,
+    id: DisplayId,
+    initial: Option<crate::model::Lifetime>,
+    move_auth: Option<MoveAuth>,
+    request_seq: Option<u64>,
+    expected_record_serial: Option<u64>,
+    own_handover_serial: Option<u64>,
+    reopen_check: ReopenCheck,
+    still_stands: impl Fn(&Core) -> Result<(), String>,
+    cx: &mut AsyncApp,
+) -> Result<(), String> {
+    let mut outcome = Ok(());
     let mut moves = 1;
     let mut checks = 0;
     let mut stayed = 0;
@@ -508,11 +559,9 @@ pub(in crate::control::agent) async fn place_and_hold_for_lifetime_with(
         {
             return Err("your request was withdrawn: you asked for another window".into());
         }
+        core.read_with(cx, |c, _| still_stands(c))?;
         if moves == 4 {
-            return Err(
-                "it kept going back to the user's screen, moved there by its app or by AeroSpace"
-                    .into(),
-            );
+            return Err(super::MOVED_OFF.into());
         }
         tracing::info!(
             "window {} left display {id} after place_window; placing again",
@@ -546,15 +595,7 @@ pub(in crate::control::agent) async fn place_and_hold_for_lifetime_with(
             return Err("the display ended".into());
         }
     }
-    // The window primitives don't check the lock shield (the Viewer and
-    // background tidies call them too): ask once here, for the agent (#423).
-    match outcome {
-        Err(e) if e != "the display ended" => match off(cx, ax::lock_shield_error_message).await {
-            Some(why) => Err(format!("{e}: {why}")),
-            None => Err(e),
-        },
-        outcome => outcome,
-    }
+    outcome
 }
 
 /// Move a window onto display `id` and keep it there. AeroSpace can lay
@@ -581,10 +622,7 @@ pub(crate) async fn place_and_hold(
             continue;
         }
         if moves == 4 {
-            return Err(
-                "it kept going back to the user's screen, moved there by its app or by AeroSpace"
-                    .into(),
-            );
+            return Err(super::MOVED_OFF.into());
         }
         tracing::info!(
             "window {} left display {id} after place_window; placing again",

@@ -8,7 +8,7 @@ use std::process::ExitCode;
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, e2e_println, env_count, instance, json, quit_discarding, reopen_installed, restore,
+    Control, e2e_println, env_usize, instance, json, quit_discarding, reopen_installed, restore,
     run, running, sleep_ms, snapshot, start_debug_app, start_test_app, stop_debug_app,
     stop_test_app, wait_for_quiet, wait_for_unlocked,
 };
@@ -87,15 +87,12 @@ fn main() -> ExitCode {
 
 fn measure(control: &Control) -> Result<()> {
     let mut times = Vec::new();
-    let runs = env_count("RUNS", 10.0);
-    let mut i = 0;
-    while f64::from(i) < runs {
+    for i in 0..env_usize("RUNS", 10) {
         let start = Instant::now();
         let id = create(control, &format!("timing-{i}"))?;
         times.push(elapsed_ms(start));
         control.call("endDisplay", json!({ "displayId": id }))?;
         sleep_ms(1500);
-        i += 1;
     }
     let aerospace = if running("AeroSpace") {
         "with AeroSpace"
@@ -109,9 +106,7 @@ fn measure(control: &Control) -> Result<()> {
         return Ok(());
     }
     let (mut cold, mut warm) = (Vec::new(), Vec::new());
-    let launches = env_count("LAUNCHES", 5.0);
-    let mut i = 0;
-    while f64::from(i) < launches {
+    for i in 0..env_usize("LAUNCHES", 5) {
         let id = create(control, &format!("launch-{i}"))?;
         for into in [&mut cold, &mut warm] {
             let start = Instant::now();
@@ -122,7 +117,6 @@ fn measure(control: &Control) -> Result<()> {
         sleep_ms(1000);
         control.call("endDisplay", json!({ "displayId": id }))?;
         sleep_ms(1500);
-        i += 1;
     }
     report(&format!("launchApp TextEdit cold ms {aerospace}"), &cold);
     report(&format!("launchApp TextEdit running ms {aerospace}"), &warm);

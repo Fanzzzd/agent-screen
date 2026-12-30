@@ -136,9 +136,9 @@ pub(crate) fn library(folder: &Path) -> std::io::Result<Vec<Video>> {
                 started: parsed.started,
             })
         })
-        .take(2000)
         .collect::<Vec<_>>();
     sort_newest_first(&mut files);
+    files.truncate(2000);
     Ok(files)
 }
 
@@ -200,6 +200,20 @@ pub(crate) fn timeline(video: &Path) -> Timeline {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_full_folder_still_lists_the_newest_recordings() {
+        let dir = tempfile::tempdir().unwrap();
+        for i in 0..2300 {
+            let (hour, minute, second) = (i / 3600, i / 60 % 60, i % 60);
+            let name = format!("Run 2026-12-26 {hour:02}-{minute:02}-{second:02}.mp4");
+            fs_err::write(dir.path().join(name), b"").unwrap();
+        }
+        let files = library(dir.path()).unwrap();
+        assert_eq!(files.len(), 2000);
+        assert_eq!(files[0].started.as_deref(), Some("2026-12-26 00:38:19"));
+        assert_eq!(files[1999].started.as_deref(), Some("2026-12-26 00:05:00"));
+    }
 
     #[test]
     fn damaged_sidecar_does_not_hide_its_video_and_discovery_stays_local() {

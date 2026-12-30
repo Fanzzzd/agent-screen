@@ -21,6 +21,14 @@ impl Rect {
     pub fn max_y(&self) -> f64 {
         self.y + self.height
     }
+    /// Whether every value is finite and the size positive.
+    pub fn has_finite_area(&self) -> bool {
+        [self.x, self.y, self.width, self.height]
+            .iter()
+            .all(|v| v.is_finite())
+            && self.width > 0.0
+            && self.height > 0.0
+    }
     pub fn mid(&self) -> (f64, f64) {
         (self.x + self.width / 2.0, self.y + self.height / 2.0)
     }

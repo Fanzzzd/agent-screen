@@ -408,7 +408,7 @@ pub(super) async fn show_on_display(
                             && !before.contains(&window_id)
                             && !tabs.blocks(WindowTarget { pid, window_id })
                         {
-                            crate::mac::claims::claim(window_id, display);
+                            crate::mac::claims::claim_confirmed(window_id, display);
                         }
                     }
                     if !check() {

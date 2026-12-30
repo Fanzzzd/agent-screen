@@ -213,8 +213,11 @@ pub(crate) fn start() {
         .name("omniwm-claims".into())
         .spawn(|| {
             while !publisher().is_closed() {
-                watch_tick(&root(), publisher(), || {
-                    crate::mac::claims::with_desired(sync_from_claims)
+                // This thread has no run loop to drain what AppKit autoreleases.
+                objc2::rc::autoreleasepool(|_| {
+                    watch_tick(&root(), publisher(), || {
+                        crate::mac::claims::with_desired(sync_from_claims)
+                    });
                 });
                 std::thread::sleep(WATCH);
             }

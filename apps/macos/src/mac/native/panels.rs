@@ -623,11 +623,7 @@ pub(crate) fn animate_frame(window: &NSWindow, frame: NSRect, seconds: f64, curv
     let m = margin(window);
     if has_margin(m) && window.isVisible() {
         let at = NSEvent::mouseLocation();
-        let over_target = at.x >= frame.origin.x
-            && at.x <= frame.origin.x + frame.size.width
-            && at.y >= frame.origin.y
-            && at.y <= frame.origin.y + frame.size.height;
-        if over_target && window.ignoresMouseEvents() {
+        if contains(frame, at) && window.ignoresMouseEvents() {
             window.setIgnoresMouseEvents(false);
         }
     }

@@ -28,7 +28,6 @@ const MSG_INJECT_KEYCODE: u8 = 0;
 const MSG_INJECT_TEXT: u8 = 1;
 const MSG_INJECT_TOUCH_EVENT: u8 = 2;
 const MSG_INJECT_SCROLL_EVENT: u8 = 3;
-const MSG_BACK_OR_SCREEN_ON: u8 = 4;
 const MSG_SET_CLIPBOARD: u8 = 9;
 const MSG_RESET_VIDEO: u8 = 17;
 
@@ -147,11 +146,6 @@ pub fn inject_scroll(position: Position, hscroll: f32, vscroll: f32, buttons: u3
     buf
 }
 
-/// `BACK_OR_SCREEN_ON`: 2 bytes.
-pub fn back_or_screen_on(action: KeyAction) -> Vec<u8> {
-    vec![MSG_BACK_OR_SCREEN_ON, action as u8]
-}
-
 /// `SET_CLIPBOARD`: 1-byte type (9), 8-byte BE sequence, 1-byte paste flag,
 /// 4-byte BE UTF-8 length, and up to [`SET_CLIPBOARD_MAX_LEN`] bytes of UTF-8,
 /// cut on a character boundary as `sc_control_msg_serialize` does.
@@ -194,17 +188,10 @@ pub fn clipboard_text_chunks(text: &str) -> Result<Vec<String>, String> {
     }
     validate_clipboard_text(text)?;
     let normalized = text.replace("\r\n", "\n").replace('\r', "\n");
-    let mut rest = normalized.as_str();
-    let mut out = Vec::new();
-    while !rest.is_empty() {
-        let cut = utf8_truncation_index(rest, SET_CLIPBOARD_CHUNK_LEN).max(1);
-        let cut = (cut..=rest.len())
-            .find(|&i| rest.is_char_boundary(i))
-            .unwrap_or(rest.len());
-        out.push(rest[..cut].to_string());
-        rest = &rest[cut..];
-    }
-    Ok(out)
+    Ok(utf8_chunks(&normalized, SET_CLIPBOARD_CHUNK_LEN)
+        .into_iter()
+        .map(str::to_string)
+        .collect())
 }
 
 /// `RESET_VIDEO`: 1 byte. The server restarts its encoder, which opens with
@@ -226,12 +213,12 @@ pub fn utf8_truncation_index(s: &str, max_len: usize) -> usize {
     i
 }
 
-/// `text` cut into pieces that each fit one `INJECT_TEXT` message.
-pub fn text_chunks(text: &str) -> Vec<&str> {
+/// `text` cut on character boundaries into pieces of at most `max_len` bytes.
+fn utf8_chunks(text: &str, max_len: usize) -> Vec<&str> {
     let mut rest = text;
     let mut out = Vec::new();
     while !rest.is_empty() {
-        let cut = utf8_truncation_index(rest, INJECT_TEXT_MAX_LEN).max(1);
+        let cut = utf8_truncation_index(rest, max_len).max(1);
         let cut = (cut..=rest.len())
             .find(|&i| rest.is_char_boundary(i))
             .unwrap_or(rest.len());
@@ -239,6 +226,11 @@ pub fn text_chunks(text: &str) -> Vec<&str> {
         rest = &rest[cut..];
     }
     out
+}
+
+/// `text` cut into pieces that each fit one `INJECT_TEXT` message.
+pub fn text_chunks(text: &str) -> Vec<&str> {
+    utf8_chunks(text, INJECT_TEXT_MAX_LEN)
 }
 
 /// Whether the server can type `text` with `INJECT_TEXT`. It turns each

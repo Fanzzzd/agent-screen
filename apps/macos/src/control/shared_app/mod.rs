@@ -211,16 +211,21 @@ thread_local! {
     static PICKED: RefCell<HashMap<DisplayId, Picked>> = RefCell::new(HashMap::new());
 }
 
-/// A click posted at `point` in `window`: what keys beside the user's
+/// A click or an element picked at `point` in `window`: what keys beside the user's
 /// window would go to later.
-pub(crate) fn note_click(id: DisplayId, window: WindowTarget, point: (f64, f64)) {
+pub(crate) fn note_click(
+    id: DisplayId,
+    window: WindowTarget,
+    point: (f64, f64),
+    element: Option<ax::Element>,
+) {
     PICKED.with(|p| {
         p.borrow_mut().insert(
             id,
             Picked {
                 window,
                 point,
-                element: None,
+                element,
                 selection: None,
             },
         )
@@ -498,12 +503,12 @@ pub(crate) fn took_focus(target: WindowTarget) -> ControlError {
 }
 
 /// A click of `count` presses that went out in part: a press after the
-/// first was held back, as the user's window of the app took focus or the
-/// element's window left the point. Final, so it is never sent again and
+/// first was held back, as the user's window of the app took focus, the
+/// element's window left the point or the pop-up there moved. Final, so it is never sent again and
 /// never pressed more times than asked.
 pub(crate) fn partial_click(count: i64) -> ControlError {
     ControlError::failed(format!(
-        "only part of the {count}-press click went in: after the first press, the user's window of the app took focus or the element's window left the point, so the rest was held back. It will not be sent again. Take a screenshot to see what the first press did before you act again"
+        "only part of the {count}-press click went in: after the first press, the user's window of the app took focus, or the window at the point moved, changed size or left it, so the rest was held back. It will not be sent again. Take a screenshot to see what the first press did before you act again"
     ))
     .with_sent(true)
 }

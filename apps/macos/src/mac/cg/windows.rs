@@ -90,6 +90,11 @@ pub(crate) fn on_screen_ids_where(keep: impl Fn(i32, i64, Rect) -> bool) -> Vec<
 /// level, alpha and bounds, desktop elements left out: what
 /// `agent_screen_model::open_menu` and `popup_hold` tell pop-ups from.
 pub(crate) fn on_screen_listed() -> Vec<agent_screen_model::open_menu::Listed> {
+    try_on_screen_listed().unwrap_or_default()
+}
+
+/// `on_screen_listed`, or None when `WindowServer` gave no list.
+pub(crate) fn try_on_screen_listed() -> Option<Vec<agent_screen_model::open_menu::Listed>> {
     let me = own_pid();
     listed_where(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
@@ -99,15 +104,15 @@ pub(crate) fn on_screen_listed() -> Vec<agent_screen_model::open_menu::Listed> {
 
 /// A targeted CG lookup can omit hidden windows. Read the whole app in one pass.
 pub(crate) fn listed_for_pid(owner: i32) -> Vec<agent_screen_model::open_menu::Listed> {
-    listed_where(ALL_BUT_DESKTOP, |pid| pid == owner)
+    listed_where(ALL_BUT_DESKTOP, |pid| pid == owner).unwrap_or_default()
 }
 
 fn listed_where(
     options: CGWindowListOption,
     keep: impl Fn(i32) -> bool,
-) -> Vec<agent_screen_model::open_menu::Listed> {
+) -> Option<Vec<agent_screen_model::open_menu::Listed>> {
     let mut out = Vec::new();
-    list_raw(options, 0, |pid, window, layer, bounds, info| {
+    let read = list_raw(options, 0, |pid, window, layer, bounds, info| {
         if keep(pid) {
             let alpha = alpha_of(info);
             out.push(agent_screen_model::open_menu::Listed {
@@ -119,7 +124,7 @@ fn listed_where(
             });
         }
     });
-    out
+    read.then_some(out)
 }
 
 /// Ids of the windows `on_screen_listed` reads, front to back, and those of
@@ -193,6 +198,7 @@ pub(crate) fn owner_names(
 /// titles. Filters by layer, alpha and owner before allocating anything.
 pub(crate) fn on_screen_hit_candidates(menu: i64, status: i64) -> Vec<(WindowTarget, i64, Rect)> {
     on_screen_hit_listed(menu, status)
+        .unwrap_or_default()
         .into_iter()
         .map(|w| {
             let target = WindowTarget {
@@ -206,14 +212,15 @@ pub(crate) fn on_screen_hit_candidates(menu: i64, status: i64) -> Vec<(WindowTar
 
 /// The same windows, the ones a press can reach, front to back, with their
 /// alpha: what a screenshot shows at a point, for
-/// `agent_screen_model::open_menu::aimed_popup`.
+/// `agent_screen_model::open_menu::aimed_popup`. None when `WindowServer`
+/// gave no list.
 pub(crate) fn on_screen_hit_listed(
     menu: i64,
     status: i64,
-) -> Vec<agent_screen_model::open_menu::Listed> {
+) -> Option<Vec<agent_screen_model::open_menu::Listed>> {
     let me = own_pid();
     let mut out = Vec::new();
-    list_raw(
+    let read = list_raw(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
         |pid, window, layer, bounds, info| {
@@ -237,7 +244,7 @@ pub(crate) fn on_screen_hit_listed(
             });
         },
     );
-    out
+    read.then_some(out)
 }
 
 /// Result of hit-testing a point on a physical User Display, including

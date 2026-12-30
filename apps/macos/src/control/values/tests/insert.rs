@@ -1,8 +1,7 @@
 use super::InsertOutcome::{Applied, ChangedOther, Stopped, TimedOut, Unchanged, WriteUncertain};
 use super::attribute::field;
 use super::{
-    Duration, INSERT_BUDGET, InsertOutcome, MIN_READ_BUDGET, READ_SLICE, Set, inserted,
-    inserted_read, run,
+    Duration, INSERT_BUDGET, InsertOutcome, MIN_READ_BUDGET, READ_SLICE, Set, inserted_read, run,
 };
 use crate::mac::ax::StringRead;
 use std::cell::{Cell, RefCell};
@@ -440,7 +439,8 @@ fn an_identity_replacement_applies_or_stays_uncertain() {
 fn an_exhausted_budget_times_out_and_a_password_fails_with_guidance() {
     // Budget exhausted before any read runs (even when `before` is None)
     // must return TimedOut, NEVER Unchanged recommending retyping.
-    let out_no_read = inserted(
+    let out_no_read = inserted_read(
+        &StringRead::NoValue,
         None,
         "hello",
         false,

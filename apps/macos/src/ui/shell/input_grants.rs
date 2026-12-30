@@ -10,7 +10,7 @@ impl Shell {
     /// (ADR 0025).
     pub(super) fn open_by_mode(&mut self, cx: &mut Context<Self>) {
         use crate::mac::{activity, real_input};
-        use agent_screen_model::autonomy::{self, Blockers, Crossing, Decision, OpenStep, Subject};
+        use agent_screen_model::autonomy::{self, Crossing, Decision, OpenStep, Subject};
         // A script checks that the mode's own re-look opens the grant,
         // with the tick out of the way (e2e instance only).
         if self.tick_driving && DEBUG_TICK_OFF.load(std::sync::atomic::Ordering::Relaxed) {
@@ -19,14 +19,7 @@ impl Shell {
         let mode = crate::autonomy::mode();
         let wanted = mode.acts() && self.core.read(cx).input_queue.mode_wanted();
         let now_ms = self.core.read(cx).elapsed_ms();
-        let blockers = Blockers {
-            looking: self.mode_opening,
-            loan_running: self.loan_running,
-            restoring: self.restoring,
-            borrowing: crate::mac::ime::borrowing(),
-            watching: real_input::watching(),
-        };
-        match autonomy::open_step(mode, wanted, blockers) {
+        match autonomy::open_step(mode, wanted, self.mode_blockers(wanted)) {
             OpenStep::Idle => {
                 self.mode_waiting = None;
                 self.mode_retry.clear();
@@ -73,6 +66,17 @@ impl Shell {
         .detach();
     }
 
+    fn mode_blockers(&self, wanted: bool) -> agent_screen_model::autonomy::Blockers {
+        agent_screen_model::autonomy::Blockers {
+            looking: self.mode_opening,
+            loan_running: self.loan_running,
+            restoring: self.restoring,
+            borrowing: crate::mac::ime::borrowing(),
+            watching: crate::mac::real_input::watching(),
+            no_user_screen: wanted && !crate::mac::native::has_user_screen(),
+        }
+    }
+
     fn finish_open_by_mode(
         &mut self,
         mode: agent_screen_model::autonomy::Mode,
@@ -81,8 +85,8 @@ impl Shell {
         saved: Option<crate::mac::real_input::Saved>,
         cx: &mut Context<Self>,
     ) {
-        use crate::mac::{activity, armed_hold, real_input};
-        use agent_screen_model::autonomy::{self, Blocker, Busy, Decision, ModeWait};
+        use crate::mac::{activity, armed_hold};
+        use agent_screen_model::autonomy::{self, Blocker, Busy, Decision, ModeWait, OpenStep};
         self.mode_opening = false;
         let sample_ms = agent_screen_model::user_activity::WAITING_SAMPLE_MS;
         let Some(saved) = saved else {
@@ -103,11 +107,19 @@ impl Shell {
                 && input.queue.active().is_none()
                 && input.mode_wanted()
         };
-        // A Keyboard Borrow that started during those reads owns
-        // the armed hold.
-        if !still || self.loan_running || self.restoring || crate::mac::ime::borrowing() {
-            self.drive_queue(cx);
-            return;
+        // So may what blocks it: a Keyboard Borrow that started during those
+        // reads owns the armed hold, and with the observer or the user's
+        // last screen gone there is no glow, so no real input.
+        match autonomy::open_step(mode, still, self.mode_blockers(still)) {
+            OpenStep::Look => {}
+            OpenStep::Blocked(blocker) => {
+                self.mode_blocked(blocker, cx);
+                return;
+            }
+            OpenStep::Idle | OpenStep::Looking => {
+                self.drive_queue(cx);
+                return;
+            }
         }
         // In Auto the decision read the monitor's last sample: a
         // touch since, read now, with nothing awaited before the
@@ -116,12 +128,6 @@ impl Shell {
             tracing::info!("autonomy: the user touched after the sample; no grant yet");
             self.set_mode_wait(Some(ModeWait::Hands(Busy::Active)), cx);
             self.relook_mode(sample_ms, cx);
-            return;
-        }
-        // The observer may have gone during those reads: no glow,
-        // no real input.
-        if !real_input::watching() {
-            self.mode_blocked(Blocker::Observer, cx);
             return;
         }
         let Ok((lock_id, grant_emg_seq)) = prepare_mode_grant_lock(mode, saved.pointer()) else {
@@ -181,11 +187,9 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         use agent_screen_model::autonomy::ModeWait;
-        let was = self.core.read(cx).input_queue.waiting_on;
-        if was == wait {
-            return;
-        }
+        let was = self.core.read(cx).input_queue.mode_wait();
         match (was, wait) {
+            _ if was == wait => {}
             (_, Some(ModeWait::Blocked(blocker))) => {
                 tracing::info!("autonomy: the grant waits: {}", blocker.waiting_on());
             }
@@ -195,7 +199,7 @@ impl Shell {
             _ => {}
         }
         self.core
-            .update(cx, |core, _| core.input_queue.waiting_on = wait);
+            .update(cx, |core, _| core.input_queue.set_mode_wait(wait));
     }
 
     /// Drive the queue again after `ms`, so a mode's grant opens as soon as
@@ -401,47 +405,10 @@ fn prepare_mode_grant_lock(
     Ok((lock_id, grant_emg_seq))
 }
 
-pub(super) fn acquire_loan_lock(
-    grant_emergency_seq: u64,
-    existing: Option<crate::mac::armed_hold::LockId>,
-    ensure_lock: impl FnOnce(
-        Option<crate::mac::armed_hold::LockId>,
-        u64,
-    ) -> Result<
-        crate::mac::armed_hold::LockId,
-        crate::mac::armed_hold::AcquireError,
-    >,
-) -> Result<crate::mac::armed_hold::LockId, crate::mac::armed_hold::AcquireError> {
-    ensure_lock(existing, grant_emergency_seq)
-}
-
 #[cfg(test)]
 mod tests {
-    use super::acquire_loan_lock;
-    use crate::mac::armed_hold::{self, AcquireError, LockId};
+    use crate::mac::armed_hold::{self, AcquireError};
     use agent_screen_model::autonomy::Mode;
-
-    #[test]
-    fn loan_lock_fails_closed_when_acquisition_fails() {
-        let err = acquire_loan_lock(5, None, |_, _| Err(AcquireError::Unavailable)).unwrap_err();
-        assert_eq!(err, AcquireError::Unavailable);
-        assert!(err.reason().contains("input lock could not start"));
-
-        let stale = LockId::for_test(1);
-        assert_eq!(
-            acquire_loan_lock(5, Some(stale), |_, _| Err(AcquireError::Unavailable)),
-            Err(AcquireError::Unavailable)
-        );
-
-        let fresh = LockId::for_test(2);
-        assert_eq!(
-            acquire_loan_lock(5, Some(stale), |_, seq| {
-                assert_eq!(seq, 5);
-                Ok(fresh)
-            }),
-            Ok(fresh)
-        );
-    }
 
     #[test]
     fn stale_grant_never_reacquires_when_emergency_seq_advances_before_state_acquire() {
@@ -449,10 +416,8 @@ mod tests {
         let grant_seq = armed_hold::emergency_seq();
         let initial = armed_hold::test_start_lock(Mode::Auto);
         assert_eq!(
-            acquire_loan_lock(grant_seq, Some(initial), |existing, seq| {
-                armed_hold::test_ensure_lock_with(existing, seq, || {
-                    panic!("active lock must be reused under STATE")
-                })
+            armed_hold::test_ensure_lock_with(Some(initial), grant_seq, || {
+                panic!("active lock must be reused under STATE")
             }),
             Ok(initial)
         );
@@ -462,14 +427,17 @@ mod tests {
         armed_hold::unlock_id(initial);
         assert!(!armed_hold::locked());
         let race_lock = armed_hold::test_start_lock(Mode::Yolo);
-        let err = acquire_loan_lock(grant_seq, None, |existing, seq| {
-            armed_hold::test_ensure_lock_with(existing, seq, || {
-                assert!(armed_hold::test_emergency_unlock(race_lock));
-            })
+        let err = armed_hold::test_ensure_lock_with(None, grant_seq, || {
+            assert!(armed_hold::test_emergency_unlock(race_lock));
         })
         .unwrap_err();
         assert_eq!(err, AcquireError::EmergencyStopped);
         assert!(err.reason().contains("emergency unlock"));
+        assert!(
+            AcquireError::Unavailable
+                .reason()
+                .contains("input lock could not start")
+        );
         assert!(!armed_hold::locked());
     }
 }

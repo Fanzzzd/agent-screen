@@ -10,13 +10,15 @@ mod appearance;
 mod glow;
 mod monitors;
 mod panels;
+mod question;
 mod status_menu;
 
 pub(crate) use appearance::{accent, debug_appearance, watch_colors};
 #[cfg(debug_assertions)]
 pub(crate) use appearance::{backing_scale, draws_dark, forced_appearance, set_appearance};
 pub(crate) use glow::{
-    GlowProbe, GlowShown, glow_hold_breath, glow_probe, screen_names, show_glow,
+    GlowProbe, GlowShown, debug_has_no_user_screen, debug_lid_closes, debug_no_user_screen,
+    glow_hold_breath, glow_probe, has_user_screen, screen_names, show_glow,
 };
 pub(crate) use monitors::set_reopen_pid_activated_hook;
 pub(crate) use monitors::{
@@ -25,14 +27,17 @@ pub(crate) use monitors::{
 pub(crate) use panels::{
     Curve, LEVEL_FLOATING, LEVEL_POP_UP_MENU, animate, animate_alpha, animate_frame, card_keys_for,
     card_keys_on, frame, front_anchor, front_anchor_away, give_up_keys, has_shadow,
-    hide_giving_back, intercept_terminate, is_key, is_visible, make_key, ns_window, order_front,
-    order_out, own_shadow, post_click, post_mouse_event, post_scroll_wheel, quit, reply_terminate,
-    reply_terminate_now, set_alpha, set_frame, set_frame_later, set_keyable,
+    hide_giving_back, intercept_terminate, is_key, is_visible, make_key, margin, ns_window,
+    order_front, order_out, own_shadow, post_click, post_mouse_event, post_scroll_wheel, quit,
+    reply_terminate, reply_terminate_now, set_alpha, set_frame, set_frame_later, set_keyable,
     set_keyable_while_typing, style_panel, window_frame,
 };
 pub(crate) use panels::{
     ensure_viewer_accepts_mouse, observe_viewer_geometry, set_portal_mouse_window,
 };
+#[cfg(debug_assertions)]
+pub(crate) use question::debug_alert;
+pub(crate) use question::{ask, confirm};
 #[cfg(test)]
 pub(crate) use status_menu::status_icon_event;
 pub(crate) use status_menu::{
@@ -40,16 +45,16 @@ pub(crate) use status_menu::{
     set_key_equivalent,
 };
 
-use crate::i18n::t;
-use block2::RcBlock;
+use block2::{DynBlock, RcBlock};
 use futures::channel::mpsc::UnboundedSender;
 use objc2::MainThreadMarker;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2_app_kit::NSApplication;
-use objc2_foundation::NSString;
+use objc2_foundation::{NSNotification, NSNotificationCenter, NSOperationQueue, NSString};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
+use std::ptr::NonNull;
 
 /// Things that happened on the native side.
 #[derive(Debug, Clone)]
@@ -180,10 +185,6 @@ pub(crate) enum MenuAction {
     ToggleUserDisplays,
     /// Allow or disallow bypassing Agent Screen's app/prompt blocks (ADR 0032).
     ToggleUnrestricted,
-    /// Detach an active physical User Display from an agent session (ADR 0032).
-    DetachUserDisplay {
-        display: u32,
-    },
     CheckForUpdates,
     /// Install the downloaded update and restart.
     InstallUpdate,
@@ -238,12 +239,29 @@ pub(crate) fn send(event: Native) {
     });
 }
 
-pub(crate) fn keep_monitor(object: Retained<AnyObject>) {
-    keep(object);
-}
-
 pub(crate) fn keep(object: Retained<AnyObject>) {
     KEEP.with(|k| k.borrow_mut().push(object));
+}
+
+/// Run `block` for each `name` notification `center` posts, on `queue`, or
+/// on the posting thread without one, for as long as the app runs.
+///
+/// # Safety
+///
+/// `block` must be safe to run on `queue`, or on any thread without one.
+pub(crate) unsafe fn observe(
+    center: &NSNotificationCenter,
+    name: &NSString,
+    queue: Option<&NSOperationQueue>,
+    block: &DynBlock<dyn Fn(NonNull<NSNotification>)>,
+) {
+    // SAFETY: `block` has the `void (^)(NSNotification *)` shape this API expects and the caller vouches for
+    // its thread; the center retains it, and the observer it returns is kept alive by `keep`.
+    let observer = unsafe {
+        center.addObserverForName_object_queue_usingBlock(Some(name), None, queue, block)
+    };
+    let observer: Retained<AnyObject> = observer.into();
+    keep(observer);
 }
 
 unsafe extern "C" {
@@ -321,25 +339,6 @@ pub(crate) fn alert(title: &str, text: &str) {
     NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
     let _alert = super::hang::Modal::open();
     alert.runModal();
-}
-
-/// An alert asking to go ahead: true when the user picks `go`.
-pub(crate) fn confirm(title: &str, text: &str, go: &str) -> bool {
-    let Some(mtm) = MainThreadMarker::new() else {
-        return false;
-    };
-    let alert = objc2_app_kit::NSAlert::new(mtm);
-    alert.setMessageText(&NSString::from_str(title));
-    alert.setInformativeText(&NSString::from_str(text));
-    alert.addButtonWithTitle(&NSString::from_str(go));
-    alert.addButtonWithTitle(&NSString::from_str(t("Cancel", "取消")));
-    #[expect(
-        deprecated,
-        reason = "menu bar app must force activation to show a confirmation NSAlert above other apps"
-    )]
-    NSApplication::sharedApplication(mtm).activateIgnoringOtherApps(true);
-    let _alert = super::hang::Modal::open();
-    alert.runModal() == objc2_app_kit::NSAlertFirstButtonReturn
 }
 
 const TOOLS_LOADED_BY: &str = "ToolsLoadedBy";

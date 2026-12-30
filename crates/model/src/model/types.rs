@@ -50,6 +50,13 @@ pub struct Owner {
     pub connection: u64,
 }
 
+impl Owner {
+    /// "Claude Code · Book flights".
+    pub fn label(&self) -> String {
+        format!("{} · {}", self.client, self.title)
+    }
+}
+
 #[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum EndReason {
     /// The agent called `end_display`.

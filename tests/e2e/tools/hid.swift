@@ -9,6 +9,7 @@
 //   hid key CODE [FLAGS [PID]] press and release a key, the pointer untouched; with PID, only while that app is in front
 //   hid type TEXT MS           type ASCII TEXT with real key codes, MS between characters
 //   hid source [ID]            print the keyboard input source, or select ID
+//   hid sweep X Y MS          press the left button there and drag around it for MS, then release; in a VM it only counts as a drag
 //   hid where                  print the pointer's location "x y"
 //   hid warp X Y               put the pointer there
 //
@@ -19,7 +20,7 @@ import CoreGraphics
 import Foundation
 
 let args = CommandLine.arguments
-if !["where", "source", "type", "key"].contains(args[1]) {
+if !["where", "source", "type", "key", "sweep"].contains(args[1]) {
   var guest: Int32 = 0
   var length = MemoryLayout.size(ofValue: guest)
   if sysctlbyname("kern.hv_vmm_present", &guest, &length, nil, 0) != 0 || guest != 0 {
@@ -61,6 +62,21 @@ func field(_ line: Substring, _ key: String) -> String {
 // key <keycode> [flags]: flags, as CGEventFlags' raw value, ride on both
 // events, as a chord pressed with its modifiers held. With a PID, a key
 // macOS would give to any other app is not pressed.
+if args[1] == "sweep" {
+  let x = Double(args[2])!, y = Double(args[3])!
+  let until = Date() + Double(args[4])! / 1000
+  post(.leftMouseDown, CGPoint(x: x, y: y))
+  var step = 0.0
+  while Date() < until {
+    step += 0.3
+    post(.leftMouseDragged, CGPoint(x: x + 20 * cos(step), y: y + 20 * sin(step)))
+    usleep(30_000)
+  }
+  post(.leftMouseUp, CGPoint(x: x, y: y))
+  CGWarpMouseCursorPosition(saved)
+  exit(0)
+}
+
 if args[1] == "key" {
   let code = CGKeyCode(Int(args[2])!)
   let flags = args.count > 3 && args[3] != "0" ? CGEventFlags(rawValue: UInt64(args[3])!) : nil
@@ -176,9 +192,9 @@ if args[1] == "portal" || args[1] == "viewer" {
       usleep(2000)
     }
   }
-  func relative(_ dx: Double, _ dy: Double, held: Bool) throws {
-    let p = live()
-    guard display.contains(p) else { throw Miss(description: "lost display before step \(checks)") }
+  func relative(_ dx: Double, _ dy: Double, held: Bool, from: CGPoint? = nil) throws {
+    let p = from ?? live()
+    guard display.contains(live()) else { throw Miss(description: "lost display before step \(checks)") }
     // Quartz v2 event with a relative IOHID pointer and accelerated child.
     let kind: CGEventType = held ? .leftMouseDragged : .mouseMoved
     var data = Data([0, 0, 0, 2, 0, 1, 0x40, 0x37])
@@ -250,6 +266,49 @@ if args[1] == "portal" || args[1] == "viewer" {
     print("grab \(grab)")
     if reached.count != 4 { throw Miss(description: "did not reach every edge: \(reached)") }
   }
+  // A mouse moves the hardware pointer by unscaled points, so each click after
+  // a sweep corrects it. The next packet reports that correction as travel.
+  func clickBetweenSweeps(from start: CGPoint) throws {
+    var point = start
+    var hardware = live()
+    func send(_ type: CGEventType, delta: Double = 0, stamp: UInt64? = nil) {
+      let e = CGEvent(mouseEventSource: nil, mouseType: type, mouseCursorPosition: hardware, mouseButton: .left)!
+      e.timestamp = stamp ?? DispatchTime.now().uptimeNanoseconds
+      e.setDoubleValueField(.mouseEventDeltaX, value: delta.rounded())
+      e.post(tap: .cghidEventTap)
+      usleep(16000)
+    }
+    for sweep in 0..<8 {
+      let goal = image.minX + image.width * (sweep % 2 == 0 ? 0.7 : 0.3)
+      let step = (goal - point.x) / 12
+      for _ in 1...12 {
+        try relative(step, 0, held: false, from: hardware)
+        hardware.x += step
+        point.x += step
+        try verify(onDisplay(point), phase: "sweep \(sweep)")
+      }
+      let old = hardware
+      let pressed = DispatchTime.now().uptimeNanoseconds
+      send(.leftMouseDown, stamp: pressed)
+      usleep(40000)
+      try verify(onDisplay(point), phase: "press \(sweep)")
+      hardware = live()
+      let correction = hardware.x - old.x
+      if abs(correction) < 40 { throw Miss(description: "click \(sweep) made no correction to test: \(correction)") }
+      // Stamped before the correction, or repeated after a drag reported it.
+      let early = sweep % 4 < 2
+      if !early { send(.leftMouseDragged, delta: correction) }
+      send(.leftMouseUp, stamp: early ? pressed + 1 : nil)
+      hardware.x += 1
+      point.x += 1
+      send(.mouseMoved, delta: hardware.x - old.x, stamp: early ? pressed + 2 : nil)
+      try verify(onDisplay(point), phase: "\(early ? "early" : "repeated") correction \(Int(correction)) after click \(sweep)")
+      hardware = live()
+    }
+    try relative(0, image.minY - 4 - point.y, held: false)
+    try verify(CGPoint(x: point.x, y: image.minY - 4), phase: "exit")
+    print("clicks between sweeps: \(checks) cursor checks, max error \(maxError) pt")
+  }
   func runPortal() throws {
     if args[1] == "viewer" {
       guard image.contains(goal), !display.contains(saved) else {throw Miss(description:"unsafe Viewer press")}
@@ -307,6 +366,7 @@ if args[1] == "portal" || args[1] == "viewer" {
       point.x += 0.25
       try verify(onDisplay(point), phase: "subpixel")
     }
+    if args[9] == "sweeps" { return try clickBetweenSweeps(from: point) }
     try move(goal, steps: 24)
     let p = live()
     var hit: AXUIElement?

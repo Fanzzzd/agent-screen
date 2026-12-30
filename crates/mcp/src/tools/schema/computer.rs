@@ -1,6 +1,7 @@
 //! The computer tool: input to a whole display.
 
 use super::super::args::opt_whole_i64;
+use super::apps::DispositionParam;
 use super::parameters::{
     AtStepEndParam, Coordinate, DisplayIdParam, ExpectSecondsParam, InSecondsParam, PurposeParam,
     Region, TurnParam,
@@ -42,6 +43,47 @@ pub(crate) enum ScrollDirectionParam {
     Right,
 }
 
+/// An action of `then`; its fields mean what they mean for the first one.
+#[derive(Deserialize, JsonSchema)]
+#[serde(deny_unknown_fields)]
+pub(crate) struct NextAction {
+    pub(crate) action: ComputerActionParam,
+    pub(crate) coordinate: Option<Coordinate>,
+    pub(crate) start_coordinate: Option<Coordinate>,
+    pub(crate) text: Option<String>,
+    pub(crate) scroll_direction: Option<ScrollDirectionParam>,
+    #[serde(default, deserialize_with = "opt_whole_i64")]
+    pub(crate) scroll_amount: Option<i64>,
+    pub(crate) duration: Option<f64>,
+}
+
+impl NextAction {
+    pub(crate) fn on(self, display_id: DisplayIdParam) -> ComputerParams {
+        ComputerParams {
+            display_id,
+            action: self.action,
+            coordinate: self.coordinate,
+            start_coordinate: self.start_coordinate,
+            region: None,
+            text: self.text,
+            scroll_direction: self.scroll_direction,
+            scroll_amount: self.scroll_amount,
+            then: None,
+            duration: self.duration,
+            screenshot: None,
+            finish: None,
+            real_input: None,
+            via_input_method: None,
+            input_source: None,
+            expect_seconds: None,
+            turn: None,
+            purpose: None,
+            in_seconds: None,
+            at_step_end: None,
+        }
+    }
+}
+
 #[derive(Deserialize, JsonSchema)]
 pub(crate) struct ComputerParams {
     pub(crate) display_id: DisplayIdParam,
@@ -53,13 +95,18 @@ pub(crate) struct ComputerParams {
     pub(crate) text: Option<String>,
     /// up, down, left or right. Default down.
     pub(crate) scroll_direction: Option<ScrollDirectionParam>,
-    /// Scroll wheel clicks. Default 3.
+    /// Scroll wheel clicks, each about 10 points in a Mac app and 40 in a web page. Default 3.
     #[serde(default, deserialize_with = "opt_whole_i64")]
     pub(crate) scroll_amount: Option<i64>,
+    /// More actions to run after this one, in order, in the same call: use it whenever you already know the next steps, such as filling in a form. Leave waits out: the display settles between actions, and before the screenshot at the end. It stops at the first that fails. Any action but screenshot, zoom and cursor_position.
+    #[schemars(length(max = 20))]
+    pub(crate) then: Option<Vec<NextAction>>,
     /// Seconds: for wait, at most 30; for hold_key, at most 10.
     pub(crate) duration: Option<f64>,
     /// false returns only the action's text, without the screenshot, for steps you don't need to see, such as a run of key presses. Default true.
     pub(crate) screenshot: Option<bool>,
+    /// On your own Mac display, not a phone or the user's screen, with the action you expect to be the task's last there: close its windows once the user dismisses the display, or keep them for the user. It replaces set_disposition and end_display, so answer as soon as the screenshot shows the result: the display ends by itself after a minute. If it doesn't show it, go on: your next call on the display keeps it open, until you pass finish again or call end_display.
+    pub(crate) finish: Option<DispositionParam>,
     /// Use the real pointer after background input failed. Applies to left_click, double_click, triple_click, left_click_drag and left_mouse_down. On an Agent Display, right_click requires a grant opened by Auto or YOLO.
     pub(crate) real_input: Option<bool>,
     /// For type and key: send the keys through the user's input method (pinyin, Japanese, Korean) so they compose; text is then the keys to press, such as "nihao " for 你好. Compose and commit in one call, at most 250 keys. It briefly brings the app to the front and uses the user's keyboard: only to test input-method behavior.
@@ -83,6 +130,10 @@ pub(super) fn tools() -> Vec<Value> {
             "See and operate your Agent Display. Coordinates are screenshot pixels from the display's top-left corner.",
             "Each action returns a fresh screenshot, unless screenshot is false; wait and cursor_position return text only,",
             "and zoom returns a region at up to twice the detail, to read small text (aim with the full screenshot).",
+            "When you know the next steps already, send them together in then: one call, one screenshot at the end.",
+            "On the last step you expect, pass finish too: it saves you the calls that tidy up.",
+            "For a result that takes time, such as a page load, a report or a sent message, call wait_for_change instead of wait:",
+            "it returns as soon as the window's tree changes, with what changed. On a phone, or where wait_for_change is refused, use wait.",
             "type sends about 200 characters a second: for long text in a field, use act_on_element insert_text.",
             "Keys go to the window you last clicked; after a shortcut opens a window, click in it before typing.",
             "Apps here stay in the background, so shortcuts that act on the selection (copy, paste, undo, bold) do nothing;",
@@ -90,8 +141,11 @@ pub(super) fn tools() -> Vec<Value> {
             "The strip at the top takes no clicks: reach an app's menus through the menu bar list at the end of get_window_state.",
             "When the app is also the user's front app, with another of its windows focused, a single left click and type",
             "go in through accessibility. Other input waits up to 30 s for that window to lose focus, then returns",
-            "input_pending with a request_id. It runs only while a call waits: repeat the action or call input_queue wait. It then",
-            "runs once the user leaves, or at once if they press Let the agent continue. Another action of yours replaces it.",
+            "input_pending with a request_id. It runs only while a call waits, so after any input_pending call input_queue",
+            "wait with that request_id before any other action on this display, and repeat it while the state is queued, approved, waiting_for_app or running.",
+            "If wait answers ready true, repeat the same action: that runs it.",
+            "It runs once the user leaves, or at once if they press Let the agent continue. Another action of yours on the display",
+            "replaces it, and end_display drops it.",
             "The text says how input went in.",
             "On a phone: left_click taps, double_click double-taps, right_click long-presses, left_click_drag swipes, scroll",
             "swipes the content, and key takes one phone key: home, back, recents, power, lock, volume_up, volume_down, mute, enter or backspace.",

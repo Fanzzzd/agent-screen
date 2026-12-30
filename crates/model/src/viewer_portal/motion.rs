@@ -1,6 +1,6 @@
 use super::{
     ABSOLUTE_TOLERANCE, ActivePortal, MotionMode, POST_WARP_ABS_GAP_SQ, Point, Rect, close_pt,
-    dist_sq, history::whole_point, project_to_screen,
+    dist_sq, project_to_screen,
 };
 
 impl ActivePortal {
@@ -8,7 +8,11 @@ impl ActivePortal {
         let screen = users
             .iter()
             .find(|r| r.contains(self.virtual_pos))
-            .or_else(|| users.iter().find(|r| r.contains(self.geometry.entry.mid())))
+            .or_else(|| {
+                users
+                    .iter()
+                    .find(|r| r.contains(self.geometry.active_entry().mid()))
+            })
             .copied()
             .or(self.origin_screen);
         if screen.is_some() {
@@ -39,20 +43,18 @@ impl ActivePortal {
     ) -> Point {
         let raw = input.raw;
         let moving = input.kind.moves_pointer();
-        let warp = self.history.entry_target().unwrap_or(self.last_target);
-        let delta = self.history.travel(
-            input,
-            self.motion_mode,
-            self.last_target,
-            self.window_drag.is_some(),
-            on_agent,
-        );
+        let warp = self.trail.entry_target().unwrap_or(self.last_target);
         if !moving {
             return self.virtual_pos;
         }
         if !on_agent {
             return raw;
         }
+        let delta = if self.motion_mode == MotionMode::Absolute {
+            (0., 0.)
+        } else {
+            self.trail.travel(input, self.last_target)
+        };
         match self.motion_mode {
             MotionMode::Absolute => self.user_screen(users).map_or(self.virtual_pos, |screen| {
                 project_to_screen(raw, self.geometry.display_bounds, screen)
@@ -97,8 +99,8 @@ impl ActivePortal {
             && !close_pt(raw, warp, 1.);
         if (from_user || stale) && dist_sq(raw, warp) < projected_sq {
             // Integer Quartz events use a truncated warp origin.
-            let warp = if whole_point(raw) {
-                self.history.integer_entry(raw);
+            let warp = if raw.0.fract() == 0. && raw.1.fract() == 0. {
+                self.trail.restart(raw);
                 (warp.0.trunc(), warp.1.trunc())
             } else {
                 warp

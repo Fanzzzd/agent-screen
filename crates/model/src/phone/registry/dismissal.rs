@@ -13,7 +13,7 @@ use alloc::collections::BTreeSet;
 
 impl Phones {
     /// Load persisted dismissal state (both IDs and device-name pairing maps)
-    /// from JSON, accepting either the current object schema or a legacy array.
+    /// from JSON.
     pub fn load_dismissed_json(&mut self, text: &str) {
         self.dismissed.clear();
         self.dismissed_mirroring_names.clear();
@@ -22,19 +22,9 @@ impl Phones {
         self.dismissed_seq.clear();
         self.restored_seq.clear();
         self.restored_mirroring_seq.clear();
-        self.legacy_dismissed.clear();
         let Ok(value) = serde_json::from_str::<serde_json::Value>(text) else {
             return;
         };
-        if let Some(arr) = value.as_array() {
-            for item in arr {
-                if let Some(id) = item.as_str().filter(|s| !s.is_empty()) {
-                    self.dismissed.insert(id.to_string());
-                    self.legacy_dismissed.insert(id.to_string());
-                }
-            }
-            return;
-        }
         let Some(obj) = value.as_object() else {
             return;
         };
@@ -113,15 +103,6 @@ impl Phones {
                 }
             }
         }
-        if let Some(arr) = obj.get("legacyIds").and_then(serde_json::Value::as_array) {
-            for item in arr {
-                if let Some(id) = item.as_str().filter(|s| !s.is_empty())
-                    && self.dismissed.contains(id)
-                {
-                    self.legacy_dismissed.insert(id.to_string());
-                }
-            }
-        }
         self.dismiss_seq = max_seq;
     }
 
@@ -135,7 +116,6 @@ impl Phones {
             "dismissedSeq": self.dismissed_seq,
             "restoredSeq": self.restored_seq,
             "restoredMirroringSeq": self.restored_mirroring_seq,
-            "legacyIds": self.legacy_dismissed.iter().collect::<Vec<_>>(),
         })
     }
 
@@ -179,25 +159,6 @@ impl Phones {
             self.dismissed_mirroring_names.insert(id.to_string(), name);
         } else if let Some(name) = Self::usb_iphone_name(info) {
             self.dismissed_usb_names.insert(id.to_string(), name);
-        }
-    }
-
-    pub(super) fn note_dismissed_name_if_missing(&mut self, id: &str) -> bool {
-        let Some(info) = self.devices.get(id).map(|p| &p.info) else {
-            return false;
-        };
-        if let Some(name) = Self::mirroring_device_name(info) {
-            self.dismissed_mirroring_names
-                .entry(id.to_string())
-                .or_insert(name);
-            true
-        } else if let Some(name) = Self::usb_iphone_name(info) {
-            self.dismissed_usb_names
-                .entry(id.to_string())
-                .or_insert(name);
-            true
-        } else {
-            false
         }
     }
 
@@ -261,6 +222,13 @@ impl Phones {
         }
     }
 
+    /// The phones that go when the user removes `id`: it and, while both are
+    /// connected, the mirrored or USB twin of the same physical phone.
+    pub fn removed_with(&self, id: &str) -> Vec<PhoneId> {
+        let twin = self.paired_dismiss_twin(id);
+        core::iter::once(id.to_string()).chain(twin).collect()
+    }
+
     pub fn is_dismissed(&self, id: &str) -> bool {
         self.dismissed.contains(id)
     }
@@ -270,17 +238,11 @@ impl Phones {
     /// back. Detaches any live agent session and drops pending access requests
     /// for affected entries. Returns every affected `PhoneId`.
     pub fn dismiss(&mut self, id: &str) -> Vec<PhoneId> {
-        let mut affected = vec![id.to_string()];
-        if let Some(twin) = self.paired_dismiss_twin(id)
-            && !affected.contains(&twin)
-        {
-            affected.push(twin);
-        }
+        let affected = self.removed_with(id);
         self.dismiss_seq = self.dismiss_seq.saturating_add(1);
         let seq = self.dismiss_seq;
         for pid in &affected {
             self.dismissed.insert(pid.clone());
-            self.legacy_dismissed.remove(pid);
             self.dismissed_seq.insert(pid.clone(), seq);
             self.restored_seq.remove(pid);
             if let Some(name) = self
@@ -366,7 +328,6 @@ impl Phones {
                 restored = true;
                 self.record_restored_seq(&pid, next_seq, mirroring_name);
             }
-            self.legacy_dismissed.remove(&pid);
             self.dismissed_mirroring_names.remove(&pid);
             self.dismissed_usb_names.remove(&pid);
             self.dismissed_seq.remove(&pid);
@@ -394,7 +355,6 @@ impl Phones {
         let seq = self.dismiss_seq;
         for id in &offline {
             self.dismissed.remove(id);
-            self.legacy_dismissed.remove(id);
             self.record_restored_seq(id, seq, None);
             self.dismissed_mirroring_names.remove(id);
             self.dismissed_usb_names.remove(id);

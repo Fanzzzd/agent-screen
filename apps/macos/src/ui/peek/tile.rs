@@ -8,12 +8,12 @@ use crate::model::DisplayId;
 use crate::num::to_f32;
 use crate::ui::kit;
 use crate::ui::pointer;
-use crate::ui::shell::{Shell, tell};
+use crate::ui::shell::{Dismissal, Shell, tell};
 use crate::ui::status::{AccessLine, Status, Wait};
 use crate::ui::theme::Theme;
 use gpui::{
-    AnimationExt, InteractiveElement, IntoElement, MouseButton, ParentElement, Role,
-    StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px, svg,
+    AnimationExt, InteractiveElement, IntoElement, MouseButton, ParentElement,
+    StatefulInteractiveElement, Styled, WeakEntity, div, prelude::FluentBuilder, px,
 };
 
 pub(crate) use agent_screen_ui::peek::thumb_height;
@@ -40,6 +40,12 @@ pub(super) struct Look {
     pub(super) status: Status,
     pub(super) frame: Option<objc2_core_foundation::CFRetained<objc2_core_video::CVPixelBuffer>>,
     pub(super) size: (f64, f64),
+}
+
+/// Names the display, so a screen reader or an agent can tell one tile's
+/// button from the next.
+pub(crate) fn close_label(label: &str) -> String {
+    tf!("Close “{label}”", "关闭“{label}”")
 }
 
 /// For peekanim, in test builds: how far a tile has grown in, 0 to 1.
@@ -97,7 +103,6 @@ pub(super) fn tile(
     theme: &Theme,
     shell: &WeakEntity<Shell>,
 ) -> impl IntoElement {
-    let group = format!("tile-{id}");
     let status_line = match remind {
         Some(remind) => div()
             .text_size(px(10.5))
@@ -140,6 +145,11 @@ pub(super) fn tile(
             .tooltip(|_, cx| kit::hint(t("Recording", "录制中"), cx))
             .into_any_element()
     });
+    let close = kit::corner_close(format!("close-{id}"), close_label(&label), move |cx| {
+        tell(&dismiss, cx, move |shell, cx| {
+            shell.dismiss(Dismissal::Display(id), cx);
+        });
+    });
     let description = if recording {
         tf!("{label}, Recording, {}", "{label}，录制中，{}", status.long)
     } else {
@@ -158,7 +168,7 @@ pub(super) fn tile(
         },
         theme,
         picture,
-        Some(close_button(id, &group, dismiss).into_any_element()),
+        Some(close.into_any_element()),
         move |_, cx| tell(&select, cx, move |shell, cx| shell.select(id, cx)),
     )
     .aria_label(description)
@@ -170,53 +180,6 @@ pub(super) fn tile(
             shell.display_menu(id, None, cx);
         });
     })
-}
-
-fn close_button(
-    id: DisplayId,
-    group: &str,
-    dismiss: WeakEntity<Shell>,
-) -> gpui::Stateful<gpui::Div> {
-    div()
-                                .id(gpui::ElementId::Name(format!("close-{id}").into()))
-                                .role(Role::Button)
-                                .aria_label(t("Close Display", "关闭显示器"))
-                                .tooltip(|_, cx| kit::hint(t("Close Display", "关闭显示器"), cx))
-                                .tooltip_show_delay(kit::HINT_DELAY)
-                                // A 17 pt disc in a 22 pt hit area.
-                                .absolute()
-                                .top(px(4.))
-                                .right(px(4.))
-                                .size(px(22.))
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .opacity(0.)
-                                .group_hover(group.to_owned(), |s| s.opacity(1.))
-                                .group(format!("close-{id}"))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                                .on_click(move |_, _, cx| {
-                                    cx.stop_propagation();
-                                    tell(&dismiss, cx, move |shell, cx| shell.dismiss(id, cx));
-                                })
-                                .child(
-                                    div()
-                                        .size(px(17.))
-                                        .rounded_full()
-                                        .flex()
-                                        .items_center()
-                                        .justify_center()
-                                        .bg(gpui::black().opacity(0.55))
-                                        .group_hover(format!("close-{id}"), |s| {
-                                            s.bg(gpui::black().opacity(0.75))
-                                        })
-                                        .child(
-                                            svg()
-                                                .path("icons/close.svg")
-                                                .size(px(9.))
-                                                .text_color(gpui::white()),
-                                        ),
-                                )
 }
 
 /// What stands where display `id`'s picture goes until a frame comes, or

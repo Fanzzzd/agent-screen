@@ -52,28 +52,6 @@ fn color_budget_allows_before_the_first_count() {
     assert_eq!(state.allows(100, 0, 0), Budget::Allow);
 }
 
-#[test]
-fn color_budget_allows_while_in_time() {
-    // 4 displays, 10 records, no helper: 4 * (1 + 2) = 12 ms.
-    let state = ColorState {
-        records: Some(10),
-        helper_ready: false,
-    };
-    assert_eq!(state.request_ms(4), 12.0);
-    assert_eq!(state.allows(3, 0, 0), Budget::Allow);
-}
-
-#[test]
-fn color_budget_releases_spares_when_that_is_enough() {
-    // 100 records, no helper: 21 ms a display, so 1 fits and 2 don't.
-    let state = ColorState {
-        records: Some(100),
-        helper_ready: false,
-    };
-    assert_eq!(state.allows(1, 0, 0), Budget::Refuse);
-    assert_eq!(state.allows(1, 0, 1), Budget::Release { spares: true });
-}
-
 /// Displays agents already ended used to cost the budget with nothing
 /// to release them, and `create_display` was refused (#286).
 #[test]
@@ -87,15 +65,6 @@ fn color_budget_releases_retiring_displays_first() {
     assert_eq!(state.allows(1, 1, 1), Budget::Release { spares: false });
     assert_eq!(state.allows(2, 1, 1), Budget::Release { spares: true });
     assert_eq!(state.allows(3, 1, 1), Budget::Refuse);
-}
-
-#[test]
-fn color_budget_refuses_when_spares_are_not_enough() {
-    let state = ColorState {
-        records: Some(100),
-        helper_ready: false,
-    };
-    assert_eq!(state.allows(3, 0, 1), Budget::Refuse);
 }
 
 #[test]

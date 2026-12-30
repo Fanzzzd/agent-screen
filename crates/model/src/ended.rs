@@ -136,7 +136,7 @@ pub fn ended_message(id: DisplayId, kind: DisplayKind, reason: EndReason, own: b
                 "the user closed display {id}, so stop working on screen; ask the user before you call create_display again"
             ),
             (EndReason::Finished, true) => format!(
-                "display {id} has ended: this session ended it with end_display. Call create_display for a new one"
+                "display {id} has ended: this session ended it with end_display or finish. Call create_display for a new one"
             ),
             (EndReason::Finished, false) => format!(
                 "display {id} has ended: the session that made it ended it with end_display. Call create_display for a display of your own"
@@ -295,7 +295,7 @@ mod tests {
     fn end_display_names_who_ended_it() {
         assert_eq!(
             ended_message(7, DisplayKind::Virtual, EndReason::Finished, true),
-            "display 7 has ended: this session ended it with end_display. Call create_display for a new one"
+            "display 7 has ended: this session ended it with end_display or finish. Call create_display for a new one"
         );
         let other = ended_message(7, DisplayKind::Virtual, EndReason::Finished, false);
         assert!(other.contains("the session that made it ended it with end_display"));

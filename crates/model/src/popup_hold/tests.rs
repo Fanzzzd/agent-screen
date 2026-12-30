@@ -45,6 +45,16 @@ fn a_panel_the_app_reuses_counts_as_opened() {
 }
 
 #[test]
+fn a_transparent_panel_the_app_reveals_counts_as_opened() {
+    let faded = |alpha| [Listed { alpha, ..card(2) }, main()];
+    let shown = faded(1.0);
+    assert!(opened(&faded(0.0), &shown, 7, DISPLAY).is_some());
+    assert_eq!(opened(&faded(0.0), &faded(0.0), 7, DISPLAY), None);
+    // Faint before the click: already open.
+    assert_eq!(opened(&faded(0.01), &shown, 7, DISPLAY), None);
+}
+
+#[test]
 fn a_menu_at_the_menu_level_needs_no_window_under_it() {
     let menu = window(3, 7, MENU_LAYER, Rect::new(2900.0, 300.0, 200.0, 300.0));
     assert!(opened(&[main()], &[menu, main()], 7, DISPLAY).is_some());
@@ -381,6 +391,25 @@ fn a_watch_sees_a_pop_up_appear_and_go() {
     assert!(watch.seen_closed && watch.settled());
     assert_eq!(watch.note(false), Some(BackgroundNote::ClosedAtOnce));
     assert!(watch.teaches());
+}
+
+#[test]
+fn a_watch_sees_a_panel_revealed_and_made_transparent_again() {
+    let mut watch = Watch::default();
+    let shown = [card(2), main()];
+    let before = [
+        Listed {
+            alpha: 0.0,
+            ..card(2)
+        },
+        main(),
+    ];
+    watch.look(&before, &before, 7, DISPLAY, BACK);
+    assert!(!watch.seen_open);
+    watch.look(&before, &shown, 7, DISPLAY, BACK);
+    assert!(watch.seen_open && !watch.seen_closed);
+    watch.look(&before, &before, 7, DISPLAY, BACK);
+    assert_eq!(watch.note(false), Some(BackgroundNote::ClosedAtOnce));
 }
 
 #[test]

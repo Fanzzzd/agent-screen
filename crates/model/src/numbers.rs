@@ -426,14 +426,6 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
         number < self.next
     }
 
-    pub fn len(&self) -> usize {
-        self.elements.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.elements.is_empty()
-    }
-
     pub fn epoch(&self) -> Epoch {
         Epoch(self.clock.now.load(SeqCst))
     }

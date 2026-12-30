@@ -8,7 +8,7 @@ use super::super::user_display::{
 use super::super::{Args, reply};
 use super::drag_route::{modifier_bits, pipe_drag, unmapped, web_route};
 use super::keyboard::{app_busy, busy_error, forwarder_stopped};
-use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, pointer_point, popup_closed};
+use super::popups::{Aimed, aimed_at, aimed_popup, pointer_point, popup_closed};
 use super::{
     Acted, GRAB, HOLDS, check_pointer_bounds, drag_to, ensure_still_acting, finished, global_in,
     going_out, guard_agent_point, live_generation, note_sent, outside_menu_bar, show_pointer,
@@ -225,7 +225,7 @@ impl DragCall<'_> {
                 aimed_at(id, p, aim, from, cx).await?;
                 let navigates = Some(numbers::Sent::Navigate);
                 let _going = going_out(core, id, navigates, cx);
-                let dragged = pipe_drag(core, id, page, from, to, modifiers, cx).await;
+                let dragged = pipe_drag(core, id, page, (from, to), modifiers, (aim, p), cx).await;
                 note_sent(core, id, &dragged, Some(numbers::Sent::Navigate), None, cx);
                 return Ok(Some(dragged));
             }
@@ -243,6 +243,7 @@ impl DragCall<'_> {
                 ax::drag_slider(target, from, to, || {
                     !guard.agent_stopped()
                         && windows::on_display(id).iter().any(|w| w.target == target)
+                        && crate::mac::input::aimed_press_reaches(aim.map(|aim| aim.popup), from)
                 })
             })
             .await;
@@ -280,10 +281,9 @@ impl DragCall<'_> {
         let forwarder = show_pointer(core, id, from, true, cx);
         let _going = going_out(core, id, Some(numbers::Sent::Navigate), cx);
         let Ok(dragged) = forwarder
-            .drag(from, to, modifiers, aim.map(|aim| aim.window))
+            .drag(from, to, modifiers, aim.map(|aim| aim.popup))
             .await
         else {
-            forget_shown(id);
             return Err(popup_closed(id, p));
         };
         if dragged != Sent::Nowhere {
@@ -409,10 +409,9 @@ pub(in crate::control::agent) async fn mouse_button_action(
     let what = Some(numbers::Sent::Click(point));
     let _going = going_out(core, id, what, cx);
     let Ok((hit, busy)) = forwarder
-        .button(point, down, modifiers, aim.map(|aim| aim.window))
+        .button(point, down, modifiers, aim.map(|aim| aim.popup))
         .await
     else {
-        forget_shown(id);
         return Err(popup_closed(id, p));
     };
     if let Some(window) = hit {
@@ -489,6 +488,7 @@ impl PipePress<'_> {
                 // Keys go to the window pressed, as after a click.
                 let window = page.window();
                 show_pointer(core, id, point, true, cx).focus(window).await;
+                aimed_at(id, p, aim, point, cx).await?;
                 ensure_still_acting(core, id, generation, "before the press was sent", cx)?;
                 let window = window.window_id;
                 let bits = modifier_bits(modifiers);

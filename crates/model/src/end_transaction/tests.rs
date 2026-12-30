@@ -44,7 +44,7 @@ fn empty_display_settles_immediately_as_returned() {
     );
     assert_eq!(tx.state(), EndDisplayState::Returned);
     assert!(tx.is_settled());
-    assert!(tx.allows_sweep());
+    assert!(!tx.has_returning());
     let summary = tx.summary();
     assert_eq!(
         summary.note(),
@@ -64,7 +64,7 @@ fn handover_starts_returning_and_only_becomes_returned_after_confirmation() {
     );
     assert_eq!(tx.state(), EndDisplayState::Returning);
     assert!(!tx.is_settled());
-    assert!(!tx.allows_sweep());
+    assert!(tx.has_returning());
     assert_eq!(tx.returning_ids(), vec![100]);
     assert!(tx.returned_ids().is_empty());
     let returning_note = tx.summary().note();
@@ -80,7 +80,7 @@ fn handover_starts_returning_and_only_becomes_returned_after_confirmation() {
     tx.confirm_returned(100).unwrap();
     assert_eq!(tx.state(), EndDisplayState::Returned);
     assert!(tx.is_settled());
-    assert!(tx.allows_sweep());
+    assert!(!tx.has_returning());
     assert_eq!(tx.returned_ids(), vec![100]);
     assert!(tx.returning_ids().is_empty());
     let done_note = tx.summary().note();
@@ -137,7 +137,7 @@ fn partial_failure_never_collapses_into_returned_or_transit_or_review() {
 
     assert_eq!(tx.state(), EndDisplayState::Failed);
     assert!(tx.is_settled());
-    assert!(tx.allows_sweep());
+    assert!(!tx.has_returning());
     let summary = tx.summary();
     assert_eq!(summary.returned, vec![100]);
     assert_eq!(summary.transit, vec![101]);

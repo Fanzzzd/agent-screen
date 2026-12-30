@@ -16,8 +16,8 @@ case "$*" in
   *"/actions/workflows/ci.yml/runs "*)
     jq -n '{workflow_runs:[{id:1, run_attempt:2, status:"completed", conclusion:"failure",
       updated_at:(now - 1300 | todate)} | .,
-      (.id=2 | .updated_at=(now - 1190 | todate)), (.id=3 | .run_attempt=3),
-      (.id=4 | .conclusion="success"), (.id=5 | .status="in_progress"), (.id=6 | .run_attempt=1)]}' ;;
+      (.id=2 | .updated_at=(now - 1190 | todate)),
+      (.id=4 | .conclusion="success"), (.id=5 | .status="in_progress"), (.id=6 | .run_attempt=6)]}' ;;
   *"/actions/workflows/9/runs "*)
     jq -r "${!#}" <<<"{\"workflow_runs\":[{\"id\":${FAKE_NEWEST:-1},\"head_sha\":\"abc\"}]}" ;;
   *"/actions/runs/1 "* | *"/actions/runs/1")
@@ -28,7 +28,7 @@ case "$*" in
   # How many jobs the attempt has, whatever became of them.
   *"/jobs?per_page=1 "*) echo "${FAKE_TOTAL:-2}" ;;
   *"/attempts/1/jobs"*) printf '%b' "$FAKE_FIRST_JOBS" ;;
-  *"/attempts/2/jobs"*) printf '%b' "$FAKE_SECOND_JOBS" ;;
+  *"/attempts/"[2-9]"/jobs"*) printf '%b' "$FAKE_SECOND_JOBS" ;;
   *"/check-runs/"*"/annotations"*)
     args="$*"
     id="${args#*check-runs/}"
@@ -48,7 +48,7 @@ expect() { # <name> <rerun|keep> <jobs, id TAB name per line> [id=note ...]
   shift 3
   local env=(PATH="$fake:$PATH" GITHUB_REPOSITORY=o/r DRY_RUN=1 FAKE_NAME="${FAKE_NAME:-CI}" FAKE_EVENT="${FAKE_EVENT:-push}"
     FAKE_CONCLUSION="${FAKE_CONCLUSION:-failure}" FAKE_TOTAL="${FAKE_TOTAL:-2}")
-  if [[ "${FAKE_ATTEMPT:-1}" == 2 ]]; then
+  if ((${FAKE_ATTEMPT:-1} >= 2)); then
     env+=(FAKE_FIRST_JOBS='99\told job\n' FAKE_SECOND_JOBS="$jobs")
   else
     env+=(FAKE_FIRST_JOBS="$jobs" FAKE_SECOND_JOBS='')
@@ -93,15 +93,27 @@ FAKE_NAME=Nightly FAKE_EVENT=workflow_run WANT_OUT="rerunning the whole run" exp
 FAKE_NAME=Nightly FAKE_EVENT=workflow_dispatch expect "a dispatched Nightly had no runner" keep \
   '21\tbuild\n' "21=$none"
 
+# Main has a newer run, which tests the same changes.
+FAKE_NEWEST=3 WANT_OUT="not the latest CI run on main" expect "main's CI run a newer push replaced" keep \
+  '11\tmacOS build and tests\n' "11=$none"
+FAKE_NAME=Release FAKE_NEWEST=3 expect "a Release never yields to a newer push" rerun \
+  '11\tbuild\n' "11=$none"
+
 export FAKE_ATTEMPT=2
 EXPECT_ATTEMPT=1 expect "stale completion cannot start the second retry" keep '11\tbuild\n' "11=$none"
 EXPECT_ATTEMPT=2 FAKE_NAME=Release WANT_OUT="rerunning --failed" expect \
   "Release retries immediately and preserves passed jobs" rerun '11\tbuild\n' "11=$none"
 EXPECT_ATTEMPT=2 FAKE_NAME=Nightly WANT_OUT="rerunning the whole run" expect \
   "Nightly retries immediately and rechecks the head" rerun '11\tbuild\n' "11=$none"
+EXPECT_ATTEMPT=2 expect "CI retries immediately a second time" rerun '11\tbuild\n' "11=$none"
+EXPECT_ATTEMPT=5 FAKE_ATTEMPT=5 expect "CI has a sixth attempt" rerun '11\tbuild\n' "11=$none"
+EXPECT_ATTEMPT=6 FAKE_ATTEMPT=6 WANT_OUT="the last one allowed" expect "CI has no seventh attempt" keep \
+  '11\tbuild\n' "11=$none"
+EXPECT_ATTEMPT=3 FAKE_ATTEMPT=3 FAKE_NAME=Nightly WANT_OUT="the last one allowed" expect \
+  "a Nightly has no fourth attempt" keep '21\tbuild\n' "21=$none"
 MODE=--scheduled
-expect "only the old second failure is eligible" rerun '11\tbuild\n' "11=$none"
-expect "the schedule still checks annotations" keep '11\tbuild\n' "11=test failed"
+expect "only the old failure with attempts left is eligible" rerun '11\tbuild\n' "11=$none"
+FAKE_ATTEMPT=2 expect "the schedule still checks annotations" keep '11\tbuild\n' "11=test failed"
 FAKE_EVENT=pull_request FAKE_NEWEST=1 expect "latest PR run" rerun '11\tbuild\n' "11=$none"
 FAKE_EVENT=pull_request FAKE_NEWEST=3 WANT_OUT="not the latest" expect \
   "A to B to A supersedes the original run at the same SHA" keep '11\tbuild\n' "11=$none"

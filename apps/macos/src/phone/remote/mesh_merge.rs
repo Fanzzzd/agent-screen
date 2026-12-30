@@ -237,19 +237,23 @@ fn label_endpoints(
                     ep.port,
                 )
             });
-            all.push(PhoneInfo {
-                id,
-                platform: PhonePlatform::Android,
-                route: PhoneRoute::AdbEndpoint,
-                name: ep.display_name(),
-                serial: ep.serial(),
-                os_version: None,
-                screen_size: (1080, 2400),
-                available: false,
-                status_note: Some(note),
-                is_physical: true,
-            });
+            all.push(offline_android_card(id, ep, note));
         }
+    }
+}
+
+fn offline_android_card(id: String, ep: &RemoteEndpoint, note: String) -> PhoneInfo {
+    PhoneInfo {
+        id,
+        platform: PhonePlatform::Android,
+        route: PhoneRoute::AdbEndpoint,
+        name: ep.display_name(),
+        serial: ep.serial(),
+        os_version: None,
+        screen_size: (1080, 2400),
+        available: false,
+        status_note: Some(note),
+        is_physical: true,
     }
 }
 
@@ -302,18 +306,7 @@ pub(crate) fn merge_remote_android(all: &mut Vec<PhoneInfo>) {
                 existing.status_note = Some(reason);
             }
         } else {
-            all.push(PhoneInfo {
-                id,
-                platform: PhonePlatform::Android,
-                route: PhoneRoute::AdbEndpoint,
-                name: ep.display_name(),
-                serial: ep.serial(),
-                os_version: None,
-                screen_size: (1080, 2400),
-                available: false,
-                status_note: Some(reason),
-                is_physical: true,
-            });
+            all.push(offline_android_card(id, &ep, reason));
         }
     }
 }
@@ -334,7 +327,6 @@ mod tests {
                 name: "pixel".into(),
                 host: "10.223.1.9".into(),
                 dns_name: Some("pixel.mesh".into()),
-                os: Some("android".into()),
                 online: true,
                 suggests_adb: true,
             }],

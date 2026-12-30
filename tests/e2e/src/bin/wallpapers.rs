@@ -13,8 +13,8 @@ use std::time::{Duration, Instant};
 
 use agent_screen_store::records::DesktopPicture;
 use agent_screen_tests::{
-    Control, check, e2e_only_main, e2e_record, json, open_stage, probe, put_back_record, run_en,
-    sleep_ms, support_dir,
+    Control, check, e2e_only_main, e2e_record, json, open_stage, probe, put_back_record, run,
+    sleep_ms, support_dir, with_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -22,7 +22,7 @@ fn main() -> ExitCode {
     e2e_only_main(|| {
         // The e2e instance keeps its own choice; put back what was there.
         let saved = e2e_record::<DesktopPicture>();
-        let code = run_en(test);
+        let code = run(|| with_test_app(&[("AGENTSCREEN_LANG", "en")], test));
         put_back_record(saved);
         code
     })

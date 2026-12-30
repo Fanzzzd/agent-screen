@@ -1,6 +1,6 @@
-//! One Agent Session with two Agent Displays (ADR 0016). A session used to
-//! have at most one display; now `create_display` with `new: true` adds
-//! another, and a call without it still returns the session's latest.
+//! One Agent Session with two Agent Displays (ADR 0016):
+//! `create_display` with `new: true` adds another, and a call without it
+//! returns the session's latest.
 //!
 //! The agent session, over MCP:
 //!
@@ -26,8 +26,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, check, e2e_main, field_app, json, out, pid_of, run, sh_lenient, sleep_ms,
-    start_test_app, stop_test_app, window_on_display as on,
+    Control, McpClient, check, e2e_main, field_app, json, kill_tagged, out, pid_of, run,
+    sh_lenient, sleep_ms, start_test_app, stop_test_app, window_on_display as on,
 };
 use anyhow::{Context, Result};
 
@@ -43,14 +43,7 @@ fn main() -> ExitCode {
             let result = test(&tag);
             // Field goes before the app quits: a window left on a display the
             // quit removes would show on the user's screen until Field ends.
-            sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "--", &tag]);
-            let field = format!("{}-field", tag.trim_start_matches('-'));
-            for _ in 0..30 {
-                if pid_of(&field).is_none() {
-                    break;
-                }
-                sleep_ms(100);
-            }
+            kill_tagged(&tag, &["field"]);
             stop_test_app();
             result
         })

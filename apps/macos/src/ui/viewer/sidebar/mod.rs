@@ -2,10 +2,11 @@
 
 mod tiles;
 
-use super::Viewer;
+use super::{HeaderButton, Viewer};
 use crate::model::DisplayId;
 use crate::ui::peek;
 use crate::ui::shell::thumbnail_pixels;
+use agent_screen_store::records::ViewerSidebar;
 use gpui::{Context, ScrollHandle};
 use std::collections::HashMap;
 
@@ -17,9 +18,30 @@ pub(super) struct Sidebar {
     displays: Vec<DisplayId>,
     counts: HashMap<DisplayId, usize>,
     scroll: ScrollHandle,
+    /// There is another display to switch to, listed or folded away.
+    switches: bool,
+    folded: bool,
 }
 
 impl Sidebar {
+    pub(super) fn load() -> Self {
+        Self {
+            folded: crate::state::store()
+                .get::<ViewerSidebar>()
+                .is_some_and(|kept| kept.folded),
+            ..Self::default()
+        }
+    }
+
+    /// Whether its tiles, each with its own Close, are in view.
+    pub(super) fn shows(&self) -> bool {
+        !self.displays.is_empty()
+    }
+
+    pub(super) fn switches(&self) -> bool {
+        self.switches
+    }
+
     pub(super) fn lists(&self, id: DisplayId) -> bool {
         self.displays.contains(&id)
     }
@@ -27,7 +49,11 @@ impl Sidebar {
 
 impl Viewer {
     pub(crate) fn sidebar_debug(&self) -> serde_json::Value {
-        serde_json::json!({ "displays": self.sidebar.displays })
+        serde_json::json!({
+            "displays": self.sidebar.displays,
+            "switches": self.sidebar.switches,
+            "folded": self.sidebar.folded,
+        })
     }
 
     /// The center of a display's tile as last painted, in points from the
@@ -42,6 +68,27 @@ impl Viewer {
             .bounds()
             .contains(&at)
             .then(|| (f64::from(at.x), f64::from(at.y)))
+    }
+
+    /// The center of a header button, while the header shows it.
+    pub(crate) fn header_button(&self, button: HeaderButton) -> Option<(f64, f64)> {
+        let shown = match button {
+            HeaderButton::Close => !self.sidebar.shows(),
+            HeaderButton::Sidebar => self.sidebar.switches(),
+        };
+        let at = button.bounds().filter(|_| shown)?.center();
+        Some((f64::from(at.x), f64::from(at.y)))
+    }
+
+    /// The center of that tile's Close.
+    pub(crate) fn sidebar_tile_close(&self, id: DisplayId) -> Option<(f64, f64)> {
+        self.sidebar_tile(id)?;
+        let index = self.sidebar.displays.iter().position(|&d| d == id)?;
+        let scroll = &self.sidebar.scroll;
+        let tile = scroll.bounds_for_item(index)?;
+        let at = tile.top_right() + scroll.offset();
+        let inset = f64::from(tiles::PAD) + 15.;
+        Some((f64::from(at.x) - inset, f64::from(at.y) + inset))
     }
 
     pub(crate) fn sidebar_width(&self) -> f64 {
@@ -73,7 +120,23 @@ impl Viewer {
         {
             displays.clear();
         }
+        if self.sidebar.switches == displays.is_empty() {
+            self.sidebar.switches = !displays.is_empty();
+            cx.notify();
+        }
+        if self.sidebar.folded {
+            displays.clear();
+        }
         self.list_in_sidebar(displays, cx)
+    }
+
+    /// Fold the sidebar away or bring it back, now and after a restart.
+    /// Returns how much wider the sidebar got.
+    pub(crate) fn toggle_sidebar(&mut self, cx: &mut Context<Self>) -> f64 {
+        let folded = !self.sidebar.folded;
+        self.sidebar.folded = folded;
+        crate::state::store().put(&ViewerSidebar { folded });
+        self.sync_sidebar(cx)
     }
 
     /// Returns how much wider the sidebar got.

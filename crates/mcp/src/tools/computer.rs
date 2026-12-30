@@ -8,17 +8,120 @@ use crate::protocol::{
     ClickRequest, ControlMethod, DisplayOnlyRequest, DragRequest, HoldKeyRequest, KeyRequest,
     MouseButtonRequest, MoveRequest, ScrollRequest, TypeRequest, ZoomScreenshotRequest,
 };
+use agent_screen_model::keychord::{KeyChord, ParseError};
+use agent_screen_model::phone::is_phone_handle;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
 
 pub(super) async fn computer(
-    p: ComputerParams,
+    mut p: ComputerParams,
     purpose: Option<String>,
     control: &Control,
     cancel: &CancellationToken,
 ) -> Result<Answer, ControlError> {
-    Request::parse(p, purpose, control, cancel)?.run().await
+    use ComputerActionParam as A;
+    let then = p.then.take().unwrap_or_default();
+    if then.is_empty() {
+        return Request::parse(p, purpose, control, cancel)?.run().await;
+    }
+    if then.len() > MOST_NEXT_ACTIONS {
+        return Err(ControlError::invalid(format!(
+            "then takes at most {MOST_NEXT_ACTIONS} actions"
+        )));
+    }
+    let looks = |a: A| matches!(a, A::Screenshot | A::Zoom | A::CursorPosition);
+    if looks(p.action) || then.iter().any(|next| looks(next.action)) {
+        return Err(ControlError::invalid(
+            "then takes input and wait; the call already ends with a screenshot",
+        ));
+    }
+    let (display, image) = (p.display_id, p.screenshot.unwrap_or(true));
+    let mut steps = vec![p];
+    steps.extend(then.into_iter().map(|next| next.on(display)));
+    let steps = steps
+        .into_iter()
+        .map(|step| Request::parse(step, purpose.clone(), control, cancel))
+        .collect::<Result<Vec<_>, _>>()?;
+    for (i, step) in steps.iter().enumerate() {
+        step.check().map_err(|mut error| {
+            error.message = format!("Nothing ran. Action {}: {}", i + 1, error.message);
+            error
+        })?;
+    }
+    run_in_order(&steps, image).await
+}
+
+/// The most actions one call runs after its first.
+const MOST_NEXT_ACTIONS: usize = 20;
+
+/// Runs `steps` until one fails or the user takes over, then shows the display.
+async fn run_in_order(steps: &[Request<'_>], image: bool) -> Result<Answer, ControlError> {
+    let mut told = Vec::new();
+    let mut last = Object::new();
+    for (i, step) in steps.iter().enumerate() {
+        let name = format!("Action {} ({})", i + 1, step.p.action.as_ref());
+        let reply = if step.p.action == ComputerActionParam::Wait {
+            step.wait().await.map(|_| Object::new())
+        } else {
+            step.send().await
+        }
+        .map_err(|error| stopped(&steps[..i], &told, &format!("{name} failed: "), error))?;
+        if i + 1 == steps.len() {
+            last = reply;
+        } else if step.p.action != ComputerActionParam::Wait {
+            let said = Feedback::Input {
+                reply,
+                image: false,
+            }
+            .before_more(step.control, step.display(), step.cancel)
+            .await
+            .map_err(|error| stopped(&steps[..=i], &told, "Then ", error))?;
+            told.extend(said.map(|said| format!("{name}: {said}")));
+        }
+    }
+    let step = &steps[0];
+    let (mut output, pending) = Feedback::Input { reply: last, image }
+        .read(step.control, step.display(), step.cancel)
+        .await?;
+    if let Output::Content(content) = &mut output
+        && !told.is_empty()
+    {
+        content.insert(0, text(told.join("\n")));
+    }
+    Ok((output, pending))
+}
+
+/// `error`, with what this call did before it.
+fn stopped(
+    ran: &[Request<'_>],
+    told: &[String],
+    failed: &str,
+    mut error: ControlError,
+) -> ControlError {
+    use ComputerActionParam as A;
+    if ran.is_empty() {
+        return error;
+    }
+    let mut message = format!(
+        "Actions 1 to {} of this call ran; don't repeat them. {failed}{}",
+        ran.len(),
+        error.message
+    );
+    let button = ran
+        .iter()
+        .rev()
+        .map(|step| step.p.action)
+        .find(|action| matches!(action, A::LeftMouseDown | A::LeftMouseUp));
+    if button == Some(A::LeftMouseDown) {
+        message.push_str("\nThe left button may still be down: let go with left_mouse_up.");
+    }
+    for said in told {
+        message.push('\n');
+        message.push_str(said);
+    }
+    error.message = message;
+    error
 }
 
 struct Request<'a> {
@@ -75,12 +178,78 @@ impl<'a> Request<'a> {
 
     async fn run(&self) -> Result<Answer, ControlError> {
         use ComputerActionParam as A;
-        let reply = match self.p.action {
+        match self.p.action {
             A::Screenshot => {
-                return Feedback::Screenshot
+                Feedback::Screenshot
                     .read(self.control, self.display(), self.cancel)
-                    .await;
+                    .await
             }
+            A::Zoom => Ok((Output::Content(self.zoom().await?), None)),
+            A::CursorPosition => Ok((Output::Content(self.cursor_position().await?), None)),
+            A::Wait => Ok((Output::Content(self.wait().await?), None)),
+            _ => {
+                Feedback::Input {
+                    reply: self.send().await?,
+                    image: self.p.screenshot.unwrap_or(true),
+                }
+                .read(self.control, self.display(), self.cancel)
+                .await
+            }
+        }
+    }
+
+    /// Whether the action has what it needs, before any of its call runs.
+    fn check(&self) -> Result<(), ControlError> {
+        use ComputerActionParam as A;
+        let (p, name) = (&self.p, self.p.action.as_ref());
+        match p.action {
+            A::LeftClick
+            | A::RightClick
+            | A::MiddleClick
+            | A::DoubleClick
+            | A::TripleClick
+            | A::MouseMove
+            | A::Scroll => {
+                require_coordinate(p.coordinate, name)?;
+            }
+            A::LeftClickDrag => {
+                require_coordinate(p.start_coordinate, "left_click_drag start")?;
+                require_coordinate(p.coordinate, name)?;
+            }
+            A::Type => {
+                require_text(p.text.clone(), name)?;
+            }
+            A::Key => {
+                self.check_keys(KeyChord::parse_sequence)?;
+            }
+            A::HoldKey => {
+                self.check_keys(KeyChord::parse)?;
+                duration(p.duration, name, 10.0)?;
+            }
+            A::Wait => {
+                duration(p.duration, name, 30.0)?;
+            }
+            A::LeftMouseDown | A::LeftMouseUp | A::Screenshot | A::Zoom | A::CursorPosition => {}
+        }
+        Ok(())
+    }
+
+    fn check_keys<T>(
+        &self,
+        parse: impl FnOnce(&str) -> Result<T, ParseError>,
+    ) -> Result<(), ControlError> {
+        let keys = require_text(self.p.text.clone(), self.p.action.as_ref())?;
+        // A phone and Windows have keys of their own, such as home and win.
+        if cfg!(target_os = "macos") && !u32::try_from(self.display()).is_ok_and(is_phone_handle) {
+            parse(&keys).map_err(|error| ControlError::invalid(error.to_string()))?;
+        }
+        Ok(())
+    }
+
+    /// Sends the input and returns the app's reply to it.
+    async fn send(&self) -> Result<Object, ControlError> {
+        use ComputerActionParam as A;
+        match self.p.action {
             A::LeftClick | A::RightClick | A::MiddleClick | A::DoubleClick | A::TripleClick => {
                 self.click().await
             }
@@ -88,19 +257,13 @@ impl<'a> Request<'a> {
             A::LeftClickDrag => self.drag().await,
             A::LeftMouseDown | A::LeftMouseUp => self.mouse_button().await,
             A::HoldKey => self.hold_key().await,
-            A::Zoom => return Ok((Output::Content(self.zoom().await?), None)),
-            A::CursorPosition => return Ok((Output::Content(self.cursor_position().await?), None)),
             A::Scroll => self.scroll().await,
             A::Type => self.keyboard(ControlMethod::Type).await,
             A::Key => self.keyboard(ControlMethod::Key).await,
-            A::Wait => return Ok((Output::Content(self.wait().await?), None)),
-        }?;
-        Feedback::Input {
-            reply,
-            image: self.p.screenshot.unwrap_or(true),
+            A::Screenshot | A::Zoom | A::CursorPosition | A::Wait => {
+                Err(ControlError::invalid("this action takes no input"))
+            }
         }
-        .read(self.control, self.display(), self.cancel)
-        .await
     }
 
     async fn click(&self) -> Result<Object, ControlError> {
@@ -345,8 +508,17 @@ impl<'a> Request<'a> {
         }
     }
 
+    /// Runs here, so it first calls the app, which else ends a display the
+    /// agent said it had finished.
     async fn wait(&self) -> Result<Vec<Value>, ControlError> {
         let seconds = duration(self.p.duration, "wait", 30.0)?;
+        let request = DisplayOnlyRequest {
+            display_id: self.display(),
+        };
+        self.control
+            .call_cancellable(ControlMethod::CursorPosition, &request, self.cancel)
+            .await
+            .ok();
         tokio::select! {
             biased;
             () = self.cancel.cancelled() => return Err(ControlError::cancelled()),

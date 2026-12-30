@@ -29,6 +29,10 @@ pub struct Display<H> {
     /// Kept through a restart of the app, and its session hasn't called
     /// since: no grace period runs while its client's process does.
     pub awaits_client: bool,
+    /// How many calls of its session named it.
+    pub(super) calls: u64,
+    /// Held by each of them that still runs.
+    pub running: alloc::sync::Arc<()>,
     /// Set once the owning Agent Session stopped using the display.
     pub ended: Option<EndReason>,
     /// Windows Agent Screen put on this display, by id.
@@ -111,7 +115,7 @@ impl<H> Display<H> {
     /// Display Label: "Claude Code · Book flights".
     pub fn label(&self) -> String {
         match &self.owner {
-            Some(owner) => format!("{} · {}", owner.client, owner.title),
+            Some(owner) => owner.label(),
             None => self.name.clone(),
         }
     }

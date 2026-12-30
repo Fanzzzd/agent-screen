@@ -86,7 +86,7 @@ impl Shell {
             if self.update_notice.showing().is_some() {
                 update::follow::ready_card_lost_its_update();
             }
-            self.update_notice.clear();
+            self.update_notice.dismiss();
         }
         // The icon's tooltip names the update until it installs.
         self.icon.set_update(pending);
@@ -129,9 +129,10 @@ impl Shell {
             self.update_card_shown = false;
             return;
         };
-        self.drop_status_card(
+        self.drop_card(
             window,
             screen,
+            f64::from(crate::ui::cards::help::WIDTH),
             f64::from(crate::ui::cards::update::height()),
         );
     }

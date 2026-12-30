@@ -65,7 +65,9 @@ impl Owners {
             owners.retain(|id, _| ids.binary_search(id).is_ok());
         }
         let taken = take(&owners);
-        *self.last.lock() = Some(Listing { ids, at, owners });
+        if !ids.is_empty() {
+            *self.last.lock() = Some(Listing { ids, at, owners });
+        }
         Some(taken)
     }
 }
@@ -139,7 +141,19 @@ mod tests {
         let owners = Owners::new(ALL_BUT_DESKTOP);
         let described = HashMap::from([(7, 99)]);
         assert_eq!(
+            owners.read_with(vec![7], || Some(described.clone()), Clone::clone),
+            Some(described.clone())
+        );
+        assert_eq!(
             owners.read_with(Vec::new(), || Some(described.clone()), Clone::clone),
+            Some(described.clone())
+        );
+        assert_eq!(
+            owners.read_with(
+                vec![7],
+                || panic!("a failed id listing must not evict cached owners"),
+                Clone::clone
+            ),
             Some(described)
         );
     }

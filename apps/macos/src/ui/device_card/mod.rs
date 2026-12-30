@@ -91,13 +91,6 @@ pub(crate) fn height(
     h
 }
 
-/// Clamp `raw` card height to `max_height` (with a floor of [`MIN_HEIGHT`] for
-/// the cap) so the title, scrollable body, and footer stay on screen on small
-/// laptop displays.
-pub(crate) fn clamped_height(raw: f32, max_height: f32) -> f32 {
-    raw.min(max_height.max(MIN_HEIGHT))
-}
-
 /// Give macOS key focus back to the user's app and clear this card window's
 /// keyable registration without touching `HelpCard`'s typing state.
 fn release_window_keys(window: &mut Window, cx: &mut gpui::App) {

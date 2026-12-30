@@ -16,6 +16,7 @@
 mod app_notes;
 mod error;
 mod launch;
+pub(crate) mod pictures;
 mod trees;
 
 pub use app_notes::answer_app_notes;
@@ -119,6 +120,7 @@ pub struct Control {
     /// display that ended when the app quit.
     ledger: Arc<Ledger>,
     trees: parking_lot::Mutex<trees::Trees>,
+    pictures: Arc<parking_lot::Mutex<pictures::Pictures>>,
     /// The App Notes each session was shown (ADR 0037).
     notes_seen: crate::session::NotesSeen,
     /// Cancels background tasks owned by this `Control` when dropped.
@@ -282,6 +284,7 @@ impl Control {
             greeting: parking_lot::Mutex::default(),
             ledger,
             trees: parking_lot::Mutex::default(),
+            pictures: Arc::default(),
             notes_seen: crate::session::NotesSeen::default(),
             cancel: CancellationToken::new(),
         }
@@ -455,6 +458,7 @@ impl Control {
         params: Value,
         cancel: &CancellationToken,
     ) -> Result<WireCall, ControlError> {
+        let of = (params["displayId"].as_i64(), params.get("region").is_some());
         let (id, rx) = match self
             .send_cancellable(connection, method, params, cancel)
             .await?
@@ -472,6 +476,9 @@ impl Control {
             }
             reply = rx => reply.unwrap_or_else(|_| Err(closed("the connection dropped"))),
         };
+        if let Ok(reply) = &mut reply {
+            self.note_reply(method, of, reply);
+        }
         collect_reply_turns(&mut reply);
         Ok(WireCall::Replied(reply))
     }
@@ -486,7 +493,7 @@ impl Control {
         if cancel.is_cancelled() {
             return Ok(SentRequest::CancelledBeforeWrite);
         }
-        let params = with_session(params);
+        let params = self.with_pictures(with_session(params));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut line =
             serde_json::to_vec(&json!({ "id": id, "method": method.as_ref(), "params": params }))

@@ -294,6 +294,12 @@ pub(crate) fn unrestricted() -> bool {
     UNRESTRICTED.load(Ordering::Acquire)
 }
 
+/// Whether the user lets agents answer macOS's prompts: on the user's own
+/// screens, where `use_display` clicks with the real pointer.
+pub(crate) fn agents_answer_prompts() -> bool {
+    user_displays() && unrestricted()
+}
+
 /// Whether `bundle` is on the Protected App list (ignoring `unrestricted`),
 /// callable from any thread.
 pub(crate) fn is_protected_raw(bundle: Option<&str>) -> bool {

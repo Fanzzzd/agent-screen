@@ -1,7 +1,9 @@
 mod cancellation;
 mod completeness;
 mod displays_and_windows;
+mod known_steps;
 mod launch;
+mod pictures;
 mod published_lists;
 mod screen;
 mod takeover;

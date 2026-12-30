@@ -460,21 +460,21 @@ mod logger_tests {
         assert_eq!(fs_err::read_to_string(&path).unwrap(), "third\n");
     }
 
+    struct SharedBuf(Arc<Mutex<Vec<u8>>>);
+    impl Write for SharedBuf {
+        fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+            self.0.lock().extend_from_slice(buf);
+            Ok(buf.len())
+        }
+        fn flush(&mut self) -> std::io::Result<()> {
+            Ok(())
+        }
+    }
+
     #[test]
     fn async_writer_preserves_order_and_drops_no_lines_across_threads() {
         use parking_lot::Mutex;
         use std::sync::Arc;
-
-        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-        impl Write for SharedBuf {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
 
         let buf = Arc::new(Mutex::new(Vec::new()));
         let writer = Arc::new(AsyncWriter::spawn(SharedBuf(Arc::clone(&buf))));
@@ -554,17 +554,6 @@ mod logger_tests {
     fn async_writer_direct_mode_drains_queued_lines_before_switching() {
         use parking_lot::Mutex;
         use std::sync::Arc;
-
-        struct SharedBuf(Arc<Mutex<Vec<u8>>>);
-        impl Write for SharedBuf {
-            fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().extend_from_slice(buf);
-                Ok(buf.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
-        }
 
         let buf = Arc::new(Mutex::new(Vec::new()));
         let writer = AsyncWriter::spawn(SharedBuf(Arc::clone(&buf)));

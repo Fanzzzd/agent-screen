@@ -44,13 +44,9 @@ impl VideoStats {
         if self.first_frame_us.load(Ordering::Relaxed) == 0 {
             let elapsed_us = at.saturating_duration_since(self.started_at).as_micros();
             let elapsed_us = u64::try_from(elapsed_us).unwrap_or(u64::MAX);
-            if self
-                .first_frame_us
+            self.first_frame_us
                 .compare_exchange(0, elapsed_us.max(1), Ordering::AcqRel, Ordering::Relaxed)
-                .is_err()
-            {
-                // Another frame won the race.
-            }
+                .ok();
         }
         let mut recent = self.recent_frames.lock();
         recent.push_back(at);

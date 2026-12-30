@@ -171,10 +171,6 @@ pub(super) fn withdraw_help(
     Ok(json!({ "withdrawn": withdrawn }))
 }
 
-fn answer_help_note() -> Value {
-    json!({ "action": "helpAnswered", "by": "chat" })
-}
-
 /// The agent relays the user's answer from the conversation. The Help
 /// Request ends as Continue, just as it does from the Help Card.
 pub(super) fn answer_help(
@@ -190,7 +186,7 @@ pub(super) fn answer_help(
         // The agent relayed it: its next wait needn't hear it.
         c.displays.forget_unheard(id);
         tracing::info!("display {id}: Help Request answered in the conversation");
-        crate::mac::recording::note(id, answer_help_note());
+        crate::mac::recording::note(id, json!({ "action": "helpAnswered", "by": "chat" }));
         Ok::<_, ControlError>(())
     })?;
     Ok(json!({ "answered": true }))
@@ -441,13 +437,6 @@ fn format_wait_reply(
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn answer_help_timeline_note_omits_user_instruction() {
-        let note = answer_help_note();
-        assert_eq!(note, json!({ "action": "helpAnswered", "by": "chat" }));
-        assert!(note.get("instruction").is_none());
-    }
 
     #[test]
     fn bounded_look_uses_exact_remaining_budget_and_skips_zero_budget() {

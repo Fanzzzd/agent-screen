@@ -3,7 +3,7 @@
 
 use super::Core;
 use crate::mac::windows::LeftWhen;
-use crate::model::{DisplayId, GivenBack, Rect, WindowId, WindowTarget};
+use crate::model::{DisplayId, GivenBack, WindowId, WindowTarget};
 use gpui::{App, AsyncApp, Context, Entity, Task};
 use std::sync::OnceLock;
 
@@ -16,7 +16,6 @@ pub(crate) struct ControlHooks {
     pub(crate) catch_again: fn(&mut Core, DisplayId, Vec<i32>, &mut Context<Core>),
     pub(crate) display_ended_turn: fn(&mut Core, DisplayId) -> Vec<WindowId>,
     pub(crate) kick_turn: fn(&Entity<Core>, &mut AsyncApp),
-    pub(crate) reconcile_ended_handovers: fn(&mut Core, &mut Context<Core>),
     pub(crate) forget_reopened: fn(WindowId),
     pub(crate) reopened_token: fn(WindowTarget) -> Option<u64>,
     pub(crate) reopened_can_return: fn(WindowTarget, u64) -> bool,
@@ -26,8 +25,6 @@ pub(crate) type SendHomeHook =
     fn(WindowTarget, DisplayId, Option<GivenBack>, &mut AsyncApp) -> Option<Task<bool>>;
 pub(crate) type SendHomeIfThereHook =
     fn(WindowTarget, DisplayId, Option<GivenBack>, LeftWhen, &mut AsyncApp) -> Option<Task<bool>>;
-pub(crate) type HandOverHook =
-    fn(WindowTarget, Option<Rect>, DisplayId, bool, Option<u64>, &mut App);
 
 /// Callbacks owned by `ui` that `core` invokes for handover return, a panel
 /// that stayed on an ended display and Takeover recovery.
@@ -37,7 +34,7 @@ pub(crate) struct UiHooks {
     pub(crate) send_home: SendHomeHook,
     pub(crate) send_home_if_there: SendHomeIfThereHook,
     pub(crate) put_back_stranded: fn(DisplayId, &mut App),
-    pub(crate) hand_over_with_seq: HandOverHook,
+    pub(crate) hand_over_with_seq: fn(WindowTarget, DisplayId, Option<u64>, &mut App),
     pub(crate) open_review_viewer: fn(DisplayId, &mut AsyncApp),
 }
 
@@ -79,12 +76,6 @@ pub(super) fn display_ended_turn(core: &mut Core, id: DisplayId) -> Vec<WindowId
 pub(super) fn kick_turn(core: &Entity<Core>, cx: &mut AsyncApp) {
     if let Some(h) = CONTROL.get() {
         (h.kick_turn)(core, cx);
-    }
-}
-
-pub(super) fn reconcile_ended_handovers(core: &mut Core, cx: &mut Context<Core>) {
-    if let Some(h) = CONTROL.get() {
-        (h.reconcile_ended_handovers)(core, cx);
     }
 }
 
@@ -136,14 +127,12 @@ pub(super) fn put_back_stranded(display: DisplayId, cx: &mut App) {
 
 pub(super) fn hand_over_with_seq(
     target: WindowTarget,
-    frame: Option<Rect>,
     display: DisplayId,
-    gave: bool,
     request_seq: Option<u64>,
     cx: &mut App,
 ) {
     if let Some(h) = UI.get() {
-        (h.hand_over_with_seq)(target, frame, display, gave, request_seq, cx);
+        (h.hand_over_with_seq)(target, display, request_seq, cx);
     }
 }
 

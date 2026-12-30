@@ -43,7 +43,8 @@ fn menu_items_add_to_the_window() {
     assert_eq!(numbers.extend(vec!["new", "open"]), [1, 2]);
     assert_eq!(numbers.extend(vec!["new"]), [1]);
     assert_eq!(numbers.get(0), Some(&"file"));
-    assert_eq!(numbers.len(), 3);
+    assert_eq!(numbers.get(2), Some(&"open"));
+    assert_eq!(numbers.get(3), None);
 }
 
 #[test]

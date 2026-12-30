@@ -142,8 +142,9 @@ mod tests {
         claims.add_display(3);
         AeroSpaceClaims::publish_at(&claims, &path, &Gate::new(), false).unwrap();
         assert_eq!(fs_err::read_to_string(&path).unwrap(), claims.to_json());
-        AeroSpaceClaims::publish_at(&claims, &path, &Gate::new(), true).unwrap();
-        assert_eq!(fs_err::read_to_string(&path).unwrap(), claims.to_json());
+        let unused = root.path().join("disabled.json");
+        AeroSpaceClaims::publish_at(&claims, &unused, &Gate::new(), true).unwrap();
+        assert!(!unused.exists());
     }
 
     /// The writer passed every earlier check and wrote its temporary file
