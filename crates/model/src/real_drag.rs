@@ -165,20 +165,37 @@ pub struct Spot {
     pub empty: bool,
 }
 
+/// The pointer while it holds a button down that has to go up.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Held {
+    pub at: (f64, f64),
+    /// The pointer may still be moved. Not once the loan's hold on the
+    /// user's input is over: it is theirs then.
+    pub may_move: bool,
+}
+
 /// Where on `display` the button of a press that has to stop goes up:
-/// back at `from`, where the pointer is (`current`), or at a point that
+/// back at `from`, where the pointer is (`held`), or at a point that
 /// drops nothing, one with no window first. Never a point off `display`:
 /// the pointer goes there, and other displays are the user's. `look` gives
 /// None where no release may go, as over a Protected App, and this gives
-/// None when that is so everywhere.
+/// None when that is so everywhere. A pointer that may not move gives its
+/// own place or None: the window the press started in, or where nothing
+/// drops.
 pub fn release_point(
     display: Rect,
     (from, to): ((f64, f64), (f64, f64)),
-    current: (f64, f64),
+    held: Held,
     look: impl Fn((f64, f64)) -> Option<Spot>,
 ) -> Option<(f64, f64)> {
     const CELLS: u32 = 5;
+    let current = held.at;
     let on_display = |p| Some(p).filter(|p| display.contains(*p)).and_then(&look);
+    if !held.may_move {
+        return on_display(current)
+            .filter(|spot| spot.source || !spot.drop)
+            .map(|_| current);
+    }
     let back = on_display(from);
     if back.is_some_and(|spot| spot.source) {
         return Some(from);
@@ -239,6 +256,10 @@ mod tests {
 
     const RELEASE_AREA: Rect = Rect::new(2000.0, 0.0, 1280.0, 800.0);
 
+    fn held(at: (f64, f64)) -> Held {
+        Held { at, may_move: true }
+    }
+
     #[test]
     fn a_release_never_leaves_the_display_for_the_users() {
         let users = (500.0, 300.0);
@@ -253,7 +274,7 @@ mod tests {
         for ends in [(item, item), (users, item), (item, users)] {
             for current in [item, users] {
                 assert_eq!(
-                    release_point(RELEASE_AREA, ends, current, only_users_is_clear),
+                    release_point(RELEASE_AREA, ends, held(current), only_users_is_clear),
                     None,
                     "{ends:?} {current:?}"
                 );
@@ -261,7 +282,7 @@ mod tests {
         }
         let gone = Rect::new(0.0, 0.0, 0.0, 0.0);
         assert_eq!(
-            release_point(gone, (item, item), users, |_| Some(Spot::default())),
+            release_point(gone, (item, item), held(users), |_| Some(Spot::default())),
             None
         );
     }
@@ -279,15 +300,15 @@ mod tests {
         };
         let ends = ((0.0, 0.0), to);
         assert_eq!(
-            release_point(left, ends, (-100.0, -50.0), clear),
+            release_point(left, ends, held((-100.0, -50.0)), clear),
             Some((-100.0, -50.0))
         );
         assert_eq!(
-            release_point(left, ends, (-50.0, 50.0), clear),
+            release_point(left, ends, held((-50.0, 50.0)), clear),
             Some((-90.0, -40.0))
         );
         assert_eq!(
-            release_point(left, ends, (0.0, 0.0), |p| {
+            release_point(left, ends, held((0.0, 0.0)), |p| {
                 assert!(left.contains(p));
                 None
             }),
@@ -296,10 +317,42 @@ mod tests {
     }
 
     #[test]
+    fn a_pointer_that_may_not_move_releases_where_it_is_or_nowhere() {
+        let (from, to) = ((2300.0, 300.0), (2900.0, 300.0));
+        let release = |at, look: &dyn Fn((f64, f64)) -> Option<Spot>| {
+            let held = Held {
+                at,
+                may_move: false,
+            };
+            release_point(RELEASE_AREA, (from, to), held, |p| {
+                assert_eq!(p, at, "no other place is of use");
+                look(p)
+            })
+        };
+        let spot = |source, drop| {
+            move |_| {
+                Some(Spot {
+                    source,
+                    drop,
+                    empty: false,
+                })
+            }
+        };
+        let midway = (2600.0, 300.0);
+        assert_eq!(release(midway, &spot(true, false)), Some(midway));
+        assert_eq!(release(midway, &spot(true, true)), Some(midway), "a slider");
+        assert_eq!(release(midway, &spot(false, false)), Some(midway));
+        assert_eq!(release(midway, &spot(false, true)), None, "it would drop");
+        assert_eq!(release(midway, &|_| None), None, "a Protected App");
+        let off = (-5000.0, 0.0);
+        assert_eq!(release(off, &|_| panic!("off the display")), None);
+    }
+
+    #[test]
     fn a_release_goes_back_or_to_a_point_that_drops_nothing() {
         let (from, to) = ((2300.0, 300.0), (2900.0, 300.0));
         let release = |current, look: &dyn Fn((f64, f64)) -> Option<Spot>| {
-            release_point(RELEASE_AREA, (from, to), current, look)
+            release_point(RELEASE_AREA, (from, to), held(current), look)
         };
         let source = |_| {
             Some(Spot {

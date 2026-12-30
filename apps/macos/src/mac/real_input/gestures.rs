@@ -1,14 +1,15 @@
 use super::buttons::LEFT;
+use super::come_forward;
 use super::{
     AFTER_RELEASE, HOVER, Outcome, PRESS_HOLD, Poster, Release, SESSION_WAIT, STEP_GAP,
     begin_poster, secure_blocked, touched,
 };
-use super::{come_forward, cursor_location};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::menu_press::point_off_menus;
 use agent_screen_model::open_menu::Listed;
 use agent_screen_model::real_click;
 use agent_screen_model::real_click::Event;
+use agent_screen_model::real_drag::Held;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventType, CGMouseButton};
 use std::thread;
@@ -113,19 +114,12 @@ fn abort_release(
     target_pid: i32,
     release: &mut Release,
     from: (f64, f64),
-    find_safe_release: &impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    find_safe_release: &impl Fn(Held) -> Option<(f64, f64)>,
     can_escape: &impl Fn() -> bool,
 ) {
     super::press_escape(poster, target_pid, can_escape);
-    let live_at = if touched() {
-        cursor_location().unwrap_or(release.at)
-    } else {
-        release.at
-    };
-    if let Some(safe_at) = find_safe_release(live_at) {
-        if !touched() && safe_at != release.at {
-            let _ = poster.post_abort(CGEventType::LeftMouseDragged, safe_at);
-        }
+    let drag = |to| poster.event(CGEventType::LeftMouseDragged, to);
+    if let Some(safe_at) = poster.release_place(release.at, drag, find_safe_release) {
         release.at = safe_at;
         return;
     }
@@ -201,7 +195,7 @@ pub(crate) fn drag(
         impl Fn((f64, f64)) -> Option<&'static str>,
     >,
     can_escape: impl Fn() -> bool,
-    find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    find_safe_release: impl Fn(Held) -> Option<(f64, f64)>,
 ) -> Outcome {
     let (_session, poster) = match begin_poster(Some(target.pid), flags, gate) {
         Ok(v) => v,
@@ -332,18 +326,11 @@ fn abort_click(
     pid: i32,
     held: &mut Release,
     (dragged, button): (CGEventType, CGMouseButton),
-    find_safe_release: &impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    find_safe_release: &impl Fn(Held) -> Option<(f64, f64)>,
     can_post_to_target: &impl Fn() -> bool,
 ) {
-    let live_at = if touched() {
-        cursor_location().unwrap_or(held.at)
-    } else {
-        held.at
-    };
-    if let Some(safe_at) = find_safe_release(live_at) {
-        if !touched() && safe_at != held.at {
-            let _ = Poster::send_abort(poster.mouse(dragged, safe_at, button, 1));
-        }
+    let drag = |to| poster.mouse(dragged, to, button, 1);
+    if let Some(safe_at) = poster.release_place(held.at, drag, find_safe_release) {
         held.at = safe_at;
         return;
     }
@@ -382,7 +369,7 @@ pub(crate) fn click_at(
         impl Fn(Option<&[Listed]>) -> Option<&'static str>,
     >,
     still: impl Fn() -> bool,
-    find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    find_safe_release: impl Fn(Held) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
     let (_session, poster) = match begin_poster(Some(target.pid), flags, gate) {
@@ -468,9 +455,8 @@ pub(crate) fn click_at(
     Outcome::Done
 }
 
-/// From where the pointer is and the menus to stay off, where a button may
-/// go up.
-type FindRelease<'a> = &'a dyn Fn((f64, f64), &[Rect]) -> Option<(f64, f64)>;
+/// From the pointer and the menus to stay off, where a button may go up.
+type FindRelease<'a> = &'a dyn Fn(Held, &[Rect]) -> Option<(f64, f64)>;
 
 /// How a menu click that has to stop while its button is down ends.
 pub(super) struct Abort<'a> {
@@ -525,15 +511,9 @@ pub(super) fn click(
     // Protected App, or the approval ended, while the button was down.
     if let Err(stopped) = still_there().and_then(|()| allowed(at)) {
         let menus = (abort.close)();
-        let live_at = if touched() {
-            cursor_location().unwrap_or(at)
-        } else {
-            at
-        };
-        if let Some(safe_at) = (abort.find_safe_release)(live_at, &menus) {
-            if !touched() && safe_at != at {
-                let _ = poster.post_abort(CGEventType::LeftMouseDragged, safe_at);
-            }
+        let drag = |to| poster.event(CGEventType::LeftMouseDragged, to);
+        let find = |held| (abort.find_safe_release)(held, &menus);
+        if let Some(safe_at) = poster.release_place(at, drag, find) {
             release.at = safe_at;
         } else {
             if let Some(off) = (abort.area_now)().and_then(|area| point_off_menus(area, &menus))

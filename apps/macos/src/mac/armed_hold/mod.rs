@@ -12,6 +12,7 @@ mod tests;
 
 pub(crate) use self::gate::{
     AcquireError, LoanGate, LockId, emergency_seq, held_stop_mods, is_lock_active, locked,
+    note_stop_chord, stop_chords,
 };
 pub(in crate::mac) use self::gate::{between_posts, with_mouse_gate};
 
@@ -640,6 +641,19 @@ pub(crate) fn test_start_lock(mode: Mode) -> LockId {
     .expect("test lock starts")
 }
 
+/// The user presses the Stop chord while the lock is on.
+#[cfg(test)]
+pub(crate) fn test_press_stop_chord() {
+    use objc2_core_graphics::CGEventFlags;
+    let chord = CGEvent::new_keyboard_event(None, 47, true).expect("a key event");
+    CGEvent::set_flags(
+        Some(&chord),
+        CGEventFlags::MaskControl | CGEventFlags::MaskAlternate | CGEventFlags::MaskCommand,
+    );
+    assert!(tap::handle_seen(CGEventType::KeyDown, &chord));
+    assert!(!locked());
+}
+
 #[cfg(test)]
 pub(crate) fn test_emergency_unlock(id: LockId) -> bool {
     unlock_matching(Some(id), true)
@@ -678,6 +692,13 @@ pub(crate) fn unlock() {
 
 pub(crate) fn unlock_id(id: LockId) {
     unlock_matching(Some(id), false);
+}
+
+/// Unlock `id` and give the user their mouse back at once, though a loan or
+/// a return may still run.
+pub(crate) fn let_go(id: LockId) {
+    unlock_id(id);
+    with_mouse_gate(super::real_input::force_associate_mouse);
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

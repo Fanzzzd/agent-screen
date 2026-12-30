@@ -243,9 +243,9 @@ impl Destination {
         &self,
         display: DisplayId,
         from: (f64, f64),
-        current_at: (f64, f64),
+        held: real_drag::Held,
     ) -> Option<(f64, f64)> {
-        real_drag::release_point(abort_area(display)?, (from, self.at), current_at, |p| {
+        real_drag::release_point(abort_area(display)?, (from, self.at), held, |p| {
             self.abort_spot(p, from)
         })
     }
@@ -492,7 +492,7 @@ impl Run<'_> {
             source_pid,
             |pt, phase| self.drag_step_ok(from, to, pt, phase),
             || self.source_allowed(source_pid, source_pids),
-            |current_at| destination.find_abort_point(self.display, from, current_at),
+            |held| destination.find_abort_point(self.display, from, held),
             |p| {
                 destination.abort_spot(p, from).is_some()
                     && abort_area(self.display).is_some_and(|area| area.contains(p))

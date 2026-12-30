@@ -97,6 +97,7 @@ extern "C" fn display_changed(_: u32, flags: u32, _: *mut std::ffi::c_void) {
     let now = millis(SINCE.elapsed());
     CHANGED.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
     super::cursor_guard::notify_displays_changed(next);
+    super::native::send(super::native::Native::DisplayChanging);
 }
 
 /// Atomic snapshot of the display-reconfiguration generation and active flag.

@@ -113,8 +113,10 @@ fn check_containment(
     auth: LoanAuth<'_>,
     check: impl FnOnce() -> Option<&'static str>,
 ) -> Result<(), &'static str> {
-    let why = if !auth.valid() {
+    let why = if !auth.valid() && auth.cover.stands() {
         Some("the loan was cancelled")
+    } else if !auth.valid() {
+        Some(SCREENS_CHANGED)
     } else if cg::display_bounds(display) != area {
         Some("the display geometry changed")
     } else if let Some(why) = crate::mac::activity::loan_pause(display) {

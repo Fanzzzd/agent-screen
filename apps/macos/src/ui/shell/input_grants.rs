@@ -130,6 +130,11 @@ impl Shell {
             self.relook_mode(sample_ms, cx);
             return;
         }
+        // The lock drops the user's input, so it waits for the glow.
+        if !crate::mac::native::glow_would_cover() {
+            self.mode_blocked(Blocker::Glow, cx);
+            return;
+        }
         let Ok((lock_id, grant_emg_seq)) = prepare_mode_grant_lock(mode, saved.pointer()) else {
             self.mode_blocked(Blocker::ArmedHold, cx);
             return;
@@ -302,7 +307,8 @@ impl Shell {
             )
         });
         let saved = self.real_saved.take();
-        let lock_id = self.loan_lock_id.take();
+        // Kept until the return is over, as the glow can leave during it.
+        let lock_id = self.loan_lock_id;
         self.grant_emergency_seq = None;
         if only_direct && !touched {
             if let Some(id) = lock_id {
@@ -361,6 +367,7 @@ impl Shell {
                 );
                 shell.glow.restored(Some(started.elapsed()));
                 shell.restoring = false;
+                shell.loan_lock_id = None;
                 shell.sync_glow(cx);
                 shell.core.update(cx, |core, cx| {
                     core.input_queue.ended(end);

@@ -1,6 +1,4 @@
 use super::buttons::{LEFT, OTHER, RIGHT};
-
-use super::restore::cursor_location;
 use super::{
     AFTER_RELEASE, DragPhase, HOVER, Outcome, PRESS_HOLD, Poster, Release, STEP_GAP, TAG,
     begin_poster, begin_session, post_gated_event, secure_blocked, touched,
@@ -8,6 +6,7 @@ use super::{
 use crate::mac::armed_hold::LoanGate;
 use agent_screen_model::real_click;
 use agent_screen_model::real_click::Event;
+use agent_screen_model::real_drag::Held;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventTapLocation, CGEventType,
@@ -176,15 +175,6 @@ pub(crate) fn direct_move(
     Outcome::Done
 }
 
-fn abort_release(
-    candidate: Option<(f64, f64)>,
-    verify: impl Fn((f64, f64)) -> bool,
-    move_to: impl FnOnce((f64, f64)) -> bool,
-) -> Option<(f64, f64)> {
-    let at = candidate.filter(|&p| verify(p))?;
-    (move_to(at) && verify(at)).then_some(at)
-}
-
 /// Direct drag from `from` to `to` (global points) on a physical User Display.
 /// `go_at(point, phase)` re-verifies authorization and live hit-testing before
 /// moving/pressing at `from` (`DragPhase::Start`), before intermediate drag
@@ -203,7 +193,7 @@ pub(crate) fn direct_drag(
     source_pid: Option<i32>,
     go_at: impl Fn((f64, f64), DragPhase) -> bool,
     can_escape: impl Fn() -> bool,
-    find_safe_release: impl Fn((f64, f64)) -> Option<(f64, f64)>,
+    find_safe_release: impl Fn(Held) -> Option<(f64, f64)>,
     verify_safe_release: impl Fn((f64, f64)) -> bool,
 ) -> Outcome {
     let (_session, poster) = match begin_poster(None, flags, gate) {
@@ -266,18 +256,10 @@ pub(crate) fn direct_drag(
         if let Some(src_pid) = source_pid {
             super::press_escape(&poster, src_pid, &can_escape);
         }
-        let live_at = if touched() {
-            cursor_location().unwrap_or(release.at)
-        } else {
-            release.at
-        };
-        let safe = abort_release(find_safe_release(live_at), verify_safe_release, |at| {
-            if touched() {
-                return cursor_location() == Some(at);
-            }
-            at == release.at || Poster::send_abort(poster.mouse(dragged, at, cg_button, 1))
-        });
-        if let Some(at) = safe {
+        let drag = |at| poster.mouse(dragged, at, cg_button, 1);
+        let safe = poster.release_place(release.at, drag, find_safe_release);
+        // The window it would drop on can move there meanwhile.
+        if let Some(at) = safe.filter(|&at| verify_safe_release(at)) {
             release.at = at;
         } else {
             release.abort_to_source(source_pid, from, can_escape);
@@ -474,51 +456,5 @@ pub(crate) fn direct_hold_key(
     match stopped {
         Some(why) => Outcome::Stopped(why),
         None => Outcome::Done,
-    }
-}
-
-#[cfg(test)]
-mod abort_tests {
-    use super::abort_release;
-    use std::cell::Cell;
-
-    #[test]
-    fn missing_or_stale_points_skip_both_drag_and_global_release() {
-        for candidate in [None, Some((50.0, 20.0))] {
-            let mut moved = false;
-            let release = abort_release(
-                candidate,
-                |_| candidate.is_none(),
-                |_| {
-                    moved = true;
-                    true
-                },
-            );
-            assert!(!moved);
-            assert_eq!(release, None);
-        }
-    }
-
-    #[test]
-    fn a_point_must_stay_safe_through_the_abort_move() {
-        let at = (50.0, 20.0);
-        for stays_safe in [false, true] {
-            let moved = Cell::new(None);
-            let release = abort_release(
-                Some(at),
-                |_| moved.get().is_none() || stays_safe,
-                |p| {
-                    moved.set(Some(p));
-                    true
-                },
-            );
-            assert_eq!(moved.get(), Some(at));
-            assert_eq!(release, stays_safe.then_some(at));
-        }
-    }
-
-    #[test]
-    fn a_failed_move_cannot_release_at_the_unreached_point() {
-        assert_eq!(abort_release(Some((50.0, 20.0)), |_| true, |_| false), None);
     }
 }

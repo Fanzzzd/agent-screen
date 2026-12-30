@@ -242,7 +242,7 @@ impl Queue {
     }
 
     /// Stop in Auto or YOLO: the chord, the Input Bar's or the menu's. Ends
-    /// any grant, and restores.
+    /// any grant, and restores, which the app skips after the chord.
     pub fn stop(&mut self) {
         self.approval = self.approval.saturating_add(1);
         self.end_grant(true);

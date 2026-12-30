@@ -69,6 +69,8 @@ static MOUSE_GATE: Mutex<()> = Mutex::new(());
 pub(super) static LOCKED: AtomicBool = AtomicBool::new(false);
 pub(super) static ACTIVE_LOCK_ID: AtomicU64 = AtomicU64::new(0);
 pub(super) static EMERGENCY_SEQ: AtomicU64 = AtomicU64::new(0);
+/// See `stop_chords`.
+static STOP_CHORDS: AtomicU64 = AtomicU64::new(0);
 pub(super) static HELD_STOP_MODS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn locked() -> bool {
@@ -85,6 +87,17 @@ pub(crate) fn emergency_seq() -> u64 {
     EMERGENCY_SEQ.load(Ordering::Acquire)
 }
 
+/// How often the user pressed the Stop chord. A grant that began before a
+/// press leaves the pointer and front app to them, however its return is
+/// timed. A dead-man timeout is no press.
+pub(crate) fn stop_chords() -> u64 {
+    STOP_CHORDS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn note_stop_chord() {
+    STOP_CHORDS.fetch_add(1, Ordering::SeqCst);
+}
+
 /// Lock-free authorization handle tying a running Input Loan to its queue
 /// cancellation flag, its exact hard input lock generation (`LockId`) and the
 /// Red Glow it started under.
@@ -96,6 +109,12 @@ pub(crate) struct LoanGate<'a> {
 }
 
 impl LoanGate<'_> {
+    /// Whether the loan still holds the user's input, under the glow it
+    /// started under.
+    pub(in crate::mac) fn holds(self) -> bool {
+        is_lock_active(self.lock_id) && self.cover.stands()
+    }
+
     pub(crate) fn valid(self) -> bool {
         self.ok.load(Ordering::SeqCst) && is_lock_active(self.lock_id)
     }
@@ -105,8 +124,18 @@ impl LoanGate<'_> {
     /// timeout) nor the glow leaving can come between the final check and
     /// `CGEvent::post`, nor allow any post afterward.
     pub(crate) fn post(self, send: impl FnOnce()) -> bool {
+        self.post_while(|| self.ok.load(Ordering::SeqCst), send)
+    }
+
+    /// As `post`, for the move that takes a held button off what it would
+    /// drop on: it may go out though the loan was cancelled.
+    pub(in crate::mac) fn post_cancelled(self, send: impl FnOnce()) -> bool {
+        self.post_while(|| true, send)
+    }
+
+    fn post_while(self, ok: impl FnOnce() -> bool, send: impl FnOnce()) -> bool {
         let _gate = POST_GATE.lock();
-        if !self.valid() || !self.cover.stands() {
+        if !ok() || !self.holds() {
             return false;
         }
         send();

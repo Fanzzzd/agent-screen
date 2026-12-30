@@ -22,6 +22,8 @@ pub(crate) struct Saved {
     /// Its main window, which differs when a panel has focus: a panel
     /// can't become main, and the document window it serves must.
     pub main: Option<u32>,
+    /// `armed_hold::stop_chords` at grant start.
+    stop_chords: u64,
 }
 
 impl Drop for Saved {
@@ -55,6 +57,7 @@ fn main_window_id(pid: i32) -> Option<u32> {
 }
 
 pub(crate) fn save() -> Option<Saved> {
+    let stop_chords = crate::mac::armed_hold::stop_chords();
     let grant = {
         let (mut turn, portal_home) = super::portal_return::for_loan();
         let home = portal_home.or_else(cursor_location)?;
@@ -69,6 +72,7 @@ pub(crate) fn save() -> Option<Saved> {
         front,
         window,
         main,
+        stop_chords,
     })
 }
 
@@ -81,10 +85,11 @@ pub(crate) fn restore(saved: &Saved) {
     let _ = restore_with(saved, false, touched);
 }
 
-/// A touch that ended a mode grant permits the initial return. An emergency
-/// unlock, or new input during a wait for the displays, ends it, and new
-/// input cancels its retry. Held key downs require a confirmed pointer and
-/// focus.
+/// A touch that ended a mode grant permits the initial return. The Stop
+/// chord, pressed at any time since the grant began, an emergency unlock
+/// during the return, or new input during a wait for the displays, ends it,
+/// and new input cancels its retry. Held key downs require a confirmed
+/// pointer and focus.
 pub(crate) fn restore_by_mode(saved: &Saved) -> bool {
     let before = crate::mac::app::frontmost_pid();
     let Some(back) = restore_with(saved, true, || false) else {
@@ -137,7 +142,7 @@ fn restore_with(saved: &Saved, by_mode: bool, touched: fn() -> bool) -> Option<R
     if touched() {
         return None;
     }
-    let back = Return::begin(by_mode);
+    let back = Return::begin(by_mode, saved.stop_chords);
     let touched = || touched() || back.taken_back();
     if !returning::grant(saved.grant, by_mode, &back) {
         tracing::warn!("input queue: pointer return failed or interrupted");

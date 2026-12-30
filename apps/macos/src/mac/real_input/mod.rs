@@ -5,6 +5,7 @@
 //! carries `TAG`, which tells it from the user's own input: while armed,
 //! any untagged mouse or key event is the user taking control back.
 
+mod abort;
 mod buttons;
 mod direct;
 mod gestures;
@@ -32,7 +33,7 @@ pub(crate) use direct::{
 };
 pub(crate) use gestures::{Checks, click_at, drag};
 #[cfg(test)]
-pub(crate) use observer::activity_here;
+pub(crate) use observer::{activity_here, noted_here};
 #[cfg(test)]
 pub(crate) use observer::{observer_user_idle, user_event};
 pub(crate) use restore::{
@@ -158,8 +159,13 @@ impl PostError {
 /// atomically verify `gate` and post `event` so Stop/timeout can never race
 /// between authorization and `CGEvent::post`.
 fn post_gated_event(gate: super::armed_hold::LoanGate<'_>, event: &CGEvent) -> bool {
+    post_in(event, |send| gate.post(send))
+}
+
+/// Post `event` through `gated`, one of the gate's posts.
+fn post_in(event: &CGEvent, gated: impl FnOnce(&dyn Fn()) -> bool) -> bool {
     let idle = super::ime::prepare_post_idle();
-    let posted = gate.post(|| {
+    let posted = gated(&|| {
         CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
     });
     if posted {
@@ -226,21 +232,6 @@ impl Poster<'_> {
             return Err(PostError::Cancelled);
         }
         Ok(())
-    }
-
-    /// Unconditional post reserved strictly for abort-cleanup drags of an
-    /// already-pressed synthetic button before `Release::drop`.
-    fn post_abort(&self, kind: CGEventType, at: (f64, f64)) -> bool {
-        Self::send_abort(self.event(kind, at))
-    }
-
-    fn send_abort(event: Option<CFRetained<CGEvent>>) -> bool {
-        let Some(event) = event else {
-            return false;
-        };
-        super::ime::note_posted();
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&event));
-        true
     }
 }
 

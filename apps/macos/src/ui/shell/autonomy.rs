@@ -50,6 +50,11 @@ impl Shell {
             preview: self.glow.previewing(),
         };
         let shown = self.glow.show(facts);
+        if !shown.covered() {
+            // Without the glow the user's input is theirs, whatever still
+            // runs or returns.
+            self.release_loan_lock();
+        }
         if self.loan_running && self.core.read(cx).input_queue.queue.grant().is_some() {
             let mode_grant = self.core.read(cx).input_queue.queue.mode_grant();
             let is_auto =
@@ -78,6 +83,15 @@ impl Shell {
             self.sync_bar(false, cx);
         }
         shown
+    }
+
+    /// The displays change or changed: what runs, waits or returns under
+    /// the glow goes on only if it still covers them.
+    pub(super) fn recheck_glow(&mut self, cx: &mut Context<Self>) {
+        let shown = self.sync_glow_result(cx);
+        if !self.loan_running && self.end_if_uncovered(shown, cx) {
+            self.drive_queue(cx);
+        }
     }
 
     /// End a grant that waits between loans once the Red Glow no longer
@@ -397,7 +411,8 @@ impl Shell {
 
     /// Stop, in Auto or YOLO, from the chord, the Input Bar or the menu: the
     /// grant and its loan end, a front hold ends, a Keyboard Borrow stops,
-    /// the pointer and front come back, and the mode is Ask (ADR 0025).
+    /// the pointer and front come back unless the chord stopped it, and the
+    /// mode is Ask (ADR 0025).
     pub(crate) fn stop_autonomy(
         &mut self,
         source: crate::autonomy::Source,

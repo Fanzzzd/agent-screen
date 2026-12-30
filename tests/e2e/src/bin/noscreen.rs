@@ -11,6 +11,9 @@
 //! - A later right click in another app gets the same answer.
 //! - So does a click whose screen goes off while the app reads the hands
 //!   (`debugAutonomy lidCloses`): the check before the grant finds it.
+//! - With a screen the glow doesn't cover yet (`debugAutonomy
+//!   glowUnproven`), a click waits on `glowUnavailable`: no grant opens, and
+//!   the user's input is never locked.
 //!
 //!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e noscreen
 //!
@@ -270,6 +273,54 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
             && request["timing"]["startedAt"].is_null()
             && unclicked()?,
         format!("{}: {request}", error.message),
+    );
+    queue("withdraw", &request["requestId"])?;
+    unproven(control, &button, &queue)?;
+    check(
+        "nor was it sent",
+        unclicked()?,
+        button.now()?["title"].to_string(),
+    );
+    Ok(())
+}
+
+/// A click with a screen the glow may lack.
+fn unproven(
+    control: &Control,
+    button: &Fixture<'_>,
+    queue: &dyn Fn(&str, &Value) -> Result<Value>,
+) -> Result<()> {
+    control.call(
+        "debugAutonomy",
+        json!({ "noUserScreen": false, "glowUnproven": true }),
+    )?;
+    let stop = AtomicBool::new(false);
+    let (reply, seen, opened) = std::thread::scope(|scope| {
+        let watcher = scope.spawn(|| watch_glow(&stop));
+        let click = scope.spawn(|| button.click("left"));
+        let mut seen = Vec::new();
+        for _ in 0..30 {
+            sleep_ms(100);
+            let now = control.call("debugAutonomy", json!({}))?;
+            seen.push((now["waitingOn"].clone(), now["armedHold"]["armed"].clone()));
+        }
+        let waiting = queue("status", &Value::Null)?["requests"]
+            .as_array()
+            .and_then(|all| all.iter().find(|r| r["state"] == "queued"))
+            .map(|r| r["requestId"].clone());
+        queue("withdraw", &waiting.unwrap_or_default())?;
+        let reply = click.join().ok();
+        stop.store(true, Ordering::Relaxed);
+        let (_, opened) = watcher.join().unwrap_or_default();
+        anyhow::Ok((reply, seen, opened))
+    })?;
+    check(
+        "a glow that may lack a screen opens no grant and locks no input",
+        reply.is_some_and(|r| r.is_ok_and(|r| r.error.is_some()))
+            && seen.iter().any(|(on, _)| on == "glowUnavailable")
+            && seen.iter().all(|(_, armed)| armed == false)
+            && opened.is_empty(),
+        format!("opened {opened:?}, {seen:?}"),
     );
     Ok(())
 }

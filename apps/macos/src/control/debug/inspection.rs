@@ -405,8 +405,8 @@ pub(super) fn debug_card(cx: &mut AsyncApp) -> Value {
 /// input observer read as not running, `noUserScreen` reads as with no
 /// screen that can show the glow, and `lidCloses` as with the last one going
 /// off right after the next check for a screen. `lidClosed` reads as with
-/// the user's screens gone and the Agent Displays left. None of these sends
-/// input.
+/// the user's screens gone and the Agent Displays left, `glowUnproven` as
+/// with a screen the glow doesn't cover yet. None of these sends input.
 fn debug_blockers(p: &Args<'_>) {
     if let Some(on) = p.bool("holdFails") {
         armed_hold::debug_fail(on);
@@ -419,6 +419,9 @@ fn debug_blockers(p: &Args<'_>) {
     }
     if let Some(on) = p.bool("lidClosed") {
         crate::mac::glow_place::debug_lid_closed(on);
+    }
+    if let Some(on) = p.bool("glowUnproven") {
+        crate::mac::glow_place::debug_unproven(on);
     }
     if p.bool("lidCloses") == Some(true) {
         crate::mac::native::debug_lid_closes();
@@ -525,6 +528,7 @@ pub(super) fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
             "observerDown": crate::mac::real_input::debug_is_down(),
             "noUserScreen": crate::mac::native::debug_has_no_user_screen(),
             "lidClosed": crate::mac::glow_place::debug_lid_is_closed(),
+            "glowUnproven": crate::mac::glow_place::debug_is_unproven(),
             "tickOff": crate::ui::shell::DEBUG_TICK_OFF.load(std::sync::atomic::Ordering::Relaxed),
         });
         reply

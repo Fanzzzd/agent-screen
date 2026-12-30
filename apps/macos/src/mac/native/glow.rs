@@ -115,7 +115,15 @@ pub(crate) fn can_glow() -> bool {
         debug_no_user_screen(true);
         return true;
     }
-    glow_screens().0 != Place::Nowhere
+    crate::mac::glow_place::watched() && glow_screens().0 != Place::Nowhere
+}
+
+/// Whether the glow, shown now, would cover every screen macOS draws on
+/// there, by CoreGraphics' list too. Main thread only; false elsewhere.
+pub(crate) fn glow_would_cover() -> bool {
+    let (place, screens) = glow_screens();
+    let frames = global_frames(screens.iter().map(|&(_, frame)| frame));
+    crate::mac::glow_place::covered_change(&place, &frames).is_some()
 }
 
 /// Whether a screen of the user's own is on that can show the Red Glow, as
@@ -180,7 +188,7 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
     GLOW.with(|g| {
         let mut g = g.borrow_mut();
         let Some(look) = glow::look(state) else {
-            glow_place::replace(None, &[], || {
+            glow_place::replace(None, None, || {
                 for screen in &g.screens {
                     screen.window.orderOut(None);
                     screen.root.removeAllAnimations();
@@ -242,10 +250,13 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
         if g.began == Place::Nowhere {
             g.began = place.clone();
         }
-        let cover = place.cover(&g.began, glow::covers_all(&expected, &shown));
+        let windows = g.screens.iter().filter(|s| s.window.isVisible());
+        let frames = global_frames(windows.map(|s| s.window.frame()));
+        let everywhere = glow::covers_all(&expected, &shown);
+        let covered = glow_place::covered_change(&place, &frames).filter(|_| everywhere);
+        let cover = place.cover(&g.began, covered.is_some());
         let shown = GlowShown { cover, fresh };
-        let frames = window_frames(&g.screens, mtm);
-        glow_place::replace(shown.covered().then_some(place), &frames, || {
+        glow_place::replace(shown.covered().then_some(place), covered, || {
             for screen in replaced {
                 screen.window.orderOut(None);
             }
@@ -254,14 +265,13 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
     })
 }
 
-/// The visible glow windows' frames in CoreGraphics' global coordinates.
-fn window_frames(screens: &[GlowScreen], mtm: MainThreadMarker) -> Vec<Rect> {
-    let main = objc2_app_kit::NSScreen::screens(mtm).firstObject();
+/// `frames`, AppKit's, in CoreGraphics' global coordinates. None off the
+/// main thread.
+fn global_frames(frames: impl Iterator<Item = NSRect>) -> Vec<Rect> {
+    let main =
+        MainThreadMarker::new().and_then(|mtm| objc2_app_kit::NSScreen::screens(mtm).firstObject());
     let height = main.map_or(0.0, |screen| screen.frame().size.height);
-    screens
-        .iter()
-        .filter(|s| s.window.isVisible())
-        .map(|s| s.window.frame())
+    frames
         .map(|f| {
             let top = height - f.origin.y - f.size.height;
             Rect::new(f.origin.x, top, f.size.width, f.size.height)

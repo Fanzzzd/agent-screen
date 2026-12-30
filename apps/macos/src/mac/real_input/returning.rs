@@ -1,5 +1,6 @@
 use super::turn::{associate, lock_turn, warp};
 use super::{UserStill, cursor_location};
+use crate::mac::armed_hold;
 use crate::mac::cg::{self, DisplayChangeState};
 use agent_screen_model::model::Rect;
 use agent_screen_model::pointer_turn::{
@@ -60,37 +61,45 @@ pub(super) struct Return {
     /// A touch may come before the return, and end the grant, but not after
     /// a wait for the displays: the user then uses the Mac again.
     touch_allowed: bool,
+    /// `armed_hold::stop_chords` as the grant began. The chord can come
+    /// before the return does.
+    stop_chords: u64,
 }
 
 impl Return {
     /// Wait for a display change under way to finish, for up to `SETTLE`:
     /// one that ends a grant would otherwise leave no screen to return to.
-    pub(super) fn begin(by_mode: bool) -> Self {
+    pub(super) fn begin(by_mode: bool, stop_chords: u64) -> Self {
         let still = UserStill::capture();
         let waited = settle(
             || cg::display_change_state().reconfiguring,
             || still.left_alone(true),
         );
-        Self::after(still, by_mode, waited)
+        Self::after(still, by_mode, waited, stop_chords)
     }
 
-    fn after(still: UserStill, by_mode: bool, waited: bool) -> Self {
+    fn after(still: UserStill, by_mode: bool, waited: bool, stop_chords: u64) -> Self {
         Self {
             still,
             touch_allowed: by_mode && !waited,
+            stop_chords,
         }
     }
 
     /// Whether the user took their Mac back since the return began, so
     /// nothing more of it may go ahead.
     pub(super) fn taken_back(&self) -> bool {
-        !self.still.left_alone(self.touch_allowed)
+        !self.left_alone(self.touch_allowed)
+    }
+
+    fn left_alone(&self, touch_allowed: bool) -> bool {
+        self.stop_chords == armed_hold::stop_chords() && self.still.left_alone(touch_allowed)
     }
 }
 
 /// Wait while `changing`, for up to `SETTLE` and while `go_on`. Whether it
 /// waited at all.
-fn settle(changing: impl Fn() -> bool, go_on: impl Fn() -> bool) -> bool {
+pub(super) fn settle(changing: impl Fn() -> bool, go_on: impl Fn() -> bool) -> bool {
     let began = Instant::now();
     let mut waited = false;
     while changing() && go_on() && began.elapsed() < SETTLE {
@@ -107,7 +116,7 @@ pub(super) fn grant(id: Grant, by_mode: bool, back: &Return) -> bool {
         let (change, users) = user_displays();
         let turn = lock_turn();
         execute(&turn, attempt, change, &users, cursor_location(), || {
-            back.still.left_alone(allow_touch)
+            back.left_alone(allow_touch)
         })
     };
     run(PointerReturn::grant(id, by_mode), back.touch_allowed)
@@ -135,6 +144,7 @@ pub(in crate::mac) fn guard(
 mod tests {
     use super::*;
     use crate::mac::real_input::ObserverToken;
+    use agent_screen_model::autonomy::Mode;
     use std::cell::Cell;
 
     /// Whether a return goes ahead with `input` and `emergency` as counted
@@ -147,7 +157,7 @@ mod tests {
             activity_seq: 20,
             emergency_seq: 2,
         };
-        let back = Return::after(still, by_mode, waited);
+        let back = Return::after(still, by_mode, waited, 0);
         back.still
             .left_alone_with(back.touch_allowed, || token, || input, || emergency)
     }
@@ -170,6 +180,28 @@ mod tests {
         );
         assert!(!goes_ahead(false, false, 11, 2), "a touch after an Allow");
         assert!(!goes_ahead(false, true, 11, 2), "a touch after an Allow");
+    }
+
+    /// The grant's end reaches the main thread, and its return a worker,
+    /// only after the lock went.
+    #[test]
+    fn the_stop_chord_ends_a_return_that_had_not_begun_and_a_timeout_does_not() {
+        let _g = armed_hold::TEST_LOCK.lock();
+        for by_mode in [true, false] {
+            let at_start = armed_hold::stop_chords();
+            let id = armed_hold::test_start_lock(Mode::Yolo);
+            assert!(armed_hold::test_emergency_unlock(id));
+            let back = Return::begin(true, at_start);
+            assert!(!back.taken_back(), "nobody touched the Mac at the timeout");
+
+            armed_hold::test_start_lock(Mode::Yolo);
+            armed_hold::test_press_stop_chord();
+            let back = Return::begin(by_mode, at_start);
+            assert!(back.taken_back());
+            assert!(!back.left_alone(true), "nor does a retry go");
+            let next = Return::begin(true, armed_hold::stop_chords());
+            assert!(!next.taken_back(), "the next grant returns as ever");
+        }
     }
 
     #[test]

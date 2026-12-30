@@ -282,6 +282,8 @@ impl Shell {
             // No glow, no real input.
             if self.end_if_uncovered(shown, cx) {
                 self.drive_queue(cx);
+            } else if crate::mac::cg::displays_changed_within(Duration::from_secs(2)) {
+                self.look_again_in(Duration::from_millis(100), cx);
             }
             return;
         }
@@ -323,14 +325,6 @@ impl Shell {
                 return;
             }
         }
-        // A loan starts only once the glow is proven to cover the screens
-        // as they are after a display change.
-        if crate::mac::glow_place::pass().is_none()
-            && crate::mac::cg::displays_changed_within(Duration::from_secs(2))
-        {
-            self.look_again_in(Duration::from_millis(100), cx);
-            return;
-        }
         self.start_next_loan(cx);
     }
 
@@ -341,7 +335,7 @@ impl Shell {
 
     pub(super) fn release_loan_lock(&mut self) {
         if let Some(id) = self.loan_lock_id.take() {
-            crate::mac::armed_hold::unlock_id(id);
+            crate::mac::armed_hold::let_go(id);
         }
     }
 
@@ -475,7 +469,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         use crate::mac::real_input;
-        let loan_lock_id = self.loan_lock_id.take();
+        // Kept until the cleanup is over, as the glow can leave during it.
+        let loan_lock_id = self.loan_lock_id;
         self.grant_emergency_seq = None;
         // Keep observing through restoration: a user touch during
         // cleanup must prevent restoring over their new action.
@@ -497,6 +492,7 @@ impl Shell {
         // Cleanup is over: the glow goes in the same turn.
         let cleaned = move |shell: &mut Self, cx: &mut Context<Self>| {
             shell.restoring = false;
+            shell.loan_lock_id = None;
             shell.sync_glow(cx);
             shell.core.update(cx, |core, cx| {
                 core.input_queue.ended(end);

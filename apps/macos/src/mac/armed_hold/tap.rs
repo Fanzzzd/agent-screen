@@ -340,6 +340,7 @@ pub(super) fn handle_seen_with(
             true
         }
         LockAction::UnlockStopChord => {
+            super::note_stop_chord();
             if emergency_unlock(id) {
                 tracing::info!("input lock: Stop chord unlocked immediately on tap thread");
                 dispatch_stop_chord();

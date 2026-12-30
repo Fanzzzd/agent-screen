@@ -48,8 +48,8 @@ fn publish(shown: Shown) {
 }
 
 /// The display change `place` is covered as of, when glow windows with
-/// these `frames` cover every screen macOS draws on there now.
-fn covered_change(place: &Place, frames: &[Rect]) -> Option<u64> {
+/// these global `frames` cover every screen macOS draws on there now.
+pub(super) fn covered_change(place: &Place, frames: &[Rect]) -> Option<u64> {
     let before = cg::display_change_state();
     let active = cg::try_active().map(|ids| {
         ids.into_iter()
@@ -59,8 +59,27 @@ fn covered_change(place: &Place, frames: &[Rect]) -> Option<u64> {
             })
             .collect::<Vec<_>>()
     });
-    let steady = !before.reconfiguring && cg::display_change_state() == before;
-    (steady && place.covered_by(active.as_deref(), frames)).then_some(before.generation)
+    steady_since(before)
+        .filter(|_| !debug_is_unproven() && place.covered_by(active.as_deref(), frames))
+}
+
+static DEBUG_UNPROVEN: AtomicBool = AtomicBool::new(false);
+
+/// `debugAutonomy glowUnproven`, e2e instance only: read as with a screen
+/// macOS draws on that AppKit doesn't list yet, so the glow lacks it.
+pub(crate) fn debug_unproven(on: bool) {
+    DEBUG_UNPROVEN.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn debug_is_unproven() -> bool {
+    DEBUG_UNPROVEN.load(Ordering::Relaxed)
+}
+
+/// The display change everything read since `before` belongs to. None when
+/// one was under way or came meanwhile, or while macOS doesn't tell of them.
+fn steady_since(before: cg::DisplayChangeState) -> Option<u64> {
+    (watched() && !before.reconfiguring && cg::display_change_state() == before)
+        .then_some(before.generation)
 }
 
 /// `place` is about to get windows of its own: what it ends stops now,
@@ -74,12 +93,11 @@ pub(super) fn leave_for(place: &Place) {
     }
 }
 
-/// `place`'s windows, with these global `frames`, replace the ones shown:
-/// `remove_old` runs once input is off, or the new windows show everywhere
-/// on `place`.
-pub(super) fn replace(place: Option<Place>, frames: &[Rect], remove_old: impl FnOnce()) {
+/// `place`'s windows replace the ones shown, and cover its screens as of
+/// `covered`: `remove_old` runs once input is off, or the new windows show
+/// everywhere on `place`.
+pub(super) fn replace(place: Option<Place>, covered: Option<u64>, remove_old: impl FnOnce()) {
     let place = place.unwrap_or_default();
-    let covered = covered_change(&place, frames);
     publish(Shown { place, covered });
     remove_old();
 }
@@ -119,15 +137,19 @@ pub(crate) fn pass() -> Option<Pass> {
     pass.stands().then_some(pass)
 }
 
-/// Whether macOS tells of display changes. Without that the lid could close
-/// unseen, so the glow never shows on Agent Displays instead.
+/// Whether macOS tells of display changes. Without that a screen could come
+/// or move unseen, so nothing proves that the glow covers them.
 static WATCHED: AtomicBool = AtomicBool::new(false);
+
+pub(super) fn watched() -> bool {
+    WATCHED.load(Ordering::SeqCst)
+}
 
 /// `cg::watch_display_changes`, whose failure this module accounts for.
 pub(crate) fn watch_display_changes() {
     let watched = cg::watch_display_changes();
     if !watched {
-        tracing::warn!("macOS doesn't report display changes; no real input with the lid closed");
+        tracing::warn!("macOS doesn't report display changes; no real input");
     }
     WATCHED.store(watched, Ordering::SeqCst);
 }
@@ -150,13 +172,10 @@ pub(crate) fn agents_alone() -> Option<Alone> {
             asleep: CGDisplayIsAsleep(id) != 0,
         })
         .collect();
-    let steady = WATCHED.load(Ordering::SeqCst)
-        && !before.reconfiguring
-        && cg::display_change_state() == before;
     place::agents_alone(Some(Reading {
         online: &online,
         active: &active,
-        change: steady.then_some(before.generation),
+        change: steady_since(before),
     }))
 }
 
@@ -247,7 +266,7 @@ mod tests {
             let gate = gate_of(&ok, lock_id);
             assert!(gate.post(|| {}));
             // Its last check passed; the glow leaves and comes back the same.
-            replace(None, &[], || {});
+            replace(None, None, || {});
             assert!(!gate.post(|| panic!("sent without the glow")));
             test_publish(place);
             assert!(!gate.post(|| panic!("sent under a glow that left")));
@@ -283,10 +302,45 @@ mod tests {
     }
 
     #[test]
+    fn a_cancelled_loan_moves_the_pointer_only_while_it_holds_the_input() {
+        let _g = TEST_LOCK.lock();
+        let lock_id = test_start_lock(Mode::Yolo);
+        test_publish(users());
+        let cancelled = AtomicBool::new(false);
+        let gate = gate_of(&cancelled, lock_id);
+        assert!(!gate.post(|| panic!("the loan is over")));
+        assert!(gate.post_cancelled(|| {}), "off what it would drop on");
+
+        cg::test_display_change(true);
+        cg::test_display_change(false);
+        test_publish(users());
+        assert!(!gate.post_cancelled(|| panic!("where that was")));
+
+        let gate = gate_of(&cancelled, lock_id);
+        unlock_id(lock_id);
+        assert!(!gate.post_cancelled(|| panic!("the pointer is the user's")));
+    }
+
+    #[test]
     fn a_glow_not_proven_to_cover_its_screens_starts_no_loan() {
         let _g = TEST_LOCK.lock();
-        replace(Some(users()), &[], || {});
+        replace(Some(users()), None, || {});
         assert!(pass().is_none());
+    }
+
+    #[test]
+    fn with_display_changes_unreported_nothing_is_proven_covered() {
+        let _g = TEST_LOCK.lock();
+        let now = cg::display_change_state();
+        WATCHED.store(false, Ordering::SeqCst);
+        assert_eq!(steady_since(now), None);
+        WATCHED.store(true, Ordering::SeqCst);
+        assert_eq!(steady_since(now), Some(now.generation));
+        cg::test_display_change(true);
+        assert_eq!(steady_since(cg::display_change_state()), None);
+        cg::test_display_change(false);
+        assert_eq!(steady_since(now), None, "a change came between");
+        WATCHED.store(false, Ordering::SeqCst);
     }
 
     #[test]
@@ -312,7 +366,7 @@ mod tests {
                 }));
             });
             posts.recv().expect("the press starts");
-            replace(None, &[], || {
+            replace(None, None, || {
                 sent.send("window removed").ok();
             });
         });
@@ -331,10 +385,10 @@ mod tests {
         leave_for(&users());
         test_publish(users());
         assert!(kept.stands(), "a rebuild that works doesn't stop input");
-        replace(Some(users()), &[], || assert!(!kept.stands()));
+        replace(Some(users()), None, || assert!(!kept.stands()));
 
         let kept = test_pass();
-        replace(None, &[], || assert!(!kept.stands()));
+        replace(None, None, || assert!(!kept.stands()));
 
         let kept = test_pass();
         leave_for(&agents(4));

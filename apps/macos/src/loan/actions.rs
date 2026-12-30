@@ -183,14 +183,14 @@ pub(super) fn execute_click(
             },
         },
         || element_kept("as its window came forward"),
-        |current_at| {
+        |held| {
             find_safe_release(
                 display,
                 (click.target, menu_target.unwrap_or(click.target)),
                 (click.at, click.at),
                 &click_protected,
                 &[],
-                current_at,
+                held,
             )
         },
         || !click_protected(click.target.pid),
@@ -241,7 +241,7 @@ pub(super) fn execute_menu_item(
         // The release goes off the app's windows and the menus that may
         // still be open, and never onto a protected app or Agent Screen's
         // own window.
-        |current_at, menus| {
+        |held, menus| {
             let nowhere = WindowTarget {
                 pid: 0,
                 window_id: 0,
@@ -249,10 +249,10 @@ pub(super) fn execute_menu_item(
             find_safe_release(
                 display,
                 (nowhere, item.target),
-                (current_at, current_at),
+                (held.at, held.at),
                 &protected,
                 menus,
-                current_at,
+                held,
             )
         },
         || !protected(item.target.pid),
@@ -385,14 +385,14 @@ pub(super) fn execute_drag(
             !unapproved_protected(plan.target.pid)
                 && (plan.from_pid <= 0 || !unapproved_protected(plan.from_pid))
         },
-        |current_at| {
+        |held| {
             find_safe_release(
                 display,
                 (plan.target, plan.drop),
                 (plan.from, plan.to),
                 &unapproved_protected,
                 &[],
-                current_at,
+                held,
             )
         },
     )
@@ -413,11 +413,11 @@ fn find_safe_release(
     ends: ((f64, f64), (f64, f64)),
     unapproved_protected: &dyn Fn(i32) -> bool,
     menus: &[Rect],
-    current_at: (f64, f64),
+    held: real_drag::Held,
 ) -> Option<(f64, f64)> {
     let area = cg::display_bounds(display);
     let scene = input::DragSight::look(source, drop, area);
-    real_drag::release_point(area, ends, current_at, |p| {
+    real_drag::release_point(area, ends, held, |p| {
         let pids = scene.raw_hit_pids(p);
         let under = scene.under(p);
         let barred = menu_press::covered(menus, p)
