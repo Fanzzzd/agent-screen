@@ -3,9 +3,10 @@
 //! client's connection knows which it has, and other calls run meanwhile.
 //!
 //! One rule says which: a picture counts until something asked for after it
-//! was sent takes its place, a picture that was sent or an input that went
-//! through. It is worked out from the log each time, so a cancel only takes
-//! its picture out, in whatever order cancels come.
+//! was sent takes its place, a picture of the whole display that was sent or
+//! an input that went through. A zoom only adds to what was seen. It is worked
+//! out from the log each time, so a cancel only takes its picture out, in
+//! whatever order cancels come.
 
 use super::{Control, Object};
 use crate::protocol::ControlMethod;
@@ -30,6 +31,8 @@ pub(crate) struct Entry {
     done: u64,
     /// The app's `shotId`. None for an input.
     shot: Option<u64>,
+    /// Whether it is a zoom, which says nothing of the rest of the display.
+    zoom: bool,
 }
 
 /// As many as the app keeps of a display's screenshots.
@@ -69,7 +72,8 @@ impl Log {
             let entries = self.entries.iter();
             entries.filter(|entry| entry.done < asked.0 || entry.call == *call)
         };
-        let since = before().map(|entry| entry.asked.0).max().unwrap_or(0);
+        let replacing = before().filter(|entry| !entry.zoom);
+        let since = replacing.map(|entry| entry.asked.0).max().unwrap_or(0);
         let kept = before().filter(|entry| entry.done > since);
         let lost = (self.lost > since).then_some(UNKNOWN);
         lost.into_iter()
@@ -133,17 +137,19 @@ struct Call {
     id: RequestId,
     session: String,
     asked: Asked,
-    /// The display it took a picture of last, and the picture.
-    got: Cell<Option<(i64, u64)>>,
+    /// The display it took a picture of last, the picture, and whether that
+    /// is a zoom.
+    got: Cell<Option<(i64, u64, bool)>>,
 }
 
 impl Call {
-    fn entry(&self, display: i64, shot: Option<u64>) -> (Place, Entry) {
+    fn entry(&self, display: i64, shot: Option<u64>, zoom: bool) -> (Place, Entry) {
         let entry = Entry {
             call: self.id.clone(),
             asked: self.asked,
             done: 0,
             shot,
+            zoom,
         };
         ((self.session.clone(), display), entry)
     }
@@ -174,12 +180,12 @@ impl Control {
     }
 
     /// Note what the reply to `method` does to the pictures of `display`: a
-    /// screenshot adds one, and the app says of an input that it outdates
-    /// those its call was made with.
+    /// screenshot adds one, `zoom` or whole, and the app says of an input that
+    /// it outdates those its call was made with.
     pub(super) fn note_reply(
         &self,
         method: ControlMethod,
-        display: Option<i64>,
+        (display, zoom): (Option<i64>, bool),
         reply: &mut Object,
     ) {
         let outdated = reply.remove("outdatesShots").is_some();
@@ -187,9 +193,9 @@ impl Control {
         CALL.try_with(|call| {
             if method == ControlMethod::Screenshot {
                 let shot = reply.get("shotId").and_then(Value::as_u64);
-                call.got.set(shot.map(|shot| (display, shot)));
+                call.got.set(shot.map(|shot| (display, shot, zoom)));
             } else if outdated {
-                let (place, input) = call.entry(display, None);
+                let (place, input) = call.entry(display, None, false);
                 self.pictures.lock().log(place, input);
             }
         })
@@ -214,8 +220,8 @@ impl Control {
         CALL.scope(call, async {
             let answer = run.await;
             let picture = CALL.with(|call| {
-                let (display, shot) = call.got.get()?;
-                Some(call.entry(display, Some(shot)))
+                let (display, shot, zoom) = call.got.get()?;
+                Some(call.entry(display, Some(shot), zoom))
             });
             (answer, picture)
         })

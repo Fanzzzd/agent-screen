@@ -97,7 +97,6 @@ fn control_method_app_predicates_match_expected_sets() {
     assert!(!ControlMethod::ResetPermissions.needs_permissions());
     assert!(!ControlMethod::CancelWaitForControl.needs_permissions());
     assert!(ControlMethod::CreateDisplay.needs_permissions());
-    assert!(ControlMethod::Click.waits_for_menu_close());
     assert!(ControlMethod::Drag.checks_aimed_popup());
     assert!(!ControlMethod::Type.checks_aimed_popup());
     assert!(ControlMethod::Click.clears_shown_popups_on_ok());
@@ -108,12 +107,27 @@ fn control_method_app_predicates_match_expected_sets() {
     assert_eq!(ControlMethod::Click.front_queue_verb(), "Click");
     assert_eq!(ControlMethod::Key.front_queue_verb(), "Keys");
     assert_eq!(ControlMethod::Type.front_queue_verb(), "Typing");
-    assert_eq!(ControlMethod::Type.menu_closed_action(), "typing");
-    assert_eq!(ControlMethod::Key.menu_closed_action(), "key");
-    assert_eq!(ControlMethod::Click.menu_closed_action(), "click");
     assert!(ControlMethod::EndDisplay.allowed_on_ended_display());
     assert!(ControlMethod::WaitForControl.allowed_on_ended_display());
     assert!(!ControlMethod::Click.allowed_on_ended_display());
+}
+
+#[test]
+fn every_press_and_key_checks_for_a_closed_menu() {
+    let checked: Vec<_> = ControlMethod::iter()
+        .filter(|method| method.waits_for_menu_close())
+        .map(|method| (method.into(), method.menu_closed_action()))
+        .collect::<Vec<(&str, _)>>();
+    assert_eq!(
+        checked,
+        [
+            ("click", "click"),
+            ("mouseDown", "click"),
+            ("type", "typing"),
+            ("key", "key"),
+            ("holdKey", "key"),
+        ]
+    );
 }
 
 #[test]

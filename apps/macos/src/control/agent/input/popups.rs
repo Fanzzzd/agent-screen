@@ -36,6 +36,9 @@ pub(in crate::control::agent) struct ShotStart {
     began: u64,
     /// Whether its caller names the pictures it has.
     named: bool,
+    /// Whether it shows the whole display. A zoom only adds to the pictures
+    /// before it.
+    whole: bool,
     /// Whether a reported pop-up it does not show is gone, for a caller that
     /// has it.
     full: bool,
@@ -43,13 +46,14 @@ pub(in crate::control::agent) struct ShotStart {
 
 impl ShotStart {
     /// None for a display that ended. `named` is whether the caller names the
-    /// pictures it has, and `full` whether it asked for a picture of the whole
-    /// display.
+    /// pictures it has, `whole` whether the picture is of the whole display,
+    /// and `settled` whether it follows an action, whose reply reports a pop-up.
     pub(in crate::control::agent) fn new<H>(
         displays: &Displays<H>,
         id: DisplayId,
         named: bool,
-        full: bool,
+        whole: bool,
+        settled: bool,
     ) -> Option<Self> {
         let lifetime = displays.live_generation(id)?;
         SHOTS.with(|m| m.borrow_mut().retain(|id, _| displays.get(*id).is_some()));
@@ -57,7 +61,8 @@ impl ShotStart {
             lifetime,
             began: tick(),
             named,
-            full: named && full,
+            whole,
+            full: named && whole && !settled,
         })
     }
 }
@@ -77,9 +82,9 @@ struct Shot {
 #[derive(Default)]
 struct Shots {
     list: VecDeque<Shot>,
-    /// What a caller that names none has: the last one it took, until its
-    /// next input, after the display's lifetime.
-    unnamed: Option<(u64, u64)>,
+    /// What a caller that names none has, until its next input: the last whole
+    /// one it took and the zooms since, after the display's lifetime.
+    unnamed: (u64, Vec<u64>),
     /// When the last input succeeded (`tick`).
     input: u64,
 }
@@ -93,11 +98,13 @@ impl Shots {
             let mut live = self.list.iter();
             live.find(|shot| shot.id == *id && Some(shot.start.lifetime) == lifetime)
         };
-        if let Some(saw) = saw {
-            return saw.iter().map(find).collect();
-        }
-        let live = self.unnamed.filter(|(of, _)| Some(*of) == lifetime);
-        live.iter().map(|(_, id)| find(id)).collect()
+        let (of, unnamed) = &self.unnamed;
+        let unnamed = if lifetime == Some(*of) {
+            &unnamed[..]
+        } else {
+            &[]
+        };
+        saw.unwrap_or(unnamed).iter().map(find).collect()
     }
 
     /// Whether `named` say that the pop-up the last input reported is gone.
@@ -481,22 +488,22 @@ pub(in crate::control::agent) async fn finish_menu_close(
     menu_still_open(id, method, saw, cx).await
 }
 
-/// The menus open for a call made with pictures `saw`: as the newest of them
-/// showed, or as the last other call left them after it.
+/// The menus open for a call made with pictures `saw`: what those show that
+/// began after the last other call, which a whole one replaces.
 pub(in crate::control::agent) fn open_menus(id: DisplayId, saw: Option<&[u64]>) -> Vec<u32> {
-    let (checked, open) = MENUS.with(|m| m.borrow().get(&id).cloned().unwrap_or_default());
+    let (checked, mut open) = MENUS.with(|m| m.borrow().get(&id).cloned().unwrap_or_default());
     SHOTS.with(|m| {
         let all = m.borrow();
-        let newest = all.get(&id).and_then(|shots| {
-            let has = |shot: &&Shot| match saw {
-                Some(saw) => saw.contains(&shot.id),
-                None => shots.unnamed.is_some_and(|(_, id)| id == shot.id),
-            };
-            shots.list.iter().rfind(has)
-        });
-        newest
-            .filter(|shot| shot.start.began > checked)
-            .map_or(open, |shot| shot.menus.clone())
+        let Some(shots) = all.get(&id) else {
+            return open;
+        };
+        let saw = saw.unwrap_or(&shots.unnamed.1);
+        let has = |shot: &&Shot| saw.contains(&shot.id) && shot.start.began > checked;
+        if shots.list.iter().filter(has).any(|shot| shot.start.whole) {
+            open.clear();
+        }
+        open.extend(shots.list.iter().filter(has).flat_map(|shot| &shot.menus));
+        open
     })
 }
 
@@ -520,7 +527,15 @@ pub(in crate::control::agent) fn remember_shot(
         let mut shots = m.borrow_mut();
         let shots = shots.entry(display).or_default();
         if !start.named {
-            shots.unnamed = Some((start.lifetime, id));
+            let (of, unnamed) = &mut shots.unnamed;
+            if start.whole || *of != start.lifetime {
+                unnamed.clear();
+            }
+            *of = start.lifetime;
+            // With more, the first is no longer kept and input is refused.
+            if unnamed.len() < SHOTS_MAX {
+                unnamed.push(id);
+            }
         }
         let Some((menus, windows)) = menus.zip(windows) else {
             return;
@@ -579,7 +594,7 @@ pub(in crate::control::agent) fn record_input_popup<H>(
         SHOTS.with(|m| {
             let mut shots = m.borrow_mut();
             let shots = shots.entry(id).or_default();
-            (shots.input, shots.unnamed) = (tick(), None);
+            (shots.input, shots.unnamed) = (tick(), <_>::default());
         });
         display.reported_popup = reply.get("popup").and_then(reported_popup);
     }

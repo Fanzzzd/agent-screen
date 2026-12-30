@@ -14,11 +14,16 @@ fn call(id: u64) -> RequestId {
 
 impl Pictures {
     fn take(&mut self, id: u64, asked: Asked) {
+        self.take_part(id, asked, false);
+    }
+
+    fn take_part(&mut self, id: u64, asked: Asked, zoom: bool) {
         let entry = Entry {
             call: call(id),
             asked,
             done: 0,
             shot: Some(id),
+            zoom,
         };
         self.answered((place(), entry));
         self.sent(&call(id));
@@ -31,6 +36,7 @@ impl Pictures {
             asked,
             done: 0,
             shot: None,
+            zoom: false,
         };
         self.log(place(), entry);
     }
@@ -100,6 +106,50 @@ fn cancels_in_any_order_leave_the_last_round_that_has_a_picture_left() {
             }
         }
     }
+}
+
+/// Whole pictures and zooms (`z`), one after another: the client has what is
+/// left from the last whole one on.
+#[test]
+fn a_zoom_adds_to_the_whole_picture_before_it() {
+    for kinds in ["wzzw", "zwzz", "wzwz", "zzwz", "wwzz", "wzzz"] {
+        for order in orders(kinds.len()) {
+            let mut pictures = Pictures::default();
+            let mut left: Vec<(u64, char)> = (1..).zip(kinds.chars()).collect();
+            for &(id, kind) in &left {
+                let asked = pictures.asked();
+                pictures.take_part(id, asked, kind == 'z');
+            }
+            for cancelled in order {
+                let id = u64::try_from(cancelled).unwrap() + 1;
+                pictures.cancelled(&call(id));
+                left.retain(|(kept, _)| *kept != id);
+                let whole = left.iter().rposition(|(_, kind)| *kind == 'w');
+                let since = left.iter().skip(whole.unwrap_or(0));
+                let expected: Vec<u64> = since.map(|(id, _)| *id).collect();
+                assert_eq!(pictures.now(), expected, "{kinds}");
+            }
+        }
+    }
+}
+
+/// So many zooms that the whole picture before them is no longer known.
+#[test]
+fn zooms_that_push_out_the_whole_picture_leave_it_unknown() {
+    let mut pictures = Pictures::default();
+    let first = pictures.asked();
+    pictures.take(1, first);
+    let most = u64::try_from(LOG_MAX).unwrap();
+    for id in 2..=most + 5 {
+        let asked = pictures.asked();
+        pictures.take_part(id, asked, true);
+        let now = pictures.now();
+        assert!(now.contains(if id > most { &UNKNOWN } else { &1 }));
+        assert!(now.len() <= LOG_MAX + 1);
+    }
+    let asked = pictures.asked();
+    pictures.take(99, asked);
+    assert_eq!(pictures.now(), [99]);
 }
 
 #[test]

@@ -26,6 +26,9 @@ const MENU: Listed = Listed {
 };
 const OPEN: [Listed; 3] = [MENU, SETTINGS, MAIN];
 const CLOSED: [Listed; 2] = [SETTINGS, MAIN];
+/// Without the settings window, no pop-up is left under the menu.
+const PLAIN_OPEN: [Listed; 2] = [MENU, MAIN];
+const PLAIN: [Listed; 1] = [MAIN];
 
 /// One agent's display, and the pictures its next call is made with, as the
 /// client's connection names them.
@@ -71,8 +74,14 @@ impl Stage {
         remember_menus(self.id, vec![MENU.window]);
     }
 
-    fn start(&self, full: bool) -> ShotStart {
-        ShotStart::new(&self.displays, self.id, true, full).unwrap()
+    /// A picture of the whole display, `asked` for or with an action's reply.
+    fn start(&self, asked: bool) -> ShotStart {
+        ShotStart::new(&self.displays, self.id, true, true, !asked).unwrap()
+    }
+
+    fn zoom(&self, named: bool, windows: &[Listed]) -> u64 {
+        let start = ShotStart::new(&self.displays, self.id, named, false, false);
+        self.capture(start.unwrap(), windows)
     }
 
     fn capture(&self, start: ShotStart, windows: &[Listed]) -> u64 {
@@ -192,7 +201,7 @@ fn a_picture_whose_window_list_failed_lets_no_input_through() {
                 } else {
                     vec![]
                 };
-                let start = ShotStart::new(&stage.displays, 47, named, true);
+                let start = ShotStart::new(&stage.displays, 47, named, true, false);
                 let shot = [remember_shot(47, start, menus.clone(), windows.clone())];
                 let saw = named.then_some(&shot[..]);
                 for now in [&OPEN[..], &CLOSED] {
@@ -204,6 +213,9 @@ fn a_picture_whose_window_list_failed_lets_no_input_through() {
                 assert!(stage.clicks(&OPEN));
                 // One picture that says what is open is enough. An empty list
                 // that was read does: nothing is.
+                let zoom = stage.zoom(named, &[]);
+                let saw = [shot[0], zoom];
+                assert!(!stage.clicks_with(named.then_some(&saw[..]), &CLOSED));
                 stage.look(&[]);
                 assert!(stage.clicks(&CLOSED));
                 assert!(stage.menus().is_empty());
@@ -216,7 +228,7 @@ fn a_picture_whose_window_list_failed_lets_no_input_through() {
 #[test]
 fn a_client_that_names_no_picture_starts_afresh_on_a_new_display() {
     let mut stage = Stage::new(60);
-    let start = ShotStart::new(&stage.displays, 60, false, true);
+    let start = ShotStart::new(&stage.displays, 60, false, true, false);
     remember_shot(60, start, None, None);
     assert!(!stage.clicks_with(None, &CLOSED));
     stage.displays.remove(60).unwrap();
@@ -230,7 +242,7 @@ fn a_client_that_names_no_picture_starts_afresh_on_a_new_display() {
 fn a_client_that_names_no_picture_keeps_the_reported_guard() {
     let mut stage = Stage::new(48);
     let look = |stage: &Stage, windows: &[Listed]| {
-        let start = ShotStart::new(&stage.displays, 48, false, true).unwrap();
+        let start = ShotStart::new(&stage.displays, 48, false, true, false).unwrap();
         stage.capture(start, windows);
     };
     look(&stage, &CLOSED);
@@ -244,15 +256,86 @@ fn a_client_that_names_no_picture_keeps_the_reported_guard() {
     assert!(stage.clicks_with(None, &OPEN));
 }
 
-/// Even after a full one without the menu: the client can still cancel that.
 #[test]
 fn the_picture_of_an_action_or_a_zoom_keeps_the_reported_guard() {
     let mut stage = Stage::new(49);
-    stage.look(&CLOSED);
+    let full = stage.look(&CLOSED);
     stage.has = vec![stage.capture(stage.start(false), &CLOSED)];
     assert!(!stage.clicks(&CLOSED));
-    stage.look(&CLOSED);
+    let zoom = stage.zoom(true, &CLOSED);
+    stage.has = vec![zoom];
+    assert!(!stage.clicks(&CLOSED));
+    // A full one beside the zoom still says that the menu is gone.
+    stage.has = vec![full, zoom];
     assert!(stage.clicks(&CLOSED));
+}
+
+/// Without a report. The zoom can be of another part of the display, and the
+/// agent did not see that the menu closed.
+#[test]
+fn a_zoom_keeps_the_menu_of_the_whole_picture_before_it() {
+    for named in [true, false] {
+        let mut stage = Stage::unreported(61);
+        let start = ShotStart::new(&stage.displays, 61, named, true, false).unwrap();
+        stage.has = vec![stage.capture(start, &PLAIN_OPEN)];
+        for _ in 1..SHOTS_MAX {
+            let zoom = stage.zoom(named, &PLAIN);
+            stage.has.push(zoom);
+            let saw = named.then_some(&stage.has[..]);
+            assert!(!stage.clicks_with(saw, &PLAIN));
+            assert!(stage.clicks_with(saw, &PLAIN_OPEN));
+            assert_eq!(open_menus(61, saw), [MENU.window]);
+        }
+        // More zooms than are kept leave the first picture unknown.
+        for _ in 0..3 {
+            let zoom = stage.zoom(named, &PLAIN);
+            stage.has.push(zoom);
+            assert!(!stage.clicks_with(named.then_some(&stage.has[..]), &PLAIN_OPEN));
+        }
+        let start = ShotStart::new(&stage.displays, 61, named, true, false).unwrap();
+        stage.has = vec![stage.capture(start, &PLAIN)];
+        let saw = named.then_some(&stage.has[..]);
+        assert!(stage.clicks_with(saw, &PLAIN));
+        assert!(open_menus(61, saw).is_empty());
+    }
+}
+
+#[test]
+fn a_menu_only_a_zoom_shows_is_guarded() {
+    for named in [true, false] {
+        let mut stage = Stage::unreported(62);
+        let start = ShotStart::new(&stage.displays, 62, named, true, false).unwrap();
+        stage.has = vec![stage.capture(start, &PLAIN)];
+        let zoom = stage.zoom(named, &PLAIN_OPEN);
+        stage.has.push(zoom);
+        let saw = named.then_some(&stage.has[..]);
+        assert!(stage.clicks_with(saw, &PLAIN_OPEN));
+        assert!(!stage.clicks_with(saw, &PLAIN));
+        assert_eq!(open_menus(62, saw), [MENU.window]);
+        stage.input(&json!({}));
+        assert!(stage.clicks_with(named.then_some(&[]), &PLAIN));
+    }
+}
+
+/// For a key, the last call can know of a menu that no picture shows.
+#[test]
+fn only_a_whole_picture_ends_the_key_check_of_an_opened_menu() {
+    let mut stage = Stage::new(64);
+    stage.has = vec![stage.zoom(true, &PLAIN)];
+    assert_eq!(stage.menus(), [MENU.window]);
+    stage.look(&PLAIN);
+    assert!(stage.menus().is_empty());
+}
+
+/// Two pictures with different pop-ups at the point. One whole one settles it.
+#[test]
+fn a_zoom_that_shows_another_pop_up_is_refused_until_a_whole_picture() {
+    let mut stage = Stage::unreported(63);
+    let whole = stage.look(&CLOSED);
+    stage.has = vec![whole, stage.zoom(true, &OPEN)];
+    assert!(!stage.clicks(&OPEN));
+    stage.look(&OPEN);
+    assert!(stage.clicks(&OPEN));
 }
 
 #[test]
@@ -298,16 +381,13 @@ fn a_picture_of_an_ended_display_says_nothing_about_the_next_one() {
     stage
         .displays
         .add(53, String::new(), (1152.0, 800.0), None, ());
-    ShotStart::new(&stage.displays, 53, false, true).unwrap();
+    ShotStart::new(&stage.displays, 53, false, true, false).unwrap();
     assert!(SHOTS.with(|m| m.borrow().is_empty()));
 }
 
 #[test]
 fn a_click_can_be_aimed_at_any_picture_taken_at_once() {
-    for (first, second, menus) in [
-        (&OPEN[..], &CLOSED[..], vec![]),
-        (&CLOSED, &OPEN, vec![MENU.window]),
-    ] {
+    for (first, second) in [(&OPEN[..], &CLOSED[..]), (&CLOSED, &OPEN)] {
         for mut stage in [Stage::new(54), Stage::unreported(54)] {
             let shots = [
                 stage.capture(stage.start(true), first),
@@ -316,7 +396,7 @@ fn a_click_can_be_aimed_at_any_picture_taken_at_once() {
             for has in [shots, [shots[1], shots[0]]] {
                 stage.has = has.to_vec();
                 assert!(!stage.clicks(&CLOSED));
-                assert_eq!(stage.menus(), menus);
+                assert_eq!(stage.menus(), [MENU.window]);
             }
             stage.look(&CLOSED);
             assert!(stage.clicks(&CLOSED));

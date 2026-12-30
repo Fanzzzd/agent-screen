@@ -458,7 +458,7 @@ impl Control {
         params: Value,
         cancel: &CancellationToken,
     ) -> Result<WireCall, ControlError> {
-        let display = params["displayId"].as_i64();
+        let of = (params["displayId"].as_i64(), params.get("region").is_some());
         let (id, rx) = match self
             .send_cancellable(connection, method, params, cancel)
             .await?
@@ -477,7 +477,7 @@ impl Control {
             reply = rx => reply.unwrap_or_else(|_| Err(closed("the connection dropped"))),
         };
         if let Ok(reply) = &mut reply {
-            self.note_reply(method, display, reply);
+            self.note_reply(method, of, reply);
         }
         collect_reply_turns(&mut reply);
         Ok(WireCall::Replied(reply))

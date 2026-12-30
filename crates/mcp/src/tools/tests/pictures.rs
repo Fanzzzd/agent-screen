@@ -296,6 +296,28 @@ async fn screenshots_cancelled_once_sent_give_back_the_last_one_that_was_not() {
     }
 }
 
+#[tokio::test]
+async fn a_zoom_goes_beside_the_whole_picture_before_it() {
+    let mut client = McpClient::new(gated_app(SCREENSHOT, picture(40)), ROOMY).await;
+    client.app.release.notify_one();
+    client.look(1).await;
+    client.answer(1).await;
+    for id in [2, 3] {
+        client
+            .call(id, json!({"action":"zoom","region":[0,0,10,10]}))
+            .await;
+        client.answer(id).await;
+    }
+    client.point(4).await;
+    client.cancel(2).await;
+    client.point(5).await;
+    client.look(6).await;
+    client.answer(6).await;
+    client.point(7).await;
+    let said = [json!([40, 44, 45]), json!([40, 45]), json!([46])];
+    assert_eq!(client.said("move"), said);
+}
+
 /// The most steps a call can have, each an input that goes through.
 #[tokio::test]
 async fn every_step_of_the_longest_batch_goes_out() {

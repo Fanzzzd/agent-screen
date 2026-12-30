@@ -216,12 +216,10 @@ pub(super) async fn screenshot(
         }
         None => pixels,
     };
-    // The picture that follows an action comes with the reply that reports the
-    // action's pop-up, and a zoom shows only part of the display. Neither
-    // tells the agent that the reported pop-up is gone.
-    let full = !opts.settle && region.is_none();
     let named = super::wire::saw_shots_arg(p).is_some();
-    let start = core.read_with(cx, |c, _| ShotStart::new(&c.displays, id, named, full));
+    let start = core.read_with(cx, |c, _| {
+        ShotStart::new(&c.displays, id, named, region.is_none(), opts.settle)
+    });
     let (shot, menus, windows) = cx
         .background_executor()
         .spawn(async move {
