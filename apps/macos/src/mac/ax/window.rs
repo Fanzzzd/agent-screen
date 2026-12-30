@@ -124,7 +124,8 @@ pub(crate) fn frame(element: &AXUIElement) -> Option<Rect> {
     frame_from(&position, &size)
 }
 
-/// The element's place, inside every scroll area around it.
+/// The element's place, inside every scroll area around it and the window,
+/// sheet, popover or menu it is in, which may reach past the next one out.
 pub(crate) fn placed(element: &AXUIElement) -> Option<Placed> {
     const DEEP: usize = 64;
     let mut placed = Placed::new(frame(element)?)?;
@@ -134,13 +135,17 @@ pub(crate) fn placed(element: &AXUIElement) -> Option<Placed> {
             break;
         };
         let role = string_attribute(&around, "AXRole").unwrap_or_default();
-        if role == "AXWindow" {
-            break;
-        }
-        if role == "AXScrollArea"
+        let own = matches!(
+            role.as_str(),
+            "AXWindow" | "AXSheet" | "AXDrawer" | "AXPopover" | "AXMenu"
+        );
+        if (own || role == "AXScrollArea")
             && let Some(clip) = frame(&around)
         {
             placed = placed.inside(clip);
+        }
+        if own {
+            break;
         }
         next = element_attribute(&around, "AXParent");
     }

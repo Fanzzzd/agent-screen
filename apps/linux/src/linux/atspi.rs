@@ -7,7 +7,7 @@
 use super::AtspiRef;
 use super::atspi_format::{
     ATSPI_CHILD_CAP, FormattedNode, RoleKind, classify_indexed_child, classify_name_read,
-    collect_child_refs, format_node_line, is_password_role, map_atspi_role,
+    collect_child_refs, format_node_line, hides_overflow, is_password_role, map_atspi_role,
     window_coords_to_display_center,
 };
 use super::sway_ipc::SwayWindow;

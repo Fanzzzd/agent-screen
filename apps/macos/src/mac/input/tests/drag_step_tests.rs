@@ -395,3 +395,13 @@ fn takeover_lets_go_a_step_away_from_both_ends_of_a_drag() {
         );
     }
 }
+
+#[test]
+fn takeover_as_the_drop_goes_out_lets_go_short_of_the_target() {
+    let mut worker = dragging(i32::MAX - 3, true);
+    let to = (227.0, 232.0);
+    let (x, y) = worker
+        .drop_at(PREVIOUS, to, CGEventFlags::empty(), &|| false)
+        .unwrap();
+    assert!((x - 217.0).abs() < 1e-6 && (y - 222.0).abs() < 1e-6);
+}

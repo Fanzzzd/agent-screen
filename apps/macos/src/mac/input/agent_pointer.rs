@@ -155,18 +155,27 @@ impl Forwarder {
                 g.drop = Some(to);
             }
             thread::sleep(Duration::from_millis(100));
-            if let Some(at) = w.drag_along(from, to, flags(m), &|| !stopped.is_set()) {
+            let allowed = || !stopped.is_set();
+            if let Some(at) = w.drag_along(from, to, flags(m), &allowed) {
                 w.mouse_up(at, Button::Left, 1, flags(m));
                 return Ok(Dragged::Stopped(at));
             }
             let carried = w.posted.as_ref().and_then(|g| g.carried);
-            // A drag that never moved lets go where it pressed.
-            let end = if carried == Some(Carried::Unkept) {
-                from
-            } else {
-                to
-            };
-            w.mouse_up(end, Button::Left, 1, flags(m));
+            match carried {
+                // A drag that never moved lets go where it pressed.
+                Some(Carried::Unkept) => {
+                    w.mouse_up(from, Button::Left, 1, flags(m));
+                }
+                // The drop is over: this release drops nothing.
+                Some(Carried::Taken) => {
+                    w.mouse_up(to, Button::Left, 1, flags(m));
+                }
+                _ => {
+                    if let Some(at) = w.drop_at(from, to, flags(m), &allowed) {
+                        return Ok(Dragged::Stopped(at));
+                    }
+                }
+            }
             Ok(carried.map_or(Dragged::All, Dragged::Carried))
         })
         .await

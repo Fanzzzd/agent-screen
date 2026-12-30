@@ -499,13 +499,49 @@ impl Worker {
         clicks: i64,
         flags: CGEventFlags,
     ) -> bool {
+        self.mouse_up_while(at, button, clicks, flags, &|| true)
+    }
+
+    /// Release `from` a drag's source at its target `to`. Where it let go
+    /// instead when the user took over before the release went out.
+    pub(super) fn drop_at(
+        &mut self,
+        from: (f64, f64),
+        to: (f64, f64),
+        flags: CGEventFlags,
+        allowed: &dyn Fn() -> bool,
+    ) -> Option<(f64, f64)> {
+        if self.mouse_up_while(to, Button::Left, 1, flags, allowed) || self.posted.is_none() {
+            return None;
+        }
+        let at = short_of(from, to, to);
+        self.mouse_up(at, Button::Left, 1, flags);
+        Some(at)
+    }
+
+    /// The release is still owed when `allowed` held it back.
+    fn mouse_up_while(
+        &mut self,
+        at: (f64, f64),
+        button: Button,
+        clicks: i64,
+        flags: CGEventFlags,
+        allowed: &dyn Fn() -> bool,
+    ) -> bool {
         let Some(g) = &self.posted else { return false };
         let event = self.mouse_event(button.up(), at, g.target, button, clicks, g.group, flags);
         let retryable = g.press.split();
+        let held_back = std::cell::Cell::new(false);
         let sent = release_button(&mut self.posted, |press| {
             let Some(event) = event else { return false };
-            super::stamping::deliver(&event, press.target.pid, false)
+            deliver_if(&event, press.target.pid, false, || {
+                held_back.set(!allowed());
+                !held_back.get()
+            })
         });
+        if !sent && held_back.get() {
+            return false;
+        }
         if !retryable {
             self.posted = None;
         } else if let Some(press) = &mut self.posted

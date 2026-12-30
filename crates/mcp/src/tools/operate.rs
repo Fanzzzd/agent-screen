@@ -466,7 +466,9 @@ type Frame = [f64; 4];
 /// a drop near a row's edge as one between two rows.
 fn spot(whole: Frame, shown: Frame, place: Place) -> Option<[f64; 2]> {
     let [x, y, _, height] = whole;
-    let inside = |at: f64, middle: f64, length: f64| (at - middle).abs() <= length / 2.0;
+    let inside = |at: f64, middle: f64, length: f64| {
+        at >= middle - length / 2.0 && at < middle + length / 2.0
+    };
     let edge = (height / 2.0 - 1.0).max(0.0);
     let y = match place {
         Place::On if inside(x, shown[0], shown[2]) && inside(y, shown[1], shown[3]) => y,
@@ -531,6 +533,9 @@ mod tests {
         assert_eq!(spot(row, top, Place::On), Some([100.0, 191.0]));
         assert_eq!(spot(row, top, Place::Before), Some([100.0, 189.0]));
         assert_eq!(spot(row, top, Place::After), None);
+        // Its center is the first point past the end.
+        let half = [100.0, 194.0, 80.0, 12.0];
+        assert_eq!(spot(row, half, Place::On), Some([100.0, 194.0]));
     }
 
     #[test]
