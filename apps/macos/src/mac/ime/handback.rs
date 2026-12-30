@@ -47,36 +47,57 @@ fn restore_saved_windows(
     hold_id: Option<crate::mac::armed_hold::LockId>,
     cancelled: &dyn Fn() -> bool,
 ) {
-    let make = |window_id| WindowTarget {
+    let theirs = |w: &u32| front != target.pid || *w != target.window_id;
+    return_windows_while(
+        front,
+        saved.main.filter(theirs),
+        saved.window.filter(|w| Some(*w) != saved.main && theirs(w)),
+        &|| !cancelled() && restore_allowed(hold_id, deadline),
+    );
+}
+
+/// Make the user's window `main` of app `front` main again, then focus
+/// `focused`, a panel apart from it: a panel can't become main but can take
+/// focus. `ok` is asked again right before each write, after finding the
+/// window and waiting for the app's turn.
+pub(in crate::mac) fn return_windows_while(
+    front: i32,
+    main: Option<u32>,
+    focused: Option<u32>,
+    ok: &dyn Fn() -> bool,
+) {
+    let target = |window_id| WindowTarget {
         pid: front,
         window_id,
     };
-    let ok = || !cancelled() && restore_allowed(hold_id, deadline);
-    if !ok() {
-        return;
+    let left_behind = return_windows_with(
+        main,
+        focused,
+        |w, ok| ax::make_main_if(target(w), ok),
+        |w, name, ok| {
+            ax::window_element(target(w)).is_some_and(|w| {
+                ax::set_attribute_if(&w, name, CFBoolean::new(true), ok).unwrap_or(false)
+            })
+        },
+        ok,
+    );
+    for window in left_behind {
+        tracing::info!("front: window {window} of pid {front} did not get its place back");
     }
-    if let Some(main) = saved
-        .main
-        .filter(|&w| front != target.pid || w != target.window_id)
-        && !ax::make_main_if(make(main), ok)
-    {
-        tracing::info!("ime: window {main} of pid {front} could not be made main again");
-    }
-    if !ok() {
-        return;
-    }
-    if let Some(focused) = saved
-        .window
-        .filter(|&w| Some(w) != saved.main && (front != target.pid || w != target.window_id))
-    {
-        let focused_again = ax::window_element(make(focused)).is_some_and(|w| {
-            ax::set_attribute_if(&w, "AXFocused", CFBoolean::new(true), ok).unwrap_or(false)
-                || ax::set_attribute_if(&w, "AXMain", CFBoolean::new(true), ok).unwrap_or(false)
-        });
-        if !focused_again {
-            tracing::info!("ime: window {focused} of pid {front} could not be focused again");
-        }
-    }
+}
+
+/// Which of the windows stay as they are. `make_main` and `write` ask their
+/// last argument once they are done waiting.
+pub(super) fn return_windows_with(
+    main: Option<u32>,
+    focused: Option<u32>,
+    make_main: impl Fn(u32, &dyn Fn() -> bool) -> bool,
+    write: impl Fn(u32, &str, &dyn Fn() -> bool) -> bool,
+    ok: &dyn Fn() -> bool,
+) -> Vec<u32> {
+    let main = main.filter(|&w| !make_main(w, ok));
+    let focused = focused.filter(|&w| !write(w, "AXFocused", ok) && !write(w, "AXMain", ok));
+    main.into_iter().chain(focused).collect()
 }
 
 /// Sample focus state for hand-back confirmation so a slow per-app window
@@ -630,7 +651,7 @@ pub(crate) fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
         if !fallback && asked.elapsed() > Duration::from_millis(200) {
             fallback = true;
             tracing::debug!("front: pid {front} ignored AXFrontmost; activating it");
-            if stop() || !app::activate(front) {
+            if !app::activate_if(front, || !stop()) {
                 // It quit, or macOS refused: waiting won't change that.
                 break;
             }

@@ -1,5 +1,5 @@
 use super::super::{LoanAuth, Reporting, unfit};
-use super::{direct_containment_ok, lift, observe_direct, pointer_step_ok};
+use super::{Pressed, direct_containment_ok, lift, observe_direct, pointer_step_ok};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
@@ -246,6 +246,11 @@ impl Guard<'_> {
         if let Err(why) = named.look(Some(at)) {
             return Outcome::Refused(unfit(why));
         }
+        let pressed = Pressed {
+            window: Some(window.window_id),
+            pids: Some(EndpointPids::host_only(window.pid)),
+            user_allowed,
+        };
         real_input::direct_click(
             at,
             click,
@@ -264,6 +269,8 @@ impl Guard<'_> {
                 )
             },
             || report.clicks(at, window.window_id),
+            |held| pressed.release_point(held),
+            || pressed.app(),
         )
     }
 }

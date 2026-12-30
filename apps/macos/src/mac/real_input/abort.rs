@@ -1,13 +1,8 @@
 //! Where the button of a press that has to stop goes up.
 
-use super::returning::settle;
-use super::{Poster, Release, cursor_location, touched};
-use crate::mac::cg;
 use agent_screen_model::real_drag::Held;
-use objc2_core_foundation::CFRetained;
-use objc2_core_graphics::CGEvent;
 
-type Point = (f64, f64);
+pub(super) type Point = (f64, f64);
 
 /// How often the screen is looked at again when a display changed or the
 /// pointer moved under a look.
@@ -16,64 +11,15 @@ const LOOKS: u32 = 8;
 /// What a look at the screen rests on: the last display change, and whether
 /// the loan still holds the user's input under the Red Glow.
 #[derive(Clone, Copy, PartialEq, Eq)]
-struct Footing {
-    change: u64,
-    may_move: bool,
-}
-
-impl Poster<'_> {
-    /// Let the button of `release` up where `find` says from the screen as
-    /// it is now, and `safe` still does. The pointer goes there first, with
-    /// `drag`, but only while the loan holds it: after that the button goes
-    /// up where the pointer is. False when it may go up nowhere, so its app
-    /// alone gets the release.
-    pub(super) fn back_out(
-        &self,
-        release: &mut Release,
-        drag: impl Fn(Point) -> Option<CFRetained<CGEvent>>,
-        find: impl Fn(Held) -> Option<Point>,
-        safe: impl Fn(Point) -> bool,
-    ) -> bool {
-        let up = place(
-            release.at,
-            || {
-                settle(|| cg::display_change_state().reconfiguring, || true);
-                let now = cg::display_change_state();
-                (!now.reconfiguring).then(|| Footing {
-                    change: now.generation,
-                    may_move: self.gate.holds() && !touched(),
-                })
-            },
-            cursor_location,
-            find,
-            safe,
-            |to| {
-                drag(to).is_some_and(|event| {
-                    super::post_in(&event, |send| self.gate.post_cancelled(send))
-                })
-            },
-            |held, stands| {
-                release.post(held.at, |send| {
-                    if !stands() {
-                        return false;
-                    }
-                    if held.may_move {
-                        return self.gate.post_cancelled(send);
-                    }
-                    send();
-                    true
-                })
-            },
-        );
-        release.pressed &= up.is_none();
-        up.is_some()
-    }
+pub(super) struct Footing {
+    pub(super) change: u64,
+    pub(super) may_move: bool,
 }
 
 /// Where the button went up. `footing` waits for a display change under way,
 /// None while it goes on. `up` asks its last argument right before the
 /// release goes out, after everything that may block.
-fn place(
+pub(super) fn place(
     mut held_at: Point,
     footing: impl Fn() -> Option<Footing>,
     cursor: impl Fn() -> Option<Point>,
@@ -107,6 +53,34 @@ fn place(
         }
     }
     None
+}
+
+/// The app, and the place in it, that alone gets a release that may go up
+/// nowhere. `to` and `secure` may block, so `due` is asked last.
+pub(super) fn alone(
+    to: impl FnOnce() -> Option<(i32, Point)>,
+    secure: impl FnOnce() -> bool,
+    due: impl FnOnce() -> bool,
+) -> Option<(i32, Point)> {
+    to().filter(|&(pid, _)| pid > 0 && !secure() && due())
+}
+
+/// Send a release through `gated`, whose wait may outlast a look at `due`:
+/// whether the button is still the loan's to release, and not one the user
+/// holds. Whether it was sent.
+pub(super) fn send_due(
+    due: impl Fn() -> bool,
+    send: impl Fn(),
+    gated: impl FnOnce(&dyn Fn()) -> bool,
+) -> bool {
+    let sent = std::cell::Cell::new(false);
+    gated(&|| {
+        if due() {
+            send();
+            sent.set(true);
+        }
+    });
+    sent.get()
 }
 
 #[cfg(test)]

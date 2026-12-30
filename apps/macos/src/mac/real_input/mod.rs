@@ -12,6 +12,7 @@ mod gestures;
 mod menu;
 pub(crate) mod observer;
 mod portal_return;
+mod release;
 mod restore;
 pub(super) mod returning;
 pub(crate) use menu::{pick_menu_item, set_menu_wait_for_tests};
@@ -46,7 +47,7 @@ pub(crate) use returning::hand_back;
 #[cfg(test)]
 mod tests;
 
-use self::buttons::buttons;
+use self::release::{Release, click_through};
 mod turn;
 use agent_screen_model::pointer_turn::Session;
 use objc2_app_kit::NSEvent;
@@ -166,10 +167,14 @@ fn post_gated_event(gate: super::armed_hold::LoanGate<'_>, event: &CGEvent) -> b
 
 /// Post `event` through `gated`, one of the gate's posts.
 fn post_in(event: &CGEvent, gated: impl FnOnce(&dyn Fn()) -> bool) -> bool {
+    noting(|| gated(&|| CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event))))
+}
+
+/// Run `send`, which says whether it posted anything. Noting the user's idle
+/// time may block, so it goes first and `send` keeps the last word.
+fn noting(send: impl FnOnce() -> bool) -> bool {
     let idle = super::ime::prepare_post_idle();
-    let posted = gated(&|| {
-        CGEvent::post(CGEventTapLocation::HIDEventTap, Some(event));
-    });
+    let posted = send();
     if posted {
         super::ime::commit_posted(idle);
     }
@@ -234,94 +239,6 @@ impl Poster<'_> {
             return Err(PostError::Cancelled);
         }
         Ok(())
-    }
-}
-
-/// Allocate the release before pressing, and keep it armed through unwinds,
-/// which post it at the last verified `self.at`, never at an unverified live
-/// cursor that may have moved over a Protected App. A physical button the
-/// user just pressed is theirs to release.
-struct Release {
-    event: CFRetained<CGEvent>,
-    at: (f64, f64),
-    pressed: bool,
-    /// The button's bit in `USER_DOWN`.
-    button: u8,
-}
-
-impl Release {
-    /// Post the release at `at` through `gated`, which has the last word
-    /// after everything that may block. True too when the button is the
-    /// user's to release.
-    fn post(&self, at: (f64, f64), gated: impl FnOnce(&dyn Fn()) -> bool) -> bool {
-        let due = || buttons().should_release_synthetic(self.button);
-        CGEvent::set_location(Some(&self.event), CGPoint::new(at.0, at.1));
-        post_in(&self.event, |send| due() && gated(send)) || !due()
-    }
-
-    /// End a press that ran its course, while `gate` still lets the loan's
-    /// input out.
-    fn finish(&mut self, gate: super::armed_hold::LoanGate<'_>) -> Result<(), &'static str> {
-        if !self.post(self.at, |send| gate.post(send)) {
-            return Err(interruption().unwrap_or("the approval ended before the release"));
-        }
-        self.pressed = false;
-        Ok(())
-    }
-
-    fn abort_to_source(
-        &mut self,
-        source: Option<i32>,
-        from: (f64, f64),
-        allowed: impl FnOnce() -> bool,
-    ) {
-        self.pressed = false;
-        dispatch_abort(
-            source,
-            secure_blocked(),
-            allowed,
-            self.button,
-            buttons,
-            |pid| {
-                CGEvent::set_location(Some(&self.event), CGPoint::new(from.0, from.1));
-                CGEvent::set_integer_value_field(
-                    Some(&self.event),
-                    CGEventField::EventSourceUserData,
-                    TAG,
-                );
-                super::ime::note_posted();
-                CGEvent::post_to_pid(pid, Some(&self.event));
-            },
-        );
-    }
-}
-
-fn dispatch_abort(
-    source: Option<i32>,
-    secure: bool,
-    allowed: impl FnOnce() -> bool,
-    button: u8,
-    current: impl FnOnce() -> agent_screen_model::key_hold::UserButtons,
-    post: impl FnOnce(i32),
-) {
-    if let Some(pid) = source
-        && pid > 0
-        && !secure
-        && allowed()
-        && current().should_release_synthetic(button)
-    {
-        post(pid);
-    }
-}
-
-impl Drop for Release {
-    fn drop(&mut self) {
-        if self.pressed {
-            self.post(self.at, |send| {
-                send();
-                true
-            });
-        }
     }
 }
 
@@ -391,6 +308,10 @@ fn inputs_busy() -> Option<&'static str> {
 /// there sees it arrive before the press.
 const HOVER: Duration = Duration::from_millis(16);
 
+/// The pointer rests this long at a click on an Agent Display, whose window
+/// just came forward.
+const REST: Duration = Duration::from_millis(60);
+
 /// The button stays down this long before the first move: apps that read
 /// the session's button state, as Chromium does, see it held.
 const PRESS_HOLD: Duration = Duration::from_millis(30);
@@ -415,26 +336,34 @@ pub(crate) enum DragPhase {
 }
 
 fn press_escape(poster: &Poster<'_>, src_pid: i32, can_escape: &impl Fn() -> bool) {
+    let esc = |down| {
+        let esc = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, down)?;
+        CGEvent::set_integer_value_field(Some(&esc), CGEventField::EventSourceUserData, TAG);
+        Some(esc)
+    };
+    let (Some(down), Some(up)) = (esc(true), esc(false)) else {
+        return;
+    };
     let may_press = || {
-        !touched()
-            && !secure_blocked()
-            && can_escape()
+        can_escape()
             && crate::mac::app::frontmost_pid() == Some(src_pid)
             && crate::mac::input::server_front() == src_pid
+            && !secure_blocked()
+            && !touched()
     };
-    if !may_press() {
-        return;
-    }
-    let esc_down = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, true);
-    let esc_up = CGEvent::new_keyboard_event(poster.source.as_deref(), 53, false);
-    if let (Some(esc_down), Some(esc_up)) = (esc_down, esc_up)
-        && may_press()
-    {
-        for esc in [&esc_down, &esc_up] {
-            CGEvent::set_integer_value_field(Some(esc), CGEventField::EventSourceUserData, TAG);
-            crate::mac::ime::note_posted();
-            CGEvent::post_to_pid(src_pid, Some(esc));
+    let send = |esc: &CGEvent| CGEvent::post_to_pid(src_pid, Some(esc));
+    let pressed = noting(|| {
+        let may = may_press();
+        if may {
+            send(&down);
         }
+        may
+    });
+    if pressed {
+        noting(|| {
+            send(&up);
+            true
+        });
     }
 }
 

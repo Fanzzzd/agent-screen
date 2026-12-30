@@ -1,7 +1,6 @@
-use super::buttons::{LEFT, OTHER, RIGHT};
 use super::{
     AFTER_RELEASE, DragPhase, HOVER, Outcome, PRESS_HOLD, Poster, Release, STEP_GAP, TAG,
-    begin_poster, begin_session, post_gated_event, secure_blocked, touched,
+    begin_poster, begin_session, click_through, post_gated_event, secure_blocked, touched,
 };
 use crate::mac::armed_hold::LoanGate;
 use agent_screen_model::real_click;
@@ -10,7 +9,7 @@ use agent_screen_model::real_drag::Held;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventTapLocation, CGEventType,
-    CGMouseButton, CGScrollEventUnit,
+    CGScrollEventUnit,
 };
 use std::thread;
 use std::time::Duration;
@@ -58,38 +57,15 @@ fn press_chord(
     Ok(release)
 }
 
-pub(super) fn direct_button(
-    button: real_click::Button,
-) -> (CGMouseButton, u8, CGEventType, CGEventType, CGEventType) {
-    match button {
-        real_click::Button::Left => (
-            CGMouseButton::Left,
-            LEFT,
-            CGEventType::LeftMouseDown,
-            CGEventType::LeftMouseUp,
-            CGEventType::LeftMouseDragged,
-        ),
-        real_click::Button::Right => (
-            CGMouseButton::Right,
-            RIGHT,
-            CGEventType::RightMouseDown,
-            CGEventType::RightMouseUp,
-            CGEventType::RightMouseDragged,
-        ),
-        real_click::Button::Middle => (
-            CGMouseButton::Center,
-            OTHER,
-            CGEventType::OtherMouseDown,
-            CGEventType::OtherMouseUp,
-            CGEventType::OtherMouseDragged,
-        ),
-    }
-}
-
 /// Direct click at global point `at` on a physical User Display without
 /// requiring a single target window to come forward first (so system dialogs,
 /// menu bar items, Dock icons and normal windows all receive the click).
-/// `pressing` runs right before the first press.
+/// `pressing` runs right before the first press. A press that has to stop
+/// goes up where `find_release` says, else in the app `to_app` gives alone.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "direct_click takes the point, button, modifier flags, and its check and cancellation hooks"
+)]
 pub(crate) fn direct_click(
     at: (f64, f64),
     click: real_click::Click,
@@ -97,6 +73,8 @@ pub(crate) fn direct_click(
     gate: LoanGate<'_>,
     go: impl Fn() -> bool,
     pressing: impl FnOnce(),
+    find_release: impl Fn(Held) -> Option<(f64, f64)>,
+    to_app: impl Fn() -> Option<i32>,
 ) -> Outcome {
     let (_session, poster) = match begin_poster(None, flags, gate) {
         Ok(v) => v,
@@ -106,52 +84,21 @@ pub(crate) fn direct_click(
     if !allowed() {
         return Outcome::Refused("the approval ended before the click");
     }
-    let (button, bit, down, up, _) = direct_button(click.button);
-    let mut release: Option<Release> = None;
-    let mut pressed = false;
     let mut pressing = Some(pressing);
-    for event in click.events() {
+    let ready = |event| {
         if !allowed() {
-            drop(release.take());
-            return Outcome::interrupted(pressed);
+            return Err(super::interruption().unwrap_or("the approval ended"));
         }
-        match event {
-            Event::Move => {
-                if let Err(err) = poster.post_gated(CGEventType::MouseMoved, at) {
-                    return err.outcome(pressed, "the mouse event could not be created");
-                }
-                thread::sleep(HOVER);
-            }
-            Event::Down(state) => {
-                let Some(event) = poster.mouse(up, at, button, state) else {
-                    return Outcome::fail(
-                        pressed,
-                        "the release event could not be created before pressing",
-                    );
-                };
-                let held = release.insert(Release {
-                    event,
-                    at,
-                    pressed: false,
-                    button: bit,
-                });
-                if let Some(pressing) = pressing.take() {
-                    pressing();
-                }
-                if let Err(err) = poster.send_gated(poster.mouse(down, at, button, state)) {
-                    return err.outcome(pressed, "the press could not be created");
-                }
-                held.pressed = true;
-                pressed = true;
-                thread::sleep(Duration::from_millis(real_click::HOLD_MS));
-            }
-            Event::Up(_) => {
-                drop(release.take());
-                thread::sleep(Duration::from_millis(real_click::GAP_MS));
-            }
+        if matches!(event, Event::Down(_))
+            && let Some(pressing) = pressing.take()
+        {
+            pressing();
         }
-    }
-    Outcome::Done
+        Ok(())
+    };
+    click_through(&poster, at, click, HOVER, ready, |held| {
+        held.back_out(&find_release, |_| true, || to_app().map(|pid| (pid, at)));
+    })
 }
 
 /// Direct pointer move to global point `at` on a physical User Display.
@@ -212,20 +159,10 @@ pub(crate) fn direct_drag(
     if !allowed(from, DragPhase::Start) {
         return Outcome::Refused("the approval ended before the drag");
     }
-    let (cg_button, bit, down, up, dragged) = direct_button(button);
-    let Some(up_event) = poster.mouse(up, from, cg_button, 1) else {
-        return Outcome::Refused("the release event could not be created before pressing");
+    let mut release = match Release::press(&poster, button, from, 1) {
+        Ok(release) => release,
+        Err(why) => return Outcome::Refused(why),
     };
-    let mut release = Release {
-        event: up_event,
-        at: from,
-        pressed: false,
-        button: bit,
-    };
-    if let Err(err) = poster.send_gated(poster.mouse(down, from, cg_button, 1)) {
-        return err.outcome(false, "the press could not be created");
-    }
-    release.pressed = true;
     thread::sleep(PRESS_HOLD);
     let dist = (to.0 - from.0).hypot(to.1 - from.1);
     let steps = super::step_count(dist, 8.0, 4, 120);
@@ -242,16 +179,15 @@ pub(crate) fn direct_drag(
             stopped = Some(super::interruption().unwrap_or("the approval ended"));
             break;
         }
-        if let Err(err) = poster.send_gated(poster.mouse(dragged, next, cg_button, 1)) {
-            stopped = Some(err.reason("a drag event could not be created"));
+        if let Err(why) = release.drag(next) {
+            stopped = Some(why);
             break;
         }
-        release.at = next;
         thread::sleep(STEP_GAP);
     }
     if stopped.is_none() {
-        stopped = if allowed(release.at, DragPhase::Release) {
-            release.finish(gate).err()
+        stopped = if allowed(to, DragPhase::Release) {
+            release.finish().err()
         } else {
             Some(super::interruption().unwrap_or("the approval ended before release"))
         };
@@ -260,15 +196,10 @@ pub(crate) fn direct_drag(
         if let Some(src_pid) = source_pid {
             super::press_escape(&poster, src_pid, &can_escape);
         }
-        let drag = |at| poster.mouse(dragged, at, cg_button, 1);
-        if !poster.back_out(&mut release, drag, find_safe_release, verify_safe_release) {
-            release.abort_to_source(source_pid, from, can_escape);
-            tracing::warn!(
-                "input queue: no safe direct drag release on the target display; suppressing global mouse-up"
-            );
-        }
+        release.back_out(find_safe_release, verify_safe_release, || {
+            source_pid.filter(|_| can_escape()).map(|pid| (pid, from))
+        });
     }
-    drop(release);
     thread::sleep(AFTER_RELEASE);
     match stopped {
         Some(why) => Outcome::Stopped(why),

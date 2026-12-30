@@ -1,8 +1,7 @@
-use super::buttons::LEFT;
 use super::come_forward;
 use super::{
-    AFTER_RELEASE, HOVER, Outcome, PRESS_HOLD, Poster, Release, SESSION_WAIT, STEP_GAP,
-    begin_poster, secure_blocked, touched,
+    AFTER_RELEASE, HOVER, Outcome, PRESS_HOLD, Poster, REST, Release, SESSION_WAIT, STEP_GAP,
+    begin_poster, click_through, secure_blocked, touched,
 };
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::menu_press::point_off_menus;
@@ -10,8 +9,7 @@ use agent_screen_model::open_menu::Listed;
 use agent_screen_model::real_click;
 use agent_screen_model::real_click::Event;
 use agent_screen_model::real_drag::Held;
-use objc2_core_foundation::CGPoint;
-use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventType, CGMouseButton};
+use objc2_core_graphics::{CGEventFlags, CGEventType};
 use std::thread;
 use std::time::Duration;
 
@@ -36,7 +34,6 @@ struct Travel {
 }
 
 struct Glide<'a, F> {
-    poster: &'a Poster<'a>,
     target_pid: i32,
     points: &'a [(f64, f64)],
     drop_frame: Rect,
@@ -50,7 +47,7 @@ struct Glide<'a, F> {
 }
 
 impl<F: Fn((f64, f64)) -> Result<(), &'static str>> Glide<'_, F> {
-    fn run(&self, release: &mut Release, from: (f64, f64)) -> Travel {
+    fn run(&self, release: &mut Release<'_>, from: (f64, f64)) -> Travel {
         let mut over: Option<std::time::Instant> = None;
         let mut session: Option<Duration> = None;
         let mut at = from;
@@ -64,12 +61,11 @@ impl<F: Fn((f64, f64)) -> Result<(), &'static str>> Glide<'_, F> {
                 stopped = Some(why);
                 break;
             }
-            if let Err(err) = self.poster.post_gated(CGEventType::LeftMouseDragged, next) {
-                stopped = Some(err.reason("a drag event could not be created"));
+            if let Err(why) = release.drag(next) {
+                stopped = Some(why);
                 break;
             }
             at = next;
-            release.at = at;
             if over.is_none() && self.drop_frame.contains(at) {
                 over = Some(std::time::Instant::now());
             }
@@ -107,25 +103,6 @@ impl<F: Fn((f64, f64)) -> Result<(), &'static str>> Glide<'_, F> {
             thread::sleep(Duration::from_millis(2));
         }
     }
-}
-
-fn abort_release(
-    poster: &Poster<'_>,
-    target_pid: i32,
-    release: &mut Release,
-    from: (f64, f64),
-    find_safe_release: &impl Fn(Held) -> Option<(f64, f64)>,
-    can_escape: &impl Fn() -> bool,
-) {
-    super::press_escape(poster, target_pid, can_escape);
-    let drag = |to| poster.event(CGEventType::LeftMouseDragged, to);
-    if poster.back_out(release, drag, find_safe_release, |_| true) {
-        return;
-    }
-    release.abort_to_source(Some(target_pid), from, can_escape);
-    tracing::warn!(
-        "input queue: drag abort found no unprotected release point on the Agent Display; avoiding global mouse-up over protected destination"
-    );
 }
 
 pub(super) fn check_input(containment: Result<(), &'static str>) -> Result<(), &'static str> {
@@ -223,25 +200,16 @@ pub(crate) fn drag(
         return err.outcome(false, "the mouse event could not be created");
     }
     thread::sleep(HOVER);
-    let Some(up) = poster.event(CGEventType::LeftMouseUp, from) else {
-        return Outcome::Refused("the release event could not be created before pressing");
-    };
-    let mut release = Release {
-        event: up,
-        at: from,
-        pressed: false,
-        button: LEFT,
-    };
     // Only a drag between windows needs a system drag session.
     let between = drop != target;
     let board = between.then(drag_board);
     if let Err(why) = allowed(from).and_then(|()| check_front(target.pid)) {
         return Outcome::Refused(why);
     }
-    if let Err(err) = poster.post_gated(CGEventType::LeftMouseDown, from) {
-        return err.outcome(false, "the press could not be created");
-    }
-    release.pressed = true;
+    let mut release = match Release::press(&poster, real_click::Button::Left, from, 1) {
+        Ok(release) => release,
+        Err(why) => return Outcome::Refused(why),
+    };
     let pressed = began.elapsed();
     thread::sleep(PRESS_HOLD);
     let points = agent_screen_model::real_drag::travel(from, to, drop_frame);
@@ -249,7 +217,6 @@ pub(crate) fn drag(
         .then(|| agent_screen_model::real_drag::session_step(from, &points))
         .flatten();
     let glide = Glide {
-        poster: &poster,
         target_pid: target.pid,
         points: &points,
         drop_frame,
@@ -274,28 +241,19 @@ pub(crate) fn drag(
     if stopped.is_none() {
         stopped = allowed(at)
             .and_then(|()| check_front(target.pid))
-            .and_then(|()| release.finish(gate))
+            .and_then(|()| release.finish())
             .err();
     }
-    // If the drag aborted, cancel any active drag session with Escape directed
-    // ONLY to `target.pid` via `CGEvent::post_to_pid` while `!touched()`,
-    // `!secure_blocked()`, and `can_escape()`. Then ALWAYS pick a verified
-    // unprotected release point — even if `touched()` fired (the user may have
-    // moved the pointer over a Protected App or pressed a key while the pointer
-    // sat over a newly protected destination). If the Agent Display is
-    // covered by unapproved Protected Apps, deliver the release only directly to
-    // `target.pid` when unprotected, or suppress global HID release.
+    // Escape cancels a system drag session, so the release that follows drops
+    // nothing. It goes to the target's process alone.
     if stopped.is_some() {
-        abort_release(
-            &poster,
-            target.pid,
-            &mut release,
-            from,
-            &find_safe_release,
-            &can_escape,
+        super::press_escape(&poster, target.pid, &can_escape);
+        release.back_out(
+            find_safe_release,
+            |_| true,
+            || can_escape().then_some((target.pid, from)),
         );
     }
-    std::mem::drop(release);
     let released = began.elapsed();
     let over_ms = over.map_or(0, |t| t.elapsed().as_millis());
     thread::sleep(AFTER_RELEASE);
@@ -321,29 +279,6 @@ pub(crate) fn drag(
         Some(why) => Outcome::Stopped(why),
         None => Outcome::Done,
     }
-}
-
-fn abort_click(
-    poster: &Poster<'_>,
-    pid: i32,
-    held: &mut Release,
-    (dragged, button): (CGEventType, CGMouseButton),
-    find_safe_release: &impl Fn(Held) -> Option<(f64, f64)>,
-    can_post_to_target: &impl Fn() -> bool,
-) {
-    let drag = |to| poster.mouse(dragged, to, button, 1);
-    if poster.back_out(held, drag, find_safe_release, |_| true) {
-        return;
-    }
-    if !secure_blocked() && can_post_to_target() {
-        CGEvent::set_location(Some(&held.event), CGPoint::new(held.at.0, held.at.1));
-        crate::mac::ime::note_posted();
-        CGEvent::post_to_pid(pid, Some(&held.event));
-    }
-    held.pressed = false;
-    tracing::warn!(
-        "input queue: click abort found no safe release point on the Agent Display; avoiding a global mouse-up"
-    );
 }
 
 /// One complete click at `at`, global points, with the user's pointer
@@ -378,7 +313,6 @@ pub(crate) fn click_at(
         Ok(v) => v,
         Err(out) => return out,
     };
-    let (button, bit, down, up, dragged) = super::direct::direct_button(click.button);
     let pid = target.pid;
     let allowed = |before: Option<&[Listed]>| guards.target_ok(before);
     if let Err(why) = allowed(None) {
@@ -395,10 +329,8 @@ pub(crate) fn click_at(
     if !still() {
         return Outcome::Refused(real_click::CONTENT_CHANGED);
     }
-    let mut release: Option<Release> = None;
-    let mut pressed = false;
     let mut before_right_down = None;
-    for event in click.events() {
+    let ready = |event| {
         // A menu may open over the point on rightMouseDown. Only the
         // matching up may see it in place of the original hit.
         let before = match event {
@@ -409,58 +341,15 @@ pub(crate) fn click_at(
             Event::Up(_) => before_right_down.take(),
             _ => None,
         };
-        let ready = allowed(before.as_deref())
-            .and_then(|()| check_front(pid))
-            .and_then(|()| match (event, release.as_mut()) {
-                (Event::Up(_), Some(held)) => held.finish(gate),
-                _ => Ok(()),
-            });
-        if let Err(why) = ready {
-            if let Some(held) = release.as_mut().filter(|held| held.pressed) {
-                abort_click(
-                    &poster,
-                    pid,
-                    held,
-                    (dragged, button),
-                    &find_safe_release,
-                    &can_post_to_target,
-                );
-            }
-            drop(release.take());
-            return Outcome::fail(pressed, why);
-        }
-        match event {
-            Event::Move => {
-                if let Err(err) = poster.post_gated(CGEventType::MouseMoved, at) {
-                    return err.outcome(pressed, "the mouse event could not be created");
-                }
-                thread::sleep(Duration::from_millis(60));
-            }
-            Event::Down(state) => {
-                let Some(event) = poster.mouse(up, at, button, state) else {
-                    let why = "the release event could not be created before pressing";
-                    return Outcome::fail(pressed, why);
-                };
-                let held = release.insert(Release {
-                    event,
-                    at,
-                    pressed: false,
-                    button: bit,
-                });
-                if let Err(err) = poster.send_gated(poster.mouse(down, at, button, state)) {
-                    return err.outcome(pressed, "the press could not be created");
-                }
-                held.pressed = true;
-                pressed = true;
-                thread::sleep(Duration::from_millis(real_click::HOLD_MS));
-            }
-            Event::Up(_) => {
-                drop(release.take());
-                thread::sleep(Duration::from_millis(real_click::GAP_MS));
-            }
-        }
-    }
-    Outcome::Done
+        allowed(before.as_deref()).and_then(|()| check_front(pid))
+    };
+    click_through(&poster, at, click, REST, ready, |held| {
+        held.back_out(
+            &find_safe_release,
+            |_| true,
+            || can_post_to_target().then_some((pid, at)),
+        );
+    })
 }
 
 /// From the pointer and the menus to stay off, where a button may go up.
@@ -499,52 +388,28 @@ pub(super) fn click(
         pressed: false,
     };
     allowed(at).map_err(unpressed)?;
-    let Some(up) = poster.event(CGEventType::LeftMouseUp, at) else {
-        return Err(unpressed(
-            "the release event could not be created before pressing",
-        ));
-    };
-    let mut release = Release {
-        event: up,
-        at,
-        pressed: false,
-        button: LEFT,
-    };
-    if let Err(err) = poster.post_gated(CGEventType::LeftMouseDown, at) {
-        return Err(unpressed(err.reason("the press could not be created")));
-    }
-    release.pressed = true;
+    let mut release = Release::press(poster, real_click::Button::Left, at, 1).map_err(unpressed)?;
     thread::sleep(Duration::from_millis(50));
     // The point may have gone under Agent Screen's own window or a
     // Protected App, or the approval ended, while the button was down.
     if let Err(stopped) = still_there()
         .and_then(|()| allowed(at))
-        .and_then(|()| release.finish(poster.gate))
+        .and_then(|()| release.finish())
     {
         let menus = (abort.close)();
-        let drag = |to| poster.event(CGEventType::LeftMouseDragged, to);
-        let find = |held| (abort.find_safe_release)(held, &menus);
-        if !poster.back_out(&mut release, drag, find, |_| true) {
-            if let Some(off) = (abort.area_now)().and_then(|area| point_off_menus(area, &menus))
-                && !secure_blocked()
-                && (abort.can_post_to_target)()
-            {
-                CGEvent::set_location(Some(&release.event), CGPoint::new(off.0, off.1));
-                crate::mac::ime::note_posted();
-                CGEvent::post_to_pid(abort.pid, Some(&release.event));
-            }
-            release.pressed = false;
-            tracing::warn!(
-                "input queue: menu click abort found no safe release point on the Agent Display; avoiding a global mouse-up"
-            );
-        }
-        drop(release);
+        release.back_out(
+            |held| (abort.find_safe_release)(held, &menus),
+            |_| true,
+            || {
+                let off = point_off_menus((abort.area_now)()?, &menus)?;
+                (abort.can_post_to_target)().then_some((abort.pid, off))
+            },
+        );
         return Err(Halt {
             why: stopped,
             pressed: true,
         });
     }
-    drop(release);
     thread::sleep(Duration::from_millis(30));
     Ok(())
 }

@@ -153,34 +153,13 @@ fn restore_with(saved: &Saved, by_mode: bool, touched: fn() -> bool) -> Option<R
         && let Some(front) = saved.front.filter(|&p| p != crate::num::own_pid())
     {
         // Their windows first, so the app comes forward with them main
-        // and focused, and their keys go back there. The main window, then
-        // a focused panel apart from it, which can't become main but can
-        // take focus.
-        let target = |window_id| WindowTarget {
-            pid: front,
-            window_id,
-        };
-        if let Some(main) = saved.main
-            && !crate::mac::ax::make_main(target(main))
-        {
-            tracing::info!("input queue: window {main} could not be made main again");
-        }
-        if let Some(focused) = saved.window.filter(|&w| Some(w) != saved.main) {
-            let focused_again = crate::mac::ax::window_element(target(focused)).is_some_and(|w| {
-                crate::mac::ax::set_attribute(
-                    &w,
-                    "AXFocused",
-                    objc2_core_foundation::CFBoolean::new(true),
-                ) || crate::mac::ax::set_attribute(
-                    &w,
-                    "AXMain",
-                    objc2_core_foundation::CFBoolean::new(true),
-                )
-            });
-            if !focused_again {
-                tracing::info!("input queue: window {focused} could not be focused again");
-            }
-        }
+        // and focused, and their keys go back there.
+        crate::mac::ime::handback::return_windows_while(
+            front,
+            saved.main,
+            saved.window.filter(|&w| Some(w) != saved.main),
+            &|| !touched(),
+        );
         // Some apps take AXFrontmost and stay behind, as Dia did behind
         // the loan's app; the user's touch stops the wait.
         crate::mac::ime::return_front_unless(front, touched);
@@ -316,7 +295,13 @@ pub(crate) fn come_forward(
                         "input queue: pid {} ignored AXFrontmost; activating it",
                         target.pid
                     );
-                    if !crate::mac::app::activate(target.pid) {
+                    let mut why = Ok(());
+                    let still = || {
+                        why = checks.activation_ok();
+                        why.is_ok()
+                    };
+                    if !crate::mac::app::activate_if(target.pid, still) {
+                        why?;
                         return Err("macOS refused to bring the app to the front");
                     }
                 }
