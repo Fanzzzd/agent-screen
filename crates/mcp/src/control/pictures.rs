@@ -43,15 +43,21 @@ const UNKNOWN: u64 = 0;
 #[derive(Default)]
 struct Log {
     entries: VecDeque<Entry>,
-    /// When the newest entry was sent that `LOG_MAX` pushed out.
+    /// When the newest picture was sent that `LOG_MAX` pushed out.
     lost: u64,
 }
 
 impl Log {
+    /// A call's later inputs outdate what its first did, so only that is kept.
     fn push(&mut self, entry: Entry) {
+        let same = |old: &Entry| old.shot.is_none() && old.call == entry.call;
+        if entry.shot.is_none() && self.entries.iter().any(same) {
+            return;
+        }
         self.entries.push_back(entry);
         if self.entries.len() > LOG_MAX
             && let Some(oldest) = self.entries.pop_front()
+            && oldest.shot.is_some()
         {
             self.lost = oldest.done;
         }

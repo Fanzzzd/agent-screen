@@ -24,11 +24,26 @@ impl Pictures {
         self.sent(&call(id));
     }
 
+    /// An input of call `id` went through.
+    fn act(&mut self, id: u64, asked: Asked) {
+        let entry = Entry {
+            call: call(id),
+            asked,
+            done: 0,
+            shot: None,
+        };
+        self.log(place(), entry);
+    }
+
+    fn seen(&self, id: u64, asked: Asked) -> Vec<u64> {
+        let log = self.logs.get(&place());
+        log.map_or(vec![], |log| log.seen(&call(id), asked))
+    }
+
     /// What a call the host reads now is made with.
     fn now(&mut self) -> Vec<u64> {
         let asked = self.asked();
-        let log = self.logs.get(&place());
-        log.map_or(vec![], |log| log.seen(&call(0), asked))
+        self.seen(0, asked)
     }
 }
 
@@ -126,19 +141,59 @@ fn an_input_outdates_the_pictures_its_call_was_made_with() {
     let (waiting, input) = (pictures.asked(), pictures.asked());
     let beside = pictures.asked();
     pictures.take(2, beside);
-    let went = Entry {
-        call: call(9),
-        asked: input,
-        done: 0,
-        shot: None,
-    };
-    pictures.log(place(), went);
-    let seen = |pictures: &Pictures, id, asked| pictures.logs[&place()].seen(&call(id), asked);
+    pictures.act(9, input);
     assert_eq!(pictures.now(), [2]);
-    assert!(seen(&pictures, 9, input).is_empty());
-    assert_eq!(seen(&pictures, 8, waiting), [1]);
+    assert!(pictures.seen(9, input).is_empty());
+    assert_eq!(pictures.seen(8, waiting), [1]);
     // A cancel takes back no input that went through, nor what it outdated.
     pictures.cancelled(&call(9));
     pictures.cancelled(&call(2));
     assert!(pictures.now().is_empty());
+}
+
+/// One call's inputs say no more than its first, however many there are and
+/// wherever a picture of another call comes in between.
+#[test]
+fn a_long_batch_pushes_no_picture_out() {
+    let steps = 21;
+    for sent_after in 0..=steps {
+        let mut pictures = Pictures::default();
+        let first = pictures.asked();
+        pictures.take(1, first);
+        let (waiting, batch) = (pictures.asked(), pictures.asked());
+        let beside = pictures.asked();
+        for step in 0..=steps {
+            if step == sent_after {
+                pictures.take(2, beside);
+            }
+            let own = if step == 0 { vec![1] } else { vec![] };
+            assert_eq!(pictures.seen(9, batch), own, "{step}");
+            if step < steps {
+                pictures.act(9, batch);
+            }
+        }
+        assert_eq!(pictures.seen(8, waiting), [1]);
+        assert_eq!(pictures.now(), [2]);
+        pictures.cancelled(&call(2));
+        assert!(pictures.now().is_empty());
+    }
+}
+
+/// Inputs of other calls can push out a picture, which is then unknown, but an
+/// input pushed out is no picture.
+#[test]
+fn many_inputs_leave_only_a_picture_unknown() {
+    let mut pictures = Pictures::default();
+    let first = pictures.asked();
+    pictures.take(1, first);
+    let (waiting, batch) = (pictures.asked(), pictures.asked());
+    pictures.act(9, batch);
+    for id in 10..40 {
+        let asked = pictures.asked();
+        pictures.act(id, asked);
+        assert!(pictures.now().is_empty());
+    }
+    pictures.act(9, batch);
+    assert!(pictures.seen(9, batch).is_empty());
+    assert_eq!(pictures.seen(8, waiting), [UNKNOWN]);
 }

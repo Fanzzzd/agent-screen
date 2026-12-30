@@ -296,6 +296,30 @@ async fn screenshots_cancelled_once_sent_give_back_the_last_one_that_was_not() {
     }
 }
 
+/// The most steps a call can have, each an input that goes through.
+#[tokio::test]
+async fn every_step_of_the_longest_batch_goes_out() {
+    let mut client = McpClient::new(gated_app(SCREENSHOT, picture(40)), ROOMY).await;
+    client.app.release.notify_one();
+    client.look(1).await;
+    client.answer(1).await;
+    let step = json!({"action":"left_click","coordinate":[1,1]});
+    let mut batch = step.clone();
+    batch["screenshot"] = json!(false);
+    batch["then"] = json!(vec![step; 20]);
+    client.call(2, batch).await;
+    client.answer(2).await;
+    client.click(3).await;
+    client.answer(3).await;
+    let mut said = vec![json!([]); 22];
+    said[0] = json!([40]);
+    assert_eq!(client.said("click"), said);
+    client.look(4).await;
+    client.answer(4).await;
+    client.point(5).await;
+    assert_eq!(client.said("move"), [json!([44])]);
+}
+
 #[tokio::test]
 async fn a_call_keeps_the_picture_it_was_made_with_while_others_take_new_ones() {
     let mut client = McpClient::new(gated_app(SCREENSHOT, picture(49)), ROOMY).await;
