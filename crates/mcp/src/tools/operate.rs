@@ -469,21 +469,28 @@ fn spot(whole: Frame, shown: Frame, place: Place) -> Option<[f64; 2]> {
     let inside = |at: f64, middle: f64, length: f64| {
         at >= middle - length / 2.0 && at < middle + length / 2.0
     };
+    // The app rounds the point: half a pixel up may be past the end.
+    let pixel = |at: f64, middle: f64, length: f64| {
+        Some(at.floor())
+            .filter(|at| inside(*at, middle, length))
+            .unwrap_or(at)
+    };
+    let on = |[x, y]: [f64; 2]| [pixel(x, shown[0], shown[2]), pixel(y, shown[1], shown[3])];
     let edge = (height / 2.0 - 1.0).max(0.0);
     let y = match place {
         Place::On if inside(x, shown[0], shown[2]) && inside(y, shown[1], shown[3]) => y,
-        Place::On => return Some([shown[0], shown[1]]),
+        Place::On => return Some(on([shown[0], shown[1]])),
         Place::Before => y - edge,
         Place::After => y + edge,
     };
-    inside(y, shown[1], shown[3]).then_some([
+    inside(y, shown[1], shown[3]).then_some(on([
         if inside(x, shown[0], shown[2]) {
             x
         } else {
             shown[0]
         },
         y,
-    ])
+    ]))
 }
 
 /// Where a tree says a row's element is: what follows "at" on it.
@@ -536,6 +543,9 @@ mod tests {
         // Its center is the first point past the end.
         let half = [100.0, 194.0, 80.0, 12.0];
         assert_eq!(spot(row, half, Place::On), Some([100.0, 194.0]));
+        // One pixel shows, [211, 212).
+        let sliver = [100.0, 211.5, 80.0, 1.0];
+        assert_eq!(spot(row, sliver, Place::On), Some([100.0, 211.0]));
     }
 
     #[test]

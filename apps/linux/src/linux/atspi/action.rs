@@ -1,7 +1,8 @@
 use super::{
     AtspiRef, Connection, Context, ElementOutcome, Face, MAX_ANCESTORS, Placed, Rect, Result,
-    StaleElement, SwayWindow, belongs, connect_atspi, find_window_accessible, get_bounds, get_name,
-    get_parent, get_role, gone, hides_overflow, is_password_role, map_atspi_role, node_proxy,
+    StaleElement, SwayWindow, belongs, connect_atspi, find_window_accessible, get_bounds,
+    get_extents, get_name, get_parent, get_role, gone, hides_overflow, is_password_role,
+    map_atspi_role, node_proxy,
     patience::{LOOK, call_timed_out, heard, is_error, said, unsupported, within},
 };
 use crate::linux::elements::Outgoing;
@@ -65,14 +66,9 @@ impl LiveElement {
     /// The element's place, inside every list and scroll pane around it.
     async fn placed(&self, window_origin: (i32, i32)) -> Result<Placed> {
         let frame = async |node: &AtspiRef| {
-            let (cx, cy, width, height) = get_bounds(&self.conn, node, window_origin, 1.0).await?;
-            let [cx, cy, width, height] = [cx, cy, width, height].map(f64::from);
-            Some(Rect::new(
-                cx - width / 2.0,
-                cy - height / 2.0,
-                width,
-                height,
-            ))
+            let (x, y, width, height) = get_extents(&self.conn, node, window_origin).await?;
+            let [x, y, width, height] = [x, y, width, height].map(f64::from);
+            Some(Rect::new(x, y, width, height))
         };
         let whole = frame(&self.target).await.and_then(Placed::new);
         let mut placed = whole.context(Placed::NOWHERE)?;

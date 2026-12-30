@@ -530,8 +530,11 @@ async fn a_drag_learns_where_its_element_is_by_then() {
     let place = desk.act(FIRST, field, "locate").await.unwrap();
     assert_eq!(place["at"], json!([250.0, 170.0, 200.0, 40.0]));
     assert_eq!(place["shown"], json!([250.0, 160.0, 200.0, 20.0]));
+    // The list starts at the row's end, an odd height down.
     desk.world
-        .change("/first/field", |n| n.extents = (150, 200, 200, 40));
+        .change("/first/field", |n| n.extents = (150, 145, 200, 25));
+    desk.world
+        .change("/first/box", |n| n.extents = (0, 170, 400, 100));
     let hidden = desk.act(FIRST, field, "locate").await.unwrap_err();
     assert!(hidden.message.contains("out of view"), "{hidden}");
     assert!(desk.clicks.lock().is_empty());
