@@ -127,6 +127,7 @@ mod display_state_tests {
 
     #[test]
     fn clear_stale_reconfiguring_only_advances_matching_stuck_generation() {
+        let _g = crate::mac::armed_hold::TEST_LOCK.lock();
         let g = 100_u64;
         DISPLAY_STATE.store(
             pack_display_state(g, true),
@@ -163,16 +164,15 @@ mod display_state_tests {
     }
 }
 
-/// Start noting display changes, once. Call on the main thread, whose run
-/// loop delivers them.
-pub(crate) fn watch_display_changes() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let _ = *SINCE;
-        // SAFETY: `display_changed` is an `extern "C"` function with the callback signature CoreGraphics expects and
-        // lives for the whole program; the null `user_info` is never read by it.
-        unsafe { CGDisplayRegisterReconfigurationCallback(display_changed, std::ptr::null_mut()) };
-    });
+/// Start noting display changes, once, and say whether macOS will tell of
+/// them. Call on the main thread, whose run loop delivers them.
+pub(crate) fn watch_display_changes() -> bool {
+    static WATCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let _ = *SINCE;
+    // SAFETY: `display_changed` has the signature CoreGraphics expects, is a static function and ignores `user_info`.
+    *WATCHED.get_or_init(|| unsafe {
+        CGDisplayRegisterReconfigurationCallback(display_changed, std::ptr::null_mut()) == 0
+    })
 }
 
 /// Whether a display began or finished changing within `span`. Meanwhile

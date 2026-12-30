@@ -176,7 +176,9 @@ impl Shell {
         self.space_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let shown = self.sync_glow_result(cx);
-        if !self.loan_running && self.end_if_uncovered(shown, cx) {
+        if self.loan_running {
+            self.follow_displays(cx);
+        } else if self.end_if_uncovered(shown, cx) {
             self.drive_queue(cx);
         }
         self.core.update(cx, |core, cx| {

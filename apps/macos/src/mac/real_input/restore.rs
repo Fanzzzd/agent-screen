@@ -1,5 +1,6 @@
+use super::returning::{self, Return};
+use super::touched;
 use super::turn::lock_turn;
-use super::{returning, touched};
 use crate::model::WindowTarget;
 use agent_screen_model::app_turn::What;
 use agent_screen_model::pointer_turn::Grant;
@@ -77,23 +78,25 @@ const REPLAY_SETTLE: Duration = Duration::from_millis(200);
 /// Put the pointer and front app back. Not after the user took control:
 /// that would undo what they just did.
 pub(crate) fn restore(saved: &Saved) {
-    restore_with(saved, false, touched);
+    let _ = restore_with(saved, false, touched);
 }
 
-/// A touch that ended a mode grant permits the initial return. New input
-/// cancels its retry. Held key downs require a confirmed pointer and focus.
+/// A touch that ended a mode grant permits the initial return. An emergency
+/// unlock, or new input during a wait for the displays, ends it, and new
+/// input cancels its retry. Held key downs require a confirmed pointer and
+/// focus.
 pub(crate) fn restore_by_mode(saved: &Saved) -> bool {
     let before = crate::mac::app::frontmost_pid();
-    if !restore_with(saved, true, || false) {
+    let Some(back) = restore_with(saved, true, || false) else {
         return false;
-    }
+    };
     let Some(front) = saved.front else {
         return true;
     };
     // Agent Screen's own window, as its Settings, was in front: the loan
     // left its app there, so Agent Screen comes back itself.
     if front == crate::num::own_pid() {
-        crate::mac::ime::return_front_unless(front, || false);
+        crate::mac::ime::return_front_unless(front, || back.taken_back());
     }
     // macOS names the app front before its window is key again; a text
     // field that becomes key then puts its caret back, and the first held
@@ -101,7 +104,7 @@ pub(crate) fn restore_by_mode(saved: &Saved) -> bool {
     if before != Some(front) {
         thread::sleep(REPLAY_SETTLE);
     }
-    still_front(saved)
+    !back.taken_back() && still_front(saved)
 }
 
 /// Whether `saved`'s front app and focused window are still in front, so
@@ -129,13 +132,16 @@ pub(crate) fn cursor_location() -> Option<(f64, f64)> {
     })
 }
 
-fn restore_with(saved: &Saved, by_mode: bool, touched: fn() -> bool) -> bool {
+/// None when the pointer stayed where it was.
+fn restore_with(saved: &Saved, by_mode: bool, touched: fn() -> bool) -> Option<Return> {
     if touched() {
-        return false;
+        return None;
     }
-    if !returning::grant(saved.grant, by_mode) {
+    let back = Return::begin(by_mode);
+    let touched = || touched() || back.taken_back();
+    if !returning::grant(saved.grant, by_mode, &back) {
         tracing::warn!("input queue: pointer return failed or interrupted");
-        return false;
+        return None;
     }
     if !touched()
         && let Some(front) = saved.front.filter(|&p| p != crate::num::own_pid())
@@ -173,7 +179,7 @@ fn restore_with(saved: &Saved, by_mode: bool, touched: fn() -> bool) -> bool {
         // the loan's app; the user's touch stops the wait.
         crate::mac::ime::return_front_unless(front, touched);
     }
-    true
+    Some(back)
 }
 
 /// Whether `target`'s app is in front with `target` (or the host window of a

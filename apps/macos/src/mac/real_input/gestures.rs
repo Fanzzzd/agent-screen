@@ -1,6 +1,6 @@
 use super::buttons::LEFT;
 use super::{
-    AFTER_RELEASE, HOVER, Outcome, PRESS_HOLD, Poster, Release, SESSION_WAIT, STEP_GAP,
+    AFTER_RELEASE, HOVER, Outcome, PRESS_HOLD, PostError, Poster, Release, SESSION_WAIT, STEP_GAP,
     begin_poster, secure_blocked, touched,
 };
 use super::{come_forward, cursor_location};
@@ -25,6 +25,25 @@ fn drag_board() -> isize {
         }
         .changeCount()
     })
+}
+
+/// One move of a drag, checked and posted. A display change between the two
+/// only stops this event: `check` waits for the glow and reads everything
+/// again before the move is tried anew.
+fn checked_move(
+    check: impl Fn() -> Result<(), &'static str>,
+    post: impl Fn() -> Result<(), PostError>,
+    goes_on: impl Fn() -> bool,
+) -> Result<(), &'static str> {
+    loop {
+        check()?;
+        match post() {
+            Err(PostError::Cancelled) if goes_on() => {}
+            posted => {
+                return posted.map_err(|err| err.reason("a drag event could not be created"));
+            }
+        }
+    }
 }
 
 struct Travel {
@@ -55,16 +74,8 @@ impl<F: Fn((f64, f64)) -> Result<(), &'static str>> Glide<'_, F> {
         let mut at = from;
         let mut stopped = None;
         for (i, &next) in self.points.iter().enumerate() {
-            if crate::mac::app::frontmost_pid() != Some(self.target_pid) {
-                stopped = Some("the foreground app changed");
-                break;
-            }
-            if let Err(why) = (self.allowed)(next) {
+            if let Err(why) = self.step(next) {
                 stopped = Some(why);
-                break;
-            }
-            if let Err(err) = self.poster.post_gated(CGEventType::LeftMouseDragged, next) {
-                stopped = Some(err.reason("a drag event could not be created"));
                 break;
             }
             at = next;
@@ -92,6 +103,17 @@ impl<F: Fn((f64, f64)) -> Result<(), &'static str>> Glide<'_, F> {
             over,
             session,
         }
+    }
+
+    fn step(&self, next: (f64, f64)) -> Result<(), &'static str> {
+        checked_move(
+            || {
+                (self.allowed)(next)?;
+                check_front(self.target_pid)
+            },
+            || self.poster.post_gated(CGEventType::LeftMouseDragged, next),
+            || self.poster.gate.goes_on(),
+        )
     }
 
     fn wait_for_session(&self, board: isize, limit: Duration) -> Option<Duration> {
@@ -558,4 +580,38 @@ pub(super) fn click(
     drop(release);
     thread::sleep(Duration::from_millis(30));
     Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::cell::Cell;
+
+    /// Checks and posts of one move whose first post is refused, in a loan
+    /// that `goes_on` or not, and whose checks pass `passes` times.
+    fn refused_once(goes_on: bool, passes: u32) -> (Result<(), &'static str>, u32, u32) {
+        let (checks, posts) = (Cell::new(0), Cell::new(0));
+        let moved = checked_move(
+            || {
+                checks.set(checks.get() + 1);
+                (checks.get() <= passes).then_some(()).ok_or("changed")
+            },
+            || {
+                posts.set(posts.get() + 1);
+                (posts.get() > 1).then_some(()).ok_or(PostError::Cancelled)
+            },
+            || goes_on,
+        );
+        (moved, checks.get(), posts.get())
+    }
+
+    #[test]
+    fn a_move_a_display_change_held_back_is_checked_again_before_it_goes_out() {
+        assert_eq!(refused_once(true, 2), (Ok(()), 2, 2));
+        assert_eq!(refused_once(true, 1), (Err("changed"), 2, 1));
+        assert_eq!(
+            refused_once(false, 2),
+            (Err("the loan was cancelled"), 1, 1)
+        );
+    }
 }

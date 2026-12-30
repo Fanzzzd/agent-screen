@@ -64,6 +64,7 @@ fn only_an_allowed_source_can_receive_a_pid_only_release() {
 
 #[test]
 fn user_event_counts_every_kind() {
+    let _g = crate::mac::armed_hold::TEST_LOCK.lock();
     // Other tests note events too: the shared count only ever grows.
     // A move changes no button and ends no grant, and still counts.
     for kind in [CGEventType::MouseMoved, CGEventType::KeyDown] {
@@ -266,6 +267,7 @@ fn the_tidy_trusts_a_recent_live_check_of_the_same_span() {
 
 #[test]
 fn observer_ignores_agent_screen_and_hold_replay_tags() {
+    let _g = crate::mac::armed_hold::TEST_LOCK.lock();
     for tag in [
         TAG,
         crate::mac::key_hold::TAG,

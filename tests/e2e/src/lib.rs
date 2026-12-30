@@ -41,7 +41,7 @@ pub use display_budget::*;
 pub use fixtures::*;
 pub use helpers::*;
 pub use input::*;
-pub use lid::{Lid, lid};
+pub use lid::{Lid, lid, never_ran, request_ids};
 pub use mcp::{McpClient, ToolResult, Window};
 pub use num::*;
 pub use phone_guide::PhoneStep;

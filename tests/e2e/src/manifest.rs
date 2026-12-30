@@ -236,6 +236,8 @@ const MEASURES: &str = "a measurement: it prints numbers and checks nothing";
 const NEEDS_APP: &str = "it needs a debug build already running, and starts none";
 const HOLDS_KEYS: &str =
     "it holds your keys for up to 3 s and moves your pointer: run it when the user is away or asks";
+const HOLDS_KEYS_LONGER: &str =
+    "it holds your keys for up to 8 s and moves your pointer: run it when the user is away or asks";
 
 /// Every script, by name.
 #[rustfmt::skip]
@@ -330,7 +332,7 @@ pub const SCRIPTS: &[Script] = &[
     script("launchagain", &[Windows], Full, Agent, 1).hands_off(),
     script("launchfront", &[Windows], Full, Agent, 1).hands_off(),
     script("launchhere", &[Windows, ViewerInput], Full, Hook, 2).hands_off(),
-    script("lidclosed", &[InputQueue, Autonomy], Full, Real, 1).hands_off().manual(HOLDS_KEYS),
+    script("lidclosed", &[InputQueue, Autonomy], Full, Real, 1).hands_off().manual(HOLDS_KEYS_LONGER),
     script("load", &[Performance], Full, Agent, 12).hands_off().manual(MEASURES),
     script("loanfocus", &[InputQueue, Windows], Full, Hook, 1).hands_off(),
     script("mcpclients", &[Displays], Full, Agent, 0),

@@ -38,8 +38,8 @@ use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use agent_screen_tests::{
     Control, Lid, Point, Value, check, cursor, e2e_only_main, e2e_println, failed, hid,
-    hidclick_app, json, lid, locked, probe, put_back_autonomy, run, set_autonomy_file, skip,
-    sleep_ms, start_test_app, stop_test_app,
+    hidclick_app, json, lid, locked, never_ran, probe, put_back_autonomy, request_ids, run,
+    set_autonomy_file, skip, sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, ensure};
 use parking_lot::Mutex;
@@ -358,16 +358,6 @@ impl Rig<'_> {
         }
         Ok((Instant::now(), last))
     }
-
-    /// The ids of the requests the queue still knows.
-    fn requests(status: &Value) -> Vec<String> {
-        status["requests"]
-            .as_array()
-            .into_iter()
-            .flatten()
-            .filter_map(|r| r["requestId"].as_str().map(str::to_string))
-            .collect()
-    }
 }
 
 /// The displays `debugGlow` finds a visible glow window on.
@@ -523,7 +513,7 @@ fn check_cover_lost(rig: &Rig<'_>, simulate: bool) -> Result<()> {
         .as_f64()
         .context("setup: no pop-up hold")?;
     let before = rig.title()?;
-    let known = Rig::requests(&held);
+    let known = request_ids(&held);
     let lose = |facts: Value| rig.control.call("debugAutonomy", facts);
     lose(if simulate {
         json!({ "lidClosed": false })
@@ -548,7 +538,7 @@ fn check_cover_lost(rig: &Rig<'_>, simulate: bool) -> Result<()> {
     rig.check_put_back("once the glow lost its displays under a held menu")?;
     let refused = rig.click("left", (40, 14));
     let status = rig.status()?;
-    let asked: Vec<String> = Rig::requests(&status)
+    let asked: Vec<u64> = request_ids(&status)
         .into_iter()
         .filter(|id| !known.contains(id))
         .collect();
@@ -566,19 +556,13 @@ fn check_cover_lost(rig: &Rig<'_>, simulate: bool) -> Result<()> {
     }
     sleep_ms(500);
     let after = rig.title()?;
-    let never_ran = |(request, withdrawn): &(Value, Value)| {
-        request["lastWaitingOn"] == "noUserScreen"
-            && request["timing"]["allowedAt"].is_null()
-            && request["timing"]["startedAt"].is_null()
-            && withdrawn["requestId"] == request["requestId"]
-            && withdrawn["state"] == "stopped"
-            && withdrawn["sent"] == false
-    };
     check(
         "a click on the open menu's item is refused for want of a screen, and nothing is sent",
         refused.is_err()
             && stopped.len() == 1
-            && stopped.iter().all(never_ran)
+            && stopped
+                .iter()
+                .all(|(asked, withdrawn)| never_ran(asked, withdrawn))
             && counts(&before) == counts(&after)
             && status["grantActive"] == false,
         format!("{before} -> {after}; {refused:?}; {stopped:?}"),

@@ -176,10 +176,11 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
     let Some(mtm) = MainThreadMarker::new() else {
         return GlowShown::OFF;
     };
+    let since = crate::mac::cg::display_change_state();
     GLOW.with(|g| {
         let mut g = g.borrow_mut();
         let Some(look) = glow::look(state) else {
-            glow_place::replace(None, || {
+            glow_place::replace(None, since, || {
                 for screen in &g.screens {
                     screen.window.orderOut(None);
                     screen.root.removeAllAnimations();
@@ -243,7 +244,7 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
         }
         let cover = place.cover(&g.began, glow::covers_all(&expected, &shown));
         let shown = GlowShown { cover, fresh };
-        glow_place::replace(shown.covered().then_some(place), || {
+        glow_place::replace(shown.covered().then_some(place), since, || {
             for screen in replaced {
                 screen.window.orderOut(None);
             }

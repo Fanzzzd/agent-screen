@@ -233,6 +233,7 @@ impl Shell {
     pub(super) fn drive_queue(&mut self, cx: &mut Context<Self>) {
         use crate::mac::real_input;
         if self.loan_running || self.restoring {
+            self.follow_displays(cx);
             return;
         }
         let (granted, ending) = self.core.update(cx, |core, _| {
@@ -459,6 +460,7 @@ impl Shell {
         };
         self.sync_bar(true, cx);
         self.run_loan(id, plan, display, (lock_id, cover), cx);
+        self.follow_displays(cx);
     }
 
     fn end_user_grant(
@@ -531,6 +533,19 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    /// Show the glow again for a running loan that waits for it to cover the
+    /// screens after a display change (`glow_place::Pass::wait`).
+    pub(super) fn follow_displays(&mut self, cx: &mut Context<Self>) {
+        use crate::mac::glow_place;
+        if !self.loan_running || !glow_place::outdated() {
+            return;
+        }
+        self.sync_glow_result(cx);
+        if glow_place::outdated() {
+            self.look_again_in(glow_place::APPKIT_LAG + Duration::from_millis(20), cx);
+        }
     }
 
     fn look_again_in(&mut self, wait: Duration, cx: &mut Context<Self>) {

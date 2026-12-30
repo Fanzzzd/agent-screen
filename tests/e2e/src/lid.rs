@@ -5,6 +5,7 @@
 use agent_screen_model::model::DisplayRole;
 use anyhow::{Result, bail, ensure};
 use serde::Deserialize;
+use serde_json::Value;
 use std::collections::BTreeSet;
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -78,9 +79,35 @@ fn read(line: &str) -> Result<Lid> {
     }
 }
 
+/// The ids of the requests an `inputQueue` reply lists.
+pub fn request_ids(reply: &Value) -> Vec<u64> {
+    reply["requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter_map(|r| r["requestId"].as_u64())
+        .collect()
+}
+
+/// Whether a request waited for a screen and was withdrawn without ever
+/// being allowed or sent, from its two `inputQueue` entries: before the
+/// withdrawal, and in its answer.
+pub fn never_ran(asked: &Value, withdrawn: &Value) -> bool {
+    asked["lastWaitingOn"] == "noUserScreen"
+        && asked["timing"]["allowedAt"].is_null()
+        && asked["timing"]["startedAt"].is_null()
+        && asked["requestId"].is_u64()
+        && withdrawn["requestId"] == asked["requestId"]
+        && withdrawn["state"] == "stopped"
+        && withdrawn["sent"] == false
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use agent_screen_model::autonomy::{Blocker, Mode, ModeWait};
+    use agent_screen_model::input_queue::{Drag, Gate, InputQueue, Owner, Plan, RequestId};
+    use agent_screen_model::model::{self, Displays, Rect, WindowTarget};
     use serde_json::{Value, json};
 
     fn display(id: u32, vendor: u32) -> Value {
@@ -134,5 +161,70 @@ mod tests {
             assert!(read(&now.to_string()).is_err(), "{now}");
         }
         assert!(read("").is_err());
+    }
+
+    fn entry(input: &InputQueue, owner: &Owner, id: RequestId) -> Value {
+        input.status_with_queue(&Displays::<()>::default(), owner, Some(id), false)["requests"][0]
+            .clone()
+    }
+
+    /// The model's own replies, for a request that found no screen for the
+    /// glow and then no call to wait on it.
+    #[test]
+    fn a_real_reply_names_a_request_that_never_ran() {
+        let mut input = InputQueue::new(Gate {
+            mode: || Mode::Yolo,
+            protected: |_| false,
+            mono_ms: || 0,
+            wall_ms: || 0,
+        });
+        input.register(
+            1,
+            &model::Owner {
+                session_key: "e2e".into(),
+                client: "Test".into(),
+                title: "Lid".into(),
+                connection: 1,
+            },
+        );
+        let owner = input.owner(1, 1).unwrap();
+        let target = WindowTarget {
+            pid: 1,
+            window_id: 7,
+        };
+        let area = Rect::new(0.0, 0.0, 800.0, 600.0);
+        let plan = Plan::Drag(Drag {
+            target,
+            frame: area,
+            drop: target,
+            drop_frame: area,
+            from_pid: 1,
+            to_pid: 1,
+            area,
+            from: (10.0, 10.0),
+            to: (20.0, 10.0),
+            flags: 0,
+            aim: None,
+        });
+        let id = input
+            .submit(owner.clone(), "drag".into(), "Drag".into(), Some(plan))
+            .unwrap();
+        let mut seat = input.submitter_seat(id);
+        input.set_mode_wait(Some(ModeWait::Blocked(Blocker::NoUserScreen)));
+        assert!(!input.wait_look(Some(id), true, &mut seat, false, false));
+
+        let reply = input.status_with_queue(&Displays::<()>::default(), &owner, None, false);
+        assert_eq!(request_ids(&reply), [id]);
+        assert_eq!(reply["grantActive"], false);
+        let asked = entry(&input, &owner, id);
+        assert!(!never_ran(&asked, &asked), "it can still run");
+        assert!(input.withdraw(&owner, id).unwrap());
+        let withdrawn = entry(&input, &owner, id);
+        assert!(never_ran(&asked, &withdrawn), "{asked} {withdrawn}");
+        assert!(!never_ran(&Value::Null, &withdrawn));
+
+        let mut allowed = asked;
+        allowed["timing"]["allowedAt"] = json!(1);
+        assert!(!never_ran(&allowed, &withdrawn));
     }
 }
