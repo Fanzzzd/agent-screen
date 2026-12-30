@@ -3,12 +3,10 @@
 //! title as type-ahead, sent to the fixture's process only; the combo box
 //! takes `AXValue` and `AXConfirm`. The fixture writes what it holds and how
 //! often a menu opened into its title: tests/e2e/tools/menuchoice.swift.
-//! A title with a space is refused before any key, as a space can open the
-//! menu and an AppKit pop-up lists no items to tell whether the part before
-//! it is enough. So are a pop-up that takes no focus and a `WebKit` page's
-//! select. A wrong-case title, an earlier item that starts with the title,
-//! a rejected combo commit and unsafe titles fail and say so; a Takeover
-//! during either choice stops it.
+//! A pop-up that takes no focus and a `WebKit` page's select are refused
+//! before any key. A wrong-case title, an earlier item that starts with the
+//! title, a rejected combo commit and unsafe titles fail and say so; a
+//! Takeover during either choice stops it.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e menuchoice
 //!
@@ -28,8 +26,6 @@ const KEY: &str = "menuchoice";
 
 enum Outcome {
     Chosen,
-    /// Refused before any key: the pop-up is as it was.
-    Refused(&'static str),
     /// Typed, then the check failed and said so.
     Failed(&'static str),
 }
@@ -125,10 +121,10 @@ fn test(fixture: &std::path::Path) -> Result<()> {
             );
         }
 
-        // A title with a space, which is never typed, a repeated key, CJK,
+        // A title with a space, a repeated key, CJK,
         // and a title an earlier item starts with.
         for (value, outcome) in [
-            ("Dragon fruit", Outcome::Refused("never types one")),
+            ("Dragon fruit", Outcome::Chosen),
             ("10", Outcome::Chosen),
             ("11", Outcome::Chosen),
             ("1", Outcome::Chosen),
@@ -157,10 +153,6 @@ fn test(fixture: &std::path::Path) -> Result<()> {
                 Outcome::Chosen => (
                     "is chosen".to_string(),
                     result.is_ok() && shown.contains(&format!("fruit={value} ")),
-                ),
-                Outcome::Refused(text) => (
-                    format!("is refused before any key, saying {text:?}"),
-                    says(text) && says("Nothing was sent") && shown == before,
                 ),
                 Outcome::Failed(text) => (format!("fails saying {text:?}"), says(text)),
             };

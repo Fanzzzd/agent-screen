@@ -428,6 +428,9 @@ impl Shell {
                         return (true, screen);
                     }
                     let left = windows::return_home(target.window_id, || {
+                        if only_from_display.is_some() {
+                            windows::keep_user_window_above(target);
+                        }
                         return_or_release(
                             only_from_display,
                             || dismissal::release_ordered_out(id, target),

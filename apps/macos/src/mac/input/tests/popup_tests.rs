@@ -28,7 +28,7 @@ fn a_takeover_ends_the_typeahead_wait_at_once() {
         flag.store(true, Ordering::Relaxed);
     });
     let start = Instant::now();
-    assert!(!wait_typeahead(&forwarder.stopped));
+    assert!(!wait_typeahead(Some(start), &forwarder.stopped));
     takeover.join().unwrap();
     assert!(start.elapsed() < Duration::from_millis(500));
 }
@@ -36,8 +36,15 @@ fn a_takeover_ends_the_typeahead_wait_at_once() {
 #[test]
 fn the_typeahead_wait_outlasts_a_search() {
     let start = Instant::now();
-    assert!(wait_typeahead(&AgentStop::default()));
+    assert!(wait_typeahead(Some(start), &AgentStop::default()));
     assert!(start.elapsed() >= Duration::from_millis(1200));
+}
+
+#[test]
+fn no_typeahead_wait_without_an_earlier_key() {
+    let start = Instant::now();
+    assert!(wait_typeahead(None, &AgentStop::default()));
+    assert!(start.elapsed() < Duration::from_millis(500));
 }
 
 fn win(pid: i32, window_id: u32) -> WindowTarget {

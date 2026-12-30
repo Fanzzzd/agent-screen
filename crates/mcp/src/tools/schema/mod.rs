@@ -15,6 +15,7 @@ pub(super) mod computer;
 pub(super) mod displays;
 pub(super) mod elements;
 pub(super) mod input_queue;
+pub(super) mod operate;
 pub(super) mod parameters;
 pub(crate) mod support;
 pub(super) mod windows;
@@ -165,6 +166,7 @@ pub(super) fn always_load(mut tool: Value) -> Value {
 
 pub(crate) fn definitions() -> Vec<Value> {
     [
+        operate::tools(),
         support::tools(),
         displays::tools(),
         computer::tools(),
@@ -228,7 +230,6 @@ mod tests {
     #[test]
     fn every_derived_tool_schema_is_flat_and_client_safe() {
         let tools = definitions();
-        assert_eq!(tools.len(), 20);
         for tool in &tools {
             let name = tool["name"].as_str().unwrap();
             let schema = &tool["inputSchema"];
@@ -335,9 +336,10 @@ mod tests {
             .collect();
         insta::assert_json_snapshot!(summary, @r###"
         [
+          "operate | ro=false dest=false idem=false open=true upfront=true | req=[] | props=[app:string; open:string; steps:array,maxItems=30,items=object,closed,req=[do],{amount:integer,at:array,minItems=2,maxItems=2,items=number,direction:string,enum(up|down|left|right),do:string,enum(click|double_click|right_click|set|type|key|scroll|drag|wait),element:integer,place:string,enum(on|before|after),seconds:number,text:string,to:array,minItems=2,maxItems=2,items=number,to_element:integer}; user_instruction:string; window:integer]",
           "get_diagnostics | ro=true dest=false idem=false open=false upfront=false | req=[] | props=[]",
           "report_issue | ro=false dest=false idem=false open=true upfront=false | req=[\"title\", \"expected\", \"actual\"] | props=[actual:string; calls:array,items=object,req=[tool],{arguments:object,result:string,tool:string}; error:string; expected:string; reproducible:string,enum(always|sometimes|once|unknown); steps:array,items=string; title:string; tool:string]",
-          "create_display | ro=false dest=false idem=false open=false upfront=true | req=[] | props=[height:integer,min=480,max=1600; new:boolean; title:string; width:integer,min=640,max=2560]",
+          "create_display | ro=false dest=false idem=false open=false upfront=false | req=[] | props=[height:integer,min=480,max=1600; new:boolean; title:string; width:integer,min=640,max=2560]",
           "use_display | ro=false dest=false idem=false open=false upfront=false | req=[] | props=[expect_seconds:integer,min=1,max=3600; phone:string; purpose:string,maxLen=40; reason:string; screen:string; screen_id:integer; timeout_seconds:number,min=5.0,max=300.0; title:string; user_instruction:string]",
           "end_display | ro=false dest=true idem=false open=false upfront=false | req=[\"display_id\"] | props=[display_id:integer]",
           "record_display | ro=false dest=false idem=false open=false upfront=false | req=[\"display_id\", \"action\"] | props=[action:string,enum(start|stop); display_id:integer]",

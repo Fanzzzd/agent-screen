@@ -1,0 +1,173 @@
+//! `operate`: one call opens an app, runs steps and shows the window in
+//! front, and the server keeps where the work happens.
+
+use super::{args, call, methods, scripted, shot};
+use crate::tools::Output;
+use serde_json::{Value, json};
+
+const FORM: &str = "[0] window \"Form\" at (640,400) 760×560\n  [1] textfield \"Name\" at (600,200) 200×24\n  [2] button \"Save\" at (700,300) 80×24\n  [3] row at (300,400) 100×40\n  [4] row at (300,440) 100×40";
+
+fn state(window: i64, tree: &str) -> Value {
+    let mut state = shot();
+    state["window"] = json!({ "windowId": window, "title": "Form", "app": "Forms" });
+    state["tree"] = json!(tree);
+    state["elements"] = json!(5);
+    state
+}
+
+fn windows(ids: &[i64]) -> Value {
+    json!({ "windows": ids.iter().map(|id| json!({ "windowId": id })).collect::<Vec<_>>() })
+}
+
+fn opening() -> Vec<super::ScriptStep> {
+    vec![
+        (
+            "createDisplay",
+            Ok(json!({ "displayId": 3, "width": 1280, "height": 800, "scale": 1.0 })),
+        ),
+        ("placeWindow", Ok(json!({ "placed": true, "windowId": 5 }))),
+        ("listWindows", Ok(windows(&[5]))),
+        ("listWindows", Ok(windows(&[5]))),
+        ("listWindows", Ok(windows(&[5]))),
+        ("windowState", Ok(state(5, FORM))),
+        ("finishDisplay", Ok(json!({}))),
+    ]
+}
+
+fn said(output: &Output) -> String {
+    let Output::Content(content) = output else {
+        panic!("operate answers with content");
+    };
+    let texts = content.iter().filter_map(|part| part["text"].as_str());
+    texts.collect::<Vec<_>>().join("\n")
+}
+
+const OPEN: &str = "work in my open form";
+
+#[tokio::test]
+async fn it_takes_the_window_the_user_named_and_shows_it() {
+    let (control, calls) = scripted(opening());
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    let output = call("operate", &open, &control).await.unwrap();
+    let said = said(&output);
+    assert!(
+        said.starts_with("Window 5 \"Form\" of \"Forms\"."),
+        "{said}"
+    );
+    assert!(said.contains("[2] button \"Save\""), "{said}");
+    assert_eq!(calls.lock()[1].1["userInstruction"], OPEN);
+}
+
+#[tokio::test]
+async fn steps_go_on_in_the_same_window_until_another_comes_up() {
+    let mut script = opening();
+    script.extend([
+        ("elementAction", Ok(json!({}))),
+        ("listWindows", Ok(windows(&[5]))),
+        ("elementAction", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        ("listWindows", Ok(windows(&[9, 5]))),
+        ("listWindows", Ok(windows(&[9, 5]))),
+        ("listWindows", Ok(windows(&[9, 5]))),
+        (
+            "windowState",
+            Ok(state(9, "[0] sheet \"Sure?\" at (640,400) 200×100")),
+        ),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let (control, calls) = scripted(script);
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let steps = args(json!({ "steps": [
+        { "do": "set", "element": 1, "text": "Ada" },
+        { "do": "click", "element": 2 },
+        { "do": "click", "element": 3 },
+    ] }));
+    let said = said(&call("operate", &steps, &control).await.unwrap());
+    assert!(said.contains("Steps 1 to 2 ran"), "{said}");
+    assert!(said.contains("another window came up"), "{said}");
+    assert!(said.contains("Window 9"), "{said}");
+    let actions: Vec<Value> = calls
+        .lock()
+        .iter()
+        .filter(|(method, _)| method == "elementAction")
+        .map(|(_, params)| json!([params["element"], params["action"], params["value"]]))
+        .collect();
+    assert_eq!(
+        actions,
+        [json!([1, "set_value", "Ada"]), json!([2, "press", null])]
+    );
+}
+
+#[tokio::test]
+async fn a_failed_step_still_shows_the_window() {
+    let mut script = opening();
+    script.extend([
+        ("elementAction", Err("no element 99")),
+        ("listWindows", Ok(windows(&[5]))),
+        ("listWindows", Ok(windows(&[5]))),
+        ("windowState", Ok(state(5, FORM))),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let (control, _) = scripted(script);
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let steps = args(json!({ "steps": [{ "do": "click", "element": 99 }] }));
+    let said = said(&call("operate", &steps, &control).await.unwrap());
+    assert!(
+        said.contains("Step 1 (click) failed: no element 99"),
+        "{said}"
+    );
+    assert!(said.contains("[2] button \"Save\""), "{said}");
+}
+
+#[tokio::test]
+async fn a_row_drops_between_two_others() {
+    let mut script = opening();
+    script.extend([
+        ("drag", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        ("listWindows", Ok(windows(&[5]))),
+        ("listWindows", Ok(windows(&[5]))),
+        ("windowState", Ok(state(5, FORM))),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let (control, calls) = scripted(script);
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let steps = args(json!({ "steps": [
+        { "do": "drag", "element": 3, "to_element": 4, "place": "after" },
+    ] }));
+    call("operate", &steps, &control).await.unwrap();
+    let calls = calls.lock();
+    let (_, drag) = calls.iter().find(|(method, _)| method == "drag").unwrap();
+    assert_eq!(
+        [&drag["fromX"], &drag["fromY"], &drag["toX"], &drag["toY"]],
+        [300.0, 400.0, 300.0, 459.0]
+    );
+}
+
+#[tokio::test]
+async fn an_ended_display_asks_for_the_app_again() {
+    let mut script = opening();
+    script.push(("listWindows", Err("ended|display 3 has ended")));
+    let (control, _) = scripted(script);
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    for expected in ["when you give app", "no window open yet"] {
+        let Err(error) = call("operate", &args(json!({})), &control).await else {
+            panic!("the display ended");
+        };
+        assert!(error.message.contains(expected), "{}", error.message);
+    }
+}
+
+#[tokio::test]
+async fn steps_without_an_app_need_a_window_first() {
+    let (control, calls) = scripted(vec![]);
+    let Err(error) = call("operate", &args(json!({})), &control).await else {
+        panic!("nothing is open yet");
+    };
+    assert!(error.message.contains("give app"));
+    assert_eq!(methods(&calls), Vec::<String>::new());
+}

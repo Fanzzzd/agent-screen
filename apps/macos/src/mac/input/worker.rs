@@ -1,3 +1,6 @@
+use super::activation::Active;
+use super::drag_keys::KeptKeys;
+use super::drag_session::Carried;
 use super::forwarder::AgentStop;
 use super::hand_back::Restore;
 use super::held_chord::HeldKey;
@@ -11,6 +14,7 @@ use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
 };
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -38,6 +42,14 @@ pub(super) struct PostedDown {
     pub(super) at: (f64, f64),
     /// Whether the button moved since the press.
     pub(super) moved: bool,
+    /// Where the whole drag ends, when known at the press.
+    pub(super) drop: Option<(f64, f64)>,
+    /// Set once a system drag session took the gesture over and ended.
+    pub(super) carried: Option<Carried>,
+    /// The drag pasteboard's count before the first move.
+    pub(super) written: Option<isize>,
+    /// From its first move on.
+    pub(super) keys: Option<KeptKeys>,
 }
 
 pub(super) struct Worker {
@@ -57,6 +69,10 @@ pub(super) struct Worker {
     /// The display's windows when keys last went out, to tell one a
     /// shortcut opened since.
     pub(super) known: Vec<u32>,
+    /// The app told that it is active.
+    pub(super) active: Option<Active>,
+    /// Apps that get no activation.
+    pub(super) never_active: BTreeSet<i32>,
     /// File panels clicked since they opened: those take keys.
     pub(super) pressed_panels: Vec<u32>,
     /// Set when keys were refused, as their app's focused window was off
@@ -110,6 +126,8 @@ impl Worker {
             restore: Vec::new(),
             retry: None,
             known: Vec::new(),
+            active: None,
+            never_active: BTreeSet::new(),
             pressed_panels: Vec::new(),
             refused: None,
 

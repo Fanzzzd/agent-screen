@@ -2,7 +2,7 @@
 
 use super::super::args::opt_whole_i64;
 use super::parameters::{DisplayIdParam, ExpectSecondsParam, PurposeParam};
-use super::{Hints, PLAIN, always_load, tool};
+use super::{Hints, PLAIN, tool};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
@@ -66,7 +66,7 @@ pub(crate) struct RecordDisplayParams {
 
 pub(super) fn tools() -> Vec<Value> {
     vec![
-        always_load(tool::<CreateDisplayParams>(
+        tool::<CreateDisplayParams>(
             "create_display",
             "Create Agent Display",
             &[
@@ -84,7 +84,7 @@ pub(super) fn tools() -> Vec<Value> {
                 "Pass finish on the computer action you expect to be the last. If your last step was something else, call set_disposition with keep or close for each window you opened, then end_display, before your last message.",
             ],
             PLAIN,
-        )),
+        ),
         tool::<UseDisplayParams>(
             "use_display",
             "Attach to the user's screen or a phone",

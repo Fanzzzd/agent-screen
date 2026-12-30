@@ -15,7 +15,7 @@ fn hints_say_which_tools_reach_beyond_the_mac_and_which_only_read() {
         let open = tool["annotations"]["openWorldHint"] == true;
         assert_eq!(
             open,
-            matches!(name, "launch_app" | "report_issue"),
+            matches!(name, "operate" | "launch_app" | "report_issue"),
             "{name}"
         );
     }
@@ -358,9 +358,8 @@ fn launch_output_marks_a_shared_browser() {
 }
 
 #[test]
-fn twenty_tools_with_object_schemas() {
+fn every_tool_has_an_object_schema() {
     let tools = definitions();
-    assert_eq!(tools.len(), 20);
     let diagnostics = tools
         .iter()
         .find(|t| t["name"] == "get_diagnostics")
@@ -410,13 +409,13 @@ fn current_schema_exposes_frame_recovery_and_separate_profile_signins() {
 }
 
 #[test]
-fn only_create_display_loads_upfront() {
+fn only_operate_loads_upfront() {
     let upfront: Vec<_> = definitions()
         .into_iter()
         .filter(|tool| tool["_meta"]["anthropic/alwaysLoad"] == true)
         .map(|tool| tool["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(upfront, ["create_display"]);
+    assert_eq!(upfront, ["operate"]);
 }
 
 #[test]

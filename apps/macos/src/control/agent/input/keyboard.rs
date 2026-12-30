@@ -13,7 +13,9 @@ use crate::control::server::cast;
 use crate::control::shared_app::Beside;
 use crate::control::{off, shared_app};
 use crate::core::Core;
-use crate::keychord::{KeyChord, navigates, text_navigates};
+use crate::keychord::{
+    CLIPBOARD_IS_THE_USERS, KeyChord, navigates, text_navigates, writes_clipboard,
+};
 use crate::mac::app_turn::{Stop, hold_all_while};
 use crate::mac::input::Sent;
 use crate::mac::{app, ax, cg, windows};
@@ -165,7 +167,7 @@ async fn type_on_agent_display(
                         ),
                     ));
                 }
-                Sent::All | Sent::Stopped(_) => {
+                Sent::All => {
                     zero_fronts = 0;
                     done += length;
                 }
@@ -216,6 +218,9 @@ pub(in crate::control::agent) async fn key_action(
         input_source,
         repeat,
     } = params;
+    if chords.iter().any(|chord| writes_clipboard(*chord)) {
+        return Err(ControlError::invalid(CLIPBOARD_IS_THE_USERS));
+    }
     if via_input_method {
         let what = keys_send(&chords);
         let _going = going_out(core, id, what, cx);

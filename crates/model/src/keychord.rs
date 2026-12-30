@@ -124,6 +124,22 @@ pub enum Keymap {
     Pc,
 }
 
+/// Whether a chord writes the selection to the Mac's one clipboard, which is
+/// the user's: Command-C or Command-X, with or without Option.
+pub fn writes_clipboard(chord: KeyChord) -> bool {
+    let Modifiers {
+        control,
+        shift,
+        command,
+        ..
+    } = chord.modifiers;
+    // C, X
+    command && !control && !shift && matches!(chord.code, 8 | 7)
+}
+
+/// The answer to a chord that [`writes_clipboard`].
+pub const CLIPBOARD_IS_THE_USERS: &str = "nothing was sent: copy and cut would replace what the user has on their clipboard. Read text with act_on_element read_text, put it in place with insert_text or set_value, and remove it with BackSpace.";
+
 /// Whether a chord may show another view: Return, Escape, Tab, a vertical
 /// arrow or page key, a function key, or a shortcut. Typing, deleting,
 /// moving the caret along its line and the clipboard keep the view.
@@ -318,6 +334,26 @@ pub fn keys_for_text(text: &str) -> Result<Vec<KeyChord>, char> {
 
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn only_copy_and_cut_write_the_clipboard() {
+        for (keys, writes) in [
+            ("cmd+c", true),
+            ("cmd+x", true),
+            ("cmd+alt+c", true),
+            ("cmd+v", false),
+            ("cmd+z", false),
+            ("cmd+shift+c", false),
+            ("ctrl+c", false),
+            ("c", false),
+        ] {
+            assert_eq!(
+                writes_clipboard(KeyChord::parse(keys).unwrap()),
+                writes,
+                "{keys}"
+            );
+        }
+    }
+
     #[test]
     fn text_becomes_the_keys_a_hand_presses() {
         let keys = keys_for_text("zH !").unwrap();

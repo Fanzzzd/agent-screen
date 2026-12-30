@@ -93,7 +93,14 @@ impl Worker {
             // A focus record doesn't make another window of an app in the
             // background key again; a click does.
             self.woken = None;
-        } else if self.focused_at == Some(activations()) {
+        }
+        if target == host && !was_front && self.hold_active(target, stopped) {
+            self.woken = Some((target.window_id, activations()));
+            self.focused_at = Some(activations());
+            return WakeOutcome::Done;
+        }
+        if before.is_none_or(|id| id == target.window_id) && self.focused_at == Some(activations())
+        {
             return WakeOutcome::Done;
         }
         // Nor while the app names any window key, the target included:
@@ -208,7 +215,7 @@ impl Worker {
         }
     }
 
-    fn select_target(&mut self, target: WindowTarget, host: WindowTarget) {
+    pub(super) fn select_target(&mut self, target: WindowTarget, host: WindowTarget) {
         self.lost = None;
         if matches!(&self.focused, Focus::Window(w) if w.target == target && w.host == host) {
             return;

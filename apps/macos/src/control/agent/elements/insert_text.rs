@@ -154,6 +154,7 @@ pub(super) fn attempt_insert(gate: &Gate, value: &str) -> InsertAttempt {
     if gate.taken() {
         return InsertAttempt::StoppedBeforeWrite;
     }
+    ax::focus_webkit_field(e, || gate.open());
     // Use `set_attribute_result_if` so a Takeover or another view during
     // the App Turn wait aborts before touching Accessibility, while uncertain
     // errors/timeouts still run readback and never report success

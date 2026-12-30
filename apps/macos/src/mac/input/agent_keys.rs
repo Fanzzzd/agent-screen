@@ -239,6 +239,18 @@ impl Forwarder {
         .await;
     }
 
+    /// Send the next keys to `target`. The keys wake it themselves: a wake
+    /// is a click, which orders the window above the user's.
+    pub(crate) async fn aim(&self, target: WindowTarget) {
+        let stopped = self.stopped.clone();
+        self.run(move |w| {
+            if !stopped.is_set() {
+                w.select_target(target, target);
+            }
+        })
+        .await;
+    }
+
     pub(crate) async fn focus(&self, target: WindowTarget) {
         self.focus_if(target, || true).await;
     }

@@ -13,11 +13,11 @@ const SETTLE: Duration = Duration::from_secs(3);
 const INSTEAD: &str = "Call request_help for the user to choose it";
 
 /// Why no key went to the pop-up, for the agent.
-fn refusal_message(refusal: &Refusal, title: &str) -> String {
+fn refusal_message(refusal: Refusal, title: &str) -> String {
     let why = match refusal {
         Refusal::Kind => "Agent Screen types only into an AppKit app's pop-up button or a Chromium page's select, where a typed letter can't open the menu, and this one is a control of another toolkit, such as Qt, Java or Flutter, or one accessibility couldn't describe. An open menu would take the user's keyboard".to_string(),
-        Refusal::Space { keys } => format!(
-            "{title:?} holds a space, and a space can press the button and open its menu, so Agent Screen never types one. It would type only {keys:?}, the part before the space, if that alone reached {title:?}, but the pop-up doesn't list its items without opening, so that can't be told"
+        Refusal::Space => format!(
+            "{title:?} holds a space, and a space can press the select and open its menu, so Agent Screen never types one"
         ),
     };
     format!("{why}. Nothing was sent and no menu was opened. {INSTEAD}")
@@ -138,7 +138,7 @@ pub(super) async fn popup(
         popup_kind(facts.in_web_page, facts.engine, facts.cocoa)
     };
     let keys = keys_for(title, kind)
-        .map_err(|refusal| ControlError::failed(refusal_message(&refusal, title)))?;
+        .map_err(|refusal| ControlError::failed(refusal_message(refusal, title)))?;
     if shown.is_none() {
         return Err(ControlError::failed(
             "accessibility didn't say what the pop-up button shows, so Agent Screen can't tell where type-ahead would go. Nothing was sent and no menu was opened. Refresh get_window_state and retry, or call request_help",

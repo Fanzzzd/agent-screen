@@ -1,0 +1,170 @@
+//! A native app's list worked in the background: a click selects a row, a
+//! drag moves a row to another place, `cmd+z` undoes the move, and a drag
+//! carries a row to another window of the same app. `AppKit` ignores all of
+//! these in an app that counts itself inactive, and a posted drag's session
+//! ends within tens of milliseconds, so the drop must follow at once. None
+//! of it may ask for the user's pointer, move it or change the front app.
+//! `cmd+c` is refused, as the clipboard is the user's. The fixture writes
+//! what it holds into its title: tests/e2e/tools/notelist.swift.
+//!
+//!     AGENTSCREEN_INSTANCE=e2e cargo e2e listdrag
+//!
+//! 1 display. The fixture exits on its own within 90 s.
+
+use std::process::ExitCode;
+
+use agent_screen_tests::{
+    Control, Value, allow_on_your_screen, check, cursor, front_pid, json, kill_ours, note_list_app,
+    our_binary, run_e2e, said_reply, sleep_ms, start_test_app, stop_test_app, window_title, within,
+};
+use anyhow::{Context, Result};
+
+const KEY: &str = "listdrag";
+const TITLE_BAR: i64 = 28;
+const ROW: i64 = 40;
+
+fn main() -> ExitCode {
+    run_e2e(|| {
+        let fixture = note_list_app()?;
+        start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+        let result = test(&fixture);
+        kill_ours(our_binary("NoteList"));
+        stop_test_app();
+        result
+    })
+}
+
+fn test(fixture: &std::path::Path) -> Result<()> {
+    let c = Control::connect()?;
+    let made = c.call(
+        "createDisplay",
+        json!({ "sessionKey": KEY, "title": "List drag", "width": 1100, "height": 700 }),
+    )?;
+    let id = made["displayId"].as_u64().context("display id")?;
+    allow_on_your_screen(
+        "NoteList",
+        10_000,
+        "the system drag session's transparent window",
+    );
+    let result = steps(&c, id, fixture);
+    c.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
+        .ok();
+    result
+}
+
+fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
+    let launched = c.call(
+        "launchApp",
+        json!({ "sessionKey": KEY, "displayId": id, "app": fixture,
+                "environment": { "NOTELIST_DISPLAY": id.to_string() } }),
+    )?;
+    let pid = launched["pid"].as_i64().context("no pid")?;
+    // Each window takes its own place 2 s after it shows.
+    sleep_ms(2500);
+    let listed = c.call("listWindows", json!({ "sessionKey": KEY, "displayId": id }))?;
+    let window = |starts: &str| -> Result<(u64, i64, i64)> {
+        let found = listed["windows"]
+            .as_array()
+            .and_then(|all| {
+                all.iter().find(|w| {
+                    w["title"]
+                        .as_str()
+                        .is_some_and(|title| title.starts_with(starts))
+                })
+            })
+            .with_context(|| format!("no {starts} window: {listed}"))?;
+        Ok((
+            found["windowId"].as_u64().context("window id")?,
+            found["x"].as_i64().context("x")?,
+            found["y"].as_i64().context("y")?,
+        ))
+    };
+    let (list, x, y) = window("NoteList")?;
+    let (_, box_x, box_y) = window("Box")?;
+    let row = |n: i64| (x + 60, y + TITLE_BAR + ROW * n + ROW / 2);
+    let shows = |what: &str| {
+        within(3, || {
+            window_title(c, KEY, id, list).is_ok_and(|title| title.contains(what))
+        })
+    };
+    let drag = |from: (i64, i64), to: (i64, i64)| {
+        c.call(
+            "drag",
+            json!({ "sessionKey": KEY, "displayId": id,
+                    "fromX": from.0, "fromY": from.1, "toX": to.0, "toY": to.1 }),
+        )
+    };
+    let key = |keys: &str| {
+        c.call(
+            "key",
+            json!({ "sessionKey": KEY, "displayId": id, "keys": keys }),
+        )
+    };
+    let report = |what: &str, expected: &str, reply: &Result<Value>| {
+        let ok = reply.is_ok() && shows(expected);
+        check(
+            what,
+            ok,
+            format!(
+                "{}; {:?}",
+                said_reply(reply),
+                window_title(c, KEY, id, list)
+            ),
+        );
+    };
+    let (pointer, front) = (cursor(), front_pid());
+
+    let (cx, cy) = row(1);
+    let clicked = c.call(
+        "click",
+        json!({ "sessionKey": KEY, "displayId": id, "x": cx, "y": cy }),
+    );
+    report("a click selects a row", "sel=B", &clicked);
+
+    // The gap under the last row, and the gap above the first.
+    let end = (x + 60, y + TITLE_BAR + ROW * 4 - 3);
+    let moved = drag(row(0), end);
+    report(
+        "a drag moves the first row to the end",
+        "order=BCDA",
+        &moved,
+    );
+    let undone = key("cmd+z");
+    report("cmd+z undoes the move", "order=ABCD", &undone);
+    let start = (x + 60, y + TITLE_BAR + 3);
+    let moved = drag(row(3), start);
+    report(
+        "a drag moves the last row to the start",
+        "order=DABC",
+        &moved,
+    );
+
+    let dropped = drag(row(2), (box_x + 160, box_y + TITLE_BAR + 100));
+    report(
+        "a drag carries a row to the app's other window",
+        "box=B",
+        &dropped,
+    );
+
+    let copied = key("cmd+c");
+    check(
+        "cmd+c is refused, as the clipboard is the user's",
+        copied
+            .as_ref()
+            .err()
+            .is_some_and(|e| format!("{e:#}").contains("clipboard")),
+        said_reply(&copied),
+    );
+    let now = cursor();
+    check(
+        "the pointer stayed where it was",
+        (now.x - pointer.x).abs() < 1.0 && (now.y - pointer.y).abs() < 1.0,
+        format!("{pointer:?} -> {now:?}"),
+    );
+    check(
+        "the front app stayed in front",
+        front_pid() == front && front.map(i64::from) != Some(pid),
+        format!("{front:?} -> {:?}", front_pid()),
+    );
+    Ok(())
+}

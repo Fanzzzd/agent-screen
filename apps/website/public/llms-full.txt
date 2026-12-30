@@ -106,8 +106,9 @@ When a client closes its server, the session's displays wait 2 seconds for it to
 
 The app answers MCP versions 2024-11-05 through 2026-07-28, using rmcp 3.5. A 2026-07-28 client sends no `initialize`; each request names its version in `_meta`, and `server/discover` describes the server.
 
-### The 20 tools
+### The 21 tools
 
+- `operate`: open an app, run steps in it and see the window in front, in one call: the tool to start with. The display it works on ends by itself.
 - `create_display`, `end_display`: get the session's display (with a read-only local `preview_url`; `new: true` adds another, up to four), or finish with it.
 - `use_display`: attach to the user's physical screen (needs Allow agents on your screens; input goes through the Input Queue), or with `phone` to a connected phone.
 - `launch_app`, `place_window`, `list_windows`: open apps on the display, bring windows there (closed, minimized, hidden, and other-Space windows included), set frames, list windows and strays.

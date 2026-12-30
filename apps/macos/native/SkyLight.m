@@ -237,7 +237,7 @@ static void SSFocusRecord(uint8_t record[0xF8], CGWindowID windowID, uint8_t dir
     record[0x8A] = direction;
 }
 
-bool SSFocusWithoutRaiseForHost(pid_t pid, pid_t hostPid, CGWindowID windowID) {
+static bool SSPostFocusRecord(pid_t pid, pid_t hostPid, CGWindowID windowID, uint8_t direction) {
     SSResolve();
     if (pid <= 0 || hostPid <= 0 || SS.postEventRecordTo == NULL ||
         SS.getFrontProcess == NULL || SS.sameProcess == NULL) {
@@ -268,8 +268,37 @@ bool SSFocusWithoutRaiseForHost(pid_t pid, pid_t hostPid, CGWindowID windowID) {
     if (SSSameProcess(&front, &target) != 0) return false;
     if (hasHost && SSSameProcess(&front, &host) != 0) return false;
     uint8_t record[0xF8];
-    SSFocusRecord(record, windowID, 0x01);
+    SSFocusRecord(record, windowID, direction);
     return SS.postEventRecordTo(&target, record) == 0;
+}
+
+bool SSFocusWithoutRaiseForHost(pid_t pid, pid_t hostPid, CGWindowID windowID) {
+    return SSPostFocusRecord(pid, hostPid, windowID, 0x01);
+}
+
+// Mouse records located off every window, which make `windowID` key as a click would.
+static bool SSPostKeyRecords(const SSProcessSerialNumber *psn, CGWindowID windowID) {
+    uint8_t record[0xF8] = {0};
+    record[0x04] = 0xF8;
+    record[0x3A] = 0x10;
+    memcpy(&record[0x3C], &windowID, sizeof(windowID));
+    // Finite off-window coordinates: an all-0xFF fill reads as two NaNs.
+    double offWindow[2] = {-32000.0, -32000.0};
+    memcpy(&record[0x20], offWindow, sizeof(offWindow));
+    record[0x08] = 0x01;
+    bool down = SS.postEventRecordTo(psn, record) == 0;
+    record[0x08] = 0x02;
+    return SS.postEventRecordTo(psn, record) == 0 && down;
+}
+
+bool SSKeyForHost(pid_t pid, pid_t hostPid, CGWindowID windowID) {
+    SSProcessSerialNumber psn = {0, 0};
+    return SSIsFrontForHost(pid, hostPid, windowID) == 0 && SSProcessForWindow(windowID, pid, &psn) &&
+        SSPostKeyRecords(&psn, windowID);
+}
+
+bool SSUnfocusForHost(pid_t pid, pid_t hostPid, CGWindowID windowID) {
+    return SSPostFocusRecord(pid, hostPid, windowID, 0x02);
 }
 
 bool SSFocusWithoutRaise(pid_t pid, CGWindowID windowID) {
@@ -408,19 +437,7 @@ bool SSMakeKeyWindow(pid_t pid, CGWindowID windowID) {
     // The user switched apps since the caller looked: that stands.
     SSProcessSerialNumber front = {0, 0};
     if (SS.getFrontProcess(&front) != 0 || memcmp(&front, &psn, sizeof(front)) != 0) return false;
-    uint8_t record[0xF8];
-    memset(record, 0, sizeof(record));
-    record[0x04] = 0xF8;
-    record[0x3A] = 0x10;
-    memcpy(&record[0x3C], &windowID, sizeof(windowID));
-    // Finite off-window coordinates: an all-0xFF fill reads as two NaNs.
-    double offWindow[2] = {-32000.0, -32000.0};
-    memcpy(&record[0x20], offWindow, sizeof(offWindow));
-    record[0x08] = 0x01;
-    bool down = SS.postEventRecordTo(&psn, record) == 0;
-    record[0x08] = 0x02;
-    bool up = SS.postEventRecordTo(&psn, record) == 0;
-    return down && up;
+    return SSPostKeyRecords(&psn, windowID);
 }
 
 // How many Spaces hold `windowID`, -1 if SkyLight can't say. A window the

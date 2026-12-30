@@ -3,7 +3,7 @@ use super::recovery::Recovered;
 use super::{all, confirmed_on_user_display, place_if, recover_if, space_eligible_owner};
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use agent_screen_model::placement::{RaiseStep, raise_step};
+use agent_screen_model::placement::{RaiseStep, raise_step, user_window_below};
 use agent_screen_model::stranding::{Placement, Return};
 /// What Agent Screen knows of windows the user took back, and a lane per
 /// window for the OS calls that move it. A move for the agent, a frame
@@ -570,6 +570,29 @@ pub(crate) fn raise_on_display_if(
             Ok(raise_in_lane_if(target, display, &still_valid))
         })
         .unwrap_or(RaiseStep::Returned)
+}
+
+/// Put the user's focused window back above `target` before the agent's
+/// display sends `target` home, so it doesn't land on what the user works
+/// in. Raises only the front app's focused window. Blocking.
+pub(crate) fn keep_user_window_above(target: WindowTarget) {
+    let Some(pid) = crate::mac::app::frontmost_pid().filter(|&pid| pid != target.pid) else {
+        return;
+    };
+    let Some(window_id) = ax::focused_window_id(pid) else {
+        return;
+    };
+    let order: Vec<u32> = cg::on_screen_listed()
+        .iter()
+        .filter(|w| w.layer == 0)
+        .map(|w| w.window)
+        .collect();
+    if user_window_below(&order, target.window_id, window_id)
+        && let Some(element) = ax::window_element(WindowTarget { pid, window_id })
+    {
+        let still = || crate::mac::app::frontmost_pid() == Some(pid);
+        let _ = ax::perform_if(&element, "AXRaise", still);
+    }
 }
 
 fn raise_in_lane_if(

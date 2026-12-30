@@ -179,7 +179,7 @@ pub(super) async fn launch_app(
 
 /// The session's display, made now if it has none, and what `create_display`
 /// says of it.
-async fn own_display(
+pub(super) async fn own_display(
     session: &Session,
     control: &Control,
     cancel: &CancellationToken,

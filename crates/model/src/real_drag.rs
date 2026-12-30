@@ -1,15 +1,23 @@
 //! A drag with the user's real pointer (ADR 0013, "Drags between
 //! windows"). A drag may run from one window to another on the same Agent
 //! Display, as a file from Finder onto a web page does (issue #166). A
-//! system drag session follows only the real pointer, so such a drag can't
-//! run in the background; it asks for the user's pointer instead.
+//! posted drag's system session lasts a few tens of milliseconds: enough for
+//! another window of the same app, too short for another app, so such a
+//! drag asks for the user's pointer instead.
 
 use crate::model::{Rect, WindowTarget};
 #[cfg(not(test))]
 use crate::prelude::*;
 
 /// Why a drag between two windows enters the Input Queue.
-pub const BETWEEN_WINDOWS: &str = "A drag from one window to another, such as a file onto a web page, needs a system drag session, which follows only the user's pointer, so it can't run in the background.";
+pub const BETWEEN_WINDOWS: &str = "The drag was sent in the background first, and the other window didn't take it. It can run with the user's pointer.";
+
+/// The same for a drag to another app or out of a web page, which isn't
+/// tried: a posted drag's session ends before another process answers it.
+pub const BETWEEN_APPS: &str = "A drag from one app's window to another's, such as a file onto a web page, needs a system drag session that lasts, which only the user's pointer keeps open, so it can't run in the background.";
+
+/// What the agent hears of a drag inside a window whose drop was refused.
+pub const REFUSED: &str = "Nothing took the drop: what was dragged went back to where it was. Take a screenshot and check the drop point. If the point is right, the same drag with real_input uses the user's pointer once they allow it.";
 
 /// A drag the user allowed, in global points: its display, its ends, and
 /// the windows under them when the agent asked. Both are the same window
@@ -27,6 +35,12 @@ pub struct Path {
 /// user's pointer: both ends lie on windows, and not the same one.
 pub fn between_windows(start: Option<WindowTarget>, end: Option<WindowTarget>) -> bool {
     matches!((start, end), (Some(a), Some(b)) if a != b)
+}
+
+/// Whether both windows are of one process, which can take its own drag in
+/// the background.
+pub fn within_app(start: Option<WindowTarget>, end: Option<WindowTarget>) -> bool {
+    matches!((start, end), (Some(a), Some(b)) if a.pid == b.pid)
 }
 
 /// Why the drag may not send its event at `at`, or None. `under` is the

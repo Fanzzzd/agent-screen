@@ -2,7 +2,7 @@ use super::forwarder::Forwarder;
 use super::mouse::PointerSource;
 use super::stamping::WHEEL_GAP;
 use super::worker::{Press, Worker};
-use super::{Admit, Button, Clicked, PRESS_DELAY_MS, PopupClosed, Sent, flags};
+use super::{Admit, Button, Clicked, Dragged, PRESS_DELAY_MS, PopupClosed, flags};
 use crate::keychord::Modifiers;
 use crate::mac::app_turn::Busy;
 use crate::model::WindowTarget;
@@ -134,13 +134,13 @@ impl Forwarder {
         to: (f64, f64),
         m: Modifiers,
         aim: Option<Framed>,
-    ) -> Result<Sent, PopupClosed> {
+    ) -> Result<Dragged, PopupClosed> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             // A takeover since the agent asked: nothing is pressed. The
             // caller reads `agent_stopped`.
             if stopped.is_set() {
-                return Ok(Sent::Nowhere);
+                return Ok(Dragged::Nowhere);
             }
             w.aim = aim;
             w.closed = false;
@@ -150,7 +150,10 @@ impl Forwarder {
                 return Err(PopupClosed);
             }
             if pressed.is_none() {
-                return Ok(Sent::Nowhere);
+                return Ok(Dragged::Nowhere);
+            }
+            if let Some(g) = &mut w.posted {
+                g.drop = Some(to);
             }
             thread::sleep(Duration::from_millis(100));
             for step in 1..=DRAG_STEPS {
@@ -163,16 +166,23 @@ impl Forwarder {
                 // though still inside a large one.
                 if stopped.is_set() {
                     w.mouse_up(at, Button::Left, 1, flags(m));
-                    return Ok(Sent::Stopped(at));
+                    return Ok(Dragged::Stopped(at));
                 }
-                thread::sleep(Duration::from_millis(16));
+                let pause = Duration::from_millis(16);
+                let held = (Button::Left, flags(m));
+                if w.pause_in_drag(pause, to, held, &|| !stopped.is_set()) {
+                    break;
+                }
             }
-            thread::sleep(Duration::from_millis(100));
+            let carried = w.posted.as_ref().and_then(|g| g.carried);
+            if carried.is_none() {
+                thread::sleep(Duration::from_millis(100));
+            }
             w.mouse_up(to, Button::Left, 1, flags(m));
-            Ok(Sent::All)
+            Ok(carried.map_or(Dragged::All, Dragged::Carried))
         })
         .await
-        .unwrap_or(Ok(Sent::Nowhere))
+        .unwrap_or(Ok(Dragged::Nowhere))
     }
 
     /// A queued click and an accessibility press both bypass `mouse_down`.

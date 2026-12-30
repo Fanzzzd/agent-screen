@@ -13,10 +13,11 @@ use super::reopen::{
 use crate::control::off;
 use crate::core::Core;
 use crate::loan::GestureMark;
-use crate::mac::{app, ax, windows};
+use crate::mac::{app, ax, cg, windows};
 use crate::model::{DisplayId, Origin, WindowTarget};
 use agent_screen_model::held;
 use agent_screen_model::new_window::Follow;
+use agent_screen_model::placement::{STAYED, Watch};
 use gpui::{AsyncApp, Entity};
 use objc2::MainThreadMarker;
 use std::time::Duration;
@@ -524,14 +525,13 @@ pub(in crate::control::agent) async fn hold_for_lifetime_with(
     still_stands: impl Fn(&Core) -> Result<(), String>,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
+    let mut watch = watch_placed(cx).await;
     let mut outcome = Ok(());
     let mut moves = 1;
     let mut checks = 0;
     let mut stayed = 0;
-    while outcome.is_ok() && !(checks >= 6 && stayed >= 2) {
-        cx.background_executor()
-            .timer(Duration::from_millis(250))
-            .await;
+    while outcome.is_ok() && !(checks >= watch.looks && stayed >= STAYED) {
+        cx.background_executor().timer(watch.every).await;
         let still_live = core.read_with(cx, |c, _| {
             initial.is_some_and(|(_, lt)| {
                 c.displays.is_same_live_display(id, lt)
@@ -569,6 +569,7 @@ pub(in crate::control::agent) async fn hold_for_lifetime_with(
         );
         moves += 1;
         stayed = 0;
+        watch = Watch::LONG;
         outcome = place_once_for_lifetime(
             core,
             target,
@@ -598,24 +599,33 @@ pub(in crate::control::agent) async fn hold_for_lifetime_with(
     outcome
 }
 
-/// Move a window onto display `id` and keep it there. AeroSpace can lay
-/// the window out again in the user's workspace right after a display
-/// appears (`windows::kept_on`), and an app can put it back on its own
-/// screen: watch it for 1.5 s and move it back each time. Done once it has
-/// stayed 0.5 s since the last move (#47).
+/// How long to watch a window about to be placed: AeroSpace can lay it out
+/// again in the user's workspace right after a display appears
+/// (`windows::kept_on`), and an app can put it back on its own screen (#47).
+async fn watch_placed(cx: &AsyncApp) -> Watch {
+    off(cx, || {
+        let manager = crate::mac::aerospace::AeroSpace::current().is_some()
+            || crate::mac::omniwm::available();
+        let changed = cg::displays_changed_within(Duration::from_millis(1500));
+        agent_screen_model::placement::watch_placed(manager, changed)
+    })
+    .await
+}
+
+/// Move a window onto display `id`, and move it back each time it leaves
+/// while `watch_placed` watches it.
 pub(crate) async fn place_and_hold(
     target: WindowTarget,
     id: DisplayId,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
+    let mut watch = watch_placed(cx).await;
     let mut outcome = place(target, id, cx).await;
     let mut moves = 1;
     let mut checks = 0;
     let mut stayed = 0;
-    while outcome.is_ok() && !(checks >= 6 && stayed >= 2) {
-        cx.background_executor()
-            .timer(Duration::from_millis(250))
-            .await;
+    while outcome.is_ok() && !(checks >= watch.looks && stayed >= STAYED) {
+        cx.background_executor().timer(watch.every).await;
         checks += 1;
         if held(target, id, cx).await {
             stayed += 1;
@@ -630,6 +640,7 @@ pub(crate) async fn place_and_hold(
         );
         moves += 1;
         stayed = 0;
+        watch = Watch::LONG;
         outcome = place(target, id, cx).await;
     }
     outcome

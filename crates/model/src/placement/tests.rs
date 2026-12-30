@@ -5,6 +5,14 @@ fn no_window(id: i64, sighting: &WindowSighting) -> String {
 }
 
 #[test]
+fn the_users_window_goes_above_one_sent_home_over_it() {
+    assert!(user_window_below(&[2, 1], 2, 1));
+    assert!(!user_window_below(&[1, 2], 2, 1));
+    assert!(!user_window_below(&[2], 2, 1));
+    assert!(!user_window_below(&[1], 2, 1));
+}
+
+#[test]
 fn the_system_window_note_names_the_window_and_request_help() {
     let note = system_window_note(5, "Problem Reporter");
     assert!(note.contains("request_help") && note.contains("Window 5"));
@@ -465,4 +473,17 @@ fn held_window_filtering_skips_orphan_hosted_panel_on_review_display() {
             assert!(!win_msg.contains("WeChat"), "{win_msg}");
         }
     }
+}
+
+#[test]
+fn only_a_window_manager_after_a_display_change_makes_a_placement_wait_long() {
+    let total = |manager, changed| {
+        let watch = watch_placed(manager, changed);
+        assert!(watch.looks >= STAYED);
+        watch.every * watch.looks
+    };
+    assert_eq!(total(true, true).as_millis(), 1500);
+    assert_eq!(total(true, false).as_millis(), 500);
+    assert_eq!(total(false, true).as_millis(), 100);
+    assert_eq!(total(false, false).as_millis(), 100);
 }

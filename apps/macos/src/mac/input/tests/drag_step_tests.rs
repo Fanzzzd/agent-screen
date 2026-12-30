@@ -22,6 +22,10 @@ fn dragging(pid: i32, moved: bool) -> Worker {
         press: Press::AgentHeld,
         at: PREVIOUS,
         moved,
+        drop: None,
+        carried: None,
+        written: None,
+        keys: None,
     });
     worker
 }

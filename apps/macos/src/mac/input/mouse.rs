@@ -1,3 +1,5 @@
+use super::drag_keys::KeptKeys;
+use super::drag_session;
 use super::focus::{Stops, display_of};
 use super::forwarder::AgentStop;
 use super::hand_back::TakenBy;
@@ -13,7 +15,6 @@ use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{bound_click_reaches, press_still_bound};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey};
-use std::thread;
 use std::time::Duration;
 
 #[derive(Clone, Copy)]
@@ -216,6 +217,10 @@ impl Worker {
             press: Press::SingleCall,
             at,
             moved: false,
+            drop: None,
+            carried: None,
+            written: None,
+            keys: None,
         });
         true
     }
@@ -338,35 +343,25 @@ impl Worker {
             return false;
         };
         let Some(g) = &self.posted else { return false };
+        if g.carried.is_some() {
+            return true;
+        }
         let first = !g.moved;
         let (target, group) = (g.target, g.group);
         if !crate::mac::app_turn::take_while(target.pid, What::Pointer, &allowed) {
             return false;
         }
-        let mut post = |at| {
-            if !allowed() {
-                return false;
-            }
-            let Some(event) =
-                self.mouse_event(button.dragged(), at, target, button, 1, group, flags)
-            else {
-                return false;
-            };
-            if !post_now_if(&event, target.pid, false, &allowed) {
-                return false;
-            }
-            if let Some(g) = &mut self.posted {
-                g.at = at;
-                g.moved = true;
-            }
-            true
-        };
         let mut sent = false;
         // AppKit starts a resize, or a drag in an app, once the pointer
         // has gone 3 to 5 points from the press, and loses a move that jumps
         // past that at once. A hand's first moves are a point or so each: so
         // are these, up to 8 points, before the agent's move.
         if first {
+            let keys = KeptKeys::during_drag_of(target.pid);
+            if let Some(g) = &mut self.posted {
+                g.keys = keys;
+                g.written = Some(drag_session::written());
+            }
             let (dx, dy) = (to.0 - from.0, to.1 - from.1);
             let length = dx.hypot(dy);
             #[expect(
@@ -377,16 +372,48 @@ impl Worker {
             for k in 1..eased_steps {
                 let t = f64::from(k) / length;
                 let step = (from.0 + dx * t, from.1 + dy * t);
-                if !post(step) {
+                if !self.post_drag(step, (target, group), button, flags, &allowed) {
                     return sent;
                 }
                 sent = true;
-                thread::sleep(Duration::from_millis(16));
+                let pause = Duration::from_millis(16);
+                if self.pause_in_drag(pause, to, (button, flags), &allowed) {
+                    return true;
+                }
             }
             // The resize takes a moment to start: a move sent sooner is lost.
-            thread::sleep(Duration::from_millis(100));
+            let pause = Duration::from_millis(100);
+            if self.pause_in_drag(pause, to, (button, flags), &allowed) {
+                return true;
+            }
         }
-        post(to) || sent
+        self.post_drag(to, (target, group), button, flags, &allowed) || sent
+    }
+
+    /// One move of the held button, and where the gesture then is.
+    pub(super) fn post_drag(
+        &mut self,
+        at: (f64, f64),
+        (target, group): (WindowTarget, i64),
+        button: Button,
+        flags: CGEventFlags,
+        allowed: &dyn Fn() -> bool,
+    ) -> bool {
+        if !allowed() {
+            return false;
+        }
+        let Some(event) = self.mouse_event(button.dragged(), at, target, button, 1, group, flags)
+        else {
+            return false;
+        };
+        if !post_now_if(&event, target.pid, false, allowed) {
+            return false;
+        }
+        if let Some(g) = &mut self.posted {
+            g.at = at;
+            g.moved = true;
+        }
+        true
     }
 
     pub(super) fn mouse_up(

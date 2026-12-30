@@ -103,6 +103,12 @@ pub fn menu_choice_app() -> Result<PathBuf> {
     swift_app("menuchoice", "MenuChoice")
 }
 
+/// tools/notelist.swift as an app: a table with rows to reorder, and a
+/// second window that takes a dropped row.
+pub fn note_list_app() -> Result<PathBuf> {
+    swift_app("notelist", "NoteList")
+}
+
 /// Chat rows that read the real pointer at mouse up.
 pub fn chat_list_app() -> Result<PathBuf> {
     swift_app("chatlist", "ChatList")

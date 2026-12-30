@@ -406,7 +406,7 @@ impl MenuAsk<'_> {
         // Typing after focusing a field, or pressing in a window, goes
         // to that window, as it would after a click there.
         if matches!(action, "focus" | "set_value" | "press") && !gate.taken() {
-            forwarder.focus(target).await;
+            forwarder.aim(target).await;
         }
         drop(menu_turn);
         if forwarder.agent_stopped() {

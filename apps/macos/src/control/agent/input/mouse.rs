@@ -18,7 +18,7 @@ use crate::control::server::{ControlError, Reply};
 use crate::control::{off, shared_app};
 use crate::core::Core;
 use crate::mac::devtools::Route;
-use crate::mac::input::{Button, PrepareError, Sent};
+use crate::mac::input::{Button, Carried, Dragged, PrepareError};
 use crate::mac::{ax, cg, devtools, windows};
 use crate::numbers;
 use gpui::{AsyncApp, Entity};
@@ -205,17 +205,21 @@ impl DragCall<'_> {
                 json!({ "movedWindow": true, "route": "placement" }),
             )));
         }
-        // A drag from one window to another needs a system drag
-        // session, which follows only the real pointer: posted, it
-        // only selects what it grabbed (#166, ADR 0013, "Drags
-        // between windows").
         let ends = off(cx, move || {
             let at = |p| crate::mac::input::window_at(p).map(|(w, _)| w);
             (at(from), at(to))
         })
         .await;
         if agent_screen_model::real_drag::between_windows(ends.0, ends.1) {
-            let why = agent_screen_model::real_drag::BETWEEN_WINDOWS;
+            let why = if !agent_screen_model::real_drag::within_app(ends.0, ends.1)
+                || !matches!(web_route(from, cx).await, Route::Posted)
+            {
+                agent_screen_model::real_drag::BETWEEN_APPS
+            } else if self.sent(aim, cx).await? == Dragged::Carried(Carried::Taken) {
+                return Ok(Some(finished(id, Ok(json!({ "route": "posted" })))));
+            } else {
+                agent_screen_model::real_drag::BETWEEN_WINDOWS
+            };
             return Ok(Some(self.queue(why, aim, cx).await));
         }
         // A web page takes a drag through the app's DevTools pipe, or
@@ -269,6 +273,16 @@ impl DragCall<'_> {
     }
 
     async fn post(&self, aim: Option<Aimed>, cx: &mut AsyncApp) -> Acted {
+        let mut answer = json!({ "route": "posted" });
+        if self.sent(aim, cx).await? == Dragged::Carried(Carried::Refused) {
+            answer["note"] = json!(agent_screen_model::real_drag::REFUSED);
+        }
+        Ok(finished(self.id, Ok(answer)))
+    }
+
+    /// Send the drag in the background: how it ended, when it reached a
+    /// window and nothing stopped it.
+    async fn sent(&self, aim: Option<Aimed>, cx: &mut AsyncApp) -> Result<Dragged, ControlError> {
         let (core, id, p, from, to, modifiers) = (
             self.core,
             self.id,
@@ -286,28 +300,28 @@ impl DragCall<'_> {
         else {
             return Err(popup_closed(id, p));
         };
-        if dragged != Sent::Nowhere {
+        if dragged != Dragged::Nowhere {
             note_sent(core, id, &Ok(()), Some(numbers::Sent::Navigate), None, cx);
         }
-        if dragged == Sent::Nowhere && forwarder.agent_stopped() {
+        if dragged == Dragged::Nowhere && forwarder.agent_stopped() {
             return Err(stopped_input(id, "the drag", false));
         }
         let released = match dragged {
-            Sent::Stopped(at) => at,
+            Dragged::Stopped(at) => at,
             _ => to,
         };
         show_pointer(core, id, released, false, cx);
-        if matches!(dragged, Sent::Stopped(_)) {
+        if matches!(dragged, Dragged::Stopped(_)) {
             return Err(ControlError::takeover(format!(
                 "the user took over display {id} during the drag, which let go short of its target; near the start, the release may have acted on what it grabbed. Call wait_for_control to wait until they hand it back."
             )));
         }
-        if dragged == Sent::Nowhere
+        if dragged == Dragged::Nowhere
             && let Some(busy) = app_busy(core, &forwarder, cx).await
         {
             return Err(busy);
         }
-        if dragged == Sent::Nowhere {
+        if dragged == Dragged::Nowhere {
             let (fx, fy) = super::super::wire::drag_origin_hint(p);
             return Err(ControlError::not_found(format!(
                 "nothing at ({}, {}) to drag",
@@ -315,7 +329,7 @@ impl DragCall<'_> {
                 crate::num::round_i64(fy)
             )));
         }
-        Ok(finished(id, Ok(json!({ "route": "posted" }))))
+        Ok(dragged)
     }
 }
 

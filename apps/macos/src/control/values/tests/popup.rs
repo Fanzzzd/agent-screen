@@ -85,16 +85,17 @@ fn a_popup_title_must_match_exactly() {
 }
 
 #[test]
-fn a_native_title_with_a_space_is_refused_before_any_key() {
+fn a_native_title_with_a_space_is_typed_up_to_it() {
     let mut fake = popup("Dragon fruit");
+    run(&mut fake, "Dragon fruit").unwrap();
+    assert_eq!(fake.keys.as_deref(), Some("Dragon"));
+    let mut fake = popup("Dragon roll");
     let error = run(&mut fake, "Dragon fruit").unwrap_err();
     assert!(
-        error.message.contains("never types one"),
+        error.message.contains("shows \"Dragon roll\""),
         "{}",
         error.message
     );
-    assert!(error.message.contains("Nothing was sent"));
-    assert!(!fake.trace.contains(&"type"));
 }
 
 #[test]

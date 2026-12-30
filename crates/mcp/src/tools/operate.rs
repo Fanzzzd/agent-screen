@@ -1,0 +1,466 @@
+//! `operate`: opens an app, runs steps in it and shows the window in front,
+//! in one call. Where the work happens and when the display ends are the
+//! server's to keep, so the model spends its turns on the task alone.
+
+use super::args::decode;
+use super::elements::{ReadResult, put_first, send, window_state};
+use super::feedback::Feedback;
+use super::schema::computer::{ComputerActionParam, ComputerParams, NextAction};
+use super::schema::elements::{ActOnElementParams, ElementActionParam};
+use super::schema::operate::{Do, OperateParams, Place, Step};
+use super::schema::parameters::{Coordinate, DisplayIdParam, WindowIdParam, tree_scope};
+use super::{Output, computer, displays, windows};
+use crate::control::{Control, ControlError, Object, Operating};
+use crate::protocol::{ControlMethod, DisplayOnlyRequest};
+use crate::session::Session;
+use serde_json::{Value, json};
+use std::time::Duration;
+use tokio_util::sync::CancellationToken;
+
+pub(super) async fn operate(
+    p: OperateParams,
+    session: &Session,
+    control: &Control,
+    cancel: &CancellationToken,
+) -> Result<Output, ControlError> {
+    let mut done = run(p, session, control, cancel).await;
+    if let Err(error) = &mut done
+        && error.code == "ended"
+    {
+        control.operates_nowhere(&session.key);
+        error.message += ". operate makes one itself when you give app";
+    }
+    done
+}
+
+async fn run(
+    p: OperateParams,
+    session: &Session,
+    control: &Control,
+    cancel: &CancellationToken,
+) -> Result<Output, ControlError> {
+    let steps = p.steps.unwrap_or_default();
+    let mut at = match (p.app, p.window, control.operating(&session.key)) {
+        (Some(app), ..) => open(app, p.open, p.user_instruction, session, control, cancel).await?,
+        (None, Some(window), Some(at)) => Operating { window, ..at },
+        (None, None, Some(at)) => at,
+        (None, _, None) => {
+            return Err(ControlError::invalid(
+                "give app: this session has no window open yet",
+            ));
+        }
+    };
+    let run = Run {
+        display: at.display,
+        control,
+        cancel,
+    };
+    let mut told = Vec::new();
+    let mut menu = None;
+    let total = steps.len();
+    for (i, step) in steps.into_iter().enumerate() {
+        let n = i + 1;
+        let what = step.r#do;
+        let name = what.as_ref();
+        let edits = what == Do::Set && step.element.is_some();
+        let reply = match run.step(at.window, step).await {
+            Ok(reply) => reply,
+            Err(error) if error.queue.is_some() || over(&error) => {
+                return Err(ran_before(error, i));
+            }
+            Err(error) => {
+                told.push(format!(
+                    "{}Step {n} ({name}) failed: {}",
+                    ran(i),
+                    error.message
+                ));
+                break;
+            }
+        };
+        if let Some(note) = reply.get("note").and_then(Value::as_str) {
+            told.push(format!("Step {n} ({name}): {note}"));
+        }
+        if opened_menu(&reply) {
+            menu = Some(reply);
+            if n < total {
+                told.push(format!("{}Stopped there: a menu opened.", ran(n)));
+            }
+            break;
+        }
+        if !edits || n == total {
+            run.settle().await?;
+        }
+        if n < total && run.front().await? != at.front {
+            told.push(format!("{}Stopped there: another window came up.", ran(n)));
+            break;
+        }
+    }
+    let mut output = if let Some(reply) = menu {
+        let request = on_element(at, 0, ElementActionParam::Press, None);
+        let shown = Feedback::Element {
+            request: &request,
+            reply,
+        };
+        let (mut output, pending) = shown.read(control, at.display, cancel).await?;
+        if let Some(pending) = pending {
+            pending.finish(control, &mut output);
+        }
+        output
+    } else {
+        let front = run.front().await?;
+        let here = run.windows().await?;
+        if front != at.front || !here.contains(&at.window) {
+            at.window = front.unwrap_or(at.window);
+            at.front = front;
+        }
+        show(at, session, control, cancel).await?
+    };
+    control.operates(&session.key, at);
+    if let Output::Content(content) = &mut output
+        && !told.is_empty()
+    {
+        put_first(content, &mut None, told.join("\n"));
+    }
+    let keep = super::schema::apps::DispositionParam::Keep;
+    displays::finish(at.display, keep, &mut output, control, cancel).await;
+    Ok(output)
+}
+
+fn ran(steps: usize) -> String {
+    match steps {
+        0 => String::new(),
+        1 => "Step 1 ran; don't repeat it. ".to_string(),
+        n => format!("Steps 1 to {n} ran; don't repeat them. "),
+    }
+}
+
+fn ran_before(mut error: ControlError, steps: usize) -> ControlError {
+    error.message = ran(steps) + &error.message;
+    error
+}
+
+/// Whether the display or the user's control of it leaves nothing to show.
+fn over(error: &ControlError) -> bool {
+    matches!(
+        error.code.as_str(),
+        "ended" | "takeover" | "unavailable" | "cancelled"
+    )
+}
+
+fn opened_menu(reply: &Object) -> bool {
+    reply.get("menu").is_some_and(Value::is_string)
+        || reply.get("menuOpened") == Some(&Value::Bool(true))
+        || reply.get("popup").is_some_and(|v| v["windowId"].is_u64())
+}
+
+/// Puts `app` on this session's display: the user's open window when they
+/// asked for work in it, else a window of its own.
+async fn open(
+    app: String,
+    open: Option<String>,
+    user_instruction: Option<String>,
+    session: &Session,
+    control: &Control,
+    cancel: &CancellationToken,
+) -> Result<Operating, ControlError> {
+    let (display, _) = windows::own_display(session, control, cancel).await?;
+    let args = |value: Value| -> Object { value.as_object().cloned().unwrap_or_default() };
+    let window = if user_instruction.is_some() && open.is_none() {
+        let args = args(
+            json!({ "display_id": display, "app": app, "user_instruction": user_instruction }),
+        );
+        let placed = windows::place_window(decode(&args)?, None, session, control, cancel);
+        match placed.await?.0 {
+            Output::Object(out) | Output::ObjectWithImage(out, _) => out["windowId"].as_i64(),
+            Output::Content(_) => None,
+        }
+    } else {
+        let args = args(json!({ "display_id": display, "app": app, "open": open }));
+        match windows::launch_app(decode(&args)?, session, control, cancel).await? {
+            Output::Object(out) | Output::ObjectWithImage(out, _) => {
+                out["window"]["windowId"].as_i64()
+            }
+            Output::Content(_) => None,
+        }
+    };
+    let front = front_of(control, display, cancel).await?;
+    let window = window.or(front).ok_or_else(|| {
+        ControlError::new(
+            "not_found",
+            format!("{app} opened no window yet; call operate again without app"),
+        )
+    })?;
+    Ok(Operating {
+        display,
+        window,
+        front,
+    })
+}
+
+async fn listed(
+    control: &Control,
+    display_id: i64,
+    cancel: &CancellationToken,
+) -> Result<Vec<i64>, ControlError> {
+    let request = DisplayOnlyRequest { display_id };
+    let reply = control
+        .call_cancellable(ControlMethod::ListWindows, &request, cancel)
+        .await?;
+    let windows = reply.get("windows").and_then(Value::as_array);
+    Ok(windows
+        .into_iter()
+        .flatten()
+        .filter_map(|w| w["windowId"].as_i64())
+        .collect())
+}
+
+async fn front_of(
+    control: &Control,
+    display: i64,
+    cancel: &CancellationToken,
+) -> Result<Option<i64>, ControlError> {
+    Ok(listed(control, display, cancel).await?.first().copied())
+}
+
+/// How often to read a window seen for the first time while a page in it is
+/// still filling in, and how long apart.
+const FILLING_LOOKS: u32 = 5;
+const FILLING_WAIT: Duration = Duration::from_millis(100);
+
+async fn show(
+    at: Operating,
+    session: &Session,
+    control: &Control,
+    cancel: &CancellationToken,
+) -> Result<Output, ControlError> {
+    let key = (at.display, at.window, tree_scope(None, None));
+    let first = control.last_tree(at.display, at.window, key.2).is_none();
+    let mut looks = if first { FILLING_LOOKS } else { 1 };
+    let (content, pending) = loop {
+        looks -= 1;
+        let read = ReadResult::Operate(session);
+        let (content, pending) = window_state(control, key, true, read, cancel).await?;
+        let filling = pending
+            .as_ref()
+            .is_some_and(|p| is_filling_in(&p.seen.snapshot.tree));
+        if looks == 0 || !filling {
+            break (content, pending);
+        }
+        tokio::time::sleep(FILLING_WAIT).await;
+    };
+    let mut output = Output::Content(content);
+    if let Some(pending) = pending {
+        pending.finish(control, &mut output);
+    }
+    Ok(output)
+}
+
+fn on_element(
+    at: Operating,
+    element: i64,
+    action: ElementActionParam,
+    value: Option<String>,
+) -> ActOnElementParams {
+    ActOnElementParams {
+        display_id: DisplayIdParam(at.display),
+        window_id: WindowIdParam(at.window),
+        element,
+        action,
+        value,
+        real_input: None,
+        result: None,
+        image: None,
+        root: None,
+        max_depth: None,
+        expect_seconds: None,
+        turn: None,
+        purpose: None,
+        in_seconds: None,
+        at_step_end: None,
+    }
+}
+
+struct Run<'a> {
+    display: i64,
+    control: &'a Control,
+    cancel: &'a CancellationToken,
+}
+
+impl Run<'_> {
+    async fn windows(&self) -> Result<Vec<i64>, ControlError> {
+        listed(self.control, self.display, self.cancel).await
+    }
+
+    async fn front(&self) -> Result<Option<i64>, ControlError> {
+        front_of(self.control, self.display, self.cancel).await
+    }
+
+    async fn settle(&self) -> Result<(), ControlError> {
+        let request = DisplayOnlyRequest {
+            display_id: self.display,
+        };
+        self.control
+            .call_cancellable(ControlMethod::Settle, &request, self.cancel)
+            .await
+            .map(|_| ())
+    }
+
+    async fn step(&self, window: i64, step: Step) -> Result<Object, ControlError> {
+        use ComputerActionParam as A;
+        use ElementActionParam as E;
+        let action = match (step.r#do, step.element) {
+            (Do::Click, Some(_)) => Some(E::Press),
+            (Do::DoubleClick, Some(_)) => Some(E::DoubleClick),
+            (Do::RightClick, Some(_)) => Some(E::RightClick),
+            (Do::Set, Some(_)) => Some(E::SetValue),
+            (Do::Type, Some(_)) => Some(E::InsertText),
+            (Do::Set, None) => return Err(ControlError::invalid("set needs element")),
+            _ => None,
+        };
+        if let (Some(action), Some(element)) = (action, step.element) {
+            let at = Operating {
+                display: self.display,
+                window,
+                front: None,
+            };
+            let mut request = on_element(at, element, action, step.text);
+            return send(&mut request, None, self.control, self.cancel).await;
+        }
+        let from = self.point(window, step.element, Place::On, step.at)?;
+        let mut input = NextAction {
+            action: match step.r#do {
+                Do::Click => A::LeftClick,
+                Do::DoubleClick => A::DoubleClick,
+                Do::RightClick => A::RightClick,
+                Do::Type | Do::Set => A::Type,
+                Do::Key => A::Key,
+                Do::Scroll => A::Scroll,
+                Do::Drag => A::LeftClickDrag,
+                Do::Wait => A::Wait,
+            },
+            coordinate: from,
+            start_coordinate: None,
+            text: step.text,
+            scroll_direction: step.direction,
+            scroll_amount: None,
+            duration: None,
+        };
+        match step.r#do {
+            Do::Drag => {
+                input.start_coordinate = from;
+                input.coordinate = self.point(
+                    window,
+                    step.to_element,
+                    step.place.unwrap_or_default(),
+                    step.to,
+                )?;
+            }
+            Do::Scroll => input.scroll_amount = step.amount,
+            Do::Wait => input.duration = step.seconds.or(Some(1.0)),
+            _ => {}
+        }
+        let input: ComputerParams = input.on(DisplayIdParam(self.display));
+        computer::perform(input, self.control, self.cancel).await
+    }
+
+    /// Where in an element, as the latest view wrote it, or the point given.
+    fn point(
+        &self,
+        window: i64,
+        element: Option<i64>,
+        place: Place,
+        at: Option<Coordinate>,
+    ) -> Result<Option<Coordinate>, ControlError> {
+        let Some(element) = element else {
+            return Ok(at);
+        };
+        self.control
+            .last_tree(self.display, window, tree_scope(None, None))
+            .and_then(|view| frame(&view.tree, element))
+            .map(|frame| Some(Coordinate(spot(frame, place))))
+            .ok_or_else(|| {
+                ControlError::invalid(format!(
+                    "the latest view gives element {element} no place; use at"
+                ))
+            })
+    }
+}
+
+/// An element's center and size.
+type Frame = [f64; 4];
+
+/// Where a tree says element `number` is: what follows "at" on its row.
+fn frame(tree: &str, number: i64) -> Option<Frame> {
+    let tag = format!("[{number}] ");
+    let row = tree
+        .lines()
+        .map(str::trim_start)
+        .find(|row| row.starts_with(&tag))?;
+    row_frame(row)
+}
+
+fn row_frame(row: &str) -> Option<Frame> {
+    let (point, size) = row.rsplit_once(" at (")?.1.split_once(')')?;
+    let (x, y) = point.split_once(',')?;
+    let (width, height) = size.trim_start().split_once('×')?;
+    let height = height.split_whitespace().next()?;
+    let number = |text: &str| text.trim().parse::<f64>().ok();
+    Some([number(x)?, number(y)?, number(width)?, number(height)?])
+}
+
+/// The point to aim at: a list takes a drop near a row's edge as one
+/// between two rows.
+fn spot([x, y, _, height]: Frame, place: Place) -> [f64; 2] {
+    let edge = (height / 2.0 - 1.0).max(0.0);
+    match place {
+        Place::On => [x, y],
+        Place::Before => [x, y - edge],
+        Place::After => [x, y + edge],
+    }
+}
+
+/// Whether a large part of the window is a group with nothing in it, as a
+/// `WebKit` page is until its process answers the first read.
+fn is_filling_in(tree: &str) -> bool {
+    let depth = |row: &str| row.len() - row.trim_start().len();
+    let rows: Vec<&str> = tree.lines().collect();
+    let area = |row: &str| row_frame(row).map_or(0.0, |[_, _, width, height]| width * height);
+    let whole = rows.first().map_or(0.0, |row| area(row));
+    rows.iter().enumerate().any(|(i, row)| {
+        let kind = row.split_once("] ").map_or("", |(_, rest)| rest);
+        kind.starts_with("group")
+            && area(row) * 4.0 >= whole
+            && rows.get(i + 1).is_none_or(|next| depth(next) <= depth(row))
+    })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    const TREE: &str = "[0] window \"at (1,2)\" at (640,400) 760×560\n  [1] button \"Go\" at (935,192) 112×34\n  [12] row\n  [13] group \"Page\" at (640,392) 740×460";
+
+    #[test]
+    fn an_element_is_where_its_row_says() {
+        assert_eq!(frame(TREE, 0), Some([640.0, 400.0, 760.0, 560.0]));
+        assert_eq!(frame(TREE, 1), Some([935.0, 192.0, 112.0, 34.0]));
+        assert_eq!(frame(TREE, 12), None);
+        assert_eq!(frame(TREE, 2), None);
+    }
+
+    #[test]
+    fn a_drop_before_or_after_a_row_lands_just_inside_its_edge() {
+        let row = [100.0, 200.0, 80.0, 24.0];
+        assert_eq!(spot(row, Place::On), [100.0, 200.0]);
+        assert_eq!(spot(row, Place::Before), [100.0, 189.0]);
+        assert_eq!(spot(row, Place::After), [100.0, 211.0]);
+    }
+
+    #[test]
+    fn a_large_empty_group_is_still_filling_in() {
+        assert!(is_filling_in(TREE));
+        let filled = format!("{TREE}\n    [14] webarea \"Page\" at (640,392) 740×460");
+        assert!(!is_filling_in(&filled));
+        assert!(!is_filling_in(&TREE.replace("740×460", "74×46")));
+    }
+}

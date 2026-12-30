@@ -51,11 +51,11 @@ pub(crate) use placement::{
     restore_frame, return_size, set_element_frame_if, set_frame, set_frame_asked_if,
     set_frame_holding_gate, set_frame_into_if, set_frame_repark_if, set_window_position,
 };
-pub(crate) use text::activation_focus;
 pub(crate) use text::{
     MAIN_THREAD_LOOKUPS, editing, focused_text, is_focused_element, select_all, selected_range,
     set_selected_range_if, text_focus,
 };
+pub(crate) use text::{activation_focus, focus_webkit_field};
 pub(crate) use tree::{
     Page, Snapshot, SnapshotError, in_web_area, page, page_digest, snapshot, web_actions, web_area,
     web_area_at, web_url,

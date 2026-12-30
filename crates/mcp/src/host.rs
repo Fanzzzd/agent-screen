@@ -28,13 +28,11 @@ use tracing::Instrument as _;
 const INSTRUCTIONS: &[&str] = &[
     "Agent Screen gives this session its own virtual display for operating GUI apps in the background.",
     "Use it whenever a task needs a screen: to open, operate or test a Mac app or a web page, click, type into or check something on screen, take a screenshot of an app, or log in to a site.",
-    "Use launch_app where you would use open -a, and these tools where you would use AppleScript, System Events or screencapture, which act on the user's screen. Use open -a only to show the user something on their own screen when they ask for it.",
-    "When a task needs an app, call launch_app without display_id: it makes your display, opens the app there and returns a screenshot. Call create_display first only for another size or to place_window.",
+    "Use operate for it, where you would use open -a, AppleScript, System Events or screencapture: one call opens the app, runs the steps you know and returns the window in front, its elements and a picture. Go on with operate until the view shows the result, then answer: nothing needs closing or handing back. Use open -a only to show the user something on their own screen when they ask for it.",
+    "The other tools are for what operate doesn't do: several displays or windows at once, another display size, phones, recordings, zoom, long waits (wait_for_change), real input and the user's own screen. They work on the same display.",
     "Only when a task must happen on the user's own screen (such as a macOS permission dialog or a window that cannot move), call use_display to attach to a physical screen; it requires the user's opt-in and sends real input through the Input Queue.",
     "For a connected phone, call use_display with phone. Use computer to operate it directly. On a USB iPhone, tap app icons using screenshot coordinates. If a dialog appears or the picture stalls, take a fresh screenshot and check the result before retrying.",
-    "Use computer directly with screenshot pixels. No tree is required. Where controls are available, get_window_state and act_on_element also work.",
-    "Use wait_for_change for tree updates. For visual changes, check the returned picture or take a fresh screenshot.",
-    "On your own Mac display, not a phone or the user's screen, pass finish (keep or close) on the computer action you expect to be your last: the display then ends by itself after a minute, with no further call. Only when the windows differ, leave finish out: mark each with set_disposition, then call end_display.",
+    "When you worked on a display with other tools instead of operate, pass finish (keep or close) on the computer action you expect to be your last: the display then ends by itself after a minute, with no further call. Only when the windows differ, leave finish out: mark each with set_disposition, then call end_display.",
     "Sessions take turns at a window with no card: a reply carries turns only for a window another agent session wants, has, or just took or returned, and you say what you need of a window with turn (use, free or done) on a call that names it.",
     "If an action returns input_pending, use input_queue to inspect, wait or withdraw. Queue approval is not completion. Complete drags may use the user's pointer after they allow it; only completed means the drag ran. An action that waits for the user to leave their app's window runs only while a call of yours waits for it: once none does, as after input_pending, repeat it or call input_queue wait. Meanwhile keep reading, or work elsewhere; another action on that display replaces it.",
     "If the user takes over, tools fail with a takeover error: call wait_for_control, or request_control",
@@ -379,13 +377,13 @@ mod tests {
     fn the_upfront_marker_reaches_the_wire() {
         let list: ListToolsResult = from_json(json!({ "tools": tools::definitions() }));
         let wire = serde_json::to_value(&list).unwrap();
-        let create = wire["tools"]
+        let operate = wire["tools"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|tool| tool["name"] == "create_display")
+            .find(|tool| tool["name"] == "operate")
             .unwrap();
-        assert_eq!(create["_meta"]["anthropic/alwaysLoad"], true);
+        assert_eq!(operate["_meta"]["anthropic/alwaysLoad"], true);
     }
 
     #[test]

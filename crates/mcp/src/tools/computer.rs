@@ -52,6 +52,20 @@ pub(super) async fn computer(
     run_in_order(&steps, image).await
 }
 
+/// Runs one action and returns the app's reply to it, with no picture.
+pub(super) async fn perform(
+    p: ComputerParams,
+    control: &Control,
+    cancel: &CancellationToken,
+) -> Result<Object, ControlError> {
+    let request = Request::parse(p, None, control, cancel)?;
+    request.check()?;
+    if request.p.action == ComputerActionParam::Wait {
+        return request.wait().await.map(|_| Object::new());
+    }
+    request.send().await
+}
+
 /// The most actions one call runs after its first.
 const MOST_NEXT_ACTIONS: usize = 20;
 
