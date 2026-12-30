@@ -1,6 +1,9 @@
 //! Agent actions and Viewer input as control messages on a `Wire`, and how far an action got.
 
-use super::control::{Wire, control, touch_message};
+use super::control::{
+    ControlLookup, Wire, control, current_direct_touch, lookup, set_direct_touch,
+    take_direct_touch, touch_message,
+};
 use super::{POINTER_ID_AGENT_FINGER, POINTER_ID_DIRECT_FINGER};
 use crate::phone::{DirectInput, PhoneAction};
 use agent_screen_model::phone::PhoneInfo;
@@ -82,9 +85,32 @@ fn orient_source(source: (u32, u32), video: (u32, u32)) -> (u32, u32) {
 }
 
 /// A Viewer pointer or scroll event through the live session of `info`.
+/// A touch press stays bound to the session that received `PointerDown` so a
+/// queued `PointerUp` lifts on that session rather than a newly opened one.
 pub(crate) fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), String> {
-    let control = control(&info.serial).ok_or("no live scrcpy session for this phone")?;
-    dispatch_direct_on(control.as_ref(), info.screen_size, input)
+    match input {
+        DirectInput::PointerDown { .. } => {
+            let ctrl = control(&info.serial).ok_or("no live scrcpy session for this phone")?;
+            dispatch_direct_on(ctrl.as_ref(), info.screen_size, input)?;
+            set_direct_touch(&info.serial, &ctrl);
+            Ok(())
+        }
+        DirectInput::PointerDrag { .. } => {
+            let ctrl = current_direct_touch(&info.serial)
+                .ok_or("no active scrcpy touch session for this phone")?;
+            dispatch_direct_on(ctrl.as_ref(), info.screen_size, input)
+        }
+        DirectInput::PointerUp { .. } => {
+            let Some(ctrl) = take_direct_touch(&info.serial) else {
+                return Ok(());
+            };
+            dispatch_direct_on(ctrl.as_ref(), info.screen_size, input)
+        }
+        DirectInput::Scroll { .. } => {
+            let ctrl = control(&info.serial).ok_or("no live scrcpy session for this phone")?;
+            dispatch_direct_on(ctrl.as_ref(), info.screen_size, input)
+        }
+    }
 }
 
 fn dispatch_direct_on(
@@ -146,9 +172,19 @@ pub(crate) enum PerformOutcome {
 
 /// Run `req` through the live session of `info`.
 pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> PerformOutcome {
-    match control(&info.serial) {
-        Some(control) => perform_on(control.as_ref(), info.screen_size, action),
-        None => PerformOutcome::Unavailable,
+    match lookup(&info.serial) {
+        ControlLookup::Live(control) => {
+            let outcome = perform_on(control.as_ref(), info.screen_size, action);
+            if matches!(outcome, PerformOutcome::FailedBeforeSend(_)) && control.is_revoked() {
+                PerformOutcome::Invalid("the phone is no longer available".into())
+            } else {
+                outcome
+            }
+        }
+        ControlLookup::Revoked => {
+            PerformOutcome::Invalid("the phone is no longer available".into())
+        }
+        ControlLookup::None => PerformOutcome::Unavailable,
     }
 }
 

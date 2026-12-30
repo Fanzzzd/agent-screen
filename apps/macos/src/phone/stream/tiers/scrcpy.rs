@@ -2,7 +2,7 @@
 
 use super::{StreamCtx, StreamFault, StreamHealth, StreamTransport};
 use crate::phone::stream::slot::FrameSink;
-use crate::phone::{enqueue_viewer_job, scrcpy};
+use crate::phone::{enqueue_viewer_teardown, scrcpy};
 use agent_screen_model::phone::{PhoneId, PhoneInfo};
 use std::time::{Duration, Instant};
 
@@ -124,7 +124,7 @@ impl Drop for ScrcpyTransport {
             // so any already-queued Viewer PointerUp writes to scrcpy before
             // the session closes.
             let phone_id = self.phone_id.clone();
-            enqueue_viewer_job(&phone_id, move || {
+            enqueue_viewer_teardown(&phone_id, move || {
                 std::thread::spawn(move || drop(session));
             });
         }

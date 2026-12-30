@@ -543,6 +543,11 @@ impl Core {
             .values()
             .map(|p| p.info.clone())
             .collect();
+        for info in &infos {
+            if !info.available {
+                crate::phone::cancel_pending_viewer_input(&info.id);
+            }
+        }
         self.phone_streams.update(cx, |streams, cx| {
             for id in &gone {
                 streams.drop_phone(id);

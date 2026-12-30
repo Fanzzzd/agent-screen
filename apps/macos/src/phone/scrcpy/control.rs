@@ -106,7 +106,11 @@ impl Control {
     }
 
     pub(crate) fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire) && !(self.cancelled)()
+        self.alive.load(Ordering::Acquire) && !self.is_revoked()
+    }
+
+    pub(super) fn is_revoked(&self) -> bool {
+        (self.cancelled)()
     }
 
     pub(super) fn mark_dead(&self) {
@@ -333,18 +337,66 @@ pub(super) fn register(control: &Arc<Control>, allow: impl FnOnce() -> bool) -> 
     true
 }
 
+pub(super) enum ControlLookup {
+    Live(Arc<Control>),
+    Revoked,
+    None,
+}
+
+/// Inspect the registered session for `serial`, distinguishing an active
+/// session from one explicitly revoked (e.g. failed Android identity check).
+pub(super) fn lookup(serial: &str) -> ControlLookup {
+    let Some(c) = registry().lock().get(serial).and_then(Weak::upgrade) else {
+        return ControlLookup::None;
+    };
+    if c.is_revoked() {
+        return ControlLookup::Revoked;
+    }
+    if c.is_alive() {
+        ControlLookup::Live(c)
+    } else {
+        ControlLookup::None
+    }
+}
+
 /// The live session's input for phone `serial`, while one runs.
-pub(crate) fn control(serial: &str) -> Option<Arc<Control>> {
-    registry()
+pub(super) fn control(serial: &str) -> Option<Arc<Control>> {
+    match lookup(serial) {
+        ControlLookup::Live(c) => Some(c),
+        ControlLookup::Revoked | ControlLookup::None => None,
+    }
+}
+
+/// Whether input to phone `serial` can go through a live scrcpy session.
+pub(crate) fn is_live(serial: &str) -> bool {
+    control(serial).is_some()
+}
+
+fn direct_touches() -> &'static Registry {
+    static TOUCHES: OnceLock<Registry> = OnceLock::new();
+    TOUCHES.get_or_init(Registry::default)
+}
+
+pub(super) fn set_direct_touch(serial: &str, control: &Arc<Control>) {
+    direct_touches()
+        .lock()
+        .insert(serial.to_string(), Arc::downgrade(control));
+}
+
+pub(super) fn current_direct_touch(serial: &str) -> Option<Arc<Control>> {
+    direct_touches()
         .lock()
         .get(serial)
         .and_then(Weak::upgrade)
         .filter(|c| c.is_alive())
 }
 
-/// Whether input to phone `serial` can go through a live scrcpy session.
-pub(crate) fn is_live(serial: &str) -> bool {
-    control(serial).is_some()
+pub(super) fn take_direct_touch(serial: &str) -> Option<Arc<Control>> {
+    direct_touches()
+        .lock()
+        .remove(serial)
+        .and_then(|w| w.upgrade())
+        .filter(|c| c.is_alive())
 }
 
 pub(super) fn unregister(control: &Arc<Control>) {
@@ -653,10 +705,47 @@ mod tests {
         assert!(Arc::ptr_eq(&control(serial).unwrap(), &newer));
 
         newer_cancelled.store(true, Ordering::Release);
+        assert!(matches!(lookup(serial), ControlLookup::Revoked));
         assert!(control(serial).is_none());
         assert!(!is_live(serial));
         assert!(newer.reset_video().is_err());
 
         unregister(&newer);
+    }
+
+    #[test]
+    fn direct_touch_owner_stays_bound_across_session_replacement() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c1 = TcpStream::connect(addr).unwrap();
+        let (_p1, _) = listener.accept().unwrap();
+        let c2 = TcpStream::connect(addr).unwrap();
+        let (_p2, _) = listener.accept().unwrap();
+
+        let serial = "test-direct-touch-owner";
+        let first = Arc::new(Control::new(
+            serial.into(),
+            c1,
+            SCREEN,
+            1,
+            Arc::new(|| false),
+        ));
+        let second = Arc::new(Control::new(
+            serial.into(),
+            c2,
+            SCREEN,
+            2,
+            Arc::new(|| false),
+        ));
+
+        assert!(register(&first, || true));
+        set_direct_touch(serial, &first);
+        assert!(register(&second, || true));
+        assert!(Arc::ptr_eq(&control(serial).unwrap(), &second));
+        assert!(Arc::ptr_eq(&current_direct_touch(serial).unwrap(), &first));
+        assert!(Arc::ptr_eq(&take_direct_touch(serial).unwrap(), &first));
+        assert!(take_direct_touch(serial).is_none());
+
+        unregister(&second);
     }
 }

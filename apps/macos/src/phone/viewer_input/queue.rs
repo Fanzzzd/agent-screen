@@ -23,6 +23,7 @@ pub(super) enum ViewerQueueItem {
         on_done: Option<InputDone>,
     },
     Job(Box<dyn FnOnce() + Send>),
+    Teardown(Box<dyn FnOnce() + Send>),
 }
 
 #[derive(Default)]
@@ -89,6 +90,15 @@ impl ViewerInputQueue {
 
     pub(super) fn push_job(&mut self, job: Box<dyn FnOnce() + Send>) {
         self.items.push_back(ViewerQueueItem::Job(job));
+    }
+
+    pub(super) fn push_teardown(&mut self, job: Box<dyn FnOnce() + Send>) {
+        self.items.push_back(ViewerQueueItem::Teardown(job));
+    }
+
+    pub(super) fn cancel_pending_input(&mut self) {
+        self.items
+            .retain(|item| matches!(item, ViewerQueueItem::Teardown(_)));
     }
 
     pub(super) fn pop_front(&mut self) -> Option<ViewerQueueItem> {
@@ -159,7 +169,7 @@ fn run_item(item: ViewerQueueItem) {
                 cb(res);
             }
         }
-        ViewerQueueItem::Job(task) => as_user(task),
+        ViewerQueueItem::Job(task) | ViewerQueueItem::Teardown(task) => as_user(task),
     }
 }
 
@@ -202,6 +212,22 @@ pub(crate) fn enqueue_viewer_job(phone_id: &str, job: impl FnOnce() + Send + 'st
         }
     };
     worker.queue().push_job(Box::new(job));
+    worker.ready.notify_one();
+}
+
+/// Queue a transport teardown job on the phone's FIFO worker so already-queued
+/// lifts run before teardown and input cancellation never drops cleanup.
+pub(crate) fn enqueue_viewer_teardown(phone_id: &str, job: impl FnOnce() + Send + 'static) {
+    cancel_pending_swipe_scroll(phone_id);
+    let worker = match viewer_input_worker(phone_id) {
+        Ok(w) => w,
+        Err(err) => {
+            tracing::warn!("phone: running teardown inline for {phone_id}: {err}");
+            as_user(job);
+            return;
+        }
+    };
+    worker.queue().push_teardown(Box::new(job));
     worker.ready.notify_one();
 }
 

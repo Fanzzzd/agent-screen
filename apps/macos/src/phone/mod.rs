@@ -36,7 +36,8 @@ pub(crate) use remote as endpoints;
 pub(crate) use synthetic::is_test_phone;
 pub(crate) use synthetic::{register_test_phone, remove_test_phone, test_phone_record};
 pub(crate) use viewer_input::{
-    enqueue_viewer_drag, enqueue_viewer_job, enqueue_viewer_scroll, enqueue_viewer_type,
+    cancel_pending_input as cancel_pending_viewer_input, enqueue_viewer_drag, enqueue_viewer_job,
+    enqueue_viewer_scroll, enqueue_viewer_teardown, enqueue_viewer_type,
 };
 pub(crate) use warn::WarnThrottle;
 pub(crate) use window::{as_user, release_direct_press};
