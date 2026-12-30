@@ -41,11 +41,13 @@ pub(super) fn open(
     ctx: StreamCtx,
 ) -> Result<Box<dyn StreamTransport>, StreamFault> {
     let sink_cb = ctx.sink.clone();
-    let sink_cancel = ctx.sink.clone();
+    let sink_start = ctx.sink.clone();
+    let sink_ctrl = ctx.sink.clone();
     let session = scrcpy::Session::start(
         &info.serial,
         ctx.sink.id(),
-        std::sync::Arc::new(move || sink_cancel.is_halted()),
+        move || sink_start.is_halted(),
+        std::sync::Arc::new(move || sink_ctrl.is_control_revoked()),
         move |pb| {
             sink_cb.publish(pb);
         },
@@ -102,8 +104,8 @@ impl StreamTransport for ScrcpyTransport {
             }
             ScrcpyWaitAction::SendReset => {
                 self.sent_reset = true;
-                if let Some(ctrl) = scrcpy::control(&self.serial)
-                    && let Err(e) = ctrl.reset_video()
+                if let Some(session) = self.session.as_ref()
+                    && let Err(e) = session.control().reset_video()
                 {
                     tracing::warn!("scrcpy reset_video nudge for {} failed: {e}", self.serial);
                 }

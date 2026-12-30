@@ -315,11 +315,12 @@ fn registry() -> &'static Registry {
     REGISTRY.get_or_init(Registry::default)
 }
 
-/// Publish `control` as the active session for its serial unless it was
-/// already invalidated or superseded by a newer live session.
-pub(super) fn register(control: &Arc<Control>) -> bool {
+/// Publish `control` as the active session for its serial unless startup was
+/// cancelled, the control was already revoked, or a newer live session owns
+/// the serial.
+pub(super) fn register(control: &Arc<Control>, allow: impl FnOnce() -> bool) -> bool {
     let mut map = registry().lock();
-    if !control.is_alive() {
+    if !allow() || !control.is_alive() {
         return false;
     }
     if let Some(existing) = map.get(&control.serial).and_then(Weak::upgrade)
@@ -646,8 +647,9 @@ mod tests {
             Arc::new(|| false),
         ));
 
-        assert!(register(&newer));
-        assert!(!register(&older));
+        assert!(!register(&newer, || false));
+        assert!(register(&newer, || true));
+        assert!(!register(&older, || true));
         assert!(Arc::ptr_eq(&control(serial).unwrap(), &newer));
 
         newer_cancelled.store(true, Ordering::Release);

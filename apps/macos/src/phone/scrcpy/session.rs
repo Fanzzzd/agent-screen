@@ -42,11 +42,12 @@ impl Session {
     pub(crate) fn start(
         serial: &str,
         owner_id: u64,
-        cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+        startup_cancelled: impl Fn() -> bool,
+        control_revoked: Arc<dyn Fn() -> bool + Send + Sync>,
         on_frame: impl Fn(CFRetained<CVPixelBuffer>) + Send + 'static,
     ) -> Result<Self, String> {
         let check_cancelled = || {
-            if cancelled() {
+            if startup_cancelled() {
                 Err("scrcpy startup cancelled".to_string())
             } else {
                 Ok(())
@@ -78,7 +79,7 @@ impl Session {
         half.child = Some(spawn_server(serial, scid)?);
 
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let mut video = connect_video(addr, &mut half, cancelled.as_ref())?;
+        let mut video = connect_video(addr, &mut half, &startup_cancelled)?;
         check_cancelled()?;
         let control_socket = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
             .map_err(|e| format!("scrcpy control socket: {e}"))?;
@@ -139,7 +140,7 @@ impl Session {
             control_socket,
             (width, height),
             owner_id,
-            cancelled.clone(),
+            control_revoked,
         ));
         // The control socket carries device messages (clipboard, ACK_CLIPBOARD);
         // parse them so clipboard pastes synchronize per chunk and EOF ends the session.
@@ -181,7 +182,7 @@ impl Session {
             child,
             reader: Some(reader),
         };
-        if !register(&session.control) {
+        if !register(&session.control, || !startup_cancelled()) {
             return Err("scrcpy startup cancelled".to_string());
         }
         tracing::info!("scrcpy stream of {serial} started at {width}x{height}");
@@ -194,7 +195,6 @@ impl Session {
         session_ended(&self.ended, &self.control)
     }
 
-    #[cfg(test)]
     pub(crate) fn control(&self) -> &Arc<Control> {
         &self.control
     }
@@ -425,7 +425,7 @@ fn spawn_server(serial: &str, scid: u32) -> Result<Child, String> {
 fn connect_video(
     addr: SocketAddr,
     half: &mut Starting,
-    cancelled: &(dyn Fn() -> bool + Send + Sync),
+    cancelled: &impl Fn() -> bool,
 ) -> Result<TcpStream, String> {
     connect_video_with(addr, Instant::now() + CONNECT_DEADLINE, || {
         if cancelled() {

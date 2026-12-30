@@ -29,6 +29,7 @@ pub(crate) struct LatestSlot<T> {
     buffer: Mutex<Option<T>>,
     frame_count: AtomicU64,
     epoch: AtomicU64,
+    control_epoch: AtomicU64,
     wake_pending: AtomicBool,
 }
 
@@ -38,6 +39,7 @@ impl<T> LatestSlot<T> {
             buffer: Mutex::new(None),
             frame_count: AtomicU64::new(0),
             epoch: AtomicU64::new(0),
+            control_epoch: AtomicU64::new(0),
             wake_pending: AtomicBool::new(false),
         }
     }
@@ -48,6 +50,10 @@ impl<T> LatestSlot<T> {
 
     pub(crate) fn epoch(&self) -> u64 {
         self.epoch.load(Ordering::Acquire)
+    }
+
+    pub(crate) fn control_epoch(&self) -> u64 {
+        self.control_epoch.load(Ordering::Acquire)
     }
 
     /// Publish `value` only while `halted` is false, optional `extra_broken`
@@ -87,11 +93,20 @@ impl<T> LatestSlot<T> {
         self.epoch.fetch_add(1, Ordering::AcqRel);
     }
 
-    /// Bump `epoch` and clear the cached frame under `self.buffer` (used when
-    /// a phone transitions `available: true -> false`).
+    /// Bump `epoch` and `control_epoch` under `self.buffer` (used when a phone
+    /// is dropped or revoked so neither frames nor control input may continue).
+    pub(crate) fn revoke(&self) {
+        let _guard = self.lock();
+        self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.control_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    /// Bump `epoch` and `control_epoch` and clear the cached frame under
+    /// `self.buffer` (used when a phone transitions `available: true -> false`).
     pub(crate) fn clear(&self) {
         let mut guard = self.lock();
         self.epoch.fetch_add(1, Ordering::AcqRel);
+        self.control_epoch.fetch_add(1, Ordering::AcqRel);
         *guard = None;
     }
 
@@ -148,6 +163,7 @@ pub(crate) struct FrameSink {
     id: u64,
     latest: Arc<LatestPhoneFrame>,
     expected_epoch: u64,
+    expected_control_epoch: u64,
     halted: Arc<AtomicBool>,
     published: Arc<AtomicU64>,
     wake_tx: mpsc::UnboundedSender<PhoneId>,
@@ -161,10 +177,12 @@ impl FrameSink {
         wake_tx: mpsc::UnboundedSender<PhoneId>,
         phone_id: PhoneId,
     ) -> Self {
+        let expected_control_epoch = latest.control_epoch();
         Self {
             id: NEXT_SINK_ID.fetch_add(1, Ordering::Relaxed),
             latest,
             expected_epoch,
+            expected_control_epoch,
             halted: Arc::new(AtomicBool::new(false)),
             published: Arc::new(AtomicU64::new(0)),
             wake_tx,
@@ -182,6 +200,10 @@ impl FrameSink {
 
     pub(crate) fn is_halted(&self) -> bool {
         self.halted.load(Ordering::Acquire) || self.latest.epoch() != self.expected_epoch
+    }
+
+    pub(crate) fn is_control_revoked(&self) -> bool {
+        self.latest.control_epoch() != self.expected_control_epoch
     }
 
     /// Halt this transport's sink under the `LatestSlot` mutex barrier. Once
@@ -350,12 +372,28 @@ pub(super) mod tests {
             "test:epoch".into(),
         );
         assert!(!sink.is_halted());
+        assert!(!sink.is_control_revoked());
         latest.clear();
         assert!(sink.is_halted());
+        assert!(sink.is_control_revoked());
 
-        let sink2 = FrameSink::new(latest.clone(), latest.epoch(), tx, "test:epoch".into());
+        let sink2 = FrameSink::new(
+            latest.clone(),
+            latest.epoch(),
+            tx.clone(),
+            "test:epoch".into(),
+        );
         assert!(!sink2.is_halted());
+        assert!(!sink2.is_control_revoked());
         latest.bump_epoch();
         assert!(sink2.is_halted());
+        assert!(!sink2.is_control_revoked());
+
+        let sink3 = FrameSink::new(latest.clone(), latest.epoch(), tx, "test:epoch".into());
+        assert!(!sink3.is_halted());
+        assert!(!sink3.is_control_revoked());
+        latest.revoke();
+        assert!(sink3.is_halted());
+        assert!(sink3.is_control_revoked());
     }
 }
