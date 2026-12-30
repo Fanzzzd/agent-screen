@@ -15,6 +15,7 @@ use crate::keychord::KeyChord;
 use crate::mac::app_turn;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
+use agent_screen_model::key_window::Focus;
 use agent_screen_model::key_window::PostGate;
 use objc2_core_graphics::CGEvent;
 use std::thread;
@@ -245,6 +246,20 @@ impl Forwarder {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             if !stopped.is_set() {
+                w.select_target(target, target);
+            }
+        })
+        .await;
+    }
+
+    /// Send the next keys to `target`, unless a click in it already picked
+    /// where they go: in a file panel, the window of the process drawing it.
+    pub(crate) async fn aim_at_window(&self, target: WindowTarget) {
+        let stopped = self.stopped.clone();
+        self.run(move |w| {
+            let there = matches!(&w.focused, Focus::Window(w)
+                if [w.target.window_id, w.host.window_id].contains(&target.window_id));
+            if !there && !stopped.is_set() {
                 w.select_target(target, target);
             }
         })

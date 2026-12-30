@@ -197,9 +197,11 @@ async fn open(
         cancel,
     )
     .await;
-    if opened
-        .as_ref()
-        .is_err_and(|error| error.queue.is_none() && !over(error))
+    // `operate` does it for a session that has worked somewhere before.
+    if control.operating(&session.key).is_none()
+        && opened
+            .as_ref()
+            .is_err_and(|error| error.queue.is_none() && !over(error))
     {
         end_later(display, &mut Output::Content(Vec::new()), control, cancel).await;
     }
@@ -410,7 +412,7 @@ impl Run<'_> {
             _ => {}
         }
         let input: ComputerParams = input.on(DisplayIdParam(self.display));
-        computer::perform(input, self.control, self.cancel).await
+        computer::perform(input, window, self.control, self.cancel).await
     }
 
     /// Where in an element, as the latest view wrote it, or the point given.

@@ -52,13 +52,16 @@ pub(super) async fn computer(
     run_in_order(&steps, image).await
 }
 
-/// Runs one action and returns the app's reply to it, with no picture.
+/// Runs one action, its keys going to `window`, and returns the app's reply
+/// to it, with no picture.
 pub(super) async fn perform(
     p: ComputerParams,
+    window: i64,
     control: &Control,
     cancel: &CancellationToken,
 ) -> Result<Object, ControlError> {
-    let request = Request::parse(p, None, control, cancel)?;
+    let mut request = Request::parse(p, None, control, cancel)?;
+    request.keys_for = Some(window);
     request.check()?;
     if request.p.action == ComputerActionParam::Wait {
         return request.wait().await.map(|_| Object::new());
@@ -146,6 +149,8 @@ struct Request<'a> {
     purpose: Option<String>,
     expect_seconds: Option<u64>,
     modifiers: Vec<String>,
+    /// The window keys go to, instead of the one clicked last.
+    keys_for: Option<i64>,
 }
 
 impl<'a> Request<'a> {
@@ -183,6 +188,7 @@ impl<'a> Request<'a> {
             purpose,
             expect_seconds,
             modifiers,
+            keys_for: None,
         })
     }
 
@@ -493,6 +499,7 @@ impl<'a> Request<'a> {
                         ControlMethod::Key,
                         &KeyRequest {
                             display_id: self.display(),
+                            window_id: self.keys_for,
                             keys: text,
                             via_input_method,
                             input_source: self.p.input_source.clone(),
@@ -509,6 +516,7 @@ impl<'a> Request<'a> {
                         ControlMethod::Type,
                         &TypeRequest {
                             display_id: self.display(),
+                            window_id: self.keys_for,
                             text,
                             via_input_method,
                             input_source: self.p.input_source.clone(),

@@ -390,11 +390,24 @@ impl Worker {
             if self.pause_in_drag(pause, to, (button, flags), &allowed) {
                 return true;
             }
-            if let Some(keys) = self.posted.as_mut().and_then(|g| g.keys.as_mut()) {
+        } else if !self.keep_keys() {
+            return false;
+        }
+        sent |= self.post_drag(to, (target, group), button, flags, &allowed);
+        // The next move of a gesture whose end isn't known is another call.
+        if self
+            .posted
+            .as_ref()
+            .is_some_and(|g| g.drop.is_none() && g.keys.is_some())
+        {
+            let pause = Duration::from_millis(60);
+            if !self.pause_in_drag(pause, to, (button, flags), &allowed)
+                && let Some(keys) = self.posted.as_mut().and_then(|g| g.keys.as_mut())
+            {
                 keys.let_keys_go();
             }
         }
-        self.post_drag(to, (target, group), button, flags, &allowed) || sent
+        sent
     }
 
     /// One move of the held button, and where the gesture then is.

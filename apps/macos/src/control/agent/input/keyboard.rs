@@ -2,10 +2,12 @@
 
 use super::super::Args;
 use super::super::displays::lifetime::input_display;
+use super::super::elements::window_on;
 use super::super::user_display::{
     DisplayBinding, direct_keyboard_target_pid, display_binding, live_user_display_guard,
     queued_direct_input,
 };
+use super::super::wire::window_id_arg;
 use super::keyboard_borrow::through_input_method;
 use super::{Acted, RunStop, finished, going_out, note_sent, stopped_input};
 use crate::control::server::ControlError;
@@ -76,7 +78,24 @@ pub(in crate::control::agent) async fn type_action(
         note_sent(core, id, &typed, what, None, cx);
         return Ok(typed);
     }
+    aim_keys(core, id, p, cx).await?;
     type_on_agent_display(core, id, &text, stop, cx).await
+}
+
+/// Has keys sent with a `windowId` go to that window, wherever the last
+/// click was.
+async fn aim_keys(
+    core: &Entity<Core>,
+    id: DisplayId,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    if window_id_arg(p).is_some() {
+        let window = window_on(core, id, p, cx).await?;
+        let forwarder = core.update(cx, |c, _| c.forwarder(id));
+        forwarder.aim_at_window(window.target).await;
+    }
+    Ok(())
 }
 
 async fn type_on_agent_display(
@@ -228,6 +247,7 @@ pub(in crate::control::agent) async fn key_action(
         note_sent(core, id, &pressed, what, None, cx);
         return Ok(pressed);
     }
+    aim_keys(core, id, p, cx).await?;
     let forwarder = core.update(cx, |c, _| c.forwarder(id)).for_run(stop);
     let bounds = cg::display_bounds(id);
     let names: Vec<&str> = keys.split_whitespace().collect();

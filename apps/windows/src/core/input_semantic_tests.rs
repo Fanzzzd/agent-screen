@@ -405,6 +405,7 @@ fn stale_reuse(change_title: bool) {
             "key",
             &to_params(&KeyRequest {
                 display_id,
+                window_id: None,
                 keys: "Return".into(),
                 via_input_method: false,
                 input_source: None,

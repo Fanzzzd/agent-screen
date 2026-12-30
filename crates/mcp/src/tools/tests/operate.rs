@@ -196,6 +196,11 @@ async fn an_app_with_no_window_runs_no_step_in_another_apps() {
         error.message
     );
     assert!(!methods(&calls).contains(&"elementAction".to_string()));
+    let ends = methods(&calls)
+        .iter()
+        .filter(|m| *m == "finishDisplay")
+        .count();
+    assert_eq!(ends, 2, "one for each call");
 }
 
 #[tokio::test]
@@ -236,4 +241,25 @@ async fn a_closed_menu_lists_its_items_to_press_next() {
     let steps = args(json!({ "steps": [{ "do": "click", "element": 2 }] }));
     let said = said(&call("operate", &steps, &control).await.unwrap());
     assert!(said.contains("[7] menuitem \"Archive\""), "{said}");
+}
+
+#[tokio::test]
+async fn keys_go_to_the_window_the_call_names() {
+    let mut script = opening();
+    script.extend([
+        ("key", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        ("listWindows", Ok(windows(&[5, 9]))),
+        ("listWindows", Ok(windows(&[5, 9]))),
+        ("windowState", Ok(state(9, FORM))),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let (control, calls) = scripted(script);
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let steps = args(json!({ "window": 9, "steps": [{ "do": "key", "text": "cmd+s" }] }));
+    call("operate", &steps, &control).await.unwrap();
+    let calls = calls.lock();
+    let (_, key) = calls.iter().find(|(method, _)| method == "key").unwrap();
+    assert_eq!(key["windowId"], 9);
 }

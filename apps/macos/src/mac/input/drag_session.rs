@@ -4,7 +4,7 @@
 //! there, so the drag goes straight to its drop point once one opens.
 
 use super::Button;
-use super::on_agent_display_at;
+use super::drag_keys::KeptKeys;
 use super::worker::{PostedDown, Worker};
 use crate::mac::cg;
 use agent_screen_model::app_turn::What;
@@ -97,13 +97,22 @@ fn users_button_down() -> bool {
     CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, CGMouseButton::Left)
 }
 
-/// Whether a drag's image shows on an Agent Display.
-fn image_shows() -> bool {
+/// Whether a drag's image shows on the display at `at`, where only the
+/// gesture there can have brought it.
+fn image_shows(at: (f64, f64)) -> bool {
     let dragging = i64::from(CGWindowLevelForKey(
         CGWindowLevelKey::DraggingWindowLevelKey,
     ));
-    !cg::on_screen_ids_where(|_, layer, bounds| layer == dragging && on_agent_display_at(bounds))
+    let area = cg::active_displays()
+        .into_iter()
+        .map(cg::display_bounds)
+        .find(|area| area.contains(at));
+    area.is_some_and(|area| {
+        !cg::on_screen_ids_where(|_, layer, bounds| {
+            layer == dragging && area.contains(bounds.mid())
+        })
         .is_empty()
+    })
 }
 
 impl Worker {
@@ -137,7 +146,20 @@ impl Worker {
         let Some(g) = &mut self.posted else {
             return false;
         };
-        g.before.as_mut().is_some_and(Before::changed) || image_shows()
+        g.before.as_mut().is_some_and(Before::changed) || image_shows(g.at)
+    }
+
+    /// Hold the user's keys for the gesture's next moves. False, with the
+    /// gesture over, when they can't be.
+    pub(super) fn keep_keys(&mut self) -> bool {
+        let Some(g) = &mut self.posted else {
+            return false;
+        };
+        let kept = g.keys.as_mut().is_none_or(KeptKeys::hold_keys);
+        if !kept {
+            g.carried = Some(Carried::Unkept);
+        }
+        kept
     }
 
     fn carry(
@@ -149,19 +171,19 @@ impl Worker {
         let Some(g) = &self.posted else { return false };
         let (target, group, to) = (g.target, g.group, g.drop.unwrap_or(to));
         let started = Instant::now();
-        // The session takes the user's keyboard until it ends.
-        if let Some(keys) = self.posted.as_mut().and_then(|g| g.keys.as_mut()) {
-            keys.hold_keys();
+        // The session has the user's keyboard until it ends.
+        if !self.keep_keys() {
+            return true;
         }
         // The app's turn is this gesture's already. The session may end in
         // a moment, so the first move goes at once.
         if !self.post_drag(to, (target, group), button, flags, allowed) {
             return false;
         }
-        let mut shows = image_shows();
+        let mut shows = image_shows(to);
         while !shows && started.elapsed() < SHOWS_WITHIN {
             thread::sleep(LOOK_EVERY);
-            shows = image_shows();
+            shows = image_shows(to);
         }
         let shown = shows;
         while shows && started.elapsed() < GIVE_UP && allowed() {
@@ -169,7 +191,7 @@ impl Worker {
             if crate::mac::app_turn::take_while(target.pid, What::Pointer, allowed) {
                 self.post_drag(to, (target, group), button, flags, allowed);
             }
-            shows = image_shows();
+            shows = image_shows(to);
         }
         let ours = |g: &PostedDown| g.before.as_ref().and_then(|b| b.ours) == Some(true);
         let ended = if !shown && self.posted.as_ref().is_some_and(ours) {

@@ -14,7 +14,7 @@ use std::ptr::NonNull;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// The notices of losing and regaining key focus: their type, subtypes and
 /// the field with the taker's pid.
@@ -23,6 +23,9 @@ const LOST: i64 = 0x4000;
 const REGAINED: i64 = 0x8000;
 const SUBTYPE: CGEventField = CGEventField(64);
 const TAKER: CGEventField = CGEventField(73);
+
+/// How long to wait for another hold to end: a drag takes about 0.6 s.
+const OTHERS_HOLD: Duration = Duration::from_millis(1500);
 
 struct Watch {
     /// The app that drags.
@@ -53,7 +56,10 @@ impl KeptKeys {
     /// when `taker` is in front itself, and has it anyway.
     pub(super) fn during_drag_of(taker: i32) -> Result<Option<Self>, Unkept> {
         let front = super::server_front();
-        if front <= 0 || front == taker || front == crate::num::own_pid() {
+        if front <= 0 {
+            return Err(Unkept);
+        }
+        if front == taker || front == crate::num::own_pid() {
             return Ok(None);
         }
         let watch = Arc::new(Watch {
@@ -84,18 +90,19 @@ impl KeptKeys {
         if self.hold.as_ref().is_some_and(Hold::holding) {
             return true;
         }
-        // The last drag's hold may still be ending, and lets no other start.
-        for _ in 0..20 {
+        // Another hold lets none start, such as that of another agent's
+        // drag, and may end any time.
+        let until = Instant::now() + OTHERS_HOLD;
+        loop {
             self.hold = key_hold::start_yielding(self.front);
-            if self.hold.is_some() {
-                return true;
+            if self.hold.is_some() || Instant::now() >= until {
+                return self.hold.is_some();
             }
             std::thread::sleep(Duration::from_millis(5));
         }
-        key_hold::any_holding()
     }
 
-    /// No session opened with the first moves: the keys go on, until one does.
+    /// The keys go on between two moves that are calls of their own.
     pub(super) fn let_keys_go(&mut self) {
         self.hold = None;
     }

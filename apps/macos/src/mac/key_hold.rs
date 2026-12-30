@@ -192,11 +192,6 @@ pub(crate) fn other_holding() -> bool {
     )
 }
 
-/// Whether any hold goes on, whoever's it is.
-pub(crate) fn any_holding() -> bool {
-    matches!(&*STATE.lock(), State::Holding { .. })
-}
-
 /// How many key downs, presses and modifier taps of the user's the holds
 /// have taken so far.
 pub(crate) fn user_input_seen() -> u64 {

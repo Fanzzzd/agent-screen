@@ -23,7 +23,7 @@ pub const REFUSED: &str = "Nothing took the drop: what was dragged went back to 
 pub const UNSEEN: &str = "The drag was sent, but whether anything took the drop didn't show. Look at the window before you do anything else, and don't repeat the drag if it worked.";
 
 /// What the agent hears of a drag that wasn't tried.
-pub const UNKEPT: &str = "The drag didn't start: the user's keyboard couldn't be kept theirs for it. The press may have worked as a click. Try the drag again.";
+pub const UNKEPT: &str = "The drag was given up: the user's keyboard couldn't be kept theirs for it. The press may have worked as a click. Try the drag again.";
 
 /// A drag the user allowed, in global points: its display, its ends, and
 /// the windows under them when the agent asked. Both are the same window
