@@ -476,14 +476,15 @@ fn held_window_filtering_skips_orphan_hosted_panel_on_review_display() {
 }
 
 #[test]
-fn only_a_window_manager_after_a_display_change_makes_a_placement_wait_long() {
-    let total = |manager, changed| {
-        let watch = watch_placed(manager, changed);
+fn a_placement_waits_long_only_when_something_may_move_the_window_again() {
+    let total = |manager, changed, left| {
+        let watch = watch_placed(manager, changed, left);
         assert!(watch.looks >= STAYED);
         watch.every * watch.looks
     };
-    assert_eq!(total(true, true).as_millis(), 1500);
-    assert_eq!(total(true, false).as_millis(), 500);
-    assert_eq!(total(false, true).as_millis(), 100);
-    assert_eq!(total(false, false).as_millis(), 100);
+    assert_eq!(total(true, true, false).as_millis(), 1500);
+    assert_eq!(total(true, false, false).as_millis(), 500);
+    assert_eq!(total(false, true, false).as_millis(), 100);
+    assert_eq!(total(false, false, false).as_millis(), 100);
+    assert_eq!(total(false, false, true).as_millis(), 1500);
 }

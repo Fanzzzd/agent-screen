@@ -468,10 +468,12 @@ impl Watch {
 pub const STAYED: u32 = 2;
 
 /// A window manager may lay a window out again right after the displays
-/// changed, so only then is the watch long. With none running nothing else
-/// moves it, and the looks only confirm the move.
-pub fn watch_placed(window_manager: bool, displays_just_changed: bool) -> Watch {
+/// changed, and an app that took its window off a display before may do so
+/// again (#47): only then is the watch long. Otherwise nothing else moves
+/// it, and the looks only confirm the move.
+pub fn watch_placed(window_manager: bool, displays_just_changed: bool, left_before: bool) -> Watch {
     match (window_manager, displays_just_changed) {
+        _ if left_before => Watch::LONG,
         (true, true) => Watch::LONG,
         (true, false) => Watch {
             looks: STAYED,

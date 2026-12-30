@@ -525,7 +525,10 @@ pub(in crate::control::agent) async fn hold_for_lifetime_with(
     still_stands: impl Fn(&Core) -> Result<(), String>,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
-    let mut watch = watch_placed(cx).await;
+    // A record and no Handover: the agent's own window, moved again after it
+    // left this display or from another of the session's.
+    let left_before = expected_record_serial.is_some() && own_handover_serial.is_none();
+    let mut watch = watch_placed(left_before, cx).await;
     let mut outcome = Ok(());
     let mut moves = 1;
     let mut checks = 0;
@@ -602,12 +605,12 @@ pub(in crate::control::agent) async fn hold_for_lifetime_with(
 /// How long to watch a window about to be placed: AeroSpace can lay it out
 /// again in the user's workspace right after a display appears
 /// (`windows::kept_on`), and an app can put it back on its own screen (#47).
-async fn watch_placed(cx: &AsyncApp) -> Watch {
-    off(cx, || {
+async fn watch_placed(left_before: bool, cx: &AsyncApp) -> Watch {
+    off(cx, move || {
         let manager = crate::mac::aerospace::AeroSpace::current().is_some()
             || crate::mac::omniwm::available();
         let changed = cg::displays_changed_within(Duration::from_millis(1500));
-        agent_screen_model::placement::watch_placed(manager, changed)
+        agent_screen_model::placement::watch_placed(manager, changed, left_before)
     })
     .await
 }
@@ -619,7 +622,7 @@ pub(crate) async fn place_and_hold(
     id: DisplayId,
     cx: &mut AsyncApp,
 ) -> Result<(), String> {
-    let mut watch = watch_placed(cx).await;
+    let mut watch = watch_placed(false, cx).await;
     let mut outcome = place(target, id, cx).await;
     let mut moves = 1;
     let mut checks = 0;
