@@ -10,6 +10,7 @@
 use super::dispatch_mods_changed;
 use super::tap::TAP;
 use crate::mac::glow_place;
+use agent_screen_model::glow::place::SCREENS_CHANGED;
 use agent_screen_model::input_lock::Modifiers;
 use objc2_core_foundation::CFMachPort;
 use objc2_core_graphics::CGEvent;
@@ -115,8 +116,20 @@ impl LoanGate<'_> {
         is_lock_active(self.lock_id) && self.cover.stands()
     }
 
+    /// Whether the loan may still act, else why not. Reads atomics only, so it
+    /// can be asked last, after everything that may block.
+    pub(crate) fn live(self) -> Result<(), &'static str> {
+        if !self.cover.stands() {
+            Err(SCREENS_CHANGED)
+        } else if !self.ok.load(Ordering::SeqCst) || !is_lock_active(self.lock_id) {
+            Err("the loan was cancelled")
+        } else {
+            Ok(())
+        }
+    }
+
     pub(crate) fn valid(self) -> bool {
-        self.ok.load(Ordering::SeqCst) && is_lock_active(self.lock_id)
+        self.live().is_ok()
     }
 
     /// Atomically verify authorization and the glow, and post under

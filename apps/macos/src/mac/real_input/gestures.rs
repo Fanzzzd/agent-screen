@@ -192,7 +192,12 @@ pub(crate) fn drag(
     // A click on an app in the background only brings it forward, and the
     // page never sees the press: the app comes to the front first. The
     // grant's end puts the user's app back.
-    if let Err(why) = come_forward(target, || guards.loan_ok(), || allowed(from)) {
+    if let Err(why) = come_forward(
+        target,
+        || guards.loan_ok(),
+        || allowed(from),
+        || gate.live(),
+    ) {
         return Outcome::Refused(why);
     }
     let forward = began.elapsed();
@@ -321,7 +326,12 @@ pub(crate) fn click_at(
     // An app in the background takes a click as a click on its window to
     // bring it forward: the app comes to the front first. The grant's end
     // puts the user's app back.
-    if let Err(why) = come_forward(target, || guards.loan_ok(), || allowed(None)) {
+    if let Err(why) = come_forward(
+        target,
+        || guards.loan_ok(),
+        || allowed(None),
+        || gate.live(),
+    ) {
         return Outcome::Refused(why);
     }
     // Under AeroSpace the window takes a second to settle: a list could

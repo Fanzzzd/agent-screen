@@ -180,8 +180,8 @@ pub struct Held {
 /// the pointer goes there, and other displays are the user's. `look` gives
 /// None where no release may go, as over a Protected App, and this gives
 /// None when that is so everywhere. A pointer that may not move gives its
-/// own place or None: the window the press started in, or where nothing
-/// drops.
+/// own place or None: where nothing drops, or for a click, whose ends are
+/// one point, the window it pressed.
 pub fn release_point(
     display: Rect,
     (from, to): ((f64, f64), (f64, f64)),
@@ -193,7 +193,7 @@ pub fn release_point(
     let on_display = |p| Some(p).filter(|p| display.contains(*p)).and_then(&look);
     if !held.may_move {
         return on_display(current)
-            .filter(|spot| spot.source || !spot.drop)
+            .filter(|spot| !spot.drop || (spot.source && from == to))
             .map(|_| current);
     }
     let back = on_display(from);
@@ -319,16 +319,18 @@ mod tests {
     #[test]
     fn a_pointer_that_may_not_move_releases_where_it_is_or_nowhere() {
         let (from, to) = ((2300.0, 300.0), (2900.0, 300.0));
-        let release = |at, look: &dyn Fn((f64, f64)) -> Option<Spot>| {
+        let release_of = |ends, at, look: &dyn Fn((f64, f64)) -> Option<Spot>| {
             let held = Held {
                 at,
                 may_move: false,
             };
-            release_point(RELEASE_AREA, (from, to), held, |p| {
+            release_point(RELEASE_AREA, ends, held, |p| {
                 assert_eq!(p, at, "no other place is of use");
                 look(p)
             })
         };
+        let release =
+            |at, look: &dyn Fn((f64, f64)) -> Option<Spot>| release_of((from, to), at, look);
         let spot = |source, drop| {
             move |_| {
                 Some(Spot {
@@ -340,7 +342,16 @@ mod tests {
         };
         let midway = (2600.0, 300.0);
         assert_eq!(release(midway, &spot(true, false)), Some(midway));
-        assert_eq!(release(midway, &spot(true, true)), Some(midway), "a slider");
+        for at in [from, midway, to] {
+            assert_eq!(
+                release(at, &spot(true, true)),
+                None,
+                "a drag within a window could drop there"
+            );
+        }
+        let click = (from, from);
+        assert_eq!(release_of(click, midway, &spot(true, true)), Some(midway));
+        assert_eq!(release_of(click, midway, &spot(false, true)), None);
         assert_eq!(release(midway, &spot(false, false)), Some(midway));
         assert_eq!(release(midway, &spot(false, true)), None, "it would drop");
         assert_eq!(release(midway, &|_| None), None, "a Protected App");

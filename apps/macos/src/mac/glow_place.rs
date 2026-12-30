@@ -233,6 +233,7 @@ mod tests {
     use super::*;
     use crate::mac::armed_hold::{LoanGate, LockId, TEST_LOCK, test_start_lock, unlock_id};
     use agent_screen_model::autonomy::Mode;
+    use agent_screen_model::glow::place::SCREENS_CHANGED;
     use std::sync::mpsc;
     use std::time::Duration;
 
@@ -347,18 +348,15 @@ mod tests {
     fn the_glow_leaves_only_after_the_press_on_its_way() {
         let _g = TEST_LOCK.lock();
         let lock_id = test_start_lock(Mode::Yolo);
-        let pass = test_pass();
+        let ok = AtomicBool::new(true);
+        test_pass();
+        let gate = gate_of(&ok, lock_id);
+        assert_eq!(gate.live(), Ok(()));
         let (posting, posts) = mpsc::channel();
         let (sent, order) = mpsc::channel();
         std::thread::scope(|scope| {
             let press = sent.clone();
             scope.spawn(move || {
-                let ok = AtomicBool::new(true);
-                let gate = LoanGate {
-                    ok: &ok,
-                    lock_id,
-                    cover: pass,
-                };
                 assert!(gate.post(|| {
                     posting.send(()).ok();
                     std::thread::sleep(Duration::from_millis(30));
@@ -375,6 +373,7 @@ mod tests {
             order.iter().collect::<Vec<_>>(),
             ["press", "window removed"]
         );
+        assert_eq!(gate.live(), Err(SCREENS_CHANGED), "nor any app activated");
         unlock_id(lock_id);
     }
 

@@ -527,7 +527,7 @@ pub(crate) fn pick_menu_item(
     let target_ok = || check(area.mid());
     if let Err(why) = target_ok()
         .and_then(|()| no_menu_elsewhere(pid, area))
-        .and_then(|()| come_forward(target, || guards.loan_ok(), target_ok))
+        .and_then(|()| come_forward(target, || guards.loan_ok(), target_ok, || gate.live()))
     {
         return Outcome::Refused(why);
     }

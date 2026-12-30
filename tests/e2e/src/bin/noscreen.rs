@@ -150,7 +150,7 @@ impl<'a> Fixture<'a> {
     }
 
     /// A `realInput` click with `button` on the middle of the window below
-    /// its title bar.
+    /// its title bar, refused when another window is there.
     fn click(&self, button: &str) -> Result<Reply> {
         let frame = self.now()?;
         let side = |key: &str| frame[key].as_i64().context("the window's frame");
@@ -159,7 +159,8 @@ impl<'a> Fixture<'a> {
             json!({ "sessionKey": KEY, "displayId": self.display,
                     "x": side("x")? + side("width")? / 2,
                     "y": side("y")? + 28 + (side("height")? - 28) / 2,
-                    "button": button, "count": 1, "realInput": true }),
+                    "button": button, "count": 1, "realInput": true,
+                    "ownWindows": [self.window] }),
         )
     }
 

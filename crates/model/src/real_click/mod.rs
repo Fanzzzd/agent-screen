@@ -74,6 +74,9 @@ pub struct ForwardChecks<'a> {
     pub aerospace: bool,
     pub loan_ok: &'a dyn Fn() -> Result<(), &'static str>,
     pub target_ok: &'a dyn Fn() -> Result<(), &'static str>,
+    /// Whether the loan may still act, without blocking: asked after the
+    /// checks above, which may block, right before anything is written.
+    pub live: &'a dyn Fn() -> Result<(), &'static str>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -87,10 +90,11 @@ impl ForwardChecks<'_> {
     /// `AeroSpace` can move the window between `AXMain` and `AXFrontmost`.
     pub fn activation_ok(&self) -> Result<(), &'static str> {
         if self.aerospace {
-            (self.loan_ok)()
+            (self.loan_ok)()?;
         } else {
-            (self.target_ok)()
+            (self.target_ok)()?;
         }
+        (self.live)()
     }
 
     /// Defer `target_ok` during `AeroSpace`'s settle window so transient
@@ -107,7 +111,7 @@ impl ForwardChecks<'_> {
             if since_activation > SETTLE_LIMIT {
                 Err("a window manager kept moving the window off the Agent Display")
             } else {
-                Ok(SettleStep::PutBack(frame))
+                (self.live)().map(|()| SettleStep::PutBack(frame))
             }
         };
         if !self.aerospace {

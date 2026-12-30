@@ -29,6 +29,10 @@
 //!
 //!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e lidclosed
 //!
+//! Every click names the windows it may go to, the fixture's and the menu it
+//! opened, and Agent Screen sends nothing when another one is at the point
+//! (`ownWindows`). After the first failed check no click is asked for.
+//!
 //! Manual: it holds your keys for up to 8 s at a time and moves your
 //! pointer. Run it when you are away. Makes 1 display. Writes only the e2e
 //! instance's Autonomy Mode, and puts it back.
@@ -236,13 +240,13 @@ struct Rig<'a> {
     watch: &'a Watch,
     id: &'a Value,
     window: Value,
-    middle: (i64, i64),
     pointer: Point,
     front: String,
 }
 
 impl Rig<'_> {
-    fn title(&self) -> Result<String> {
+    /// The fixture's window as it is now.
+    fn now(&self) -> Result<Value> {
         let list = self.control.call(
             "listWindows",
             json!({ "sessionKey": KEY, "displayId": self.id }),
@@ -250,9 +254,13 @@ impl Rig<'_> {
         list["windows"]
             .as_array()
             .and_then(|w| w.iter().find(|w| w["windowId"] == self.window))
-            .and_then(|w| w["title"].as_str())
-            .map(str::to_string)
+            .cloned()
             .context("the fixture's window left the display")
+    }
+
+    fn title(&self) -> Result<String> {
+        let now = self.now()?;
+        Ok(now["title"].as_str().context("its title")?.to_string())
     }
 
     fn status(&self) -> Result<Value> {
@@ -262,14 +270,31 @@ impl Rig<'_> {
         )
     }
 
-    fn click(&self, button: &str, (dx, dy): (i64, i64)) -> Result<Value> {
+    /// A `realInput` click at `at`, which goes out only onto one of `own`,
+    /// and only while every check so far passed.
+    fn click(&self, button: &str, at: (i64, i64), own: &[&Value]) -> Result<Value> {
+        ensure!(failed() == 0, "a check failed, so no further click is sent");
+        ensure!(
+            own.iter().all(|window| window.is_u64()),
+            "setup: no window to bind the click to: {own:?}"
+        );
         self.watch.steady()?;
         self.control.call(
             "click",
-            json!({ "sessionKey": KEY, "displayId": self.id,
-                    "x": self.middle.0 + dx, "y": self.middle.1 + dy,
-                    "button": button, "count": 1, "realInput": true }),
+            json!({ "sessionKey": KEY, "displayId": self.id, "x": at.0, "y": at.1,
+                    "button": button, "count": 1, "realInput": true, "ownWindows": own }),
         )
+    }
+
+    /// A click on the middle of the fixture's window below its title bar.
+    fn click_window(&self, button: &str) -> Result<Value> {
+        let (x, y) = middle(&self.now()?, 28)?;
+        self.click(button, (x, y), &[&self.window])
+    }
+
+    /// A click on the one item of the menu that a right click opened.
+    fn click_item(&self, menu: &Value, own: &[&Value]) -> Result<Value> {
+        self.click("left", middle(&menu["frame"], 0)?, own)
     }
 
     fn glow(&self) -> Result<Value> {
@@ -339,25 +364,39 @@ impl Rig<'_> {
         most
     }
 
-    /// The right click's menu, and the grant it holds, read after the time
-    /// given with it.
-    fn open_menu(&self) -> Result<(Instant, Value)> {
-        let clicked = self.click("right", (0, 0))?;
+    /// The menu a right click opened, and the grant it holds, read after the
+    /// time given with it.
+    fn open_menu(&self) -> Result<(Value, Instant, Value)> {
+        let clicked = self.click_window("right")?;
         ensure!(
             clicked["route"] == "real_input",
             "the right click: {clicked}"
+        );
+        let menu = clicked["popup"].clone();
+        ensure!(
+            menu["windowId"].is_u64() && menu["windowId"] != self.window,
+            "the right click opened no menu: {clicked}"
         );
         let mut last = Value::Null;
         for _ in 0..20 {
             let asked = Instant::now();
             last = self.status()?;
             if !last["popupHold"].is_null() {
-                return Ok((asked, last));
+                return Ok((menu, asked, last));
             }
             sleep_ms(50);
         }
-        Ok((Instant::now(), last))
+        Ok((menu, Instant::now(), last))
     }
+}
+
+/// The middle of `frame` below its top `bar` points.
+fn middle(frame: &Value, bar: i64) -> Result<(i64, i64)> {
+    let side = |key: &str| frame[key].as_i64().context("a window's frame");
+    Ok((
+        side("x")? + side("width")? / 2,
+        side("y")? + bar + (side("height")? - bar) / 2,
+    ))
 }
 
 /// The displays `debugGlow` finds a visible glow window on.
@@ -402,8 +441,6 @@ fn test(
                 "environment": { "HIDCLICK_DISPLAY": id.to_string(), "HIDCLICK_MENU": "1" } }),
     )?;
     *pid = Some(launched["pid"].as_i64().context("its pid")?);
-    let frame = &launched["window"];
-    let side = |key: &str| frame[key].as_i64().context("the window's frame");
     let front = probe(&["frontpid"])?;
     yolo(control)?;
     if probe(&["frontpid"])? != front {
@@ -414,11 +451,7 @@ fn test(
         control,
         watch,
         id,
-        window: frame["windowId"].clone(),
-        middle: (
-            side("x")? + side("width")? / 2,
-            side("y")? + 28 + (side("height")? - 28) / 2,
-        ),
+        window: launched["window"]["windowId"].clone(),
         pointer: cursor(),
         front,
     };
@@ -429,7 +462,7 @@ fn test(
 }
 
 fn check_left(rig: &Rig<'_>, agents: &[u64]) -> Result<()> {
-    let (clicked, glowed) = beside(Rig::glowed, || rig.click("left", (0, 0)));
+    let (clicked, glowed) = beside(Rig::glowed, || rig.click_window("left"));
     sleep_ms(300);
     let title = rig.title()?;
     check(
@@ -447,7 +480,7 @@ fn check_left(rig: &Rig<'_>, agents: &[u64]) -> Result<()> {
 }
 
 fn check_menu(rig: &Rig<'_>) -> Result<()> {
-    let (_, held) = rig.open_menu()?;
+    let (menu, _, held) = rig.open_menu()?;
     let title = rig.title()?;
     check(
         "a right click opens the menu once, and the grant is held for it",
@@ -456,8 +489,7 @@ fn check_menu(rig: &Rig<'_>) -> Result<()> {
             && held["grantActive"] == true,
         format!("{title}; hold {}", held["popupHold"]),
     );
-    // Below and right of the pointer, where AppKit opens a context menu.
-    let picked = rig.click("left", (40, 14));
+    let picked = rig.click_item(&menu, &[&menu["windowId"]]);
     sleep_ms(500);
     let title = rig.title()?;
     check(
@@ -502,7 +534,7 @@ fn check_cover_lost(rig: &Rig<'_>, simulate: bool) -> Result<()> {
     );
     // The hold runs out no earlier than `left` seconds after `asked`,
     // however long the calls from here on take.
-    let (asked, held) = rig.open_menu()?;
+    let (menu, asked, held) = rig.open_menu()?;
     let left = held["popupHold"]["secondsLeft"]
         .as_f64()
         .context("setup: no pop-up hold")?;
@@ -530,7 +562,9 @@ fn check_cover_lost(rig: &Rig<'_>, simulate: bool) -> Result<()> {
     lose(json!({ "noUserScreen": true }))?;
     ensure!(ended, "a grant still runs; no further click is tried");
     rig.check_put_back("once the glow lost its displays under a held menu")?;
-    let refused = rig.click("left", (40, 14));
+    // The menu may close with its app no longer in front: then the fixture's
+    // window is there.
+    let refused = rig.click_item(&menu, &[&menu["windowId"], &rig.window]);
     let status = rig.status()?;
     let asked: Vec<u64> = request_ids(&status)
         .into_iter()

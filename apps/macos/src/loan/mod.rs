@@ -21,7 +21,6 @@ use crate::model::{DisplayId, Rect, WindowTarget};
 use actions::{execute_click, execute_drag, execute_menu_item};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::direct_input::EndpointPids;
-use agent_screen_model::glow::place::SCREENS_CHANGED;
 use agent_screen_model::input_queue::{HeldElement, Plan};
 use direct::execute_direct;
 use parking_lot::Mutex;
@@ -113,18 +112,14 @@ fn check_containment(
     auth: LoanAuth<'_>,
     check: impl FnOnce() -> Option<&'static str>,
 ) -> Result<(), &'static str> {
-    let why = if !auth.valid() && auth.cover.stands() {
-        Some("the loan was cancelled")
-    } else if !auth.valid() {
-        Some(SCREENS_CHANGED)
+    let why = if let Err(why) = auth.live() {
+        Some(why)
     } else if cg::display_bounds(display) != area {
         Some("the display geometry changed")
     } else if let Some(why) = crate::mac::activity::loan_pause(display) {
         Some(why)
-    } else if !auth.cover.stands() {
-        Some(SCREENS_CHANGED)
     } else {
-        check()
+        check().or_else(|| auth.live().err())
     };
     match why {
         Some(why) => Err(why),

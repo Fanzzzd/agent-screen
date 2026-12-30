@@ -60,7 +60,7 @@ fn press_chord(
 /// Direct click at global point `at` on a physical User Display without
 /// requiring a single target window to come forward first (so system dialogs,
 /// menu bar items, Dock icons and normal windows all receive the click).
-/// `pressing` runs right before the first press. A press that has to stop
+/// `pressing` runs right before each press. A press that has to stop
 /// goes up where `find_release` says, else in the app `to_app` gives alone.
 #[expect(
     clippy::too_many_arguments,
@@ -72,7 +72,7 @@ pub(crate) fn direct_click(
     flags: CGEventFlags,
     gate: LoanGate<'_>,
     go: impl Fn() -> bool,
-    pressing: impl FnOnce(),
+    pressing: impl Fn(),
     find_release: impl Fn(Held) -> Option<(f64, f64)>,
     to_app: impl Fn() -> Option<i32>,
 ) -> Outcome {
@@ -84,14 +84,11 @@ pub(crate) fn direct_click(
     if !allowed() {
         return Outcome::Refused("the approval ended before the click");
     }
-    let mut pressing = Some(pressing);
     let ready = |event| {
         if !allowed() {
             return Err(super::interruption().unwrap_or("the approval ended"));
         }
-        if matches!(event, Event::Down(_))
-            && let Some(pressing) = pressing.take()
-        {
+        if matches!(event, Event::Down(_)) {
             pressing();
         }
         Ok(())
@@ -137,9 +134,8 @@ pub(crate) fn direct_drag(
     button: real_click::Button,
     flags: CGEventFlags,
     gate: LoanGate<'_>,
-    source_pid: Option<i32>,
     go_at: impl Fn((f64, f64), DragPhase) -> bool,
-    can_escape: impl Fn() -> bool,
+    source: impl Fn() -> Option<i32>,
     find_safe_release: impl Fn(Held) -> Option<(f64, f64)>,
     verify_safe_release: impl Fn((f64, f64)) -> bool,
 ) -> Outcome {
@@ -193,11 +189,11 @@ pub(crate) fn direct_drag(
         };
     }
     if stopped.is_some() {
-        if let Some(src_pid) = source_pid {
-            super::press_escape(&poster, src_pid, &can_escape);
+        if let Some(pid) = source() {
+            super::press_escape(&poster, pid, &|| source().is_some());
         }
         release.back_out(find_safe_release, verify_safe_release, || {
-            source_pid.filter(|_| can_escape()).map(|pid| (pid, from))
+            source().map(|pid| (pid, from))
         });
     }
     thread::sleep(AFTER_RELEASE);
