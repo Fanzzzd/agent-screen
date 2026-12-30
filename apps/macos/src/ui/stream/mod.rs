@@ -8,7 +8,7 @@ mod plan;
 mod tests;
 mod wake_gate;
 
-use crate::mac::capture::Latest;
+use crate::mac::capture::{Capture, Latest};
 use crate::model::DisplayId;
 use capture::Wake;
 use futures::StreamExt;
@@ -20,6 +20,12 @@ use plan::{Stream, WantPlan, backoff, grows, is_ui_subscriber};
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::time::Duration;
+
+/// Filter passes once a window to leave out was just ordered in, and the time
+/// between two: WindowServer and ScreenCaptureKit list it a moment later.
+pub(crate) const PASSES_FOR_NEW: u32 = 4;
+const PASS_GAP: Duration = Duration::from_millis(100);
 
 /// The latest picture changed or was cleared.
 pub(crate) struct NewFrame(pub DisplayId);
@@ -37,6 +43,8 @@ pub(crate) fn global() -> Option<Entity<Streams>> {
 pub(crate) struct Streams {
     active: FxHashMap<DisplayId, Stream>,
     refresh: Option<gpui::Task<()>>,
+    /// Filter passes still asked for.
+    passes: u32,
     wake: mpsc::UnboundedSender<DisplayId>,
     /// A capture, by display and serial, needs starting again.
     broken: mpsc::UnboundedSender<(DisplayId, u64)>,
@@ -72,6 +80,7 @@ impl Streams {
         let entity = cx.new(|_| Self {
             active: FxHashMap::default(),
             refresh: None,
+            passes: 0,
             wake,
             broken,
         });
@@ -112,22 +121,36 @@ impl Streams {
         self.active.get(&id).map(|s| s.latest.clone())
     }
 
-    /// Leave out of every running capture the status items that appeared
-    /// since it started. Lists shareable content off the main thread.
-    pub(crate) fn refresh_filters(&mut self, cx: &mut Context<Self>) {
+    /// Leave out of every running capture and recording the status items and
+    /// Red Glow windows that appeared since it started, in `passes` looks.
+    /// Asked during a look, the next one follows it. Lists shareable content
+    /// off the main thread.
+    pub(crate) fn refresh_filters(&mut self, passes: u32, cx: &mut Context<Self>) {
+        self.passes = self.passes.max(passes);
         if self.refresh.as_ref().is_some_and(|task| !task.is_ready()) {
             return;
         }
+        self.refresh = Some(cx.spawn(async move |this, cx| {
+            while let Ok(Some(captures)) = this.update(cx, |streams, _| streams.next_pass()) {
+                cx.background_spawn(async move {
+                    crate::mac::recording::refresh_filters();
+                    Capture::refresh_filters(captures);
+                })
+                .await;
+                cx.background_executor().timer(PASS_GAP).await;
+            }
+        }));
+    }
+
+    /// The captures of the next filter pass, or None with no more to do.
+    fn next_pass(&mut self) -> Option<Vec<(DisplayId, Arc<Capture>)>> {
+        self.passes = self.passes.checked_sub(1)?;
         let captures: Vec<_> = self
             .active
             .iter()
             .filter_map(|(&id, s)| Some((id, s.capture.clone()?)))
             .collect();
-        if !captures.is_empty() {
-            self.refresh = Some(cx.background_spawn(async move {
-                crate::mac::capture::Capture::refresh_filters(captures);
-            }));
-        }
+        (!captures.is_empty() || crate::mac::recording::recording_any()).then_some(captures)
     }
 
     /// Whether the display's stream showed another display last.
@@ -386,7 +409,7 @@ impl Streams {
 
     /// Start the display's stream after `wait`, if none runs or is
     /// starting then and it is still wanted.
-    fn start_after(id: DisplayId, wait: std::time::Duration, cx: &mut Context<Self>) {
+    fn start_after(id: DisplayId, wait: Duration, cx: &mut Context<Self>) {
         cx.spawn(async move |this, cx| {
             if !wait.is_zero() {
                 cx.background_executor().timer(wait).await;

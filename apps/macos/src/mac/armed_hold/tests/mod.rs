@@ -58,7 +58,7 @@ fn swallows_in_lock_events_without_dirtying_user_buttons_or_seq() {
         Instant::now() + Duration::from_secs(10)
     ));
 
-    let seq_before = real_input::user_input_seq();
+    let noted_before = real_input::noted_here();
     let activity_before = real_input::activity_here();
     let click = CGEvent::new_mouse_event(
         None,
@@ -73,7 +73,7 @@ fn swallows_in_lock_events_without_dirtying_user_buttons_or_seq() {
     let key = CGEvent::new_keyboard_event(None, 0, true).unwrap();
     assert!(handle_seen(CGEventType::KeyDown, &key));
     assert_eq!(held(), 2);
-    assert_eq!(real_input::user_input_seq(), seq_before);
+    assert_eq!(real_input::noted_here(), noted_before);
     assert_eq!(real_input::activity_here(), activity_before + 2);
 
     let ours = CGEvent::new_mouse_event(
@@ -189,13 +189,7 @@ fn stop_chord_unlocks_immediately_and_swallows_the_chord_event() {
     .expect("lock starts");
     assert!(locked());
 
-    let chord = CGEvent::new_keyboard_event(None, 47, true).unwrap();
-    CGEvent::set_flags(
-        Some(&chord),
-        CGEventFlags::MaskControl | CGEventFlags::MaskAlternate | CGEventFlags::MaskCommand,
-    );
-    assert!(handle_seen(CGEventType::KeyDown, &chord));
-    assert!(!locked());
+    super::test_press_stop_chord();
     assert!(!hold_active_with(id, || true));
 }
 
@@ -620,6 +614,7 @@ fn mouse_gate_and_post_gate_serialize_worker_against_emergency_unlock() {
             let gate = LoanGate {
                 ok: &ok_w,
                 lock_id: id,
+                cover: crate::mac::glow_place::test_pass(),
             };
             assert!(gate.valid());
             in_detach_tx.send(()).ok();
@@ -664,6 +659,7 @@ fn mouse_gate_and_post_gate_serialize_worker_against_emergency_unlock() {
         let gate = LoanGate {
             ok: &ok_w2,
             lock_id: id2,
+            cover: crate::mac::glow_place::test_pass(),
         };
         assert!(gate.post(|| {
             in_post_tx.send(()).ok();
@@ -681,6 +677,7 @@ fn mouse_gate_and_post_gate_serialize_worker_against_emergency_unlock() {
     let gate = LoanGate {
         ok: &loan_ok2,
         lock_id: id2,
+        cover: crate::mac::glow_place::test_pass(),
     };
     let mut posted_after = false;
     assert!(!gate.post(|| posted_after = true));

@@ -15,6 +15,7 @@ use super::setup::{
 use super::sound::{Sound, finish_sound, start_sound, stop_sound_stream};
 use super::state::{Finishing, PromoteError};
 use super::{Done, LONGEST, RECORDINGS, StartTicket, folder};
+use crate::mac::screenshot::FilterPlan;
 use agent_screen_model::model::DisplayId;
 use agent_screen_model::recording_playback::{self, Size};
 use parking_lot::{Condvar, Mutex};
@@ -34,6 +35,8 @@ pub(super) struct VideoControl {
     pub(super) video: PathBuf,
     pub(super) cb_handle: CallbackHandle,
     pub(super) redacted: SCContentFilter,
+    /// What the applied normal filter leaves out, None when incomplete.
+    pub(super) plan: Arc<Mutex<Option<FilterPlan>>>,
     pub(super) running: Arc<AtomicBool>,
     pub(super) privacy_failure: Arc<Mutex<Option<String>>>,
 }
@@ -61,7 +64,8 @@ const CANCELLED: &str = "the recording was cancelled before it started";
 
 fn register_pre_start_privacy(
     (id, token): (DisplayId, u64),
-    (stream, redacted, cb_handle): (&SCStream, &SCContentFilter, &CallbackHandle),
+    (stream, plan): (&SCStream, Option<FilterPlan>),
+    (redacted, cb_handle): (&SCContentFilter, &CallbackHandle),
     (video, sound_file): (&std::path::Path, &std::path::Path),
     (started_redacted, capture_epoch): (bool, u64),
     (running, privacy_failure): (&Arc<AtomicBool>, &Arc<Mutex<Option<String>>>),
@@ -73,6 +77,7 @@ fn register_pre_start_privacy(
             video: video.to_path_buf(),
             cb_handle: cb_handle.clone(),
             redacted: redacted.clone(),
+            plan: Arc::new(Mutex::new(plan)),
             running: running.clone(),
             privacy_failure: privacy_failure.clone(),
         },
@@ -122,7 +127,7 @@ pub(crate) fn start_reserved(
     let pixels = capture_pixels(id, bounds.width, bounds.height);
     let redacted = redacted_filter(id)?;
     let mut started_redacted = privacy_runtime::snapshot(id).active;
-    let stream = initial_video_stream(id, pixels, &redacted, started_redacted)?;
+    let (stream, plan) = initial_video_stream(id, pixels, &redacted, started_redacted)?;
     let (output_configuration, codec) = output_configuration(&video)?;
     let began = Arc::new(Mutex::new(None));
     let (sink, cb_handle, finished) = CallbackHandle::new();
@@ -158,7 +163,8 @@ pub(crate) fn start_reserved(
     // fails closed) before Takeover input forwards.
     let mut startup_detach = match register_pre_start_privacy(
         (id, token),
-        (&stream, &redacted, &cb_handle),
+        (&stream, plan),
+        (&redacted, &cb_handle),
         (&video, &sound_file),
         (started_redacted, capture_epoch),
         (&running, &privacy_failure),

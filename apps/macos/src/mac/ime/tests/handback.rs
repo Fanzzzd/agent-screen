@@ -2,11 +2,11 @@ use super::super::borrow::target_focused_with;
 use super::super::bounded::BoundedCheck;
 use super::super::handback::{
     SavedFront, complete_handback_with, emergency_handback_with, read_handback_focus_with,
-    wait_for_handback_with,
+    return_windows_with, wait_for_handback_with,
 };
 use crate::model::WindowTarget;
 use agent_screen_model::ime::handback_confirmed;
-use std::cell::Cell;
+use std::cell::{Cell, RefCell};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -265,4 +265,29 @@ fn emergency_handback_rechecks_same_pid_window_inside_guard_and_respects_takeove
     // target is still frontmost, unless Takeover cancelled the borrow.
     assert_eq!(run_emergency_activate(false), vec![999]);
     assert!(run_emergency_activate(true).is_empty());
+}
+
+#[test]
+fn windows_stay_as_they_are_once_the_user_takes_over() {
+    for (takes_over_in, written) in [
+        (0, vec![]),
+        (1, vec!["AXMain 1"]),
+        (2, vec!["AXMain 1", "AXFocused 2"]),
+        (9, vec!["AXMain 1", "AXFocused 2", "AXMain 2"]),
+    ] {
+        let (waits, wrote) = (Cell::new(0), RefCell::new(Vec::new()));
+        let ok = || waits.get() <= takes_over_in;
+        // Finding the window and the app's turn take a while. The panel
+        // refuses focus, so it is made main instead.
+        let write = |window: u32, name: &str, ok: &dyn Fn() -> bool| {
+            waits.set(waits.get() + 1);
+            let may = ok();
+            if may {
+                wrote.borrow_mut().push(format!("{name} {window}"));
+            }
+            may && name == "AXMain"
+        };
+        return_windows_with(Some(1), Some(2), |w, ok| write(w, "AXMain", ok), write, &ok);
+        assert_eq!(*wrote.borrow(), written);
+    }
 }

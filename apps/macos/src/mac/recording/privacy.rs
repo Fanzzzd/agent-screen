@@ -1,12 +1,15 @@
 use agent_screen_model::model::DisplayId;
 use parking_lot::{Condvar, Mutex};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(super) enum PrivacyMode {
     Blackout,
     Restore,
+    /// The normal filter again, made anew: windows it leaves out, as the
+    /// Red Glow's, came since.
+    Refresh,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -32,7 +35,9 @@ enum FilterState {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub(super) enum ApplyOutcome {
     Applied,
+    /// A restore or refresh left the filter as it was.
     RestoreSkippedUnchanged,
+    /// The filter may be either one, or change yet.
     Failed(String),
 }
 
@@ -67,6 +72,11 @@ struct Entry {
     desired_gen: u64,
     applied_gen: u64,
     worker_running: bool,
+    /// Recordings whose normal filter is to be made anew.
+    refresh: BTreeSet<u64>,
+    /// Recordings a refreshed filter may still reach late, even after a
+    /// blackout: Takeover discards them.
+    unsettled: BTreeSet<u64>,
 }
 
 impl Entry {
@@ -77,6 +87,8 @@ impl Entry {
             desired_gen: 0,
             applied_gen: 0,
             worker_running: false,
+            refresh: BTreeSet::new(),
+            unsettled: BTreeSet::new(),
         }
     }
 
@@ -93,6 +105,16 @@ impl Entry {
             .all(AttachedRecording::is_blackout_settled)
     }
 
+    fn is_normal(&self, token: u64) -> bool {
+        matches!(
+            self.recordings.get(&token),
+            Some(AttachedRecording::Live {
+                filter: FilterState::Normal,
+                ..
+            })
+        )
+    }
+
     fn compromise(&mut self, token: u64, reason: String) -> String {
         self.recordings.insert(
             token,
@@ -104,6 +126,9 @@ impl Entry {
         reason
     }
 }
+
+const UNSETTLED: &str =
+    "Takeover began while a filter update of the recording was unconfirmed; recording discarded";
 
 enum DrainStep {
     Apply {
@@ -208,7 +233,16 @@ impl PrivacyTracker {
                     return WorkerDispatch::None;
                 }
                 entry.active = active;
-                for rec in entry.recordings.values_mut() {
+                for (token, rec) in &mut entry.recordings {
+                    if active
+                        && entry.unsettled.contains(token)
+                        && matches!(rec, AttachedRecording::Live { .. })
+                    {
+                        *rec = AttachedRecording::Compromised {
+                            reason: UNSETTLED.into(),
+                            handled: false,
+                        };
+                    }
                     match (rec, active) {
                         (
                             AttachedRecording::Live {
@@ -252,6 +286,25 @@ impl PrivacyTracker {
         };
         self.changed.notify_all();
         dispatch
+    }
+
+    /// Make the normal filter of recording `token` anew. Blackout and restore
+    /// come first and make their own; the one worker of a display applies all
+    /// three in turn, so a refresh never lands on a blackout.
+    pub(super) fn refresh(&self, id: DisplayId, token: u64) -> WorkerDispatch {
+        let mut state = self.state.lock();
+        let Some(entry) = state.entries.get_mut(&id).filter(|e| !e.active) else {
+            return WorkerDispatch::None;
+        };
+        if !entry.is_normal(token) || entry.unsettled.contains(&token) {
+            return WorkerDispatch::None;
+        }
+        entry.refresh.insert(token);
+        if entry.worker_running {
+            return WorkerDispatch::None;
+        }
+        entry.worker_running = true;
+        WorkerDispatch::Spawn
     }
 
     /// Block until every recording currently attached to `id` has either
@@ -368,6 +421,8 @@ impl PrivacyTracker {
             let mut state = self.state.lock();
             let entry = state.entries.get_mut(&id)?;
             let prev = entry.recordings.remove(&token)?;
+            entry.refresh.remove(&token);
+            entry.unsettled.remove(&token);
             let reason = match prev {
                 AttachedRecording::Compromised { reason, .. } => Some(reason),
                 AttachedRecording::Live {
@@ -598,6 +653,15 @@ impl PrivacyTracker {
                 mode: PrivacyMode::Restore,
             });
         }
+        while let Some(token) = entry.refresh.pop_first() {
+            if !active && entry.is_normal(token) {
+                return Some(DrainStep::Apply {
+                    token,
+                    target_gen,
+                    mode: PrivacyMode::Refresh,
+                });
+            }
+        }
         entry.applied_gen = entry.desired_gen;
         entry.worker_running = false;
         if entry.can_prune() {
@@ -625,6 +689,14 @@ impl PrivacyTracker {
             };
             let filter = *filter;
             match (mode, outcome) {
+                (PrivacyMode::Refresh, ApplyOutcome::Failed(_)) => {
+                    if entry.active || filter != FilterState::Normal {
+                        return Some(entry.compromise(token, UNSETTLED.into()));
+                    }
+                    entry.unsettled.insert(token);
+                    None
+                }
+                (PrivacyMode::Refresh, _) => None,
                 (PrivacyMode::Blackout, ApplyOutcome::Applied) => {
                     entry.recordings.insert(
                         token,

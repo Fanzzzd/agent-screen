@@ -292,11 +292,11 @@ pub enum Blocker {
     /// The armed hold, which keeps the user's keys during a mode's grant,
     /// could not start.
     ArmedHold,
-    /// The Red Glow didn't show for a grant the mode opened, which then
-    /// ended.
-    Glow,
-    /// No screen of the user's is on, as with the lid closed: there is
-    /// nowhere to show the Red Glow.
+    /// Nothing proves that the Red Glow would show on every screen macOS
+    /// draws on, or the lid closed or opened under it.
+    GlowUnproven,
+    /// There is nowhere to show the Red Glow, as while the user's displays
+    /// sleep (`glow::place::Place::Nowhere`).
     NoUserScreen,
 }
 
@@ -307,16 +307,23 @@ impl Blocker {
             Self::Observer => "observerUnavailable",
             Self::Busy => "inputBusy",
             Self::ArmedHold => "armedHoldUnavailable",
-            Self::Glow => "glowUnavailable",
+            Self::GlowUnproven => "glowUnproven",
             Self::NoUserScreen => "noUserScreen",
         }
+    }
+
+    /// Whether it ends the wait of the calls it blocks, where the others may
+    /// clear by themselves: a request made for screens the glow can't be
+    /// proven to cover must not run whenever that changes.
+    pub fn ends_wait(self) -> bool {
+        matches!(self, Self::GlowUnproven | Self::NoUserScreen)
     }
 
     /// How long until the next look. An armed hold or a glow that failed
     /// is not tried again at the monitor's fast pace.
     pub fn retry_ms(self) -> u64 {
         match self {
-            Self::ArmedHold | Self::Glow => ARMED_HOLD_RETRY_MS,
+            Self::ArmedHold | Self::GlowUnproven => ARMED_HOLD_RETRY_MS,
             Self::Observer | Self::Busy | Self::NoUserScreen => {
                 crate::user_activity::WAITING_SAMPLE_MS
             }
@@ -402,7 +409,7 @@ pub struct Blockers {
     pub borrowing: bool,
     /// The input observer runs.
     pub watching: bool,
-    /// None of the user's screens is on.
+    /// No screen can show the Red Glow.
     pub no_user_screen: bool,
 }
 

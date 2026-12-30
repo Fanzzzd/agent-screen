@@ -146,6 +146,16 @@ impl Authority {
         Ok(())
     }
 
+    /// Whether the user agreed to give the window: with their own act, their
+    /// words, an app they allowed, or the mode they turned on. A recovery
+    /// asks nobody, so it proves nothing (`Record::proven`).
+    pub fn consented(&self) -> bool {
+        match self {
+            Self::User | Self::Once | Self::Grant { .. } | Self::Mode(_) => true,
+            Self::Recover => false,
+        }
+    }
+
     /// The reply's and the log's name for it.
     pub fn name(&self, words: bool) -> &'static str {
         match self {

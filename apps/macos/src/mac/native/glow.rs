@@ -2,6 +2,8 @@ use super::BORDER_LEVEL;
 use super::monitors::screen_number;
 use agent_screen_model::glow;
 use agent_screen_model::glow::Glow;
+use agent_screen_model::glow::place::{Cover, Place};
+use agent_screen_model::model::Rect;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
@@ -34,6 +36,8 @@ struct GlowScreen {
 struct GlowWindows {
     screens: Vec<GlowScreen>,
     shown: Option<Glow>,
+    /// Where it first showed since it was last off.
+    began: Place,
     /// The screens changed since the windows were built.
     stale: bool,
 }
@@ -58,26 +62,35 @@ pub(super) fn forget_glow_screens() {
     });
 }
 
-/// The user's screens, by display id and frame: not the closet, not an
-/// Agent Display or a Spare.
-fn glow_screens() -> Vec<(u32, NSRect)> {
-    if debug_has_no_user_screen() {
-        return Vec::new();
-    }
-    let Some(mtm) = MainThreadMarker::new() else {
-        return Vec::new();
+/// Where the glow may show now, and the screens it shows on there, by
+/// display id and frame.
+fn glow_screens() -> (Place, Vec<(u32, NSRect)>) {
+    use crate::mac::{cg, glow_place};
+    let Some(mtm) = MainThreadMarker::new().filter(|_| !debug_has_no_user_screen()) else {
+        return (Place::Nowhere, Vec::new());
     };
-    objc2_app_kit::NSScreen::screens(mtm)
+    let mut screens: Vec<(u32, NSRect)> = objc2_app_kit::NSScreen::screens(mtm)
         .iter()
         .filter_map(|screen| Some((screen_number(&screen)?, screen.frame())))
-        .filter(|&(id, _)| !crate::mac::cg::is_closet(id) && !crate::mac::cg::is_agent_screen(id))
-        .collect()
+        .filter(|&(id, _)| !cg::is_closet(id))
+        .collect();
+    let simulated = glow_place::debug_lid_is_closed();
+    let users = screens
+        .iter()
+        .map(|&(id, _)| id)
+        .filter(|&id| !simulated && !cg::is_agent_screen(id))
+        .collect();
+    let place = Place::find(users, glow_place::agents_alone);
+    let on = place.displays();
+    let beside = simulated && place != Place::Nowhere;
+    screens.retain(|(id, _)| on.contains(id) || beside && !cg::is_agent_screen(*id));
+    (place, screens)
 }
 
 static DEBUG_NO_USER_SCREEN: AtomicBool = AtomicBool::new(false);
 
-/// `debugAutonomy noUserScreen`, e2e instance only: read as with the lid
-/// closed.
+/// `debugAutonomy noUserScreen`, e2e instance only: read as with no screen
+/// that can show the glow, as while the user's displays sleep.
 pub(crate) fn debug_no_user_screen(on: bool) {
     DEBUG_NO_USER_SCREEN.store(on, Ordering::Relaxed);
 }
@@ -89,19 +102,34 @@ pub(crate) fn debug_has_no_user_screen() -> bool {
 static DEBUG_LID_CLOSES: AtomicBool = AtomicBool::new(false);
 
 /// `debugAutonomy lidCloses`, e2e instance only: the next
-/// `has_user_screen` finds a screen, and from then on none is on.
+/// `can_glow` finds a screen, and from then on none can show the glow.
 pub(crate) fn debug_lid_closes() {
     DEBUG_LID_CLOSES.store(true, Ordering::Relaxed);
 }
 
-/// Whether a screen of the user's is on to show the Red Glow. Main thread
-/// only; false elsewhere.
-pub(crate) fn has_user_screen() -> bool {
+/// Whether a screen is on that can show the Red Glow: one of the user's,
+/// or with none connected, the Agent Displays. Main thread only; false
+/// elsewhere.
+pub(crate) fn can_glow() -> bool {
     if DEBUG_LID_CLOSES.swap(false, Ordering::Relaxed) {
         debug_no_user_screen(true);
         return true;
     }
-    !glow_screens().is_empty()
+    crate::mac::glow_place::watched() && glow_screens().0 != Place::Nowhere
+}
+
+/// Whether the glow, shown now, would cover every screen macOS draws on
+/// there, by CoreGraphics' list too. Main thread only; false elsewhere.
+pub(crate) fn glow_would_cover() -> bool {
+    let (place, screens) = glow_screens();
+    let frames = global_frames(screens.iter().map(|&(_, frame)| frame));
+    crate::mac::glow_place::covered_change(&place, &frames).is_some()
+}
+
+/// Whether a screen of the user's own is on that can show the Red Glow, as
+/// a front hold needs. Main thread only; false elsewhere.
+pub(crate) fn user_screen_can_glow() -> bool {
+    matches!(glow_screens().0, Place::Users(_))
 }
 
 /// The name macOS shows for each active screen, by display id. Main
@@ -127,56 +155,65 @@ fn same_frame(a: NSRect, b: NSRect) -> bool {
         && a.size.height == b.size.height
 }
 
-/// Result of syncing the Red Glow windows on the user's screens.
+/// Result of syncing the Red Glow windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GlowShown {
-    /// Whether every user screen currently has a visible glow window.
-    pub covered: bool,
+    pub cover: Cover,
     /// Whether the glow windows were rebuilt or any window newly appeared.
     pub fresh: bool,
 }
 
+impl GlowShown {
+    const OFF: Self = Self {
+        cover: Cover::Missing,
+        fresh: false,
+    };
+
+    pub(crate) fn covered(self) -> bool {
+        matches!(self.cover, Cover::Users | Cover::Agents)
+    }
+}
+
 /// Show the Red Glow in `state` on every user screen at once, or none for
-/// Off, at once. Clicks pass through; it never shows on an Agent Display,
-/// a Spare or the closet. The windows are kept and reused, and built anew
-/// when the screens change. Reports whether every user screen has a visible
-/// glow window, and whether any glow window was rebuilt or newly appeared.
+/// Off, at once. With no screen of the user's connected, it shows on every
+/// Agent Display instead (`glow::place`); never on the closet. Clicks pass
+/// through. The windows are kept and reused, and built anew when the
+/// screens change. Reports which screens it covers, and whether any glow
+/// window was rebuilt or newly appeared.
 pub(crate) fn show_glow(state: Glow) -> GlowShown {
+    use crate::mac::glow_place;
     let Some(mtm) = MainThreadMarker::new() else {
-        return GlowShown {
-            covered: false,
-            fresh: false,
-        };
+        return GlowShown::OFF;
     };
     GLOW.with(|g| {
         let mut g = g.borrow_mut();
         let Some(look) = glow::look(state) else {
-            for screen in &g.screens {
-                screen.window.orderOut(None);
-                screen.root.removeAllAnimations();
-                screen.pulse.removeAllAnimations();
-                screen.rims.removeAllAnimations();
-            }
+            glow_place::replace(None, None, || {
+                for screen in &g.screens {
+                    screen.window.orderOut(None);
+                    screen.root.removeAllAnimations();
+                    screen.pulse.removeAllAnimations();
+                    screen.rims.removeAllAnimations();
+                }
+            });
             g.shown = None;
-            return GlowShown {
-                covered: false,
-                fresh: false,
-            };
+            g.began = Place::Nowhere;
+            return GlowShown::OFF;
         };
-        let now = glow_screens();
+        let (place, now) = glow_screens();
+        glow_place::leave_for(&place);
         let built = g.screens.len() == now.len()
             && g.screens
                 .iter()
                 .zip(&now)
                 .all(|(s, &(id, frame))| s.display == id && same_frame(s.frame, frame));
         let mut fresh = g.stale || !built;
+        let mut replaced = Vec::new();
         if fresh {
-            for screen in g.screens.drain(..) {
-                screen.window.orderOut(None);
-            }
+            replaced = std::mem::take(&mut g.screens);
             g.screens = screen_shapes()
                 .into_iter()
-                .filter(|(id, _, _)| !crate::mac::cg::is_agent_screen(*id))
+                .filter(|(id, _, _)| now.iter().any(|(on, _)| on == id))
                 .filter_map(|(id, frame, shape)| build_glow(mtm, id, frame, shape))
                 .collect();
             g.stale = false;
@@ -203,17 +240,43 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
             }
         }
         g.shown = Some(state);
-        let expected: Vec<u32> = now.iter().map(|(id, _)| *id).collect();
+        let mut expected = place.displays();
+        expected.extend(now.iter().map(|(id, _)| *id));
         let shown: Vec<(u32, bool)> = g
             .screens
             .iter()
             .map(|s| (s.display, s.window.isVisible()))
             .collect();
-        GlowShown {
-            covered: glow::covers_all(&expected, &shown),
-            fresh,
+        if g.began == Place::Nowhere {
+            g.began = place.clone();
         }
+        let windows = g.screens.iter().filter(|s| s.window.isVisible());
+        let frames = global_frames(windows.map(|s| s.window.frame()));
+        let everywhere = glow::covers_all(&expected, &shown);
+        let covered = glow_place::covered_change(&place, &frames).filter(|_| everywhere);
+        let cover = place.cover(&g.began, covered.is_some());
+        let shown = GlowShown { cover, fresh };
+        glow_place::replace(shown.covered().then_some(place), covered, || {
+            for screen in replaced {
+                screen.window.orderOut(None);
+            }
+        });
+        shown
     })
+}
+
+/// `frames`, AppKit's, in CoreGraphics' global coordinates. None off the
+/// main thread.
+fn global_frames(frames: impl Iterator<Item = NSRect>) -> Vec<Rect> {
+    let main =
+        MainThreadMarker::new().and_then(|mtm| objc2_app_kit::NSScreen::screens(mtm).firstObject());
+    let height = main.map_or(0.0, |screen| screen.frame().size.height);
+    frames
+        .map(|f| {
+            let top = height - f.origin.y - f.size.height;
+            Rect::new(f.origin.x, top, f.size.width, f.size.height)
+        })
+        .collect()
 }
 
 fn number(value: f64) -> Retained<AnyObject> {
@@ -432,7 +495,7 @@ fn build_glow(
 pub(crate) struct GlowProbe {
     pub display: u32,
     pub window: u32,
-    pub frame: crate::model::Rect,
+    pub frame: Rect,
     pub visible: bool,
     pub ignores_mouse: bool,
     pub level: isize,
@@ -512,7 +575,7 @@ pub(crate) fn glow_probe() -> Vec<GlowProbe> {
                 GlowProbe {
                     display: s.display,
                     window: super::window_number(&s.window),
-                    frame: crate::model::Rect::new(s.frame.origin.x, s.frame.origin.y, w, h),
+                    frame: Rect::new(s.frame.origin.x, s.frame.origin.y, w, h),
                     visible: s.window.isVisible(),
                     ignores_mouse: s.window.ignoresMouseEvents(),
                     level: s.window.level(),

@@ -230,6 +230,10 @@ pub(crate) async fn hold(
         }),
         Back::Stay => None,
     };
+    if !crate::mac::native::user_screen_can_glow() {
+        tracing::info!("front hold: no screen of the user's can show the red glow; nothing runs");
+        return None;
+    }
     let Ok(keys) = keys_for(user, app, own) else {
         return None;
     };

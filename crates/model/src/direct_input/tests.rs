@@ -76,6 +76,7 @@ fn base() -> LiveObservation {
     LiveObservation {
         area: area(),
         hit_pids: Some(host42()),
+        hit_window: None,
         hit_protected: false,
         hit_self_ui: false,
         hit_unverified: false,

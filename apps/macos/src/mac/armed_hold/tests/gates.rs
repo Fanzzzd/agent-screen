@@ -46,6 +46,7 @@ fn post_gate_wraps_invalidation_so_no_post_runs_after_emergency_unlock() {
         let gate = LoanGate {
             ok: &ok_w,
             lock_id: id,
+            cover: crate::mac::glow_place::test_pass(),
         };
         assert!(gate.post(|| {
             in_post_tx.send(()).ok();
@@ -84,6 +85,7 @@ fn post_gate_wraps_invalidation_so_no_post_runs_after_emergency_unlock() {
     let gate2 = LoanGate {
         ok: &loan_ok2,
         lock_id: id2,
+        cover: crate::mac::glow_place::test_pass(),
     };
     assert!(gate2.valid());
     assert!(unlock_matching_with(Some(id2), true, || {}, |_| {}));
@@ -126,6 +128,7 @@ fn concurrent_posts_never_run_after_emergency_invalidation() {
                 let gate = LoanGate {
                     ok: &ok_t,
                     lock_id: id3,
+                    cover: crate::mac::glow_place::test_pass(),
                 };
                 bar_t.wait();
                 for _ in 0..64 {
@@ -155,6 +158,7 @@ fn concurrent_posts_never_run_after_emergency_invalidation() {
         let gate_after = LoanGate {
             ok: &loan_ok3,
             lock_id: id3,
+            cover: crate::mac::glow_place::test_pass(),
         };
         assert!(!gate_after.post(|| panic!("post ran after storm unlock")));
     }

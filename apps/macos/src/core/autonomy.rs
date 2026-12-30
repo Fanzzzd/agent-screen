@@ -3,12 +3,16 @@ use crate::model::{DisplayId, EndReason};
 use gpui::Context;
 
 impl Core {
-    /// The live display a loan's real input is about to go to.
+    /// The live display a loan's real input is about to go to, with what
+    /// proves now whose its windows are.
     pub(crate) fn loan_stage(&mut self, id: DisplayId) -> Option<crate::loan::Stage> {
         self.displays.get(id).filter(|d| d.is_live())?;
+        self.sync_user_made(id);
         let forwarder = self.forwarder(id);
+        let grant = self.input_queue.queue.grant().map(|grant| grant.id);
+        let menu = self.last_menu.in_grant(grant);
         let d = self.displays.get(id)?;
-        Some(crate::loan::Stage::new(d, forwarder))
+        Some(crate::loan::Stage::new(d, forwarder, menu))
     }
 
     /// The user picked an Autonomy Mode, in Settings or the menu: Ask or

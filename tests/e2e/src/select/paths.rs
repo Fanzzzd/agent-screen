@@ -193,6 +193,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/mac/menu_guard.rs", &[AgentInput, Elements]),
     ("apps/macos/src/mac/menubar.rs", &[Peek]),
     ("apps/macos/src/mac/mux.rs", &[Recording]),
+    ("apps/macos/src/mac/glow_place.rs", &[InputQueue, Autonomy]),
     ("apps/macos/src/mac/native/**", &[Peek, InputQueue]),
     ("apps/macos/src/mac/notify.rs", &[Takeover, WindowAccess]),
     ("apps/macos/src/mac/permissions.rs", &[Settings]),
@@ -409,6 +410,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/front_hold.rs", &[InputQueue, AgentInput]),
     ("crates/model/src/give_list.rs", &[Viewer, Windows]),
     ("crates/model/src/glow.rs", &[InputQueue, InputMethod]),
+    ("crates/model/src/glow/**", &[InputQueue, Autonomy]),
     ("crates/model/src/held/**", &[WindowAccess, Windows]),
     ("crates/model/src/hidden.rs", &[Phones]),
     (

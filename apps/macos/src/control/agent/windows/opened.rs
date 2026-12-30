@@ -1,6 +1,5 @@
 //! Adopts windows that appear shortly after an agent action (ADR 0007).
 
-use super::super::displays::sync_user_made;
 use super::follow::settle_exact;
 use crate::control::off;
 use crate::core::Core;
@@ -70,7 +69,7 @@ fn user_owned(
     std::collections::BTreeSet<i32>,
     std::collections::HashSet<u32>,
 ) {
-    sync_user_made(c, id);
+    c.sync_user_made(id);
     let Some(d) = c.displays.get(id) else {
         return (
             std::collections::BTreeSet::default(),
@@ -84,7 +83,7 @@ fn user_owned(
         .collect();
     (
         d.released.clone(),
-        d.user_made
+        d.user_made()
             .iter()
             .chain(&d.returned)
             .copied()

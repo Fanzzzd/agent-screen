@@ -97,6 +97,7 @@ extern "C" fn display_changed(_: u32, flags: u32, _: *mut std::ffi::c_void) {
     let now = millis(SINCE.elapsed());
     CHANGED.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
     super::cursor_guard::notify_displays_changed(next);
+    super::native::send(super::native::Native::DisplayChanging);
 }
 
 /// Atomic snapshot of the display-reconfiguration generation and active flag.
@@ -121,35 +122,35 @@ pub(crate) fn clear_stale_reconfiguring(expected_generation: u64) -> bool {
         .is_ok()
 }
 
+/// A display begins or finishes changing, as macOS would report it.
+#[cfg(test)]
+pub(crate) fn test_display_change(begins: bool) {
+    let next = display_change_state().generation + 1;
+    DISPLAY_STATE.store(
+        pack_display_state(next, begins),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
 #[cfg(test)]
 mod display_state_tests {
     use super::*;
 
     #[test]
     fn clear_stale_reconfiguring_only_advances_matching_stuck_generation() {
-        let g = 100_u64;
-        DISPLAY_STATE.store(
-            pack_display_state(g, true),
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        let _g = crate::mac::armed_hold::TEST_LOCK.lock();
+        let state = || {
+            let now = display_change_state();
+            (now.generation, now.reconfiguring)
+        };
+        test_display_change(true);
+        let (g, _) = state();
         // Mismatched generation does not clear the stuck bit.
         assert!(!clear_stale_reconfiguring(g - 1));
-        assert_eq!(
-            display_change_state(),
-            DisplayChangeState {
-                generation: g,
-                reconfiguring: true
-            }
-        );
+        assert_eq!(state(), (g, true));
         // Matching generation clears reconfiguring and advances generation.
         assert!(clear_stale_reconfiguring(g));
-        assert_eq!(
-            display_change_state(),
-            DisplayChangeState {
-                generation: g + 1,
-                reconfiguring: false
-            }
-        );
+        assert_eq!(state(), (g + 1, false));
         // Already clear: second call is a no-op.
         assert!(!clear_stale_reconfiguring(g + 1));
     }
@@ -163,16 +164,15 @@ mod display_state_tests {
     }
 }
 
-/// Start noting display changes, once. Call on the main thread, whose run
-/// loop delivers them.
-pub(crate) fn watch_display_changes() {
-    static ONCE: std::sync::Once = std::sync::Once::new();
-    ONCE.call_once(|| {
-        let _ = *SINCE;
-        // SAFETY: `display_changed` is an `extern "C"` function with the callback signature CoreGraphics expects and
-        // lives for the whole program; the null `user_info` is never read by it.
-        unsafe { CGDisplayRegisterReconfigurationCallback(display_changed, std::ptr::null_mut()) };
-    });
+/// Start noting display changes, once, and say whether macOS will tell of
+/// them. Call on the main thread, whose run loop delivers them.
+pub(crate) fn watch_display_changes() -> bool {
+    static WATCHED: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+    let _ = *SINCE;
+    // SAFETY: `display_changed` has the signature CoreGraphics expects, is a static function and ignores `user_info`.
+    *WATCHED.get_or_init(|| unsafe {
+        CGDisplayRegisterReconfigurationCallback(display_changed, std::ptr::null_mut()) == 0
+    })
 }
 
 /// Whether a display began or finished changing within `span`. Meanwhile
@@ -200,14 +200,9 @@ pub(crate) fn unit_number(id: DisplayId) -> u32 {
 /// WindowServer can hand a new virtual display a unit that AeroSpace's
 /// closet already has.
 pub(crate) fn unit_twin(id: DisplayId) -> Option<DisplayId> {
-    let mut ids = [0u32; 32];
-    let mut count = 0u32;
-    // SAFETY: `ids` has room for the 32 ids passed as `max` and `count` is a live `u32`; CoreGraphics writes at most 32 ids and the number written.
-    unsafe { CGGetOnlineDisplayList(32, ids.as_mut_ptr(), &raw mut count) };
     let unit = CGDisplayUnitNumber(id);
-    ids[..count as usize]
-        .iter()
-        .copied()
+    online()
+        .into_iter()
         .find(|&other| other != id && CGDisplayUnitNumber(other) == unit)
 }
 
@@ -249,11 +244,22 @@ pub(crate) fn is_online(id: DisplayId) -> bool {
 
 /// The online displays, the closet included, or `None` when CoreGraphics fails.
 pub(crate) fn try_online() -> Option<Vec<DisplayId>> {
-    let mut ids = [0u32; 64];
-    let mut count = 0u32;
-    // SAFETY: `ids` has room for the 64 ids passed as `max` and `count` is a live `u32`; CoreGraphics writes at most 64 ids and the number written.
-    let status = unsafe { CGGetOnlineDisplayList(64, ids.as_mut_ptr(), &raw mut count) };
-    (status == 0).then(|| ids[..count as usize].to_vec())
+    // SAFETY: `read_ids` passes room for `max` ids and a live count.
+    read_ids(|max, ids, count| unsafe { CGGetOnlineDisplayList(max, ids, count) } == 0)
+}
+
+/// `try_online` for the active displays: those macOS draws on.
+pub(crate) fn try_active() -> Option<Vec<DisplayId>> {
+    // SAFETY: as in `try_online`.
+    read_ids(|max, ids, count| unsafe { CGGetActiveDisplayList(max, ids, count) }.0 == 0)
+}
+
+/// `list` answers whether it wrote at most `max` ids and their number. A
+/// full buffer may be cut short, so it reads as a failure.
+fn read_ids(list: impl FnOnce(u32, *mut u32, *mut u32) -> bool) -> Option<Vec<DisplayId>> {
+    let (mut ids, mut count) = ([0u32; 64], 0u32);
+    let read = list(64, ids.as_mut_ptr(), &raw mut count) && count < 64;
+    read.then(|| ids[..count as usize].to_vec())
 }
 
 /// The online displays, the closet included.
@@ -425,13 +431,9 @@ pub(crate) fn users_awake() -> bool {
 }
 
 pub(crate) fn active_displays() -> Vec<DisplayId> {
-    let mut ids = [0u32; 32];
-    let mut count = 0u32;
-    // SAFETY: `ids` has room for the 32 ids passed as `max` and `count` is a live `u32`; CoreGraphics writes at most 32 ids and the number written.
-    unsafe { CGGetActiveDisplayList(32, ids.as_mut_ptr(), &raw mut count) };
-    ids[..count as usize]
-        .iter()
-        .copied()
+    try_active()
+        .unwrap_or_default()
+        .into_iter()
         .filter(|&id| !is_closet(id))
         .collect()
 }

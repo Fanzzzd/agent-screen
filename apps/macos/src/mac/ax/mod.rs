@@ -19,9 +19,11 @@ pub(crate) use actions::{
     open_in_address_field, perform, perform_if, target_at, try_action, try_action_if,
 };
 pub(crate) use actions::{CursorHint, CursorRegion, PointerHit, menu_opener_at, pointer_hit};
+#[cfg(debug_assertions)]
+pub(crate) use ffi::set_attribute;
 pub(crate) use ffi::{
     MIN_READ_TIMEOUT, StringRead, app_flag, application, attribute, element_attribute,
-    elements_attribute, ensure_web_tree, focused_app_pid, is_trusted, pid_of, same, set_attribute,
+    elements_attribute, ensure_web_tree, focused_app_pid, is_trusted, pid_of, same,
     set_attribute_if, set_attribute_result_if, set_enhanced_ui, set_global_timeout, settable,
     string_attribute, try_element_attribute, try_elements_attribute, try_string_attribute,
     try_string_attribute_until, try_string_attribute_with_timeout, window_id,

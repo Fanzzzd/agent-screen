@@ -40,7 +40,11 @@ impl<H> Displays<H> {
         let d = self.get_mut(id).ok_or(Refusal::Ended)?;
         let before = d.records.get(&target.window_id).cloned();
         let was_returned = d.returned.contains(&target.window_id);
-        d.claim(target, Origin::HandedOver, home);
+        if authority.consented() {
+            d.claim_proven(target, Origin::HandedOver, home);
+        } else {
+            d.claim(target, Origin::HandedOver, home);
+        }
         d.handover_serial += 1;
         let serial = d.handover_serial;
         d.handing_over.insert(target.window_id, serial);

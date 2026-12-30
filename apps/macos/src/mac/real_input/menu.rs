@@ -1,11 +1,12 @@
 use super::come_forward;
-use super::gestures::{Abort, Checks, check_front, click};
+use super::gestures::{Abort, Checks, Veto, check_front, click};
 use super::{Outcome, Poster, begin_poster};
 use crate::mac::ax::{self, MenuLookupError};
 use crate::mac::{cg, popups};
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::menu_press::{self, MenuPath, MenuState, Miss};
 use agent_screen_model::open_menu::MENU_LAYER;
+use agent_screen_model::real_drag::Held;
 use objc2_application_services::AXError;
 use objc2_core_graphics::{CGEventFlags, CGEventType};
 use std::cell::Cell;
@@ -508,10 +509,10 @@ pub(crate) fn pick_menu_item(
     path: &MenuPath,
     gate: crate::mac::armed_hold::LoanGate<'_>,
     guards: &Checks<
-        impl Fn() -> Result<(), &'static str>,
+        impl Fn(Veto<'_>) -> Result<(), &'static str>,
         impl Fn((f64, f64)) -> Option<&'static str>,
     >,
-    find_safe_release: impl Fn((f64, f64), &[Rect]) -> Option<(f64, f64)>,
+    find_safe_release: impl Fn(Held, &[Rect]) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
     let (_session, poster) = match begin_poster(Some(target.pid), CGEventFlags(0), gate) {

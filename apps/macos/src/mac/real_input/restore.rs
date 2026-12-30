@@ -1,5 +1,6 @@
+use super::returning::{self, Return};
+use super::touched;
 use super::turn::lock_turn;
-use super::{returning, touched};
 use crate::model::WindowTarget;
 use agent_screen_model::app_turn::What;
 use agent_screen_model::pointer_turn::Grant;
@@ -21,6 +22,8 @@ pub(crate) struct Saved {
     /// Its main window, which differs when a panel has focus: a panel
     /// can't become main, and the document window it serves must.
     pub main: Option<u32>,
+    /// `armed_hold::stop_chords` at grant start.
+    stop_chords: u64,
 }
 
 impl Drop for Saved {
@@ -54,11 +57,13 @@ fn main_window_id(pid: i32) -> Option<u32> {
 }
 
 pub(crate) fn save() -> Option<Saved> {
+    let stop_chords = crate::mac::armed_hold::stop_chords();
     let grant = {
         let (mut turn, portal_home) = super::portal_return::for_loan();
         let home = portal_home.or_else(cursor_location)?;
         turn.save(home)?
     };
+    returning::grant_begins();
     let front = crate::mac::app::frontmost_pid();
     let theirs = front.filter(|&p| p != crate::num::own_pid());
     let window = theirs.and_then(crate::mac::ax::focused_window_id);
@@ -68,6 +73,7 @@ pub(crate) fn save() -> Option<Saved> {
         front,
         window,
         main,
+        stop_chords,
     })
 }
 
@@ -77,23 +83,26 @@ const REPLAY_SETTLE: Duration = Duration::from_millis(200);
 /// Put the pointer and front app back. Not after the user took control:
 /// that would undo what they just did.
 pub(crate) fn restore(saved: &Saved) {
-    restore_with(saved, false, touched);
+    let _ = restore_with(saved, false);
 }
 
-/// A touch that ended a mode grant permits the initial return. New input
-/// cancels its retry. Held key downs require a confirmed pointer and focus.
+/// A touch that ended a mode grant permits the initial return. The Stop
+/// chord, pressed at any time since the grant began, an emergency unlock
+/// during the return, or new input during a wait for the displays, ends it,
+/// and new input cancels its retry. Held key downs require a confirmed
+/// pointer and focus.
 pub(crate) fn restore_by_mode(saved: &Saved) -> bool {
     let before = crate::mac::app::frontmost_pid();
-    if !restore_with(saved, true, || false) {
+    let Some(back) = restore_with(saved, true) else {
         return false;
-    }
+    };
     let Some(front) = saved.front else {
         return true;
     };
     // Agent Screen's own window, as its Settings, was in front: the loan
     // left its app there, so Agent Screen comes back itself.
     if front == crate::num::own_pid() {
-        crate::mac::ime::return_front_unless(front, || false);
+        crate::mac::ime::return_front_unless(front, || back.taken_back());
     }
     // macOS names the app front before its window is key again; a text
     // field that becomes key then puts its caret back, and the first held
@@ -101,7 +110,7 @@ pub(crate) fn restore_by_mode(saved: &Saved) -> bool {
     if before != Some(front) {
         thread::sleep(REPLAY_SETTLE);
     }
-    still_front(saved)
+    !back.taken_back() && still_front(saved)
 }
 
 /// Whether `saved`'s front app and focused window are still in front, so
@@ -129,51 +138,34 @@ pub(crate) fn cursor_location() -> Option<(f64, f64)> {
     })
 }
 
-fn restore_with(saved: &Saved, by_mode: bool, touched: fn() -> bool) -> bool {
+/// None when the pointer stayed where it was.
+fn restore_with(saved: &Saved, by_mode: bool) -> Option<Return> {
+    let touched = || !by_mode && touched();
     if touched() {
-        return false;
+        return None;
     }
-    if !returning::grant(saved.grant, by_mode) {
+    let back = Return::begin(by_mode, saved.stop_chords);
+    let touched = || touched() || back.taken_back();
+    if !returning::grant(saved.grant, by_mode, &back) {
         tracing::warn!("input queue: pointer return failed or interrupted");
-        return false;
+        return None;
     }
     if !touched()
         && let Some(front) = saved.front.filter(|&p| p != crate::num::own_pid())
     {
         // Their windows first, so the app comes forward with them main
-        // and focused, and their keys go back there. The main window, then
-        // a focused panel apart from it, which can't become main but can
-        // take focus.
-        let target = |window_id| WindowTarget {
-            pid: front,
-            window_id,
-        };
-        if let Some(main) = saved.main
-            && !crate::mac::ax::make_main(target(main))
-        {
-            tracing::info!("input queue: window {main} could not be made main again");
-        }
-        if let Some(focused) = saved.window.filter(|&w| Some(w) != saved.main) {
-            let focused_again = crate::mac::ax::window_element(target(focused)).is_some_and(|w| {
-                crate::mac::ax::set_attribute(
-                    &w,
-                    "AXFocused",
-                    objc2_core_foundation::CFBoolean::new(true),
-                ) || crate::mac::ax::set_attribute(
-                    &w,
-                    "AXMain",
-                    objc2_core_foundation::CFBoolean::new(true),
-                )
-            });
-            if !focused_again {
-                tracing::info!("input queue: window {focused} could not be focused again");
-            }
-        }
+        // and focused, and their keys go back there.
+        crate::mac::ime::handback::return_windows_while(
+            front,
+            saved.main,
+            saved.window.filter(|&w| Some(w) != saved.main),
+            &|| !touched(),
+        );
         // Some apps take AXFrontmost and stay behind, as Dia did behind
         // the loan's app; the user's touch stops the wait.
         crate::mac::ime::return_front_unless(front, touched);
     }
-    true
+    Some(back)
 }
 
 /// Whether `target`'s app is in front with `target` (or the host window of a
@@ -304,7 +296,13 @@ pub(crate) fn come_forward(
                         "input queue: pid {} ignored AXFrontmost; activating it",
                         target.pid
                     );
-                    if !crate::mac::app::activate(target.pid) {
+                    let mut why = Ok(());
+                    let still = || {
+                        why = checks.activation_ok();
+                        why.is_ok()
+                    };
+                    if !crate::mac::app::activate_if(target.pid, still) {
+                        why?;
                         return Err("macOS refused to bring the app to the front");
                     }
                 }
@@ -331,10 +329,10 @@ pub(crate) fn come_forward(
                 SettleStep::Ready => return Ok(()),
                 SettleStep::Wait => {}
                 SettleStep::PutBack(frame) => {
-                    if !element
+                    let placed = element
                         .as_ref()
-                        .is_some_and(|w| crate::mac::ax::set_frame_holding_gate(w, frame))
-                    {
+                        .map(|w| crate::mac::ax::set_frame_holding_gate(w, frame, &loan_ok));
+                    if !placed.transpose()?.unwrap_or(false) {
                         return Err(
                             "the window moved off the Agent Display and couldn't be put back",
                         );

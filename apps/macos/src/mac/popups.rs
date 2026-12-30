@@ -486,13 +486,9 @@ pub(crate) fn opened_by_click(
     ok: &std::sync::atomic::AtomicBool,
 ) -> Option<popup_hold::Transient> {
     let area = cg::display_bounds(display);
-    let until = Instant::now() + Duration::from_millis(popup_hold::OPENS_WAIT_MS);
-    loop {
-        let listed = cg::on_screen_listed();
-        if let Some(found) = popup_hold::opened(before, &listed, pid, area) {
-            return Some(found);
-        }
-        if Instant::now() >= until || !ok.load(Ordering::Relaxed) {
+    let found = |listed: &[Listed]| popup_hold::opened(before, listed, pid, area);
+    look_for(found, || ok.load(Ordering::Relaxed))
+        .inspect_err(|listed| {
             tracing::debug!(
                 "popups: no pop-up of app {pid} after the real click; its windows: {:?}",
                 listed
@@ -504,7 +500,39 @@ pub(crate) fn opened_by_click(
                     })
                     .collect::<Vec<_>>()
             );
-            return None;
+        })
+        .ok()
+}
+
+/// The menu a real press in app `pid` opened on `display`, looked for as
+/// `opened_by_click` does while `go` holds. `before` is the window list from
+/// right before the press. Blocks: call it before the App Turn is let go, as
+/// another session's input can open a menu of the same app.
+pub(crate) fn menu_opened_by_press(
+    display: DisplayId,
+    pid: i32,
+    before: &[Listed],
+    go: impl Fn() -> bool,
+) -> Option<u32> {
+    let area = cg::display_bounds(display);
+    let found = |listed: &[Listed]| popup_hold::opened_menu(before, listed, pid, area);
+    look_for(found, go).ok()
+}
+
+/// What `find` finds on screen within `OPENS_WAIT_MS`, or the last window
+/// list once the time is up or `go` no longer holds. Blocks.
+fn look_for<T>(
+    find: impl Fn(&[Listed]) -> Option<T>,
+    go: impl Fn() -> bool,
+) -> Result<T, Vec<Listed>> {
+    let until = Instant::now() + Duration::from_millis(popup_hold::OPENS_WAIT_MS);
+    loop {
+        let listed = cg::on_screen_listed();
+        if let Some(found) = find(&listed) {
+            return Ok(found);
+        }
+        if Instant::now() >= until || !go() {
+            return Err(listed);
         }
         std::thread::sleep(Duration::from_millis(popup_hold::OPENS_LOOK_MS));
     }

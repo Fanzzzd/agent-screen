@@ -485,3 +485,43 @@ fn undo_transfer_does_not_restore_source_after_destination_take_back() {
     assert!(!d.get(8).unwrap().records.contains_key(&1));
     assert!(d.get(8).unwrap().returned.contains(&1));
 }
+
+/// The user's own Hand Over proves the window for its new holder. A turn
+/// that moves it on proves nothing there, and its return keeps what the
+/// holder had.
+#[test]
+fn only_the_users_own_hand_over_between_sessions_proves_a_window() {
+    let proven = |d: &Displays<()>, id| d.get(id).unwrap().proven_records().len();
+    let w = wechat(1);
+    for given in [true, false] {
+        let mut d = two_sessions();
+        d.prove_opened(7, &[w]);
+        let mut moved = d.transfer(7, 8, w).unwrap();
+        if given {
+            d.prove_given(&mut moved);
+        }
+        assert_eq!(moved.record.proven, given);
+        d.finish_transfer(&moved);
+        assert_eq!(proven(&d, 8), usize::from(given));
+        assert_eq!(proven(&d, 7), 0, "it let the window go");
+        let onward = d.transfer(8, 7, w).unwrap();
+        d.undo_transfer(onward);
+        assert_eq!(proven(&d, 8), usize::from(given), "it never left");
+    }
+    // The move fails, and the holder has it as before.
+    let mut d = two_sessions();
+    d.prove_opened(7, &[w]);
+    let mut moved = d.transfer(7, 8, w).unwrap();
+    d.prove_given(&mut moved);
+    d.undo_transfer(moved);
+    assert_eq!((proven(&d, 7), proven(&d, 8)), (1, 0));
+    // The user took it back meanwhile: nothing to prove any more.
+    let mut moved = d.transfer(7, 8, w).unwrap();
+    d.give_back(8, w);
+    d.prove_given(&mut moved);
+    assert_eq!(proven(&d, 8), 0);
+    // Nor for a record made since.
+    d.claim_on(8, w, Origin::Placed, None);
+    d.prove_given(&mut moved);
+    assert_eq!(proven(&d, 8), 0);
+}

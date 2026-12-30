@@ -117,7 +117,7 @@ pub(crate) async fn start(
         native::watch_activations();
         crate::mac::activity::watch_session();
         crate::autonomy::sync_monitor(crate::autonomy::mode());
-        crate::mac::cg::watch_display_changes();
+        crate::mac::glow_place::watch_display_changes();
         crate::mac::hang::watch();
         crate::mac::display::preload_serials();
         native::watch_colors();

@@ -4,7 +4,7 @@ use super::super::access::request::same_lifetime_in;
 use super::super::displays::lifetime::{ended_during, ended_during_lifetime, takes_windows};
 use super::opened::same_action;
 use super::place_lifecycle::{
-    MoveAuth, REOPEN_USER_TAKEN_MSG, ReopenCheck, claim, guard_placed_with, held, place,
+    MoveAuth, REOPEN_USER_TAKEN_MSG, ReopenCheck, claim_opened, guard_placed_with, held, place,
     place_once_for_lifetime, replacement,
 };
 use super::reopen::{
@@ -163,7 +163,7 @@ impl<'a> Settling<'a> {
             Some((tok, stale)) => {
                 claim_reopened(core, (id, initial), target, (tok, origin), stale, cx).await?
             }
-            None => (claim(core, id, target, origin, cx), Vec::new()),
+            None => (claim_opened(core, id, target, origin, cx), Vec::new()),
         };
         Ok(Self {
             core,
@@ -301,7 +301,11 @@ impl<'a> Settling<'a> {
                     other.window_id
                 );
                 self.target = other;
-                self.claimed_serial = claim(self.core, self.id, other, self.origin, cx);
+                // Only its app says it stands in for the one that closed.
+                self.claimed_serial = self.core.update(cx, |c, cx| {
+                    cx.notify();
+                    c.displays.claim_on(self.id, other, self.origin, None)
+                });
             }
             Next::Stop => {
                 if let Some(tok) = self.reopen_token {
@@ -582,15 +586,11 @@ async fn claim_reopened(
             && (unrestricted || !c.autonomy.protected(bundle.as_deref()));
         let handing = c.displays.list.iter().any(|d| d.is_handing_over(wid));
         // Every record of it is one the reopen found stale.
-        let records: Vec<(DisplayId, crate::model::Record)> = c
-            .displays
-            .list
-            .iter()
-            .filter_map(|d| d.records.get(&wid).map(|r| (d.id, r.clone())))
-            .collect();
-        let only_stale = records
-            .iter()
-            .all(|(d, r)| r.target == target && stale.contains(&(*d, wid)));
+        let only_stale = c.displays.list.iter().all(|d| {
+            d.records
+                .get(&wid)
+                .is_none_or(|r| r.target == target && stale.contains(&(d.id, wid)))
+        });
         if !live_and_ready
             || !consented
             || handing
@@ -599,20 +599,12 @@ async fn claim_reopened(
         {
             return None;
         }
-        // A Handover stays one, with its way home; otherwise the stale
-        // record's Origin, or the display's for the app.
-        let (origin, home) = records
-            .iter()
-            .find(|(_, r)| r.origin == Origin::HandedOver)
-            .or_else(|| records.first())
-            .map_or((origin, None), |(_, r)| (r.origin, r.home.clone()));
-        for (d, _) in &records {
+        let (serial, records) = c.displays.claim_reopened(id, target, origin);
+        for (d, _) in records.iter().filter(|(d, _)| *d != id) {
             tracing::info!(
                 "launch: display {d}'s stale record of window {wid} moves to display {id} with the reopen"
             );
-            c.displays.forget_on(*d, wid);
         }
-        let serial = c.displays.claim_on(id, target, origin, home);
         if serial.is_some() {
             cx.notify();
         }

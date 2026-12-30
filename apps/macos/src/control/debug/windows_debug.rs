@@ -153,9 +153,7 @@ pub(super) async fn debug_user_window(
     }
     core.update(cx, |c, _| {
         c.displays.forget_on(id, window);
-        if let Some(d) = c.displays.get_mut(id) {
-            d.user_made.insert(window);
-        }
+        c.displays.mark_user_made(id, [window]);
     });
     Ok(json!({}))
 }

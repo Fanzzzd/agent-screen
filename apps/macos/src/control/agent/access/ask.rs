@@ -93,6 +93,7 @@ async fn after_hand_over(
             from: now.display,
             label: &now.label,
             to: id,
+            given: true,
             to_initial: initial,
             target,
             app,

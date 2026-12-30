@@ -78,7 +78,10 @@ impl Shell {
                 crate::mac::viewer_input::finish_resize();
                 self.session_paused(why, cx);
             }
-            Native::StopChord => self.stop_autonomy(crate::autonomy::Source::Chord, cx),
+            Native::StopChord => {
+                crate::mac::armed_hold::note_stop_chord();
+                self.stop_autonomy(crate::autonomy::Source::Chord, cx);
+            }
             Native::LockTimedOut => self.lock_timed_out(cx),
             Native::LockModsChanged => self.repaint_bar(cx),
             Native::NotificationClicked {
@@ -107,6 +110,12 @@ impl Shell {
                 self.close_picker(true, cx);
             }
             Native::ScreensChanged => self.screens_changed(cx),
+            Native::DisplayChanging => {
+                let granted = self.core.read(cx).input_queue.queue.grant().is_some();
+                if granted || self.loan_lock_id.is_some() {
+                    self.recheck_glow(cx);
+                }
+            }
             Native::SpaceChanged => {
                 self.space_epoch
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -175,15 +184,7 @@ impl Shell {
         self.refit_viewer(cx);
         self.space_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-        let shown = self.sync_glow_result(cx);
-        if !self.loan_running
-            && !shown.covered
-            && self.core.read(cx).input_queue.queue.mode_grant().is_some()
-        {
-            tracing::warn!("autonomy: the Red Glow lost coverage on screen change; ending grant");
-            self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
-            self.revoke_input(cx);
-        }
+        self.recheck_glow(cx);
         self.core.update(cx, |core, cx| {
             core.displays_changed(cx);
             core.hold_modes(cx);

@@ -12,6 +12,7 @@ use agent_screen_model::direct_input::{
 use agent_screen_model::input_queue::{Direct, DirectAction, HeldElement};
 use agent_screen_model::{real_click, real_drag};
 use element::execute_direct_element;
+use std::cell::Cell;
 
 fn observe_direct(
     display: DisplayId,
@@ -31,33 +32,38 @@ fn observe_direct(
     }
     let front_self_ui = front_pid == Some(me);
     let front_protected = front_pid.is_some_and(crate::autonomy::is_protected_pid_raw);
-    let hit_at = |at: (f64, f64)| match cg::user_display_hit_at(at) {
-        Some(hit) if hit.owner_known => {
-            let (pids, protected) = resolve_user_display_target(at, hit.target);
-            (Some(pids), protected, hit.is_self_ui, false)
+    let hit_at = |at: (f64, f64)| {
+        let hit = cg::user_display_hit_at(at);
+        let window = hit.as_ref().map(|hit| hit.target.window_id);
+        match hit {
+            Some(hit) if hit.owner_known => {
+                let (pids, protected) = resolve_user_display_target(at, hit.target);
+                (window, Some(pids), protected, hit.is_self_ui, false)
+            }
+            Some(_) => (window, None, front_protected, front_self_ui, true),
+            None => (None, None, false, false, true),
         }
-        Some(_) => (None, front_protected, front_self_ui, true),
-        None => (None, false, false, true),
     };
-    let (hit_pids, hit_protected, hit_self_ui, hit_unverified) = if let Some(target) = target_window
-    {
-        let on_screen = windows::on_user_display(display)
-            .iter()
-            .any(|w| w.target == target);
-        let pids = on_screen.then_some(EndpointPids::host_only(target.pid));
-        (
-            pids,
-            pids.is_some_and(|p| p.involves(crate::autonomy::is_protected_pid_raw)),
-            target.pid == me,
-            false,
-        )
-    } else if let Some(at) = point {
-        hit_at(at)
-    } else {
-        (None, false, false, false)
-    };
-    let (to_hit_pids, to_hit_protected, to_hit_self_ui, to_hit_unverified) =
-        to_point.map_or((None, false, false, false), hit_at);
+    let (hit_window, hit_pids, hit_protected, hit_self_ui, hit_unverified) =
+        if let Some(target) = target_window {
+            let on_screen = windows::on_user_display(display)
+                .iter()
+                .any(|w| w.target == target);
+            let pids = on_screen.then_some(EndpointPids::host_only(target.pid));
+            (
+                on_screen.then_some(target.window_id),
+                pids,
+                pids.is_some_and(|p| p.involves(crate::autonomy::is_protected_pid_raw)),
+                target.pid == me,
+                false,
+            )
+        } else if let Some(at) = point {
+            hit_at(at)
+        } else {
+            (None, None, false, false, false)
+        };
+    let (_, to_hit_pids, to_hit_protected, to_hit_self_ui, to_hit_unverified) =
+        to_point.map_or((None, None, false, false, false), hit_at);
     // Require a confirmed AX focused window ID whose geometry belongs to this
     // User Display under the canonical arrangement rule (never guess from
     // window stacking order or pass on a 1-pixel edge overlap). Only queried
@@ -81,6 +87,7 @@ fn observe_direct(
     LiveObservation {
         area,
         hit_pids,
+        hit_window,
         hit_protected,
         hit_self_ui,
         hit_unverified,
@@ -132,11 +139,8 @@ fn direct_containment_ok(
         if let Some(why) = check() {
             return Some(why);
         }
-        // Re-verify cancellation, access toggle, and display geometry after
-        // `check()` (which may have performed blocking AX/CG queries).
-        if !auth.valid() {
-            return Some("the loan was cancelled");
-        }
+        // Re-verify the access toggle and display geometry after `check()`
+        // (which may have performed blocking AX/CG queries).
         if !crate::autonomy::user_displays() {
             return Some("access to the user's screens was turned off");
         }
@@ -153,7 +157,7 @@ fn direct_containment_ok(
     clippy::too_many_arguments,
     reason = "pointer step guard checks display, targets, bounds, and cancellation flags"
 )]
-fn pointer_step_ok(
+fn pointer_step(
     display: DisplayId,
     area: Rect,
     expected_area: Rect,
@@ -162,7 +166,8 @@ fn pointer_step_ok(
     expect_window: Option<u32>,
     user_allowed: bool,
     auth: LoanAuth<'_>,
-) -> bool {
+) -> Option<Pressed> {
+    let mut under = None;
     direct_containment_ok(display, area, user_allowed, auth, || {
         let live = observe_direct(display, area, Some(point), None, None, false);
         if let Err(why) = verify_execution(
@@ -173,15 +178,159 @@ fn pointer_step_ok(
         ) {
             return Some(why);
         }
-        if let Some(wid) = expect_window {
-            let matches_window = cg::user_display_hit_at(point)
-                .is_some_and(|h| h.owner_known && !h.is_self_ui && h.target.window_id == wid);
-            if !matches_window {
-                return Some("another window now covers the element");
-            }
+        if expect_window.is_some()
+            && (live.hit_window != expect_window || live.hit_unverified || live.hit_self_ui)
+        {
+            return Some("another window now covers the element");
         }
+        under = Some(Pressed::by(&live, user_allowed));
         None
     })
+    .then_some(under)
+    .flatten()
+}
+
+/// What a press on a User Display goes down on.
+#[derive(Clone, Copy, Debug, PartialEq)]
+struct Pressed {
+    window: Option<u32>,
+    pids: Option<EndpointPids>,
+    user_allowed: bool,
+}
+
+impl Pressed {
+    fn by(live: &LiveObservation, user_allowed: bool) -> Self {
+        Self {
+            window: live.hit_window,
+            pids: live.hit_pids,
+            user_allowed,
+        }
+    }
+
+    /// Its app, if input may reach it now.
+    fn app(&self) -> Option<i32> {
+        let pids = self.pids?;
+        let allowed = crate::autonomy::unrestricted()
+            || self.user_allowed
+            || !pids.involves(crate::autonomy::is_protected_pid_raw);
+        allowed.then_some(pids.host)
+    }
+
+    /// Where a click that has to stop lets go, from the screen as it is now:
+    /// never over Agent Screen or an unapproved Protected App, unless the
+    /// mode has no restrictions.
+    fn release_point(&self, held: real_drag::Held) -> Option<(f64, f64)> {
+        let over = cg::user_display_hit_at(held.at).map(|hit| {
+            let clear = crate::autonomy::unrestricted() || {
+                let (pids, protected) = resolve_user_display_target(held.at, hit.target);
+                let approved = self.user_allowed && Some(pids) == self.pids;
+                hit.owner_known && !hit.is_self_ui && (approved || !protected)
+            };
+            (hit.target.window_id, clear)
+        });
+        self.lets_go(held, over)
+    }
+
+    /// At its own point while the loan holds the pointer, else where the user
+    /// took it, on the window it pressed. `over` is the window there and
+    /// whether a button may go up over it.
+    fn lets_go(&self, held: real_drag::Held, over: Option<(u32, bool)>) -> Option<(f64, f64)> {
+        let same = over.map(|(window, _)| window) == self.window;
+        let clear = over.is_none_or(|(_, clear)| clear);
+        ((held.may_move || same) && clear).then_some(held.at)
+    }
+}
+
+/// What a click's presses went down on: what the look right before each saw,
+/// which another window of the same app can have changed since the last.
+#[derive(Default)]
+struct Presses {
+    seen: Cell<Option<Pressed>>,
+    last: Cell<Option<Pressed>>,
+}
+
+impl Presses {
+    fn look(&self, under: Option<Pressed>) -> bool {
+        self.seen.set(under);
+        under.is_some()
+    }
+
+    /// The button goes down now. True for the first press.
+    fn press(&self) -> bool {
+        self.last.replace(self.seen.get()).is_none()
+    }
+}
+
+/// Click what `step` finds at `at` before each event. `pressing` gets the
+/// window of the first press right before it.
+fn click_seen(
+    at: (f64, f64),
+    click: real_click::Click,
+    flags: u64,
+    auth: LoanAuth<'_>,
+    step: impl Fn() -> Option<Pressed>,
+    pressing: impl Fn(Option<u32>),
+) -> Outcome {
+    let presses = Presses::default();
+    let last = || presses.last.get();
+    real_input::direct_click(
+        at,
+        click,
+        objc2_core_graphics::CGEventFlags(flags),
+        auth,
+        || presses.look(step()),
+        || {
+            if presses.press() {
+                pressing(last().and_then(|on| on.window));
+            }
+        },
+        |held| last()?.release_point(held),
+        || last()?.app(),
+    )
+}
+
+#[test]
+fn a_stopped_click_goes_by_the_window_its_own_press_hit() {
+    let on = |window| {
+        Some(Pressed {
+            window: Some(window),
+            pids: Some(EndpointPids::host_only(42)),
+            user_allowed: false,
+        })
+    };
+    let presses = Presses::default();
+    // Another window of the app comes up while the pointer rests there.
+    assert!(presses.look(on(7)));
+    assert!(presses.look(on(8)));
+    assert!(presses.press());
+    assert_eq!(presses.last.get(), on(8));
+    // The look before the button goes up is no press, nor is one that failed.
+    assert!(presses.look(on(9)));
+    assert!(!presses.look(None));
+    assert_eq!(presses.last.get(), on(8));
+    // The second press of a double click.
+    assert!(presses.look(on(9)));
+    assert!(!presses.press());
+    assert_eq!(presses.last.get(), on(9));
+}
+
+#[test]
+fn a_stopped_click_lets_go_only_on_what_it_pressed() {
+    let pressed = Pressed {
+        window: Some(7),
+        pids: None,
+        user_allowed: false,
+    };
+    let at = (3.0, 4.0);
+    let up = |may_move, over| pressed.lets_go(real_drag::Held { at, may_move }, over);
+    for may_move in [true, false] {
+        assert_eq!(up(may_move, Some((7, true))), Some(at));
+        assert_eq!(up(may_move, Some((7, false))), None);
+    }
+    // The user took the pointer to another window, or off every window.
+    assert_eq!(up(false, Some((8, true))), None);
+    assert_eq!(up(false, None), None);
+    assert_eq!(up(true, Some((8, true))), Some(at));
 }
 
 #[derive(Clone, Copy)]
@@ -243,9 +392,9 @@ impl Destination {
         &self,
         display: DisplayId,
         from: (f64, f64),
-        current_at: (f64, f64),
+        held: real_drag::Held,
     ) -> Option<(f64, f64)> {
-        real_drag::release_point(abort_area(display)?, (from, self.at), current_at, |p| {
+        real_drag::release_point(abort_area(display)?, (from, self.at), held, |p| {
             self.abort_spot(p, from)
         })
     }
@@ -323,20 +472,11 @@ impl Run<'_> {
             .map(Outcome::Refused)
     }
 
-    fn pointer_step_ok(&self, at: (f64, f64)) -> bool {
-        pointer_step_ok(
-            self.display,
-            self.area,
-            self.direct_area,
-            at,
-            self.target_pids,
-            None,
-            self.user_allowed,
-            self.auth,
-        )
-    }
-
-    fn pointer(&self, at: (f64, f64), act: impl FnOnce(&dyn Fn() -> bool) -> Outcome) -> Outcome {
+    fn pointer(
+        &self,
+        at: (f64, f64),
+        act: impl FnOnce(&dyn Fn() -> Option<Pressed>) -> Outcome,
+    ) -> Outcome {
         let live = self.observe(Some(at), None, None, false);
         let expectation = TargetExpectation::Pointer {
             point: at,
@@ -345,7 +485,26 @@ impl Run<'_> {
         if let Some(refused) = self.refusal(expectation, &live) {
             return refused;
         }
-        act(&|| self.pointer_step_ok(at))
+        act(&|| {
+            pointer_step(
+                self.display,
+                self.area,
+                self.direct_area,
+                at,
+                self.target_pids,
+                None,
+                self.user_allowed,
+                self.auth,
+            )
+        })
+    }
+
+    fn click(&self, at: (f64, f64), click: real_click::Click, flags: u64) -> Outcome {
+        self.pointer(at, |step| {
+            click_seen(at, click, flags, self.auth, step, |on| {
+                self.report.lands(on);
+            })
+        })
     }
 
     fn keyboard_step_ok(&self, expected_front: Option<i32>) -> bool {
@@ -382,10 +541,12 @@ impl Run<'_> {
         to: (f64, f64),
         pt: (f64, f64),
         phase: real_input::DragPhase,
+        source: &Cell<Option<Pressed>>,
     ) -> bool {
         self.contained(|| match phase {
             real_input::DragPhase::Start => {
                 let live = self.observe(Some(from), Some(to), None, false);
+                source.set(Some(Pressed::by(&live, self.user_allowed)));
                 let expectation = TargetExpectation::Drag {
                     from,
                     to,
@@ -445,21 +606,6 @@ impl Run<'_> {
         })
     }
 
-    fn source_allowed(&self, source_pid: Option<i32>, source_pids: Option<EndpointPids>) -> bool {
-        let Some(src_pid) = source_pid else {
-            return false;
-        };
-        if crate::autonomy::unrestricted() {
-            return true;
-        }
-        let approved_src = self.user_allowed && source_pids.is_some_and(|p| p.host == src_pid);
-        let src_protected = source_pids.map_or_else(
-            || crate::autonomy::is_protected_pid_raw(src_pid),
-            |p| p.involves(crate::autonomy::is_protected_pid_raw),
-        );
-        approved_src || !src_protected
-    }
-
     fn drag(
         &self,
         from: (f64, f64),
@@ -477,11 +623,8 @@ impl Run<'_> {
         if let Some(refused) = self.refusal(expectation, &live) {
             return refused;
         }
-        let source_pid = self
-            .target_pids
-            .map(|p| p.host)
-            .or_else(|| live.hit_pids.map(|p| p.host));
-        let source_pids = self.target_pids.or(live.hit_pids);
+        // The look before the press is the last one to set it.
+        let source = Cell::new(None::<Pressed>);
         let destination = Destination::new(to);
         real_input::direct_drag(
             from,
@@ -489,14 +632,9 @@ impl Run<'_> {
             button,
             objc2_core_graphics::CGEventFlags(flags),
             self.auth,
-            source_pid,
-            |pt, phase| self.drag_step_ok(from, to, pt, phase),
-            || self.source_allowed(source_pid, source_pids),
-            |current_at| destination.find_abort_point(self.display, from, current_at),
-            |p| {
-                destination.abort_spot(p, from).is_some()
-                    && abort_area(self.display).is_some_and(|area| area.contains(p))
-            },
+            |pt, phase| self.drag_step_ok(from, to, pt, phase, &source),
+            || source.get()?.app(),
+            |held| destination.find_abort_point(self.display, from, held),
         )
     }
 
@@ -571,17 +709,9 @@ pub(super) fn execute_direct(
         report,
     };
     match direct.action {
-        DirectAction::Click { at, click, flags } => run.pointer(at, |step| {
-            real_input::direct_click(
-                at,
-                click,
-                objc2_core_graphics::CGEventFlags(flags),
-                auth,
-                step,
-                || report.lands(cg::user_display_hit_at(at).map(|hit| hit.target.window_id)),
-            )
-        }),
+        DirectAction::Click { at, click, flags } => run.click(at, click, flags),
         DirectAction::Move { at, flags } => run.pointer(at, |step| {
+            let step = || step().is_some();
             real_input::direct_move(at, objc2_core_graphics::CGEventFlags(flags), auth, step)
         }),
         DirectAction::Drag {
@@ -596,7 +726,7 @@ pub(super) fn execute_direct(
                 delta,
                 objc2_core_graphics::CGEventFlags(flags),
                 auth,
-                step,
+                || step().is_some(),
             )
         }),
         DirectAction::Type { text } => {

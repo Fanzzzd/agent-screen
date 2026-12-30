@@ -1,8 +1,10 @@
 use super::{Shell, offset, rect};
-use crate::loan::Report;
-use crate::mac::native;
+use crate::loan::{Report, execute};
+use crate::mac::real_input::{self, Outcome};
+use crate::mac::{native, popups};
 use crate::model::DisplayId;
 use crate::ui::input_bar;
+use agent_screen_model::glow::place;
 use gpui::Context;
 use objc2_foundation::NSRect;
 use std::time::{Duration, Instant};
@@ -160,7 +162,7 @@ impl Shell {
             loop {
                 let saved = cx
                     .background_executor()
-                    .spawn(async { crate::mac::real_input::save() })
+                    .spawn(async { real_input::save() })
                     .await;
                 let retry = this
                     .update(cx, |shell, cx| {
@@ -276,17 +278,10 @@ impl Shell {
             self.revoke_input(cx);
             return;
         }
-        if !self.sync_glow(cx) {
-            // No glow, no real input. A grant the mode opened doesn't stay
-            // open behind an armed hold with no glow: it ends, which lets
-            // the hold go and puts the front back, and the next try waits.
-            if self.core.read(cx).input_queue.queue.mode_grant().is_some() {
-                tracing::warn!(
-                    "autonomy: the Red Glow didn't show; the grant the mode opened ends"
-                );
-                self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
-                self.revoke_input(cx);
-            }
+        let shown = self.sync_glow_result(cx);
+        // No glow, no real input.
+        if self.end_if_uncovered(shown, cx) {
+            self.drive_queue(cx);
             return;
         }
         self.sync_bar(true, cx);
@@ -337,7 +332,7 @@ impl Shell {
 
     pub(super) fn release_loan_lock(&mut self) {
         if let Some(id) = self.loan_lock_id.take() {
-            crate::mac::armed_hold::unlock_id(id);
+            crate::mac::armed_hold::let_go(id);
         }
     }
 
@@ -435,13 +430,15 @@ impl Shell {
         self.glow.loan_started();
         self.loan_running = true;
         let shown = self.sync_glow_result(cx);
-        if !shown.covered || (is_auto && shown.fresh) {
+        let cover =
+            crate::mac::glow_place::pass().filter(|_| shown.covered() && !(is_auto && shown.fresh));
+        let Some(cover) = cover else {
             self.loan_running = false;
             self.release_loan_lock();
-            let why = if !shown.covered {
-                "the Red Glow could not cover every user screen"
+            let why = if shown.covered() {
+                place::SCREENS_CHANGED
             } else {
-                "the screens changed before the Red Glow warning finished"
+                place::NOT_SHOWN
             };
             self.core.update(cx, |core, cx| {
                 core.input_queue.finish_loan(id, Some(why.into()), false);
@@ -449,9 +446,9 @@ impl Shell {
             });
             self.drive_queue(cx);
             return;
-        }
+        };
         self.sync_bar(true, cx);
-        self.run_loan(id, plan, display, lock_id, cx);
+        self.run_loan(id, plan, display, (lock_id, cover), cx);
     }
 
     fn end_user_grant(
@@ -460,7 +457,8 @@ impl Shell {
         cx: &mut Context<Self>,
     ) {
         use crate::mac::real_input;
-        let loan_lock_id = self.loan_lock_id.take();
+        // Kept until the cleanup is over, as the glow can leave during it.
+        let loan_lock_id = self.loan_lock_id;
         self.grant_emergency_seq = None;
         // Keep observing through restoration: a user touch during
         // cleanup must prevent restoring over their new action.
@@ -482,6 +480,7 @@ impl Shell {
         // Cleanup is over: the glow goes in the same turn.
         let cleaned = move |shell: &mut Self, cx: &mut Context<Self>| {
             shell.restoring = false;
+            shell.loan_lock_id = None;
             shell.sync_glow(cx);
             shell.core.update(cx, |core, cx| {
                 core.input_queue.ended(end);
@@ -547,10 +546,9 @@ impl Shell {
         id: u64,
         plan: agent_screen_model::input_queue::Plan,
         display: DisplayId,
-        lock_id: crate::mac::armed_hold::LockId,
+        (lock_id, cover): (crate::mac::armed_hold::LockId, crate::mac::glow_place::Pass),
         cx: &mut Context<Self>,
     ) {
-        use crate::mac::real_input::{self, Outcome};
         let ok = self.core.read(cx).input_queue.loan_ok.clone();
         if !crate::mac::armed_hold::bind_loan(lock_id, &ok) {
             self.loan_running = false;
@@ -602,25 +600,27 @@ impl Shell {
                 .background_executor()
                 .spawn(async move {
                     let _unbind = Unbind(lock_id);
-                    let auth = crate::loan::LoanAuth { ok: &ok, lock_id };
+                    let ok = &*ok;
+                    let auth = crate::loan::LoanAuth { ok, lock_id, cover };
                     // The App Turn comes first (ADR 0030): the user's mouse
                     // is never detached while the loan waits for one.
                     let turns = match crate::loan::take_turns(display, &plan, auth) {
                         Ok(turns) => turns,
                         Err(outcome) => return (outcome, None, None, Report::default()),
                     };
-                    let baseline = crate::loan::Baseline::read(stage.as_ref(), &plan);
+                    let stage = stage.as_ref();
+                    let baseline = crate::loan::Baseline::read(stage, &plan);
                     let report = crate::loan::Reporting::default();
                     let run = || {
-                        let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
-                        let outcome = crate::loan::execute(display, plan, auth, user_allowed, &report);
+                        let before = clicks.map(|pid| (pid, popups::before()));
+                        let outcome = execute(display, plan, stage, auth, user_allowed, &report);
                         let ended = Instant::now();
                         drop(turns);
                         let popup = before
                             .filter(|_| matches!(outcome, Outcome::Done))
                             .and_then(|(pid, before)| {
-                                crate::mac::popups::opened_by_click(display, pid, &before, &ok)
-                                    .map(|popup| (pid, popup, before))
+                                let popup = popups::opened_by_click(display, pid, &before, ok)?;
+                                Some((pid, popup, before))
                             });
                         (outcome, popup, Some(ended))
                     };
@@ -671,7 +671,7 @@ impl Shell {
                         "input queue: request {id} opened pop-up {} of app {pid}; the grant is held for it",
                         popup.window
                     );
-                    crate::mac::popups::hold_began(id, display, pid, before);
+                    popups::hold_began(id, display, pid, before);
                     Self::watch_popup_hold(id, cx);
                 }
                 shell.drive_queue(cx);
@@ -709,14 +709,14 @@ impl Shell {
                 };
                 if cx
                     .background_executor()
-                    .spawn(async move { crate::mac::popups::open(window) })
+                    .spawn(async move { popups::open(window) })
                     .await
                 {
                     continue;
                 }
                 let successor = cx
                     .background_executor()
-                    .spawn(async move { crate::mac::popups::held_open(request, window) })
+                    .spawn(async move { popups::held_open(request, window) })
                     .await;
                 let released = this
                     .update(cx, |shell, cx| {

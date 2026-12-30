@@ -30,19 +30,29 @@ fn set(ids: &[u32]) -> HashSet<u32> {
 }
 
 #[test]
-fn bar_filter_tracks_moving_items_without_hiding_overlays_or_other_screens() {
+fn pictures_leave_out_the_bar_and_every_instances_glow_but_no_other_overlay() {
+    const OTHER: i32 = 40;
+    const OURS: i32 = 500;
     let area = Rect::new(-800., 100., 800., 600.);
     let mut frames = [
-        (1, 24, Rect::new(-800., 100., 800., 25.)),
-        (2, 25, Rect::new(-30., 102., 25., 22.)),
-        (3, 25, area),
-        (4, 25, Rect::new(0., 100., 25., 22.)),
-        (5, 0, Rect::new(-100., 100., 60., 30.)),
+        (1, 24, Rect::new(-800., 100., 800., 25.), OTHER),
+        (2, 25, Rect::new(-30., 102., 25., 22.), OTHER),
+        (3, 25, area, OTHER),
+        (4, 25, Rect::new(0., 100., 25., 22.), OTHER),
+        (5, 0, Rect::new(-100., 100., 60., 30.), OTHER),
+        (6, 1000, area, OURS),
+        // Another instance's glow, another app's overlay, our Input Bar and
+        // a glow on the next display.
+        (7, 1000, area, OURS + 1),
+        (8, 1000, area, OTHER),
+        (9, 1001, Rect::new(-500., 600., 200., 44.), OURS),
+        (10, 1000, Rect::new(0., 100., 800., 600.), OURS),
     ];
-    assert!(bar_windows(area, false, &frames).is_empty());
-    assert_eq!(bar_windows(area, true, &frames), set(&[1, 2]));
+    let bar = |frames: &[WindowFrame]| bar_on(area, frames).collect::<HashSet<u32>>();
+    assert_eq!(bar(&frames), set(&[1, 2]));
+    assert_eq!(glow_on(area, &frames, |pid| pid >= OURS), set(&[6, 7]));
     frames[1].2.y += 40.;
-    assert_eq!(bar_windows(area, true, &frames), set(&[1]));
+    assert_eq!(bar(&frames), set(&[1]));
 }
 
 #[test]
@@ -163,7 +173,7 @@ fn frames_with_desktop_matches_on_screen_ids_set() {
     // window opened or closed between the two calls.
     let from_frames: HashSet<u32> = super::super::cg::on_screen_frames_with_desktop()
         .into_iter()
-        .map(|(id, _, _)| id)
+        .map(|(id, ..)| id)
         .collect();
     let from_ids = super::super::cg::on_screen_ids();
     assert!(!from_frames.is_empty());

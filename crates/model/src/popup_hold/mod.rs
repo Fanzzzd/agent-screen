@@ -90,6 +90,24 @@ pub fn opened(before: &[Listed], after: &[Listed], pid: i32, display: Rect) -> O
     })
 }
 
+/// The menu a press in app `pid` opened on `display`: at the menu level, and
+/// visible after the press but not just before it. `opened` also takes a
+/// panel for a pop-up by its shape, and one of the user's can come with the
+/// app as it comes forward: that is news for the agent, and never says whose
+/// the window is.
+pub fn opened_menu(before: &[Listed], after: &[Listed], pid: i32, display: Rect) -> Option<u32> {
+    after
+        .iter()
+        .find(|w| {
+            w.pid == pid
+                && w.layer == MENU_LAYER
+                && w.alpha > 0.0
+                && on(&display, &w.bounds)
+                && !visible(before, w.window)
+        })
+        .map(|w| w.window)
+}
+
 /// What a grant does once a real click's loan is over.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum After {

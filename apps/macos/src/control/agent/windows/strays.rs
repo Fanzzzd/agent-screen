@@ -1,6 +1,5 @@
 //! Unreported windows and the catches that find them.
 
-use super::super::displays::sync_user_made;
 use crate::control::off;
 use crate::core::Core;
 use crate::mac::catch::{Authority, Catch, Hold};
@@ -20,7 +19,7 @@ use std::time::{Duration, Instant};
 /// `placeable` says whether `place_window` takes it: it does for apps the
 /// agent started; others need a handover.
 fn undecided_strays(c: &mut Core, id: DisplayId) -> Vec<Value> {
-    sync_user_made(c, id);
+    c.sync_user_made(id);
     let fresh: Vec<u32> = c
         .kept_catches
         .on(id)
@@ -50,7 +49,7 @@ fn undecided_strays(c: &mut Core, id: DisplayId) -> Vec<Value> {
         let Some(w) = shown.iter().find(|w| w.target.window_id == window) else {
             continue;
         };
-        if d.returned.contains(&window) || d.user_made.contains(&window) {
+        if d.returned.contains(&window) || d.user_made().contains(&window) {
             continue;
         }
         // Moved onto an Agent Display meanwhile, by a catch or a handover.
@@ -101,7 +100,7 @@ pub(in crate::control::agent) fn still_agents(
     cx: &mut AsyncApp,
 ) -> bool {
     core.update(cx, |c, _| {
-        sync_user_made(c, id);
+        c.sync_user_made(id);
         !undecided(c, id, target.window_id)
             && c.displays
                 .get(id)
@@ -258,7 +257,7 @@ pub(in crate::control::agent) async fn app_followed(
         let holds_some = off(cx, move || holds_some(&looked, &not_its)).await;
         let done = core.update(cx, |c, cx| {
             // What the user made in the app goes with it.
-            sync_user_made(c, from);
+            c.sync_user_made(from);
             let found = Found {
                 landed,
                 holds_some,
@@ -361,7 +360,7 @@ pub(in crate::control::agent) async fn strays(
             .map(|key| c.displays.of_session(key))
             .unwrap_or_else(|| vec![id]);
         for &display in &own {
-            sync_user_made(c, display);
+            c.sync_user_made(display);
         }
         // The session's own records count as its strays once off its
         // displays; another session's records don't (ADR 0016).
@@ -483,7 +482,7 @@ impl Holders {
 /// The windows of the display's apps that are the user's: made by them,
 /// taken back, or left with them undecided.
 pub(in crate::control::agent) fn users_windows(c: &mut Core, id: DisplayId) -> HashSet<u32> {
-    sync_user_made(c, id);
+    c.sync_user_made(id);
     let undecided = c.kept_catches.on(id).flat_map(Catch::undecided);
     let left = c
         .left_alone
@@ -492,7 +491,7 @@ pub(in crate::control::agent) fn users_windows(c: &mut Core, id: DisplayId) -> H
         .map(|(_, w)| *w);
     let mut theirs: HashSet<u32> = undecided.chain(left).collect();
     if let Some(d) = c.displays.get(id) {
-        theirs.extend(d.user_made.iter().chain(&d.returned).copied());
+        theirs.extend(d.user_made().iter().chain(&d.returned).copied());
     }
     theirs
 }

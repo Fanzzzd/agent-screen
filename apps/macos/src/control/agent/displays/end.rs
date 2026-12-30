@@ -453,6 +453,7 @@ mod tests {
             home: None,
             left: false,
             pending_recovery: false,
+            proven: false,
         }
     }
 

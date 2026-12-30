@@ -19,6 +19,7 @@ pub(crate) mod cursor_guard;
 pub(crate) mod devtools;
 pub(crate) mod display;
 pub(crate) mod edge_mask;
+pub(crate) mod glow_place;
 pub(crate) mod hang;
 pub(crate) mod hotkey;
 pub(crate) mod ime;

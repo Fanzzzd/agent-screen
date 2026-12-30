@@ -1,3 +1,4 @@
+use super::abort::{alone, send_due};
 use super::buttons::{LEFT, OTHER, RIGHT, UserButtonState, event_button_slot};
 use super::observer::{
     ObserverState, activity_here, note_user_activity, note_user_input, noted_here, now_us,
@@ -8,62 +9,64 @@ use super::{ObserverToken, TAG, UserStill, observer_user_idle, user_event};
 use agent_screen_model::app_turn::What;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType, CGMouseButton};
+use std::cell::Cell;
 
 #[test]
-fn pid_only_abort_checks_button_ownership_after_source_approval() {
+fn a_release_leaves_a_button_the_user_holds() {
     for (slot, button) in [(0, LEFT), (1, RIGHT), (2, OTHER)] {
         let state = UserButtonState::new();
-        let mut posts = Vec::new();
-        super::dispatch_abort(
-            Some(42),
-            false,
-            || {
-                state.on_delivered_at(slot, true, None);
-                true
-            },
-            button,
-            || state.snapshot(),
-            |pid| posts.push(pid),
-        );
-        assert!(posts.is_empty());
+        let due = || state.snapshot().should_release_synthetic(button);
+        let to_app = || Some((42, (1.0, 2.0)));
+        let presses = || state.on_delivered_at(slot, true, None);
+        let sent = Cell::new(0);
+        let send = || sent.set(sent.get() + 1);
+
+        // The user presses it while the release waits for its last checks.
+        let waits = |send: &dyn Fn()| {
+            presses();
+            send();
+            true
+        };
+        assert!(!send_due(due, send, waits));
+        assert_eq!(sent.get(), 0);
         state.on_delivered_at(slot, false, None);
-        super::dispatch_abort(
-            Some(42),
-            false,
-            || true,
-            button,
-            || state.snapshot(),
-            |pid| posts.push(pid),
-        );
-        assert_eq!(posts, [42]);
+        let blocks = || {
+            presses();
+            to_app()
+        };
+        assert_eq!(alone(blocks, || false, due), None);
+        state.on_delivered_at(slot, false, None);
+        let blocks = || {
+            presses();
+            false
+        };
+        assert_eq!(alone(to_app, blocks, due), None);
+
+        state.on_delivered_at(slot, false, None);
+        assert_eq!(alone(to_app, || false, due), to_app());
+        let goes = |send: &dyn Fn()| {
+            send();
+            true
+        };
+        assert!(send_due(due, send, goes));
+        assert!(!send_due(due, send, |_| false));
+        assert_eq!(sent.get(), 1);
     }
 }
 
 #[test]
-fn only_an_allowed_source_can_receive_a_pid_only_release() {
-    let state = UserButtonState::new();
-    state.on_delivered_at(1, true, None);
-    let dispatch = |source, secure, allowed| {
-        let mut posts = Vec::new();
-        super::dispatch_abort(
-            source,
-            secure,
-            || allowed,
-            LEFT,
-            || state.snapshot(),
-            |pid| posts.push(pid),
-        );
-        posts
-    };
-    assert_eq!(dispatch(Some(42), false, true), [42]);
-    assert!(dispatch(Some(42), true, true).is_empty());
-    assert!(dispatch(Some(42), false, false).is_empty());
-    assert!(dispatch(None, false, true).is_empty());
-    assert!(dispatch(Some(0), false, true).is_empty());
+fn only_an_allowed_app_gets_a_release_of_its_own() {
+    let at = (1.0, 2.0);
+    let to = |app, secure| alone(|| app, || secure, || true);
+    assert_eq!(to(Some((42, at)), false), Some((42, at)));
+    assert_eq!(to(Some((42, at)), true), None);
+    assert_eq!(to(None, false), None);
+    assert_eq!(to(Some((0, at)), false), None);
 }
 
 #[test]
 fn user_event_counts_every_kind() {
+    let _g = crate::mac::armed_hold::TEST_LOCK.lock();
     // Other tests note events too: the shared count only ever grows.
     // A move changes no button and ends no grant, and still counts.
     for kind in [CGEventType::MouseMoved, CGEventType::KeyDown] {
@@ -266,6 +269,7 @@ fn the_tidy_trusts_a_recent_live_check_of_the_same_span() {
 
 #[test]
 fn observer_ignores_agent_screen_and_hold_replay_tags() {
+    let _g = crate::mac::armed_hold::TEST_LOCK.lock();
     for tag in [
         TAG,
         crate::mac::key_hold::TAG,
@@ -448,7 +452,7 @@ fn a_touch_during_the_live_tap_check_ends_stillness() {
         activity_seq: 20,
         emergency_seq: 2,
     };
-    let input = std::cell::Cell::new(10);
+    let input = Cell::new(10);
     let during_check = || {
         input.set(11);
         Some(token)

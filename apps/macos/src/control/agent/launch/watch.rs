@@ -705,9 +705,7 @@ impl<'a> LaunchWatch<'a> {
                     target.window_id
                 );
                 core.update(cx, |c, _| {
-                    if let Some(d) = c.displays.get_mut(id) {
-                        d.user_made.insert(target.window_id);
-                    }
+                    c.displays.mark_user_made(id, [target.window_id]);
                 });
             }
             Watch::Undecided => {

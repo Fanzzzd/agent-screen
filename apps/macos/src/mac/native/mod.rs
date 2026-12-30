@@ -17,8 +17,9 @@ pub(crate) use appearance::{accent, debug_appearance, watch_colors};
 #[cfg(debug_assertions)]
 pub(crate) use appearance::{backing_scale, draws_dark, forced_appearance, set_appearance};
 pub(crate) use glow::{
-    GlowProbe, GlowShown, debug_has_no_user_screen, debug_lid_closes, debug_no_user_screen,
-    glow_hold_breath, glow_probe, has_user_screen, screen_names, show_glow,
+    GlowProbe, GlowShown, can_glow, debug_has_no_user_screen, debug_lid_closes,
+    debug_no_user_screen, glow_hold_breath, glow_probe, glow_would_cover, screen_names, show_glow,
+    user_screen_can_glow,
 };
 pub(crate) use monitors::set_reopen_pid_activated_hook;
 pub(crate) use monitors::{
@@ -148,6 +149,9 @@ pub(crate) enum Native {
     NotificationAuth(super::notify::Auth),
     /// Screens were added, removed or rearranged.
     ScreensChanged,
+    /// CoreGraphics began or finished changing a display. AppKit's screens,
+    /// which `ScreensChanged` follows, can still be the old ones.
+    DisplayChanging,
     /// A display shows another Space now. Streams and parking stay as
     /// they are: only windows stranded on a hidden Space move.
     SpaceChanged,

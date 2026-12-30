@@ -1,13 +1,32 @@
-use super::{LoanAuth, check_containment, held_element, unfit};
+use super::{Held, LoanAuth, Reporting, check_containment, held_element, unfit};
 use crate::mac::real_input::{self, Outcome};
-use crate::mac::{ax, cg, input, screenshot, windows};
+use crate::mac::{ax, cg, input, popups, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::input_queue::{Click, Drag, MenuItem};
 use agent_screen_model::open_menu::{AIM_GONE, Listed};
 use agent_screen_model::{menu_press, real_click, real_drag};
+use std::cell::OnceCell;
 use std::time::Duration;
 
 const OWN_UI: &str = "cannot send input to Agent Screen's own window";
+
+/// A loan on an Agent Display, and all that its input rests on.
+#[derive(Clone, Copy)]
+pub(super) struct Loan<'a> {
+    pub(super) display: DisplayId,
+    pub(super) area: Rect,
+    pub(super) auth: LoanAuth<'a>,
+    pub(super) user_allowed: bool,
+    pub(super) held: &'a Held,
+}
+
+impl Loan<'_> {
+    pub(super) fn contained(&self, veto: real_input::Veto<'_>) -> Result<(), &'static str> {
+        check_containment(self.display, self.area, self.auth, || {
+            self.held.lapse().or_else(veto)
+        })
+    }
+}
 
 fn approved_pid(click: &Click, user_allowed: bool, pid: i32) -> bool {
     user_allowed
@@ -101,13 +120,8 @@ fn look_changed(display: DisplayId, click: &Click) -> Option<Outcome> {
     }
 }
 
-pub(super) fn execute_click(
-    display: DisplayId,
-    area: Rect,
-    click: &Click,
-    auth: LoanAuth<'_>,
-    user_allowed: bool,
-) -> Outcome {
+pub(super) fn execute_click(loan: Loan<'_>, click: &Click, report: &Reporting) -> Outcome {
+    let (display, area) = (loan.display, loan.area);
     // A click aimed at a pop-up goes only onto it: the pop-up may have
     // closed while the request waited, and the window that hosts it is
     // still there (#348).
@@ -168,42 +182,49 @@ pub(super) fn execute_click(
     }
     let menu_target = click.menu.map(|(m, _)| m);
     // A press the user allowed reaches only the apps of the request.
-    let click_protected = |pid: i32| unapproved_protected(click, user_allowed, pid);
-    real_input::click_at(
+    let click_protected = |pid: i32| unapproved_protected(click, loan.user_allowed, pid);
+    let before_press = OnceCell::new();
+    let outcome = real_input::click_at(
         click.target,
         click.at,
         click.click,
         objc2_core_graphics::CGEventFlags(click.flags),
-        auth,
+        loan.auth,
         &real_input::Checks {
-            loan: || check_containment(display, area, auth, || None),
+            loan: |veto: real_input::Veto<'_>| loan.contained(veto),
             veto: |before_right_down: Option<&[Listed]>| {
-                click_veto(click, user_allowed, before_right_down)
+                click_veto(click, loan.user_allowed, before_right_down)
                     .or_else(|| before_right_down.is_none().then(&element_unfit).flatten())
             },
         },
         || element_kept("as its window came forward"),
-        |current_at| {
+        loan.held.binds().then_some(&before_press),
+        |press| {
             find_safe_release(
                 display,
                 (click.target, menu_target.unwrap_or(click.target)),
                 (click.at, click.at),
                 &click_protected,
                 &[],
-                current_at,
+                press,
             )
         },
         || !click_protected(click.target.pid),
-    )
+    );
+    // The app's turn is still this loan's, so only its press opens one.
+    let pid = click.target.pid;
+    if matches!(outcome, Outcome::Done)
+        && let Some(before) = before_press.get()
+        && let Some(window_id) =
+            popups::menu_opened_by_press(display, pid, before, || loan.auth.valid())
+    {
+        report.opened(WindowTarget { pid, window_id });
+    }
+    outcome
 }
 
-pub(super) fn execute_menu_item(
-    display: DisplayId,
-    area: Rect,
-    item: &MenuItem,
-    auth: LoanAuth<'_>,
-    user_allowed: bool,
-) -> Outcome {
+pub(super) fn execute_menu_item(loan: Loan<'_>, item: &MenuItem) -> Outcome {
+    let (display, area) = (loan.display, loan.area);
     if area != item.area
         || !windows::on_display(display)
             .iter()
@@ -213,15 +234,17 @@ pub(super) fn execute_menu_item(
     }
     // A press the user allowed reaches only the request's app.
     let protected = move |pid: i32| {
-        pid > 0 && !(user_allowed && pid == item.target.pid) && crate::autonomy::protected_pid(pid)
+        pid > 0
+            && !(loan.user_allowed && pid == item.target.pid)
+            && crate::autonomy::protected_pid(pid)
     };
     real_input::pick_menu_item(
         item.target,
         || Some(cg::display_bounds(display)).filter(|now| now.width > 0.0 && now.height > 0.0),
         &item.path,
-        auth,
+        loan.auth,
         &real_input::Checks {
-            loan: || check_containment(display, area, auth, || None),
+            loan: |veto: real_input::Veto<'_>| loan.contained(veto),
             veto: |at| {
                 if !area.contains(at) {
                     Some("the display geometry changed")
@@ -241,7 +264,7 @@ pub(super) fn execute_menu_item(
         // The release goes off the app's windows and the menus that may
         // still be open, and never onto a protected app or Agent Screen's
         // own window.
-        |current_at, menus| {
+        |press, menus| {
             let nowhere = WindowTarget {
                 pid: 0,
                 window_id: 0,
@@ -249,23 +272,18 @@ pub(super) fn execute_menu_item(
             find_safe_release(
                 display,
                 (nowhere, item.target),
-                (current_at, current_at),
+                (press.at, press.at),
                 &protected,
                 menus,
-                current_at,
+                press,
             )
         },
         || !protected(item.target.pid),
     )
 }
 
-pub(super) fn execute_drag(
-    display: DisplayId,
-    area: Rect,
-    plan: Drag,
-    auth: LoanAuth<'_>,
-    user_allowed: bool,
-) -> Outcome {
+pub(super) fn execute_drag(loan: Loan<'_>, plan: Drag) -> Outcome {
+    let (display, area) = (loan.display, loan.area);
     // As for a click: a drag aimed at a pop-up presses only that pop-up.
     if !input::aimed_press_reaches(plan.aim, plan.from) {
         return Outcome::Refused(AIM_GONE);
@@ -312,7 +330,7 @@ pub(super) fn execute_drag(
     // (`target`, `drop`, `from_pid`, `to_pid`): a replacement Protected App
     // appearing under the same host geometry still refuses live.
     let approved_drag_pid = move |pid: i32| {
-        user_allowed
+        loan.user_allowed
             && (pid == plan.target.pid
                 || pid == plan.drop.pid
                 || (plan.from_pid > 0 && pid == plan.from_pid)
@@ -327,9 +345,9 @@ pub(super) fn execute_drag(
         plan.from,
         plan.to,
         objc2_core_graphics::CGEventFlags(plan.flags),
-        auth,
+        loan.auth,
         &real_input::Checks {
-            loan: || check_containment(display, area, auth, || None),
+            loan: |veto: real_input::Veto<'_>| loan.contained(veto),
             veto: |at| {
                 // Recheck geometry and the window under the point before every
                 // event. A moved or covered window must not receive input at its
@@ -385,14 +403,14 @@ pub(super) fn execute_drag(
             !unapproved_protected(plan.target.pid)
                 && (plan.from_pid <= 0 || !unapproved_protected(plan.from_pid))
         },
-        |current_at| {
+        |press| {
             find_safe_release(
                 display,
                 (plan.target, plan.drop),
                 (plan.from, plan.to),
                 &unapproved_protected,
                 &[],
-                current_at,
+                press,
             )
         },
     )
@@ -413,11 +431,11 @@ fn find_safe_release(
     ends: ((f64, f64), (f64, f64)),
     unapproved_protected: &dyn Fn(i32) -> bool,
     menus: &[Rect],
-    current_at: (f64, f64),
+    held: real_drag::Held,
 ) -> Option<(f64, f64)> {
     let area = cg::display_bounds(display);
     let scene = input::DragSight::look(source, drop, area);
-    real_drag::release_point(area, ends, current_at, |p| {
+    real_drag::release_point(area, ends, held, |p| {
         let pids = scene.raw_hit_pids(p);
         let under = scene.under(p);
         let barred = menu_press::covered(menus, p)

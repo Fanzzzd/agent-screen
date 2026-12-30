@@ -9,6 +9,7 @@
 //   probe bounds ID           display ID's global bounds in points
 //   probe closet              AeroSpace's closet display's global bounds, or nothing
 //   probe touched           what the user first did with the mouse or keyboard from now on, once they do; 1 when it can't watch
+//   probe topology            the online and active displays, the lid and the session as one JSON line; null for what macOS doesn't say
 //   probe locked              1 while the screen is locked, else 0
 //   probe pixel PNG X Y       the average color of a 5x5 square, "r g b" 0-255
 //   probe span PNG Y R G B    first and last x in row Y within 40 of the color, or nothing
@@ -39,6 +40,7 @@ import AppKit
 import Carbon
 import CoreGraphics
 import Foundation
+import IOKit
 import ImageIO
 
 // The window number of an accessibility window element (HIServices, private).
@@ -186,6 +188,27 @@ case "touched":
     exit(0)
   }
   CFRunLoopRun()
+case "topology":
+  func ids(_ list: (UInt32, UnsafeMutablePointer<CGDirectDisplayID>, UnsafeMutablePointer<UInt32>) -> CGError) -> [CGDirectDisplayID]? {
+    var ids = [CGDirectDisplayID](repeating: 0, count: 64); var n: UInt32 = 0
+    guard list(64, &ids, &n) == .success, n < 64 else { return nil }
+    return Array(ids.prefix(Int(n)))
+  }
+  let online = ids { CGGetOnlineDisplayList($0, $1, $2) }
+  let active = ids { CGGetActiveDisplayList($0, $1, $2) }
+  let power = IOServiceGetMatchingService(kIOMainPortDefault, IOServiceMatching("IOPMrootDomain"))
+  let lid = IORegistryEntryCreateCFProperty(power, "AppleClamshellState" as CFString, nil, 0)?.takeRetainedValue() as? Bool
+  let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+  let facts: [String: Any] = [
+    "online": online?.map { [
+      "id": $0, "vendor": CGDisplayVendorNumber($0), "model": CGDisplayModelNumber($0), "asleep": CGDisplayIsAsleep($0) != 0,
+    ] as [String: Any] } ?? NSNull(),
+    "active": active ?? NSNull(),
+    "lid_closed": lid ?? NSNull(),
+    "locked": session?["CGSSessionScreenIsLocked"] as? Bool ?? false,
+    "console": session?["kCGSSessionOnConsoleKey"] as? Bool ?? false,
+  ]
+  print(String(data: try! JSONSerialization.data(withJSONObject: facts), encoding: .utf8)!)
 case "locked":
   let session = CGSessionCopyCurrentDictionary() as? [String: Any] ?? [:]
   print((session["CGSSessionScreenIsLocked"] as? Bool ?? false) ? 1 : 0)

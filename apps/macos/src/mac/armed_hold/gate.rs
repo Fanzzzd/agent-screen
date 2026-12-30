@@ -2,12 +2,15 @@
 //!
 //! Strict lock hierarchy (acyclic):
 //! - `POST_GATE` -> `STATE` -> `{}`
+//! - `POST_GATE` -> `glow_place::SHOWN` -> `{}`
 //! - `MOUSE_GATE` -> `real_input::TURN` -> `{}`
 //! - `TAP_CTRL` -> `{}`
 //! - `WATCHDOG_MU` -> `{}`
 
 use super::dispatch_mods_changed;
 use super::tap::TAP;
+use crate::mac::glow_place;
+use agent_screen_model::glow::place::SCREENS_CHANGED;
 use agent_screen_model::input_lock::Modifiers;
 use objc2_core_foundation::CFMachPort;
 use objc2_core_graphics::CGEvent;
@@ -55,7 +58,9 @@ pub(super) static TAP_CTRL: Mutex<()> = Mutex::new(());
 static TAP_SYNC_PENDING: AtomicBool = AtomicBool::new(false);
 
 /// Serializes final authorization verification + `CGEvent::post` for real
-/// mouse/gesture/direct posts against lock invalidation (`POST_GATE` -> `STATE`).
+/// mouse/gesture/direct posts against lock invalidation (`POST_GATE` -> `STATE`)
+/// and against the Red Glow leaving. Emergency unlock waits for it, so nothing
+/// that may block runs under it but the post itself.
 pub(super) static POST_GATE: Mutex<()> = Mutex::new(());
 
 /// Serializes `detach_mouse_if` (`MOUSE_GATE` -> `TURN`) against emergency
@@ -65,6 +70,8 @@ static MOUSE_GATE: Mutex<()> = Mutex::new(());
 pub(super) static LOCKED: AtomicBool = AtomicBool::new(false);
 pub(super) static ACTIVE_LOCK_ID: AtomicU64 = AtomicU64::new(0);
 pub(super) static EMERGENCY_SEQ: AtomicU64 = AtomicU64::new(0);
+/// See `stop_chords`.
+static STOP_CHORDS: AtomicU64 = AtomicU64::new(0);
 pub(super) static HELD_STOP_MODS: AtomicU64 = AtomicU64::new(0);
 
 pub(crate) fn locked() -> bool {
@@ -81,30 +88,78 @@ pub(crate) fn emergency_seq() -> u64 {
     EMERGENCY_SEQ.load(Ordering::Acquire)
 }
 
-/// Lock-free authorization handle tying a running Input Loan to both its
-/// queue cancellation flag and its exact hard input lock generation (`LockId`).
+/// How often the user pressed the Stop chord. A grant that began before a
+/// press leaves the pointer and front app to them, however its return is
+/// timed. A dead-man timeout is no press.
+pub(crate) fn stop_chords() -> u64 {
+    STOP_CHORDS.load(Ordering::SeqCst)
+}
+
+pub(crate) fn note_stop_chord() {
+    STOP_CHORDS.fetch_add(1, Ordering::SeqCst);
+}
+
+/// Lock-free authorization handle tying a running Input Loan to its queue
+/// cancellation flag, its exact hard input lock generation (`LockId`) and the
+/// Red Glow it started under.
 #[derive(Clone, Copy)]
 pub(crate) struct LoanGate<'a> {
     pub(crate) ok: &'a AtomicBool,
     pub(crate) lock_id: LockId,
+    pub(crate) cover: glow_place::Pass,
 }
 
 impl LoanGate<'_> {
-    pub(crate) fn valid(self) -> bool {
-        self.ok.load(Ordering::SeqCst) && is_lock_active(self.lock_id)
+    /// Whether the loan still holds the user's input, under the glow it
+    /// started under.
+    pub(in crate::mac) fn holds(self) -> bool {
+        is_lock_active(self.lock_id) && self.cover.stands()
     }
 
-    /// Atomically verify authorization and post under `POST_GATE` so emergency
-    /// unlock (`StopChord` / dead-man timeout) can never invalidate between
-    /// the final check and `CGEvent::post`, nor allow any post afterward.
+    /// Whether the loan may still act, else why not. Reads atomics only, so it
+    /// can be asked last, after everything that may block.
+    pub(crate) fn live(self) -> Result<(), &'static str> {
+        if !self.cover.stands() {
+            Err(SCREENS_CHANGED)
+        } else if !self.ok.load(Ordering::SeqCst) || !is_lock_active(self.lock_id) {
+            Err("the loan was cancelled")
+        } else {
+            Ok(())
+        }
+    }
+
+    pub(crate) fn valid(self) -> bool {
+        self.live().is_ok()
+    }
+
+    /// Atomically verify authorization and the glow, and post under
+    /// `POST_GATE`, so neither emergency unlock (`StopChord` / dead-man
+    /// timeout) nor the glow leaving can come between the final check and
+    /// `CGEvent::post`, nor allow any post afterward.
     pub(crate) fn post(self, send: impl FnOnce()) -> bool {
+        self.post_while(|| self.ok.load(Ordering::SeqCst), send)
+    }
+
+    /// As `post`, for the move that takes a held button off what it would
+    /// drop on: it may go out though the loan was cancelled.
+    pub(in crate::mac) fn post_cancelled(self, send: impl FnOnce()) -> bool {
+        self.post_while(|| true, send)
+    }
+
+    fn post_while(self, ok: impl FnOnce() -> bool, send: impl FnOnce()) -> bool {
         let _gate = POST_GATE.lock();
-        if !self.valid() {
+        if !ok() || !self.holds() {
             return false;
         }
         send();
         true
     }
+}
+
+/// Run `f` with no gated event on its way out. `f` must not block.
+pub(in crate::mac) fn between_posts<R>(f: impl FnOnce() -> R) -> R {
+    let _gate = POST_GATE.lock();
+    f()
 }
 
 /// Serialize mouse detach and emergency mouse reassociation without touching

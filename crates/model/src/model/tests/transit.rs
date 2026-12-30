@@ -39,7 +39,8 @@ fn same_handle_fresh_lifetime_and_original_home_without_a_spare_or_budget() {
     let label = d.get(7).unwrap().label();
     let targets = [users(70), users(71)];
     for t in targets {
-        d.claim_on(7, t, Origin::HandedOver, Some(home()));
+        let given = d.hand_over(7, t, &Authority::User, Some(home())).unwrap();
+        assert!(d.commit_hand_over(7, &given, None));
     }
     d.transit.enabled = true;
     assert!(d.transit_candidate(7, &targets).is_none());
@@ -52,6 +53,7 @@ fn same_handle_fresh_lifetime_and_original_home_without_a_spare_or_budget() {
     assert_eq!((display.width, display.height), (1440.0, 900.0));
     assert_eq!(d.list.len(), 1);
     assert!(display.is_unheld() && display.user_operable());
+    assert!(display.proven_records().is_empty(), "no session's any more");
     assert!(!d.in_use_by(7, Some("s")));
     assert!(!d.is_same_live_display(7, lifetime));
     assert_eq!(

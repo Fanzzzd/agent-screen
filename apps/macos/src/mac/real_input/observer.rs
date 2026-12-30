@@ -330,10 +330,27 @@ impl UserStill {
         )
     }
 
-    /// Whether no input or observer outage came since `capture`, an
-    /// emergency unlock and input during an input lock aside. Makes a WindowServer call.
-    pub(super) fn untouched(&self) -> bool {
-        self.untouched_with(observer_token, user_input_seq)
+    /// Whether no emergency unlock came since `capture`, nor, unless
+    /// `touch_allowed`, input or an observer outage. Input an input lock
+    /// swallowed is no touch. Makes a WindowServer call.
+    pub(super) fn left_alone(&self, touch_allowed: bool) -> bool {
+        self.left_alone_with(
+            touch_allowed,
+            observer_token,
+            user_input_seq,
+            crate::mac::armed_hold::emergency_seq,
+        )
+    }
+
+    pub(super) fn left_alone_with(
+        &self,
+        touch_allowed: bool,
+        token: impl FnOnce() -> Option<ObserverToken>,
+        input_seq: impl FnOnce() -> u64,
+        emergency_seq: impl FnOnce() -> u64,
+    ) -> bool {
+        (touch_allowed || self.untouched_with(token, input_seq))
+            && self.emergency_seq == emergency_seq()
     }
 
     pub(super) fn holds_with(

@@ -64,7 +64,7 @@ impl Permit {
     }
 
     fn untouched(&self) -> bool {
-        activity::session_pause().is_none() && !real_input::user_button_down() && self.still.holds()
+        activity::return_pause().is_none() && !real_input::user_button_down() && self.still.holds()
     }
 
     /// The blocking check for the user's touch comes first, so a Takeover or
@@ -133,6 +133,8 @@ impl Permit {
             display: 7,
             lifetime: (crate::model::DisplayKind::Virtual, 1),
             records: Vec::new(),
+            own: Vec::new(),
+            menu: None,
             takeover_epoch: forwarder.takeover_epoch(),
             forwarder,
         };

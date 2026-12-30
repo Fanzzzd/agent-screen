@@ -87,6 +87,9 @@ struct Target {
     document: Option<std::path::PathBuf>,
     /// Kept while the display lives, past the launch.
     kept: AtomicBool,
+    /// Windows the app made right after its display was driven, with no
+    /// press of the user's that could have.
+    opened: Mutex<Vec<u32>>,
     /// Windows left alone because the user made them.
     skipped: Mutex<Vec<u32>>,
     /// Windows left where they opened because both the agent and the user
@@ -237,6 +240,7 @@ impl Catch {
                     threads: Mutex::new(Vec::new()),
                     document,
                     kept: AtomicBool::new(kept),
+                    opened: Mutex::new(Vec::new()),
                     skipped: Mutex::new(Vec::new()),
                     undecided: Mutex::new(Vec::new()),
                     home,
@@ -287,6 +291,16 @@ impl Catch {
     /// From now on, take only windows the agent's actions make.
     pub(crate) fn keep(&self) {
         self.target.kept.store(true, Ordering::Relaxed);
+    }
+
+    /// Windows the session opened in the app.
+    pub(crate) fn opened(&self) -> Vec<WindowTarget> {
+        let windows = self.target.opened.lock();
+        let pid = self.target.pid;
+        windows
+            .iter()
+            .map(|&window_id| WindowTarget { pid, window_id })
+            .collect()
     }
 
     /// Windows the user made in the app.
@@ -484,7 +498,12 @@ extern "C" fn created(
             end_cold_start(aim.display, target.pid);
         }
         match seen.owner() {
-            Owner::Agent => {}
+            // One nobody seems to have made comes along, but proves nothing.
+            Owner::Agent => {
+                if let Some(id) = ax::window_id(window).filter(|_| agent) {
+                    target.opened.lock().push(id);
+                }
+            }
             Owner::User => {
                 tracing::info!(
                     "catch: pid {} made window {:?} while the user acted on it; theirs",

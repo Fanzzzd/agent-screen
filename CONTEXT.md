@@ -240,7 +240,7 @@ One `type` or `key` call that goes through the user's input method.
 _Avoid_: focus steal, IME mode
 
 **Red Glow** (红光):
-The red light along the user's screens while an Agent Session has, or may take, their pointer or keyboard. Without it, no real input is sent.
+The red light along the user's screens while an Agent Session has, or may take, their pointer or keyboard. With no screen of theirs connected, as with the lid closed, it shows on every Agent Display instead, for Input Loans only, and any display change ends what runs under it. Once it no longer covers what an Input Grant started under, or nothing proves that it does, the grant ends, whoever opened it, with its Input Loan, its Popup Hold and every request that waited to run in it; none of them runs once the glow is back. Without it, no real input is sent, and an Input Grant holds none of the user's back.
 _Avoid_: red edge, border, indicator, halo
 
 ## Copy conventions

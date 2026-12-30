@@ -73,7 +73,7 @@ impl Shell {
             restoring: self.restoring,
             borrowing: crate::mac::ime::borrowing(),
             watching: crate::mac::real_input::watching(),
-            no_user_screen: wanted && !crate::mac::native::has_user_screen(),
+            no_user_screen: wanted && !crate::mac::native::can_glow(),
         }
     }
 
@@ -108,8 +108,8 @@ impl Shell {
                 && input.mode_wanted()
         };
         // So may what blocks it: a Keyboard Borrow that started during those
-        // reads owns the armed hold, and with the observer or the user's
-        // last screen gone there is no glow, so no real input.
+        // reads owns the armed hold, and with the observer or the last
+        // screen for the glow gone there is no real input.
         match autonomy::open_step(mode, still, self.mode_blockers(still)) {
             OpenStep::Look => {}
             OpenStep::Blocked(blocker) => {
@@ -128,6 +128,11 @@ impl Shell {
             tracing::info!("autonomy: the user touched after the sample; no grant yet");
             self.set_mode_wait(Some(ModeWait::Hands(Busy::Active)), cx);
             self.relook_mode(sample_ms, cx);
+            return;
+        }
+        // The lock drops the user's input, so it waits for the glow.
+        if !crate::mac::native::glow_would_cover() {
+            self.mode_blocked(Blocker::GlowUnproven, cx);
             return;
         }
         let Ok((lock_id, grant_emg_seq)) = prepare_mode_grant_lock(mode, saved.pointer()) else {
@@ -302,7 +307,8 @@ impl Shell {
             )
         });
         let saved = self.real_saved.take();
-        let lock_id = self.loan_lock_id.take();
+        // Kept until the return is over, as the glow can leave during it.
+        let lock_id = self.loan_lock_id;
         self.grant_emergency_seq = None;
         if only_direct && !touched {
             if let Some(id) = lock_id {
@@ -361,6 +367,7 @@ impl Shell {
                 );
                 shell.glow.restored(Some(started.elapsed()));
                 shell.restoring = false;
+                shell.loan_lock_id = None;
                 shell.sync_glow(cx);
                 shell.core.update(cx, |core, cx| {
                     core.input_queue.ended(end);

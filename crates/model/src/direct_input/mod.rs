@@ -231,6 +231,8 @@ pub struct LiveObservation {
     /// Host + optional hosted process IDs currently under the pointer /
     /// drag-from / element target.
     pub hit_pids: Option<EndpointPids>,
+    /// The window under the pointer, from the same look as `hit_pids`.
+    pub hit_window: Option<u32>,
     /// Whether either process in `hit_pids` belongs to a Protected App.
     pub hit_protected: bool,
     /// Whether the target point hits an interactive window owned by Agent Screen.

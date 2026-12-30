@@ -11,6 +11,8 @@
 //! `CONTRACT` is the specification of the result; the bands are tuned to
 //! meet it, so a retune is an edit of these constants.
 
+pub mod place;
+
 /// What the glow shows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum Glow {

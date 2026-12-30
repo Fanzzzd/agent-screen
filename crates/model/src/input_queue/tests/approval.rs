@@ -147,7 +147,7 @@ fn a_mode_opened_grant_ends_with_the_queue_empty() {
 }
 
 #[test]
-fn an_auto_touch_restores_and_an_ask_touch_does_not() {
+fn a_stop_or_an_auto_touch_restores_and_an_ask_touch_does_not() {
     let mut q = queue();
     let a = add(&mut q, "a", 1, "drag", 0);
     assert!(q.open_by_mode(Mode::Auto, 0));
@@ -161,6 +161,18 @@ fn an_auto_touch_restores_and_an_ask_touch_does_not() {
     let b = add(&mut q, "b", 2, "drag", 2);
     assert!(q.allow(q.approval(), 2));
     assert_eq!(q.start(2), Some(b));
+    q.user_input();
+    assert!(!q.pending_end().unwrap().restore);
+    assert!(q.finish(b, 3));
+    restored(&mut q);
+
+    // The Red Glow lost its screens, as when the lid opens: nobody took over
+    // yet. A touch before the cleanup still does.
+    let c = add(&mut q, "c", 3, "drag", 4);
+    assert!(q.allow(q.approval(), 4));
+    assert_eq!(q.start(4), Some(c));
+    q.stop();
+    assert!(q.pending_end().unwrap().restore);
     q.user_input();
     assert!(!q.pending_end().unwrap().restore);
 }

@@ -27,6 +27,8 @@ pub(in crate::control) struct Transfer<'a> {
     pub(in crate::control) from: DisplayId,
     pub(in crate::control) label: &'a str,
     pub(in crate::control) to: DisplayId,
+    /// The user gave the window to `to` with their own Hand Over.
+    pub(in crate::control) given: bool,
     pub(in crate::control) to_initial: Option<crate::model::Lifetime>,
     pub(in crate::control) target: WindowTarget,
     pub(in crate::control) app: &'a str,
@@ -78,6 +80,7 @@ impl Transfer<'_> {
             due,
             auto_review,
             request_seq,
+            given: _,
         } = self;
         let prep = self.prepare(cx).await?;
         let begun = core.update(cx, |c, cx| self.begin(c, cx, &prep))?;
@@ -374,12 +377,17 @@ impl Transfer<'_> {
         // and no live holder); the turn starts only with the move.
         c.displays
             .turn_transfer_on_review(from, to, target, app, now, stranded)
-            .map(|moved| Begun {
-                moved,
-                record,
-                back,
-                wait_token,
-                review_source,
+            .map(|mut moved| {
+                if self.given {
+                    c.displays.prove_given(&mut moved);
+                }
+                Begun {
+                    moved,
+                    record,
+                    back,
+                    wait_token,
+                    review_source,
+                }
             })
             .map_err(ControlError::failed)
     }

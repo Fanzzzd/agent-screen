@@ -12,19 +12,35 @@
 // screen after the first real click, as an app that lays itself out again
 // does; `always` moves it there again each time it comes back.
 // HIDCLICK_ESCAPE_MS delays the first move. The title counts the moves
-// (escapes).
+// (escapes). With HIDCLICK_MENU=1 a right press opens a menu, as a row of
+// a chat list does, and counts then, since the menu takes the release;
+// picked counts the choices of its one item.
 import AppKit
 
 final class Target: NSView {
-  var down = 0, real = 0, clicks = 0, right = 0, escapes = 0
+  var down = 0, real = 0, clicks = 0, right = 0, picked = 0, escapes = 0
   var pending = false
   var moved = false
 
   override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
   override func mouseDown(with event: NSEvent) { press(.left) }
   override func mouseUp(with event: NSEvent) { release(event) }
-  override func rightMouseDown(with event: NSEvent) { press(.right) }
+  override func rightMouseDown(with event: NSEvent) {
+    press(.right)
+    guard ProcessInfo.processInfo.environment["HIDCLICK_MENU"] == "1" else { return }
+    if pending { right += 1 }
+    pending = false
+    show()
+    let menu = NSMenu()
+    menu.addItem(withTitle: "Pick this one", action: #selector(pick), keyEquivalent: "").target = self
+    NSMenu.popUpContextMenu(menu, with: event, for: self)
+  }
   override func rightMouseUp(with event: NSEvent) { release(event) }
+
+  @objc func pick() {
+    picked += 1
+    show()
+  }
 
   func press(_ button: CGMouseButton) {
     down += 1
@@ -65,7 +81,7 @@ final class Target: NSView {
 
   func show() {
     needsDisplay = true
-    let counts = "HID down=\(down) real=\(real) clicks=\(clicks) right=\(right) escapes=\(escapes)"
+    let counts = "HID down=\(down) real=\(real) clicks=\(clicks) right=\(right) picked=\(picked) escapes=\(escapes)"
     window?.title = counts
     if let out = ProcessInfo.processInfo.environment["HIDCLICK_OUT"] {
       try? counts.write(toFile: out, atomically: true, encoding: .utf8)

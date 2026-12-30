@@ -95,6 +95,7 @@ impl<H> Displays<H> {
         }
     }
 
+    /// `Display::claim` on display `id`. The record's serial.
     pub fn claim_on(
         &mut self,
         id: DisplayId,
@@ -107,6 +108,35 @@ impl<H> Displays<H> {
         let serial = d.record_serial(target.window_id);
         self.publish_recorded_owners();
         serial
+    }
+
+    /// Display `id` showed `target`'s closed window again: what records it
+    /// moves here, a Handover with its way home. Showing it says nothing
+    /// about whose it is, so only what proved it on this very display still
+    /// does (`Record::proven`). The claim's serial, and the records as they
+    /// were.
+    pub fn claim_reopened(
+        &mut self,
+        id: DisplayId,
+        target: WindowTarget,
+        origin: Origin,
+    ) -> (Option<u64>, Vec<(DisplayId, Record)>) {
+        let window = target.window_id;
+        let records: Vec<(DisplayId, Record)> = self
+            .list
+            .iter()
+            .filter_map(|d| Some((d.id, d.records.get(&window)?.clone())))
+            .collect();
+        let (origin, home) = records
+            .iter()
+            .find(|(_, r)| r.origin == Origin::HandedOver)
+            .or_else(|| records.first())
+            .map_or((origin, None), |(_, r)| (r.origin, r.home.clone()));
+        let serial = self.claim_on(id, target, origin, home);
+        for &(from, _) in records.iter().filter(|(from, _)| *from != id) {
+            self.forget_on(from, window);
+        }
+        (serial, records)
     }
 
     /// Put `record` back on display `id` exactly as it was, with its Origin,
@@ -314,6 +344,71 @@ impl<H> Displays<H> {
             }
         }
         out
+    }
+
+    /// Agent Screen saw the session open `targets` on display `id`, in a
+    /// launch or by the catch of an app the display started: that proves their records, or records them, unless
+    /// the user has one of them or another display does.
+    pub fn prove_opened(&mut self, id: DisplayId, targets: &[WindowTarget]) {
+        for &target in targets {
+            let window = target.window_id;
+            let elsewhere = self
+                .list
+                .iter()
+                .any(|d| d.id != id && d.records.contains_key(&window));
+            if elsewhere || self.returned_in_session(id, window) {
+                continue;
+            }
+            let Some(d) = self.get_mut(id) else {
+                return;
+            };
+            if d.released.contains(&target.pid)
+                || d.user_made.contains(&window)
+                || d.given.contains(&window)
+            {
+                continue;
+            }
+            match d.records.get_mut(&window) {
+                None => d.claim_proven(target, Origin::Launched, None),
+                Some(record) if record.target == target && !record.proven => {
+                    record.proven = true;
+                    d.bump_record_serial(window);
+                }
+                Some(_) => {}
+            }
+        }
+        self.publish_recorded_owners();
+    }
+
+    /// The user made `windows` in apps display `id` started. Whatever proved
+    /// one the session's was wrong, on any display of the session, and what
+    /// rested on its record ends. One the user handed over stays so.
+    pub fn mark_user_made(&mut self, id: DisplayId, windows: impl IntoIterator<Item = WindowId>) {
+        let Some(d) = self.get_mut(id) else {
+            return;
+        };
+        let owner = d.owner_session().map(str::to_owned);
+        let windows: Vec<WindowId> = windows.into_iter().collect();
+        d.user_made.extend(&windows);
+        let mut changed = false;
+        for d in &mut self.list {
+            if d.id != id && (owner.is_none() || d.owner_session() != owner.as_deref()) {
+                continue;
+            }
+            for &window in &windows {
+                if let Some(record) = d.records.get_mut(&window)
+                    && record.proven
+                    && record.origin != Origin::HandedOver
+                {
+                    record.proven = false;
+                    d.bump_record_serial(window);
+                    changed = true;
+                }
+            }
+        }
+        if changed {
+            self.publish_recorded_owners();
+        }
     }
 
     /// Reconcile windows macOS restored onto a newly created display `id`

@@ -37,12 +37,11 @@
 //! source back.
 
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
 
 use agent_screen_tests::{
-    Control, Holder, Value, allow_on_your_screen, at_rest, check, e2e_only_main, e2e_println, hid,
-    hidclick_app, json, locked, probe, put_back_autonomy, run, set_autonomy_file, skip, sleep_ms,
-    start_test_app, stop_test_app, tool_app_as, wait_glow, watch_glow,
+    Control, Holder, Value, allow_on_your_screen, at_rest, beside, check, e2e_only_main,
+    e2e_println, hid, hidclick_app, json, locked, probe, put_back_autonomy, run, set_autonomy_file,
+    skip, sleep_ms, start_test_app, stop_test_app, tool_app_as, wait_glow, watch_glow,
 };
 use anyhow::{Context, Result, ensure};
 
@@ -239,18 +238,16 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         "setup: the hands don't read At Rest: {}",
         control.call("debugAutonomy", json!({}))?["tracker"]["hands"]["busy"]
     );
-    let stop = AtomicBool::new(false);
-    let (reply, (glow, opened)) = std::thread::scope(|scope| {
-        let watcher = scope.spawn(|| watch_glow(&stop));
+    let (reply, seen_glow) = beside(watch_glow, || {
         let reply = control.call(
             "click",
             json!({ "sessionKey": KEY, "displayId": id, "x": middle.0, "y": middle.1,
                     "button": "left", "count": 1, "realInput": true }),
         );
         sleep_ms(800);
-        stop.store(true, Ordering::Relaxed);
-        (reply, watcher.join().unwrap_or_default())
+        reply
     });
+    let (glow, opened) = seen_glow?;
     let now = title()?;
     check(
         "at rest, a real_input click runs with no card and the user's pointer",
