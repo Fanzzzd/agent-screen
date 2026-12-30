@@ -419,7 +419,8 @@ pub(crate) async fn menu_bar_refusal(
 /// `act_on_element`'s `action` on `element` in `target`'s window, when the
 /// user may be working in another window of its app (#110): `show_menu` is
 /// refused, as the menu opens in the user's front app and takes their
-/// keyboard, and so is a press or click on a control that opens a menu.
+/// keyboard, and so is a press or click on a control that opens a menu, or
+/// text for a web field that takes it only with focus.
 /// None where the action may go ahead.
 pub(crate) async fn element_refusal(
     target: WindowTarget,
@@ -427,10 +428,21 @@ pub(crate) async fn element_refusal(
     element: &ax::Sendable,
     cx: &AsyncApp,
 ) -> Option<ControlError> {
-    if !matches!(action, "press" | "click" | "show_menu") {
+    let writes = matches!(action, "set_value" | "insert_text");
+    if !writes && !matches!(action, "press" | "click" | "show_menu") {
         return None;
     }
     let Shared { lead, app, .. } = shared(target, cx).await?;
+    if writes {
+        let e = ax::Sendable(element.get().clone());
+        return off(cx, move || ax::needs_webkit_focus(e.get()))
+            .await
+            .then(|| {
+                ControlError::failed(format!(
+                    "{lead}, so {action} was not sent: this field takes text only once it has focus, and focusing it could take the user's keyboard. Nothing was written. Wait until the user switches to another app."
+                ))
+            });
+    }
     if action == "show_menu" {
         return Some(ControlError::failed(format!(
             "{lead}, so show_menu was not sent: the menu it opens shows in {app}, the user's front app, and an open menu takes the user's keyboard. Nothing was opened. Use press or set_value on the element, or wait until the user switches to another app."

@@ -119,9 +119,37 @@ async fn a_failed_step_still_shows_the_window() {
 }
 
 #[tokio::test]
+async fn a_drag_follows_the_rows_that_a_step_before_moved() {
+    let mut script = opening();
+    script.extend([
+        ("scroll", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        ("listWindows", Ok(windows(&[5]))),
+        ("elementAction", Ok(json!({ "at": [300, 320, 100, 40] }))),
+        ("elementAction", Err("the row is out of view")),
+        ("listWindows", Ok(windows(&[5]))),
+        ("windowState", Ok(state(5, FORM))),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let (control, calls) = scripted(script);
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let steps = args(json!({ "steps": [
+        { "do": "scroll", "at": [300, 400], "direction": "down", "amount": 2 },
+        { "do": "drag", "element": 3, "to_element": 4 },
+    ] }));
+    let said = said(&call("operate", &steps, &control).await.unwrap());
+    assert!(said.contains("Step 1 ran"), "{said}");
+    assert!(said.contains("the row is out of view"), "{said}");
+    assert!(!methods(&calls).contains(&"drag".to_string()));
+}
+
+#[tokio::test]
 async fn a_row_drops_between_two_others() {
     let mut script = opening();
     script.extend([
+        ("elementAction", Ok(json!({ "at": [300, 360, 100, 40] }))),
+        ("elementAction", Ok(json!({ "at": [300, 440, 100, 40] }))),
         ("drag", Ok(json!({}))),
         ("settle", Ok(json!({}))),
         ("listWindows", Ok(windows(&[5]))),
@@ -139,7 +167,7 @@ async fn a_row_drops_between_two_others() {
     let (_, drag) = calls.iter().find(|(method, _)| method == "drag").unwrap();
     assert_eq!(
         [&drag["fromX"], &drag["fromY"], &drag["toX"], &drag["toY"]],
-        [300.0, 400.0, 300.0, 459.0]
+        [300.0, 360.0, 300.0, 459.0]
     );
 }
 
@@ -203,6 +231,8 @@ async fn an_app_with_no_window_runs_no_step_in_another_apps() {
 async fn a_refused_drop_stops_before_the_next_step() {
     let mut script = opening();
     script.extend([
+        ("elementAction", Ok(json!({ "at": [300, 400, 100, 40] }))),
+        ("elementAction", Ok(json!({ "at": [300, 440, 100, 40] }))),
         ("drag", Err("Nothing took the drop")),
         ("listWindows", Ok(windows(&[5]))),
         ("windowState", Ok(state(5, FORM))),
@@ -217,7 +247,8 @@ async fn a_refused_drop_stops_before_the_next_step() {
     ] }));
     let said = said(&call("operate", &steps, &control).await.unwrap());
     assert!(said.contains("Step 1 (drag) failed"), "{said}");
-    assert!(!methods(&calls).contains(&"elementAction".to_string()));
+    let calls = calls.lock();
+    assert!(calls.iter().all(|(_, params)| params["action"] != "press"));
 }
 
 #[tokio::test]

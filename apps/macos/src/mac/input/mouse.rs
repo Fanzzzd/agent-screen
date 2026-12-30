@@ -17,6 +17,8 @@ use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey};
 use std::time::Duration;
 
+const DRAG_STEPS: i32 = 20;
+
 #[derive(Clone, Copy)]
 pub(super) struct PointerSource<'a>(pub(super) &'a AgentStop);
 impl PointerSource<'_> {
@@ -325,8 +327,32 @@ impl Worker {
         true
     }
 
-    pub(super) fn mouse_dragged(&mut self, to: (f64, f64), button: Button, flags: CGEventFlags) {
-        self.mouse_dragged_while(to, button, flags, || true);
+    /// Move the held button from `from` to `to`, or until a system drag
+    /// session takes it there. Where to let go once `allowed` says the user
+    /// took over: short of `to`, and at least a step away from the source,
+    /// though still inside a large one.
+    pub(super) fn drag_along(
+        &mut self,
+        from: (f64, f64),
+        to: (f64, f64),
+        flags: CGEventFlags,
+        allowed: &dyn Fn() -> bool,
+    ) -> Option<(f64, f64)> {
+        for step in 1..=DRAG_STEPS {
+            let t = f64::from(step) / f64::from(DRAG_STEPS);
+            let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            self.mouse_dragged_while(at, Button::Left, flags, allowed);
+            let pause = Duration::from_millis(16);
+            let carried = self.pause_in_drag(pause, to, (Button::Left, flags), allowed);
+            let ended = self.posted.as_ref().and_then(|g| g.carried);
+            if !allowed() && !matches!(ended, Some(Carried::Taken | Carried::Unkept)) {
+                return Some(at);
+            }
+            if carried {
+                break;
+            }
+        }
+        None
     }
 
     /// A drag split across calls takes a new App Turn for each move.

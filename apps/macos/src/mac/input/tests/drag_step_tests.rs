@@ -349,7 +349,7 @@ fn a_refused_drag_step_keeps_the_last_point_for_takeover() {
     let refusal = app_turn::Busy::KeyWindow { pid, holder: 98 };
     app_turn::note(refusal);
     let mut worker = dragging(pid, true);
-    worker.mouse_dragged((220.0, 80.0), Button::Left, CGEventFlags::empty());
+    worker.mouse_dragged_while((220.0, 80.0), Button::Left, CGEventFlags::empty(), || true);
     let released_at = worker.posted.take().map(|g| g.at);
     assert_eq!(app_turn::job_done(), Some(refusal));
     assert_eq!(released_at, Some(PREVIOUS));
@@ -370,4 +370,12 @@ fn takeover_after_the_turn_prevents_the_first_drag_step() {
         worker.posted.take().map(|g| (g.at, g.moved)),
         Some((PREVIOUS, false))
     );
+}
+
+#[test]
+fn takeover_ends_a_drag_a_step_from_its_source_with_no_more_moves() {
+    let mut worker = dragging(i32::MAX - 2, true);
+    let let_go = worker.drag_along(PREVIOUS, (227.0, 232.0), CGEventFlags::empty(), &|| false);
+    assert_eq!(let_go, Some((37.0, 42.0)));
+    assert_eq!(worker.posted.take().map(|g| g.at), Some(PREVIOUS));
 }

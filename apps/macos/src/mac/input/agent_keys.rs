@@ -247,6 +247,7 @@ impl Forwarder {
         self.run(move |w| {
             if !stopped.is_set() {
                 w.select_target(target, target);
+                w.known = None;
             }
         })
         .await;

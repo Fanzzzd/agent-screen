@@ -117,6 +117,18 @@ fn uia_window_state_and_element_actions_cover_patterns_fallback_and_passwords() 
         }),
     )
     .unwrap();
+    // A drag asks where its element is now: center and size in the display.
+    let place = core
+        .dispatch(
+            1,
+            "elementAction",
+            &to_params(&element_action_req(display_id, 3, "locate")),
+        )
+        .unwrap();
+    assert!(tree.contains("at (250,240) 300×40"), "{tree}");
+    assert_eq!(place["at"], serde_json::json!([250.0, 240.0, 300, 40]));
+    assert_eq!(backend.state.lock().post_clicks.len(), 1);
+
     // 4. read_text returns text + selected; password field refuses read_text when restricted.
     let read = core
         .dispatch(

@@ -123,6 +123,31 @@ pub(crate) fn frame(element: &AXUIElement) -> Option<Rect> {
     frame_from(&position, &size)
 }
 
+/// The frame, and the part of it inside `area` and every scroll area around
+/// the element, None when they show nothing of it.
+pub(crate) fn shown_frame(element: &AXUIElement, area: Rect) -> Option<(Rect, Option<Rect>)> {
+    const DEEP: usize = 64;
+    let whole = frame(element).filter(|f| f.width > 0.0 && f.height > 0.0)?;
+    let mut shown = whole.intersection(&area);
+    let mut next = element_attribute(element, "AXParent");
+    for _ in 0..DEEP {
+        let Some(around) = next.filter(|_| shown.is_some()) else {
+            break;
+        };
+        let role = string_attribute(&around, "AXRole").unwrap_or_default();
+        if role == "AXWindow" {
+            break;
+        }
+        if role == "AXScrollArea"
+            && let Some(clip) = frame(&around)
+        {
+            shown = shown.and_then(|s| s.intersection(&clip));
+        }
+        next = element_attribute(&around, "AXParent");
+    }
+    Some((whole, shown))
+}
+
 /// The frame, None when the app says the element has none, the error when
 /// it gave no answer.
 pub(super) fn try_frame(element: &AXUIElement) -> Result<Option<Rect>, AXError> {

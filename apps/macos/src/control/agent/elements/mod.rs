@@ -3,6 +3,7 @@
 pub(super) mod act;
 mod insert_text;
 mod join;
+mod place;
 pub(super) mod stale;
 mod values_adapter;
 pub(super) mod watch;
@@ -236,6 +237,9 @@ pub(super) async fn element_action(
             cx,
         )
         .await);
+    }
+    if action == "locate" {
+        return Ok(place::locate(core, id, window.target, element, cx).await);
     }
     // A menu bar title lists its items rather than opening a menu
     // on the user's own menu bar.

@@ -100,6 +100,8 @@ pub enum UiaAction {
     ScrollIntoView,
     Increment,
     Decrement,
+    /// Where the element is now, without touching it.
+    Locate,
 }
 
 impl UiaAction {
@@ -118,6 +120,7 @@ impl UiaAction {
                 UiaError::InvalidArgument("insert_text requires a value string".into())
             })?))),
             "read_text" => Ok(Some(Self::ReadText)),
+            "locate" => Ok(Some(Self::Locate)),
             "scroll_into_view" => Ok(Some(Self::ScrollIntoView)),
             "increment" => Ok(Some(Self::Increment)),
             "decrement" => Ok(Some(Self::Decrement)),
@@ -139,6 +142,7 @@ pub enum UiaActionOutcome {
         text: Option<String>,
         selected: Option<String>,
     },
+    Located(Option<ScreenRect>),
 }
 
 #[derive(Debug, Error)]

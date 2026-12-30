@@ -41,6 +41,19 @@ impl Rect {
             && self.y < other.max_y()
             && other.y < self.max_y()
     }
+    /// The part both share, None when they share no area.
+    #[must_use]
+    pub fn intersection(&self, other: &Self) -> Option<Self> {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        self.intersects(other).then(|| {
+            Self::new(
+                x,
+                y,
+                self.max_x().min(other.max_x()) - x,
+                self.max_y().min(other.max_y()) - y,
+            )
+        })
+    }
     #[must_use]
     pub fn offset(&self, dx: f64, dy: f64) -> Self {
         Self::new(self.x + dx, self.y + dy, self.width, self.height)

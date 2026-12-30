@@ -248,3 +248,14 @@ fn a_failed_read_of_the_serials_is_never_kept_as_empty() {
     );
     assert!(fresh.load(|| -> Result<_, ()> { panic!("read again") }));
 }
+
+#[test]
+fn two_frames_share_only_what_lies_in_both() {
+    let list = Rect::new(100.0, 100.0, 300.0, 200.0);
+    let half = Rect::new(100.0, 290.0, 300.0, 20.0);
+    assert_eq!(
+        half.intersection(&list),
+        Some(Rect::new(100.0, 290.0, 300.0, 10.0))
+    );
+    assert_eq!(half.offset(0.0, 10.0).intersection(&list), None);
+}

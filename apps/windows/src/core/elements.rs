@@ -243,7 +243,10 @@ fn element_center_display_local(
     entry: &UiaElementEntry,
     display_bounds: ScreenRect,
 ) -> Option<(f64, f64)> {
-    let rect = entry.bounds?;
+    rect_center_display_local(entry.bounds?, display_bounds)
+}
+
+fn rect_center_display_local(rect: ScreenRect, display_bounds: ScreenRect) -> Option<(f64, f64)> {
     if rect.width == 0 || rect.height == 0 {
         return None;
     }
@@ -576,7 +579,7 @@ impl WindowsCore {
             }
             Err(RecvTimeoutError::Timeout) => {
                 let started = claimed.swap(true, Ordering::SeqCst);
-                if started && !matches!(action, UiaAction::ReadText) {
+                if started && !matches!(action, UiaAction::ReadText | UiaAction::Locate) {
                     Ok(UiaActionOutcome::Done {
                         note: Some("The app is still handling this action. Read the window again to see the result.".into()),
                     })
@@ -624,6 +627,16 @@ impl WindowsCore {
                 }
                 out.insert("route".into(), json!("uia"));
                 Ok(out)
+            }
+            Ok(UiaActionOutcome::Located(rect)) => {
+                let at = rect.and_then(|rect| {
+                    let (x, y) = rect_center_display_local(rect, managed.bounds)?;
+                    Some(json!([x, y, rect.width, rect.height]))
+                });
+                let at = at.ok_or_else(|| {
+                    CoreError::failed("the app gives the element no place; use at")
+                })?;
+                Ok(Map::from_iter([("at".into(), at)]))
             }
             Ok(UiaActionOutcome::Done { note }) => {
                 let mut out = Map::new();

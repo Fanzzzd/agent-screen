@@ -468,11 +468,23 @@ fn is_focused(element: &AXUIElement) -> bool {
 /// Focuses a text field in a `WebKit` page before its text is written:
 /// `WebKit` answers a write to a field without focus with success and drops
 /// it. Chromium takes the write either way, so its fields keep their focus.
-pub(crate) fn focus_webkit_field(field: &AXUIElement, allowed: impl FnOnce() -> bool) {
-    let has = |name| matches!(try_attribute(field, name), Ok(Some(_)));
-    if has("AXDOMIdentifier") && !has("ChromeAXNodeId") && !is_focused(field) {
-        set_attribute_if(field, "AXFocused", CFBoolean::new(true), allowed);
+/// False when `allowed` held the focus back: the write would be lost.
+pub(crate) fn focus_webkit_field(field: &AXUIElement, allowed: impl FnOnce() -> bool) -> bool {
+    if !needs_webkit_focus(field) {
+        return true;
     }
+    let mut let_out = false;
+    set_attribute_if(field, "AXFocused", CFBoolean::new(true), || {
+        let_out = allowed();
+        let_out
+    });
+    let_out
+}
+
+/// Whether a write to `field` first has to give it focus.
+pub(crate) fn needs_webkit_focus(field: &AXUIElement) -> bool {
+    let has = |name| matches!(try_attribute(field, name), Ok(Some(_)));
+    has("AXDOMIdentifier") && !has("ChromeAXNodeId") && !is_focused(field)
 }
 
 /// selects anything there.

@@ -55,7 +55,7 @@ pub(crate) use text::{
     MAIN_THREAD_LOOKUPS, editing, focused_text, is_focused_element, select_all, selected_range,
     set_selected_range_if, text_focus,
 };
-pub(crate) use text::{activation_focus, focus_webkit_field};
+pub(crate) use text::{activation_focus, focus_webkit_field, needs_webkit_focus};
 pub(crate) use tree::{
     Page, Snapshot, SnapshotError, in_web_area, page, page_digest, snapshot, web_actions, web_area,
     web_area_at, web_url,
@@ -67,8 +67,9 @@ pub(crate) use window::{
     host_window_element, host_window_target, in_title_strip, in_window, is_main, is_minimized,
     is_minimized_or_fullscreen, is_standard_window, make_main, make_main_if, minimize,
     omits_window, on_title_bar, set_minimized, set_minimized_if, set_position, set_size, sheets,
-    show_app, show_app_if, title_bar_element, window_element, window_is_standard, window_of,
-    window_or_sheet, windows_minimized, windows_minimized_for, windows_quick, windows_quick_status,
+    show_app, show_app_if, shown_frame, title_bar_element, window_element, window_is_standard,
+    window_of, window_or_sheet, windows_minimized, windows_minimized_for, windows_quick,
+    windows_quick_status,
 };
 
 use objc2_application_services::AXUIElement;

@@ -19,8 +19,6 @@ pub(crate) struct Interrupted {
     pub(crate) sent: bool,
 }
 
-const DRAG_STEPS: i32 = 20;
-
 /// The background route can finish with a shared app's accessibility press.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AgentClickRoute {
@@ -157,23 +155,9 @@ impl Forwarder {
                 g.drop = Some(to);
             }
             thread::sleep(Duration::from_millis(100));
-            for step in 1..=DRAG_STEPS {
-                let t = f64::from(step) / f64::from(DRAG_STEPS);
-                let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-                w.mouse_dragged(at, Button::Left, flags(m));
-                // The user took over: let go where the pointer is, short of
-                // the drop the agent was heading for. Checked after a move,
-                // so the release is at least a step away from the source,
-                // though still inside a large one.
-                if stopped.is_set() {
-                    w.mouse_up(at, Button::Left, 1, flags(m));
-                    return Ok(Dragged::Stopped(at));
-                }
-                let pause = Duration::from_millis(16);
-                let held = (Button::Left, flags(m));
-                if w.pause_in_drag(pause, to, held, &|| !stopped.is_set()) {
-                    break;
-                }
+            if let Some(at) = w.drag_along(from, to, flags(m), &|| !stopped.is_set()) {
+                w.mouse_up(at, Button::Left, 1, flags(m));
+                return Ok(Dragged::Stopped(at));
             }
             let carried = w.posted.as_ref().and_then(|g| g.carried);
             if carried.is_none() {

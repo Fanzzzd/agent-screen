@@ -637,6 +637,7 @@ impl HostBackend for SemanticMockBackend {
             .push((hwnd, runtime_id.to_vec(), action.clone()));
         match action {
             UiaAction::Press => Ok(UiaActionOutcome::Done { note: None }),
+            UiaAction::Locate => Ok(UiaActionOutcome::Located(node.bounds)),
             UiaAction::ReadText => Ok(UiaActionOutcome::ReadText {
                 text: node.value,
                 selected: Some("notes".into()),

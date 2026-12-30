@@ -141,6 +141,12 @@ impl Gate {
         self.open_if(|| self.named.look(self.at).map(|_| ()))
     }
 
+    /// As [`Self::open`], for an action that gives the element focus: not
+    /// while the user works in another window of its app.
+    pub(in crate::control::agent) fn focuses(&self) -> bool {
+        crate::mac::shared_app::posts_to(self.named.window()) && self.open()
+    }
+
     /// Whether the user took over since the call began, even when they
     /// handed the display back since.
     pub(in crate::control::agent) fn taken(&self) -> bool {

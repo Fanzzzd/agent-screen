@@ -228,11 +228,7 @@ fn read_node_recursive(
         let name = elem
             .CurrentName()
             .map_or_else(|_| String::new(), |b| b.to_string());
-        let bounds = elem.CurrentBoundingRectangle().ok().and_then(|r| {
-            let w = u32::try_from(r.right.saturating_sub(r.left)).ok()?;
-            let h = u32::try_from(r.bottom.saturating_sub(r.top)).ok()?;
-            (w > 0 && h > 0).then(|| ScreenRect::new(r.left, r.top, w, h))
-        });
+        let bounds = bounds_of(elem);
         let enabled = elem.CurrentIsEnabled().is_ok_and(BOOL::as_bool);
         let focused = elem.CurrentHasKeyboardFocus().is_ok_and(BOOL::as_bool);
         // Fail closed: if UIA cannot report `IsPassword`, treat the control as a password field.
@@ -432,6 +428,15 @@ unsafe fn execute_press(
     ))
 }
 
+/// The element's place on the screen, if it has any.
+unsafe fn bounds_of(elem: &IUIAutomationElement) -> Option<ScreenRect> {
+    // SAFETY: a property read on a valid COM `IUIAutomationElement`.
+    let r = unsafe { elem.CurrentBoundingRectangle() }.ok()?;
+    let w = u32::try_from(r.right.saturating_sub(r.left)).ok()?;
+    let h = u32::try_from(r.bottom.saturating_sub(r.top)).ok()?;
+    (w > 0 && h > 0).then(|| ScreenRect::new(r.left, r.top, w, h))
+}
+
 unsafe fn execute_read_text(elem: &IUIAutomationElement) -> UiaActionOutcome {
     // SAFETY: querying read-only COM ValuePattern and TextPattern on a valid element.
     unsafe {
@@ -531,6 +536,10 @@ unsafe fn execute_pattern(
                 pat.SetValue(&BSTR::from(current.as_str()))
                     .map_err(|e| UiaError::Platform(format!("SetValue(insert): {e}")))?;
                 Ok(UiaActionOutcome::Done { note: None })
+            }
+            UiaAction::Locate => {
+                start()?;
+                Ok(UiaActionOutcome::Located(bounds_of(elem)))
             }
             UiaAction::ReadText => {
                 start()?;

@@ -11,8 +11,9 @@ use super::schema::operate::{Do, OperateParams, Place, Step};
 use super::schema::parameters::{Coordinate, DisplayIdParam, WindowIdParam, tree_scope};
 use super::{Output, computer, displays, text, windows};
 use crate::control::{Control, ControlError, Object, Operating};
-use crate::protocol::{ControlMethod, DisplayOnlyRequest};
+use crate::protocol::{ControlMethod, DisplayOnlyRequest, ElementActionRequest};
 use crate::session::Session;
+use serde::Deserialize as _;
 use serde_json::{Value, json};
 use std::time::Duration;
 use tokio_util::sync::CancellationToken;
@@ -383,7 +384,7 @@ impl Run<'_> {
             let mut request = on_element(at, element, action, step.text);
             return send(&mut request, None, self.control, self.cancel).await;
         }
-        let from = self.point(window, step.element, Place::On, step.at)?;
+        let from = self.point(window, step.element, Place::On, step.at).await?;
         let mut input = NextAction {
             action: match step.r#do {
                 Do::Click => A::LeftClick,
@@ -405,12 +406,8 @@ impl Run<'_> {
         match step.r#do {
             Do::Drag => {
                 input.start_coordinate = from;
-                input.coordinate = self.point(
-                    window,
-                    step.to_element,
-                    step.place.unwrap_or_default(),
-                    step.to,
-                )?;
+                let place = step.place.unwrap_or_default();
+                input.coordinate = self.point(window, step.to_element, place, step.to).await?;
             }
             Do::Scroll => input.scroll_amount = step.amount,
             Do::Wait => input.duration = step.seconds.or(Some(1.0)),
@@ -420,8 +417,9 @@ impl Run<'_> {
         computer::perform(input, window, self.control, self.cancel).await
     }
 
-    /// Where in an element, as the latest view wrote it, or the point given.
-    fn point(
+    /// Where in an element, as its app says now, or the point given: steps
+    /// before may have scrolled or sorted the rows the model saw.
+    async fn point(
         &self,
         window: i64,
         element: Option<i64>,
@@ -431,13 +429,31 @@ impl Run<'_> {
         let Some(element) = element else {
             return Ok(at);
         };
-        self.control
-            .last_tree(self.display, window, tree_scope(None, None))
-            .and_then(|view| frame(&view.tree, element))
-            .map(|frame| Some(Coordinate(spot(frame, place))))
+        let request = ElementActionRequest {
+            display_id: self.display,
+            window_id: window,
+            element,
+            action: "locate".into(),
+            value: None,
+            real_input: None,
+            root: None,
+            max_depth: None,
+            purpose: None,
+            expect_seconds: None,
+        };
+        let found = self
+            .control
+            .call_cancellable(ControlMethod::ElementAction, &request, self.cancel)
+            .await?;
+        let frame = |key: &str| Frame::deserialize(found.get(key)?).ok();
+        let whole = frame("at").ok_or_else(|| {
+            ControlError::invalid(format!("element {element} has no place; use at"))
+        })?;
+        spot(whole, frame("shown").unwrap_or(whole), place)
+            .map(|point| Some(Coordinate(point)))
             .ok_or_else(|| {
                 ControlError::invalid(format!(
-                    "the latest view gives element {element} no place; use at"
+                    "that edge of element {element} is scrolled out of view. Scroll to it first"
                 ))
             })
     }
@@ -446,16 +462,29 @@ impl Run<'_> {
 /// An element's center and size.
 type Frame = [f64; 4];
 
-/// Where a tree says element `number` is: what follows "at" on its row.
-fn frame(tree: &str, number: i64) -> Option<Frame> {
-    let tag = format!("[{number}] ");
-    let row = tree
-        .lines()
-        .map(str::trim_start)
-        .find(|row| row.starts_with(&tag))?;
-    row_frame(row)
+/// The point to aim at, in the part of the element that shows: a list takes
+/// a drop near a row's edge as one between two rows.
+fn spot(whole: Frame, shown: Frame, place: Place) -> Option<[f64; 2]> {
+    let [x, y, _, height] = whole;
+    let inside = |at: f64, middle: f64, length: f64| (at - middle).abs() <= length / 2.0;
+    let edge = (height / 2.0 - 1.0).max(0.0);
+    let y = match place {
+        Place::On if inside(x, shown[0], shown[2]) && inside(y, shown[1], shown[3]) => y,
+        Place::On => return Some([shown[0], shown[1]]),
+        Place::Before => y - edge,
+        Place::After => y + edge,
+    };
+    inside(y, shown[1], shown[3]).then_some([
+        if inside(x, shown[0], shown[2]) {
+            x
+        } else {
+            shown[0]
+        },
+        y,
+    ])
 }
 
+/// Where a tree says a row's element is: what follows "at" on it.
 fn row_frame(row: &str) -> Option<Frame> {
     let (point, size) = row.rsplit_once(" at (")?.1.split_once(')')?;
     let (x, y) = point.split_once(',')?;
@@ -463,17 +492,6 @@ fn row_frame(row: &str) -> Option<Frame> {
     let height = height.split_whitespace().next()?;
     let number = |text: &str| text.trim().parse::<f64>().ok();
     Some([number(x)?, number(y)?, number(width)?, number(height)?])
-}
-
-/// The point to aim at: a list takes a drop near a row's edge as one
-/// between two rows.
-fn spot([x, y, _, height]: Frame, place: Place) -> [f64; 2] {
-    let edge = (height / 2.0 - 1.0).max(0.0);
-    match place {
-        Place::On => [x, y],
-        Place::Before => [x, y - edge],
-        Place::After => [x, y + edge],
-    }
 }
 
 /// Whether a large part of the window is a group with nothing in it, as a
@@ -498,19 +516,21 @@ mod tests {
     const TREE: &str = "[0] window \"at (1,2)\" at (640,400) 760×560\n  [1] button \"Go\" at (935,192) 112×34\n  [12] row\n  [13] group \"Page\" at (640,392) 740×460";
 
     #[test]
-    fn an_element_is_where_its_row_says() {
-        assert_eq!(frame(TREE, 0), Some([640.0, 400.0, 760.0, 560.0]));
-        assert_eq!(frame(TREE, 1), Some([935.0, 192.0, 112.0, 34.0]));
-        assert_eq!(frame(TREE, 12), None);
-        assert_eq!(frame(TREE, 2), None);
+    fn a_drop_before_or_after_a_row_lands_just_inside_its_edge() {
+        let row = [100.0, 200.0, 80.0, 24.0];
+        assert_eq!(spot(row, row, Place::On), Some([100.0, 200.0]));
+        assert_eq!(spot(row, row, Place::Before), Some([100.0, 189.0]));
+        assert_eq!(spot(row, row, Place::After), Some([100.0, 211.0]));
     }
 
     #[test]
-    fn a_drop_before_or_after_a_row_lands_just_inside_its_edge() {
+    fn a_partly_hidden_element_is_aimed_at_where_it_shows() {
+        // Only the top 6 points of the row show above the list's end.
         let row = [100.0, 200.0, 80.0, 24.0];
-        assert_eq!(spot(row, Place::On), [100.0, 200.0]);
-        assert_eq!(spot(row, Place::Before), [100.0, 189.0]);
-        assert_eq!(spot(row, Place::After), [100.0, 211.0]);
+        let top = [100.0, 191.0, 80.0, 6.0];
+        assert_eq!(spot(row, top, Place::On), Some([100.0, 191.0]));
+        assert_eq!(spot(row, top, Place::Before), Some([100.0, 189.0]));
+        assert_eq!(spot(row, top, Place::After), None);
     }
 
     #[test]

@@ -80,6 +80,8 @@ pub(crate) enum ElementOutcome {
         text: String,
         selected: Option<String>,
     },
+    /// Where the element is in the display: its center and size.
+    Located((i32, i32, i32, i32)),
     /// Nothing was done yet: the element takes a virtual pointer click.
     Click {
         right: bool,

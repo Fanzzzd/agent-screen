@@ -14,8 +14,9 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, cursor, front_pid, json, kill_ours, note_list_app,
-    our_binary, run_e2e, said_reply, sleep_ms, start_test_app, stop_test_app, window_title, within,
+    Control, Point, Value, allow_on_your_screen, check, cursor, front_pid, json, kill_ours,
+    note_list_app, our_binary, run_e2e, said_reply, sleep_ms, start_test_app, stop_test_app,
+    window_title, within,
 };
 use anyhow::{Context, Result};
 
@@ -116,6 +117,16 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
     };
     let (pointer, front) = (cursor(), front_pid());
 
+    let number = || number_of_a(c, id, list);
+    let locate = |element: u64| locate(c, id, list, element);
+    let a = number()?;
+    let place = locate(a);
+    check(
+        "a row's number gives its place",
+        is_at(&place, row(0)),
+        said_reply(&place),
+    );
+
     let (cx, cy) = row(1);
     let clicked = c.call(
         "click",
@@ -130,6 +141,18 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
         "a drag moves the first row to the end",
         "order=BCDA",
         &moved,
+    );
+    let place = locate(a);
+    check(
+        "a number seen before the drag never gives the row's old place",
+        place.is_err() || is_at(&place, row(3)),
+        said_reply(&place),
+    );
+    let place = locate(number()?);
+    check(
+        "read again, it gives the new place",
+        is_at(&place, row(3)),
+        said_reply(&place),
     );
     let undone = key("cmd+z");
     report("cmd+z undoes the move", "order=ABCD", &undone);
@@ -157,6 +180,11 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
             .is_some_and(|e| format!("{e:#}").contains("clipboard")),
         said_reply(&copied),
     );
+    undisturbed(pointer, front, pid);
+    Ok(())
+}
+
+fn undisturbed(pointer: Point, front: Option<i32>, pid: i64) {
     let now = cursor();
     check(
         "the pointer stayed where it was",
@@ -168,5 +196,31 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
         front_pid() == front && front.map(i64::from) != Some(pid),
         format!("{front:?} -> {:?}", front_pid()),
     );
-    Ok(())
+}
+
+/// The number of row A in the window's tree.
+fn number_of_a(c: &Control, id: u64, window: u64) -> Result<u64> {
+    let state = c.call(
+        "windowState",
+        json!({ "sessionKey": KEY, "displayId": id, "windowId": window, "image": false }),
+    )?;
+    let tree = state["tree"].as_str().context("tree")?;
+    let line = tree.lines().find(|line| line.contains("\"A\""));
+    let line = line.with_context(|| format!("no row A: {tree}"))?;
+    let number = line.split(['[', ']']).nth(1).context("number")?;
+    number.parse().context("number")
+}
+
+/// Where the app says a numbered element is, as `operate` asks for a drag.
+fn locate(c: &Control, id: u64, window: u64, element: u64) -> Result<Value> {
+    c.call(
+        "elementAction",
+        json!({ "sessionKey": KEY, "displayId": id, "windowId": window,
+                "element": element, "action": "locate" }),
+    )
+}
+
+fn is_at(reply: &Result<Value>, (_, y): (i64, i64)) -> bool {
+    let at = reply.as_ref().ok().and_then(|r| r["at"][1].as_f64());
+    at.is_some_and(|at| (at - f64::from(i32::try_from(y).unwrap_or(0))).abs() < 15.0)
 }

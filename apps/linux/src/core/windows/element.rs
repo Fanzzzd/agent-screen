@@ -193,7 +193,7 @@ pub(crate) async fn element_action(
     let live = LiveElement::find(&display.display_env().atspi_address, &window, target).await?;
     let what = Sent::of_action(action, gate.stamp.face(), None);
     let outcome = live
-        .perform(action, value, &|face| {
+        .perform(action, value, window.content_origin, &|face| {
             Box::pin(async { gate.open(&gate.live(face).await?, what) })
         })
         .await?;
@@ -218,6 +218,11 @@ pub(crate) async fn element_action(
             if let Some(sel) = selected {
                 out.insert("selected".into(), json!(sel));
             }
+        }
+        ElementOutcome::Located((x, y, width, height)) => {
+            let scale = display.shot_scale();
+            let at = [x, y, width, height].map(|n| f64::from(n) * scale);
+            out.insert("at".into(), json!(at));
         }
         ElementOutcome::Click { right } => {
             let button = if right {

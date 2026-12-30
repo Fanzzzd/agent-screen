@@ -512,6 +512,17 @@ async fn a_click_goes_to_where_its_element_is_by_then() {
 }
 
 #[tokio::test(flavor = "multi_thread")]
+async fn a_drag_learns_where_its_element_is_by_then() {
+    let desk = Desk::open().await;
+    let tile = desk.number(SECOND, "Tile").await;
+    desk.world
+        .change("/second/tile", |n| n.extents = (220, 100, 40, 20));
+    let place = desk.act(SECOND, tile, "locate").await.unwrap();
+    assert_eq!(place["at"], json!([340.0, 210.0, 40.0, 20.0]));
+    assert!(desk.clicks.lock().is_empty());
+}
+
+#[tokio::test(flavor = "multi_thread")]
 async fn a_click_is_refused_once_its_element_cannot_take_it() {
     let desk = Desk::open().await;
     let field = desk.number(SECOND, "Message").await;

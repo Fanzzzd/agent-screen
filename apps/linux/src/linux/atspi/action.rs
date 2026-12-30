@@ -62,13 +62,25 @@ impl LiveElement {
         Ok((f64::from(cx), f64::from(cy)))
     }
 
+    async fn place(&self, window_origin: (i32, i32)) -> Result<(i32, i32, i32, i32)> {
+        get_bounds(&self.conn, &self.target, window_origin, 1.0)
+            .await
+            .filter(|(_, _, width, height)| *width > 0 && *height > 0)
+            .context("the app gives the element no place; use at")
+    }
+
     pub(crate) async fn perform(
         &self,
         action: &str,
         value: Option<&str>,
+        window_origin: (i32, i32),
         go: &Go<'_>,
     ) -> Result<ElementOutcome> {
         match action {
+            "locate" => {
+                go(self.face().await?).await?;
+                return self.place(window_origin).await.map(ElementOutcome::Located);
+            }
             "read_text" => {
                 go(self.face().await?).await?;
                 return within(LOOK, read_element_text(&self.conn, &self.target)).await;
