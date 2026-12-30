@@ -97,23 +97,30 @@ fn clamp_point(x: f64, y: f64, bounds: (f64, f64, f64, f64)) -> (f64, f64) {
 }
 
 /// Where a contact goes down for a step of `(dx, dy)`: the safe point nearest
-/// `(x, y)` with room to travel that way. iOS takes a contact that lifts
-/// before it has travelled about 10 points for a tap.
+/// `(x, y)` with room to travel in any direction. iOS takes a contact that
+/// lifts before it has travelled about 10 points for a tap.
 fn press_point(x: f64, y: f64, dx: f64, dy: f64, bounds: (f64, f64, f64, f64)) -> (f64, f64) {
-    let with_room = |at: f64, step: f64, margin: f64, max: f64| {
-        let room = step.abs().max(margin * 2.0).min((max - margin) * 0.5);
-        if step < 0.0 {
-            at.max(margin + room)
+    let with_room = |at: f64, step: f64, min: f64, max: f64| {
+        let base = (min * 2.0).min((max - min) * 0.5);
+        let travel = step.abs().max(base).min((max - min - base).max(base));
+        let (low, high) = if step < 0.0 {
+            (min + travel, max - base)
+        } else if step > 0.0 {
+            (min + base, max - travel)
         } else {
-            at.min(max - room)
+            (min + base, max - base)
+        };
+        if low > high {
+            f64::midpoint(low, high)
+        } else {
+            at.clamp(low, high)
         }
     };
     let (x, y) = clamp_point(x, y, bounds);
-    if dx.abs() > dy.abs() {
-        (with_room(x, dx, bounds.0, bounds.1), y)
-    } else {
-        (x, with_room(y, dy, bounds.2, bounds.3))
-    }
+    (
+        with_room(x, dx, bounds.0, bounds.1),
+        with_room(y, dy, bounds.2, bounds.3),
+    )
 }
 
 /// Pure state machine mapping Viewer wheel events into single-finger touch commands.
@@ -439,6 +446,24 @@ mod tests {
     #[test]
     fn a_scroll_near_an_edge_never_taps() {
         let (min_x, max_x, min_y, max_y) = safe_bounds(SCREEN);
+        let assert_no_tap = |all: &[TouchCmd], label: &str| {
+            assert_contact_protocol(all);
+            let mut travel = 0.0;
+            let mut last = (0.0, 0.0);
+            for &cmd in all {
+                match cmd {
+                    TouchCmd::Down(x, y) => (travel, last) = (0.0, (x, y)),
+                    TouchCmd::Move(x, y) => {
+                        travel += (x - last.0).hypot(y - last.1);
+                        last = (x, y);
+                    }
+                    TouchCmd::Up(..) => {
+                        assert!(travel > 30.0, "{label} taps: {all:?}");
+                    }
+                }
+            }
+        };
+
         for (x, y, dx, dy) in [
             (645.0, min_y + 6.0, 0.0, -25.0),
             (645.0, max_y - 6.0, 0.0, 25.0),
@@ -455,22 +480,42 @@ mod tests {
                 all.extend(ts.on_wheel(ev(x, y, dx, dy, WheelPhase::Changed), ms(i * 16)));
             }
             all.extend(ts.on_wheel(ev(x, y, 0.0, 0.0, WheelPhase::Ended), ms(60)));
+            assert_no_tap(&all, &format!("({x}, {y}) by ({dx}, {dy})"));
+        }
 
-            assert_contact_protocol(&all);
-            let mut travel = 0.0;
-            let mut last = (0.0, 0.0);
-            for &cmd in &all {
-                match cmd {
-                    TouchCmd::Down(x, y) => (travel, last) = (0.0, (x, y)),
-                    TouchCmd::Move(x, y) => {
-                        travel += (x - last.0).hypot(y - last.1);
-                        last = (x, y);
-                    }
-                    TouchCmd::Up(..) => {
-                        assert!(travel > 30.0, "({x}, {y}) by ({dx}, {dy}) taps: {all:?}");
-                    }
-                }
+        // Reversing direction or switching axes after a tiny first step near an
+        // edge must still have room so the contact never lifts as a tap.
+        for (x, y, steps) in [
+            (
+                645.0,
+                min_y,
+                [(0.0, 1.0), (0.0, -25.0), (0.0, -25.0)].as_slice(),
+            ),
+            (
+                645.0,
+                max_y,
+                [(0.0, -1.0), (0.0, 25.0), (0.0, 25.0)].as_slice(),
+            ),
+            (
+                min_x,
+                1400.0,
+                [(0.0, -1.0), (-25.0, 0.0), (-25.0, 0.0)].as_slice(),
+            ),
+            (
+                max_x,
+                1400.0,
+                [(0.0, 1.0), (25.0, 0.0), (25.0, 0.0)].as_slice(),
+            ),
+            (645.0, min_y, [(0.0, 1.0), (0.0, -200.0)].as_slice()),
+            (min_x, 1400.0, [(0.0, -1.0), (-200.0, 0.0)].as_slice()),
+        ] {
+            let mut ts = TouchScroll::new();
+            let mut all = Vec::new();
+            for (i, &(dx, dy)) in (0u64..).zip(steps) {
+                all.extend(ts.on_wheel(ev(x, y, dx, dy, WheelPhase::Changed), ms(i * 16)));
             }
+            all.extend(ts.on_wheel(ev(x, y, 0.0, 0.0, WheelPhase::Ended), ms(60)));
+            assert_no_tap(&all, &format!("({x}, {y}) steps {steps:?}"));
         }
     }
 
