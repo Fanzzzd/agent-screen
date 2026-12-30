@@ -166,3 +166,59 @@ pub fn shot_scale((width, height): (f64, f64)) -> f64 {
         .min((PIXELS / (width * height)).sqrt())
         .min(1.0)
 }
+
+/// Where an element is, and the part of it that shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placed {
+    whole: Rect,
+    shown: Option<Rect>,
+}
+
+/// A [`Placed`] element's two frames for an agent, each as a center and size
+/// in screenshot pixels.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct PlacedInShot {
+    pub at: [f64; 4],
+    pub shown: [f64; 4],
+}
+
+impl Placed {
+    pub const NOWHERE: &str = "the app gives the element no place; use at";
+    pub const HIDDEN: &str =
+        "the element is scrolled out of view. Scroll to it first, then use its number again";
+
+    pub fn new(whole: Rect) -> Option<Self> {
+        whole.has_finite_area().then_some(Self {
+            whole,
+            shown: Some(whole),
+        })
+    }
+
+    /// Keep only what `frame`, such as a list around the element, shows. One
+    /// without an area says nothing.
+    #[must_use]
+    pub fn inside(self, frame: Rect) -> Self {
+        if !frame.has_finite_area() {
+            return self;
+        }
+        let shown = self.shown.and_then(|shown| shown.intersection(&frame));
+        Self { shown, ..self }
+    }
+
+    pub fn shown(&self) -> Option<Rect> {
+        self.shown
+    }
+
+    /// None when nothing of it shows on the display at `area`.
+    pub fn in_shot(&self, area: Rect, scale: f64) -> Option<PlacedInShot> {
+        let pixels = |f: Rect| {
+            let (x, y) = f.mid();
+            [x - area.x, y - area.y, f.width, f.height].map(|n| n * scale)
+        };
+        let shown = self.inside(area).shown?;
+        Some(PlacedInShot {
+            at: pixels(self.whole),
+            shown: pixels(shown),
+        })
+    }
+}

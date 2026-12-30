@@ -8,7 +8,7 @@ mod session;
 mod silence;
 mod takeover;
 
-use self::app::{APP, BUTTON, ENTRY, FRAME, LINK, Node, PANEL, World};
+use self::app::{APP, BUTTON, ENTRY, FRAME, LINK, LIST, Node, PANEL, World};
 use crate::control::{Reply, dispatch::handle_request};
 use crate::core::Core;
 use crate::core::display::{LaunchRegistry, LinuxDisplay, TakeoverState, click_lands};
@@ -519,6 +519,21 @@ async fn a_drag_learns_where_its_element_is_by_then() {
         .change("/second/tile", |n| n.extents = (220, 100, 40, 20));
     let place = desk.act(SECOND, tile, "locate").await.unwrap();
     assert_eq!(place["at"], json!([340.0, 210.0, 40.0, 20.0]));
+    assert_eq!(place["shown"], place["at"]);
+
+    // Scrolled halfway out of its list, then all the way.
+    desk.world.change("/first/box", |n| {
+        n.role = LIST;
+        n.extents = (0, 0, 400, 170);
+    });
+    let field = desk.number(FIRST, "Message").await;
+    let place = desk.act(FIRST, field, "locate").await.unwrap();
+    assert_eq!(place["at"], json!([250.0, 170.0, 200.0, 40.0]));
+    assert_eq!(place["shown"], json!([250.0, 160.0, 200.0, 20.0]));
+    desk.world
+        .change("/first/field", |n| n.extents = (150, 200, 200, 40));
+    let hidden = desk.act(FIRST, field, "locate").await.unwrap_err();
+    assert!(hidden.message.contains("out of view"), "{hidden}");
     assert!(desk.clicks.lock().is_empty());
 }
 

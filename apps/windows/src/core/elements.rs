@@ -12,7 +12,7 @@ use crate::win::windows::{MouseButton, WindowInfo, window_belongs_to_display};
 use agent_screen_mcp::protocol::{ElementActionRequest, WindowStateRequest};
 use agent_screen_model::tree::Scope;
 use agent_screen_model::{
-    model::Rect,
+    model::{Placed, Rect},
     numbers::{Epoch, Live, Sent, Stamp, Traffic},
 };
 use base64::Engine as _;
@@ -239,14 +239,15 @@ fn map_uia_error(err: UiaError) -> CoreError {
     }
 }
 
+fn rect_of(b: ScreenRect) -> Rect {
+    Rect::new(b.x.into(), b.y.into(), b.width.into(), b.height.into())
+}
+
 fn element_center_display_local(
     entry: &UiaElementEntry,
     display_bounds: ScreenRect,
 ) -> Option<(f64, f64)> {
-    rect_center_display_local(entry.bounds?, display_bounds)
-}
-
-fn rect_center_display_local(rect: ScreenRect, display_bounds: ScreenRect) -> Option<(f64, f64)> {
+    let rect = entry.bounds?;
     if rect.width == 0 || rect.height == 0 {
         return None;
     }
@@ -411,9 +412,7 @@ impl WindowsCore {
                 .elements
                 .iter()
                 .map(|e| {
-                    let frame = e.bounds.map(|b| {
-                        Rect::new(b.x.into(), b.y.into(), b.width.into(), b.height.into())
-                    });
+                    let frame = e.bounds.map(rect_of);
                     (e.index, face(&e.role, &e.name), frame)
                 })
                 .collect();
@@ -628,15 +627,21 @@ impl WindowsCore {
                 out.insert("route".into(), json!("uia"));
                 Ok(out)
             }
-            Ok(UiaActionOutcome::Located(rect)) => {
-                let at = rect.and_then(|rect| {
-                    let (x, y) = rect_center_display_local(rect, managed.bounds)?;
-                    Some(json!([x, y, rect.width, rect.height]))
-                });
-                let at = at.ok_or_else(|| {
-                    CoreError::failed("the app gives the element no place; use at")
-                })?;
-                Ok(Map::from_iter([("at".into(), at)]))
+            Ok(UiaActionOutcome::Located { bounds, around }) => {
+                let placed = bounds
+                    .and_then(|bounds| Placed::new(rect_of(bounds)))
+                    .ok_or_else(|| CoreError::failed(Placed::NOWHERE))?;
+                let window = self.resolve_display_window(managed, target.hwnd.cast_signed())?;
+                let shot = around
+                    .into_iter()
+                    .chain([window.bounds])
+                    .fold(placed, |placed, frame| placed.inside(rect_of(frame)))
+                    .in_shot(rect_of(managed.bounds), 1.0)
+                    .ok_or_else(|| CoreError::failed(Placed::HIDDEN))?;
+                Ok(Map::from_iter([
+                    ("at".into(), json!(shot.at)),
+                    ("shown".into(), json!(shot.shown)),
+                ]))
             }
             Ok(UiaActionOutcome::Done { note }) => {
                 let mut out = Map::new();

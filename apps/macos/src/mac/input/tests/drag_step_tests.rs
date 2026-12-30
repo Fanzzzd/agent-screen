@@ -373,9 +373,25 @@ fn takeover_after_the_turn_prevents_the_first_drag_step() {
 }
 
 #[test]
-fn takeover_ends_a_drag_a_step_from_its_source_with_no_more_moves() {
-    let mut worker = dragging(i32::MAX - 2, true);
-    let let_go = worker.drag_along(PREVIOUS, (227.0, 232.0), CGEventFlags::empty(), &|| false);
-    assert_eq!(let_go, Some((37.0, 42.0)));
-    assert_eq!(worker.posted.take().map(|g| g.at), Some(PREVIOUS));
+fn takeover_lets_go_a_step_away_from_both_ends_of_a_drag() {
+    let to = (227.0, 232.0);
+    for (at, let_go) in [
+        (PREVIOUS, (37.0, 42.0)),
+        ((127.0, 132.0), (127.0, 132.0)),
+        // The last move went out, and the drop has not.
+        (to, (217.0, 222.0)),
+    ] {
+        let mut worker = dragging(i32::MAX - 2, true);
+        if let Some(g) = &mut worker.posted {
+            g.at = at;
+        }
+        let stopped = worker.drag_along(PREVIOUS, to, CGEventFlags::empty(), &|| false);
+        let (x, y) = stopped.unwrap();
+        assert!((x - let_go.0).abs() < 1e-6 && (y - let_go.1).abs() < 1e-6);
+        assert_eq!(
+            worker.posted.take().map(|g| g.at),
+            Some(at),
+            "no more moves"
+        );
+    }
 }

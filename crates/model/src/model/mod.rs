@@ -27,7 +27,9 @@ pub use displays_apps::{AppHandOn, At, Found, HandOn};
 pub use displays_finish::{Finish, LastCall};
 pub use displays_kept::Kept;
 pub use displays_transit::TransitCandidate;
-pub use geometry::{FrameRequest, Rect, frame_in_shot, shot_scale, usable_area};
+pub use geometry::{
+    FrameRequest, Placed, PlacedInShot, Rect, frame_in_shot, shot_scale, usable_area,
+};
 pub use serials::{
     HELP_STEP_CHARS, HELP_STEPS, SIZE_SLOTS, SerialBook, SerialSizes, heard_apps, help_steps,
     lowest_free_serial,

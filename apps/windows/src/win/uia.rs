@@ -88,6 +88,13 @@ pub struct UiaSnapshot {
     pub depth_limited: bool,
 }
 
+/// Whether an element of the control type shows its children only inside its
+/// bounds: List, Tree, `DataGrid`, Document and Table.
+#[cfg(windows)]
+pub(crate) const fn hides_overflow(control_type: i32) -> bool {
+    matches!(control_type, 50008 | 50023 | 50028 | 50030 | 50036)
+}
+
 /// Semantic element action mirroring `act_on_element` actions.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum UiaAction {
@@ -142,7 +149,11 @@ pub enum UiaActionOutcome {
         text: Option<String>,
         selected: Option<String>,
     },
-    Located(Option<ScreenRect>),
+    /// Its bounds, and those of every list or scroll pane around it.
+    Located {
+        bounds: Option<ScreenRect>,
+        around: Vec<ScreenRect>,
+    },
 }
 
 #[derive(Debug, Error)]

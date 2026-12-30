@@ -14,7 +14,10 @@ use super::sway_ipc::SwayWindow;
 use agent_screen_model::tree::{
     Completeness, Cut, MAX_DEPTH, MAX_ELEMENTS, MAX_VISITS, TruncationReasons, cut_line,
 };
-use agent_screen_model::{model::Rect, numbers::Face};
+use agent_screen_model::{
+    model::{Placed, Rect},
+    numbers::Face,
+};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 mod action;
@@ -80,8 +83,8 @@ pub(crate) enum ElementOutcome {
         text: String,
         selected: Option<String>,
     },
-    /// Where the element is in the display: its center and size.
-    Located((i32, i32, i32, i32)),
+    /// Where the element is in the compositor.
+    Located(Placed),
     /// Nothing was done yet: the element takes a virtual pointer click.
     Click {
         right: bool,

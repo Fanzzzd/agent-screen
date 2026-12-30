@@ -19,6 +19,21 @@ use std::time::Duration;
 
 const DRAG_STEPS: i32 = 20;
 
+/// The point nearest `at` on the way `from` a drag's source `to` its target
+/// that is a step away from both: a release at the source may act on it,
+/// though still does inside a large one.
+fn short_of(from: (f64, f64), to: (f64, f64), at: (f64, f64)) -> (f64, f64) {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let length = dx.hypot(dy);
+    if length == 0.0 {
+        return from;
+    }
+    let step = 1.0 / f64::from(DRAG_STEPS);
+    let gone = (at.0 - from.0).hypot(at.1 - from.1) / length;
+    let t = gone.clamp(step, 1.0 - step);
+    (from.0 + dx * t, from.1 + dy * t)
+}
+
 #[derive(Clone, Copy)]
 pub(super) struct PointerSource<'a>(pub(super) &'a AgentStop);
 impl PointerSource<'_> {
@@ -328,9 +343,8 @@ impl Worker {
     }
 
     /// Move the held button from `from` to `to`, or until a system drag
-    /// session takes it there. Where to let go once `allowed` says the user
-    /// took over: short of `to`, and at least a step away from the source,
-    /// though still inside a large one.
+    /// session takes it there, and wait for drop targets to see it arrive.
+    /// Where to let go once `allowed` says the user took over.
     pub(super) fn drag_along(
         &mut self,
         from: (f64, f64),
@@ -338,21 +352,23 @@ impl Worker {
         flags: CGEventFlags,
         allowed: &dyn Fn() -> bool,
     ) -> Option<(f64, f64)> {
+        let held = (Button::Left, flags);
         for step in 1..=DRAG_STEPS {
             let t = f64::from(step) / f64::from(DRAG_STEPS);
             let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
             self.mouse_dragged_while(at, Button::Left, flags, allowed);
-            let pause = Duration::from_millis(16);
-            let carried = self.pause_in_drag(pause, to, (Button::Left, flags), allowed);
-            let ended = self.posted.as_ref().and_then(|g| g.carried);
-            if !allowed() && !matches!(ended, Some(Carried::Taken | Carried::Unkept)) {
-                return Some(at);
-            }
-            if carried {
+            let carried = self.pause_in_drag(Duration::from_millis(16), to, held, allowed);
+            if carried || !allowed() {
                 break;
             }
         }
-        None
+        let ended = |w: &Self| w.posted.as_ref().and_then(|g| g.carried);
+        if ended(self).is_none() && allowed() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let over = matches!(ended(self), Some(Carried::Taken | Carried::Unkept));
+        let at = self.posted.as_ref().map_or(from, |g| g.at);
+        (!over && !allowed()).then(|| short_of(from, to, at))
     }
 
     /// A drag split across calls takes a new App Turn for each move.

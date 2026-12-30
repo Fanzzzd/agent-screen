@@ -259,3 +259,18 @@ fn two_frames_share_only_what_lies_in_both() {
     );
     assert_eq!(half.offset(0.0, 10.0).intersection(&list), None);
 }
+
+#[test]
+fn an_element_shows_only_where_its_lists_and_display_do() {
+    let display = Rect::new(1000.0, 0.0, 800.0, 600.0);
+    let row = Placed::new(Rect::new(1100.0, 90.0, 200.0, 40.0)).unwrap();
+    let half = row.inside(Rect::new(1100.0, 110.0, 300.0, 200.0));
+    let shot = half.in_shot(display, 2.0).unwrap();
+    assert_eq!(shot.at, [400.0, 220.0, 400.0, 80.0]);
+    assert_eq!(shot.shown, [400.0, 240.0, 400.0, 40.0]);
+    let nothing = Rect::default();
+    assert_eq!(half.inside(nothing), half, "a frame without an area");
+    let below = row.inside(Rect::new(1100.0, 200.0, 300.0, 200.0));
+    assert_eq!(below.in_shot(display, 2.0), None);
+    assert_eq!(row.in_shot(Rect::new(0.0, 0.0, 800.0, 600.0), 2.0), None);
+}

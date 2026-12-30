@@ -160,9 +160,6 @@ impl Forwarder {
                 return Ok(Dragged::Stopped(at));
             }
             let carried = w.posted.as_ref().and_then(|g| g.carried);
-            if carried.is_none() {
-                thread::sleep(Duration::from_millis(100));
-            }
             // A drag that never moved lets go where it pressed.
             let end = if carried == Some(Carried::Unkept) {
                 from

@@ -1,7 +1,7 @@
 use super::{
-    AtspiRef, Connection, Context, ElementOutcome, Face, Result, StaleElement, SwayWindow, belongs,
-    connect_atspi, find_window_accessible, get_bounds, get_name, get_role, gone, is_password_role,
-    map_atspi_role, node_proxy,
+    AtspiRef, Connection, Context, ElementOutcome, Face, MAX_ANCESTORS, Placed, Rect, Result,
+    StaleElement, SwayWindow, belongs, connect_atspi, find_window_accessible, get_bounds, get_name,
+    get_parent, get_role, gone, hides_overflow, is_password_role, map_atspi_role, node_proxy,
     patience::{LOOK, call_timed_out, heard, is_error, said, unsupported, within},
 };
 use crate::linux::elements::Outgoing;
@@ -62,11 +62,36 @@ impl LiveElement {
         Ok((f64::from(cx), f64::from(cy)))
     }
 
-    async fn place(&self, window_origin: (i32, i32)) -> Result<(i32, i32, i32, i32)> {
-        get_bounds(&self.conn, &self.target, window_origin, 1.0)
-            .await
-            .filter(|(_, _, width, height)| *width > 0 && *height > 0)
-            .context("the app gives the element no place; use at")
+    /// The element's place, inside every list and scroll pane around it.
+    async fn placed(&self, window_origin: (i32, i32)) -> Result<Placed> {
+        let frame = async |node: &AtspiRef| {
+            let (cx, cy, width, height) = get_bounds(&self.conn, node, window_origin, 1.0).await?;
+            let [cx, cy, width, height] = [cx, cy, width, height].map(f64::from);
+            Some(Rect::new(
+                cx - width / 2.0,
+                cy - height / 2.0,
+                width,
+                height,
+            ))
+        };
+        let whole = frame(&self.target).await.and_then(Placed::new);
+        let mut placed = whole.context(Placed::NOWHERE)?;
+        let mut at = self.target.clone();
+        for _ in 0..MAX_ANCESTORS {
+            if at == self.frame {
+                return Ok(placed);
+            }
+            at = get_parent(&self.conn, &at)
+                .await
+                .map_err(|why| gone(&why))?;
+            let role = get_role(&self.conn, &at).await.map_err(|why| gone(&why))?;
+            if hides_overflow(role)
+                && let Some(clip) = frame(&at).await
+            {
+                placed = placed.inside(clip);
+            }
+        }
+        Err(StaleElement.into())
     }
 
     pub(crate) async fn perform(
@@ -79,7 +104,8 @@ impl LiveElement {
         match action {
             "locate" => {
                 go(self.face().await?).await?;
-                return self.place(window_origin).await.map(ElementOutcome::Located);
+                let placed = within(LOOK, self.placed(window_origin)).await?;
+                return Ok(ElementOutcome::Located(placed));
             }
             "read_text" => {
                 go(self.face().await?).await?;

@@ -144,7 +144,7 @@ impl Gate {
     /// As [`Self::open`], for an action that gives the element focus: not
     /// while the user works in another window of its app.
     pub(in crate::control::agent) fn focuses(&self) -> bool {
-        crate::mac::shared_app::posts_to(self.named.window()) && self.open()
+        self.open() && crate::mac::shared_app::posts_to(self.named.window()) && !self.taken()
     }
 
     /// Whether the user took over since the call began, even when they
