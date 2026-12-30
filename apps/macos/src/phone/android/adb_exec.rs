@@ -35,6 +35,9 @@ pub(crate) fn restart_server() -> Result<(), String> {
             tracing::warn!("adb: kill-server failed before restart: {err}");
         }
     }
+    adb_daemon::retire_anchor();
+    crate::phone::hub::invalidate_all_android_routes();
+    let epoch_before_start = crate::phone::hub::adb_daemon_epoch();
     let out = run_adb(&["start-server"], Duration::from_secs(8))?;
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -44,8 +47,8 @@ pub(crate) fn restart_server() -> Result<(), String> {
             stderr
         });
     }
-    adb_daemon::retire_anchor();
-    crate::phone::hub::invalidate_all_android_routes();
+    adb_daemon::poll_anchor_liveness();
+    crate::phone::hub::invalidate_android_routes_if_epoch(epoch_before_start);
     Ok(())
 }
 
