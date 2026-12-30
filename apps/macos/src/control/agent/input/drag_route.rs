@@ -1,7 +1,8 @@
 //! Background drag routing through a private DevTools pipe.
 
-use super::super::reply;
+use super::super::{Args, reply};
 use super::keyboard::forwarder_stopped;
+use super::popups::{Aimed, aimed_at};
 use super::show_pointer;
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
@@ -39,9 +40,9 @@ pub(in crate::control::agent) async fn pipe_drag(
     core: &Entity<Core>,
     id: DisplayId,
     page: devtools::Page,
-    from: (f64, f64),
-    to: (f64, f64),
+    (from, to): ((f64, f64), (f64, f64)),
     modifiers: crate::keychord::Modifiers,
+    (aim, p): (Option<Aimed>, &Args<'_>),
     cx: &mut AsyncApp,
 ) -> Reply {
     if forwarder_stopped(core, id, cx) {
@@ -53,6 +54,7 @@ pub(in crate::control::agent) async fn pipe_drag(
     show_pointer(core, id, from, true, cx)
         .focus(page.window())
         .await;
+    aimed_at(id, p, aim, from, cx).await?;
     let bits = modifier_bits(modifiers);
     let mut drag = off(cx, move || devtools::Drag::press(page, from, bits))
         .await

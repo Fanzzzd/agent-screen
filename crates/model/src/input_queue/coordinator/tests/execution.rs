@@ -417,7 +417,8 @@ fn a_popup_veto_after_the_first_click_does_not_report_nothing_sent() {
         let Plan::Click(mut click) = click_plan(1, Some(1), 1, "double_click", "App") else {
             panic!("expected a click")
         };
-        click.aim = Some(8);
+        let frame = click.frame;
+        click.aim = Some((8, frame));
         let id = submit(
             &mut input,
             &owner,
@@ -431,12 +432,8 @@ fn a_popup_veto_after_the_first_click_does_not_report_nothing_sent() {
         };
         let mut sent = Vec::new();
         for event in plan.click.events() {
-            let hit = if event == Down(veto_at) {
-                (7, 7)
-            } else {
-                (8, 8)
-            };
-            if !press_reaches(plan.aim.unwrap(), Some(hit)) {
+            let window = if event == Down(veto_at) { 7 } else { 8 };
+            if !press_reaches(plan.aim.unwrap(), Some([(window, frame); 2])) {
                 input.finish_loan(id, Some(AIM_GONE.into()), sent.contains(&Down(1)));
                 break;
             }

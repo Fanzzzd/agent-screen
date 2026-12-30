@@ -206,6 +206,16 @@ fn set_disposition_and_queue_helpers_preserve_contract() {
         front_queue_operation(ControlMethod::Click, &Args::new(&op_plain))
     );
 
+    // A repeat of a queued click after another screenshot is the same click.
+    let mut repeated = op_plain.clone();
+    repeated.insert("sawShots".into(), json!([1, 2]));
+    assert_eq!(saw_shots_arg(&Args::new(&repeated)), Some(vec![1, 2]));
+    assert_eq!(saw_shots_arg(&Args::new(&op_plain)), None);
+    assert_eq!(
+        front_queue_operation(ControlMethod::Click, &Args::new(&repeated)),
+        front_queue_operation(ControlMethod::Click, &Args::new(&op_plain))
+    );
+
     let mut forwarded = Params::new();
     copy_element_click_context(&Args::new(&op_with_meta), &mut forwarded);
     assert_eq!(forwarded.get("purpose"), Some(&json!("submit")));

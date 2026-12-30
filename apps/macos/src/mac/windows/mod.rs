@@ -32,7 +32,7 @@ pub(crate) use presence::{
     menus_after_input, menus_on, on_display, on_display_in, on_user_display, online_display_areas,
     physical_display_of, physically_on_display, presence, record_serials_handle, recorded_owner,
     recorded_owners_handle, recorded_owners_snapshot, seen_on, space_eligible_handle,
-    space_eligible_owner, window_presence,
+    space_eligible_owner, try_menus_on, window_presence,
 };
 pub(crate) use presence::{
     session_displays_handle, session_siblings, unheld_handle, unheld_lifetime,

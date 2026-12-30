@@ -75,55 +75,92 @@ pub(super) fn item_name(item: &AXUIElement, budget: &Budget) -> Option<String> {
         .find(|t| !t.trim().is_empty())
 }
 
+/// What `press_menu_item_at` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuPress {
+    Pressed,
+    /// No item there took a press: a posted click may still go out.
+    NoItem,
+    /// The menu is no longer what the press was aimed at: nothing may go out.
+    Held,
+}
+
 /// Press the menu item at a global point of an open pop-up menu, as a
 /// web page's select or an AppKit / `ExtensionKit` pop-up button shows (#205,
-/// #207). True if there was one to press. A menu tracks the real pointer, not
-/// the events posted to its app, so a posted click can't choose an item.
+/// #207). A menu tracks the real pointer, not the events posted to its app,
+/// so a posted click can't choose an item. Finding the item can wait on the
+/// app, so `still_there` is asked after that, just before the press.
 ///
 /// Hit-testing a menu item's label or checkmark can return a child element
 /// rather than the `AXMenuItem` itself, and an `ExtensionKit` `.appex` pane's
 /// menu may answer through either the `.appex` pid or the host app's pid.
-pub(crate) fn press_menu_item_at(pids: &[i32], at: (f64, f64), allowed: impl Fn() -> bool) -> bool {
-    for &pid in pids {
-        if !allowed() {
-            return false;
-        }
-        let app = application(pid);
-        // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
-        unsafe { app.set_messaging_timeout(0.15) };
-        let Some(mut el) = element_at_in(&app, at) else {
-            continue;
-        };
-        // At most 2 AXParent hops (`el`, parent, grandparent).
+pub(crate) fn press_menu_item_at(
+    pids: &[i32],
+    at: (f64, f64),
+    allowed: impl Fn() -> bool,
+    still_there: impl FnMut() -> bool,
+) -> MenuPress {
+    let arm = |e: &AXUIElement| {
+        // SAFETY: `e` is a live AX element, and setting its messaging timeout only stores the value on it.
+        unsafe { e.set_messaging_timeout(0.15) };
+    };
+    press_walk(
+        pids.iter().map(|&pid| {
+            let app = application(pid);
+            arm(&app);
+            element_at_in(&app, at).inspect(|el| arm(el))
+        }),
+        |el| string_attribute(el, "AXRole"),
+        |el| element_attribute(el, "AXParent").inspect(|el| arm(el)),
+        allowed,
+        still_there,
+        |el| {
+            // SAFETY: the action name is a live CFString and the element is live; a busy or gone app only makes the request return an error.
+            let answer = unsafe { el.perform_action(&CFString::from_static_str("AXPress")) };
+            answer == AXError::Success
+        },
+    )
+}
+
+/// `press_menu_item_at` over what each process finds at the point, asked one
+/// process at a time.
+pub(crate) fn press_walk<T>(
+    mut hits: impl Iterator<Item = Option<T>>,
+    role: impl Fn(&T) -> Option<String>,
+    parent: impl Fn(&T) -> Option<T>,
+    allowed: impl Fn() -> bool,
+    mut still_there: impl FnMut() -> bool,
+    press: impl Fn(&T) -> bool,
+) -> MenuPress {
+    while allowed()
+        && let Some(hit) = hits.next()
+    {
+        let mut el = hit;
+        // At most 2 AXParent hops (the hit, parent, grandparent).
         for _ in 0..3 {
+            let Some(e) = el else { break };
             if !allowed() {
-                return false;
+                return MenuPress::NoItem;
             }
-            // SAFETY: `el` is a live AX element, and setting its messaging timeout only stores the value on it.
-            unsafe { el.set_messaging_timeout(0.15) };
-            match menu_item_walk_step(string_attribute(&el, "AXRole").as_deref()) {
+            match menu_item_walk_step(role(&e).as_deref()) {
                 MenuWalkStep::Press => {
-                    if !allowed() {
-                        return false;
+                    if !still_there() {
+                        return MenuPress::Held;
                     }
-                    // SAFETY: the action name is a live CFString and the element is live; a busy or gone app only makes the request return an error.
-                    if unsafe { el.perform_action(&CFString::from_static_str("AXPress")) }
-                        == AXError::Success
-                    {
-                        return true;
+                    if !allowed() {
+                        return MenuPress::NoItem;
+                    }
+                    if press(&e) {
+                        return MenuPress::Pressed;
                     }
                     break;
                 }
                 MenuWalkStep::Stop => break,
-                MenuWalkStep::Up => {}
+                MenuWalkStep::Up => el = parent(&e),
             }
-            let Some(parent) = element_attribute(&el, "AXParent") else {
-                break;
-            };
-            el = parent;
         }
     }
-    false
+    MenuPress::NoItem
 }
 
 /// Dismiss an open pop-up menu (`AXMenu`) at `at` through `AXCancel` when a

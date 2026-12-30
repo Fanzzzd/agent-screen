@@ -219,12 +219,9 @@ pub(super) async fn title_bar_for(
     aim: Option<Aimed>,
     cx: &mut AsyncApp,
 ) -> Option<Grab> {
-    title_bar_at(id, at, cx).await.filter(|grab| {
-        let window = grab.target.window_id;
-        aim.is_none_or(|aim| {
-            agent_screen_model::open_menu::press_reaches(aim.window, Some((window, window)))
-        })
-    })
+    title_bar_at(id, at, cx)
+        .await
+        .filter(|grab| aim.is_none_or(|aim| aim.popup.0 == grab.target.window_id))
 }
 
 /// Move a held window as far as the pointer moved from the press.

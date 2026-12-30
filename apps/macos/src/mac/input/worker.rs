@@ -6,6 +6,7 @@ use super::stamping::stamp_routing;
 use super::{Admit, Button, Refused, SSEventSetIntegerField};
 use crate::model::WindowTarget;
 use agent_screen_model::key_window::{Focus, Lost};
+use agent_screen_model::open_menu::Framed;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
@@ -81,13 +82,13 @@ pub(super) struct Worker {
     /// The window whose app's user window took focus as a click checked for
     /// it was about to go out, so nothing was sent.
     pub(super) front_took: Option<WindowTarget>,
-    /// Set when a bound click's press was held back because the element's
-    /// window was no longer at the point.
+    /// Set when a click's press was held back because the element's window
+    /// was no longer at the point, or the pop-up there moved.
     pub(super) moved: bool,
     /// For an agent's press aimed at a pop-up its screenshot showed: that
-    /// pop-up's window. A press that would hit another window goes nowhere
-    /// (`open_menu::press_reaches`).
-    pub(super) aim: Option<u32>,
+    /// pop-up. A press that would hit another window, or this one elsewhere,
+    /// goes nowhere (`open_menu::press_reaches`).
+    pub(super) aim: Option<Framed>,
     /// Set when a press was held back because the pop-up it was aimed at
     /// was no longer at the point.
     pub(super) closed: bool,

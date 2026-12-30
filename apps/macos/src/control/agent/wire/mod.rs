@@ -109,6 +109,15 @@ pub(in crate::control) fn session_key_arg(p: &Args<'_>) -> Option<String> {
     p.string("sessionKey").filter(|k| !k.is_empty())
 }
 
+const SAW_SHOTS: &str = "sawShots";
+
+/// The `shotId`s of the pictures of the display the call was made with. None
+/// from a client that never names them.
+pub(in crate::control) fn saw_shots_arg(p: &Args<'_>) -> Option<Vec<u64>> {
+    let saw = p.raw().get(SAW_SHOTS)?.as_array()?;
+    Some(saw.iter().filter_map(Value::as_u64).collect())
+}
+
 pub(in crate::control) fn window_id_arg(p: &Args<'_>) -> Option<i64> {
     p.int("windowId")
 }

@@ -3,7 +3,7 @@
 use super::Args;
 use super::displays::changes::{SettleFor, settle_display, wait_until_still};
 use super::displays::lifetime::{acting_display, display};
-use super::input::popups::{add_popup_note, remember_shot};
+use super::input::popups::{ShotStart, add_popup_note, remember_shot};
 use super::user_display::{display_binding, display_size, live_user_display_guard};
 use super::windows::strays::add_strayed;
 use crate::control::server::ControlError;
@@ -216,22 +216,28 @@ pub(super) async fn screenshot(
         }
         None => pixels,
     };
-    let (shot, listed) = cx
+    let named = super::wire::saw_shots_arg(p).is_some();
+    let start = core.read_with(cx, |c, _| {
+        ShotStart::new(&c.displays, id, named, region.is_none(), opts.settle)
+    });
+    let (shot, menus, windows) = cx
         .background_executor()
         .spawn(async move {
             // The pop-ups the picture shows and the windows a
             // press can reach, read as it is taken.
-            let listed = (windows::menus_on(id), crate::mac::input::reachable_listed());
+            let menus = windows::try_menus_on(id);
+            let windows = crate::mac::input::reachable_listed();
             let shot = capture::display(id, pixels, format, region)?;
-            Ok::<_, String>((encode_shot(&shot), listed))
+            Ok::<_, String>((encode_shot(&shot), menus, windows))
         })
         .await
         .map_err(ControlError::failed)?;
+    let mut result = shot.into_json();
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
+    } else {
+        result["shotId"] = json!(remember_shot(id, start, menus, windows));
     }
-    remember_shot(id, listed);
-    let mut result = shot.into_json();
     result["scale"] = json!(scale);
     add_strayed(core, id, &mut result, cx);
     add_popup_note(id, &mut result);

@@ -333,10 +333,10 @@ pub(in crate::control) fn element_operation(p: &Args<'_>) -> String {
     format!("elementAction {call}")
 }
 
-/// Copy session and negotiation metadata from an `elementAction` request into
+/// Copy the session, the pictures it has and negotiation metadata from an `elementAction` request into
 /// the synthesized `click` parameters queued on its behalf.
 pub(in crate::control) fn copy_element_click_context(p: &Args<'_>, params: &mut Params) {
-    for key in ["sessionKey", "purpose", "expectSeconds"] {
+    for key in ["sessionKey", super::SAW_SHOTS, "purpose", "expectSeconds"] {
         if let Some(value) = p.raw().get(key) {
             params.insert(key.into(), value.clone());
         }
