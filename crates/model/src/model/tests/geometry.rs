@@ -272,5 +272,9 @@ fn an_element_shows_only_where_its_lists_and_display_do() {
     assert_eq!(half.inside(nothing), half, "a frame without an area");
     let below = row.inside(Rect::new(1100.0, 200.0, 300.0, 200.0));
     assert_eq!(below.in_shot(display, 2.0), None);
+    let sliver = row.inside(Rect::new(1100.0, 129.0, 300.0, 200.0));
+    assert_eq!(sliver.in_shot(display, 0.5), None, "one point shows");
+    let line = Placed::new(Rect::new(1100.0, 90.0, 200.0, 1.0)).unwrap();
+    assert!(line.in_shot(display, 1.0).is_some(), "it is no higher");
     assert_eq!(row.in_shot(Rect::new(0.0, 0.0, 800.0, 600.0), 2.0), None);
 }

@@ -194,6 +194,10 @@ impl Placed {
         })
     }
 
+    /// Fewer points than this may be rounded away on the way to the app, and
+    /// the element next to it would get the input.
+    const ENOUGH: f64 = 4.0;
+
     /// Keep only what `frame`, such as a list around the element, shows. One
     /// without an area says nothing.
     #[must_use]
@@ -201,7 +205,13 @@ impl Placed {
         if !frame.has_finite_area() {
             return self;
         }
+        let whole = self.whole;
+        let enough = |shown: &Rect| {
+            shown.width >= whole.width.min(Self::ENOUGH)
+                && shown.height >= whole.height.min(Self::ENOUGH)
+        };
         let shown = self.shown.and_then(|shown| shown.intersection(&frame));
+        let shown = shown.filter(enough);
         Self { shown, ..self }
     }
 
