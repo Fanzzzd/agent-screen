@@ -3,6 +3,7 @@ use super::monitors::screen_number;
 use agent_screen_model::glow;
 use agent_screen_model::glow::Glow;
 use agent_screen_model::glow::place::{Cover, Place};
+use agent_screen_model::model::Rect;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
@@ -176,11 +177,10 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
     let Some(mtm) = MainThreadMarker::new() else {
         return GlowShown::OFF;
     };
-    let since = crate::mac::cg::display_change_state();
     GLOW.with(|g| {
         let mut g = g.borrow_mut();
         let Some(look) = glow::look(state) else {
-            glow_place::replace(None, since, || {
+            glow_place::replace(None, &[], || {
                 for screen in &g.screens {
                     screen.window.orderOut(None);
                     screen.root.removeAllAnimations();
@@ -244,13 +244,29 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
         }
         let cover = place.cover(&g.began, glow::covers_all(&expected, &shown));
         let shown = GlowShown { cover, fresh };
-        glow_place::replace(shown.covered().then_some(place), since, || {
+        let frames = window_frames(&g.screens, mtm);
+        glow_place::replace(shown.covered().then_some(place), &frames, || {
             for screen in replaced {
                 screen.window.orderOut(None);
             }
         });
         shown
     })
+}
+
+/// The visible glow windows' frames in CoreGraphics' global coordinates.
+fn window_frames(screens: &[GlowScreen], mtm: MainThreadMarker) -> Vec<Rect> {
+    let main = objc2_app_kit::NSScreen::screens(mtm).firstObject();
+    let height = main.map_or(0.0, |screen| screen.frame().size.height);
+    screens
+        .iter()
+        .filter(|s| s.window.isVisible())
+        .map(|s| s.window.frame())
+        .map(|f| {
+            let top = height - f.origin.y - f.size.height;
+            Rect::new(f.origin.x, top, f.size.width, f.size.height)
+        })
+        .collect()
 }
 
 fn number(value: f64) -> Retained<AnyObject> {
@@ -469,7 +485,7 @@ fn build_glow(
 pub(crate) struct GlowProbe {
     pub display: u32,
     pub window: u32,
-    pub frame: crate::model::Rect,
+    pub frame: Rect,
     pub visible: bool,
     pub ignores_mouse: bool,
     pub level: isize,
@@ -549,7 +565,7 @@ pub(crate) fn glow_probe() -> Vec<GlowProbe> {
                 GlowProbe {
                     display: s.display,
                     window: super::window_number(&s.window),
-                    frame: crate::model::Rect::new(s.frame.origin.x, s.frame.origin.y, w, h),
+                    frame: Rect::new(s.frame.origin.x, s.frame.origin.y, w, h),
                     visible: s.window.isVisible(),
                     ignores_mouse: s.window.ignoresMouseEvents(),
                     level: s.window.level(),

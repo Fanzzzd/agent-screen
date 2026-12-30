@@ -7,7 +7,8 @@
 //! the glow then shows on all of them. A sleeping screen stays online and
 //! rules that out, since nobody can see the glow.
 
-use crate::model::DisplayRole;
+use crate::model::{DisplayRole, Rect};
+use crate::open_menu::same_frame;
 #[cfg(not(test))]
 use crate::prelude::*;
 use alloc::collections::BTreeSet;
@@ -38,6 +39,13 @@ pub struct Reading<'a> {
     /// Which display change both lists are from, as a count that only goes
     /// up. None when one was under way or came between them.
     pub change: Option<u64>,
+}
+
+/// One display macOS draws on, and its global bounds.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Drawn {
+    pub role: DisplayRole,
+    pub bounds: Rect,
 }
 
 /// Every Agent Display, from any instance, with no screen of the user's
@@ -137,6 +145,24 @@ impl Place {
     /// comes back here.
     pub fn goes_on(&self, next: &Self) -> bool {
         *self != Self::Nowhere && *next != Self::Nowhere && !self.moved(next)
+    }
+
+    /// Whether glow windows with these `frames` cover every display macOS
+    /// draws on here, the user's or the Agent Displays, as `active` lists
+    /// them, None when they couldn't be read. A mirrored display shares its
+    /// bounds with the one it mirrors.
+    pub fn covered_by(&self, active: Option<&[Drawn]>, frames: &[Rect]) -> bool {
+        let role = match self {
+            Self::Nowhere => return false,
+            Self::Users(_) => DisplayRole::User,
+            Self::Agents(_) => DisplayRole::Agent,
+        };
+        let mut here = active
+            .into_iter()
+            .flatten()
+            .filter(|d| d.role == role)
+            .peekable();
+        here.peek().is_some() && here.all(|d| frames.iter().any(|f| same_frame(f, &d.bounds)))
     }
 
     /// How the glow stands here once it came on at `began`; `everywhere`
@@ -354,5 +380,39 @@ mod tests {
         }
         assert!(shown.moved(&Place::Users(set(&[BUILTIN]))));
         assert!(!Place::Nowhere.moved(&shown));
+    }
+
+    #[test]
+    fn the_glow_covers_only_every_display_drawn_on_as_it_lies_now() {
+        let at = |x| Rect::new(x, 0.0, 800.0, 600.0);
+        let on = |role, x| Drawn {
+            role,
+            bounds: at(x),
+        };
+        let (user, agent, closet) = (DisplayRole::User, DisplayRole::Agent, DisplayRole::Closet);
+        let users = Place::Users(set(&[BUILTIN]));
+        let a = on(user, 0.0);
+        let covered = |active: &[Drawn], frames: &[Rect]| users.covered_by(Some(active), frames);
+
+        assert!(covered(&[a], &[at(0.0)]));
+        let b = on(user, 800.0);
+        assert!(!covered(&[a, b], &[at(0.0)]), "AppKit lacks the new screen");
+        assert!(covered(&[a, b], &[at(0.0), at(800.0)]));
+        let moved = on(user, -800.0);
+        assert!(!covered(&[a, moved], &[at(0.0), at(800.0)]), "it moved");
+        assert!(covered(&[a, a], &[at(0.0)]), "a mirror shares its bounds");
+        let theirs = [a, on(agent, 800.0), on(closet, 1600.0)];
+        assert!(covered(&theirs, &[at(0.0)]), "only the user's count");
+        assert!(
+            !covered(&[on(agent, 800.0)], &[at(0.0)]),
+            "the lid closed, or all of the user's sleep"
+        );
+        assert!(!users.covered_by(None, &[at(0.0)]), "CoreGraphics failed");
+
+        let agents = Place::Agents(alone(&[MAIN, TARGET], 4));
+        let both = [on(agent, 0.0), on(agent, 800.0)];
+        assert!(!agents.covered_by(Some(&both), &[at(0.0)]));
+        assert!(agents.covered_by(Some(&both), &[at(0.0), at(800.0)]));
+        assert!(!Place::Nowhere.covered_by(Some(&both), &[at(0.0), at(800.0)]));
     }
 }

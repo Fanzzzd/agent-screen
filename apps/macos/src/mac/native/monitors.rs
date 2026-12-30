@@ -234,7 +234,6 @@ pub(crate) fn watch_screens() {
         forget_menu_bars();
         forget_screens();
         forget_glow_screens();
-        crate::mac::glow_place::appkit_changed();
         crate::mac::app::forget_screen_names();
         send(Native::ScreensChanged);
     });

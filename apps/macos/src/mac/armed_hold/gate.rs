@@ -100,12 +100,6 @@ impl LoanGate<'_> {
         self.ok.load(Ordering::SeqCst) && is_lock_active(self.lock_id)
     }
 
-    /// Whether the loan goes on, though a display change may hold its next
-    /// event until the glow follows.
-    pub(crate) fn goes_on(self) -> bool {
-        self.valid() && !self.cover.ended()
-    }
-
     /// Atomically verify authorization and the glow, and post under
     /// `POST_GATE`, so neither emergency unlock (`StopChord` / dead-man
     /// timeout) nor the glow leaving can come between the final check and

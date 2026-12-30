@@ -5,108 +5,82 @@
 //! `POST_GATE` -> `SHOWN` -> `{}`
 
 use super::{armed_hold, cg};
-use crate::model::DisplayId;
-use agent_screen_model::glow::place::{self, Alone, Online, Place, Reading};
+use crate::model::{DisplayId, Rect};
+use agent_screen_model::glow::place::{self, Alone, Drawn, Online, Place, Reading};
 use agent_screen_model::model::DisplayRole;
 use parking_lot::Mutex;
-use std::collections::BTreeSet;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
-use std::time::{Duration, Instant};
 
 unsafe extern "C" {
     // Takes only an integer and answers from WindowServer's tables.
     safe fn CGDisplayIsAsleep(display: u32) -> u32;
 }
 
+struct Shown {
+    place: Place,
+    /// The display change after which the glow covered every screen of
+    /// `place`, None while that isn't proven.
+    covered: Option<u64>,
+}
+
 /// Where the glow shows now.
-static SHOWN: Mutex<Place> = Mutex::new(Place::Nowhere);
+static SHOWN: Mutex<Shown> = Mutex::new(Shown {
+    place: Place::Nowhere,
+    covered: None,
+});
 
 /// Counts how often what was allowed under the glow ended with it.
 static ENDED: AtomicU64 = AtomicU64::new(0);
 
-/// The display change after which the glow was last seen on every screen it
-/// belongs on, or `NO_CHANGE`.
-static COVERED: AtomicU64 = AtomicU64::new(NO_CHANGE);
-const NO_CHANGE: u64 = u64::MAX;
-
-/// The display change AppKit last told of the screens after.
-static APPKIT_KNOWS: AtomicU64 = AtomicU64::new(NO_CHANGE);
-
-/// How long after a display change AppKit's screens count as current with
-/// no word from it: some changes never reach it.
-pub(crate) const APPKIT_LAG: Duration = Duration::from_millis(500);
-
-/// How long a loan on the user's screens waits for the glow to cover them
-/// again after a display change.
-const REGLOW: Duration = Duration::from_millis(1500);
-
-/// The glow shows on every display of `place`, or `Nowhere` when a screen
-/// lacks it, as of display change `covered`, None when that isn't known.
-/// Once this returns, nothing that `place` ends is still going out: it waits
-/// for the event being posted, and `Pass` refuses the next.
-fn publish(place: Place, covered: Option<u64>) {
+/// The glow shows at `shown`, `Nowhere` when a screen lacks it. That ends
+/// what ran unless its place goes on and is proven covered. Once this
+/// returns, nothing it ends is still going out: it waits for the event being
+/// posted, and `Pass` refuses the next.
+fn publish(shown: Shown) {
     let before = armed_hold::between_posts(|| {
-        let mut shown = SHOWN.lock();
-        if !shown.goes_on(&place) {
+        let mut now = SHOWN.lock();
+        if shown.covered.is_none() || !now.place.goes_on(&shown.place) {
             ENDED.fetch_add(1, Ordering::SeqCst);
         }
-        COVERED.store(covered.unwrap_or(NO_CHANGE), Ordering::SeqCst);
-        std::mem::replace(&mut *shown, place)
+        std::mem::replace(&mut *now, shown)
     });
     drop(before);
 }
 
-/// AppKit told of a change to the screens. Main thread, as AppKit does.
-pub(super) fn appkit_changed() {
-    let now = cg::display_change_state();
-    if !now.reconfiguring {
-        APPKIT_KNOWS.store(now.generation, Ordering::SeqCst);
-    }
-}
-
-/// Whether a display changed since the glow was last seen to cover its
-/// screens, so it must be shown again before more input goes out.
-pub(crate) fn outdated() -> bool {
-    let now = cg::display_change_state();
-    now.reconfiguring || COVERED.load(Ordering::SeqCst) != now.generation
-}
-
-/// The display change `place` covers when AppKit's screens, which it was
-/// read from after `since`, are still those connected.
-fn covered_change(place: &Place, since: cg::DisplayChangeState) -> Option<u64> {
-    let current = APPKIT_KNOWS.load(Ordering::SeqCst) == since.generation
-        || !cg::displays_changed_within(APPKIT_LAG);
-    let connected = match place {
-        Place::Nowhere => return None,
-        Place::Users(users) => cg::try_online()?
-            .into_iter()
-            .collect::<BTreeSet<_>>()
-            .is_superset(users),
-        Place::Agents(_) => true,
-    };
-    (current && connected && !since.reconfiguring && cg::display_change_state() == since)
-        .then_some(since.generation)
+/// The display change `place` is covered as of, when glow windows with
+/// these `frames` cover every screen macOS draws on there now.
+fn covered_change(place: &Place, frames: &[Rect]) -> Option<u64> {
+    let before = cg::display_change_state();
+    let active = cg::try_active().map(|ids| {
+        ids.into_iter()
+            .map(|id| Drawn {
+                role: role(id),
+                bounds: cg::display_bounds(id),
+            })
+            .collect::<Vec<_>>()
+    });
+    let steady = !before.reconfiguring && cg::display_change_state() == before;
+    (steady && place.covered_by(active.as_deref(), frames)).then_some(before.generation)
 }
 
 /// `place` is about to get windows of its own: what it ends stops now,
 /// while the old windows still show.
 pub(super) fn leave_for(place: &Place) {
-    if !SHOWN.lock().goes_on(place) {
-        publish(Place::Nowhere, None);
+    if !SHOWN.lock().place.goes_on(place) {
+        publish(Shown {
+            place: Place::Nowhere,
+            covered: None,
+        });
     }
 }
 
-/// `place`'s windows, for the screens read after `since`, replace the ones
-/// shown: `remove_old` runs once input is off, or the new windows cover all
-/// of `place`.
-pub(super) fn replace(
-    place: Option<Place>,
-    since: cg::DisplayChangeState,
-    remove_old: impl FnOnce(),
-) {
+/// `place`'s windows, with these global `frames`, replace the ones shown:
+/// `remove_old` runs once input is off, or the new windows show everywhere
+/// on `place`.
+pub(super) fn replace(place: Option<Place>, frames: &[Rect], remove_old: impl FnOnce()) {
     let place = place.unwrap_or_default();
-    let covered = covered_change(&place, since);
-    publish(place, covered);
+    let covered = covered_change(&place, frames);
+    publish(Shown { place, covered });
     remove_old();
 }
 
@@ -115,75 +89,34 @@ pub(super) fn replace(
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Pass {
     ended: u64,
-    /// The display change the glow on Agent Displays belongs to.
-    change: Option<u64>,
-}
-
-/// How a pass stands.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-enum Standing {
-    /// The glow covers the screens as they are now.
-    Stands,
-    /// A display changed, and the glow on the user's screens isn't yet known
-    /// to cover them all again.
-    Outdated,
-    Ended,
+    /// The display change everything the loan reads belongs to.
+    change: u64,
 }
 
 impl Pass {
-    /// Whether an event may go out now: the glow never left since, and
-    /// covers the screens as of the latest display change. On Agent
-    /// Displays any display change ends the pass.
+    /// Whether the glow never left since, and no display changed. What the
+    /// loan found before a change says nothing about the screens after it,
+    /// even with the glow back on all of them.
     pub(crate) fn stands(self) -> bool {
-        self.standing_at(cg::display_change_state()) == Standing::Stands
+        self.stands_at(cg::display_change_state())
     }
 
-    /// Whether only a display change the glow hasn't followed yet stops it.
-    fn outdated(self) -> bool {
-        self.standing_at(cg::display_change_state()) == Standing::Outdated
-    }
-
-    pub(crate) fn ended(self) -> bool {
-        self.standing_at(cg::display_change_state()) == Standing::Ended
-    }
-
-    fn standing_at(self, now: cg::DisplayChangeState) -> Standing {
-        let same = |change| !now.reconfiguring && now.generation == change;
-        if ENDED.load(Ordering::SeqCst) != self.ended
-            || self.change.is_some_and(|change| !same(change))
-        {
-            Standing::Ended
-        } else if same(COVERED.load(Ordering::SeqCst)) {
-            Standing::Stands
-        } else {
-            Standing::Outdated
-        }
-    }
-
-    /// Wait for the glow to follow a display change, for up to `REGLOW`
-    /// while `go_on`. Never under `POST_GATE`: the caller checks everything
-    /// anew after it.
-    pub(crate) fn wait(self, go_on: impl Fn() -> bool) {
-        let until = Instant::now() + REGLOW;
-        while self.outdated() && go_on() && Instant::now() < until {
-            std::thread::sleep(Duration::from_millis(10));
-        }
+    fn stands_at(self, now: cg::DisplayChangeState) -> bool {
+        ENDED.load(Ordering::SeqCst) == self.ended
+            && !now.reconfiguring
+            && now.generation == self.change
     }
 }
 
 /// A pass for a loan that starts under the glow as it shows now, or None
-/// with the glow on no screen.
+/// unless it covers the screens as they are now.
 pub(crate) fn pass() -> Option<Pass> {
     let shown = SHOWN.lock();
-    let change = match &*shown {
-        Place::Nowhere => return None,
-        Place::Users(_) => None,
-        Place::Agents(alone) => Some(alone.change),
-    };
-    Some(Pass {
+    let pass = Pass {
         ended: ENDED.load(Ordering::SeqCst),
-        change,
-    })
+        change: shown.covered?,
+    };
+    pass.stands().then_some(pass)
 }
 
 /// Whether macOS tells of display changes. Without that the lid could close
@@ -240,7 +173,7 @@ fn role(id: DisplayId) -> DisplayRole {
 /// Why real input to `target` must not go now, as far as the glow and the
 /// displays go. Read right before each event.
 pub(super) fn lapse(target: DisplayId) -> Option<&'static str> {
-    let place = SHOWN.lock().clone();
+    let place = SHOWN.lock().place.clone();
     place.lapse(target, cg::users_awake, agents_alone)
 }
 
@@ -272,7 +205,8 @@ pub(crate) fn test_pass() -> Pass {
 /// The glow shows at `place` and covers it as the displays are now.
 #[cfg(test)]
 fn test_publish(place: Place) {
-    publish(place, Some(cg::display_change_state().generation));
+    let covered = Some(cg::display_change_state().generation);
+    publish(Shown { place, covered });
 }
 
 #[cfg(test)]
@@ -283,11 +217,8 @@ mod tests {
     use std::sync::mpsc;
     use std::time::Duration;
 
-    fn at(generation: u64, reconfiguring: bool) -> cg::DisplayChangeState {
-        cg::DisplayChangeState {
-            generation,
-            reconfiguring,
-        }
+    fn users() -> Place {
+        Place::Users([1].into())
     }
 
     fn agents(change: u64) -> Place {
@@ -295,26 +226,6 @@ mod tests {
             displays: [6, 8].into(),
             change,
         })
-    }
-
-    #[test]
-    fn a_press_checked_before_the_glow_left_is_not_sent_after() {
-        let _g = TEST_LOCK.lock();
-        let lock_id = test_start_lock(Mode::Yolo);
-        let ok = AtomicBool::new(true);
-        let change = cg::display_change_state().generation;
-        for place in [Place::Users([1].into()), agents(change)] {
-            test_publish(place.clone());
-            let gate = gate_of(&ok, lock_id);
-            assert!(gate.post(|| {}));
-            // Its last check passed; the glow leaves and comes back the same.
-            publish(Place::Nowhere, None);
-            assert!(!gate.post(|| panic!("sent without the glow")));
-            test_publish(place);
-            assert!(!gate.post(|| panic!("sent under a glow that left")));
-        }
-        assert!(gate_of(&ok, lock_id).post(|| {}));
-        unlock_id(lock_id);
     }
 
     fn gate_of(ok: &AtomicBool, lock_id: LockId) -> LoanGate<'_> {
@@ -326,89 +237,56 @@ mod tests {
     }
 
     #[test]
-    fn a_display_change_ends_a_pass_for_agent_displays() {
-        let _g = TEST_LOCK.lock();
-        publish(agents(4), Some(4));
-        let pass = pass().expect("the glow shows");
-        assert_eq!(pass.standing_at(at(4, false)), Standing::Stands);
-        assert_eq!(pass.standing_at(at(4, true)), Standing::Ended);
-        assert_eq!(pass.standing_at(at(5, false)), Standing::Ended);
-        publish(agents(4), Some(4));
-        assert_eq!(pass.standing_at(at(4, false)), Standing::Stands);
-        publish(Place::Users([1].into()), Some(4));
-        assert_eq!(pass.standing_at(at(4, false)), Standing::Ended);
-    }
-
-    /// The lid closes after a press's last check: CoreGraphics tells of it
-    /// before the glow, shown for the screens before, follows.
-    #[test]
-    fn a_display_change_holds_a_pass_until_the_glow_covers_the_users_screens_again() {
-        let _g = TEST_LOCK.lock();
-        let users = |ids: &[u32]| Place::Users(ids.iter().copied().collect());
-        publish(users(&[1]), Some(4));
-        let pass = pass().expect("the glow shows");
-        assert_eq!(pass.standing_at(at(4, false)), Standing::Stands);
-        assert_eq!(pass.standing_at(at(5, true)), Standing::Outdated);
-        assert_eq!(pass.standing_at(at(6, false)), Standing::Outdated);
-        publish(users(&[1]), None);
-        assert_eq!(pass.standing_at(at(6, false)), Standing::Outdated);
-        publish(users(&[1, 2]), Some(6));
-        assert_eq!(pass.standing_at(at(6, false)), Standing::Stands);
-        publish(agents(7), Some(7));
-        assert_eq!(pass.standing_at(at(7, false)), Standing::Ended);
-        publish(Place::Nowhere, None);
-        assert!(super::pass().is_none());
-    }
-
-    #[test]
-    fn input_under_an_outdated_glow_waits_and_then_goes_on_or_stops() {
+    fn a_press_checked_before_the_glow_left_is_not_sent_after() {
         let _g = TEST_LOCK.lock();
         let lock_id = test_start_lock(Mode::Yolo);
         let ok = AtomicBool::new(true);
-        let users = || Place::Users([1].into());
-        publish(users(), None);
-        let gate = gate_of(&ok, lock_id);
-        assert!(!gate.post(|| panic!("sent under an outdated glow")));
-        assert!(gate.cover.outdated());
-
-        let began = Instant::now();
-        gate.cover.wait(|| false);
-        assert!(began.elapsed() < REGLOW, "a cancelled loan doesn't wait");
-        assert!(gate.cover.outdated());
-
-        for (place, goes_on) in [(users(), true), (Place::Nowhere, false)] {
-            publish(users(), None);
+        let change = cg::display_change_state().generation;
+        for place in [users(), agents(change)] {
+            test_publish(place.clone());
             let gate = gate_of(&ok, lock_id);
-            std::thread::scope(|scope| {
-                scope.spawn(|| {
-                    std::thread::sleep(Duration::from_millis(30));
-                    test_publish(place);
-                });
-                gate.cover.wait(|| gate.valid());
-            });
-            assert!(!gate.cover.outdated());
-            assert_eq!(gate.goes_on(), goes_on);
-            assert_eq!(gate.post(|| {}), goes_on);
+            assert!(gate.post(|| {}));
+            // Its last check passed; the glow leaves and comes back the same.
+            replace(None, &[], || {});
+            assert!(!gate.post(|| panic!("sent without the glow")));
+            test_publish(place);
+            assert!(!gate.post(|| panic!("sent under a glow that left")));
+        }
+        assert!(gate_of(&ok, lock_id).post(|| {}));
+        unlock_id(lock_id);
+    }
+
+    /// A press or a drag's next move found its target, then Accessibility
+    /// hung while the displays changed and the glow came back on all of them.
+    #[test]
+    fn input_checked_before_a_display_change_is_not_sent_under_the_glow_after_it() {
+        let _g = TEST_LOCK.lock();
+        let lock_id = test_start_lock(Mode::Yolo);
+        let ok = AtomicBool::new(true);
+        for place in [|_| users(), agents] {
+            test_publish(place(cg::display_change_state().generation));
+            let gate = gate_of(&ok, lock_id);
+            assert!(gate.post(|| {}));
+
+            cg::test_display_change(true);
+            assert!(!gate.post(|| panic!("sent while a display changes")));
+            assert!(pass().is_none(), "no loan starts meanwhile");
+            cg::test_display_change(false);
+            assert!(!gate.post(|| panic!("sent before the glow followed")));
+            assert!(pass().is_none(), "nor before the glow follows");
+
+            test_publish(place(cg::display_change_state().generation));
+            assert!(!gate.post(|| panic!("sent to where its target was")));
+            assert!(gate_of(&ok, lock_id).post(|| {}), "the next loan runs");
         }
         unlock_id(lock_id);
     }
 
-    /// AppKit still lists a screen that macOS no longer has online, as right
-    /// after the lid closes.
     #[test]
-    fn the_glow_covers_no_screen_that_is_gone() {
+    fn a_glow_not_proven_to_cover_its_screens_starts_no_loan() {
         let _g = TEST_LOCK.lock();
-        let now = cg::display_change_state();
-        APPKIT_KNOWS.store(now.generation, Ordering::SeqCst);
-        let gone = Place::Users([u32::MAX - 7].into());
-        assert_eq!(covered_change(&gone, now), None);
-        assert_eq!(covered_change(&Place::Nowhere, now), None);
-        assert_eq!(
-            covered_change(&agents(now.generation), now),
-            Some(now.generation)
-        );
-        let earlier = at(now.generation.wrapping_sub(1), false);
-        assert_eq!(covered_change(&agents(0), earlier), None);
+        replace(Some(users()), &[], || {});
+        assert!(pass().is_none());
     }
 
     #[test]
@@ -434,7 +312,7 @@ mod tests {
                 }));
             });
             posts.recv().expect("the press starts");
-            replace(None, cg::display_change_state(), || {
+            replace(None, &[], || {
                 sent.send("window removed").ok();
             });
         });
@@ -449,16 +327,14 @@ mod tests {
     #[test]
     fn old_windows_go_once_input_is_off_or_the_new_ones_cover() {
         let _g = TEST_LOCK.lock();
-        let users = || Place::Users([1].into());
-        let now = cg::display_change_state();
         let kept = test_pass();
         leave_for(&users());
-        replace(Some(users()), now, || {
-            assert_ne!(kept.standing_at(now), Standing::Ended);
-        });
         test_publish(users());
         assert!(kept.stands(), "a rebuild that works doesn't stop input");
-        replace(None, now, || assert!(!kept.stands()));
+        replace(Some(users()), &[], || assert!(!kept.stands()));
+
+        let kept = test_pass();
+        replace(None, &[], || assert!(!kept.stands()));
 
         let kept = test_pass();
         leave_for(&agents(4));

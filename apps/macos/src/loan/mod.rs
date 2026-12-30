@@ -104,9 +104,7 @@ fn run_gated_with<G, R>(
 /// Check whether the next step of a loan may post: the loan and its lock
 /// generation stand, the display keeps its geometry, the screen is unlocked
 /// with this session on the console, the Red Glow still shows on every
-/// screen it started on (`activity::loan_pause`), and `check` passes. A
-/// display change under the user's screens holds the loan until the glow
-/// covers them again, and all of this is read after that. Every
+/// screen it started on (`activity::loan_pause`), and `check` passes. Every
 /// click, menu item, drag step and direct action reads it right before it
 /// posts, on an Agent Display and a User Display alike.
 fn check_containment(
@@ -115,7 +113,6 @@ fn check_containment(
     auth: LoanAuth<'_>,
     check: impl FnOnce() -> Option<&'static str>,
 ) -> Result<(), &'static str> {
-    auth.cover.wait(|| auth.valid());
     let why = if !auth.valid() {
         Some("the loan was cancelled")
     } else if cg::display_bounds(display) != area {

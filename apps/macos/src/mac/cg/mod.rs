@@ -121,6 +121,16 @@ pub(crate) fn clear_stale_reconfiguring(expected_generation: u64) -> bool {
         .is_ok()
 }
 
+/// A display begins or finishes changing, as macOS would report it.
+#[cfg(test)]
+pub(crate) fn test_display_change(begins: bool) {
+    let next = display_change_state().generation + 1;
+    DISPLAY_STATE.store(
+        pack_display_state(next, begins),
+        std::sync::atomic::Ordering::SeqCst,
+    );
+}
+
 #[cfg(test)]
 mod display_state_tests {
     use super::*;
@@ -128,29 +138,18 @@ mod display_state_tests {
     #[test]
     fn clear_stale_reconfiguring_only_advances_matching_stuck_generation() {
         let _g = crate::mac::armed_hold::TEST_LOCK.lock();
-        let g = 100_u64;
-        DISPLAY_STATE.store(
-            pack_display_state(g, true),
-            std::sync::atomic::Ordering::SeqCst,
-        );
+        let state = || {
+            let now = display_change_state();
+            (now.generation, now.reconfiguring)
+        };
+        test_display_change(true);
+        let (g, _) = state();
         // Mismatched generation does not clear the stuck bit.
         assert!(!clear_stale_reconfiguring(g - 1));
-        assert_eq!(
-            display_change_state(),
-            DisplayChangeState {
-                generation: g,
-                reconfiguring: true
-            }
-        );
+        assert_eq!(state(), (g, true));
         // Matching generation clears reconfiguring and advances generation.
         assert!(clear_stale_reconfiguring(g));
-        assert_eq!(
-            display_change_state(),
-            DisplayChangeState {
-                generation: g + 1,
-                reconfiguring: false
-            }
-        );
+        assert_eq!(state(), (g + 1, false));
         // Already clear: second call is a no-op.
         assert!(!clear_stale_reconfiguring(g + 1));
     }
