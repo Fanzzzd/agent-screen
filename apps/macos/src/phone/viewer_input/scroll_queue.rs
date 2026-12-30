@@ -13,6 +13,7 @@ use std::time::{Duration, Instant};
 
 pub(super) struct PendingScroll {
     pub(super) info: PhoneInfo,
+    pub(super) route_gen: u64,
     pub(super) x: f64,
     pub(super) y: f64,
     pub(super) dx: f64,

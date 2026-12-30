@@ -12,22 +12,6 @@ use agent_screen_model::phone::{PhoneId, PhoneInfo};
 use agent_screen_model::phone_caps::{PhoneCaps, PointerMode, WheelMode, base_caps};
 use agent_screen_model::phone_tree::PhoneTree;
 
-/// Execute an action on an Android device without taking the post-action
-/// screenshot (owned by `hub::perform`).
-fn perform_action(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
-    let serial = &info.serial;
-    let mut note = None;
-    let mut apps = None;
-
-    // A live scrcpy session (the Viewer, Peek or the card shows the phone)
-    // injects in milliseconds; `adb shell input` stays the fallback.
-    settle(crate::phone::scrcpy::perform(info, action), serial, || {
-        perform_adb(info, action, None, &mut note, &mut apps)
-    })?;
-
-    Ok(ActionOutput { note, apps })
-}
-
 /// Execute an Android action bound to `expected_gen`, blocking both initial
 /// dispatch and ADB fallback once the phone's route generation is revoked.
 pub(crate) fn perform_at_generation(
@@ -43,7 +27,7 @@ pub(crate) fn perform_at_generation(
     let mut apps = None;
 
     settle(crate::phone::scrcpy::perform(info, action), serial, || {
-        perform_adb(info, action, Some(expected_gen), &mut note, &mut apps)
+        perform_adb(info, action, expected_gen, &mut note, &mut apps)
     })
     .map_err(PhoneError::failed)?;
 
@@ -109,7 +93,7 @@ impl PhoneDriver for AndroidDriver {
     }
 
     fn perform(&self, info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError> {
-        perform_action(info, action).map_err(PhoneError::failed)
+        perform_at_generation(info, action, crate::phone::hub::route_generation(&info.id))
     }
 
     fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError> {

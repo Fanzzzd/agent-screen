@@ -106,11 +106,6 @@ pub(crate) fn ui_tree(info: &PhoneInfo) -> Result<PhoneTree, String> {
     hub::ui_tree(info).map_err(Into::into)
 }
 
-/// Perform an action on `info`. Blocking: call off the main thread.
-pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
-    hub::perform(info, action).map_err(Into::into)
-}
-
 /// Perform an action on `info` only while its route remains at `expected_gen`.
 pub(crate) fn perform_at_generation(
     info: &PhoneInfo,

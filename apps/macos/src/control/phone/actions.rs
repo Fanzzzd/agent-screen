@@ -168,8 +168,9 @@ pub(super) async fn list_windows(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let target = info.clone();
+    let route_gen = crate::phone::route_generation(&info.id);
     let output = off(cx, move || {
-        crate::phone::perform(&target, &PhoneAction::ListApps)
+        crate::phone::perform_at_generation(&target, &PhoneAction::ListApps, route_gen)
     })
     .await
     .ok();

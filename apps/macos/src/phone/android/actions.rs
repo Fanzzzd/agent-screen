@@ -11,8 +11,8 @@ use agent_screen_model::phone_caps::android_keycode;
 use base64::Engine;
 use std::time::Duration;
 
-fn check_generation(phone_id: &str, expected_gen: Option<u64>) -> Result<(), String> {
-    if expected_gen.is_some_and(|g| crate::phone::hub::route_generation(phone_id) != g) {
+fn check_generation(phone_id: &str, expected_gen: u64) -> Result<(), String> {
+    if crate::phone::hub::route_generation(phone_id) != expected_gen {
         return Err("the phone is no longer available".into());
     }
     Ok(())
@@ -20,7 +20,7 @@ fn check_generation(phone_id: &str, expected_gen: Option<u64>) -> Result<(), Str
 
 fn adb_checked(
     info: &PhoneInfo,
-    expected_gen: Option<u64>,
+    expected_gen: u64,
     args: &[&str],
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
@@ -32,7 +32,7 @@ fn adb_checked(
 pub(super) fn perform_adb(
     info: &PhoneInfo,
     action: &PhoneAction,
-    expected_gen: Option<u64>,
+    expected_gen: u64,
     note: &mut Option<String>,
     apps: &mut Option<Vec<String>>,
 ) -> Result<(), String> {
@@ -147,7 +147,7 @@ pub(super) fn perform_adb(
 }
 
 /// Start `app` (a package or `package/activity` component) on the phone.
-fn launch_app(info: &PhoneInfo, expected_gen: Option<u64>, app: &str) -> Result<(), String> {
+fn launch_app(info: &PhoneInfo, expected_gen: u64, app: &str) -> Result<(), String> {
     // `adb shell` hands its joined arguments to the phone's `sh`, so the
     // target is validated and quoted before it gets there.
     match android_launch_target(app)? {
@@ -207,11 +207,7 @@ fn clipboard_set_succeeded(success: bool, stdout: &[u8], stderr: &[u8]) -> bool 
     true
 }
 
-fn type_text(
-    info: &PhoneInfo,
-    expected_gen: Option<u64>,
-    text: &str,
-) -> Result<Option<String>, String> {
+fn type_text(info: &PhoneInfo, expected_gen: u64, text: &str) -> Result<Option<String>, String> {
     let serial = &info.serial;
     if let Some(chunks) = adb_ascii_chunks(text, ADB_ASCII_CHUNK_LEN) {
         // Send bounded bursts to avoid character drops on long `adb shell input text`

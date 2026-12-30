@@ -249,10 +249,6 @@ pub(crate) fn revoke_route_generation(phone_id: &str) {
     *entry = entry.wrapping_add(1);
 }
 
-pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError> {
-    driver(info.route).perform(info, action)
-}
-
 /// Perform `action` only while `info.id` remains at `expected_gen`, preventing
 /// a revoked or replaced device from receiving queued input or ADB fallback.
 pub(crate) fn perform_at_generation(
