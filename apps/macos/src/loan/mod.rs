@@ -21,6 +21,7 @@ use crate::model::{DisplayId, Rect, WindowTarget};
 use actions::{execute_click, execute_drag, execute_menu_item};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::direct_input::EndpointPids;
+use agent_screen_model::glow::place::SCREENS_CHANGED;
 use agent_screen_model::input_queue::{HeldElement, Plan};
 use direct::execute_direct;
 use parking_lot::Mutex;
@@ -65,8 +66,9 @@ pub(crate) fn resolve_user_display_target(
     (pids, protected)
 }
 
-/// Authorization tying a running Input Loan to both the queue's cancellation
-/// flag and the exact hard input lock generation (`LockId`).
+/// Authorization tying a running Input Loan to the queue's cancellation flag,
+/// the exact hard input lock generation (`LockId`) and the Red Glow it started
+/// under.
 pub(crate) type LoanAuth<'a> = LoanGate<'a>;
 
 /// Gate mouse detach and loan execution on `auth`: refuses to detach if already
@@ -117,6 +119,8 @@ fn check_containment(
         Some("the display geometry changed")
     } else if let Some(why) = crate::mac::activity::loan_pause(display) {
         Some(why)
+    } else if !auth.cover.stands() {
+        Some(SCREENS_CHANGED)
     } else {
         check()
     };
@@ -270,6 +274,7 @@ mod tests {
         let auth = LoanAuth {
             ok: &loan_ok,
             lock_id,
+            cover: crate::mac::glow_place::test_pass(),
         };
         assert!(auth.valid());
 

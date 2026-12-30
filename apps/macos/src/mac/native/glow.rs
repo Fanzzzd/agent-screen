@@ -172,25 +172,27 @@ impl GlowShown {
 /// screens change. Reports which screens it covers, and whether any glow
 /// window was rebuilt or newly appeared.
 pub(crate) fn show_glow(state: Glow) -> GlowShown {
-    use crate::mac::glow_place::publish;
+    use crate::mac::glow_place;
     let Some(mtm) = MainThreadMarker::new() else {
         return GlowShown::OFF;
     };
     GLOW.with(|g| {
         let mut g = g.borrow_mut();
         let Some(look) = glow::look(state) else {
-            publish(Place::Nowhere);
-            for screen in &g.screens {
-                screen.window.orderOut(None);
-                screen.root.removeAllAnimations();
-                screen.pulse.removeAllAnimations();
-                screen.rims.removeAllAnimations();
-            }
+            glow_place::replace(None, || {
+                for screen in &g.screens {
+                    screen.window.orderOut(None);
+                    screen.root.removeAllAnimations();
+                    screen.pulse.removeAllAnimations();
+                    screen.rims.removeAllAnimations();
+                }
+            });
             g.shown = None;
             g.began = Place::Nowhere;
             return GlowShown::OFF;
         };
         let (place, now) = glow_screens();
+        glow_place::leave_for(&place);
         let built = g.screens.len() == now.len()
             && g.screens
                 .iter()
@@ -199,12 +201,6 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
         let mut fresh = g.stale || !built;
         let mut replaced = Vec::new();
         if fresh {
-            // Input under the user's screens goes on through a rebuild: the
-            // old windows stay until the new ones show. On Agent Displays
-            // none goes out until all of them show it again.
-            if !matches!(place, Place::Users(_)) {
-                publish(Place::Nowhere);
-            }
             replaced = std::mem::take(&mut g.screens);
             g.screens = screen_shapes()
                 .into_iter()
@@ -234,9 +230,6 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
                 screen.window.orderFrontRegardless();
             }
         }
-        for screen in replaced {
-            screen.window.orderOut(None);
-        }
         g.shown = Some(state);
         let mut expected = place.displays();
         expected.extend(now.iter().map(|(id, _)| *id));
@@ -250,10 +243,10 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
         }
         let cover = place.cover(&g.began, glow::covers_all(&expected, &shown));
         let shown = GlowShown { cover, fresh };
-        publish(if shown.covered() {
-            place
-        } else {
-            Place::Nowhere
+        glow_place::replace(shown.covered().then_some(place), || {
+            for screen in replaced {
+                screen.window.orderOut(None);
+            }
         });
         shown
     })

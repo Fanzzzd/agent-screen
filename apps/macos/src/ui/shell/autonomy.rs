@@ -7,7 +7,7 @@ use crate::ui::displays::Displays;
 use crate::ui::input_bar;
 use crate::ui::recordings::Recordings;
 use crate::ui::setup;
-use crate::ui::stream::Streams;
+use crate::ui::stream::PASSES_FOR_NEW;
 use agent_screen_model::glow::place::Cover;
 use agent_screen_model::glow::{self, Glow};
 use gpui::{
@@ -68,7 +68,9 @@ impl Shell {
         }
         if shown.fresh {
             // Streams already running leave the new windows out too.
-            self.streams.update(cx, Streams::refresh_filters);
+            self.streams.update(cx, |streams, cx| {
+                streams.refresh_filters(PASSES_FOR_NEW, cx);
+            });
         }
         if facts.keyboard_borrow || facts.input_locked || input_bar::previewing() {
             self.sync_bar(true, cx);

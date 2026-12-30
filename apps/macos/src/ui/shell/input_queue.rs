@@ -438,7 +438,9 @@ impl Shell {
                 .displays
                 .get(display)
                 .is_none_or(|d| d.kind != crate::model::DisplayKind::Virtual);
-        if !shown.covered() || off_target || (is_auto && shown.fresh) {
+        let cover = crate::mac::glow_place::pass()
+            .filter(|_| shown.covered() && !off_target && !(is_auto && shown.fresh));
+        let Some(cover) = cover else {
             self.loan_running = false;
             self.release_loan_lock();
             let why = if off_target {
@@ -454,9 +456,9 @@ impl Shell {
             });
             self.drive_queue(cx);
             return;
-        }
+        };
         self.sync_bar(true, cx);
-        self.run_loan(id, plan, display, lock_id, cx);
+        self.run_loan(id, plan, display, (lock_id, cover), cx);
     }
 
     fn end_user_grant(
@@ -552,7 +554,7 @@ impl Shell {
         id: u64,
         plan: agent_screen_model::input_queue::Plan,
         display: DisplayId,
-        lock_id: crate::mac::armed_hold::LockId,
+        (lock_id, cover): (crate::mac::armed_hold::LockId, crate::mac::glow_place::Pass),
         cx: &mut Context<Self>,
     ) {
         use crate::mac::real_input::{self, Outcome};
@@ -607,7 +609,8 @@ impl Shell {
                 .background_executor()
                 .spawn(async move {
                     let _unbind = Unbind(lock_id);
-                    let auth = crate::loan::LoanAuth { ok: &ok, lock_id };
+                    let ok = &*ok;
+                    let auth = crate::loan::LoanAuth { ok, lock_id, cover };
                     // The App Turn comes first (ADR 0030): the user's mouse
                     // is never detached while the loan waits for one.
                     let turns = match crate::loan::take_turns(display, &plan, auth) {
@@ -624,7 +627,7 @@ impl Shell {
                         let popup = before
                             .filter(|_| matches!(outcome, Outcome::Done))
                             .and_then(|(pid, before)| {
-                                crate::mac::popups::opened_by_click(display, pid, &before, &ok)
+                                crate::mac::popups::opened_by_click(display, pid, &before, ok)
                                     .map(|popup| (pid, popup, before))
                             });
                         (outcome, popup, Some(ended))

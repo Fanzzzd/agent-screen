@@ -620,6 +620,7 @@ fn mouse_gate_and_post_gate_serialize_worker_against_emergency_unlock() {
             let gate = LoanGate {
                 ok: &ok_w,
                 lock_id: id,
+                cover: crate::mac::glow_place::test_pass(),
             };
             assert!(gate.valid());
             in_detach_tx.send(()).ok();
@@ -664,6 +665,7 @@ fn mouse_gate_and_post_gate_serialize_worker_against_emergency_unlock() {
         let gate = LoanGate {
             ok: &ok_w2,
             lock_id: id2,
+            cover: crate::mac::glow_place::test_pass(),
         };
         assert!(gate.post(|| {
             in_post_tx.send(()).ok();
@@ -681,6 +683,7 @@ fn mouse_gate_and_post_gate_serialize_worker_against_emergency_unlock() {
     let gate = LoanGate {
         ok: &loan_ok2,
         lock_id: id2,
+        cover: crate::mac::glow_place::test_pass(),
     };
     let mut posted_after = false;
     assert!(!gate.post(|| posted_after = true));

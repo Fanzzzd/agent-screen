@@ -22,6 +22,11 @@
 //! screens too, and a run with no failure still ends as skipped, since it
 //! doesn't show what macOS does with the lid closed.
 //!
+//! A Mac with its lid closed and no display on sleeps, so with no Agent
+//! Display on yet, start it with the lid open and `LIDCLOSED_WAIT=60`: it
+//! makes its display first and sends nothing until the lid has been closed
+//! for a second. The Mac may still sleep or lock then, and the run fails.
+//!
 //!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e lidclosed
 //!
 //! Manual: it holds your keys for up to 8 s at a time and moves your
@@ -49,8 +54,14 @@ fn main() -> ExitCode {
             skip("the screen is locked, and this test moves the real pointer");
         }
         let simulate = std::env::var("LIDCLOSED_SIMULATE").is_ok_and(|v| v == "1");
-        if !simulate && matches!(lid(), Ok(Lid::ScreenOn)) {
-            skip("a screen of yours is on, so the lid isn't what this run would show");
+        let wait = std::env::var("LIDCLOSED_WAIT")
+            .ok()
+            .and_then(|v| v.parse().ok())
+            .map_or(SETTLE, Duration::from_secs);
+        if !simulate && wait <= SETTLE && matches!(lid(), Ok(Lid::ScreenOn)) {
+            skip(
+                "a screen of yours is on; to close the lid once the run has made its display, set LIDCLOSED_WAIT to the seconds you need",
+            );
         }
         run(|| {
             stop_test_app();
@@ -64,7 +75,9 @@ fn main() -> ExitCode {
                 )?;
                 let id = made["displayId"].clone();
                 let mut pid = None;
-                let result = watched(&control, &id, &mut pid, simulate);
+                let result = settled(simulate, wait).and_then(|expected| {
+                    watched(&control, &id, &mut pid, simulate, expected)
+                });
                 for (method, params) in [
                     (
                         "inputQueue",
@@ -102,6 +115,34 @@ fn main() -> ExitCode {
             result
         })
     })
+}
+
+/// How long the displays may take to settle once the run's own is made.
+const SETTLE: Duration = Duration::from_secs(5);
+
+/// The lid and displays this run needs, once they read the same for a
+/// second, within `wait`. An error otherwise: nothing was sent yet.
+fn settled(simulate: bool, wait: Duration) -> Result<Lid> {
+    if wait > SETTLE && !simulate {
+        e2e_println!("close the lid within {} s", wait.as_secs());
+    }
+    let start = Instant::now();
+    let mut before = lid();
+    loop {
+        sleep_ms(1000);
+        let now = lid();
+        if let (Ok(before), Ok(now)) = (&before, &now)
+            && before == now
+            && simulate == (*now == Lid::ScreenOn)
+        {
+            return Ok(now.clone());
+        }
+        ensure!(
+            start.elapsed() < wait,
+            "setup: LIDCLOSED_SIMULATE is {simulate}, but the lid reads {now:?}"
+        );
+        before = now;
+    }
 }
 
 /// A count the fixture writes into its title, as `real=1`.
@@ -150,12 +191,13 @@ impl Watch {
 
 /// `test` with the lid and displays watched from before its first click to
 /// after its last.
-fn watched(control: &Control, id: &Value, pid: &mut Option<i64>, simulate: bool) -> Result<()> {
-    let expected = lid()?;
-    ensure!(
-        simulate == (expected == Lid::ScreenOn),
-        "setup: LIDCLOSED_SIMULATE is {simulate}, but the lid reads {expected:?}"
-    );
+fn watched(
+    control: &Control,
+    id: &Value,
+    pid: &mut Option<i64>,
+    simulate: bool,
+    expected: Lid,
+) -> Result<()> {
     e2e_println!(
         "{}: {expected:?}",
         if simulate { "SIMULATED" } else { "REAL" }
@@ -297,21 +339,34 @@ impl Rig<'_> {
         most
     }
 
-    /// The right click's menu, and the grant it holds.
-    fn open_menu(&self) -> Result<Value> {
+    /// The right click's menu, and the grant it holds, read after the time
+    /// given with it.
+    fn open_menu(&self) -> Result<(Instant, Value)> {
         let clicked = self.click("right", (0, 0))?;
         ensure!(
             clicked["route"] == "real_input",
             "the right click: {clicked}"
         );
+        let mut last = Value::Null;
         for _ in 0..20 {
-            let status = self.status()?;
-            if !status["popupHold"].is_null() {
-                return Ok(status);
+            let asked = Instant::now();
+            last = self.status()?;
+            if !last["popupHold"].is_null() {
+                return Ok((asked, last));
             }
             sleep_ms(50);
         }
-        self.status()
+        Ok((Instant::now(), last))
+    }
+
+    /// The ids of the requests the queue still knows.
+    fn requests(status: &Value) -> Vec<String> {
+        status["requests"]
+            .as_array()
+            .into_iter()
+            .flatten()
+            .filter_map(|r| r["requestId"].as_str().map(str::to_string))
+            .collect()
     }
 }
 
@@ -408,7 +463,7 @@ fn check_left(rig: &Rig<'_>, agents: &[u64]) -> Result<()> {
 }
 
 fn check_menu(rig: &Rig<'_>) -> Result<()> {
-    let held = rig.open_menu()?;
+    let (_, held) = rig.open_menu()?;
     let title = rig.title()?;
     check(
         "a right click opens the menu once, and the grant is held for it",
@@ -454,32 +509,38 @@ fn check_picture(rig: &Rig<'_>) -> Result<()> {
 /// event is its once-a-second look, and to clean up.
 const END_S: f64 = 2.;
 
+/// How long before the menu's hold runs out the grant must be over.
+const MARGIN_S: f64 = 0.5;
+
 fn check_cover_lost(rig: &Rig<'_>, simulate: bool) -> Result<()> {
     e2e_println!(
         "SIMULATED loss: a debug switch takes the glow's displays away; this doesn't test opening the lid"
     );
-    let held = rig.open_menu()?;
+    // The hold runs out no earlier than `left` seconds after `asked`,
+    // however long the calls from here on take.
+    let (asked, held) = rig.open_menu()?;
     let left = held["popupHold"]["secondsLeft"]
         .as_f64()
         .context("setup: no pop-up hold")?;
-    // What ends the grant within END_S then isn't the hold's own end.
-    ensure!(
-        left > END_S + 1.,
-        "setup: {left} s of the pop-up hold are left"
-    );
     let before = rig.title()?;
+    let known = Rig::requests(&held);
     let lose = |facts: Value| rig.control.call("debugAutonomy", facts);
     lose(if simulate {
         json!({ "lidClosed": false })
     } else {
         json!({ "noUserScreen": true })
     })?;
-    let at = Instant::now();
+    ensure!(
+        asked.elapsed().as_secs_f64() + END_S + MARGIN_S < left,
+        "setup: too little of the {left} s hold is left after {:.1} s",
+        asked.elapsed().as_secs_f64()
+    );
     let ended = rig.ended_within(END_S)?;
+    let took = asked.elapsed().as_secs_f64();
     check(
         "the grant ends before the menu's hold would",
-        ended,
-        format!("{:.1} s, {left} s were left", at.elapsed().as_secs_f64()),
+        ended && took + MARGIN_S < left,
+        format!("{took:.1} s after a reading with {left} s left"),
     );
     // Whatever the click finds, no display can show the glow now.
     lose(json!({ "noUserScreen": true }))?;
@@ -487,22 +548,40 @@ fn check_cover_lost(rig: &Rig<'_>, simulate: bool) -> Result<()> {
     rig.check_put_back("once the glow lost its displays under a held menu")?;
     let refused = rig.click("left", (40, 14));
     let status = rig.status()?;
-    if let Some(id) = status["requests"][0]["requestId"].as_str() {
-        rig.control.call(
-            "inputQueue",
-            json!({ "sessionKey": KEY, "displayId": rig.id, "action": "withdraw", "requestId": id }),
-        )?;
+    let asked: Vec<String> = Rig::requests(&status)
+        .into_iter()
+        .filter(|id| !known.contains(id))
+        .collect();
+    let mut stopped = Vec::new();
+    for id in &asked {
+        let call = |action: &str| {
+            rig.control.call(
+                "inputQueue",
+                json!({ "sessionKey": KEY, "displayId": rig.id, "action": action, "requestId": id }),
+            )
+        };
+        let request = call("status")?["requests"][0].clone();
+        let withdrawn = call("withdraw")?["requests"][0].clone();
+        stopped.push((request, withdrawn));
     }
     sleep_ms(500);
     let after = rig.title()?;
+    let never_ran = |(request, withdrawn): &(Value, Value)| {
+        request["lastWaitingOn"] == "noUserScreen"
+            && request["timing"]["allowedAt"].is_null()
+            && request["timing"]["startedAt"].is_null()
+            && withdrawn["requestId"] == request["requestId"]
+            && withdrawn["state"] == "stopped"
+            && withdrawn["sent"] == false
+    };
     check(
         "a click on the open menu's item is refused for want of a screen, and nothing is sent",
-        refused
-            .as_ref()
-            .is_err_and(|e| format!("{e:#}").contains("noUserScreen"))
+        refused.is_err()
+            && stopped.len() == 1
+            && stopped.iter().all(never_ran)
             && counts(&before) == counts(&after)
             && status["grantActive"] == false,
-        format!("{before} -> {after}; {refused:?}; {status}"),
+        format!("{before} -> {after}; {refused:?}; {stopped:?}"),
     );
     Ok(())
 }

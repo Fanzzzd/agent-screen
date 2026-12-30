@@ -416,6 +416,7 @@ fn skipped_restore_keeps_blackout_pending_until_subsequent_takeover_confirms() {
                         release_restore_rx.recv().ok();
                         ApplyOutcome::RestoreSkippedUnchanged
                     }
+                    PrivacyMode::Refresh => unreachable!("no refresh was asked for"),
                     PrivacyMode::Blackout => {
                         blackout_tx.send(()).ok();
                         release_blackout_rx.recv().ok();
@@ -684,4 +685,103 @@ fn stale_restore_hands_worker_to_successor_takeover_blackout() {
     assert!(successor.take_privacy_failure().is_none());
     drop(successor);
     tracker.clear_display(38);
+}
+
+#[test]
+fn a_refresh_reaches_only_a_recording_with_its_normal_filter() {
+    let tracker = PrivacyTracker::new();
+    let drain = |expected: &[PrivacyMode]| {
+        let mut applied = Vec::new();
+        tracker.drain(
+            9,
+            |_, _, mode| {
+                applied.push(mode);
+                ApplyOutcome::Applied
+            },
+            |_, _, reason| panic!("{reason}"),
+        );
+        assert_eq!(applied, expected);
+    };
+    assert_eq!(tracker.refresh(9, 1), WorkerDispatch::None);
+    tracker.try_attach_recording(9, 1, false, 0).unwrap();
+    assert_eq!(tracker.refresh(9, 1), WorkerDispatch::Spawn);
+    assert_eq!(tracker.refresh(9, 1), WorkerDispatch::None);
+    assert!(tracker.allows_sound_polling(9));
+    drain(&[PrivacyMode::Refresh]);
+
+    assert_eq!(tracker.set_takeover(9, true), WorkerDispatch::Spawn);
+    assert_eq!(tracker.refresh(9, 1), WorkerDispatch::None);
+    drain(&[PrivacyMode::Blackout]);
+    assert_eq!(tracker.refresh(9, 1), WorkerDispatch::None);
+    assert_eq!(tracker.set_takeover(9, false), WorkerDispatch::Spawn);
+    assert_eq!(tracker.refresh(9, 1), WorkerDispatch::None);
+    drain(&[PrivacyMode::Restore]);
+
+    // One asked for before Takeover leaves it to the restore.
+    assert_eq!(tracker.refresh(9, 1), WorkerDispatch::Spawn);
+    assert_eq!(tracker.set_takeover(9, true), WorkerDispatch::None);
+    drain(&[PrivacyMode::Blackout]);
+    assert!(tracker.detach_recording(9, 1).is_none());
+}
+
+#[test]
+fn takeover_during_a_refresh_waits_for_the_blackout_after_it() {
+    for (outcome, expected, kept) in [
+        (
+            ApplyOutcome::Applied,
+            &[PrivacyMode::Refresh, PrivacyMode::Blackout][..],
+            true,
+        ),
+        // macOS may apply the refreshed filter after the blackout.
+        (
+            ApplyOutcome::Failed("no answer".into()),
+            &[PrivacyMode::Refresh],
+            false,
+        ),
+    ] {
+        let tracker = PrivacyTracker::new();
+        tracker.try_attach_recording(9, 1, false, 0).unwrap();
+        assert_eq!(tracker.refresh(9, 1), WorkerDispatch::Spawn);
+        let (mut applied, mut failed) = (Vec::new(), Vec::new());
+        tracker.drain(
+            9,
+            |_, _, mode| {
+                applied.push(mode);
+                if mode == PrivacyMode::Blackout {
+                    return ApplyOutcome::Applied;
+                }
+                assert_eq!(tracker.set_takeover(9, true), WorkerDispatch::None);
+                outcome.clone()
+            },
+            |_, _, reason| failed.push(reason.to_string()),
+        );
+        assert_eq!(applied, expected);
+        assert_eq!(failed.is_empty(), kept, "{failed:?}");
+        assert_eq!(tracker.detach_recording(9, 1).is_none(), kept);
+    }
+}
+
+#[test]
+fn takeover_discards_a_recording_whose_refresh_got_no_answer() {
+    let tracker = PrivacyTracker::new();
+    tracker.try_attach_recording(9, 1, false, 0).unwrap();
+    assert_eq!(tracker.refresh(9, 1), WorkerDispatch::Spawn);
+    tracker.drain(
+        9,
+        |_, _, _| ApplyOutcome::Failed("no answer".into()),
+        |_, _, reason| panic!("{reason}"),
+    );
+    // The recording goes on, but asks for no more filters.
+    assert!(tracker.compromise_reason(9, 1).is_none());
+    assert_eq!(tracker.refresh(9, 1), WorkerDispatch::None);
+
+    assert_eq!(tracker.set_takeover(9, true), WorkerDispatch::Spawn);
+    let mut failed = 0;
+    tracker.drain(
+        9,
+        |_, _, _| panic!("no blackout can be trusted"),
+        |_, _, _| failed += 1,
+    );
+    assert_eq!(failed, 1);
+    assert!(tracker.detach_recording(9, 1).is_some());
 }

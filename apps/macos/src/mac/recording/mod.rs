@@ -32,7 +32,7 @@ mod timeline;
 
 use lifecycle::{Recording, finish};
 pub(crate) use lifecycle::{note, pointer, start_reserved};
-pub(crate) use privacy_runtime::{clear_takeover, set_takeover};
+pub(crate) use privacy_runtime::{clear_takeover, recording_any, refresh_filters, set_takeover};
 use state::{Finishing, Shared, Ticket};
 pub(crate) use timeline::sanitize_action;
 

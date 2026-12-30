@@ -132,6 +132,13 @@ impl Place {
         }
     }
 
+    /// Whether real input allowed with the glow here may still go out once
+    /// it shows at `next`. Input it may not stays ended, even when the glow
+    /// comes back here.
+    pub fn goes_on(&self, next: &Self) -> bool {
+        *self != Self::Nowhere && *next != Self::Nowhere && !self.moved(next)
+    }
+
     /// How the glow stands here once it came on at `began`; `everywhere`
     /// when each of the displays here shows it. A move ends what runs even
     /// while the new displays still lack it.
@@ -305,6 +312,25 @@ mod tests {
             (&users, &Place::Nowhere, false, Cover::Missing),
         ] {
             assert_eq!(now.cover(began, everywhere), cover, "{began:?} -> {now:?}");
+        }
+    }
+
+    #[test]
+    fn input_goes_on_only_where_the_glow_stays() {
+        let users = Place::Users(set(&[BUILTIN]));
+        let shown = agents(&[TARGET], 4);
+        assert!(users.goes_on(&Place::Users(set(&[BUILTIN, 2]))));
+        assert!(shown.goes_on(&agents(&[TARGET], 4)));
+        for (was, next) in [
+            (&users, &Place::Nowhere),
+            (&users, &shown),
+            (&shown, &Place::Nowhere),
+            (&shown, &users),
+            (&shown, &agents(&[TARGET], 5)),
+            (&Place::Nowhere, &users),
+            (&Place::Nowhere, &Place::Nowhere),
+        ] {
+            assert!(!was.goes_on(next), "{was:?} -> {next:?}");
         }
     }
 

@@ -4,7 +4,6 @@ use crate::core::Core;
 use crate::mac::assist;
 use crate::mac::permissions;
 use crate::model::Display;
-use crate::ui::stream::Streams;
 use gpui::{App, AppContext, AsyncApp, WeakEntity};
 use std::time::Duration;
 
@@ -126,7 +125,9 @@ pub(super) fn spawn_housekeeping_loop(counted: WeakEntity<Shell>, cx: &mut App) 
                     shell.refresh_menu_bar(cx);
                     // A Web Preview or a waiting agent runs streams with
                     // Peek and the Viewer closed.
-                    shell.streams.update(cx, Streams::refresh_filters);
+                    shell
+                        .streams
+                        .update(cx, |streams, cx| streams.refresh_filters(1, cx));
                     shell.phone_ticks = shell.phone_ticks.wrapping_add(1);
                     if shell.phone_ticks.is_multiple_of(5) {
                         shell.refresh_phones(cx);

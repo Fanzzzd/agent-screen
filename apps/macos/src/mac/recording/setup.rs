@@ -1,6 +1,7 @@
 use super::PartialFiles;
 use super::completion::CallbackSink;
 use super::privacy_runtime;
+use crate::mac::screenshot::FilterPlan;
 use agent_screen_model::model::DisplayId;
 use agent_screen_model::recording_playback::{self, Size};
 use fs_err::os::unix::fs::OpenOptionsExt as _;
@@ -138,11 +139,11 @@ pub(super) fn initial_video_stream(
     pixels: (u32, u32),
     redacted: &SCContentFilter,
     started_redacted: bool,
-) -> Result<SCStream, String> {
-    let filter = if started_redacted {
-        redacted.clone()
+) -> Result<(SCStream, Option<FilterPlan>), String> {
+    let (filter, plan) = if started_redacted {
+        (redacted.clone(), None)
     } else {
-        crate::mac::screenshot::filter(id)?.0
+        crate::mac::screenshot::filter(id)?
     };
     let configuration = SCStreamConfiguration::new()
         .with_width(pixels.0)
@@ -151,7 +152,8 @@ pub(super) fn initial_video_stream(
         .with_minimum_frame_interval(&CMTime::new(1, 30))
         .with_shows_cursor(false)
         .with_queue_depth(6);
-    SCStream::new(&filter, &configuration).map_err(|e| e.to_string())
+    let stream = SCStream::new(&filter, &configuration).map_err(|e| e.to_string())?;
+    Ok((stream, plan))
 }
 
 pub(super) fn apply_pre_start_privacy(

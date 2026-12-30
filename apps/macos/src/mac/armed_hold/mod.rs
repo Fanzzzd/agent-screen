@@ -10,10 +10,10 @@ mod tap;
 #[cfg(test)]
 mod tests;
 
-pub(in crate::mac) use self::gate::with_mouse_gate;
 pub(crate) use self::gate::{
     AcquireError, LoanGate, LockId, emergency_seq, held_stop_mods, is_lock_active, locked,
 };
+pub(in crate::mac) use self::gate::{between_posts, with_mouse_gate};
 
 use self::gate::{
     ACTIVE_LOCK_ID, EMERGENCY_SEQ, HELD_STOP_MODS, LOCKED, POST_GATE, clear_held_stop_mods,

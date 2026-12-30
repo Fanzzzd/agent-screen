@@ -2,6 +2,7 @@ use super::completion::{CallbackHandle, stop_stream};
 use super::lifecycle::VideoControl;
 use super::privacy::{ApplyOutcome, PrivacyMode, PrivacySnapshot, PrivacyTracker, WorkerDispatch};
 use super::sound::SoundControl;
+use crate::mac::screenshot::FilterPlan;
 use agent_screen_model::model::DisplayId;
 use parking_lot::Mutex;
 use screencapturekit::prelude::*;
@@ -9,7 +10,7 @@ use std::collections::BTreeMap;
 use std::path::PathBuf;
 use std::sync::atomic::Ordering;
 use std::sync::mpsc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 /// Bounded wait for synchronous Takeover blackout before Takeover input
 /// forwards to the display. Exceeding this budget fails the recording closed
@@ -457,6 +458,7 @@ fn apply_privacy(id: DisplayId, token: u64, mode: PrivacyMode) -> ApplyOutcome {
             let res = match mode {
                 PrivacyMode::Blackout => sound.mute(),
                 PrivacyMode::Restore => sound.restore(),
+                PrivacyMode::Refresh => Ok(()),
             };
             match res {
                 Ok(()) => ApplyOutcome::Applied,
@@ -490,46 +492,102 @@ pub(super) fn apply_redacted_filter(
 
 fn apply_video(video: &VideoControl, mode: PrivacyMode) -> ApplyOutcome {
     if !video.running.load(Ordering::Acquire) {
-        return ApplyOutcome::Failed("recording stream is no longer running".into());
-    }
-    if mode == PrivacyMode::Blackout {
-        return match apply_redacted_filter(
-            video.id,
-            &video.stream,
-            &video.redacted,
-            "video blackout",
-        ) {
-            Ok(()) => ApplyOutcome::Applied,
-            Err(msg) => ApplyOutcome::Failed(msg),
+        return match mode {
+            PrivacyMode::Refresh => ApplyOutcome::RestoreSkippedUnchanged,
+            PrivacyMode::Blackout | PrivacyMode::Restore => {
+                ApplyOutcome::Failed("recording stream is no longer running".into())
+            }
         };
     }
-    let filter = match crate::mac::screenshot::filter(video.id) {
-        Ok((filter, _)) => filter,
-        Err(error) => {
+    match mode {
+        PrivacyMode::Blackout => {
+            match apply_redacted_filter(video.id, &video.stream, &video.redacted, "video blackout")
+            {
+                Ok(()) => ApplyOutcome::Applied,
+                Err(msg) => ApplyOutcome::Failed(msg),
+            }
+        }
+        PrivacyMode::Restore => apply_normal(video, |why| {
             tracing::warn!(
-                "recording of display {}: restoring video filter after Takeover failed: {error}",
+                "recording of display {}: restoring video filter after Takeover failed: {why}",
                 video.id
             );
+        }),
+        PrivacyMode::Refresh => {
+            let started = Instant::now();
+            match apply_normal(video, |why| {
+                tracing::debug!("recording filter of display {} stays: {why}", video.id);
+            }) {
+                // ScreenCaptureKit answered: the filter stays as it was.
+                ApplyOutcome::Failed(_) if answered(started.elapsed()) => {
+                    ApplyOutcome::RestoreSkippedUnchanged
+                }
+                outcome => outcome,
+            }
+        }
+    }
+}
+
+/// Whether an update that failed after `took` failed for good.
+/// `update_content_filter` also fails when it stops waiting for macOS, which
+/// may then still apply the filter.
+fn answered(took: Duration) -> bool {
+    screencapturekit::utils::completion::default_timeout().is_none_or(|limit| took < limit)
+}
+
+/// Apply the filter for `video`'s display as it is now.
+fn apply_normal(video: &VideoControl, note: impl FnOnce(&str)) -> ApplyOutcome {
+    let id = video.id;
+    let (filter, plan) = match crate::mac::screenshot::filter(id) {
+        Ok(made) => made,
+        Err(error) => {
+            note(&error);
             return ApplyOutcome::RestoreSkippedUnchanged;
         }
     };
     if !video.running.load(Ordering::Acquire) {
-        return ApplyOutcome::Failed(
-            "recording stream stopped before restoring video filter".into(),
-        );
+        return ApplyOutcome::Failed("recording stream stopped before its filter changed".into());
     }
-    if PRIVACY.is_active(video.id) {
+    if PRIVACY.is_active(id) {
         return ApplyOutcome::RestoreSkippedUnchanged;
     }
     match video.stream.update_content_filter(&filter) {
-        Ok(()) => ApplyOutcome::Applied,
+        Ok(()) => {
+            *video.plan.lock() = plan;
+            ApplyOutcome::Applied
+        }
         Err(error) => {
             let msg = error.to_string();
-            tracing::warn!(
-                "recording of display {}: applying restored video filter failed: {msg}",
-                video.id
-            );
+            note(&msg);
             ApplyOutcome::Failed(msg)
+        }
+    }
+}
+
+/// Whether any recording runs or starts.
+pub(crate) fn recording_any() -> bool {
+    !PRIVACY_TARGETS.lock().is_empty()
+}
+
+/// Leave out of every recording the status items and Red Glow windows that
+/// appeared since its filter was made. Only asks: each display's privacy
+/// worker makes the filters.
+pub(crate) fn refresh_filters() {
+    let videos: Vec<(u64, VideoControl)> = PRIVACY_TARGETS
+        .lock()
+        .iter()
+        .map(|(&token, targets)| (token, targets.video.clone()))
+        .collect();
+    if videos.is_empty() {
+        return;
+    }
+    let frames = crate::mac::cg::on_screen_frames_with_desktop();
+    for (token, video) in videos {
+        let plan = FilterPlan::read(video.id, &frames);
+        if video.plan.lock().as_ref() != Some(&plan)
+            && PRIVACY.refresh(video.id, token) == WorkerDispatch::Spawn
+        {
+            spawn_worker(video.id);
         }
     }
 }
