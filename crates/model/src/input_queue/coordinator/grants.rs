@@ -1,4 +1,5 @@
 use super::{HeldElement, HeldPopup, InputQueue, Plan};
+use crate::autonomy::ModeWait;
 use crate::input_queue::{GrantEnd, Owner, RequestId, Status, Stop};
 use crate::model::DisplayId;
 use crate::popup_hold::{self, Transient};
@@ -389,6 +390,7 @@ impl InputQueue {
         self.changed
             .retain(|owner, _| requests.owner(owner.display) == Some(owner));
         self.walls.retain(|id, _| requests.request(*id).is_some());
+        self.waits.retain(|id, _| requests.request(*id).is_some());
         // Every change to the queue ends here, so what the queue noted
         // just now gets the wall clock's time now.
         let now = (self.gate.wall_ms)();
@@ -470,8 +472,29 @@ impl InputQueue {
     /// The mode opens a grant: no card, no Allow.
     pub fn open_by_mode(&mut self, mode: crate::autonomy::Mode) -> bool {
         let opened = self.queue.open_by_mode(mode, self.now());
-        self.waiting_on = None;
+        self.set_mode_wait(None);
         self.tick();
         opened
+    }
+
+    /// What the mode's last look found, for any request.
+    pub fn mode_wait(&self) -> Option<ModeWait> {
+        self.waiting_on
+    }
+
+    /// A look found `wait` for the requests a call waits for now. One no
+    /// call waits for keeps what its last call met.
+    pub fn set_mode_wait(&mut self, wait: Option<ModeWait>) {
+        self.waiting_on = wait;
+        let attached = self
+            .queue
+            .requests()
+            .filter(|r| r.status == Status::Queued && r.attached());
+        for r in attached {
+            match wait {
+                Some(wait) => self.waits.insert(r.id, wait),
+                None => self.waits.remove(&r.id),
+            };
+        }
     }
 }
