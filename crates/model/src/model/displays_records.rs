@@ -316,6 +316,36 @@ impl<H> Displays<H> {
         out
     }
 
+    /// Record as launched those of `targets` that belong to an app display
+    /// `id` started, unless the user made or took one back, or another
+    /// display has it. One the agent only named keeps its disposition.
+    pub fn record_started(&mut self, id: DisplayId, targets: &[WindowTarget]) {
+        let owners = self.recorded_owners();
+        let Some(d) = self.get_mut(id) else {
+            return;
+        };
+        for &target in targets {
+            let window = target.window_id;
+            if !d.started.contains(&target.pid)
+                || owners.get(&window).is_some_and(|&owner| owner != id)
+                || [&d.returned, &d.given, &d.user_made]
+                    .iter()
+                    .any(|users| users.contains(&window))
+            {
+                continue;
+            }
+            match d.records.get_mut(&window) {
+                None => d.claim(target, Origin::Launched, None),
+                Some(r) if r.target == target && r.origin == Origin::Found => {
+                    r.origin = Origin::Launched;
+                    d.bump_record_serial(window);
+                }
+                Some(_) => {}
+            }
+        }
+        self.publish_recorded_owners();
+    }
+
     /// Reconcile windows macOS restored onto a newly created display `id`
     /// (such as after an app restart or serial reuse). Windows of apps adopted
     /// into `d.started` are recorded as `Origin::Launched` on `id`; windows no

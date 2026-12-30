@@ -230,6 +230,15 @@ impl<H> Display<H> {
             .collect()
     }
 
+    /// The `settled_records` that show a window is the session's: launched,
+    /// placed or handed over. `Origin::Found` says only that a window sat on
+    /// the display when the agent named it (`Displays::record_started`).
+    pub fn own_records(&self) -> Vec<(WindowTarget, u64)> {
+        let mut own = self.settled_records();
+        own.retain(|(w, _)| self.records[&w.window_id].origin != Origin::Found);
+        own
+    }
+
     /// Monotonic stamp over record and give-back mutations on this display,
     /// used to reject stale off-thread sweep probes when ownership changes
     /// mid-probe.

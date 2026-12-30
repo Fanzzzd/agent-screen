@@ -15,8 +15,12 @@
 //!   glowUnproven`), a click waits on `glowUnavailable`: no grant opens, and
 //!   the user's input is never locked.
 //! - A later right click in another app is told `noUserScreen` as well.
+//! - A click bound to a window that another one covers asks for nothing.
+//! - With only Agent Displays left (`debugAutonomy lidClosed`), a click on a
+//!   window this test opened itself, as one of the user's, asks for nothing,
+//!   while one on a window the session launched still asks.
 //!
-//! Each click is checked by its own request, which names the app it hit,
+//! After the first failed check no click is asked for. Each click is checked by its own request, which names the app it hit,
 //! and by that app's own count of presses.
 //!
 //!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e noscreen
@@ -25,16 +29,16 @@
 //! Mode, and puts it back.
 
 use std::path::Path;
-use std::process::ExitCode;
+use std::process::{Command, ExitCode};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, Value, beside, check, control::Reply, e2e_only_main, hidclick_app, json,
+    Control, Value, beside, check, control::Reply, e2e_only_main, failed, hidclick_app, json,
     menu_choice_app, never_ran, new_request, put_back_autonomy, request_ids, run,
     set_autonomy_file, sleep_ms, start_test_app, stop_test_app, watch_glow,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 
 const KEY: &str = "noscreen";
 
@@ -60,14 +64,14 @@ fn main() -> ExitCode {
                     ("debugShow", json!({ "surface": "autonomy-ask" })),
                     (
                         "debugAutonomy",
-                        json!({ "noUserScreen": false, "glowUnproven": false }),
+                        json!({ "noUserScreen": false, "glowUnproven": false, "lidClosed": false }),
                     ),
                     ("debugActivity", json!({ "clear": true })),
                 ] {
                     control.call(method, params).ok();
                 }
                 for pid in pids {
-                    std::process::Command::new("/bin/kill")
+                    Command::new("/bin/kill")
                         .arg(pid.to_string())
                         .status()
                         .ok();
@@ -137,28 +141,65 @@ impl<'a> Fixture<'a> {
         })
     }
 
+    /// The window of an app started past Agent Screen, as the user's are.
+    fn unlaunched(
+        control: &'a Control,
+        display: &'a Value,
+        app: &Path,
+        pids: &mut Vec<i64>,
+    ) -> Result<Self> {
+        let name = app.file_stem().context("the app's name")?;
+        let known = listed(control, display)?;
+        let child = Command::new(app.join("Contents/MacOS").join(name))
+            .env("HIDCLICK_DISPLAY", display.to_string())
+            .spawn()?;
+        pids.push(child.id().into());
+        for _ in 0..50 {
+            sleep_ms(100);
+            let new = listed(control, display)?
+                .into_iter()
+                .find(|w| known.iter().all(|k| k["windowId"] != w["windowId"]));
+            if let Some(new) = new {
+                return Ok(Self {
+                    control,
+                    display,
+                    app: name.to_string_lossy().into_owned(),
+                    window: new["windowId"].clone(),
+                });
+            }
+        }
+        bail!("setup: the app started past Agent Screen showed no window")
+    }
+
     fn now(&self) -> Result<Value> {
-        let list = self.control.call(
-            "listWindows",
-            json!({ "sessionKey": KEY, "displayId": self.display }),
-        )?;
-        list["windows"]
-            .as_array()
-            .and_then(|w| w.iter().find(|w| w["windowId"] == self.window))
-            .cloned()
+        listed(self.control, self.display)?
+            .into_iter()
+            .find(|w| w["windowId"] == self.window)
             .context("the fixture's window left the display")
     }
 
-    /// A `realInput` click with `button` on the middle of the window below
-    /// its title bar, refused when another window is there.
-    fn click(&self, button: &str) -> Result<Reply> {
+    /// The middle of the window below its title bar.
+    fn middle(&self) -> Result<(i64, i64)> {
         let frame = self.now()?;
         let side = |key: &str| frame[key].as_i64().context("the window's frame");
+        Ok((
+            side("x")? + side("width")? / 2,
+            side("y")? + 28 + (side("height")? - 28) / 2,
+        ))
+    }
+
+    /// A `realInput` click with `button` on the window's middle, refused
+    /// when another window is there. Only while every check so far passed.
+    fn click(&self, button: &str) -> Result<Reply> {
+        ensure!(
+            failed() == 0,
+            "a check failed, so no further click is asked for"
+        );
+        let (x, y) = self.middle()?;
         self.control.send(
             "click",
             json!({ "sessionKey": KEY, "displayId": self.display,
-                    "x": side("x")? + side("width")? / 2,
-                    "y": side("y")? + 28 + (side("height")? - 28) / 2,
+                    "x": x, "y": y,
                     "button": button, "count": 1, "realInput": true,
                     "ownWindows": [self.window] }),
         )
@@ -194,6 +235,22 @@ impl<'a> Fixture<'a> {
         new_request(&self.queue("withdraw", &asked["requestId"])?, &[])
     }
 
+    /// Click, which must be refused for `why` before the queue is asked.
+    fn asks_for_nothing(&self, why: &str, name: &str) -> Result<()> {
+        let known = self.known()?;
+        let error = self
+            .click("left")?
+            .error
+            .with_context(|| format!("{name}: the click ran"))?;
+        let after = self.known()?;
+        check(
+            name,
+            error.message.contains(why) && after.iter().all(|id| known.contains(id)),
+            format!("{}; requests {known:?} -> {after:?}", error.message),
+        );
+        Ok(())
+    }
+
     /// Click with `button`, which must find no screen for the glow, and
     /// withdraw that click.
     fn finds_no_screen(&self, button: &str, name: &str) -> Result<()> {
@@ -216,6 +273,14 @@ impl<'a> Fixture<'a> {
         );
         Ok(())
     }
+}
+
+fn listed(control: &Control, display: &Value) -> Result<Vec<Value>> {
+    let list = control.call(
+        "listWindows",
+        json!({ "sessionKey": KEY, "displayId": display }),
+    )?;
+    Ok(list["windows"].as_array().context("the windows")?.clone())
 }
 
 fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
@@ -308,16 +373,41 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         button.now()?["title"].to_string(),
     );
 
-    // Last, as its window covers the other one: the next real click, a
-    // right one in another app, meets the same answer and nothing left of
-    // the ones before.
+    // The next real click, a right one in another app, meets the same answer
+    // and nothing left of the ones before.
     control.call(
         "debugAutonomy",
         json!({ "noUserScreen": true, "glowUnproven": false }),
     )?;
-    Fixture::launch(control, id, &menu_choice_app()?, pids)?.finds_no_screen(
+    let over = Fixture::launch(control, id, &menu_choice_app()?, pids)?;
+    over.finds_no_screen(
         "right",
         "a later right click in another app says so within seconds too",
+    )?;
+    let (at, frame) = (button.middle()?, over.now()?);
+    let within = |v: i64, start: &str, size: &str| {
+        let start = frame[start].as_i64();
+        start
+            .zip(frame[size].as_i64())
+            .is_some_and(|(start, size)| (start..start + size).contains(&v))
+    };
+    ensure!(
+        within(at.0, "x", "width") && within(at.1, "y", "height"),
+        "setup: {at:?} isn't under the second window: {frame}"
+    );
+    button.asks_for_nothing(
+        "no longer at its center",
+        "a click bound to a window that another one covers asks for nothing",
+    )?;
+
+    control.call("debugAutonomy", json!({ "lidClosed": true }))?;
+    over.finds_no_screen(
+        "left",
+        "with only Agent Displays left, a click on a launched window still asks",
+    )?;
+    Fixture::unlaunched(control, id, &hidclick_app()?, pids)?.asks_for_nothing(
+        "doesn't hold this one",
+        "a click on a window the session doesn't hold asks for nothing",
     )
 }
 

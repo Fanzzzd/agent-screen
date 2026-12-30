@@ -16,6 +16,8 @@ pub(crate) struct Stage {
     pub(super) lifetime: (DisplayKind, u64),
     /// Each window held, with its record's serial.
     pub(super) records: Vec<(WindowTarget, u64)>,
+    /// Those of `records` that show the window is the session's.
+    pub(super) own: Vec<(WindowTarget, u64)>,
     pub(super) forwarder: Forwarder,
     pub(super) takeover_epoch: u64,
 }
@@ -26,6 +28,7 @@ impl Stage {
             display: d.id,
             lifetime: (d.kind, d.lifetime),
             records: d.settled_records(),
+            own: d.own_records(),
             takeover_epoch: forwarder.takeover_epoch(),
             forwarder,
         }
@@ -75,7 +78,7 @@ impl Baseline {
     }
 }
 
-fn gesture_windows(plan: &Plan) -> Option<Vec<WindowTarget>> {
+pub(super) fn gesture_windows(plan: &Plan) -> Option<Vec<WindowTarget>> {
     match plan {
         Plan::Click(click) => Some(vec![click.target]),
         Plan::MenuItem(item) => Some(vec![item.target]),
@@ -88,7 +91,7 @@ fn gesture_windows(plan: &Plan) -> Option<Vec<WindowTarget>> {
 /// own: its recorded host stands in for it, as the two move together. Asking
 /// for the host blocks, so whether a window is recorded comes from `records`
 /// alone, read before.
-fn watched(
+pub(super) fn watched(
     targets: &[WindowTarget],
     records: &[(WindowTarget, u64)],
     host: impl Fn(WindowTarget) -> WindowTarget,

@@ -545,24 +545,38 @@ pub(crate) fn restore_frame(window: &AXUIElement, frame: Rect, allowed: &dyn Fn(
 }
 
 /// Put a window back at an exact frame for a caller that holds its
-/// process's input gate itself, as a real-input loan does.
-pub(crate) fn set_frame_holding_gate(window: &AXUIElement, frame: Rect) -> bool {
+/// process's input gate itself, as a real-input loan does. Each write may
+/// block on the app, so `live` is asked right before each one: `Err` says
+/// why the rest were left out, `Ok(false)` that the app refused a position.
+pub(crate) fn set_frame_holding_gate(
+    window: &AXUIElement,
+    frame: Rect,
+    live: &dyn Fn() -> Result<(), &'static str>,
+) -> Result<bool, &'static str> {
     let _moving = window_id(window).map(crate::mac::claims::moving);
-    let write = |name: &str, value: Option<CFRetained<AXValue>>| {
+    write_frame_while(live, |name| {
+        let value = if name == "AXSize" {
+            ax_value(AXValueType::CGSize, &CGSize::new(frame.width, frame.height))
+        } else {
+            ax_value(AXValueType::CGPoint, &CGPoint::new(frame.x, frame.y))
+        };
         // SAFETY: `name` and `value` are live CF objects and the element is live; a busy or gone app only makes the request return an error.
         value.is_some_and(|v| unsafe {
             window.set_attribute_value(&CFString::from_str(name), &v) == AXError::Success
         })
-    };
-    let at = || ax_value(AXValueType::CGPoint, &CGPoint::new(frame.x, frame.y));
-    let placed = write("AXPosition", at());
-    write(
-        "AXSize",
-        ax_value(AXValueType::CGSize, &CGSize::new(frame.width, frame.height)),
-    );
+    })
+}
+
+fn write_frame_while(
+    live: &dyn Fn() -> Result<(), &'static str>,
+    write: impl Fn(&str) -> bool,
+) -> Result<bool, &'static str> {
+    let write = |name| live().map(|()| write(name));
+    let placed = write("AXPosition")?;
+    write("AXSize")?;
     // An app that keeps windows on one screen clamps a size against where
     // the window was: place it again at its size.
-    placed && write("AXPosition", at())
+    Ok(placed && write("AXPosition")?)
 }
 
 /// Give a window the frame an agent asked for. Position, size, then
@@ -738,5 +752,28 @@ mod allowed_filter_tests {
         };
         assert!(!partial.is_complete());
         assert!(partial.saw_window());
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::write_frame_while;
+    use std::cell::{Cell, RefCell};
+
+    #[test]
+    fn a_loan_that_ends_during_a_write_makes_no_further_one() {
+        const ALL: [&str; 3] = ["AXPosition", "AXSize", "AXPosition"];
+        for ends_in in 0..=ALL.len() {
+            let live = Cell::new(ends_in > 0);
+            let written = RefCell::new(Vec::new());
+            let placed = write_frame_while(&|| live.get().then_some(()).ok_or("stopped"), |name| {
+                written.borrow_mut().push(name.to_owned());
+                live.set(written.borrow().len() < ends_in);
+                true
+            });
+            assert_eq!(*written.borrow(), ALL[..ends_in]);
+            let whole = ends_in == ALL.len();
+            assert_eq!(placed, if whole { Ok(true) } else { Err("stopped") });
+        }
     }
 }

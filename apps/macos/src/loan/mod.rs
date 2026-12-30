@@ -7,10 +7,12 @@
 mod actions;
 mod baseline;
 mod direct;
+mod held;
 mod permit;
 mod report;
 
 pub(crate) use baseline::{Baseline, Location, Stage, Watched};
+pub(crate) use held::{Held, NOT_HELD, input_windows};
 pub(crate) use permit::{GestureMark, Permit};
 pub(crate) use report::{Report, Reporting};
 
@@ -178,6 +180,7 @@ const DROP_BUSY: &str =
 pub(crate) fn execute(
     display: DisplayId,
     plan: Plan,
+    stage: Option<&Stage>,
     auth: LoanAuth<'_>,
     user_allowed: bool,
     report: &Reporting,
@@ -191,12 +194,16 @@ pub(crate) fn execute(
     {
         return Outcome::Refused("a target app is protected and requires per-request approval");
     }
+    let held = match Held::for_loan(stage, &plan) {
+        Ok(held) => held,
+        Err(why) => return Outcome::Refused(why),
+    };
     let area = cg::display_bounds(display);
     report.begin(&plan);
     match plan {
-        Plan::Click(click) => execute_click(display, area, &click, auth, user_allowed),
-        Plan::MenuItem(item) => execute_menu_item(display, area, &item, auth, user_allowed),
-        Plan::Drag(drag) => execute_drag(display, area, drag, auth, user_allowed),
+        Plan::Click(click) => execute_click(display, area, &click, auth, user_allowed, &held),
+        Plan::MenuItem(item) => execute_menu_item(display, area, &item, auth, user_allowed, &held),
+        Plan::Drag(drag) => execute_drag(display, area, drag, auth, user_allowed, &held),
         Plan::Direct(direct) => execute_direct(display, area, direct, auth, user_allowed, report),
     }
 }

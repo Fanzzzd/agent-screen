@@ -9,7 +9,8 @@
 //! - After each grant the pointer and the front app are back, and the glow
 //!   is off.
 //! - A grant held for a menu ends well before its own time runs out once the
-//!   glow loses its displays, and a click after that sends nothing.
+//!   glow loses its displays. After that a click on the old menu sends
+//!   nothing, and one on the window beside it is told `noUserScreen`.
 //!
 //! The run is REAL only with the lid closed as the hardware reads it, the
 //! Mac unlocked, and only lit Agent Displays online, read again all along:
@@ -45,7 +46,7 @@ use agent_screen_tests::{
     hidclick_app, json, lid, locked, never_ran, probe, put_back_autonomy, request_ids, run,
     set_autonomy_file, skip, sleep_ms, start_test_app, stop_test_app,
 };
-use anyhow::{Context, Result, ensure};
+use anyhow::{Context, Result, bail, ensure};
 use parking_lot::Mutex;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::time::{Duration, Instant};
@@ -292,6 +293,26 @@ impl Rig<'_> {
         self.click(button, (x, y), &[&self.window])
     }
 
+    /// Each request the queue got since it listed `known`, before and after
+    /// it is withdrawn.
+    fn withdraw_new(&self, known: &[u64]) -> Result<Vec<(Value, Value)>> {
+        let mut asked = Vec::new();
+        for id in request_ids(&self.status()?) {
+            if known.contains(&id) {
+                continue;
+            }
+            let call = |action: &str| {
+                self.control.call(
+                    "inputQueue",
+                    json!({ "sessionKey": KEY, "displayId": self.id, "action": action, "requestId": id }),
+                )
+            };
+            let request = call("status")?["requests"][0].clone();
+            asked.push((request, call("withdraw")?["requests"][0].clone()));
+        }
+        Ok(asked)
+    }
+
     /// A click on the one item of the menu that a right click opened.
     fn click_item(&self, menu: &Value, own: &[&Value]) -> Result<Value> {
         self.click("left", middle(&menu["frame"], 0)?, own)
@@ -398,6 +419,27 @@ fn middle(frame: &Value, bar: i64) -> Result<(i64, i64)> {
         side("y")? + bar + (side("height")? - bar) / 2,
     ))
 }
+
+/// A point of window `frame`, below its title bar, clear of `menu`.
+fn beside_menu(frame: &Value, menu: &Value) -> Result<(i64, i64)> {
+    let side = |of: &Value, key: &str| of[key].as_i64().context("a frame");
+    let (x, y) = (side(frame, "x")?, side(frame, "y")?);
+    let (width, height) = (side(frame, "width")?, side(frame, "height")?);
+    let near = |v: i64, start: &str, size: &str| -> Result<bool> {
+        let start = side(menu, start)?;
+        Ok((start - CLEAR..start + side(menu, size)? + CLEAR).contains(&v))
+    };
+    for (px, py) in [(1, 2), (7, 2), (1, 7), (7, 7)] {
+        let at = (x + width * px / 8, y + height * py / 8);
+        if !(near(at.0, "x", "width")? && near(at.1, "y", "height")?) {
+            return Ok(at);
+        }
+    }
+    bail!("setup: the menu {menu} leaves no point of {frame} clear")
+}
+
+/// How far from the menu's frame a point is clear of its shadow.
+const CLEAR: i64 = 12;
 
 /// The displays `debugGlow` finds a visible glow window on.
 fn shown_on(glow: &Value) -> Vec<u64> {
@@ -562,30 +604,30 @@ fn check_cover_lost(rig: &Rig<'_>, simulate: bool) -> Result<()> {
     lose(json!({ "noUserScreen": true }))?;
     ensure!(ended, "a grant still runs; no further click is tried");
     rig.check_put_back("once the glow lost its displays under a held menu")?;
-    // The menu may close with its app no longer in front: then the fixture's
-    // window is there.
-    let refused = rig.click_item(&menu, &[&menu["windowId"], &rig.window]);
-    let status = rig.status()?;
-    let asked: Vec<u64> = request_ids(&status)
-        .into_iter()
-        .filter(|id| !known.contains(id))
-        .collect();
-    let mut stopped = Vec::new();
-    for id in &asked {
-        let call = |action: &str| {
-            rig.control.call(
-                "inputQueue",
-                json!({ "sessionKey": KEY, "displayId": rig.id, "action": action, "requestId": id }),
-            )
-        };
-        let request = call("status")?["requests"][0].clone();
-        let withdrawn = call("withdraw")?["requests"][0].clone();
-        stopped.push((request, withdrawn));
-    }
+    // Its app no longer in front, the menu may have closed: then the click
+    // is refused before the queue is asked.
+    let old = rig.click_item(&menu, &[&menu["windowId"], &rig.window]);
+    let stopped = rig.withdraw_new(&known)?;
     sleep_ms(500);
     let after = rig.title()?;
     check(
-        "a click on the open menu's item is refused for want of a screen, and nothing is sent",
+        "a click on the old menu's item sends nothing",
+        old.is_err()
+            && stopped.len() <= 1
+            && stopped
+                .iter()
+                .all(|(asked, withdrawn)| never_ran("noUserScreen", asked, withdrawn))
+            && counts(&before) == counts(&after),
+        format!("{before} -> {after}; {old:?}; {stopped:?}"),
+    );
+    let known = request_ids(&rig.status()?);
+    let at = beside_menu(&rig.now()?, &menu["frame"])?;
+    let refused = rig.click("left", at, &[&rig.window]);
+    let stopped = rig.withdraw_new(&known)?;
+    sleep_ms(500);
+    let (after, status) = (rig.title()?, rig.status()?);
+    check(
+        "a click on the window beside it is refused for want of a screen, and nothing is sent",
         refused.is_err()
             && stopped.len() == 1
             && stopped

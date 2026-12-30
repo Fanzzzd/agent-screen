@@ -189,6 +189,11 @@ fn role(id: DisplayId) -> DisplayRole {
     }
 }
 
+/// Whether the glow shows on Agent Displays, in place of the user's screens.
+pub(crate) fn on_agent_displays() -> bool {
+    matches!(SHOWN.lock().place, Place::Agents(_))
+}
+
 /// Why real input to `target` must not go now, as far as the glow and the
 /// displays go. Read right before each event.
 pub(super) fn lapse(target: DisplayId) -> Option<&'static str> {
@@ -219,6 +224,15 @@ pub(crate) fn debug_lid_is_closed() -> bool {
 pub(crate) fn test_pass() -> Pass {
     test_publish(Place::Users([1].into()));
     pass().expect("the glow shows")
+}
+
+/// The glow shows on Agent Displays alone.
+#[cfg(test)]
+pub(crate) fn test_agents_alone() {
+    test_publish(Place::Agents(Alone {
+        displays: [6, 8].into(),
+        change: cg::display_change_state().generation,
+    }));
 }
 
 /// The glow shows at `place` and covers it as the displays are now.

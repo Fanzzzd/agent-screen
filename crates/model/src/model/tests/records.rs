@@ -173,3 +173,47 @@ fn a_window_returned_given_away_or_being_handed_over_is_not_settled() {
         );
     }
 }
+
+#[test]
+fn only_a_window_of_a_started_app_becomes_the_sessions_by_being_there() {
+    let window = |pid, window_id| WindowTarget { pid, window_id };
+    let own = |d: &Displays<()>| -> Vec<u32> {
+        let own = d.get(7).unwrap().own_records();
+        own.into_iter().map(|(w, _)| w.window_id).collect()
+    };
+    let mut d = displays();
+    d.add(8, "Agent Screen 2".into(), DEFAULT_SIZE, owner(2), ());
+    for (window_id, origin) in [
+        (1, Origin::Launched),
+        (2, Origin::Placed),
+        (3, Origin::HandedOver),
+    ] {
+        d.claim_on(7, window(91, window_id), origin, None);
+    }
+    d.claim_on(8, window(5, 14), Origin::Launched, None);
+    let display = d.get_mut(7).unwrap();
+    display.started.insert(5);
+    display.user_made.insert(12);
+    display.returned.insert(13);
+    // The user's, one of a placed app, then five of the started app: named,
+    // made by the user, taken back, another display's, and a plain one.
+    let there = [
+        (90, 9),
+        (91, 10),
+        (5, 11),
+        (5, 12),
+        (5, 13),
+        (5, 14),
+        (5, 15),
+    ]
+    .map(|(pid, window_id)| window(pid, window_id));
+    for named in &there[..4] {
+        display.set_disposition(*named, Disposition::Keep);
+        _ = display.set_pending_recovery(named.window_id, true);
+    }
+    assert_eq!(own(&d), [1, 2, 3], "naming a window doesn't make it one");
+    d.record_started(7, &there);
+    assert_eq!(own(&d), [1, 2, 3, 11, 15]);
+    let kept = d.get(7).unwrap().records[&11].disposition;
+    assert_eq!(kept, Some(Disposition::Keep));
+}

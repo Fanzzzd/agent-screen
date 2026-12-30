@@ -1,5 +1,5 @@
 use super::{Shell, offset, rect};
-use crate::loan::Report;
+use crate::loan::{Report, execute};
 use crate::mac::native;
 use crate::model::DisplayId;
 use crate::ui::input_bar;
@@ -621,11 +621,12 @@ impl Shell {
                         Ok(turns) => turns,
                         Err(outcome) => return (outcome, None, None, Report::default()),
                     };
-                    let baseline = crate::loan::Baseline::read(stage.as_ref(), &plan);
+                    let stage = stage.as_ref();
+                    let baseline = crate::loan::Baseline::read(stage, &plan);
                     let report = crate::loan::Reporting::default();
                     let run = || {
                         let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
-                        let outcome = crate::loan::execute(display, plan, auth, user_allowed, &report);
+                        let outcome = execute(display, plan, stage, auth, user_allowed, &report);
                         let ended = Instant::now();
                         drop(turns);
                         let popup = before

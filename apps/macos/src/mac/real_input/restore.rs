@@ -330,10 +330,10 @@ pub(crate) fn come_forward(
                 SettleStep::Ready => return Ok(()),
                 SettleStep::Wait => {}
                 SettleStep::PutBack(frame) => {
-                    if !element
+                    let placed = element
                         .as_ref()
-                        .is_some_and(|w| crate::mac::ax::set_frame_holding_gate(w, frame))
-                    {
+                        .map(|w| crate::mac::ax::set_frame_holding_gate(w, frame, checks.live));
+                    if !placed.transpose()?.unwrap_or(false) {
                         return Err(
                             "the window moved off the Agent Display and couldn't be put back",
                         );

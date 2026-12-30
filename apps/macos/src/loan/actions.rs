@@ -1,4 +1,4 @@
-use super::{LoanAuth, check_containment, held_element, unfit};
+use super::{Held, LoanAuth, check_containment, held_element, unfit};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg, input, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
@@ -107,6 +107,7 @@ pub(super) fn execute_click(
     click: &Click,
     auth: LoanAuth<'_>,
     user_allowed: bool,
+    held: &Held,
 ) -> Outcome {
     // A click aimed at a pop-up goes only onto it: the pop-up may have
     // closed while the request waited, and the window that hosts it is
@@ -176,21 +177,21 @@ pub(super) fn execute_click(
         objc2_core_graphics::CGEventFlags(click.flags),
         auth,
         &real_input::Checks {
-            loan: || check_containment(display, area, auth, || None),
+            loan: || check_containment(display, area, auth, || held.lapse()),
             veto: |before_right_down: Option<&[Listed]>| {
                 click_veto(click, user_allowed, before_right_down)
                     .or_else(|| before_right_down.is_none().then(&element_unfit).flatten())
             },
         },
         || element_kept("as its window came forward"),
-        |held| {
+        |press| {
             find_safe_release(
                 display,
                 (click.target, menu_target.unwrap_or(click.target)),
                 (click.at, click.at),
                 &click_protected,
                 &[],
-                held,
+                press,
             )
         },
         || !click_protected(click.target.pid),
@@ -203,6 +204,7 @@ pub(super) fn execute_menu_item(
     item: &MenuItem,
     auth: LoanAuth<'_>,
     user_allowed: bool,
+    held: &Held,
 ) -> Outcome {
     if area != item.area
         || !windows::on_display(display)
@@ -221,7 +223,7 @@ pub(super) fn execute_menu_item(
         &item.path,
         auth,
         &real_input::Checks {
-            loan: || check_containment(display, area, auth, || None),
+            loan: || check_containment(display, area, auth, || held.lapse()),
             veto: |at| {
                 if !area.contains(at) {
                     Some("the display geometry changed")
@@ -241,7 +243,7 @@ pub(super) fn execute_menu_item(
         // The release goes off the app's windows and the menus that may
         // still be open, and never onto a protected app or Agent Screen's
         // own window.
-        |held, menus| {
+        |press, menus| {
             let nowhere = WindowTarget {
                 pid: 0,
                 window_id: 0,
@@ -249,10 +251,10 @@ pub(super) fn execute_menu_item(
             find_safe_release(
                 display,
                 (nowhere, item.target),
-                (held.at, held.at),
+                (press.at, press.at),
                 &protected,
                 menus,
-                held,
+                press,
             )
         },
         || !protected(item.target.pid),
@@ -265,6 +267,7 @@ pub(super) fn execute_drag(
     plan: Drag,
     auth: LoanAuth<'_>,
     user_allowed: bool,
+    held: &Held,
 ) -> Outcome {
     // As for a click: a drag aimed at a pop-up presses only that pop-up.
     if !input::aimed_press_reaches(plan.aim, plan.from) {
@@ -329,7 +332,7 @@ pub(super) fn execute_drag(
         objc2_core_graphics::CGEventFlags(plan.flags),
         auth,
         &real_input::Checks {
-            loan: || check_containment(display, area, auth, || None),
+            loan: || check_containment(display, area, auth, || held.lapse()),
             veto: |at| {
                 // Recheck geometry and the window under the point before every
                 // event. A moved or covered window must not receive input at its
@@ -385,14 +388,14 @@ pub(super) fn execute_drag(
             !unapproved_protected(plan.target.pid)
                 && (plan.from_pid <= 0 || !unapproved_protected(plan.from_pid))
         },
-        |held| {
+        |press| {
             find_safe_release(
                 display,
                 (plan.target, plan.drop),
                 (plan.from, plan.to),
                 &unapproved_protected,
                 &[],
-                held,
+                press,
             )
         },
     )

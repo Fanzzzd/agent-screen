@@ -5,6 +5,7 @@ use super::super::elements::stale::{stale, stale_loan};
 use super::super::input::drag_route::modifier_bits;
 use super::super::input::popups::{Aimed, aimed_at, popup_closed};
 use super::super::input::show_pointer;
+use super::super::windows::opened::user_owned;
 use super::super::{Args, reply};
 use super::{
     interrupted_note, mode_note, ran, sent_note, stopped_why, submit, submit_and_wait,
@@ -99,7 +100,12 @@ pub(in crate::control::agent) async fn queued_drag(
         target.window_id,
         modifier_bits(modifiers)
     );
-    let ask = (operation, reason, plan.map(Plan::Drag));
+    let plan = plan.map(Plan::Drag);
+    if let Some(plan) = &plan {
+        ensure_held(core, id, plan, cx).await?;
+    }
+    let drags = plan.is_some();
+    let ask = (operation, reason, plan);
     let (request, state) = submit_and_wait(core, connection, id, p, ask, cx).await?;
     let r = &state["requests"][0];
     // The pop-up at its start closed while the drag waited: nothing
@@ -112,7 +118,7 @@ pub(in crate::control::agent) async fn queued_drag(
             "{why} {} Input queue status: {state}. {}{}",
             sent_note(r, "No drag or press was sent."),
             mode_note(&state),
-            if plan.is_some() {
+            if drags {
                 "The drag runs with the user's pointer once they allow it and while your call waits: retry the same drag with real_input to wait again, or use input_queue to inspect or withdraw it."
             } else {
                 "A press held across calls can't use the user's pointer. Once they allow it, use left_click_drag with real_input for the whole drag."
@@ -197,6 +203,7 @@ pub(in crate::control::agent) async fn queued_click(
             "the element's window is no longer at its center. Nothing was sent. Call get_window_state again",
         ));
     }
+    ensure_held(core, id, &Plan::Click(plan.clone()), cx).await?;
     let (x, y) = real_click::display_point(at, plan.area);
     let verb = click_verb_label(click.verb());
     let reason = format!(
@@ -324,6 +331,43 @@ fn click_ran(
             mode_note(state),
         )
     })
+}
+
+/// With no screen of the user's on, their windows may sit on display `id`
+/// too: `plan` may go only to windows the session holds. A further window of
+/// an app the display started is recorded first.
+async fn ensure_held(
+    core: &Entity<Core>,
+    id: DisplayId,
+    plan: &Plan,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    let plan = plan.clone();
+    let targets = off(cx, move || {
+        crate::mac::glow_place::agents_alone().map(|_| crate::loan::input_windows(&plan, id))
+    });
+    let Some(targets) = targets.await else {
+        return Ok(());
+    };
+    let mut missing = Vec::new();
+    for _ in 0..2 {
+        let stage = core.update(cx, |c, _| {
+            let (_, users) = user_owned(c, id);
+            missing.retain(|w: &WindowTarget| !users.contains(&w.window_id));
+            c.displays.record_started(id, &missing);
+            c.loan_stage(id)
+        });
+        let Some(stage) = stage else { break };
+        let targets = targets.clone();
+        match off(cx, move || crate::loan::Held::find(&stage, &targets)).await {
+            Ok(_) => return Ok(()),
+            Err(others) => missing = others,
+        }
+    }
+    Err(ControlError::failed(format!(
+        "Nothing was asked for or sent: {}. Use the background route, such as act_on_element, or ask the user.",
+        crate::loan::NOT_HELD
+    )))
 }
 
 async fn click_plan(
@@ -496,7 +540,9 @@ pub(in crate::control::agent) async fn queued_menu_press(
         app,
         path,
     };
-    let ask = (operation, reason, Some(Plan::MenuItem(item)));
+    let plan = Plan::MenuItem(item);
+    ensure_held(core, id, &plan, cx).await?;
+    let ask = (operation, reason, Some(plan));
     let (request, state) = submit_and_wait(core, connection, id, p, ask, cx).await?;
     let r = &state["requests"][0];
     if menu_press_ran(&state, &label)? {

@@ -133,6 +133,7 @@ impl Permit {
             display: 7,
             lifetime: (crate::model::DisplayKind::Virtual, 1),
             records: Vec::new(),
+            own: Vec::new(),
             takeover_epoch: forwarder.takeover_epoch(),
             forwarder,
         };

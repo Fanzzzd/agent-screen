@@ -63,7 +63,8 @@ pub(in crate::control::agent) fn same_action(id: DisplayId, acted: Instant) -> b
     })
 }
 
-fn user_owned(
+/// The apps the user took back, and the windows that are theirs or may be.
+pub(in crate::control::agent) fn user_owned(
     c: &mut Core,
     id: DisplayId,
 ) -> (
