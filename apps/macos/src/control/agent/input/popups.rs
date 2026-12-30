@@ -532,8 +532,9 @@ pub(in crate::control::agent) fn remember_shot(
                 unnamed.clear();
             }
             *of = start.lifetime;
-            // With more, the first is no longer kept and input is refused.
-            if unnamed.len() < SHOTS_MAX {
+            // One more number than `list` can hold: one of them is never found,
+            // so input is refused, even if that picture has no window list.
+            if unnamed.len() <= SHOTS_MAX {
                 unnamed.push(id);
             }
         }

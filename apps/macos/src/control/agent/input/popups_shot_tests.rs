@@ -300,6 +300,37 @@ fn a_zoom_keeps_the_menu_of_the_whole_picture_before_it() {
     }
 }
 
+/// A zoom with no window list pushes no picture out, so only its number tells.
+#[test]
+fn a_client_that_names_no_picture_is_refused_after_one_more_than_are_kept() {
+    for listed in [[false, true], [true, false], [false, false], [true, true]] {
+        let stage = Stage::unreported(65);
+        let take = |stage: &Stage, whole, windows: &[Listed], [menus, list]: [bool; 2]| {
+            let start = ShotStart::new(&stage.displays, 65, false, whole, false);
+            let popups = agent_screen_model::open_menu::popups(windows, MAIN.bounds);
+            let list = list.then(|| windows.to_vec());
+            remember_shot(65, start, menus.then_some(popups), list);
+        };
+        take(&stage, true, &PLAIN, [true; 2]);
+        for _ in 1..SHOTS_MAX {
+            take(&stage, false, &PLAIN, [true; 2]);
+        }
+        assert!(stage.clicks_with(None, &PLAIN));
+        take(&stage, false, &PLAIN_OPEN, listed);
+        for _ in 0..=SHOTS_MAX {
+            assert!(!stage.clicks_with(None, &PLAIN));
+            take(&stage, false, &PLAIN, [true; 2]);
+        }
+        SHOTS.with(|m| {
+            let shots = &m.borrow()[&65];
+            assert_eq!(shots.list.len(), SHOTS_MAX);
+            assert!(shots.unnamed.1.len() <= SHOTS_MAX + 1);
+        });
+        take(&stage, true, &PLAIN, [true; 2]);
+        assert!(stage.clicks_with(None, &PLAIN));
+    }
+}
+
 #[test]
 fn a_menu_only_a_zoom_shows_is_guarded() {
     for named in [true, false] {
