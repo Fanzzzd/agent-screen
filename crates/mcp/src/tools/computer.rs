@@ -3,7 +3,7 @@ use super::feedback::Feedback;
 use super::schema::computer::{ComputerActionParam, ComputerParams, ScrollDirectionParam};
 use super::windows::strayed_note;
 use super::{Answer, Output, reply_image, text};
-use crate::control::{Control, ControlError, Object};
+use crate::control::{Control, ControlError, ErrorCode, Object};
 use crate::protocol::{
     ClickRequest, ControlMethod, DisplayOnlyRequest, DragRequest, HoldKeyRequest, KeyRequest,
     MouseButtonRequest, MoveRequest, ScrollRequest, TypeRequest, ZoomScreenshotRequest,
@@ -62,7 +62,7 @@ async fn run_in_order(steps: &[Request<'_>], image: bool) -> Result<Answer, Cont
     for (i, step) in steps.iter().enumerate() {
         let name = format!("Action {} ({})", i + 1, step.p.action.as_ref());
         let reply = if step.p.action == ComputerActionParam::Wait {
-            step.wait().await.map(|_| Object::new())
+            step.wait_only().await.map(|_| Object::new())
         } else {
             step.send().await
         }
@@ -180,13 +180,13 @@ impl<'a> Request<'a> {
         use ComputerActionParam as A;
         match self.p.action {
             A::Screenshot => {
-                Feedback::Screenshot
+                Feedback::Screenshot { settle: false }
                     .read(self.control, self.display(), self.cancel)
                     .await
             }
             A::Zoom => Ok((Output::Content(self.zoom().await?), None)),
             A::CursorPosition => Ok((Output::Content(self.cursor_position().await?), None)),
-            A::Wait => Ok((Output::Content(self.wait().await?), None)),
+            A::Wait => self.wait().await,
             _ => {
                 Feedback::Input {
                     reply: self.send().await?,
@@ -510,7 +510,7 @@ impl<'a> Request<'a> {
 
     /// Runs here, so it first calls the app, which else ends a display the
     /// agent said it had finished.
-    async fn wait(&self) -> Result<Vec<Value>, ControlError> {
+    async fn wait_only(&self) -> Result<f64, ControlError> {
         let seconds = duration(self.p.duration, "wait", 30.0)?;
         let request = DisplayOnlyRequest {
             display_id: self.display(),
@@ -524,6 +524,30 @@ impl<'a> Request<'a> {
             () = self.cancel.cancelled() => return Err(ControlError::cancelled()),
             () = tokio::time::sleep(Duration::from_secs_f64(seconds)) => {}
         }
-        Ok(vec![text(format!("Waited {seconds} s."))])
+        Ok(seconds)
+    }
+
+    async fn wait(&self) -> Result<Answer, ControlError> {
+        let seconds = self.wait_only().await?;
+        let waited = text(format!("Waited {seconds} s."));
+        if !self.p.screenshot.unwrap_or(true) {
+            return Ok((Output::Content(vec![waited]), None));
+        }
+        let shot = Feedback::Screenshot { settle: true }
+            .read(self.control, self.display(), self.cancel)
+            .await;
+        match shot {
+            Ok((Output::Content(mut content), pending)) => {
+                content.insert(0, waited);
+                Ok((Output::Content(content), pending))
+            }
+            Ok(answer) => Ok(answer),
+            Err(_) if self.cancel.is_cancelled() => Err(ControlError::cancelled()),
+            Err(e) if matches!(e.code_kind(), ErrorCode::NotFound | ErrorCode::Ended) => Err(e),
+            Err(e) => {
+                let note = text(format!("No screenshot: {}.", e.message));
+                Ok((Output::Content(vec![waited, note]), None))
+            }
+        }
     }
 }

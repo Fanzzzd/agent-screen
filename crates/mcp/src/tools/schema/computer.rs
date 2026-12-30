@@ -128,7 +128,7 @@ pub(super) fn tools() -> Vec<Value> {
         "Operate the display",
         &[
             "See and operate your Agent Display. Coordinates are screenshot pixels from the display's top-left corner.",
-            "Each action returns a fresh screenshot, unless screenshot is false; wait and cursor_position return text only,",
+            "Each action returns a fresh screenshot, unless screenshot is false; cursor_position returns text only,",
             "and zoom returns a region at up to twice the detail, to read small text (aim with the full screenshot).",
             "When you know the next steps already, send them together in then: one call, one screenshot at the end.",
             "On the last step you expect, pass finish too: it saves you the calls that tidy up.",

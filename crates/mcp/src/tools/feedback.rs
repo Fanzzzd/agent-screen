@@ -10,7 +10,9 @@ use std::fmt::Write as _;
 use tokio_util::sync::CancellationToken;
 
 pub(super) enum Feedback<'a> {
-    Screenshot,
+    Screenshot {
+        settle: bool,
+    },
     Input {
         reply: Object,
         image: bool,
@@ -37,7 +39,7 @@ impl Feedback<'_> {
         }
         if let Err(error) = result {
             forget_trees(control, display, &error);
-            if matches!(self, Self::Screenshot) {
+            if matches!(self, Self::Screenshot { .. }) {
                 return Err(error);
             }
             let mut header = format!(
@@ -93,7 +95,7 @@ impl Feedback<'_> {
         pending: &mut Option<Pending>,
     ) -> Result<(), ControlError> {
         let (image, settle) = match self {
-            Self::Screenshot => (true, false),
+            Self::Screenshot { settle } => (true, *settle),
             Self::Input { image, .. } => (*image, true),
             Self::Element { request: p, .. } if p.result == Some(ElementResultParam::None) => {
                 (p.image.unwrap_or(false), true)
@@ -195,7 +197,7 @@ impl Feedback<'_> {
             .call_cancellable(method, &request, cancel)
             .await
             .map_err(|mut error| {
-                if !matches!(self, Self::Screenshot) {
+                if !matches!(self, Self::Screenshot { .. }) {
                     error.message = format!(
                         "the follow-up {} failed: {}",
                         method.as_ref(),
@@ -206,7 +208,7 @@ impl Feedback<'_> {
             })?;
         let picture = image.then(|| reply_image(&shot)).flatten();
         let mut header = match (self, image) {
-            (Self::Screenshot, _) if picture.is_none() => {
+            (Self::Screenshot { .. }, _) if picture.is_none() => {
                 return Err(ControlError::new(
                     "failed",
                     "the display screenshot was unavailable",
