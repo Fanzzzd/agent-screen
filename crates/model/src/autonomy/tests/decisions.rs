@@ -369,11 +369,12 @@ fn a_blocked_mode_reports_why_and_looks_again() {
         watching: true,
         ..Blockers::default()
     };
-    let cases: [(SetBlockers, Blocker); 5] = [
+    let cases: [(SetBlockers, Blocker); 6] = [
         (|b| b.watching = false, Blocker::Observer),
         (|b| b.loan_running = true, Blocker::Busy),
         (|b| b.restoring = true, Blocker::Busy),
         (|b| b.borrowing = true, Blocker::Busy),
+        (|b| b.no_user_screen = true, Blocker::NoUserScreen),
         // No observer outranks the rest: never a grant without it.
         (
             |b| {
@@ -414,6 +415,7 @@ fn a_blocked_mode_reports_why_and_looks_again() {
     // A failed armed hold backs off; the rest follow the fast sample.
     assert_eq!(Blocker::ArmedHold.retry_ms(), ARMED_HOLD_RETRY_MS);
     assert_eq!(Blocker::Observer.retry_ms(), WAITING_SAMPLE_MS);
+    assert_eq!(Blocker::NoUserScreen.retry_ms(), WAITING_SAMPLE_MS);
 }
 
 #[test]

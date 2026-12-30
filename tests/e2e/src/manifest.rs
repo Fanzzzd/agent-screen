@@ -343,6 +343,7 @@ pub const SCRIPTS: &[Script] = &[
         .hands_off()
         .manual("it attaches a monitor beside the main screen: run it in a VM"),
     script("nativeclick", &[ViewerInput], Full, Real, 1).hands_off(),
+    script("noscreen", &[InputQueue, Autonomy], Core, Hook, 1),
     script("oneclick", &[ViewerInput], Core, Real, 1).hands_off(),
     script("openpanel", &[AgentInput, Elements], Full, Agent, 1).hands_off(),
     script("parksafe", &[Displays], Full, Agent, 2),

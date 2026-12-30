@@ -9,6 +9,7 @@ use objc2_app_kit::{NSColor, NSWindow, NSWindowCollectionBehavior};
 use objc2_foundation::{NSPoint, NSRect, NSString};
 use std::cell::RefCell;
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 // MARK: Red Glow
 
@@ -68,6 +69,24 @@ fn glow_screens() -> Vec<(u32, NSRect)> {
         .filter_map(|screen| Some((screen_number(&screen)?, screen.frame())))
         .filter(|&(id, _)| !crate::mac::cg::is_closet(id) && !crate::mac::cg::is_agent_screen(id))
         .collect()
+}
+
+static DEBUG_NO_USER_SCREEN: AtomicBool = AtomicBool::new(false);
+
+/// `debugAutonomy noUserScreen`, e2e instance only: read as with the lid
+/// closed.
+pub(crate) fn debug_no_user_screen(on: bool) {
+    DEBUG_NO_USER_SCREEN.store(on, Ordering::Relaxed);
+}
+
+pub(crate) fn debug_has_no_user_screen() -> bool {
+    DEBUG_NO_USER_SCREEN.load(Ordering::Relaxed)
+}
+
+/// Whether a screen of the user's is on to show the Red Glow. Main thread
+/// only; false elsewhere.
+pub(crate) fn has_user_screen() -> bool {
+    !debug_has_no_user_screen() && !glow_screens().is_empty()
 }
 
 /// The name macOS shows for each active screen, by display id. Main

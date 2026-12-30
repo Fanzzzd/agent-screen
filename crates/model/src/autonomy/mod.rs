@@ -295,16 +295,20 @@ pub enum Blocker {
     /// The Red Glow didn't show for a grant the mode opened, which then
     /// ended.
     Glow,
+    /// No screen of the user's is on, as with the lid closed: there is
+    /// nowhere to show the Red Glow.
+    NoUserScreen,
 }
 
 impl Blocker {
     /// `input_queue status`'s `waitingOn`.
-    pub fn waiting_on(self) -> &'static str {
+    pub const fn waiting_on(self) -> &'static str {
         match self {
             Self::Observer => "observerUnavailable",
             Self::Busy => "inputBusy",
             Self::ArmedHold => "armedHoldUnavailable",
             Self::Glow => "glowUnavailable",
+            Self::NoUserScreen => "noUserScreen",
         }
     }
 
@@ -313,7 +317,9 @@ impl Blocker {
     pub fn retry_ms(self) -> u64 {
         match self {
             Self::ArmedHold | Self::Glow => ARMED_HOLD_RETRY_MS,
-            Self::Observer | Self::Busy => crate::user_activity::WAITING_SAMPLE_MS,
+            Self::Observer | Self::Busy | Self::NoUserScreen => {
+                crate::user_activity::WAITING_SAMPLE_MS
+            }
         }
     }
 }
@@ -396,6 +402,8 @@ pub struct Blockers {
     pub borrowing: bool,
     /// The input observer runs.
     pub watching: bool,
+    /// None of the user's screens is on.
+    pub no_user_screen: bool,
 }
 
 /// What a mode's attempt to open the Input Grant does now.
@@ -413,7 +421,8 @@ pub enum OpenStep {
 }
 
 /// `wanted`: a request a call waits on waits for the mode. A grant is never
-/// opened without the observer, so its absence blocks first.
+/// opened without the observer, so its absence blocks first. Nor is one
+/// opened with no user screen for the Red Glow, which would only end it.
 pub fn open_step(mode: Mode, wanted: bool, blockers: Blockers) -> OpenStep {
     if !mode.acts() || !wanted {
         OpenStep::Idle
@@ -423,6 +432,8 @@ pub fn open_step(mode: Mode, wanted: bool, blockers: Blockers) -> OpenStep {
         OpenStep::Blocked(Blocker::Observer)
     } else if blockers.loan_running || blockers.restoring || blockers.borrowing {
         OpenStep::Blocked(Blocker::Busy)
+    } else if blockers.no_user_screen {
+        OpenStep::Blocked(Blocker::NoUserScreen)
     } else {
         OpenStep::Look
     }

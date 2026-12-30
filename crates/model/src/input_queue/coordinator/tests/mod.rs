@@ -12,6 +12,7 @@ mod approvals;
 mod elements;
 mod execution;
 mod front_runs;
+mod mode_waits;
 mod protected_apps;
 mod sent;
 

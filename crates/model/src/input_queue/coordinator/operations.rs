@@ -3,6 +3,7 @@ use super::{
     Front, FrontMethod, InputQueue, OPERATION_CHARS, Outcome, Plan, REASON_CHARS, WAITING_LINE_MS,
     compact_front_operation, compact_front_operation_owned,
 };
+use crate::autonomy::{Blocker, ModeWait};
 use crate::front_hold;
 use crate::input_queue::{EnqueueError, Owner, Request, RequestId, Seat, Status, Stop};
 use crate::model::{DisplayId, Displays, Owner as DisplayOwner};
@@ -523,7 +524,8 @@ impl InputQueue {
 
     /// One look by a call waiting on `id`: whether it keeps waiting. It
     /// waits while the request does, until `expired`, and past it while a
-    /// started loan releases its inputs. A call that leaves, however it
+    /// started loan releases its inputs. With no user screen on it leaves at
+    /// once, as waiting can't help. A call that leaves, however it
     /// leaves, first gives up its place among the waiters (`seat`), so its
     /// request can't run after the call answered (#342).
     pub fn wait_look(
@@ -541,11 +543,18 @@ impl InputQueue {
                 .request(r)
                 .is_some_and(|r| matches!(r.status, Status::Running | Status::Stopping(_)))
         });
+        let expired = expired || id.is_some_and(|r| self.lacks_user_screen(r));
         let keep = waiting && (running || !expired);
         if !keep && let Some(r) = id {
             self.leave(r, seat);
         }
         keep
+    }
+
+    /// Request `id` waits for the mode, and the last look found no screen of
+    /// the user's to show the Red Glow on.
+    fn lacks_user_screen(&self, id: RequestId) -> bool {
+        self.waiting_on == Some(ModeWait::Blocked(Blocker::NoUserScreen)) && self.mode_waits(id)
     }
 
     /// Return the last observer's answer before retiring a one-shot loan.

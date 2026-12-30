@@ -25,6 +25,7 @@ impl Shell {
             restoring: self.restoring,
             borrowing: crate::mac::ime::borrowing(),
             watching: real_input::watching(),
+            no_user_screen: wanted && !crate::mac::native::has_user_screen(),
         };
         match autonomy::open_step(mode, wanted, blockers) {
             OpenStep::Idle => {
