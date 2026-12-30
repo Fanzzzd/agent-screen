@@ -147,6 +147,20 @@ fn clear_anchor_if_same(target: &Arc<AnchorInner>) {
     }
 }
 
+fn retire_anchor_if_same(target: &Arc<AnchorInner>) {
+    let old = {
+        let mut guard = anchor_slot().lock();
+        if guard.as_ref().is_some_and(|cur| Arc::ptr_eq(cur, target)) {
+            guard.take()
+        } else {
+            None
+        }
+    };
+    if let Some(old) = old {
+        old.retire();
+    }
+}
+
 /// Synchronously poll the active daemon tracker (if attached) so external
 /// daemon exits invalidate `adb_daemon_epoch` immediately without waiting for
 /// the background watcher tick.
@@ -201,8 +215,9 @@ fn attach_to_addrs(addrs: &[SocketAddr]) -> Result<AdbDaemonLease, String> {
         if lease.is_valid() && addrs.contains(&lease.anchor.upstream_addr) {
             return Ok(lease);
         }
+        let stale = Arc::clone(&lease.anchor);
         drop(lease);
-        retire_anchor();
+        retire_anchor_if_same(&stale);
     }
 
     let (tracker, upstream_addr, daemon_pid) = connect_tracker(addrs)?;
@@ -213,38 +228,35 @@ fn attach_to_addrs(addrs: &[SocketAddr]) -> Result<AdbDaemonLease, String> {
         .map_err(|e| format!("could not read ADB daemon proxy port: {e}"))?
         .port();
 
-    let (lease, anchor) = {
-        let mut guard = anchor_slot().lock();
-        if let Some(existing) = guard.as_ref()
-            && existing.is_valid_for_epoch(existing.adb_epoch)
-            && addrs.contains(&existing.upstream_addr)
-        {
-            return Ok(AdbDaemonLease::new(Arc::clone(existing)));
-        }
-        if let Some(old) = guard.take() {
-            old.retire();
-        }
-        crate::phone::hub::invalidate_all_android_routes();
-        let adb_epoch = crate::phone::hub::adb_daemon_epoch();
-        let anchor = Arc::new(AnchorInner {
-            adb_epoch,
-            upstream_addr,
-            daemon_pid,
-            proxy_port,
-            tracker: Mutex::new(Some(tracker)),
-            alive: AtomicBool::new(true),
-            retired: AtomicBool::new(false),
-            active_leases: AtomicUsize::new(0),
-        });
-        let lease = AdbDaemonLease::new(Arc::clone(&anchor));
-        *guard = Some(Arc::clone(&anchor));
-        (lease, anchor)
-    };
-
+    let mut guard = anchor_slot().lock();
+    if let Some(existing) = guard.as_ref()
+        && existing.is_valid_for_epoch(existing.adb_epoch)
+        && addrs.contains(&existing.upstream_addr)
+    {
+        return Ok(AdbDaemonLease::new(Arc::clone(existing)));
+    }
+    if let Some(old) = guard.take() {
+        old.retire();
+    }
+    crate::phone::hub::invalidate_all_android_routes();
+    let adb_epoch = crate::phone::hub::adb_daemon_epoch();
+    let anchor = Arc::new(AnchorInner {
+        adb_epoch,
+        upstream_addr,
+        daemon_pid,
+        proxy_port,
+        tracker: Mutex::new(Some(tracker)),
+        alive: AtomicBool::new(true),
+        retired: AtomicBool::new(false),
+        active_leases: AtomicUsize::new(0),
+    });
     if let Err(err) = spawn_anchor_threads(listener, Arc::clone(&anchor)) {
-        retire_anchor();
+        drop(guard);
+        anchor.retire();
         return Err(err);
     }
+    let lease = AdbDaemonLease::new(Arc::clone(&anchor));
+    *guard = Some(anchor);
     Ok(lease)
 }
 
