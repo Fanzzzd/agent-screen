@@ -51,12 +51,7 @@ fn where_the_glow_cant_show_a_call_leaves_at_once_and_its_request_never_runs_lat
 #[test]
 fn a_wait_that_ended_never_runs_even_before_its_call_has_left() {
     let ends = [Blocker::NoUserScreen, Blocker::GlowUnproven];
-    let helps = [
-        Blocker::Glow,
-        Blocker::ArmedHold,
-        Blocker::Observer,
-        Blocker::Busy,
-    ];
+    let helps = [Blocker::ArmedHold, Blocker::Observer, Blocker::Busy];
     let ends = ends.map(|b| (ModeWait::Blocked(b), true)).into_iter();
     let cases = ends
         .chain(helps.map(|b| (ModeWait::Blocked(b), false)))
@@ -104,9 +99,9 @@ fn a_detached_request_keeps_what_it_last_waited_on() {
     input.set_mode_wait(Some(ModeWait::Hands(Busy::SystemPrompt)));
     assert!(!input.wait_look(Some(first), true, &mut other, true, false));
     // Another call still waits, so the next look is this request's too.
-    input.set_mode_wait(Some(ModeWait::Blocked(Blocker::Glow)));
+    input.set_mode_wait(Some(ModeWait::Blocked(Blocker::ArmedHold)));
     let r = req_status(&input, &a, first);
-    assert_eq!(r["waitingOn"], "glowUnavailable");
+    assert_eq!(r["waitingOn"], "armedHoldUnavailable");
     assert!(r["lastWaitingOn"].is_null());
     assert!(!input.wait_look(Some(first), true, &mut seat, true, false));
 
@@ -115,37 +110,17 @@ fn a_detached_request_keeps_what_it_last_waited_on() {
         assert_eq!(r["waitingOn"], "detached");
         r["lastWaitingOn"].clone()
     };
-    assert_eq!(last(&input), "glowUnavailable");
+    assert_eq!(last(&input), "armedHoldUnavailable");
     input.set_mode_wait(None);
-    assert_eq!(last(&input), "glowUnavailable");
+    assert_eq!(last(&input), "armedHoldUnavailable");
     let second = submit(&mut input, &b, "drag", "Drag", Some(plan(1.0)));
     input.set_mode_wait(Some(ModeWait::Hands(Busy::Active)));
     assert_eq!(req_status(&input, &b, second)["waitingOn"], "userActive");
-    assert_eq!(last(&input), "glowUnavailable");
+    assert_eq!(last(&input), "armedHoldUnavailable");
 
     // The wait of a mode is not Ask's.
     set_mode(Mode::Ask);
     assert!(req_status(&input, &a, first)["lastWaitingOn"].is_null());
-}
-
-/// The grant a mode opened ends for want of a glow: the reason, found while
-/// the grant is still open, is the request's.
-#[test]
-fn a_grant_that_ends_with_no_glow_tells_its_request_why() {
-    set_mode(Mode::Yolo);
-    let (mut input, a) = one();
-    let id = submit(&mut input, &a, "drag", "Drag", Some(plan(1.0)));
-    let mut seat = input.submitter_seat(id);
-    assert!(input.open_by_mode(Mode::Yolo));
-    input.set_mode_wait(Some(ModeWait::Blocked(Blocker::Glow)));
-    input.revoke();
-    settle(&mut input);
-    assert_eq!(req_status(&input, &a, id)["waitingOn"], "glowUnavailable");
-    assert!(!input.wait_look(Some(id), true, &mut seat, true, false));
-    assert_eq!(
-        req_status(&input, &a, id)["lastWaitingOn"],
-        "glowUnavailable"
-    );
 }
 
 /// Only a look made while a call waits can end that call's wait: one that
@@ -210,7 +185,7 @@ fn a_stalled_click_does_not_hold_back_the_next_session_on_a_reused_display() {
     // The screens go as the grant opens: it ends with no loan, and the
     // next look says why.
     assert!(input.open_by_mode(Mode::Yolo));
-    input.set_mode_wait(Some(ModeWait::Blocked(Blocker::Glow)));
+    input.set_mode_wait(Some(ModeWait::Blocked(Blocker::ArmedHold)));
     input.revoke();
     settle(&mut input);
     input.set_mode_wait(Some(ModeWait::Blocked(Blocker::NoUserScreen)));

@@ -1,10 +1,11 @@
-use super::{Held, LoanAuth, check_containment, held_element, unfit};
+use super::{Held, LoanAuth, Reporting, check_containment, held_element, unfit};
 use crate::mac::real_input::{self, Outcome};
-use crate::mac::{ax, cg, input, screenshot, windows};
+use crate::mac::{ax, cg, input, popups, screenshot, windows};
 use crate::model::{DisplayId, Rect, WindowTarget};
 use agent_screen_model::input_queue::{Click, Drag, MenuItem};
 use agent_screen_model::open_menu::{AIM_GONE, Listed};
 use agent_screen_model::{menu_press, real_click, real_drag};
+use std::cell::OnceCell;
 use std::time::Duration;
 
 const OWN_UI: &str = "cannot send input to Agent Screen's own window";
@@ -119,7 +120,7 @@ fn look_changed(display: DisplayId, click: &Click) -> Option<Outcome> {
     }
 }
 
-pub(super) fn execute_click(loan: Loan<'_>, click: &Click) -> Outcome {
+pub(super) fn execute_click(loan: Loan<'_>, click: &Click, report: &Reporting) -> Outcome {
     let (display, area) = (loan.display, loan.area);
     // A click aimed at a pop-up goes only onto it: the pop-up may have
     // closed while the request waited, and the window that hosts it is
@@ -182,7 +183,8 @@ pub(super) fn execute_click(loan: Loan<'_>, click: &Click) -> Outcome {
     let menu_target = click.menu.map(|(m, _)| m);
     // A press the user allowed reaches only the apps of the request.
     let click_protected = |pid: i32| unapproved_protected(click, loan.user_allowed, pid);
-    real_input::click_at(
+    let before_press = OnceCell::new();
+    let outcome = real_input::click_at(
         click.target,
         click.at,
         click.click,
@@ -196,6 +198,7 @@ pub(super) fn execute_click(loan: Loan<'_>, click: &Click) -> Outcome {
             },
         },
         || element_kept("as its window came forward"),
+        loan.held.binds().then_some(&before_press),
         |press| {
             find_safe_release(
                 display,
@@ -207,7 +210,17 @@ pub(super) fn execute_click(loan: Loan<'_>, click: &Click) -> Outcome {
             )
         },
         || !click_protected(click.target.pid),
-    )
+    );
+    // The app's turn is still this loan's, so only its press opens one.
+    let pid = click.target.pid;
+    if matches!(outcome, Outcome::Done)
+        && let Some(before) = before_press.get()
+        && let Some(window_id) =
+            popups::menu_opened_by_press(display, pid, before, || loan.auth.valid())
+    {
+        report.opened(WindowTarget { pid, window_id });
+    }
+    outcome
 }
 
 pub(super) fn execute_menu_item(loan: Loan<'_>, item: &MenuItem) -> Outcome {

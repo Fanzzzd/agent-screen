@@ -179,22 +179,30 @@ fn proven(d: &Displays<()>, id: DisplayId) -> Vec<u32> {
     own.into_iter().map(|(w, _)| w.window_id).collect()
 }
 
+fn hand_over(d: &mut Displays<()>, id: DisplayId, target: WindowTarget, authority: &Authority) {
+    let ticket = d.hand_over(id, target, authority, None).unwrap();
+    assert!(d.commit_hand_over(id, &ticket, None));
+}
+
 #[test]
 fn only_what_was_seen_to_open_or_was_handed_over_is_proven() {
     let window = |window_id| WindowTarget { pid: 5, window_id };
     let mut d = two_of_one_session();
-    d.claim_on(7, window(1), Origin::Launched, None);
-    d.claim_on(7, window(3), Origin::HandedOver, None);
+    d.prove_opened(7, &[window(1)]);
+    hand_over(&mut d, 7, window(3), &Authority::User);
     let display = d.get_mut(7).unwrap();
     display.started.insert(5);
     // Named by the agent, a further window of an app the display started,
-    // a stray put there, and one moved from the session's other display.
+    // a stray put there, one moved from the session's other display, and
+    // any window a record alone speaks for, whatever its Origin.
     display.set_disposition(window(9), Disposition::Keep);
     assert!(display.set_pending_recovery(9, true));
     d.reconcile_new_display_windows(7, &[window(10)]);
     d.claim_stray(7, window(11));
     d.move_between(8, 7, window(12), true).unwrap();
-    for other in 9..=12 {
+    d.claim_on(7, window(13), Origin::Launched, None);
+    d.claim_on(7, window(14), Origin::HandedOver, None);
+    for other in 9..=14 {
         let display = d.get(7).unwrap();
         assert!(display.settled_serial(window(other)).is_some(), "{other}");
     }
@@ -202,7 +210,7 @@ fn only_what_was_seen_to_open_or_was_handed_over_is_proven() {
 
     // Placing or moving a proven window again leaves it proven.
     d.claim_stray(7, window(1));
-    d.claim_unproven_on(7, window(3), Origin::Placed);
+    d.claim_on(7, window(3), Origin::Placed, None);
     assert_eq!(proven(&d, 7), [1, 3]);
     d.move_between(7, 8, window(1), true).unwrap();
     assert_eq!(proven(&d, 8), [1]);
@@ -211,7 +219,7 @@ fn only_what_was_seen_to_open_or_was_handed_over_is_proven() {
         pid: 6,
         window_id: 1,
     };
-    d.claim_unproven_on(8, recycled, Origin::Placed);
+    d.claim_on(8, recycled, Origin::Placed, None);
     assert!(proven(&d, 8).is_empty());
 }
 
@@ -256,11 +264,10 @@ fn a_window_judged_opened_is_proven_unless_someone_else_has_it() {
 fn a_window_that_turns_out_the_users_loses_its_proof_across_the_session() {
     let window = |window_id| WindowTarget { pid: 5, window_id };
     let mut d = two_of_one_session();
-    d.claim_on(7, window(1), Origin::Launched, None);
-    d.claim_on(7, window(2), Origin::Launched, None);
-    d.claim_on(7, window(3), Origin::HandedOver, None);
-    d.claim_on(8, window(4), Origin::Launched, None);
-    d.claim_on(9, window(5), Origin::Launched, None);
+    d.prove_opened(7, &[window(1), window(2)]);
+    hand_over(&mut d, 7, window(3), &Authority::User);
+    d.prove_opened(8, &[window(4)]);
+    d.prove_opened(9, &[window(5)]);
     let serial = |d: &Displays<()>, id, w| d.get(id).unwrap().record_serial(w);
     let before = [(7, 1), (8, 4), (7, 2), (7, 3), (9, 5)].map(|(id, w)| serial(&d, id, w));
     d.mark_user_made(7, [1, 3, 4, 5]);
@@ -271,6 +278,85 @@ fn a_window_that_turns_out_the_users_loses_its_proof_across_the_session() {
     let kept: Vec<bool> = before.iter().zip(&after).map(|(a, b)| a == b).collect();
     assert_eq!(kept, [false, false, true, true, true]);
     d.prove_opened(7, &[window(1)]);
-    d.claim_unproven_on(7, window(1), Origin::Placed);
+    d.claim_on(7, window(1), Origin::Placed, None);
     assert_eq!(proven(&d, 7), [2, 3], "gone for good");
+}
+
+/// A recovery takes a minimized or hidden window and asks nobody.
+#[test]
+fn only_a_hand_over_the_user_agreed_to_proves_a_window() {
+    use crate::autonomy::Mode;
+    let mail = WindowTarget {
+        pid: 5,
+        window_id: 1,
+    };
+    let bundle_id = Some("com.example.mail".to_string());
+    let cases = [
+        (Authority::User, true),
+        (Authority::Once, true),
+        (Authority::Grant { bundle_id }, true),
+        (Authority::Mode(Mode::Yolo), true),
+        (Authority::Recover, false),
+    ];
+    for (authority, agreed) in cases {
+        let mut d = displays();
+        d.access_mut(7).unwrap().grant_all();
+        hand_over(&mut d, 7, mail, &authority);
+        assert_eq!(!proven(&d, 7).is_empty(), agreed, "{authority:?}");
+        assert_eq!(d.get(7).unwrap().records[&1].origin, Origin::HandedOver);
+    }
+    // One the user gave stays theirs to use after a later recovery, and one
+    // a recovery took becomes so once they agree.
+    let mut d = displays();
+    hand_over(&mut d, 7, mail, &Authority::User);
+    hand_over(&mut d, 7, mail, &Authority::Recover);
+    assert_eq!(proven(&d, 7), [1]);
+    let mut d = displays();
+    hand_over(&mut d, 7, mail, &Authority::Recover);
+    let refused = d.hand_over(7, mail, &Authority::User, None).unwrap();
+    d.abandon_hand_over(7, &refused);
+    assert!(proven(&d, 7).is_empty(), "the window never moved");
+    hand_over(&mut d, 7, mail, &Authority::User);
+    assert_eq!(proven(&d, 7), [1]);
+}
+
+/// `launch_app` shows a running app's closed window again, as `WeChat`'s.
+#[test]
+fn a_reopened_window_is_proven_only_where_it_was_already() {
+    let window = WindowTarget {
+        pid: 5,
+        window_id: 1,
+    };
+    // Nothing recorded it: the user's, as far as anyone knows.
+    let mut d = two_of_one_session();
+    let (serial, records) = d.claim_reopened(7, window, Origin::Launched);
+    assert!(serial.is_some() && records.is_empty());
+    assert!(proven(&d, 7).is_empty());
+
+    // Its record on the display that shows it again stands, and goes back
+    // as it was when the window can't be placed.
+    let mut d = two_of_one_session();
+    d.prove_opened(7, &[window]);
+    let (_, records) = d.claim_reopened(7, window, Origin::Launched);
+    assert_eq!(proven(&d, 7), [1]);
+    assert!(records[0].1.proven);
+
+    // The session's other display, live or over, saw it open once. Nobody
+    // watched it since, and the user may have made it theirs.
+    for (change, ended) in [(false, false), (false, true), (true, false)] {
+        let mut d = two_of_one_session();
+        hand_over(&mut d, 8, window, &Authority::User);
+        if change {
+            d.get_mut(8).unwrap().records.get_mut(&1).unwrap().origin = Origin::Launched;
+            d.mark_user_made(8, [1]);
+        }
+        if ended {
+            assert!(d.end(8, EndReason::Finished));
+        }
+        let (_, records) = d.claim_reopened(7, window, Origin::Launched);
+        assert_eq!(records[0].0, 8);
+        assert!(proven(&d, 7).is_empty(), "{change} {ended}");
+        assert!(!d.get(8).unwrap().records.contains_key(&1));
+        assert_eq!(d.get(7).unwrap().records[&1].origin, records[0].1.origin);
+    }
 }

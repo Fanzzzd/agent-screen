@@ -210,10 +210,11 @@ pub struct Record {
     /// The hidden window this display started has no confirmed placement.
     /// `list_windows` exposes it for recovery.
     pub pending_recovery: bool,
-    /// Agent Screen saw the session open this window, or the user handed it
-    /// over (`Displays::prove_opened`). A window's app, its place and a move
-    /// by `place_window` prove nothing. Gone for good once the window turns
-    /// out to be the user's.
+    /// Agent Screen saw the session open this window
+    /// (`Displays::prove_opened`), or the user agreed to hand it over
+    /// (`Displays::hand_over`, `Displays::prove_given`). A window's app, its
+    /// place, a move, a recovery and an Origin prove nothing. Gone for good
+    /// once the window turns out to be the user's.
     #[serde(default)]
     pub proven: bool,
 }

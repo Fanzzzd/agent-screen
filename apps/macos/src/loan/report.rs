@@ -1,6 +1,6 @@
 //! What a loan did to the view the agent read, for its element numbers.
 
-use super::{Held, OpenedPopup};
+use super::{Held, OpenedMenu};
 use crate::mac::ax;
 use crate::mac::real_input::Outcome;
 use crate::model::{WindowId, WindowTarget};
@@ -18,8 +18,8 @@ pub(crate) struct Report {
     pub edited: Option<(WindowId, Stamp)>,
     /// The records its input rested on.
     held: Held,
-    /// The pop-up its click opened.
-    pub popup: Option<OpenedPopup>,
+    /// The menu its press opened.
+    pub menu: Option<OpenedMenu>,
 }
 
 impl Report {
@@ -36,7 +36,7 @@ impl Report {
             hit,
             edited: None,
             held: held.clone(),
-            popup: None,
+            menu: None,
         }
     }
 }
@@ -50,12 +50,11 @@ impl Reporting {
         self.0.replace(Report::of(plan, held));
     }
 
-    /// The loan's click opened app `pid`'s pop-up `window_id`.
-    pub(crate) fn opened(&self, pid: i32, window_id: WindowId) {
+    /// The loan's press opened menu `window`.
+    pub(super) fn opened(&self, window: WindowTarget) {
         let mut report = self.0.borrow_mut();
         let opener = std::mem::take(&mut report.held);
-        let window = WindowTarget { pid, window_id };
-        report.popup = Some(OpenedPopup { window, opener });
+        report.menu = Some(OpenedMenu { window, opener });
     }
 
     /// An element's action is about to go out through accessibility.

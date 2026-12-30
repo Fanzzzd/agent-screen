@@ -292,9 +292,6 @@ pub enum Blocker {
     /// The armed hold, which keeps the user's keys during a mode's grant,
     /// could not start.
     ArmedHold,
-    /// The Red Glow didn't show for a grant the mode opened, which then
-    /// ended.
-    Glow,
     /// Nothing proves that the Red Glow would show on every screen macOS
     /// draws on, or the lid closed or opened under it.
     GlowUnproven,
@@ -310,7 +307,6 @@ impl Blocker {
             Self::Observer => "observerUnavailable",
             Self::Busy => "inputBusy",
             Self::ArmedHold => "armedHoldUnavailable",
-            Self::Glow => "glowUnavailable",
             Self::GlowUnproven => "glowUnproven",
             Self::NoUserScreen => "noUserScreen",
         }
@@ -327,7 +323,7 @@ impl Blocker {
     /// is not tried again at the monitor's fast pace.
     pub fn retry_ms(self) -> u64 {
         match self {
-            Self::ArmedHold | Self::Glow | Self::GlowUnproven => ARMED_HOLD_RETRY_MS,
+            Self::ArmedHold | Self::GlowUnproven => ARMED_HOLD_RETRY_MS,
             Self::Observer | Self::Busy | Self::NoUserScreen => {
                 crate::user_activity::WAITING_SAMPLE_MS
             }

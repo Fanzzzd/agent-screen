@@ -358,8 +358,6 @@ fn a_failing_armed_hold_is_tried_at_most_once_a_second_whatever_drives() {
     assert_eq!(retry.wait_ms(150), WAITING_SAMPLE_MS - 50);
     retry.clear();
     assert_eq!(retry.wait_ms(150), 0);
-    assert_eq!(Blocker::Glow.retry_ms(), ARMED_HOLD_RETRY_MS);
-    assert_eq!(Blocker::Glow.waiting_on(), "glowUnavailable");
     assert_eq!(Blocker::GlowUnproven.retry_ms(), ARMED_HOLD_RETRY_MS);
     assert_eq!(Blocker::GlowUnproven.waiting_on(), "glowUnproven");
 }

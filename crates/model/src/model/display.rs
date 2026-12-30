@@ -257,26 +257,25 @@ impl<H> Display<H> {
         self.handing_over.get(&window).copied()
     }
 
-    /// Record a window Agent Screen put here, which it saw the session open
-    /// or the user hand over. A Handover stays a Handover even if the agent
-    /// places the same window again.
+    /// Record a window Agent Screen put here. A Handover stays a Handover even
+    /// if the agent places the same window again. It proves nothing
+    /// (`Record::proven`), and what proved the window here before still does.
     pub fn claim(&mut self, target: WindowTarget, origin: Origin, home: Option<Home>) {
-        self.record(target, origin, home, true);
-    }
-
-    /// As `claim`, for a window that only its app or its place speaks for.
-    /// What proved it before still does.
-    pub(super) fn claim_unproven(
-        &mut self,
-        target: WindowTarget,
-        origin: Origin,
-        home: Option<Home>,
-    ) {
         let proven = self
             .records
             .get(&target.window_id)
             .is_some_and(|r| r.target == target && r.proven);
         self.record(target, origin, home, proven);
+    }
+
+    /// `claim` a window seen to be the session's (`Record::proven`).
+    pub(super) fn claim_proven(
+        &mut self,
+        target: WindowTarget,
+        origin: Origin,
+        home: Option<Home>,
+    ) {
+        self.record(target, origin, home, true);
     }
 
     fn record(&mut self, target: WindowTarget, origin: Origin, home: Option<Home>, proven: bool) {

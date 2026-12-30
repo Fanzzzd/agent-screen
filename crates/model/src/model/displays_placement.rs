@@ -6,7 +6,7 @@ impl<H> Displays<H> {
     /// Claim a stray and protect its turn until placement finishes. Returns
     /// the record serial for rollback and the token for `Turns::placed`.
     pub fn claim_stray(&mut self, id: DisplayId, target: WindowTarget) -> Option<(u64, u64)> {
-        let serial = self.claim_unproven_on(id, target, Origin::Placed)?;
+        let serial = self.claim_on(id, target, Origin::Placed, None)?;
         Some((serial, self.turns.placing(target.window_id)))
     }
 

@@ -41,7 +41,7 @@ impl Core {
     /// click landed in.
     pub(crate) fn note_sent(&mut self, id: DisplayId, what: Sent, hit: Option<WindowId>) {
         note_sent(&mut self.elements, id, what, hit);
-        self.last_popup.input_sent(id);
+        self.last_menu.input_sent(id);
     }
 
     /// A loan is over, and `sent` says whether any input went out.
@@ -52,8 +52,8 @@ impl Core {
         if let Some((window, after)) = report.edited {
             self.numbers(id, window).edited(&after);
         }
-        if let Some((grant, popup)) = self.input_queue.queue.grant().zip(report.popup) {
-            self.last_popup.opened(grant.id, popup);
+        if let Some((grant, menu)) = self.input_queue.queue.grant().zip(report.menu) {
+            self.last_menu.opened(grant.id, menu);
         }
     }
 

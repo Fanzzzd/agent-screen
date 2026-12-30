@@ -1,5 +1,6 @@
 use super::{HeldElement, HeldPopup, InputQueue, Plan};
 use crate::autonomy::ModeWait;
+use crate::glow::place;
 use crate::input_queue::{GrantEnd, Owner, RequestId, Status, Stop};
 use crate::model::DisplayId;
 use crate::popup_hold::{self, Transient};
@@ -86,8 +87,12 @@ impl InputQueue {
             } else {
                 why
             };
-            self.failures.insert(id, why);
+            self.failures.entry(id).or_insert(why);
         }
+        let lost = self
+            .failures
+            .get(&id)
+            .is_some_and(|why| place::is_lost(why));
         let now = self.now();
         if sent {
             self.queue.finish(id, now);
@@ -102,6 +107,9 @@ impl InputQueue {
             // End/disconnect retained the active record only until release.
             self.queue.forget(id);
         }
+        if lost {
+            self.glow_lost();
+        }
         self.finish_unattended_loan(id);
         self.tick();
     }
@@ -114,17 +122,26 @@ impl InputQueue {
     }
 
     pub(super) fn finish_unattended_loan(&mut self, id: RequestId) {
-        if let Some(r) = self.queue.request(id)
-            && !r.attached()
-            && (r.times.started.is_some() || r.status == Status::Stopped(Stop::Failed))
-            && r.status.terminal()
-            && matches!(
-                self.plans.get(&id),
-                Some(Plan::Click(_) | Plan::MenuItem(_) | Plan::Direct(_))
-            )
-        {
-            let owner = r.owner.clone();
-            self.loan_done(&owner, id);
+        let Some(r) = self
+            .queue
+            .request(id)
+            .filter(|r| r.status.terminal() && !r.attached())
+        else {
+            return;
+        };
+        let started = r.times.started.is_some();
+        let refused = !started && r.status == Status::Stopped(Stop::Failed);
+        match self.plans.get(&id) {
+            Some(Plan::Click(_) | Plan::MenuItem(_) | Plan::Direct(_)) if started || refused => {
+                let owner = r.owner.clone();
+                self.loan_done(&owner, id);
+            }
+            // The same drag made again is a new request, as nothing of this
+            // one was sent.
+            Some(Plan::Drag(_)) if refused => {
+                self.queue.forget(id);
+            }
+            _ => {}
         }
     }
 
@@ -287,6 +304,31 @@ impl InputQueue {
         self.queue.stop();
         self.approved.clear();
         self.tick();
+    }
+
+    /// The Red Glow no longer covers what the open grant started under, or
+    /// nothing proves that it does. The grant ends as with `stop`, whoever
+    /// opened it, and with it every request that could run without the user
+    /// saying so again: one that waited must not act on whatever is on
+    /// screen once the glow is back. A request still on its card stays.
+    pub fn glow_lost(&mut self) {
+        if let Some(id) = self.queue.active().map(|r| r.id) {
+            self.failures
+                .entry(id)
+                .or_insert_with(|| place::NOT_SHOWN.into());
+        }
+        let dropped: Vec<RequestId> = self
+            .queue
+            .waiting()
+            .filter(|r| self.queue.grant_covers(r) || self.runs_by_mode(r.id))
+            .map(|r| r.id)
+            .collect();
+        self.queue
+            .refuse_waiting(self.now(), |id, _| dropped.contains(&id));
+        for id in dropped {
+            self.failures.insert(id, place::DROPPED.into());
+        }
+        self.stop();
     }
 
     /// The session is done with real input, on every display it has.

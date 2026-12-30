@@ -60,6 +60,30 @@ fn a_menu_at_the_menu_level_needs_no_window_under_it() {
     assert!(opened(&[main()], &[menu, main()], 7, DISPLAY).is_some());
 }
 
+/// An app that comes forward can bring the user's own panel of a pop-up's
+/// shape along. `opened` tells the agent of it, and nothing more.
+#[test]
+fn only_a_menu_that_the_press_itself_opened_counts_as_its_menu() {
+    let menu = window(3, 7, MENU_LAYER, Rect::new(2900.0, 300.0, 200.0, 300.0));
+    let of = |before: &[Listed], after: &[Listed]| opened_menu(before, after, 7, DISPLAY);
+    assert_eq!(of(&[main()], &[menu, main()]), Some(3));
+    // The app reuses a menu's window: hidden before the press.
+    let hidden = Listed { alpha: 0.0, ..menu };
+    assert_eq!(of(&[hidden, main()], &[menu, main()]), Some(3));
+
+    let panel = [card(2), main()];
+    assert!(opened(&[main()], &panel, 7, DISPLAY).is_some());
+    assert_eq!(of(&[main()], &panel), None);
+    assert_eq!(of(&[main()], &[card(2), menu, main()]), Some(3));
+    // Open before the press.
+    assert_eq!(of(&[menu, main()], &[menu, main()]), None);
+    assert_eq!(of(&[main()], &[hidden, main()]), None);
+    let theirs = Listed { pid: 9, ..menu };
+    assert_eq!(of(&[main()], &[theirs, main()]), None);
+    let away = window(5, 7, MENU_LAYER, Rect::new(300.0, 300.0, 180.0, 90.0));
+    assert_eq!(of(&[main()], &[away, main()]), None);
+}
+
 #[test]
 fn another_apps_window_or_one_off_the_display_is_not_it() {
     // Another app's panel.

@@ -7,7 +7,6 @@
 //! the glow then shows on all of them. A sleeping screen stays online and
 //! rules that out, since nobody can see the glow.
 
-use crate::autonomy::Blocker;
 use crate::model::{DisplayRole, Rect};
 use crate::open_menu::same_frame;
 #[cfg(not(test))]
@@ -22,6 +21,15 @@ pub const SCREENS_CHANGED: &str = "the screens changed under the Red Glow";
 pub const NOT_SHOWN: &str = "the Red Glow isn't showing";
 /// Why a loan for a display the glow doesn't show on never starts.
 pub const NOT_ON_TARGET: &str = "the Red Glow doesn't show on this display";
+
+/// Why a request that waited under the glow never runs, once it is lost.
+pub const DROPPED: &str = "the Red Glow stopped covering every screen, or nothing proved that it still did, while this waited, so nothing was sent and this never runs. Make the same action again if you still need it";
+
+/// Whether a loan that stopped for `why` lost the glow, for what waits under
+/// it as well.
+pub fn is_lost(why: &str) -> bool {
+    [ASLEEP, SCREENS_CHANGED, NOT_SHOWN].contains(&why)
+}
 
 /// One online display.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -112,19 +120,6 @@ pub enum Cover {
     Users,
     /// Every Agent Display, with no screen of the user's connected.
     Agents,
-}
-
-impl Cover {
-    /// Why a mode's grant ended here without the glow. `on_users` when a
-    /// screen of the user's is on: one that lacks its glow window gets one
-    /// again, and the next try waits for that.
-    pub fn blocker(self, on_users: bool) -> Blocker {
-        if self == Self::Missing && on_users {
-            Blocker::Glow
-        } else {
-            Blocker::GlowUnproven
-        }
-    }
 }
 
 impl Place {
@@ -352,15 +347,6 @@ mod tests {
             (&users, &Place::Nowhere, false, Cover::Missing),
         ] {
             assert_eq!(now.cover(began, everywhere), cover, "{began:?} -> {now:?}");
-        }
-    }
-
-    #[test]
-    fn only_a_users_screen_that_lacks_its_glow_is_worth_a_wait() {
-        assert_eq!(Cover::Missing.blocker(true), Blocker::Glow);
-        assert_eq!(Cover::Missing.blocker(false), Blocker::GlowUnproven);
-        for on_users in [true, false] {
-            assert_eq!(Cover::Moved.blocker(on_users), Blocker::GlowUnproven);
         }
     }
 

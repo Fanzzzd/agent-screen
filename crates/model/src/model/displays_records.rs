@@ -95,6 +95,7 @@ impl<H> Displays<H> {
         }
     }
 
+    /// `Display::claim` on display `id`. The record's serial.
     pub fn claim_on(
         &mut self,
         id: DisplayId,
@@ -109,19 +110,33 @@ impl<H> Displays<H> {
         serial
     }
 
-    /// `claim_on` for a window that only its app or its place speaks for
-    /// (`Record::proven`).
-    pub fn claim_unproven_on(
+    /// Display `id` showed `target`'s closed window again: what records it
+    /// moves here, a Handover with its way home. Showing it says nothing
+    /// about whose it is, so only what proved it on this very display still
+    /// does (`Record::proven`). The claim's serial, and the records as they
+    /// were.
+    pub fn claim_reopened(
         &mut self,
         id: DisplayId,
         target: WindowTarget,
         origin: Origin,
-    ) -> Option<u64> {
-        let d = self.get_mut(id)?;
-        d.claim_unproven(target, origin, None);
-        let serial = d.record_serial(target.window_id);
-        self.publish_recorded_owners();
-        serial
+    ) -> (Option<u64>, Vec<(DisplayId, Record)>) {
+        let window = target.window_id;
+        let records: Vec<(DisplayId, Record)> = self
+            .list
+            .iter()
+            .filter_map(|d| Some((d.id, d.records.get(&window)?.clone())))
+            .collect();
+        let (origin, home) = records
+            .iter()
+            .find(|(_, r)| r.origin == Origin::HandedOver)
+            .or_else(|| records.first())
+            .map_or((origin, None), |(_, r)| (r.origin, r.home.clone()));
+        let serial = self.claim_on(id, target, origin, home);
+        for &(from, _) in records.iter().filter(|(from, _)| *from != id) {
+            self.forget_on(from, window);
+        }
+        (serial, records)
     }
 
     /// Put `record` back on display `id` exactly as it was, with its Origin,
@@ -331,8 +346,8 @@ impl<H> Displays<H> {
         out
     }
 
-    /// The catch of an app display `id` started judged that the session
-    /// opened `targets`: that proves their records, or records them, unless
+    /// Agent Screen saw the session open `targets` on display `id`, in a
+    /// launch or by the catch of an app the display started: that proves their records, or records them, unless
     /// the user has one of them or another display does.
     pub fn prove_opened(&mut self, id: DisplayId, targets: &[WindowTarget]) {
         for &target in targets {
@@ -354,7 +369,7 @@ impl<H> Displays<H> {
                 continue;
             }
             match d.records.get_mut(&window) {
-                None => d.claim(target, Origin::Launched, None),
+                None => d.claim_proven(target, Origin::Launched, None),
                 Some(record) if record.target == target && !record.proven => {
                     record.proven = true;
                     d.bump_record_serial(window);
@@ -419,7 +434,7 @@ impl<H> Displays<H> {
                 && !d.returned.contains(&target.window_id)
                 && !d.user_made.contains(&target.window_id)
             {
-                d.claim_unproven(target, Origin::Launched, None);
+                d.claim(target, Origin::Launched, None);
             } else {
                 unowned.push(target);
             }

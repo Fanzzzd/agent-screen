@@ -12,7 +12,7 @@ mod permit;
 mod report;
 
 pub(crate) use baseline::{Baseline, Location, Stage, Watched, gesture_windows};
-pub(crate) use held::{Held, LastPopup, OpenedPopup};
+pub(crate) use held::{Held, LastMenu, OpenedMenu};
 pub(crate) use permit::{GestureMark, Permit};
 pub(crate) use report::{Report, Reporting};
 
@@ -208,7 +208,7 @@ pub(crate) fn execute(
         held: &held,
     };
     match plan {
-        Plan::Click(click) => execute_click(loan, &click),
+        Plan::Click(click) => execute_click(loan, &click, report),
         Plan::MenuItem(item) => execute_menu_item(loan, &item),
         Plan::Drag(drag) => execute_drag(loan, drag),
         Plan::Direct(direct) => execute_direct(display, area, direct, auth, user_allowed, report),

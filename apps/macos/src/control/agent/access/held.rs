@@ -402,6 +402,7 @@ pub(super) async fn take_review_by_mode(
         from: held.display,
         label: &held.label,
         to: id,
+        given: false,
         to_initial: initial,
         target,
         app,

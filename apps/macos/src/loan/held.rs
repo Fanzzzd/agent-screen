@@ -21,33 +21,33 @@ pub(crate) struct Held {
     records: Vec<(u32, u64)>,
 }
 
-/// A pop-up a real click opened, with the records that click rested on. It
+/// A menu a real press opened, with the records that press rested on. It
 /// names no window it belongs to, and the user's windows of the same app
 /// open their own.
 #[derive(Clone, Debug)]
-pub(crate) struct OpenedPopup {
+pub(crate) struct OpenedMenu {
     pub(super) window: WindowTarget,
     pub(super) opener: Held,
 }
 
-/// The pop-up the last real click opened, with that click's grant. Apps use
-/// a pop-up's window again, so it counts only until that grant ends or more
+/// The menu the last real press opened, with that press's grant. Apps use a
+/// menu's window again, so it counts only until that grant ends or more
 /// input goes to its display.
 #[derive(Default)]
-pub(crate) struct LastPopup(Option<(u64, OpenedPopup)>);
+pub(crate) struct LastMenu(Option<(u64, OpenedMenu)>);
 
-impl LastPopup {
-    pub(crate) fn opened(&mut self, grant: u64, popup: OpenedPopup) {
-        self.0 = Some((grant, popup));
+impl LastMenu {
+    pub(crate) fn opened(&mut self, grant: u64, menu: OpenedMenu) {
+        self.0 = Some((grant, menu));
     }
 
     pub(crate) fn input_sent(&mut self, display: DisplayId) {
-        self.0.take_if(|(_, popup)| popup.opener.display == display);
+        self.0.take_if(|(_, menu)| menu.opener.display == display);
     }
 
-    pub(crate) fn in_grant(&self, grant: Option<u64>) -> Option<OpenedPopup> {
-        let (opened_in, popup) = self.0.as_ref()?;
-        (grant == Some(*opened_in)).then(|| popup.clone())
+    pub(crate) fn in_grant(&self, grant: Option<u64>) -> Option<OpenedMenu> {
+        let (opened_in, menu) = self.0.as_ref()?;
+        (grant == Some(*opened_in)).then(|| menu.clone())
     }
 }
 
@@ -62,8 +62,8 @@ impl Held {
 
     /// The session's records that `plan`'s input rests on, when each window
     /// it goes to has one. A window attached to one of the session's, as a
-    /// sheet or a child window is, goes by that one's record, and the pop-up
-    /// a real click opened by the records of that click. Blocking.
+    /// sheet or a child window is, goes by that one's record, and a menu by
+    /// the records of the press that opened it. Blocking.
     pub(crate) fn for_plan(stage: Option<&Stage>, plan: &Plan) -> Result<Self, &'static str> {
         stage
             .and_then(|stage| Self::find(stage, plan, attached_to))
@@ -79,12 +79,13 @@ impl Held {
         let Plan::Click(click) = plan else {
             return recorded;
         };
-        match click.menu {
-            // The click's own window comes forward first, so the menu must
-            // be that one's.
-            Some((menu, _)) => recorded.filter(|held| stage.opened_from(menu) == Some(held)),
-            None => recorded.or_else(|| stage.opened_from(click.target).cloned()),
-        }
+        // The click's own window comes forward first, so a menu must be
+        // that one's.
+        recorded.filter(|held| {
+            click
+                .menu
+                .is_none_or(|(menu, _)| stage.opened_from(menu) == Some(held))
+        })
     }
 
     fn recorded(
@@ -106,6 +107,11 @@ impl Held {
         })
     }
 
+    /// Whether the input rests on any record.
+    pub(super) fn binds(&self) -> bool {
+        !self.records.is_empty()
+    }
+
     /// Why the next event must not go out: a record ended or changed hands
     /// since. Read right before each event.
     pub(super) fn lapse(&self) -> Option<&'static str> {
@@ -117,9 +123,9 @@ impl Held {
 }
 
 impl Stage {
-    /// The records pop-up `window` was opened from, while all of them stand.
+    /// The records menu `window` was opened from, while all of them stand.
     fn opened_from(&self, window: WindowTarget) -> Option<&Held> {
-        let popup = self.popup.as_ref().filter(|popup| popup.window == window)?;
+        let menu = self.menu.as_ref().filter(|menu| menu.window == window)?;
         let stands = |&(id, serial): &(u32, u64)| {
             let own = |(w, now): &(WindowTarget, u64)| w.window_id == id && *now == serial;
             self.own.iter().any(own)
@@ -128,9 +134,9 @@ impl Stage {
             display,
             lifetime,
             records,
-        } = &popup.opener;
+        } = &menu.opener;
         (*display == self.display && *lifetime == self.lifetime.1 && records.iter().all(stands))
-            .then_some(&popup.opener)
+            .then_some(&menu.opener)
     }
 }
 
@@ -151,6 +157,7 @@ mod tests {
     use super::*;
     use crate::mac::input::Forwarder;
     use crate::model::{DEFAULT_SIZE, Displays, Origin, Owner, Rect};
+    use agent_screen_model::access::Authority;
     use agent_screen_model::input_queue::{Click, Drag, MenuItem};
     use agent_screen_model::menu_press::{MenuPath, MenuStep};
     use agent_screen_model::real_click::{self, Button};
@@ -186,12 +193,13 @@ mod tests {
             connection: 1,
         };
         displays.add(DISPLAY, "Task".into(), DEFAULT_SIZE, Some(owner), ());
-        displays.claim_on(DISPLAY, HANDED, Origin::HandedOver, None);
+        let handed = displays.hand_over(DISPLAY, HANDED, &Authority::User, None);
+        assert!(displays.commit_hand_over(DISPLAY, &handed.unwrap(), None));
     }
 
-    fn stage(displays: &Displays<()>, popup: Option<OpenedPopup>) -> Stage {
+    fn stage(displays: &Displays<()>, menu: Option<OpenedMenu>) -> Stage {
         let display = displays.get(DISPLAY).unwrap();
-        Stage::new(display, Forwarder::for_display(DISPLAY), popup)
+        Stage::new(display, Forwarder::for_display(DISPLAY), menu)
     }
 
     fn click(target: WindowTarget, menu: Option<WindowTarget>) -> Plan {
@@ -248,10 +256,10 @@ mod tests {
         Held::find(&stage(displays, None), plan, |_| Vec::new())
     }
 
-    /// The pop-up a real click on `opener` left open.
-    fn opened(displays: &Displays<()>, window: WindowTarget, opener: WindowTarget) -> OpenedPopup {
+    /// The menu a real click on `opener` left open.
+    fn opened(displays: &Displays<()>, window: WindowTarget, opener: WindowTarget) -> OpenedMenu {
         let opener = find(displays, &click(opener, None)).unwrap();
-        OpenedPopup { window, opener }
+        OpenedMenu { window, opener }
     }
 
     #[test]
@@ -272,7 +280,7 @@ mod tests {
             }
         }
         // The session placed it: its record is there, and proves nothing.
-        displays.claim_unproven_on(DISPLAY, SIBLING, Origin::Placed);
+        displays.claim_on(DISPLAY, SIBLING, Origin::Placed, None);
         let display = displays.get(DISPLAY).unwrap();
         assert!(display.settled_serial(SIBLING).is_some());
         assert_eq!(find(&displays, &click(SIBLING, None)), None);
@@ -309,16 +317,16 @@ mod tests {
     #[test]
     fn a_menu_goes_by_the_real_click_that_opened_it() {
         let displays = displays();
-        let find = |popup: Option<OpenedPopup>, plan: &Plan| {
-            Held::find(&stage(&displays, popup), plan, |_| Vec::new())
+        let find = |menu: Option<OpenedMenu>, plan: &Plan| {
+            Held::find(&stage(&displays, menu), plan, |_| Vec::new())
         };
         let ours = || Some(opened(&displays, MENU, HANDED));
         let choose = click(HANDED, Some(MENU));
         let opener = find(None, &click(HANDED, None));
         assert!(opener.is_some());
         assert_eq!(find(ours(), &choose), opener);
-        // A pop-up at the level of a window, as Qt draws its menus.
-        assert_eq!(find(ours(), &click(MENU, None)), opener);
+        // A press on a window at a window's level is no press in a menu.
+        assert_eq!(find(ours(), &click(MENU, None)), None);
 
         assert_eq!(find(None, &choose), None, "no real click opened it");
         assert_eq!(find(None, &click(MENU, None)), None);
@@ -332,7 +340,7 @@ mod tests {
     #[test]
     fn a_menu_counts_only_in_its_grant_and_until_more_input() {
         let displays = displays();
-        let mut last = LastPopup::default();
+        let mut last = LastMenu::default();
         assert!(last.in_grant(Some(1)).is_none());
         last.opened(1, opened(&displays, MENU, HANDED));
         last.input_sent(DISPLAY + 1);
@@ -363,26 +371,27 @@ mod tests {
             ("the user's after all", |d| {
                 d.get_mut(DISPLAY).unwrap().forget(HANDED.window_id);
                 d.claim_on(DISPLAY, HANDED, Origin::Launched, None);
+                d.prove_opened(DISPLAY, &[HANDED]);
                 d.mark_user_made(DISPLAY, [HANDED.window_id]);
             }),
         ];
         for (why, change) in changes {
             let mut displays = displays();
-            let popup = opened(&displays, MENU, HANDED);
+            let menu = opened(&displays, MENU, HANDED);
             change(&mut displays);
-            for plan in [click(HANDED, Some(MENU)), click(MENU, None)] {
-                let stage = stage(&displays, Some(popup.clone()));
-                assert_eq!(Held::find(&stage, &plan, |_| Vec::new()), None, "{why}");
-            }
+            let stage = stage(&displays, Some(menu));
+            let choose = click(HANDED, Some(MENU));
+            assert_eq!(Held::find(&stage, &choose, |_| Vec::new()), None, "{why}");
         }
         // One opened under the glow of a user's screen rests on nothing.
         let displays = displays();
-        let popup = OpenedPopup {
+        let menu = OpenedMenu {
             window: MENU,
             opener: Held::default(),
         };
-        let stage = stage(&displays, Some(popup));
-        assert_eq!(Held::find(&stage, &click(MENU, None), |_| Vec::new()), None);
+        let stage = stage(&displays, Some(menu));
+        let choose = click(HANDED, Some(MENU));
+        assert_eq!(Held::find(&stage, &choose, |_| Vec::new()), None);
     }
 
     #[test]
@@ -407,6 +416,7 @@ mod tests {
         for (why, change) in changes {
             let mut displays = displays();
             displays.claim_on(DISPLAY, SIBLING, Origin::Launched, None);
+            displays.prove_opened(DISPLAY, &[SIBLING]);
             let held = find(&displays, &drag(HANDED, SIBLING)).unwrap();
             let sink = windows::record_serials_handle();
             let publish = |d: &Displays<()>| {

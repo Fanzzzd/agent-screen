@@ -635,8 +635,9 @@ pub(crate) async fn place_and_hold(
     outcome
 }
 
-/// Record a window Agent Screen put on a display, returning its record serial.
-pub(in crate::control::agent) fn claim(
+/// Record a window that display `id`'s launch opened, returning its record
+/// serial.
+pub(in crate::control::agent) fn claim_opened(
     core: &Entity<Core>,
     id: DisplayId,
     target: WindowTarget,
@@ -644,7 +645,12 @@ pub(in crate::control::agent) fn claim(
     cx: &mut AsyncApp,
 ) -> Option<u64> {
     core.update(cx, |c, cx| {
-        let serial = c.displays.claim_on(id, target, origin, None);
+        c.displays.claim_on(id, target, origin, None);
+        c.displays.prove_opened(id, &[target]);
+        let serial = c
+            .displays
+            .get(id)
+            .and_then(|d| d.record_serial(target.window_id));
         if serial.is_some() {
             cx.notify();
         }

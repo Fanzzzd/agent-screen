@@ -4,6 +4,7 @@ use crate::mac::real_input::{self, Outcome};
 use crate::mac::{native, popups};
 use crate::model::DisplayId;
 use crate::ui::input_bar;
+use agent_screen_model::glow::place;
 use gpui::Context;
 use objc2_foundation::NSRect;
 use std::time::{Duration, Instant};
@@ -278,13 +279,9 @@ impl Shell {
             return;
         }
         let shown = self.sync_glow_result(cx);
-        if !shown.covered() {
-            // No glow, no real input.
-            if self.end_if_uncovered(shown, cx) {
-                self.drive_queue(cx);
-            } else if crate::mac::cg::displays_changed_within(Duration::from_secs(2)) {
-                self.look_again_in(Duration::from_millis(100), cx);
-            }
+        // No glow, no real input.
+        if self.end_if_uncovered(shown, cx) {
+            self.drive_queue(cx);
             return;
         }
         self.sync_bar(true, cx);
@@ -439,9 +436,9 @@ impl Shell {
             self.loan_running = false;
             self.release_loan_lock();
             let why = if shown.covered() {
-                "the screens changed before the Red Glow warning finished"
+                place::SCREENS_CHANGED
             } else {
-                "the Red Glow could not cover every user screen"
+                place::NOT_SHOWN
             };
             self.core.update(cx, |core, cx| {
                 core.input_queue.finish_loan(id, Some(why.into()), false);
@@ -623,7 +620,6 @@ impl Shell {
                             .filter(|_| matches!(outcome, Outcome::Done))
                             .and_then(|(pid, before)| {
                                 let popup = popups::opened_by_click(display, pid, &before, ok)?;
-                                report.opened(pid, popup.window);
                                 Some((pid, popup, before))
                             });
                         (outcome, popup, Some(ended))

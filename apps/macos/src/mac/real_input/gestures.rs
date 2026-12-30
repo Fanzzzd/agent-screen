@@ -10,6 +10,7 @@ use agent_screen_model::real_click;
 use agent_screen_model::real_click::Event;
 use agent_screen_model::real_drag::Held;
 use objc2_core_graphics::{CGEventFlags, CGEventType};
+use std::cell::OnceCell;
 use std::thread;
 use std::time::Duration;
 
@@ -306,6 +307,7 @@ pub(crate) fn click_at(
         impl Fn(Option<&[Listed]>) -> Option<&'static str>,
     >,
     still: impl Fn() -> bool,
+    before_press: Option<&OnceCell<Vec<Listed>>>,
     find_safe_release: impl Fn(Held) -> Option<(f64, f64)>,
     can_post_to_target: impl Fn() -> bool,
 ) -> Outcome {
@@ -333,6 +335,9 @@ pub(crate) fn click_at(
     let ready = |event| {
         // A menu may open over the point on rightMouseDown. Only the
         // matching up may see it in place of the original hit.
+        if let (Event::Down(_), Some(before)) = (event, before_press) {
+            before.get_or_init(crate::mac::popups::before);
+        }
         let before = match event {
             Event::Down(_) if click.button == real_click::Button::Right => {
                 before_right_down = Some(crate::mac::popups::before());

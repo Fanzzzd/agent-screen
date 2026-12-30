@@ -67,10 +67,7 @@ impl Shell {
                     shown.cover,
                     shown.fresh
                 );
-                if !shown.covered() && mode_grant.is_some() {
-                    self.glow_blocked(shown.cover, cx);
-                }
-                self.end_uncovered(cx);
+                self.glow_lost(cx);
             }
         }
         if shown.fresh {
@@ -97,43 +94,30 @@ impl Shell {
     }
 
     /// End a grant that waits between loans once the Red Glow no longer
-    /// covers what it started under. One the mode opened doesn't stay open
-    /// behind an armed hold with no glow: ending it lets the hold go and
-    /// puts the front back, and the next try waits. One the user allowed
-    /// waits for the glow, unless the lid closed or opened. Whether it ended.
+    /// covers what it started under, whoever opened it. Whether it ended.
     pub(super) fn end_if_uncovered(
         &mut self,
         shown: native::GlowShown,
         cx: &mut Context<Self>,
     ) -> bool {
-        let queue = &self.core.read(cx).input_queue.queue;
-        let by_mode = queue.mode_grant().is_some();
-        let moved = shown.cover == Cover::Moved && queue.grant().is_some();
-        if shown.covered() || !(by_mode || moved) {
+        let granted = self.core.read(cx).input_queue.queue.grant().is_some();
+        if shown.covered() || !granted {
             return false;
         }
         tracing::warn!(
             "input queue: the Red Glow is {:?}; the grant ends",
             shown.cover
         );
-        if by_mode {
-            self.glow_blocked(shown.cover, cx);
-        }
-        self.end_uncovered(cx);
+        self.glow_lost(cx);
         true
     }
 
-    /// The mode's grant ends for want of the glow.
-    fn glow_blocked(&mut self, cover: Cover, cx: &mut Context<Self>) {
-        self.mode_blocked(cover.blocker(native::user_screen_can_glow()), cx);
-    }
-
-    /// End the open grant, as the Red Glow no longer covers what it started
-    /// under. The user took nothing over, so the pointer and front go back,
-    /// unless they touch them before the cleanup.
-    fn end_uncovered(&self, cx: &mut Context<Self>) {
+    /// End the open grant and what waits in it (`InputQueue::glow_lost`).
+    /// The user took nothing over, so the pointer and front go back, unless
+    /// they touch them before the cleanup.
+    fn glow_lost(&self, cx: &mut Context<Self>) {
         self.core.update(cx, |core, cx| {
-            core.input_queue.stop();
+            core.input_queue.glow_lost();
             cx.notify();
         });
     }

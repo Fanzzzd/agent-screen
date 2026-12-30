@@ -258,6 +258,21 @@ impl<H> Displays<H> {
         self.transfer_inner(from, to, target, false)
     }
 
+    /// The user gave `moved`'s window to its new holder with their own Hand
+    /// Over (`Record::proven`). Call it as the move starts. No other move
+    /// between sessions proves anything: a turn is taken with no word from
+    /// the user, and words an agent relays may name only the app.
+    pub fn prove_given(&mut self, moved: &mut Transfer) {
+        let window = moved.target.window_id;
+        if let Some(d) = self.get_mut(moved.to)
+            && d.record_serial(window) == Some(moved.to_serial)
+            && let Some(record) = d.records.get_mut(&window)
+        {
+            record.proven = true;
+            moved.record.proven = true;
+        }
+    }
+
     /// Like [`Displays::transfer`], but when `from` is an ended Review Display
     /// and the caller confirmed `target` is still physically sitting on `from`
     /// (for example after an earlier return attempt failed), reclaim it even

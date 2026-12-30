@@ -249,7 +249,7 @@ mod tests {
             "{asked} {withdrawn}"
         );
         assert!(!never_ran("noUserScreen", &Value::Null, &withdrawn));
-        assert!(!never_ran("glowUnavailable", &asked, &withdrawn));
+        assert!(!never_ran("glowUnproven", &asked, &withdrawn));
 
         let mut allowed = asked;
         allowed["timing"]["allowedAt"] = json!(1);

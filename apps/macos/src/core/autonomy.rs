@@ -10,9 +10,9 @@ impl Core {
         self.sync_user_made(id);
         let forwarder = self.forwarder(id);
         let grant = self.input_queue.queue.grant().map(|grant| grant.id);
-        let popup = self.last_popup.in_grant(grant);
+        let menu = self.last_menu.in_grant(grant);
         let d = self.displays.get(id)?;
-        Some(crate::loan::Stage::new(d, forwarder, popup))
+        Some(crate::loan::Stage::new(d, forwarder, menu))
     }
 
     /// The user picked an Autonomy Mode, in Settings or the menu: Ask or
