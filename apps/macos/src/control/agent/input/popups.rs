@@ -39,8 +39,8 @@ pub(in crate::control::agent) struct ShotStart {
     /// Whether it shows the whole display. A zoom only adds to the pictures
     /// before it.
     whole: bool,
-    /// Whether a reported pop-up it does not show is gone, for a caller that
-    /// has it.
+    /// Whether it says where a reported pop-up is now: a whole one the agent
+    /// asked for, not one that came with an action.
     full: bool,
 }
 
@@ -62,7 +62,7 @@ impl ShotStart {
             began: tick(),
             named,
             whole,
-            full: named && whole && !settled,
+            full: whole && !settled,
         })
     }
 }
@@ -107,12 +107,31 @@ impl Shots {
         saw.unwrap_or(unnamed).iter().map(find).collect()
     }
 
-    /// Whether `named` say that the pop-up the last input reported is gone.
-    fn show_it_gone(&self, named: &[&Shot], popup: ReportedPopup) -> bool {
-        let shows =
-            |shot: &&Shot| agent_screen_model::popup_hold::visible(&shot.windows, popup.window);
-        let after = |shot: &&Shot| shot.start.full && shot.start.began > self.input;
-        named.iter().any(after) && !named.iter().any(shows)
+    /// Whether `named` alone guard a click at `at`, and no longer the pop-up
+    /// the last input reported: a full one since then says where that is, or
+    /// that it is gone, and no other picture has it at another place. A caller
+    /// that names no picture may not have the full one, so that has to show
+    /// the pop-up at the point.
+    fn settle(&self, named: &[&Shot], popup: ReportedPopup, at: (f64, f64)) -> bool {
+        use agent_screen_model::open_menu::{aimed_popup, same_frame};
+        let place = |shot: &&Shot| {
+            let mut windows = shot.windows.iter();
+            windows
+                .find(|w| w.window == popup.window && w.alpha > 0.0)
+                .map(|w| w.bounds)
+        };
+        let counts = |shot: &&Shot| {
+            shot.start.named
+                || aimed_popup(&shot.windows, at).is_some_and(|aim| aim.window == popup.window)
+        };
+        let (full, other): (Vec<&Shot>, Vec<&Shot>) = named
+            .iter()
+            .partition(|shot| shot.start.full && shot.start.began > self.input);
+        full.iter().any(counts)
+            && other.iter().filter_map(place).all(|seen| {
+                let mut places = full.iter().filter_map(place);
+                places.any(|place| same_frame(&place, &seen))
+            })
     }
 }
 
@@ -361,7 +380,7 @@ pub(in crate::control::agent) async fn popup_at(
             .collect::<Result<_, _>>()
             .map_err(|_| {
                 ControlError::failed(format!(
-                    "the screenshot and the previous click reported different pop-ups at this point on display {id}, so nothing was sent. Take a fresh screenshot and check the target before clicking again."
+                    "the screenshot and the previous click reported different pop-ups at this point on display {id}, or the same one at different places, so nothing was sent. Take a fresh screenshot of the whole display and check the target before clicking again."
                 ))
             })?;
     }
@@ -386,7 +405,7 @@ fn unknown_picture(id: DisplayId) -> ControlError {
 struct Guards {
     /// What each of them showed there, at least one.
     aims: Vec<Option<Aim>>,
-    /// The pop-up the last input reported, unless they show it is gone.
+    /// The pop-up the last input reported, unless they settle where it is.
     reported: Option<ReportedPopup>,
 }
 
@@ -410,7 +429,7 @@ fn guards<H>(
         let reported = displays.get(id).and_then(|display| display.reported_popup);
         Some(Guards {
             aims,
-            reported: reported.filter(|popup| !shots.show_it_gone(&named, *popup)),
+            reported: reported.filter(|popup| !shots.settle(&named, *popup, at)),
         })
     })
 }

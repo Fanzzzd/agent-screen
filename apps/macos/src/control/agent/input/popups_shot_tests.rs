@@ -270,6 +270,76 @@ fn the_picture_of_an_action_or_a_zoom_keeps_the_reported_guard() {
     assert!(stage.clicks(&CLOSED));
 }
 
+/// The menu moves by a few points, so the button's place is in it before and
+/// after. Only a whole picture the agent asked for says so.
+#[test]
+fn a_reported_menu_that_moved_is_refused_until_a_whole_picture_shows_where() {
+    let moved = Listed {
+        bounds: MENU.bounds.offset(0.0, 15.0),
+        ..MENU
+    };
+    for (open, now, closed) in [
+        (&OPEN[..], &[moved, SETTINGS, MAIN][..], &CLOSED[..]),
+        (&PLAIN_OPEN, &[moved, MAIN], &PLAIN),
+    ] {
+        let mut stage = Stage::new(66);
+        let early = stage.start(true);
+        stage.open_menu();
+        let early = stage.capture(early, now);
+        let action = stage.capture(stage.start(false), now);
+        for shot in [stage.zoom(true, now), action, early] {
+            stage.has = vec![shot];
+            assert!(!stage.clicks(now));
+            assert!(!stage.clicks(closed));
+        }
+        // Unmoved, neither is in the way.
+        let action = stage.capture(stage.start(false), open);
+        stage.has = vec![action, stage.zoom(true, open)];
+        assert!(stage.clicks(open));
+        assert!(!stage.clicks(now));
+        // A zoom beside a whole picture that has the menu elsewhere, or not.
+        for before in [open, closed] {
+            let whole = stage.look(before);
+            stage.has = vec![whole, stage.zoom(true, now)];
+            assert!(!stage.clicks(now));
+        }
+        let whole = stage.look(now);
+        for has in [vec![whole], vec![whole, stage.zoom(true, now)]] {
+            stage.has = has;
+            assert!(stage.clicks(now));
+            assert!(!stage.clicks(open));
+            assert!(!stage.clicks(closed));
+        }
+        // One that shows the menu away from the button frees the button.
+        let away = Listed {
+            bounds: MENU.bounds.offset(0.0, 200.0),
+            ..MENU
+        };
+        let away = [&[away], closed].concat();
+        stage.look(&away);
+        assert!(stage.clicks(&away));
+    }
+}
+
+#[test]
+fn a_client_that_names_no_picture_goes_on_with_a_menu_that_moved() {
+    let moved = Listed {
+        bounds: MENU.bounds.offset(0.0, 15.0),
+        ..MENU
+    };
+    let now = [moved, SETTINGS, MAIN];
+    let stage = Stage::new(67);
+    stage.zoom(false, &now);
+    assert!(!stage.clicks_with(None, &now));
+    let start = ShotStart::new(&stage.displays, 67, false, true, false).unwrap();
+    stage.capture(start, &now);
+    for _ in 0..2 {
+        assert!(stage.clicks_with(None, &now));
+        assert!(!stage.clicks_with(None, &OPEN));
+        stage.zoom(false, &now);
+    }
+}
+
 /// Without a report. The zoom can be of another part of the display, and the
 /// agent did not see that the menu closed.
 #[test]

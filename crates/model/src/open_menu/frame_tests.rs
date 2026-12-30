@@ -48,6 +48,34 @@ fn a_reported_popup_is_checked_at_its_frame_on_a_scaled_display() {
 }
 
 #[test]
+fn a_reported_popup_shown_at_another_place_is_not_the_one_reported() {
+    let (area, scale) = (Rect::new(2000.0, -300.0, 2560.0, 1600.0), 0.53);
+    let px = |points: f64| (points * scale).round();
+    let popup = ReportedPopup {
+        window: 3,
+        frame: Rect::new(px(801.0), px(347.0), px(157.0), px(83.0)),
+    };
+    let bounds = Rect::new(2801.0, 47.0, 157.0, 83.0);
+    // In both places, and only in the one shown.
+    for at in [(2850.0, 80.0), (2850.0, 140.0)] {
+        let pixel = ((at.0 - area.x) * scale, (at.1 - area.y) * scale);
+        let aim = |bounds, window| {
+            let shown = Aim {
+                window,
+                alpha: 1.0,
+                bounds,
+            };
+            let got = popup.real_click_aim(pixel, Some(shown), area, scale);
+            got.map(|aim| aim == Some(shown))
+        };
+        assert_eq!(aim(bounds, 3), Ok(true));
+        assert_eq!(aim(bounds.offset(0.0, 15.0), 3), Err(ConflictingPopups));
+        let beside = !popup.frame.contains(pixel);
+        assert_eq!(aim(bounds, 4).is_ok(), beside);
+    }
+}
+
+#[test]
 fn a_pop_up_that_moved_or_changed_size_under_the_point_is_refused() {
     let inside = (2400.0, 200.0);
     let menu = menu(Rect::new(2380.0, 180.0, 180.0, 90.0));

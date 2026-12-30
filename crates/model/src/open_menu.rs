@@ -235,13 +235,16 @@ pub struct ReportedPopup {
     pub frame: Rect,
 }
 
-/// The screenshot and the click reply name different pop-ups at the point.
+/// The screenshot and the click reply name different pop-ups at the point, or
+/// put the same one at different places.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConflictingPopups;
 
 impl ReportedPopup {
-    /// The reply can name a panel that closed before the screenshot.
-    /// Never substitute that panel for a different pop-up shown over it.
+    /// What a real click is aimed at, given what a screenshot showed at its
+    /// point (`shown`). For a pop-up that no screenshot settled since the
+    /// reply: one that shows it elsewhere can be a zoom of another part of the
+    /// display, so the agent may only know the place in the reply.
     ///
     /// `area` is the display, in global points, and `scale` its screenshot
     /// pixels per point.
@@ -252,22 +255,23 @@ impl ReportedPopup {
         area: Rect,
         scale: f64,
     ) -> Result<Option<Aim>, ConflictingPopups> {
-        if !self.frame.contains(pixel) {
-            return Ok(shown);
-        }
+        let bounds = Rect::new(
+            area.x + self.frame.x / scale,
+            area.y + self.frame.y / scale,
+            self.frame.width / scale,
+            self.frame.height / scale,
+        );
         match shown {
-            Some(aim) if aim.window != self.window => Err(ConflictingPopups),
-            Some(_) => Ok(shown),
+            Some(aim) if aim.window == self.window => same_frame(&aim.bounds, &bounds)
+                .then_some(shown)
+                .ok_or(ConflictingPopups),
+            _ if !self.frame.contains(pixel) => Ok(shown),
+            Some(_) => Err(ConflictingPopups),
             // Without a screenshot of this panel only visibility is known.
             None => Ok(Some(Aim {
                 window: self.window,
                 alpha: 0.0,
-                bounds: Rect::new(
-                    area.x + self.frame.x / scale,
-                    area.y + self.frame.y / scale,
-                    self.frame.width / scale,
-                    self.frame.height / scale,
-                ),
+                bounds,
             })),
         }
     }
