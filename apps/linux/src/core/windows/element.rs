@@ -71,7 +71,7 @@ impl Gate {
     }
 
     async fn window(&self) -> Result<SwayWindow> {
-        let sway_socket = self.display.display_env().sway_socket.clone();
+        let sway_socket = self.display.env.sway_socket.clone();
         let seen = read_windows_within(sway_socket, WINDOW_PATIENCE, self.control.clone()).await;
         // The Takeover is the reason to give.
         self.in_control()?;
@@ -151,8 +151,7 @@ impl Gate {
                 }
             }
         })?;
-        let windows =
-            read_windows_until(&self.display.display_env().sway_socket, deadline, cancel)?;
+        let windows = read_windows_until(&self.display.env.sway_socket, deadline, cancel)?;
         self.display.saw_windows(&windows);
         let (width, height) = (self.display.width, self.display.height);
         if !(0.0..f64::from(width)).contains(&at.0) || !(0.0..f64::from(height)).contains(&at.1) {
@@ -190,7 +189,7 @@ pub(crate) async fn element_action(
     let (gate, target) = Gate::on(display.clone(), window_id, element)?;
     let window = gate.window().await?;
 
-    let live = LiveElement::find(&display.display_env().atspi_address, &window, target).await?;
+    let live = LiveElement::find(&display.env.atspi_address, &window, target).await?;
     let what = Sent::of_action(action, gate.stamp.face(), None);
     let outcome = live
         .perform(action, value, &|face| {

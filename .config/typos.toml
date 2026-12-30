@@ -37,10 +37,6 @@ udid = "udid"
 # The ancillary data length field of a POSIX `msghdr`.
 controllen = "controllen"
 UDID = "UDID"
-# usbmuxd ReadBUID and the Core Audio transport FourCC.
-buid = "buid"
-BUID = "BUID"
-othr = "othr"
 replayd = "replayd"
 EIS = "EIS"
 caf = "caf"
@@ -49,7 +45,6 @@ passin = "passin"
 placeheld = "placeheld"
 # Short coordinate / test-name abbreviations and snake_case possessives.
 iy = "iy"
-nd = "nd"
 rto = "rto"
 froms = "froms"
 signins = "signins"

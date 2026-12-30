@@ -19,7 +19,6 @@ static SCOPE_SEQ: AtomicU64 = AtomicU64::new(1);
 
 /// Live handle to one isolated headless Sway compositor and its private buses.
 pub(crate) struct HeadlessCompositor {
-    pub output_name: String,
     pub width: u32,
     pub height: u32,
     pub env: DisplayEnv,
@@ -149,7 +148,6 @@ impl HeadlessCompositor {
         };
 
         Ok(Self {
-            output_name,
             width,
             height,
             env,
@@ -167,7 +165,7 @@ impl HeadlessCompositor {
             anyhow::bail!("no sway-ipc.sock in {}", dir.display());
         }
         let output = query_primary_output(&sway_sock)?;
-        let (output_name, width, height) = (output.name, output.width, output.height);
+        let (width, height) = (output.width, output.height);
         let wayland_display = discover_wayland_socket(dir, Duration::from_secs(1)).await?;
         let wayland_socket = dir.join(&wayland_display);
         let bus = PrivateBus::attach(dir)?;
@@ -195,7 +193,6 @@ impl HeadlessCompositor {
         };
 
         Ok(Self {
-            output_name,
             width,
             height,
             env,
@@ -210,7 +207,6 @@ impl HeadlessCompositor {
     #[cfg(test)]
     pub(crate) fn stand_in(env: DisplayEnv, bus: PrivateBus) -> Self {
         Self {
-            output_name: "HEADLESS-1".into(),
             width: 1280,
             height: 800,
             env,
@@ -269,16 +265,6 @@ impl HeadlessCompositor {
     /// Close a window cleanly via Sway IPC.
     pub(crate) fn close_window(&self, con_id: i64) -> Result<()> {
         run_sway_command(&self.env.sway_socket, &format!("[con_id={con_id}] kill"))
-    }
-
-    /// Resize the headless output dynamically.
-    #[expect(dead_code, reason = "used by future display resize commands")]
-    pub(crate) fn resize_output(&mut self, width: u32, height: u32) -> Result<()> {
-        let cmd = format!("output {} mode {width}x{height}@60Hz", self.output_name);
-        run_sway_command(&self.env.sway_socket, &cmd)?;
-        self.width = width;
-        self.height = height;
-        Ok(())
     }
 
     /// Shut down the headless compositor, its apps, and its private buses cleanly.

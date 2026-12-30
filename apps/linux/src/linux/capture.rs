@@ -10,7 +10,6 @@ use image::ImageEncoder as _;
 use image::codecs::jpeg::JpegEncoder;
 use image::codecs::png::PngEncoder;
 use memmap2::MmapMut;
-use parking_lot::Mutex;
 use std::collections::hash_map::DefaultHasher;
 use std::hash::{Hash as _, Hasher as _};
 use std::os::fd::AsFd as _;
@@ -34,36 +33,20 @@ use wayland_protocols_wlr::screencopy::v1::client::{
     zwlr_screencopy_frame_v1, zwlr_screencopy_manager_v1,
 };
 
-/// Shared latest captured frame per display, used by both MCP screenshots and
-/// Web Preview MJPEG feeds.
+/// Captures one display, for both MCP screenshots and Web Preview MJPEG feeds.
 pub(crate) struct CaptureHandle {
     wayland_socket: PathBuf,
-    latest: Mutex<Option<Arc<RawFrame>>>,
 }
 
 impl CaptureHandle {
     pub(crate) fn new(wayland_socket: PathBuf) -> Arc<Self> {
-        Arc::new(Self {
-            wayland_socket,
-            latest: Mutex::new(None),
-        })
+        Arc::new(Self { wayland_socket })
     }
 
     /// Capture a fresh RGB frame synchronously from the display's Wayland socket.
     pub(crate) fn capture_now(&self) -> Result<Arc<RawFrame>> {
         let (width, height, rgb) = capture_wayland_frame(&self.wayland_socket)?;
-        let frame = Arc::new(RawFrame { width, height, rgb });
-        *self.latest.lock() = Some(frame.clone());
-        Ok(frame)
-    }
-
-    /// Return the most recently captured frame, or capture one if none exists yet.
-    #[expect(dead_code, reason = "used by preview stream fast path")]
-    pub(crate) fn latest_or_capture(&self) -> Result<Arc<RawFrame>> {
-        if let Some(frame) = self.latest.lock().clone() {
-            return Ok(frame);
-        }
-        self.capture_now()
+        Ok(Arc::new(RawFrame { width, height, rgb }))
     }
 
     /// Wait briefly until two consecutive frames hash identically (max 600 ms).
@@ -84,7 +67,7 @@ impl CaptureHandle {
 
 fn hash_rgb(rgb: &[u8]) -> u64 {
     let mut hasher = DefaultHasher::new();
-    // Sample every 16th byte for sub-millisecond change detection on 1080p frames.
+    // Sample every 64th byte for sub-millisecond change detection on 1080p frames.
     for chunk in rgb.chunks(64) {
         if let Some(&b) = chunk.first() {
             b.hash(&mut hasher);
