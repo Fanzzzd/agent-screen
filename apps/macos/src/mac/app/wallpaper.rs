@@ -174,7 +174,9 @@ fn own_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::PathB
         names
             .borrow_mut()
             .entry(display)
-            .or_insert_with(|| screen.localizedName().to_string())
+            .or_insert_with(|| {
+                display_picture::label(&screen.localizedName().to_string()).to_owned()
+            })
             .clone()
     });
     let frame = screen.frame();

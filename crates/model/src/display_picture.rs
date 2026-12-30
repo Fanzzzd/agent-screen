@@ -52,6 +52,19 @@ pub fn fit(size: f64, measured: f64, max_width: f64) -> f64 {
     }
 }
 
+/// The name a picture shows for the screen called `name`: without the random
+/// last word each new display's name has. macOS keeps a full-size bitmap of
+/// every picture a screen ever showed, 16 MB each, and never drops one, so
+/// displays with the same number share a picture.
+pub fn label(name: &str) -> &str {
+    match name.rsplit_once(' ') {
+        Some((rest, last)) if last.len() == 8 && last.bytes().all(|b| b.is_ascii_hexdigit()) => {
+            rest
+        }
+        _ => name,
+    }
+}
+
 /// The picture's file name for the screen called `name`, `width` ×
 /// `height` pixels, in `lang`. Each differs in its name: macOS skips
 /// setting a picture whose URL a screen already shows, and a display that
@@ -111,6 +124,14 @@ mod tests {
         assert_ne!(a, file_name("Agent Screen 3", 2560, 1600, "en"));
         assert_ne!(a, file_name("Agent Screen 2", 1280, 800, "en"));
         assert_ne!(a, file_name("Agent Screen 2", 2560, 1600, "zh"));
+    }
+
+    #[test]
+    fn a_label_leaves_out_the_random_word() {
+        assert_eq!(label("Agent Screen 1 7C4BE19A"), "Agent Screen 1");
+        assert_eq!(label("Agent Screen e2e 12 00000000"), "Agent Screen e2e 12");
+        assert_eq!(label("Agent Screen 2"), "Agent Screen 2");
+        assert_eq!(label("Agent Screen 1 (2)"), "Agent Screen 1 (2)");
     }
 
     #[test]
