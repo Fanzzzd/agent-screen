@@ -183,7 +183,7 @@ fn dispatch_scroll_for_worker(
     if !worker.is_current(popped_gen) {
         return Ok(());
     }
-    hub::live_input(info, input).map_err(Into::into)
+    hub::live_input_at_generation(info, input, route_gen).map_err(Into::into)
 }
 
 /// Wait for the next scroll to send, honoring a swipe burst's debounce.

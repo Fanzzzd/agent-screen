@@ -346,6 +346,7 @@ impl Core {
         }
         self.disconnect_phone(id, true, cx);
         self.wake_phone_control(id, &serde_json::json!({"event":"disconnectedByUser"}));
+        crate::phone::revoke_route_generation(id);
         self.phone_streams.update(cx, |s, _| s.drop_phone(id));
         self.phones.devices.remove(id);
         self.phones.retire_handle(id);

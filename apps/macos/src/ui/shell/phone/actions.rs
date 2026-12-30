@@ -42,8 +42,10 @@ impl Shell {
             if is_up {
                 // Best-effort lift when the phone just went unavailable, without
                 // starting a new Takeover or flashing an error notice.
+                let route_gen = phone::route_generation(&info.id);
                 phone::enqueue_viewer_job(&id, move || {
-                    if let Err(err) = phone::dispatch_direct(&info, input) {
+                    if let Err(err) = phone::dispatch_direct_at_generation(&info, input, route_gen)
+                    {
                         tracing::debug!(
                             "phone {}: best-effort lift after unavailable failed: {err}",
                             info.id
@@ -74,8 +76,9 @@ impl Shell {
             Self::report_refusal(id, "pointer input", rx, cx);
             return;
         }
+        let route_gen = phone::route_generation(&info.id);
         Self::phone_viewer_job(id, "pointer input", cx, move || {
-            phone::dispatch_direct(&info, input)
+            phone::dispatch_direct_at_generation(&info, input, route_gen)
         });
     }
 

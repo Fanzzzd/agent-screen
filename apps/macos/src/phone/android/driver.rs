@@ -26,12 +26,24 @@ pub(crate) fn perform_at_generation(
     let mut note = None;
     let mut apps = None;
 
-    settle(crate::phone::scrcpy::perform(info, action), serial, || {
-        perform_adb(info, action, expected_gen, &mut note, &mut apps)
-    })
+    settle(
+        crate::phone::scrcpy::perform(info, action, expected_gen),
+        serial,
+        || perform_adb(info, action, expected_gen, &mut note, &mut apps),
+    )
     .map_err(PhoneError::failed)?;
 
     Ok(ActionOutput { note, apps })
+}
+
+/// Forward a live Android pointer/scroll event bound to `expected_gen`,
+/// preventing a paused worker from writing into a replacement session.
+pub(crate) fn live_input_at_generation(
+    info: &PhoneInfo,
+    input: DirectInput,
+    expected_gen: u64,
+) -> Result<(), PhoneError> {
+    crate::phone::scrcpy::dispatch_direct(info, input, expected_gen).map_err(PhoneError::failed)
 }
 
 pub(crate) struct AndroidDriver;
@@ -97,7 +109,7 @@ impl PhoneDriver for AndroidDriver {
     }
 
     fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError> {
-        crate::phone::scrcpy::dispatch_direct(info, input).map_err(PhoneError::failed)
+        live_input_at_generation(info, input, crate::phone::hub::route_generation(&info.id))
     }
 
     fn release(&self, _id: &PhoneId) {}

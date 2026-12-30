@@ -372,30 +372,38 @@ pub(crate) fn is_live(serial: &str) -> bool {
     control(serial).is_some()
 }
 
-fn direct_touches() -> &'static Registry {
-    static TOUCHES: OnceLock<Registry> = OnceLock::new();
-    TOUCHES.get_or_init(Registry::default)
+type DirectTouches = Mutex<HashMap<String, (Weak<Control>, u64)>>;
+
+fn direct_touches() -> &'static DirectTouches {
+    static TOUCHES: OnceLock<DirectTouches> = OnceLock::new();
+    TOUCHES.get_or_init(DirectTouches::default)
 }
 
-pub(super) fn set_direct_touch(serial: &str, control: &Arc<Control>) {
+pub(super) fn set_direct_touch(serial: &str, control: &Arc<Control>, route_gen: u64) {
     direct_touches()
         .lock()
-        .insert(serial.to_string(), Arc::downgrade(control));
+        .insert(serial.to_string(), (Arc::downgrade(control), route_gen));
 }
 
-pub(super) fn current_direct_touch(serial: &str) -> Option<Arc<Control>> {
+pub(super) fn current_direct_touch(serial: &str, expected_gen: u64) -> Option<Arc<Control>> {
     direct_touches()
         .lock()
         .get(serial)
-        .and_then(Weak::upgrade)
+        .filter(|(_, route_gen)| *route_gen == expected_gen)
+        .and_then(|(w, _)| w.upgrade())
         .filter(|c| c.is_alive())
 }
 
-pub(super) fn take_direct_touch(serial: &str) -> Option<Arc<Control>> {
-    direct_touches()
-        .lock()
-        .remove(serial)
-        .and_then(|w| w.upgrade())
+pub(super) fn take_direct_touch(serial: &str, expected_gen: u64) -> Option<Arc<Control>> {
+    let mut map = direct_touches().lock();
+    let matches = map
+        .get(serial)
+        .is_some_and(|(_, route_gen)| *route_gen == expected_gen);
+    if !matches {
+        return None;
+    }
+    map.remove(serial)
+        .and_then(|(w, _)| w.upgrade())
         .filter(|c| c.is_alive())
 }
 
@@ -739,12 +747,17 @@ mod tests {
         ));
 
         assert!(register(&first, || true));
-        set_direct_touch(serial, &first);
+        set_direct_touch(serial, &first, 7);
         assert!(register(&second, || true));
         assert!(Arc::ptr_eq(&control(serial).unwrap(), &second));
-        assert!(Arc::ptr_eq(&current_direct_touch(serial).unwrap(), &first));
-        assert!(Arc::ptr_eq(&take_direct_touch(serial).unwrap(), &first));
-        assert!(take_direct_touch(serial).is_none());
+        assert!(current_direct_touch(serial, 6).is_none());
+        assert!(take_direct_touch(serial, 6).is_none());
+        assert!(Arc::ptr_eq(
+            &current_direct_touch(serial, 7).unwrap(),
+            &first
+        ));
+        assert!(Arc::ptr_eq(&take_direct_touch(serial, 7).unwrap(), &first));
+        assert!(take_direct_touch(serial, 7).is_none());
 
         unregister(&second);
     }

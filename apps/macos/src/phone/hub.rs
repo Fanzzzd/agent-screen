@@ -267,9 +267,24 @@ pub(crate) fn perform_at_generation(
     }
 }
 
-/// Forward a real-time pointer/wheel event to `info`'s driver.
-pub(crate) fn live_input(info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError> {
-    driver(info.route).live_input(info, input)
+/// Forward a real-time pointer/wheel event to `info`'s driver only while
+/// `info.id` remains at `expected_gen` (non-Android window drivers still allow
+/// best-effort `PointerUp` lifts when a phone just became unavailable).
+pub(crate) fn live_input_at_generation(
+    info: &PhoneInfo,
+    input: DirectInput,
+    expected_gen: u64,
+) -> Result<(), PhoneError> {
+    if !matches!(input, DirectInput::PointerUp { .. }) && route_generation(&info.id) != expected_gen
+    {
+        return Err(PhoneError::failed("the phone is no longer available"));
+    }
+    match info.route {
+        PhoneRoute::Adb | PhoneRoute::AdbEndpoint => {
+            android::live_input_at_generation(info, input, expected_gen)
+        }
+        _ => driver(info.route).live_input(info, input),
+    }
 }
 
 /// Whether macOS iPhone Mirroring is installed on this Mac (for Add Device).

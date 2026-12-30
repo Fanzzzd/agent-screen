@@ -179,6 +179,7 @@ impl<T> ScrollQueueState<T> {
         self.swipe_ended_at = None;
         if let Some(back) = self.items.back_mut()
             && back.info.id == item.info.id
+            && back.route_gen == item.route_gen
         {
             merge_swipe_delta(back, item.dx, item.dy);
             back.info = item.info;
@@ -201,6 +202,7 @@ impl<T> ScrollQueueState<T> {
         self.swipe_debounce_until = None;
         if let Some(back) = self.items.back_mut()
             && back.info.id == item.info.id
+            && back.route_gen == item.route_gen
         {
             if item.dx != 0.0 || item.dy != 0.0 {
                 merge_swipe_delta(back, item.dx, item.dy);
@@ -263,6 +265,7 @@ impl<T> ScrollQueueState<T> {
                 if let Some(back) = self.items.back_mut()
                     && back.phase == item.phase
                     && back.info.id == item.info.id
+                    && back.route_gen == item.route_gen
                 {
                     back.info = item.info;
                     back.x = item.x;

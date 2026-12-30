@@ -115,7 +115,12 @@ pub(crate) fn perform_at_generation(
     hub::perform_at_generation(info, action, expected_gen).map_err(Into::into)
 }
 
-/// Forward a real-time pointer/scroll event to `info`'s live input seam.
-pub(crate) fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), String> {
-    hub::live_input(info, input).map_err(Into::into)
+/// Forward a real-time pointer/scroll event to `info`'s live input seam only
+/// while its route remains at `expected_gen`.
+pub(crate) fn dispatch_direct_at_generation(
+    info: &PhoneInfo,
+    input: DirectInput,
+    expected_gen: u64,
+) -> Result<(), String> {
+    hub::live_input_at_generation(info, input, expected_gen).map_err(Into::into)
 }

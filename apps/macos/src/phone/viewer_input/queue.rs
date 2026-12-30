@@ -15,6 +15,7 @@ pub(super) enum ViewerQueueItem {
         info: PhoneInfo,
         x: f64,
         y: f64,
+        route_gen: u64,
         on_done: Option<InputDone>,
     },
     Type {
@@ -41,13 +42,16 @@ impl ViewerInputQueue {
         y: f64,
         on_done: Option<InputDone>,
     ) {
+        let route_gen = hub::route_generation(&info.id);
         if let Some(ViewerQueueItem::Drag {
             info: prev_info,
             x: prev_x,
             y: prev_y,
+            route_gen: prev_gen,
             on_done: prev_done,
         }) = self.items.back_mut()
             && prev_info.id == info.id
+            && *prev_gen == route_gen
         {
             *prev_info = info;
             *prev_x = x;
@@ -62,6 +66,7 @@ impl ViewerInputQueue {
             info,
             x,
             y,
+            route_gen,
             on_done,
         });
     }
@@ -151,10 +156,12 @@ fn run_item(item: ViewerQueueItem) {
             info,
             x,
             y,
+            route_gen,
             on_done,
         } => {
             let res = as_user(|| {
-                hub::live_input(&info, DirectInput::PointerDrag { x, y }).map_err(Into::into)
+                hub::live_input_at_generation(&info, DirectInput::PointerDrag { x, y }, route_gen)
+                    .map_err(Into::into)
             });
             if let Some(cb) = on_done {
                 cb(res);
