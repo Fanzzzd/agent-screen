@@ -77,7 +77,7 @@ impl Stage {
 
     fn capture(&self, start: ShotStart, windows: &[Listed]) -> u64 {
         let menus = agent_screen_model::open_menu::popups(windows, MAIN.bounds);
-        remember_shot(self.id, Some(start), Some((menus, windows.to_vec()))).unwrap()
+        remember_shot(self.id, Some(start), Some(menus), Some(windows.to_vec()))
     }
 
     /// A picture the agent asked for and got.
@@ -173,20 +173,57 @@ fn a_call_made_before_any_picture_keeps_the_reported_guard() {
     assert!(!stage.clicks_with(Some(&[]), &CLOSED));
 }
 
+/// The client has the picture, so what it shows is unknown, not empty.
 #[test]
-fn a_picture_whose_window_list_failed_changes_no_guard() {
-    let mut stage = Stage::new(47);
-    stage.look(&OPEN);
-    assert_eq!(remember_shot(47, Some(stage.start(true)), None), None);
-    assert!(!stage.clicks(&CLOSED));
-    // The host names none after such a picture.
-    stage.has.clear();
-    assert!(!stage.clicks(&CLOSED));
-    assert_eq!(stage.menus(), [MENU.window]);
-    // An empty list that was read is an answer: nothing is on the display.
-    stage.look(&[]);
-    assert!(stage.clicks(&CLOSED));
-    assert!(stage.menus().is_empty());
+fn a_picture_whose_window_list_failed_lets_no_input_through() {
+    let menus = || Some(agent_screen_model::open_menu::popups(&OPEN, MAIN.bounds));
+    let windows = || Some(OPEN.to_vec());
+    // With and without a report, as the first picture and after one of the menu.
+    for (reported, looked) in [(false, false), (false, true), (true, false), (true, true)] {
+        for (menus, windows) in [(menus(), None), (None, windows()), (None, None)] {
+            for named in [true, false] {
+                let mut stage = Stage::new(47);
+                if !reported {
+                    stage.input(&json!({}));
+                    remember_menus(47, vec![]);
+                }
+                let old = if looked {
+                    vec![stage.look(&OPEN)]
+                } else {
+                    vec![]
+                };
+                let start = ShotStart::new(&stage.displays, 47, named, true);
+                let shot = [remember_shot(47, start, menus.clone(), windows.clone())];
+                let saw = named.then_some(&shot[..]);
+                for now in [&OPEN[..], &CLOSED] {
+                    assert!(!stage.clicks_with(saw, now));
+                }
+                // It ends no guard: a cancel gives the pictures before it back.
+                stage.has = old;
+                assert_eq!(stage.clicks(&CLOSED), !reported && !looked);
+                assert!(stage.clicks(&OPEN));
+                // One picture that says what is open is enough. An empty list
+                // that was read does: nothing is.
+                stage.look(&[]);
+                assert!(stage.clicks(&CLOSED));
+                assert!(stage.menus().is_empty());
+            }
+        }
+    }
+}
+
+/// One it took before the display's id was given to a new one.
+#[test]
+fn a_client_that_names_no_picture_starts_afresh_on_a_new_display() {
+    let mut stage = Stage::new(60);
+    let start = ShotStart::new(&stage.displays, 60, false, true);
+    remember_shot(60, start, None, None);
+    assert!(!stage.clicks_with(None, &CLOSED));
+    stage.displays.remove(60).unwrap();
+    stage
+        .displays
+        .add(60, String::new(), (1152.0, 800.0), None, ());
+    assert!(stage.clicks_with(None, &CLOSED));
 }
 
 #[test]

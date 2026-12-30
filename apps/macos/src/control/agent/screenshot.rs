@@ -221,28 +221,24 @@ pub(super) async fn screenshot(
     // tells the agent that the reported pop-up is gone.
     let full = !opts.settle && region.is_none();
     let named = super::wire::saw_shots_arg(p).is_some();
-    let start = core.read_with(cx, |c, _| {
-        (binding.kind != crate::model::DisplayKind::User)
-            .then(|| ShotStart::new(&c.displays, id, named, full))
-            .flatten()
-    });
-    let (shot, listed) = cx
+    let start = core.read_with(cx, |c, _| ShotStart::new(&c.displays, id, named, full));
+    let (shot, menus, windows) = cx
         .background_executor()
         .spawn(async move {
             // The pop-ups the picture shows and the windows a
             // press can reach, read as it is taken.
-            let listed = windows::try_menus_on(id).zip(crate::mac::input::reachable_listed());
+            let menus = windows::try_menus_on(id);
+            let windows = crate::mac::input::reachable_listed();
             let shot = capture::display(id, pixels, format, region)?;
-            Ok::<_, String>((encode_shot(&shot), listed))
+            Ok::<_, String>((encode_shot(&shot), menus, windows))
         })
         .await
         .map_err(ControlError::failed)?;
+    let mut result = shot.into_json();
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
-    }
-    let mut result = shot.into_json();
-    if let Some(shot) = remember_shot(id, start, listed) {
-        result["shotId"] = json!(shot);
+    } else {
+        result["shotId"] = json!(remember_shot(id, start, menus, windows));
     }
     result["scale"] = json!(scale);
     add_strayed(core, id, &mut result, cx);

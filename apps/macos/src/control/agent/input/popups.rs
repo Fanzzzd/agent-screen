@@ -78,8 +78,8 @@ struct Shot {
 struct Shots {
     list: VecDeque<Shot>,
     /// What a caller that names none has: the last one it took, until its
-    /// next input.
-    unnamed: Option<u64>,
+    /// next input, after the display's lifetime.
+    unnamed: Option<(u64, u64)>,
     /// When the last input succeeded (`tick`).
     input: u64,
 }
@@ -87,16 +87,17 @@ struct Shots {
 const SHOTS_MAX: usize = 16;
 
 impl Shots {
-    /// The pictures a call was made with. None when one is no longer here.
+    /// The pictures a call was made with. None when one is not here.
     fn named(&self, lifetime: Option<u64>, saw: Option<&[u64]>) -> Option<Vec<&Shot>> {
         let find = |id: &u64| {
             let mut live = self.list.iter();
             live.find(|shot| shot.id == *id && Some(shot.start.lifetime) == lifetime)
         };
-        match saw {
-            Some(saw) => saw.iter().map(find).collect(),
-            None => Some(self.unnamed.iter().filter_map(find).collect()),
+        if let Some(saw) = saw {
+            return saw.iter().map(find).collect();
         }
+        let live = self.unnamed.filter(|(of, _)| Some(*of) == lifetime);
+        live.iter().map(|(_, id)| find(id)).collect()
     }
 
     /// Whether `named` say that the pop-up the last input reported is gone.
@@ -354,9 +355,7 @@ pub(in crate::control::agent) async fn popup_at(
     let Some(Guards { mut aims, reported }) =
         core.read_with(cx, |c, _| guards(&c.displays, id, saw.as_deref(), at))
     else {
-        return Err(ControlError::failed(format!(
-            "Agent Screen no longer has the screenshot of display {id} this action is based on, so it can't tell what the action is aimed at, and nothing was sent. Take a screenshot and try again."
-        )));
+        return Err(unknown_picture(id));
     };
     if let Some((pixel, popup)) = real_pixel.zip(reported) {
         let scale = super::super::screenshot::display_scale(core, id, cx);
@@ -380,6 +379,14 @@ pub(in crate::control::agent) async fn popup_at(
     check_aims(id, p, &aims, at, &now)
 }
 
+/// The refusal of an input whose call was made with a picture that says
+/// nothing of the pop-ups in it.
+fn unknown_picture(id: DisplayId) -> ControlError {
+    ControlError::failed(format!(
+        "Agent Screen doesn't know what was open on display {id} in the screenshot this action is based on, so nothing was sent for it. Take a screenshot and try again."
+    ))
+}
+
 /// What a call's own screenshots guard its press at a point against.
 struct Guards {
     /// What each of them showed there, at least one.
@@ -388,8 +395,8 @@ struct Guards {
     reported: Option<ReportedPopup>,
 }
 
-/// The guards of a call made with pictures `saw`. None when one of them is no
-/// longer known.
+/// The guards of a call made with pictures `saw`. None when it is not known
+/// what one of them showed.
 fn guards<H>(
     displays: &Displays<H>,
     id: DisplayId,
@@ -465,6 +472,10 @@ pub(in crate::control::agent) async fn finish_menu_close(
     saw: Option<&[u64]>,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
+    let known = |c: &Core| guards(&c.displays, id, saw, (0.0, 0.0)).is_some();
+    if !core.read_with(cx, |c, _| known(c)) {
+        return Err(unknown_picture(id));
+    }
     let closed = CLOSED.with(|m| m.borrow_mut().remove(&id).unwrap_or_default());
     until_faded(core, id, closed, cx).await;
     menu_still_open(id, method, saw, cx).await
@@ -477,8 +488,11 @@ pub(in crate::control::agent) fn open_menus(id: DisplayId, saw: Option<&[u64]>) 
     SHOTS.with(|m| {
         let all = m.borrow();
         let newest = all.get(&id).and_then(|shots| {
-            let saw = saw.unwrap_or(shots.unnamed.as_slice());
-            shots.list.iter().rfind(|shot| saw.contains(&shot.id))
+            let has = |shot: &&Shot| match saw {
+                Some(saw) => saw.contains(&shot.id),
+                None => shots.unnamed.is_some_and(|(_, id)| id == shot.id),
+            };
+            shots.list.iter().rfind(has)
         });
         newest
             .filter(|shot| shot.start.began > checked)
@@ -490,22 +504,27 @@ fn remember_menus(id: DisplayId, open: Vec<u32>) {
     MENUS.with(|m| m.borrow_mut().insert(id, (tick(), open)));
 }
 
-/// Keep a screenshot for the calls made with it, and number it. None when
-/// `WindowServer` did not say what was on the display (`listed`, its pop-ups
-/// and the windows a press can reach) or the display ended.
+/// Number a screenshot, and keep what it showed for the calls made with it:
+/// its pop-ups, and the windows a press can reach. When `WindowServer` did not
+/// say one of the two, or the display ended, it only gets its number, and an
+/// input whose call names it is refused (`unknown_picture`).
 pub(in crate::control::agent) fn remember_shot(
     display: DisplayId,
     start: Option<ShotStart>,
-    listed: Option<(Vec<Menu>, Vec<Listed>)>,
-) -> Option<u64> {
-    let (start, (menus, windows)) = start.zip(listed)?;
+    menus: Option<Vec<Menu>>,
+    windows: Option<Vec<Listed>>,
+) -> u64 {
     let id = tick();
+    let Some(start) = start else { return id };
     SHOTS.with(|m| {
         let mut shots = m.borrow_mut();
         let shots = shots.entry(display).or_default();
         if !start.named {
-            shots.unnamed = Some(id);
+            shots.unnamed = Some((start.lifetime, id));
         }
+        let Some((menus, windows)) = menus.zip(windows) else {
+            return;
+        };
         if shots.list.len() == SHOTS_MAX {
             shots.list.pop_front();
         }
@@ -516,7 +535,7 @@ pub(in crate::control::agent) fn remember_shot(
             windows,
         });
     });
-    Some(id)
+    id
 }
 
 /// The order of screenshots, inputs and menu checks. Counts from the time in
