@@ -1,52 +1,16 @@
-//! The client's connection, which notes the pictures that went out on it.
-//! rmcp drops the answer to a cancelled call without a word to its handler,
-//! so only the connection knows which answers were written.
+//! The client's connection, which notes the answers that went out on it. rmcp
+//! drops the answer to a cancelled call without a word to its handler, so only
+//! the connection knows which were written.
 
-use crate::control::pictures::{Picture, Pictures};
+use crate::control::pictures::Pictures;
 use parking_lot::Mutex;
 use rmcp::RoleServer;
-use rmcp::model::{
-    CallToolResult, ClientNotification, ContentBlock, JsonRpcMessage, RequestId, ServerResult,
-};
+use rmcp::model::{ClientNotification, JsonRpcMessage};
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::Transport;
 use std::future::{Future, poll_fn};
 use std::sync::Arc;
 use std::task::{Poll, ready};
-
-/// Where a result carries its picture's note to the connection, which takes
-/// it out: the client never gets it.
-const NOTE: &str = "agent-screen/picture";
-
-/// Note on `result` which picture it shows. A result without an image shows
-/// none, though its call may have taken one.
-pub(super) fn attach(result: &mut CallToolResult, picture: Option<Picture>) {
-    if let Some(picture) = picture
-        && result
-            .content
-            .iter()
-            .any(|part| matches!(part, ContentBlock::Image(_)))
-        && let Ok(note) = serde_json::to_value(picture)
-    {
-        result
-            .meta
-            .get_or_insert_default()
-            .insert(NOTE.into(), note);
-    }
-}
-
-fn detach(message: &mut TxJsonRpcMessage<RoleServer>) -> Option<(RequestId, Picture)> {
-    let JsonRpcMessage::Response(response) = message else {
-        return None;
-    };
-    let ServerResult::CallToolResult(result) = &mut response.result else {
-        return None;
-    };
-    let note = result.meta.as_mut()?.remove(NOTE)?;
-    result.meta.take_if(|meta| meta.is_empty());
-    let picture = serde_json::from_value(note).ok()?;
-    Some((response.id.clone(), picture))
-}
 
 pub(super) struct NotingPictures<T> {
     pub(super) inner: T,
@@ -58,12 +22,12 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for NotingPictures<T> {
 
     fn send(
         &mut self,
-        mut message: TxJsonRpcMessage<RoleServer>,
+        message: TxJsonRpcMessage<RoleServer>,
     ) -> impl Future<Output = Result<(), Self::Error>> + Send + 'static {
-        let mut noted = detach(&mut message);
-        if let Some((call, _)) = &noted {
-            self.pictures.lock().sending(call.clone());
-        }
+        let call = match &message {
+            JsonRpcMessage::Response(response) => Some(response.id.clone()),
+            _ => None,
+        };
         let pictures = self.pictures.clone();
         let mut send = Box::pin(self.inner.send(message));
         // The lock spans the last write and the note of it, so a call the
@@ -71,8 +35,8 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for NotingPictures<T> {
         poll_fn(move |cx| {
             let mut pictures = pictures.lock();
             let sent = ready!(send.as_mut().poll(cx));
-            if let Some((call, picture)) = noted.take() {
-                pictures.finish(&call, sent.is_ok().then_some(picture));
+            if let Some(call) = call.as_ref().filter(|_| sent.is_ok()) {
+                pictures.sent(call);
             }
             Poll::Ready(sent)
         })
@@ -84,7 +48,7 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for NotingPictures<T> {
             && let ClientNotification::CancelledNotification(cancelled) = &notification.notification
             && let Some(call) = &cancelled.params.request_id
         {
-            self.pictures.lock().cancel(call);
+            self.pictures.lock().cancelled(call);
         }
         Some(message)
     }

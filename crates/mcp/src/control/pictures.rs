@@ -6,62 +6,57 @@ use super::{Control, Object, SESSION_KEY};
 use crate::protocol::ControlMethod;
 use rmcp::model::RequestId;
 use rustc_hash::FxHashMap;
-use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::cell::Cell;
 use std::sync::Arc;
 
-/// The picture in the answer to a tool call.
-#[derive(Serialize, Deserialize)]
+/// The picture a tool call took.
 pub(crate) struct Picture {
+    call: RequestId,
     session: String,
     display: i64,
     shot: u64,
     /// The pictures of the display the session had as the call came in. One
     /// taken beside this one stays: the next click can be aimed at either.
     replaces: Vec<u64>,
+    /// Whether the whole answer went out. Until then the session has none.
+    sent: bool,
 }
 
-/// The pictures sent over one client's connection.
+/// The pictures in the answers over one client's connection.
 #[derive(Default)]
-pub(crate) struct Pictures {
-    /// Calls whose picture is being written.
-    sending: Vec<RequestId>,
-    sent: Vec<(RequestId, Picture)>,
-}
+pub(crate) struct Pictures(Vec<Picture>);
 
 impl Pictures {
-    pub(crate) fn sending(&mut self, call: RequestId) {
-        self.sending.push(call);
+    /// The answer to a call, about to go out, shows `picture`.
+    pub(crate) fn answered(&mut self, picture: Picture) {
+        self.0.push(picture);
     }
 
-    /// The whole answer to `call` went out with `picture`, or with None, its
-    /// write failed.
-    pub(crate) fn finish(&mut self, call: &RequestId, picture: Option<Picture>) {
-        let Some(at) = self.sending.iter().position(|sending| sending == call) else {
-            return;
-        };
-        let call = self.sending.swap_remove(at);
-        if let Some(picture) = picture {
-            self.sent.retain(|(_, old)| {
+    pub(crate) fn sent(&mut self, call: &RequestId) {
+        if let Some(at) = self.0.iter().position(|picture| picture.call == *call) {
+            let picture = self.0.swap_remove(at);
+            self.0.retain(|old| {
                 old.session != picture.session
                     || old.display != picture.display
                     || !picture.replaces.contains(&old.shot)
             });
-            self.sent.push((call, picture));
+            self.0.push(Picture {
+                sent: true,
+                ..picture
+            });
         }
     }
 
     /// The client cancelled `call`, so it drops an answer already on its way.
-    pub(crate) fn cancel(&mut self, call: &RequestId) {
-        self.sending.retain(|sending| sending != call);
-        self.sent.retain(|(sent, _)| sent != call);
+    pub(crate) fn cancelled(&mut self, call: &RequestId) {
+        self.0.retain(|picture| picture.call != *call);
     }
 
     /// `shotId`s by display.
     fn of(&self, session: &str) -> FxHashMap<i64, Vec<u64>> {
         let mut had = FxHashMap::<i64, Vec<u64>>::default();
-        for (_, picture) in self.sent.iter().filter(|(_, p)| p.session == session) {
+        for picture in self.0.iter().filter(|p| p.sent && p.session == session) {
             had.entry(picture.display).or_default().push(picture.shot);
         }
         had
@@ -106,24 +101,27 @@ impl Control {
         self.pictures.clone()
     }
 
-    /// Run a tool call of `session`, and say which picture it took last.
+    /// Run tool call `call` of `session`, and say which picture it took last.
     pub(crate) async fn noting_picture<T>(
         &self,
+        call: RequestId,
         session: &str,
-        call: impl Future<Output = T>,
+        run: impl Future<Output = T>,
     ) -> (T, Option<Picture>) {
         let call_pictures = CallPictures {
             had: self.pictures.lock().of(session),
             got: Cell::new(None),
         };
         CALL.scope(call_pictures, async {
-            let answer = call.await;
-            let picture = CALL.with(|call| {
-                call.got.get().map(|(display, shot)| Picture {
+            let answer = run.await;
+            let picture = CALL.with(|noted| {
+                noted.got.get().map(|(display, shot)| Picture {
+                    call,
                     session: session.to_owned(),
                     display,
                     shot,
-                    replaces: call.had.get(&display).cloned().unwrap_or_default(),
+                    replaces: noted.had.get(&display).cloned().unwrap_or_default(),
+                    sent: false,
                 })
             });
             (answer, picture)

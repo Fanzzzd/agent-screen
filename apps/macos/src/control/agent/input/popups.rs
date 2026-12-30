@@ -10,7 +10,6 @@ use crate::model::{DisplayId, Displays, Rect};
 use agent_screen_mcp::protocol::ControlMethod;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
-use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
@@ -23,21 +22,11 @@ thread_local! {
     /// which may still be fading out.
     static CLOSED: std::cell::RefCell<std::collections::HashMap<DisplayId, Vec<u32>>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
-    /// The windows a press can reach that the agent's last screenshot of
-    /// each display showed, front to back: what a click is aimed at
-    /// (`open_menu::aimed_popup`). Several, by serial, when it took some at
-    /// once: the click can be aimed at any of them.
-    static SHOWN: std::cell::RefCell<std::collections::HashMap<DisplayId, Shown>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-    /// Each display's screenshots its caller is not known to have.
     static SHOTS: std::cell::RefCell<std::collections::HashMap<DisplayId, Shots>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-use agent_screen_model::open_menu::{Aim, ConflictingPopups, Listed, Menu, ReportedPopup};
-
-/// The windows of each of some screenshots, by serial.
-type Shown = Vec<(u64, Vec<Listed>)>;
+use agent_screen_model::open_menu::{Aim, Listed, Menu, ReportedPopup};
 
 /// What a display was like as a screenshot of it began.
 pub(in crate::control::agent) struct ShotStart {
@@ -69,21 +58,24 @@ struct Shot {
     start: ShotStart,
     menus: Vec<Menu>,
     windows: Vec<Listed>,
+    /// Whether the agent is known to have it: its next click is aimed at what
+    /// it shows (`open_menu::aimed_popup`).
+    seen: bool,
 }
 
-/// How many screenshots of a display wait to be named: those of cancelled
-/// calls never are.
-const SHOTS_MAX: usize = 16;
-
+/// A display's screenshots, oldest first. Several are seen when the agent took
+/// them at once: its click can be aimed at any of them.
 #[derive(Default)]
 struct Shots {
-    /// Oldest first.
-    waiting: VecDeque<Shot>,
-    /// The newest one dropped to keep to `SHOTS_MAX`.
+    list: Vec<Shot>,
+    /// The newest one dropped unseen, to keep to `UNSEEN_MAX`.
     dropped: u64,
-    /// The newest one its caller has.
+    /// The newest one ever seen.
     newest: u64,
 }
+
+/// Those of cancelled calls are never seen.
+const UNSEEN_MAX: usize = 16;
 
 /// The parameter that carries the pop-up a click, a press or a drag's
 /// press is aimed at from `handle` to the press (`Aimed`). Set by `handle`
@@ -119,6 +111,7 @@ impl Aimed {
     pub(in crate::control::agent) fn forget_if_shown(self, id: DisplayId) {
         if shown_aims(id, self.at)
             .iter()
+            .flatten()
             .any(|shown| shown.window == self.window)
         {
             forget_shown(id);
@@ -344,14 +337,21 @@ pub(in crate::control::agent) async fn popup_at(
         && let Some(popup) = core.read_with(cx, |c, _| c.displays.get(id)?.reported_popup)
     {
         let scale = super::super::screenshot::display_scale(core, id, cx);
-        aims = reported_aims(popup, pixel, &aims, cg::display_bounds(id), scale)
+        let area = cg::display_bounds(id);
+        if aims.is_empty() {
+            aims.push(None);
+        }
+        aims = aims
+            .into_iter()
+            .map(|aim| popup.real_click_aim(pixel, aim, area, scale))
+            .collect::<Result<_, _>>()
             .map_err(|_| {
                 ControlError::failed(format!(
                     "the screenshot and the previous click reported different pop-ups at this point on display {id}, so nothing was sent. Take a fresh screenshot and check the target before clicking again."
                 ))
             })?;
     }
-    if aims.is_empty() {
+    if aims.iter().all(Option::is_none) {
         return Ok(None);
     }
     let now = off(cx, crate::mac::input::reachable_listed)
@@ -360,33 +360,15 @@ pub(in crate::control::agent) async fn popup_at(
     check_aims(id, p, &aims, at, &now)
 }
 
-/// The pop-ups the agent's screenshots showed at `at`: one at most from each.
-fn shown_aims(id: DisplayId, at: (f64, f64)) -> Vec<Aim> {
-    SHOWN.with(|m| {
-        let shown = m.borrow();
-        let shots = shown.get(&id).into_iter().flatten();
-        shots
-            .filter_map(|(_, windows)| agent_screen_model::open_menu::aimed_popup(windows, at))
+/// What each screenshot the agent has showed at `at`.
+fn shown_aims(id: DisplayId, at: (f64, f64)) -> Vec<Option<Aim>> {
+    SHOTS.with(|m| {
+        let shots = m.borrow();
+        let list = shots.get(&id).into_iter().flat_map(|shots| &shots.list);
+        list.filter(|shot| shot.seen)
+            .map(|shot| agent_screen_model::open_menu::aimed_popup(&shot.windows, at))
             .collect()
     })
-}
-
-/// `shown` with the pop-up a real click at `pixel` reported.
-fn reported_aims(
-    popup: ReportedPopup,
-    pixel: (f64, f64),
-    shown: &[Aim],
-    area: Rect,
-    scale: f64,
-) -> Result<Vec<Aim>, ConflictingPopups> {
-    if shown.is_empty() {
-        let aim = popup.real_click_aim(pixel, None, area, scale)?;
-        return Ok(aim.into_iter().collect());
-    }
-    for aim in shown {
-        popup.real_click_aim(pixel, Some(*aim), area, scale)?;
-    }
-    Ok(shown.to_vec())
 }
 
 /// Every pop-up the click can be aimed at must still be there. Two at one
@@ -394,12 +376,12 @@ fn reported_aims(
 fn check_aims(
     id: DisplayId,
     p: &Args<'_>,
-    aims: &[Aim],
+    aims: &[Option<Aim>],
     at: (f64, f64),
     now: &[Listed],
 ) -> Result<Option<Aimed>, ControlError> {
     let mut target = None;
-    for aim in aims {
+    for aim in aims.iter().flatten() {
         target = Some(check_aim(id, p, *aim, at, now)?);
     }
     Ok(target)
@@ -427,7 +409,11 @@ fn check_aim(
 /// Forget the screenshot after a shown pop-up closes. A reported frame still guards
 /// real clicks until the next successful input or `confirm_shots`.
 pub(in crate::control::agent) fn forget_shown(id: DisplayId) {
-    SHOWN.with(|m| m.borrow_mut().remove(&id));
+    SHOTS.with(|m| {
+        if let Some(shots) = m.borrow_mut().get_mut(&id) {
+            shots.list.retain(|shot| !shot.seen);
+        }
+    });
 }
 
 /// What the last background click on display `id` showed about its app's
@@ -466,20 +452,22 @@ pub(in crate::control::agent) fn remember_shot(
 ) -> Option<u64> {
     let (start, (menus, windows)) = start.zip(listed)?;
     let serial = next_serial();
-    let shot = Shot {
-        serial,
-        start,
-        menus,
-        windows,
-    };
     SHOTS.with(|m| {
         let mut shots = m.borrow_mut();
         let shots = shots.entry(id).or_default();
-        shots.waiting.push_back(shot);
-        if shots.waiting.len() > SHOTS_MAX
-            && let Some(oldest) = shots.waiting.pop_front()
+        shots.list.push(Shot {
+            serial,
+            start,
+            menus,
+            windows,
+            seen: false,
+        });
+        let mut unseen = shots.list.iter().filter(|shot| !shot.seen);
+        if let Some(oldest) = unseen.next().map(|shot| shot.serial)
+            && unseen.count() == UNSEEN_MAX
         {
-            shots.dropped = oldest.serial;
+            shots.dropped = oldest;
+            shots.list.retain(|shot| shot.serial != oldest);
         }
     });
     Some(serial)
@@ -495,27 +483,17 @@ fn next_serial() -> u64 {
     NEXT.fetch_add(1, Ordering::Relaxed)
 }
 
-impl Shots {
-    /// The pictures named by `serials`, oldest first.
-    fn take(&mut self, serials: &[u64]) -> VecDeque<Shot> {
-        let (named, waiting) = std::mem::take(&mut self.waiting)
-            .into_iter()
-            .partition(|shot| serials.contains(&shot.serial));
-        self.waiting = waiting;
-        named
-    }
-}
-
 /// Picture `serial` went to a client that does not say which pictures it has:
 /// it counts as seen, and a reported pop-up keeps its guard.
 pub(in crate::control::agent) fn shot_sent(id: DisplayId, serial: u64) {
     SHOTS.with(|m| {
-        let mut shots = m.borrow_mut();
-        let shots = shots.entry(id).or_default();
-        for shot in shots.take(&[serial]) {
+        if let Some(shots) = m.borrow_mut().get_mut(&id) {
             shots.newest = serial;
-            remember_menus(id, &shot.menus);
-            aim_at(id, vec![(serial, shot.windows)]);
+            shots.list.retain(|shot| !shot.seen);
+            for shot in shots.list.iter_mut().filter(|shot| shot.serial == serial) {
+                shot.seen = true;
+                remember_menus(id, &shot.menus);
+            }
         }
     });
 }
@@ -523,10 +501,6 @@ pub(in crate::control::agent) fn shot_sent(id: DisplayId, serial: u64) {
 fn remember_menus(id: DisplayId, menus: &[Menu]) {
     let open = agent_screen_model::open_menu::open(menus);
     MENUS.with(|m| m.borrow_mut().insert(id, open));
-}
-
-fn aim_at(id: DisplayId, shown: Shown) {
-    SHOWN.with(|m| m.borrow_mut().insert(id, shown));
 }
 
 /// The caller of `method` has pictures `serials` of display `id`. Refused when
@@ -555,22 +529,23 @@ pub(in crate::control::agent) fn saw_shots(
 /// False when one of them was dropped unnamed, so what the click is aimed at
 /// is not known.
 fn confirm_shots<H>(displays: &mut Displays<H>, id: DisplayId, serials: &[u64]) -> bool {
-    let mut shown = SHOWN.with(|m| m.borrow().get(&id).cloned().unwrap_or_default());
+    let lifetime = displays.live_generation(id);
     SHOTS.with(|m| {
         let mut shots = m.borrow_mut();
-        let shots = shots.entry(id).or_default();
-        let known = serials
-            .iter()
-            .all(|serial| *serial > shots.dropped || shown.iter().any(|(seen, _)| seen == serial));
-        let mut named = shots.take(serials);
-        named.retain(|shot| displays.is_same_live_display(id, shot.start.lifetime));
-        let Some(display) = displays.get_mut(id).filter(|_| !named.is_empty()) else {
-            return known;
+        let Some((shots, display)) = shots.get_mut(&id).zip(displays.get_mut(id)) else {
+            return true;
         };
-        let oldest = serials.iter().min().copied().unwrap_or_default();
-        shown.retain(|(seen, _)| *seen >= oldest);
-        let mut retires = false;
-        for shot in named {
+        let known = serials.iter().all(|serial| {
+            *serial > shots.dropped || shots.list.iter().any(|shot| shot.serial == *serial)
+        });
+        let (mut arrived, mut retires) = (false, false);
+        for shot in &mut shots.list {
+            if shot.seen || !serials.contains(&shot.serial) || Some(shot.start.lifetime) != lifetime
+            {
+                continue;
+            }
+            shot.seen = true;
+            arrived = true;
             if shot.serial > shots.newest {
                 shots.newest = shot.serial;
                 if shot.start.inputs == display.inputs {
@@ -578,18 +553,20 @@ fn confirm_shots<H>(displays: &mut Displays<H>, id: DisplayId, serials: &[u64]) 
                     retires |= shot.start.retires;
                 }
             }
-            shown.push((shot.serial, shot.windows));
+        }
+        if arrived && let Some(oldest) = serials.iter().min() {
+            shots
+                .list
+                .retain(|shot| !shot.seen || shot.serial >= *oldest);
         }
         if retires
-            && display.reported_popup.is_some_and(|popup| {
-                !shown.iter().any(|(_, windows)| {
-                    agent_screen_model::popup_hold::visible(windows, popup.window)
-                })
+            && let Some(popup) = display.reported_popup
+            && !shots.list.iter().any(|shot| {
+                shot.seen && agent_screen_model::popup_hold::visible(&shot.windows, popup.window)
             })
         {
             display.reported_popup = None;
         }
-        aim_at(id, shown);
         known
     })
 }
@@ -620,7 +597,7 @@ pub(in crate::control::agent) fn record_input_popup<H>(
     if displays.is_same_live_display(id, generation)
         && let Some(display) = displays.get_mut(id)
     {
-        SHOWN.with(|m| m.borrow_mut().remove(&id));
+        forget_shown(id);
         display.inputs += 1;
         display.reported_popup = reply.get("popup").and_then(reported_popup);
     }
@@ -751,12 +728,19 @@ fn refusing_a_reported_panel_keeps_the_screenshot_guard_for_another_panel() {
         bounds: Rect::new(400.0, 100.0, 200.0, 100.0),
         ..main
     };
-    aim_at(id, vec![(1, vec![other, main])]);
+    let start = ShotStart {
+        lifetime: 1,
+        inputs: 0,
+        retires: true,
+    };
+    let shot = remember_shot(id, Some(start), Some((vec![], vec![other, main])));
+    shot_sent(id, shot.unwrap());
     let click = |at: (f64, f64), button: &str, now: &[Listed]| {
         let params = json!({"x": at.0, "y": at.1, "button": button, "realInput": true});
         let p = Args::new(params.as_object().unwrap());
-        let aims = reported_aims(reported, at, &shown_aims(id, at), main.bounds, 1.0).unwrap();
-        check_aims(id, &p, &aims, at, now)
+        let shown = shown_aims(id, at).into_iter().next().flatten();
+        let aim = reported.real_click_aim(at, shown, main.bounds, 1.0);
+        check_aims(id, &p, &[aim.unwrap()], at, now)
     };
     assert!(click((150.0, 150.0), "right", &[other, main]).is_err());
     assert!(click((450.0, 150.0), "left", &[main]).is_err());

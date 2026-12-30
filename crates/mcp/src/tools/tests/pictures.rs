@@ -106,15 +106,12 @@ impl McpClient {
         self.send(cancelled(id)).await;
     }
 
-    /// The next answer, which has no note for the host in it.
     async fn next(&mut self) -> Value {
         let mut line = Vec::new();
         while line.last() != Some(&b'\n') {
             line.push(self.from_host.read_u8().await.unwrap());
         }
-        let answer: Value = serde_json::from_slice(&line).unwrap();
-        assert!(answer["result"].get("_meta").is_none(), "{answer}");
-        answer
+        serde_json::from_slice(&line).unwrap()
     }
 
     async fn answer(&mut self, id: u64) {

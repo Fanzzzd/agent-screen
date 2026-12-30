@@ -78,20 +78,24 @@ impl Stage {
 
     fn shown(&self) -> Vec<u32> {
         let aims = shown_aims(self.id, BUTTON);
-        aims.into_iter().map(|aim| aim.window).collect()
+        aims.into_iter().flatten().map(|aim| aim.window).collect()
     }
 
     /// Whether a real click on the button goes out over the windows `now`.
     fn clicks(&self, now: &[Listed]) -> bool {
         let reported = self.displays.get(self.id).unwrap().reported_popup;
-        let shown = shown_aims(self.id, BUTTON);
-        let aims = match reported {
-            Some(popup) => reported_aims(popup, BUTTON, &shown, MAIN.bounds, 1.0),
-            None => Ok(shown),
-        };
-        aims.is_ok_and(|aims| {
-            aims.iter()
-                .all(|aim| agent_screen_model::open_menu::aim_holds(aim, BUTTON, now))
+        let mut aims = shown_aims(self.id, BUTTON);
+        if aims.is_empty() {
+            aims.push(None);
+        }
+        aims.into_iter().all(|shown| {
+            let aim = match reported {
+                Some(popup) => popup.real_click_aim(BUTTON, shown, MAIN.bounds, 1.0),
+                None => Ok(shown),
+            };
+            aim.is_ok_and(|aim| {
+                aim.is_none_or(|aim| agent_screen_model::open_menu::aim_holds(&aim, BUTTON, now))
+            })
         })
     }
 }
@@ -256,7 +260,7 @@ fn a_picture_dropped_before_it_was_named_leaves_the_aim_unknown() {
     let mut stage = unreported(55);
     let first = stage.capture(stage.start(true), &OPEN);
     let kept = stage.capture(stage.start(true), &OPEN);
-    for _ in 1..SHOTS_MAX {
+    for _ in 1..UNSEEN_MAX {
         stage.capture(stage.start(true), &CLOSED);
     }
     assert!(!stage.saw(&[first]));
@@ -270,7 +274,7 @@ fn a_picture_dropped_before_it_was_named_leaves_the_aim_unknown() {
 fn cancelled_pictures_never_make_a_seen_one_unknown() {
     let mut stage = unreported(56);
     let seen = stage.capture(stage.start(true), &OPEN);
-    for _ in 0..3 * SHOTS_MAX {
+    for _ in 0..3 * UNSEEN_MAX {
         // Each call names what its caller has.
         assert!(stage.saw(&[seen]));
         stage.capture(stage.start(true), &CLOSED);

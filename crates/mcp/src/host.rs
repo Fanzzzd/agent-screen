@@ -213,7 +213,7 @@ impl ServerHandler for Host {
         let run = control::SESSION_KEY.scope(session.key.clone(), run);
         let ((outcome, turns), picture) = self
             .control
-            .noting_picture(&session.key, run)
+            .noting_picture(context.id.clone(), &session.key, run)
             .instrument(span.clone())
             .await;
         let outcome = tools::with_turns(outcome, &turns).map_err(|error| {
@@ -246,7 +246,12 @@ impl ServerHandler for Host {
         };
         let mut result = from_json::<CallToolResult>(result);
         result.result_type = Some(ResultType::COMPLETE);
-        transport::attach(&mut result, picture);
+        if let Some(picture) = picture
+            && !context.ct.is_cancelled()
+            && result.content.iter().any(|part| part.as_image().is_some())
+        {
+            self.control.pictures().lock().answered(picture);
+        }
         Ok(result.into())
     }
 }
