@@ -35,10 +35,12 @@ pub(crate) use menu_path::{
     MenuLookupError, MenuPlace, menu_bar, menu_child, menu_frame, menu_item_enabled,
     menu_item_shown_at, menu_place, open_menus, submenu,
 };
+#[cfg(test)]
+pub(crate) use menus::press_walk;
 pub(crate) use menus::{Cancel, cancel_menu_until};
 pub(crate) use menus::{
-    NewWindow, cancel_menu_at, dock_app_at, menu_items, press_menu_item_at, press_new_window_with,
-    press_reopen_item,
+    MenuPress, NewWindow, cancel_menu_at, dock_app_at, menu_items, press_menu_item_at,
+    press_new_window_with, press_reopen_item,
 };
 pub(crate) use named::{Named, Unfit};
 #[cfg(test)]

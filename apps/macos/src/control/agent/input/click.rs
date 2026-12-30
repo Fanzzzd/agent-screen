@@ -23,10 +23,13 @@ use crate::core::Core;
 use crate::mac::input::{Admit, AgentClickRoute, Button};
 use crate::mac::{ax, cg};
 use crate::numbers::Sent;
+use agent_screen_model::open_menu::Framed;
 use agent_screen_model::real_click;
 use agent_screen_model::shared_app::{ClickEnd, Front, bound_click_reaches};
 use gpui::{AsyncApp, Entity};
 use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(in crate::control::agent) async fn click_action(
     core: &Entity<Core>,
@@ -159,6 +162,16 @@ pub(in crate::control::agent) async fn click_action(
 
 const UNQUEUED_CLICK_WINDOW_MOVED: &str = "the element's window is no longer at its center, as when it moved or another window covers it, so the queued click was not sent. Take a screenshot and get_window_state before you act again";
 
+/// Holds back an accessibility press at `at` once `popup` is no longer
+/// there, and says so in `gone`.
+fn admit_aim(popup: Framed, at: (f64, f64), gone: Arc<AtomicBool>) -> Admit {
+    Box::new(move || {
+        let there = crate::mac::input::aimed_press_reaches(Some(popup), at);
+        gone.store(!there, Ordering::Relaxed);
+        there
+    })
+}
+
 struct ClickCall<'a> {
     core: &'a Entity<Core>,
     connection: u64,
@@ -261,9 +274,13 @@ impl ClickCall<'_> {
         cx: &mut AsyncApp,
     ) -> Result<Option<Reply>, ControlError> {
         let (core, id, point, count) = (self.core, self.id, self.point, self.count);
-        // Finding who has focus and giving it can wait on another app, and
-        // the press then takes the element at the point.
+        // Finding who has focus and giving it can wait on another app, and so
+        // can accessibility as it looks up the element at the point.
         let p = self.p;
+        let gone = Arc::new(AtomicBool::new(false));
+        let admit = self
+            .admit()
+            .or_else(|| Some(admit_aim(aim?.popup, point, gone.clone())));
         let plain = self.modifiers == crate::keychord::Modifiers::default();
         let left = self.button == Button::Left;
         let forwarder = self.forwarder()?;
@@ -293,11 +310,14 @@ impl ClickCall<'_> {
                     count,
                     !plain,
                     forwarder,
-                    self.admit(),
+                    admit,
                     cx,
                 )
                 .await;
                 self.admitted()?;
+                if gone.load(Ordering::Relaxed) {
+                    return Err(popup_closed(id, p));
+                }
                 self.landed_in(target, &clicked, cx);
                 Ok(Some(clicked.and_then(reply)))
             }
@@ -317,11 +337,14 @@ impl ClickCall<'_> {
                     count,
                     !plain,
                     forwarder,
-                    self.admit(),
+                    admit,
                     cx,
                 )
                 .await;
                 self.admitted()?;
+                if gone.load(Ordering::Relaxed) {
+                    return Err(popup_closed(id, p));
+                }
                 self.landed_in(target, &clicked, cx);
                 Ok(Some(clicked.and_then(reply)))
             }

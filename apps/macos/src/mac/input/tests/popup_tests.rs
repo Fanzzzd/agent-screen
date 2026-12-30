@@ -167,6 +167,80 @@ fn a_press_goes_out_only_onto_the_pop_up_where_the_agent_saw_it() {
     assert_eq!(press(view, &[hosted, main]), (true, false));
 }
 
+/// Accessibility can take a while to name a menu's item. The menu changes
+/// then, and the item is the one now at the point.
+#[test]
+fn a_menu_that_changes_as_its_item_is_looked_up_is_not_pressed() {
+    use super::super::worker::Worker;
+    use crate::mac::ax::MenuPress::{self, Held, NoItem, Pressed};
+    use std::cell::Cell;
+
+    let at = (1100.0, 100.0);
+    let seen = Rect::new(1040.0, 40.0, 180.0, 90.0);
+    let menu = hit(win(7, 2), win(7, 2), seen, 101);
+    let moved = Hit {
+        bounds: seen.offset(0.0, -15.0),
+        ..menu
+    };
+    let under = hit(
+        win(7, 1),
+        win(7, 1),
+        Rect::new(1000.0, 0.0, 800.0, 600.0),
+        0,
+    );
+    // An item's label, then the item. As the app names the item, the menu
+    // becomes `then`, or the user takes over (`stops`). Gives what came of it, with the processes asked, the
+    // items pressed, and whether the pop-up was found gone.
+    let walk =
+        |aim, then: Hit, item: &str, stops: bool, takes: bool| -> (MenuPress, [u32; 2], bool) {
+            let (now, asked, pressed) = (Cell::new(menu), Cell::new(0), Cell::new(0));
+            let found = Cell::new(false);
+            let mut worker = Worker::new();
+            worker.aim = aim;
+            let done = crate::mac::ax::press_walk(
+                [0, 0].into_iter().map(|label| {
+                    asked.set(asked.get() + 1);
+                    Some(label)
+                }),
+                |&depth| {
+                    if depth == 0 {
+                        return Some("AXStaticText".into());
+                    }
+                    now.set(then);
+                    found.set(true);
+                    Some(item.into())
+                },
+                |&depth| Some(depth + 1),
+                || !(stops && found.get()),
+                || worker.still_aimed(at, topmost_hit_in(&[now.get()], at)),
+                |_| {
+                    pressed.set(pressed.get() + 1);
+                    takes
+                },
+            );
+            (done, [asked.get(), pressed.get()], worker.closed)
+        };
+    let aim = Some((2, seen));
+    let item = "AXMenuItem";
+    assert_eq!(walk(aim, menu, item, false, true), (Pressed, [1, 1], false));
+    for then in [moved, under] {
+        assert_eq!(walk(aim, then, item, false, true), (Held, [1, 0], true));
+        // Aimed at no pop-up, as before.
+        assert_eq!(
+            walk(None, then, item, false, true),
+            (Pressed, [1, 1], false)
+        );
+    }
+    // The user took over.
+    assert_eq!(walk(aim, menu, item, true, true), (NoItem, [1, 0], false));
+    // No item, or none that takes the press: the posted click may go on.
+    assert_eq!(
+        walk(aim, menu, "AXMenu", false, true),
+        (NoItem, [2, 0], false)
+    );
+    assert_eq!(walk(aim, menu, item, false, false), (NoItem, [2, 2], false));
+}
+
 #[test]
 fn drag_and_real_click_accept_session_popup_menus_and_sheets_only_on_the_display() {
     let area = Rect::new(4288.0, -800.0, 1280.0, 800.0);

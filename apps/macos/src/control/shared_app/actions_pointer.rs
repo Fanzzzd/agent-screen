@@ -138,7 +138,8 @@ async fn press_at(
     if forwarder.agent_stopped() {
         return Err(click.stopped_before());
     }
-    let (label, element) = match click.pick(point, check.is_some(), cx).await? {
+    let (picked, admit) = click.pick(point, check.is_some(), admit, cx).await?;
+    let (label, element) = match picked {
         Picked1::Answer(answer) => return Ok(answer),
         Picked1::Press(label, element) => (label, element),
     };
@@ -196,12 +197,12 @@ impl PointerClick<'_> {
         &self,
         point: (f64, f64),
         focus_known: bool,
+        admit: Option<Admit>,
         cx: &mut AsyncApp,
-    ) -> Result<Picked1, ControlError> {
+    ) -> Result<(Picked1, Option<Admit>), ControlError> {
         let (id, target, why) = (self.id, self.target, self.why);
-        let hit = off(cx, move || {
-            let hit = beside::hit(target, point);
-            match hit {
+        let (hit, admitted, admit) = off(cx, move || {
+            let hit = match beside::hit(target, point) {
                 Hit::Text(e) => Ok((Use::Text, beside::label(&e), ax::Sendable(e))),
                 Hit::Press(e) => Ok((Use::Press, beside::label(&e), ax::Sendable(e))),
                 Hit::Menu(e) => Ok((
@@ -211,10 +212,19 @@ impl PointerClick<'_> {
                 )),
                 Hit::Nothing(role, actions) => Err(Some((role, actions))),
                 Hit::Unknown => Err(None),
-            }
+            };
+            // The lookup can wait on the app: what it found counts only if
+            // the click may still go in.
+            let admitted = admit.as_ref().is_none_or(|admit| admit());
+            (hit, admitted, admit)
         })
         .await;
         self.ensure_live(cx)?;
+        if !admitted {
+            return Err(ControlError::failed(format!(
+                "{why}, so no click was posted, and what is under the point changed as accessibility looked it up: nothing was sent. Take a screenshot and try again"
+            )));
+        }
         let (kind, label, element) = match hit {
             Ok(found) => found,
             Err(role) => {
@@ -248,17 +258,18 @@ impl PointerClick<'_> {
                 } else {
                     "type and keys stay refused until Accessibility says which window has focus: retry after a moment, or use act_on_element set_value on the field."
                 };
-                Ok(Picked1::Answer(json!({
+                let answer = Picked1::Answer(json!({
                     "windowId": target.window_id,
                     "route": "accessibility",
                     "note": format!("{why}, so no click was posted. The text field \"{label}\" under the point is picked: {next}"),
-                })))
+                }));
+                Ok((answer, admit))
             }
             Use::Menu(refusal) => Err(blocked(
                 target,
                 format!("{why}, so no click was posted. {refusal}"),
             )),
-            Use::Press => Ok(Picked1::Press(label, element)),
+            Use::Press => Ok((Picked1::Press(label, element), admit)),
         }
     }
 

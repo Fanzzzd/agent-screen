@@ -176,7 +176,7 @@ pub(crate) fn drag_slider(
         return Ok(false);
     };
     if !allowed() {
-        return Err("The slider action stopped before setting its value; its window is no longer available for agent input.".into());
+        return Err("The slider action stopped before setting its value; its window moved or is no longer available for agent input.".into());
     }
     let confirmed = || {
         number("AXValue").is_some_and(|read| substitute::confirmed(slider, current, value, read))
@@ -199,7 +199,7 @@ pub(crate) fn drag_slider(
             break;
         }
         if !allowed() {
-            return Err("The slider stopped moving partway; its window is no longer available for agent input. Inspect its current value before retrying.".into());
+            return Err("The slider stopped moving partway; its window moved or is no longer available for agent input. Inspect its current value before retrying.".into());
         }
         if !perform(&element, action) {
             break;

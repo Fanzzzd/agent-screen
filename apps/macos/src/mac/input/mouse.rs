@@ -5,6 +5,7 @@ use super::routing::{Hit, hits, menu_pids_for, topmost_hit_in};
 use super::stamping::{deliver_if, post_now, post_now_if, scroll_event, stamp_routing};
 use super::worker::{PostedDown, Press, Worker};
 use super::{Button, SSEventSetWindowLocation, activations, is_front};
+use crate::mac::ax::{MenuPress, press_menu_item_at};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::{What, release_button};
@@ -123,15 +124,18 @@ impl Worker {
             .map(cg::display_bounds)
             .find(|b| b.contains(at))
             .or_else(|| display_of(target.window_id));
-        if hit.layer == popup_menu
-            && matches!(button, Button::Left)
-            && crate::mac::ax::press_menu_item_at(&menu_pids_for(&hit, &windows), at, || {
-                source.allowed()
-            })
-        {
-            // No posted: the release that follows has nothing to send.
-            tracing::debug!("input: pressed the menu item at {at:?}");
-            return Some(target);
+        if hit.layer == popup_menu && matches!(button, Button::Left) {
+            let pids = menu_pids_for(&hit, &windows);
+            let allowed = || source.allowed();
+            match press_menu_item_at(&pids, at, allowed, || self.still_there(at)) {
+                // No posted: the release that follows has nothing to send.
+                MenuPress::Pressed => {
+                    tracing::debug!("input: pressed the menu item at {at:?}");
+                    return Some(target);
+                }
+                MenuPress::Held => return None,
+                MenuPress::NoItem => {}
+            }
         }
         if hit.layer != popup_menu
             && matches!(button, Button::Left)
@@ -201,7 +205,9 @@ impl Worker {
         if let Some(moved) = moved {
             post_now(&moved, target.pid, false);
         }
-        if !post_now_if(&down, target.pid, false, || source.allowed()) {
+        // Noting the press can wait on WindowServer.
+        let goes = || self.still_there(at) && source.allowed();
+        if !post_now_if(&down, target.pid, false, goes) {
             return false;
         }
         self.posted = Some(PostedDown {
@@ -233,6 +239,11 @@ impl Worker {
         false
     }
 
+    /// `still_aimed` by the windows there now.
+    fn still_there(&mut self, at: (f64, f64)) -> bool {
+        self.aim.is_none() || self.still_aimed(at, topmost_hit_in(&hits(), at))
+    }
+
     /// Whether an element's click (`Forwarder::click_in`) may still press
     /// `hit` at `at`, after a wait: hit-tested again, the point shows the
     /// same window, one of the element's own (`press_still_bound`), and
@@ -241,7 +252,7 @@ impl Worker {
     fn still_goes(&mut self, at: (f64, f64), hit: Hit) -> bool {
         // A press aimed at a pop-up: the pop-up may have closed during the
         // wait, as when the grant that held its app in front ended.
-        if self.aim.is_some() && !self.still_aimed(at, topmost_hit_in(&hits(), at)) {
+        if !self.still_there(at) {
             return false;
         }
         if let Some(own) = &self.expect {

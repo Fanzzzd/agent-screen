@@ -243,6 +243,7 @@ impl DragCall<'_> {
                 ax::drag_slider(target, from, to, || {
                     !guard.agent_stopped()
                         && windows::on_display(id).iter().any(|w| w.target == target)
+                        && crate::mac::input::aimed_press_reaches(aim.map(|aim| aim.popup), from)
                 })
             })
             .await;
