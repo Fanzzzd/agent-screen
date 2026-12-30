@@ -3,6 +3,8 @@
 //! `AgentScreen mcp --v1` runs one over stdio, as MCP processes before the
 //! pipe did.
 
+mod transport;
+
 use crate::control::{self, AbortOnDrop, AppLink, Control};
 use crate::ledger::Ledger;
 use crate::pipe::Hello;
@@ -14,6 +16,7 @@ use rmcp::model::{
     ListToolsResult, PaginatedRequestParams, ProtocolVersion, ResultType, ServerCapabilities,
 };
 use rmcp::service::{NotificationContext, RequestContext};
+use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 use std::future::Future;
@@ -207,8 +210,10 @@ impl ServerHandler for Host {
             }
             (outcome, control::TURNS.with(std::cell::RefCell::take))
         });
-        let (outcome, turns) = control::SESSION_KEY
-            .scope(session.key.clone(), run)
+        let run = control::SESSION_KEY.scope(session.key.clone(), run);
+        let ((outcome, turns), picture) = self
+            .control
+            .noting_picture(&session.key, run)
             .instrument(span.clone())
             .await;
         let outcome = tools::with_turns(outcome, &turns).map_err(|error| {
@@ -241,6 +246,7 @@ impl ServerHandler for Host {
         };
         let mut result = from_json::<CallToolResult>(result);
         result.result_type = Some(ResultType::COMPLETE);
+        transport::attach(&mut result, picture);
         Ok(result.into())
     }
 }
@@ -350,7 +356,11 @@ where
         announced: AtomicBool::new(false),
         announce_task: parking_lot::Mutex::default(),
     };
-    let service = host.serve((reader, writer)).await?;
+    let transport = transport::NotingPictures {
+        inner: AsyncRwTransport::new(reader, writer),
+        pictures: host.control.pictures(),
+    };
+    let service = host.serve(transport).await?;
     service.waiting().await?;
     Ok(())
 }

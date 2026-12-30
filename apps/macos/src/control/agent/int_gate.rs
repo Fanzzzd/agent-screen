@@ -32,7 +32,6 @@ const INT_KEYS: &[&str] = &[
     "repeat",
     "requestId",
     "root",
-    "sawShot",
     "screenId",
     "shift",
     "signalId",

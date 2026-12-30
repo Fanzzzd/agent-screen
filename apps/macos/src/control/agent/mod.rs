@@ -22,8 +22,8 @@ use self::dispatch::handle_one;
 use self::displays::lifetime::ended_error;
 use self::input::forget_grab;
 use self::input::popups::{
-    TYPED_UNDER_HOLD, confirm_shot, finish_menu_close, open_menus, popup_still_open,
-    record_input_popup, shot_sent, update_menus,
+    TYPED_UNDER_HOLD, finish_menu_close, open_menus, popup_still_open, record_input_popup,
+    saw_shots, shot_sent, update_menus,
 };
 use self::user_display::is_user_display;
 use self::windows::opened::forget_action;
@@ -182,9 +182,9 @@ pub(crate) async fn handle(
     let input_generation = shown
         .filter(|_| !user_disp && effects.is_some_and(ControlMethod::clears_shown_popups_on_ok))
         .and_then(|id| input::live_generation(&core, id, cx));
-    let saw = wire::saw_shot_arg(&Args::new(&p));
-    if !user_disp && let Some((id, serial)) = shown.zip(saw) {
-        core.update(cx, |c, _| confirm_shot(&mut c.displays, id, serial));
+    let saw = wire::take_saw_shots(&mut p);
+    if !user_disp && let Some((id, saw)) = shown.zip(saw.as_deref()) {
+        saw_shots(&core, id, effects, saw, cx)?;
     }
     if let Some(id) = shown {
         before_input(&core, id, effects, user_disp, &mut p, cx).await?;

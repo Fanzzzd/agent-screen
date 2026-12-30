@@ -19,6 +19,7 @@ fn session() -> Session {
 }
 
 pub(super) struct GatedApp {
+    pub(super) link: AppLink,
     pub(super) control: Control,
     pub(super) requests: Arc<Mutex<Vec<(String, Value)>>>,
     pub(super) arrived_rx: mpsc::UnboundedReceiver<String>,
@@ -89,7 +90,8 @@ pub(super) fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedAp
         )
     }));
     GatedApp {
-        control: Control::new(link, Arc::default()),
+        control: Control::new(link.clone(), Arc::default()),
+        link,
         requests,
         arrived_rx,
         release,

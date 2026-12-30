@@ -109,10 +109,12 @@ pub(in crate::control) fn session_key_arg(p: &Args<'_>) -> Option<String> {
     p.string("sessionKey").filter(|k| !k.is_empty())
 }
 
-/// The `shotId` of the last picture of the display the caller received, 0
-/// for none yet. Only a client that confirms its pictures sends it.
-pub(in crate::control) fn saw_shot_arg(p: &Args<'_>) -> Option<u64> {
-    u64::try_from(p.int("sawShot")?).ok()
+/// Take out the `shotId`s of the pictures of the display the caller has. Only
+/// a client that names its pictures sends them. They are not part of the call:
+/// a repeat of a queued one can name others.
+pub(in crate::control) fn take_saw_shots(p: &mut Params) -> Option<Vec<u64>> {
+    let saw = p.remove("sawShots")?;
+    Some(saw.as_array()?.iter().filter_map(Value::as_u64).collect())
 }
 
 pub(in crate::control) fn window_id_arg(p: &Args<'_>) -> Option<i64> {

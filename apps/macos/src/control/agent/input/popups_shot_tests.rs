@@ -69,19 +69,29 @@ impl Stage {
     /// A picture the agent asked for and got, as its next call says.
     fn look(&mut self, windows: &[Listed]) {
         let serial = self.capture(self.start(true), windows);
-        confirm_shot(&mut self.displays, self.id, serial);
+        assert!(self.saw(&[serial]));
+    }
+
+    fn saw(&mut self, serials: &[u64]) -> bool {
+        confirm_shots(&mut self.displays, self.id, serials)
+    }
+
+    fn shown(&self) -> Vec<u32> {
+        let aims = shown_aims(self.id, BUTTON);
+        aims.into_iter().map(|aim| aim.window).collect()
     }
 
     /// Whether a real click on the button goes out over the windows `now`.
     fn clicks(&self, now: &[Listed]) -> bool {
         let reported = self.displays.get(self.id).unwrap().reported_popup;
-        let shown = shown_aim(self.id, BUTTON);
-        let aim = match reported {
-            Some(popup) => popup.real_click_aim(BUTTON, shown, MAIN.bounds, 1.0),
+        let shown = shown_aims(self.id, BUTTON);
+        let aims = match reported {
+            Some(popup) => reported_aims(popup, BUTTON, &shown, MAIN.bounds, 1.0),
             None => Ok(shown),
         };
-        aim.is_ok_and(|aim| {
-            aim.is_none_or(|aim| agent_screen_model::open_menu::aim_holds(&aim, BUTTON, now))
+        aims.is_ok_and(|aims| {
+            aims.iter()
+                .all(|aim| agent_screen_model::open_menu::aim_holds(aim, BUTTON, now))
         })
     }
 }
@@ -104,11 +114,11 @@ fn a_picture_that_did_not_arrive_changes_no_guard() {
     // Cancelled after the app got the request: the capture still ends.
     let lost = stage.capture(stage.start(true), &CLOSED);
     // The next call names the picture the agent has, or none.
-    for saw in [0, lost - 1] {
-        confirm_shot(&mut stage.displays, 46, saw);
+    for saw in [&[][..], &[lost - 1]] {
+        assert!(stage.saw(saw));
         assert!(!stage.clicks(&CLOSED));
         assert_eq!(open_menus(46), vec![MENU.window]);
-        assert_eq!(shown_aim(46, BUTTON).unwrap().window, MENU.window);
+        assert_eq!(stage.shown(), [MENU.window]);
     }
     stage.look(&CLOSED);
     assert!(stage.clicks(&CLOSED));
@@ -132,7 +142,7 @@ fn a_client_that_does_not_confirm_keeps_the_reported_guard() {
     let stage = Stage::new(48);
     let serial = stage.capture(stage.start(true), &CLOSED);
     shot_sent(48, serial);
-    assert_eq!(shown_aim(48, BUTTON).unwrap().window, SETTINGS.window);
+    assert_eq!(stage.shown(), [SETTINGS.window]);
     assert!(open_menus(48).is_empty());
     assert!(!stage.clicks(&CLOSED));
 }
@@ -141,7 +151,7 @@ fn a_client_that_does_not_confirm_keeps_the_reported_guard() {
 fn the_picture_of_an_action_or_a_zoom_keeps_the_reported_guard() {
     let mut stage = Stage::new(49);
     let serial = stage.capture(stage.start(false), &CLOSED);
-    confirm_shot(&mut stage.displays, 49, serial);
+    stage.saw(&[serial]);
     assert!(!stage.clicks(&CLOSED));
 }
 
@@ -170,7 +180,7 @@ fn a_picture_begun_before_a_newer_click_keeps_what_that_click_opened() {
     // The app shows the same window at the same place again.
     stage.open_menu();
     let serial = stage.capture(early, &CLOSED);
-    confirm_shot(&mut stage.displays, 51, serial);
+    stage.saw(&[serial]);
     assert!(!stage.clicks(&CLOSED));
     assert_eq!(open_menus(51), vec![MENU.window]);
 }
@@ -184,6 +194,87 @@ fn a_picture_of_an_ended_display_says_nothing_about_the_next_one() {
         .displays
         .add(52, String::new(), (1152.0, 800.0), None, ());
     stage.open_menu();
-    confirm_shot(&mut stage.displays, 52, serial);
+    stage.saw(&[serial]);
+    assert!(!stage.clicks(&CLOSED));
+}
+
+/// Without a report, only the picture guards the menu's place.
+fn unreported(id: DisplayId) -> Stage {
+    let mut stage = Stage::new(id);
+    stage.displays.get_mut(id).unwrap().reported_popup = None;
+    stage
+}
+
+#[test]
+fn a_lost_picture_leaves_the_guard_of_the_one_beside_it() {
+    let mut stage = unreported(53);
+    let first = stage.capture(stage.start(true), &OPEN);
+    stage.capture(stage.start(true), &OPEN);
+    stage.saw(&[first]);
+    assert_eq!(stage.shown(), [MENU.window]);
+    assert!(stage.clicks(&OPEN));
+    assert!(!stage.clicks(&CLOSED));
+    stage.look(&CLOSED);
+    assert!(stage.clicks(&CLOSED));
+}
+
+#[test]
+fn a_click_can_be_aimed_at_any_picture_taken_at_once() {
+    for named_together in [true, false] {
+        for menu_first in [true, false] {
+            let mut stage = Stage::new(54);
+            let (old, new) = if menu_first {
+                (&OPEN[..], &CLOSED[..])
+            } else {
+                (&CLOSED[..], &OPEN[..])
+            };
+            let old = stage.capture(stage.start(true), old);
+            let new = stage.capture(stage.start(true), new);
+            if !named_together {
+                stage.saw(&[new]);
+            }
+            stage.saw(&[old, new]);
+            // Naming them again changes nothing.
+            stage.saw(&[new, old]);
+            assert!(!stage.clicks(&CLOSED), "{named_together} {menu_first}");
+            stage.displays.get_mut(54).unwrap().reported_popup = None;
+            assert!(!stage.clicks(&CLOSED), "{named_together} {menu_first}");
+            let menus = if menu_first {
+                vec![]
+            } else {
+                vec![MENU.window]
+            };
+            assert_eq!(open_menus(54), menus);
+            stage.look(&CLOSED);
+            assert!(stage.clicks(&CLOSED));
+        }
+    }
+}
+
+#[test]
+fn a_picture_dropped_before_it_was_named_leaves_the_aim_unknown() {
+    let mut stage = unreported(55);
+    let first = stage.capture(stage.start(true), &OPEN);
+    let kept = stage.capture(stage.start(true), &OPEN);
+    for _ in 1..SHOTS_MAX {
+        stage.capture(stage.start(true), &CLOSED);
+    }
+    assert!(!stage.saw(&[first]));
+    assert!(!stage.saw(&[first, kept]));
+    assert_eq!(stage.shown(), [MENU.window]);
+    stage.look(&CLOSED);
+    assert!(stage.clicks(&CLOSED));
+}
+
+#[test]
+fn cancelled_pictures_never_make_a_seen_one_unknown() {
+    let mut stage = unreported(56);
+    let seen = stage.capture(stage.start(true), &OPEN);
+    for _ in 0..3 * SHOTS_MAX {
+        // Each call names what its caller has.
+        assert!(stage.saw(&[seen]));
+        stage.capture(stage.start(true), &CLOSED);
+    }
+    assert!(stage.saw(&[seen]));
     assert!(!stage.clicks(&CLOSED));
 }
