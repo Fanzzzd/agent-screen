@@ -65,6 +65,9 @@ pub(super) fn open(
 
 impl StreamTransport for ScrcpyTransport {
     fn health(&mut self) -> StreamHealth {
+        if self.sink.is_halted() {
+            return StreamHealth::Ended(StreamFault::plain("stream invalidated"));
+        }
         if self.session.as_ref().is_none_or(scrcpy::Session::ended) {
             if self.ever_live {
                 tracing::warn!(

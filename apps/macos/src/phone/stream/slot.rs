@@ -173,7 +173,7 @@ impl FrameSink {
     }
 
     pub(crate) fn is_halted(&self) -> bool {
-        self.halted.load(Ordering::Acquire)
+        self.halted.load(Ordering::Acquire) || self.latest.epoch() != self.expected_epoch
     }
 
     /// Halt this transport's sink under the `LatestSlot` mutex barrier. Once
@@ -329,5 +329,25 @@ pub(super) mod tests {
         slot.halt(&halted);
         assert!(!slot.store_if_active(77, &halted, None, e2));
         assert_eq!(slot.get_copy(), Some(42));
+    }
+
+    #[test]
+    fn frame_sink_is_halted_after_clear_and_bump_epoch() {
+        let latest = Arc::new(LatestPhoneFrame::new());
+        let (tx, _rx) = mpsc::unbounded();
+        let sink = FrameSink::new(
+            latest.clone(),
+            latest.epoch(),
+            tx.clone(),
+            "test:epoch".into(),
+        );
+        assert!(!sink.is_halted());
+        latest.clear();
+        assert!(sink.is_halted());
+
+        let sink2 = FrameSink::new(latest.clone(), latest.epoch(), tx, "test:epoch".into());
+        assert!(!sink2.is_halted());
+        latest.bump_epoch();
+        assert!(sink2.is_halted());
     }
 }

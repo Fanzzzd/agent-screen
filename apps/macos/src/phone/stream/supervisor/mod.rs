@@ -345,7 +345,12 @@ impl Supervisor {
         let open_fn = tier.open;
         let res = cx
             .background_executor()
-            .spawn(async move { (open_fn)(&info, StreamCtx { sink, mode }) })
+            .spawn(async move {
+                if sink.is_halted() {
+                    return Err(StreamFault::plain("stream invalidated before open"));
+                }
+                (open_fn)(&info, StreamCtx { sink, mode })
+            })
             .await;
         match res {
             Ok(transport) => Ok(Opened {
