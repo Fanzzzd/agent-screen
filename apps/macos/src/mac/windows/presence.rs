@@ -762,7 +762,16 @@ pub(super) fn window_belongs_on_display(
 /// shows, and pop-ups an app draws itself, as a chat app's profile card
 /// (`agent_screen_model::open_menu::Menu::of`).
 pub(crate) fn menus_on(display: DisplayId) -> Vec<agent_screen_model::open_menu::Menu> {
-    agent_screen_model::open_menu::popups(&cg::on_screen_listed(), cg::display_bounds(display))
+    try_menus_on(display).unwrap_or_default()
+}
+
+/// `menus_on`, or None when `WindowServer` gave no list.
+pub(crate) fn try_menus_on(display: DisplayId) -> Option<Vec<agent_screen_model::open_menu::Menu>> {
+    let listed = cg::try_on_screen_listed()?;
+    Some(agent_screen_model::open_menu::popups(
+        &listed,
+        cg::display_bounds(display),
+    ))
 }
 
 /// The open menus on `display` after an input, the menus the agent's next

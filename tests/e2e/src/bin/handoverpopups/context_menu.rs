@@ -97,9 +97,12 @@ pub(super) fn reopen(
         )
     };
     let opened = open()?;
+    let menu = app.state()["menuWindow"].to_string();
     ensure!(
-        !opened.is_error && app.state()["menuOpen"] == true,
-        "the context menu did not open: {} / {}",
+        !opened.is_error
+            && app.state()["menuOpen"] == true
+            && opened.text().contains(&format!("window {menu},")),
+        "the reply does not name the context menu {menu} it opened: {} / {}",
         opened.first_text(),
         app.log()
     );
@@ -114,7 +117,10 @@ pub(super) fn reopen(
     let stale = click(client, id, item, true)?;
     check(
         "a real click on an item of a menu that closed since the screenshot is refused, and nothing reaches the app",
-        stale.is_error && app.log() == before,
+        stale.is_error
+            && stale.text().contains("the menu open on display")
+            && stale.text().contains("closed before this click")
+            && app.log() == before,
         format!("{} / {}", stale.first_text(), app.log()),
     );
     let shot = computer(client, id, json!({"action":"screenshot"}))?;
@@ -129,6 +135,13 @@ pub(super) fn reopen(
         until(4000, &restored),
         "the hold outlived its second menu: {}",
         app.log()
+    );
+    // The reported menu covered the avatar, which the next step clicks.
+    let clear = computer(client, id, json!({"action":"screenshot"}))?;
+    ensure!(
+        !clear.is_error,
+        "no picture after the second menu: {}",
+        clear.first_text()
     );
     Ok(())
 }

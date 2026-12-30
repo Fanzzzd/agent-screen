@@ -18,14 +18,14 @@ fn session() -> Session {
     }
 }
 
-struct GatedApp {
-    control: Control,
-    requests: Arc<Mutex<Vec<(String, Value)>>>,
-    arrived_rx: mpsc::UnboundedReceiver<String>,
-    release: Arc<Notify>,
+pub(super) struct GatedApp {
+    pub(super) control: Control,
+    pub(super) requests: Arc<Mutex<Vec<(String, Value)>>>,
+    pub(super) arrived_rx: mpsc::UnboundedReceiver<String>,
+    pub(super) release: Arc<Notify>,
 }
 
-fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedApp {
+pub(super) fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedApp {
     let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let (arrived_tx, arrived_rx) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
@@ -73,6 +73,9 @@ fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedApp {
                     let result = match method.as_str() {
                         "windowState" => json!({"tree":"[1] button Save"}),
                         "elementAction" => json!({"route":"real_input"}),
+                        "screenshot" => {
+                            json!({"data":"AAAA","mimeType":"image/png","shotId":44})
+                        }
                         _ => json!({}),
                     };
                     let reply = json!({ "id": req["id"], "result": result });

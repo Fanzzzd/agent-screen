@@ -170,7 +170,7 @@ pub(crate) fn aimed_press_reaches(aim: Option<u32>, at: (f64, f64)) -> bool {
 /// The windows a press can reach, front to back, as
 /// `agent_screen_model::open_menu` reads them: what a screenshot shows at a
 /// point, and what is there now (`aimed_popup`, `aim_holds`).
-pub(crate) fn reachable_listed() -> Vec<agent_screen_model::open_menu::Listed> {
+pub(crate) fn reachable_listed() -> Option<Vec<agent_screen_model::open_menu::Listed>> {
     let menu = i64::from(CGWindowLevelForKey(
         CGWindowLevelKey::MainMenuWindowLevelKey,
     ));

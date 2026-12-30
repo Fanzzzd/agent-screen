@@ -22,8 +22,8 @@ use self::dispatch::handle_one;
 use self::displays::lifetime::ended_error;
 use self::input::forget_grab;
 use self::input::popups::{
-    TYPED_UNDER_HOLD, finish_menu_close, open_menus, popup_still_open, record_input_popup,
-    update_menus,
+    TYPED_UNDER_HOLD, confirm_shot, finish_menu_close, open_menus, popup_still_open,
+    record_input_popup, shot_sent, update_menus,
 };
 use self::user_display::is_user_display;
 use self::windows::opened::forget_action;
@@ -182,6 +182,10 @@ pub(crate) async fn handle(
     let input_generation = shown
         .filter(|_| !user_disp && effects.is_some_and(ControlMethod::clears_shown_popups_on_ok))
         .and_then(|id| input::live_generation(&core, id, cx));
+    let saw = wire::saw_shot_arg(&Args::new(&p));
+    if !user_disp && let Some((id, serial)) = shown.zip(saw) {
+        core.update(cx, |c, _| confirm_shot(&mut c.displays, id, serial));
+    }
     if let Some(id) = shown {
         before_input(&core, id, effects, user_disp, &mut p, cx).await?;
     }
@@ -227,7 +231,14 @@ pub(crate) async fn handle(
     });
     note_turn_after(&core, call, agent_call, turn_call.is_some(), &mut reply, cx).await;
     if !user_disp && let Some(id) = shown {
-        update_menus(id, effects, seen, held.is_some(), &mut reply, cx).await;
+        if effects == Some(ControlMethod::Screenshot) {
+            let serial = reply.as_ref().ok().and_then(|r| r.get("shotId")?.as_u64());
+            if let Some(serial) = serial.filter(|_| saw.is_none()) {
+                shot_sent(id, serial);
+            }
+        } else {
+            update_menus(id, effects, seen, held.is_some(), &mut reply, cx).await;
+        }
     }
     if let Some(request) = held
         && let Some(op) = effects.filter(|op| agent_screen_model::popup_hold::is_next_input(*op))

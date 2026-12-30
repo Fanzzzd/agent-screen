@@ -109,6 +109,12 @@ pub(in crate::control) fn session_key_arg(p: &Args<'_>) -> Option<String> {
     p.string("sessionKey").filter(|k| !k.is_empty())
 }
 
+/// The `shotId` of the last picture of the display the caller received, 0
+/// for none yet. Only a client that confirms its pictures sends it.
+pub(in crate::control) fn saw_shot_arg(p: &Args<'_>) -> Option<u64> {
+    u64::try_from(p.int("sawShot")?).ok()
+}
+
 pub(in crate::control) fn window_id_arg(p: &Args<'_>) -> Option<i64> {
     p.int("windowId")
 }

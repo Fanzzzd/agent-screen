@@ -3,7 +3,7 @@
 use super::Args;
 use super::displays::changes::{SettleFor, settle_display, wait_until_still};
 use super::displays::lifetime::{acting_display, display};
-use super::input::popups::{add_popup_note, popup_report, remember_shot, retire_popup_report};
+use super::input::popups::{ShotStart, add_popup_note, remember_shot};
 use super::user_display::{display_binding, display_size, live_user_display_guard};
 use super::windows::strays::add_strayed;
 use crate::control::server::ControlError;
@@ -219,15 +219,14 @@ pub(super) async fn screenshot(
     // The picture that follows an action comes with the reply that reports the
     // action's pop-up, and a zoom shows only part of the display. Neither
     // tells the agent that the reported pop-up is gone.
-    let report = (!opts.settle && region.is_none())
-        .then(|| popup_report(core, id, cx))
-        .flatten();
+    let retires = !opts.settle && region.is_none();
+    let start = core.read_with(cx, |c, _| ShotStart::new(&c.displays, id, retires));
     let (shot, listed) = cx
         .background_executor()
         .spawn(async move {
             // The pop-ups the picture shows and the windows a
             // press can reach, read as it is taken.
-            let listed = (windows::menus_on(id), crate::mac::input::reachable_listed());
+            let listed = windows::try_menus_on(id).zip(crate::mac::input::reachable_listed());
             let shot = capture::display(id, pixels, format, region)?;
             Ok::<_, String>((encode_shot(&shot), listed))
         })
@@ -236,13 +235,10 @@ pub(super) async fn screenshot(
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
     }
-    if let Some(report) = report {
-        core.update(cx, |c, _| {
-            retire_popup_report(&mut c.displays, id, &report, &listed.1);
-        });
-    }
-    remember_shot(id, listed);
     let mut result = shot.into_json();
+    if let Some(serial) = remember_shot(id, start, listed) {
+        result["shotId"] = json!(serial);
+    }
     result["scale"] = json!(scale);
     add_strayed(core, id, &mut result, cx);
     add_popup_note(id, &mut result);

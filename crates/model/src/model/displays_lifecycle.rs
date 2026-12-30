@@ -88,6 +88,7 @@ impl<H> Displays<H> {
             keyboard_borrows: 0,
             pointer: None,
             reported_popup: None,
+            inputs: 0,
             handover_serial: 0,
             record_serial: BTreeMap::new(),
             next_record_serial: 0,

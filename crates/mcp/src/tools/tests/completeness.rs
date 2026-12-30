@@ -260,7 +260,7 @@ async fn a_reported_popup_uses_display_coordinates_unless_images_are_disabled() 
     assert_eq!(calls.len(), 9);
     assert_eq!(calls[1].1["image"], false);
     assert_eq!(calls[4].1["image"], false);
-    // The app keeps the reported pop-up's guard through a settled picture only.
+    // A settled picture never ends the app's guard of the reported pop-up.
     assert_eq!(calls[5].1["settle"], true);
 }
 

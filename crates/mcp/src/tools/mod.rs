@@ -39,6 +39,16 @@ pub(crate) enum Output {
     ObjectWithImage(Value, Value),
 }
 
+impl Output {
+    fn has_image(&self) -> bool {
+        match self {
+            Self::Content(parts) => parts.iter().any(|part| part["type"] == "image"),
+            Self::Object(_) => false,
+            Self::ObjectWithImage(..) => true,
+        }
+    }
+}
+
 /// A tool's output, and the tree that goes into it as the call ends.
 type Answer = (Output, Option<Pending>);
 
@@ -139,6 +149,21 @@ pub(crate) fn log_label(name: &str) -> &'static str {
 }
 
 pub(crate) async fn run(
+    name: &str,
+    args: &Object,
+    session: &Session,
+    control: &Control,
+    cancel: CancellationToken,
+) -> Result<Output, ControlError> {
+    let call = answer(name, args, session, control, cancel.clone());
+    control
+        .with_pictures(&session.key, call, |answer| {
+            answer.as_ref().is_ok_and(Output::has_image) && !cancel.is_cancelled()
+        })
+        .await
+}
+
+async fn answer(
     name: &str,
     args: &Object,
     session: &Session,

@@ -2,4 +2,6 @@
 default: patch
 ---
 
-After a menu opened by a real click closed by itself, the agent could not click its button again: every try was refused as "different pop-ups", even after new screenshots, until it clicked somewhere else. Now one new screenshot of the display that no longer shows the menu is enough to open it again. Clicks aimed at a menu that closed after the screenshot are still refused.
+After a menu opened by a real click closed by itself, the agent could not click its button again: every try was refused as "different pop-ups", even after new screenshots, until it clicked somewhere else. Now one new screenshot of the display that no longer shows the menu is enough to open it again.
+
+A click aimed at a menu that moved or changed size after the screenshot could choose another item. Agent Screen now refuses it and asks for a new screenshot. A screenshot that was cancelled or failed no longer counts as seen, so a click aimed at a menu in the picture before it is still refused if the menu closed.
