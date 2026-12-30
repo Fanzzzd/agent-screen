@@ -445,6 +445,14 @@ fn run_proxy_listener(listener: TcpListener, anchor: &Arc<AnchorInner>) {
             }
             Err(err) => {
                 tracing::warn!("adb-proxy: listener accept failed; invalidating anchor: {err}");
+                anchor.mark_dead();
+                clear_anchor_if_same(anchor);
+                // Keep `listener` bound so `proxy_port` stays reserved and no
+                // replacement listener or ADB auto-start can claim it while
+                // any leased subprocess is still running.
+                while anchor.active_leases.load(Ordering::Acquire) > 0 {
+                    std::thread::sleep(Duration::from_millis(50));
+                }
                 break;
             }
         }

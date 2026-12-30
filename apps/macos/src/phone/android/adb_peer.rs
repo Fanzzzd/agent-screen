@@ -110,7 +110,7 @@ pub(super) fn verify_stream_peer(
         return false;
     }
     if process_owns_tcp_peer(expected.pid, server_addr, client_addr) {
-        return true;
+        return still_valid() && process_identity(expected.pid) == Some(expected);
     }
     let deadline = Instant::now() + timeout;
     let mut sleep = Duration::from_millis(2);
@@ -119,10 +119,12 @@ pub(super) fn verify_stream_peer(
             return false;
         }
         if process_owns_tcp_peer(expected.pid, server_addr, client_addr) {
-            return true;
+            return still_valid() && process_identity(expected.pid) == Some(expected);
         }
         if let Some(owner) = find_tcp_peer_owner(server_addr, client_addr) {
-            return owner == expected;
+            return owner == expected
+                && still_valid()
+                && process_identity(expected.pid) == Some(expected);
         }
         let now = Instant::now();
         if now >= deadline {
@@ -138,8 +140,13 @@ fn find_tcp_peer_owner(
     client_addr: SocketAddr,
 ) -> Option<DaemonProcessId> {
     for pid in list_all_pids() {
-        if pid > 0 && process_owns_tcp_peer(pid, server_addr, client_addr) {
-            return process_identity(pid);
+        let Some(before) = process_identity(pid) else {
+            continue;
+        };
+        if process_owns_tcp_peer(pid, server_addr, client_addr)
+            && process_identity(pid) == Some(before)
+        {
+            return Some(before);
         }
     }
     None
@@ -173,7 +180,7 @@ fn process_owns_tcp_peer(pid: i32, server_addr: SocketAddr, client_addr: SocketA
     let fds = list_process_fds(pid);
     let fd_info_size = i32::try_from(SOCKET_FDINFO_SIZE).unwrap_or(0);
     for fd in fds {
-        if fd.proc_fdtype != libc::PROX_FDTYPE_SOCKET {
+        if i32::try_from(fd.proc_fdtype) != Ok(libc::PROX_FDTYPE_SOCKET) {
             continue;
         }
         let mut buf = SocketFdInfoBuf([0u8; SOCKET_FDINFO_SIZE]);
