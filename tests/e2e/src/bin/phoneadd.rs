@@ -402,7 +402,7 @@ fn a_device_swapped_during_a_scan_is_not_offered(control: &Control, dir: &Path) 
 }
 
 fn screencaps(dir: &Path) -> usize {
-    std::fs::read_to_string(dir.join("screencap.log"))
+    fs_err::read_to_string(dir.join("screencap.log"))
         .map(|s| s.lines().count())
         .unwrap_or(0)
 }

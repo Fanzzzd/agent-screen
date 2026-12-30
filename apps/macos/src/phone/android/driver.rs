@@ -3,7 +3,7 @@
 use super::actions::perform_adb;
 use super::adb_exec::restart_server;
 use super::adb_path::adb_resolved;
-use super::capture::{capture, ui_tree};
+use super::capture::{capture_at_generation as capture_adb, ui_tree_at_generation as ui_tree_adb};
 use crate::phone::driver::{Changed, PhoneDriver, PhoneError};
 use crate::phone::scrcpy::PerformOutcome;
 use crate::phone::setup::{SetupAction, SetupPlan, plan_for_android};
@@ -34,6 +34,23 @@ pub(crate) fn perform_at_generation(
     .map_err(PhoneError::failed)?;
 
     Ok(ActionOutput { note, apps })
+}
+
+/// Capture a PNG screenshot from `info` only while its route remains at
+/// `expected_gen`.
+pub(crate) fn capture_at_generation(
+    info: &PhoneInfo,
+    expected_gen: u64,
+) -> Result<PhoneShot, PhoneError> {
+    capture_adb(info, expected_gen).map_err(PhoneError::failed)
+}
+
+/// Read the UI tree of `info` only while its route remains at `expected_gen`.
+pub(crate) fn ui_tree_at_generation(
+    info: &PhoneInfo,
+    expected_gen: u64,
+) -> Result<PhoneTree, PhoneError> {
+    ui_tree_adb(info, expected_gen).map_err(PhoneError::failed)
 }
 
 /// Forward a live Android pointer/scroll event bound to `expected_gen`,
@@ -97,11 +114,11 @@ impl PhoneDriver for AndroidDriver {
     }
 
     fn capture(&self, info: &PhoneInfo) -> Result<PhoneShot, PhoneError> {
-        capture(&info.serial).map_err(PhoneError::failed)
+        capture_at_generation(info, crate::phone::hub::route_generation(&info.id))
     }
 
     fn ui_tree(&self, info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {
-        ui_tree(&info.serial).map_err(PhoneError::failed)
+        ui_tree_at_generation(info, crate::phone::hub::route_generation(&info.id))
     }
 
     fn perform(&self, info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError> {

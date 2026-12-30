@@ -40,6 +40,8 @@ pub(crate) struct Catalog {
     added: Added,
     pub(crate) found: BTreeMap<PhoneId, PhoneInfo>,
     hardware: BTreeMap<PhoneId, String>,
+    /// Verified ADB transport IDs from the latest scan, keyed by `PhoneId`.
+    transports: BTreeMap<PhoneId, String>,
     /// Phones whose identity the latest scan read.
     identified: BTreeSet<PhoneId>,
     /// When the latest applied scan started, as `Discovery::started`.
@@ -215,6 +217,11 @@ impl Catalog {
             }
         }
         self.identified = scan.hardware.keys().cloned().collect();
+        self.transports = scan
+            .transports
+            .into_iter()
+            .filter(|(id, _)| self.identified.contains(id))
+            .collect();
         for (id, serial) in scan.hardware {
             self.hardware.insert(id, format!("hardware:{serial}"));
         }
@@ -250,8 +257,13 @@ impl Catalog {
         }
         for id in &revoked {
             self.added.0.remove(id);
+            self.transports.remove(id);
         }
         revoked
+    }
+
+    pub(crate) fn transport(&self, id: &str) -> Option<&str> {
+        self.transports.get(id).map(String::as_str)
     }
 
     pub(crate) fn asked(&self, info: &PhoneInfo) -> Asked {

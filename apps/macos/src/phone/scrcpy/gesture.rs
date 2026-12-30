@@ -106,9 +106,7 @@ pub(crate) fn dispatch_direct(
                 return Err("the phone is no longer available".into());
             }
             dispatch_direct_on(ctrl.as_ref(), info.screen_size, input)?;
-            if !stale() {
-                set_direct_touch(&info.serial, &ctrl, expected_gen);
-            }
+            set_direct_touch(&info.serial, &info.id, &ctrl, expected_gen);
             Ok(())
         }
         DirectInput::PointerDrag { .. } => {

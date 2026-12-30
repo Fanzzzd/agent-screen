@@ -578,8 +578,9 @@ async fn capture_screenshot(
     cx: &mut AsyncApp,
 ) -> Result<Result<Value, String>, ControlError> {
     let target = info.clone();
+    let route_gen = phone::route_generation(&target.id);
     let captured = off(cx, move || {
-        phone::capture(&target).map(first_shot::Screenshot::from)
+        phone::capture_at_generation(&target, route_gen).map(first_shot::Screenshot::from)
     })
     .await;
     let (_, now_att) = owned_phone(core, connection, p, handle, &info.id, false, cx)?;

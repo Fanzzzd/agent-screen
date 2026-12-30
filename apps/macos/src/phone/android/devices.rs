@@ -1,6 +1,8 @@
 //! Listing phones from `adb devices -l` and probing their screen size and version.
 
-use super::adb_exec::{run_adb, run_adb_checked};
+#[cfg(test)]
+use super::adb_exec::run_adb_checked;
+use super::adb_exec::{run_adb, run_adb_transport_checked};
 use super::{DISCOVER_TIMEOUT, warn_throttle};
 use agent_screen_model::phone::{PhoneInfo, PhonePlatform, android_id};
 use std::collections::BTreeMap;
@@ -187,11 +189,13 @@ fn status_note_for_state(state: &AdbDeviceState) -> Option<String> {
 }
 
 /// Discover all connected Android devices and running emulators. `identities`
-/// gets what tells each one from others, by serial, read over the connection
-/// that `adb` listed: its number ends with it, while serials are reused.
+/// gets what tells each one from others, by serial, and `transports` gets the
+/// verified ADB `transport_id` that answered that identity query: a transport
+/// ID ends with its connection, while serials are reused.
 pub(crate) fn discover(
     scan: &crate::phone::hub::Scan,
     identities: &mut BTreeMap<String, String>,
+    transports: &mut BTreeMap<String, String>,
 ) -> Vec<PhoneInfo> {
     let out = match run_adb(&["devices", "-l"], DISCOVER_TIMEOUT) {
         Ok(out) => out,
@@ -243,13 +247,15 @@ pub(crate) fn discover(
         let available = dev.state == AdbDeviceState::Device;
         let status_note = status_note_for_state(&dev.state);
         identities.remove(&dev.serial);
-        if let Some(key) = dev
+        transports.remove(&dev.serial);
+        let verified_transport = dev
             .transport_id
             .as_deref()
             .filter(|_| available)
-            .and_then(|id| super::identity(&dev.serial, id))
-        {
+            .and_then(|id| super::identity(&dev.serial, id).map(|key| (id, key)));
+        if let Some((tid, key)) = verified_transport {
             identities.insert(dev.serial.clone(), key);
+            transports.insert(dev.serial.clone(), tid.to_owned());
         }
         let name = dev.model.or(dev.device).unwrap_or_else(|| {
             if is_physical {
@@ -260,10 +266,14 @@ pub(crate) fn discover(
         });
         // Leave unknown dimensions as `(0, 0)` so `Phones::sync` preserves any
         // previously known resolution instead of clobbering 1440p/tablets.
-        let (screen_size, os_version) = if available {
+        let (screen_size, os_version) = if let Some(tid) = dev
+            .transport_id
+            .as_deref()
+            .filter(|_| available && identities.contains_key(&dev.serial))
+        {
             (
-                probe_size(&dev.serial).unwrap_or((0, 0)),
-                probe_version(&dev.serial),
+                probe_size_transport(tid, &dev.serial).unwrap_or((0, 0)),
+                probe_version_transport(tid, &dev.serial),
             )
         } else {
             ((0, 0), None)
@@ -284,19 +294,8 @@ pub(crate) fn discover(
     phones
 }
 
-pub(crate) fn probe_size(serial: &str) -> Option<(u32, u32)> {
-    let key = format!("probe-size:{serial}");
-    let bytes = match run_adb_checked(serial, &["shell", "wm", "size"], Duration::from_secs(3)) {
-        Ok(b) => b,
-        Err(err) => {
-            warn_throttle().warn(
-                &key,
-                &format!("android {serial}: shell wm size failed: {err}"),
-            );
-            return None;
-        }
-    };
-    let text = String::from_utf8_lossy(&bytes);
+pub(super) fn parse_wm_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let text = String::from_utf8_lossy(bytes);
     // Prefer "Override size: WxH" if present, else "Physical size: WxH".
     let mut found = None;
     for line in text.lines() {
@@ -309,12 +308,32 @@ pub(crate) fn probe_size(serial: &str) -> Option<(u32, u32)> {
             found = Some((w, h));
         }
     }
+    found
+}
+
+fn probe_size_transport(transport_id: &str, serial: &str) -> Option<(u32, u32)> {
+    let key = format!("probe-size:{serial}");
+    let bytes = match run_adb_transport_checked(
+        transport_id,
+        &["shell", "wm", "size"],
+        Duration::from_secs(3),
+    ) {
+        Ok(b) => b,
+        Err(err) => {
+            warn_throttle().warn(
+                &key,
+                &format!("android {serial}: shell wm size failed: {err}"),
+            );
+            return None;
+        }
+    };
+    let found = parse_wm_size(&bytes);
     if found.is_none() {
         warn_throttle().warn(
             &key,
             &format!(
                 "android {serial}: could not parse screen size from wm size output: {:?}",
-                text.trim()
+                String::from_utf8_lossy(&bytes).trim()
             ),
         );
     } else {
@@ -323,10 +342,16 @@ pub(crate) fn probe_size(serial: &str) -> Option<(u32, u32)> {
     found
 }
 
-fn probe_version(serial: &str) -> Option<String> {
+#[cfg(test)]
+pub(crate) fn probe_size(serial: &str) -> Option<(u32, u32)> {
+    let bytes = run_adb_checked(serial, &["shell", "wm", "size"], Duration::from_secs(3)).ok()?;
+    parse_wm_size(&bytes)
+}
+
+fn probe_version_transport(transport_id: &str, serial: &str) -> Option<String> {
     let key = format!("probe-version:{serial}");
-    let bytes = match run_adb_checked(
-        serial,
+    let bytes = match run_adb_transport_checked(
+        transport_id,
         &["shell", "getprop", "ro.build.version.release"],
         Duration::from_secs(2),
     ) {

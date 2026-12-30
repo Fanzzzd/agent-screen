@@ -1,7 +1,7 @@
 //! A `PhoneAction` as `adb shell` commands, one process per input event.
 
-use super::adb_exec::{run_adb, run_adb_checked, shell_arg};
-use super::devices::probe_size;
+use super::adb_exec::{run_adb, run_adb_transport_checked, shell_arg};
+use super::devices::parse_wm_size;
 use super::{ADB_ASCII_CHUNK_LEN, CMD_TIMEOUT};
 use crate::phone::PhoneAction;
 use agent_screen_model::phone::{
@@ -24,8 +24,8 @@ fn adb_checked(
     args: &[&str],
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    check_generation(&info.id, expected_gen)?;
-    run_adb_checked(&info.serial, args, timeout)
+    let transport = crate::phone::hub::verified_transport_at_generation(&info.id, expected_gen)?;
+    run_adb_transport_checked(&transport, args, timeout)
 }
 
 /// `action` through `adb shell` commands, one process per input event.
@@ -87,13 +87,27 @@ pub(super) fn perform_adb(
         PhoneAction::Scroll(scroll) => {
             let screen = if info.screen_size.0 > 0 && info.screen_size.1 > 0 {
                 info.screen_size
-            } else if let Some(size) = probe_size(serial) {
-                size
             } else {
-                tracing::warn!(
-                    "android {serial}: screen size unknown and wm size probe failed; falling back to 1080x2400 for scroll"
-                );
-                (1080, 2400)
+                match adb_checked(
+                    info,
+                    expected_gen,
+                    &["shell", "wm", "size"],
+                    Duration::from_secs(3),
+                ) {
+                    Ok(bytes) => parse_wm_size(&bytes).unwrap_or_else(|| {
+                        tracing::warn!(
+                            "android {serial}: could not parse wm size; falling back to 1080x2400 for scroll"
+                        );
+                        (1080, 2400)
+                    }),
+                    Err(err) => {
+                        check_generation(&info.id, expected_gen)?;
+                        tracing::warn!(
+                            "android {serial}: screen size unknown and wm size probe failed ({err}); falling back to 1080x2400 for scroll"
+                        );
+                        (1080, 2400)
+                    }
+                }
             };
             let (from, to, dur) = scroll.to_swipe(5, screen);
             swipe(from, to, dur)?;
@@ -291,9 +305,9 @@ fn type_text(info: &PhoneInfo, expected_gen: u64, text: &str) -> Result<Option<S
     {
         return Err("text has control characters the phone's shell cannot take".into());
     }
-    check_generation(&info.id, expected_gen)?;
+    let transport = crate::phone::hub::verified_transport_at_generation(&info.id, expected_gen)?;
     let cmd = format!("cmd clipboard set '{}'", text.replace('\'', "'\\''"));
-    match run_adb(&["-s", serial, "shell", &cmd], CMD_TIMEOUT) {
+    match run_adb(&["-t", &transport, "shell", &cmd], CMD_TIMEOUT) {
         Ok(out) if clipboard_set_succeeded(out.status.success(), &out.stdout, &out.stderr) => {
             tracing::warn!(
                 "android {serial}: scrcpy unavailable for non-ASCII text; pasting via Android cmd clipboard"

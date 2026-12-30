@@ -379,10 +379,23 @@ fn direct_touches() -> &'static DirectTouches {
     TOUCHES.get_or_init(DirectTouches::default)
 }
 
-pub(super) fn set_direct_touch(serial: &str, control: &Arc<Control>, route_gen: u64) {
-    direct_touches()
-        .lock()
-        .insert(serial.to_string(), (Arc::downgrade(control), route_gen));
+pub(super) fn set_direct_touch(
+    serial: &str,
+    phone_id: &str,
+    control: &Arc<Control>,
+    route_gen: u64,
+) {
+    let mut map = direct_touches().lock();
+    if crate::phone::hub::route_generation(phone_id) != route_gen || !control.is_alive() {
+        return;
+    }
+    if map
+        .get(serial)
+        .is_some_and(|(_, existing_gen)| *existing_gen > route_gen)
+    {
+        return;
+    }
+    map.insert(serial.to_string(), (Arc::downgrade(control), route_gen));
 }
 
 pub(super) fn current_direct_touch(serial: &str, expected_gen: u64) -> Option<Arc<Control>> {
@@ -746,18 +759,33 @@ mod tests {
             Arc::new(|| false),
         ));
 
+        let phone_id = format!("android:{serial}");
+        let gen0 = crate::phone::hub::route_generation(&phone_id);
         assert!(register(&first, || true));
-        set_direct_touch(serial, &first, 7);
+        set_direct_touch(serial, &phone_id, &first, gen0);
         assert!(register(&second, || true));
         assert!(Arc::ptr_eq(&control(serial).unwrap(), &second));
-        assert!(current_direct_touch(serial, 6).is_none());
-        assert!(take_direct_touch(serial, 6).is_none());
+        assert!(current_direct_touch(serial, gen0.wrapping_add(1)).is_none());
+        assert!(take_direct_touch(serial, gen0.wrapping_add(1)).is_none());
         assert!(Arc::ptr_eq(
-            &current_direct_touch(serial, 7).unwrap(),
+            &current_direct_touch(serial, gen0).unwrap(),
             &first
         ));
-        assert!(Arc::ptr_eq(&take_direct_touch(serial, 7).unwrap(), &first));
-        assert!(take_direct_touch(serial, 7).is_none());
+        assert!(Arc::ptr_eq(
+            &take_direct_touch(serial, gen0).unwrap(),
+            &first
+        ));
+        assert!(take_direct_touch(serial, gen0).is_none());
+
+        // A stale PointerDown cannot overwrite a newer generation's touch entry.
+        crate::phone::hub::revoke_route_generation(&phone_id);
+        let gen1 = crate::phone::hub::route_generation(&phone_id);
+        set_direct_touch(serial, &phone_id, &second, gen1);
+        set_direct_touch(serial, &phone_id, &first, gen0);
+        assert!(Arc::ptr_eq(
+            &take_direct_touch(serial, gen1).unwrap(),
+            &second
+        ));
 
         unregister(&second);
     }

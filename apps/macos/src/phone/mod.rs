@@ -27,7 +27,8 @@ pub(crate) mod xcode;
 pub(crate) use exec::run_cmd_with_timeout;
 pub(crate) use hub::{
     caps, debug_state, disconnected, discover_all, mirroring_installed, open_iphone_mirroring,
-    released, restart_adb, revoke_route_generation, route_generation, shutdown,
+    released, restart_adb, revoke_route_generation, route_generation, set_verified_transport,
+    shutdown,
 };
 pub(crate) use hub::{media_busy, secure_overlay};
 pub(crate) use hub::{on_surface_opened, run_setup, setup};
@@ -96,14 +97,22 @@ pub(crate) enum ScrollPhase {
     Ended = 4,
 }
 
-/// Capture a PNG screenshot from `info`. Blocking: call off the main thread.
-pub(crate) fn capture(info: &PhoneInfo) -> Result<PhoneShot, String> {
-    hub::capture(info).map_err(Into::into)
+/// Capture a PNG screenshot from `info` only while its route remains at
+/// `expected_gen`. Blocking: call off the main thread.
+pub(crate) fn capture_at_generation(
+    info: &PhoneInfo,
+    expected_gen: u64,
+) -> Result<PhoneShot, String> {
+    hub::capture_at_generation(info, expected_gen).map_err(Into::into)
 }
 
-/// Read the UI accessibility hierarchy of `info`. Blocking: call off the main thread.
-pub(crate) fn ui_tree(info: &PhoneInfo) -> Result<PhoneTree, String> {
-    hub::ui_tree(info).map_err(Into::into)
+/// Read the UI accessibility hierarchy of `info` only while its route remains
+/// at `expected_gen`. Blocking: call off the main thread.
+pub(crate) fn ui_tree_at_generation(
+    info: &PhoneInfo,
+    expected_gen: u64,
+) -> Result<PhoneTree, String> {
+    hub::ui_tree_at_generation(info, expected_gen).map_err(Into::into)
 }
 
 /// Perform an action on `info` only while its route remains at `expected_gen`.

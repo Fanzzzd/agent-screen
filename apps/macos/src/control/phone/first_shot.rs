@@ -23,8 +23,8 @@ pub(super) struct FirstShot {
     pub result: Result<Screenshot, FirstShotError>,
 }
 
-fn first_screenshot(target: &PhoneInfo) -> FirstShot {
-    let (check, result) = phone::capture_for_attach(target);
+fn first_screenshot(target: &PhoneInfo, route_gen: u64) -> FirstShot {
+    let (check, result) = phone::capture_for_attach(target, route_gen);
     FirstShot {
         check,
         result: result.map(Screenshot::from),
@@ -38,7 +38,8 @@ pub(super) async fn capture(
     cx: &mut AsyncApp,
 ) -> FirstShot {
     let info = target.clone();
-    let mut shot = off(cx, move || first_screenshot(&info)).await;
+    let route_gen = phone::route_generation(&info.id);
+    let mut shot = off(cx, move || first_screenshot(&info, route_gen)).await;
     if target.platform == PhonePlatform::IosUsb
         && !matches!(shot.result, Err(FirstShotError::Unavailable(_)))
         && core.read_with(cx, |c, _| {

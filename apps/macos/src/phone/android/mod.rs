@@ -16,15 +16,21 @@ use super::WarnThrottle;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+#[cfg(test)]
+pub(crate) use adb_exec::run_adb_checked as adb;
 pub(crate) use adb_exec::{
-    connect_wireless, disconnect_wireless, restart_server, run_adb_checked as adb,
+    connect_wireless, disconnect_wireless, restart_server,
+    run_adb_transport_checked as adb_transport,
 };
 pub(crate) use adb_path::{adb_path, check_executable_file, is_executable_file};
 pub(crate) use capture::capture_pixel_buffer;
 pub(crate) use devices::discover;
 #[cfg(test)]
 pub(crate) use devices::probe_size;
-pub(crate) use driver::{AndroidDriver, live_input_at_generation, perform_at_generation};
+pub(crate) use driver::{
+    AndroidDriver, capture_at_generation, live_input_at_generation, perform_at_generation,
+    ui_tree_at_generation,
+};
 
 /// What tells the device `serial`, reached over the connection `transport`,
 /// from another one that later answers at that serial. Emulators share serials

@@ -146,15 +146,15 @@ pub(super) fn run_adb(args: &[&str], timeout: Duration) -> Result<Output, String
     Ok(out)
 }
 
-/// Run `adb -s <serial> <args>`, failing on a non-zero exit.
-pub(crate) fn run_adb_checked(
-    serial: &str,
+fn run_adb_target_checked(
+    flag: &str,
+    target: &str,
     args: &[&str],
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
     let mut full = Vec::with_capacity(args.len() + 2);
-    full.push("-s");
-    full.push(serial);
+    full.push(flag);
+    full.push(target);
     full.extend_from_slice(args);
     let out = run_adb(&full, timeout)?;
     if !out.status.success() {
@@ -168,6 +168,25 @@ pub(crate) fn run_adb_checked(
         });
     }
     Ok(out.stdout)
+}
+
+/// Run `adb -s <serial> <args>`, failing on a non-zero exit.
+#[cfg(test)]
+pub(crate) fn run_adb_checked(
+    serial: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    run_adb_target_checked("-s", serial, args, timeout)
+}
+
+/// Run `adb -t <transport_id> <args>`, failing on a non-zero exit.
+pub(crate) fn run_adb_transport_checked(
+    transport_id: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    run_adb_target_checked("-t", transport_id, args, timeout)
 }
 
 /// Quote an agent-supplied argument for the phone's `sh` (see `sh_single_quote`).

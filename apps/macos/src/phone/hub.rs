@@ -66,6 +66,7 @@ pub(crate) struct Discovery {
     pub(crate) started: u64,
     pub(crate) devices: Vec<PhoneInfo>,
     pub(crate) hardware: BTreeMap<String, String>,
+    pub(crate) transports: BTreeMap<String, String>,
 }
 
 impl From<Vec<PhoneInfo>> for Discovery {
@@ -131,17 +132,29 @@ pub(crate) fn discover(scan: Scan) -> Discovery {
             "android",
             std::thread::spawn(move || {
                 let mut identities = BTreeMap::new();
-                let mut devices = android::discover(&scan, &mut identities);
-                remote::merge_remote_android(&mut devices, &scan, &mut identities);
+                let mut adb_transports = BTreeMap::new();
+                let mut devices = android::discover(&scan, &mut identities, &mut adb_transports);
+                remote::merge_remote_android(
+                    &mut devices,
+                    &scan,
+                    &mut identities,
+                    &mut adb_transports,
+                );
                 devices.retain(|p| scan.android(&p.id));
-                let hardware = devices
+                let hardware: BTreeMap<String, String> = devices
                     .iter()
                     .filter(|p| p.available)
                     .filter_map(|p| Some((p.id.clone(), identities.get(&p.serial)?.clone())))
                     .collect();
+                let transports = devices
+                    .iter()
+                    .filter(|p| p.available && hardware.contains_key(&p.id))
+                    .filter_map(|p| Some((p.id.clone(), adb_transports.get(&p.serial)?.clone())))
+                    .collect();
                 Discovery {
                     devices,
                     hardware,
+                    transports,
                     ..Discovery::default()
                 }
             }),
@@ -152,6 +165,7 @@ pub(crate) fn discover(scan: Scan) -> Discovery {
         if let Ok(found) = handle.join() {
             all.devices.extend(found.devices);
             all.hardware.extend(found.hardware);
+            all.transports.extend(found.transports);
         } else {
             tracing::warn!("phone: {label} discovery thread panicked");
         }
@@ -217,36 +231,100 @@ pub(crate) fn on_surface_opened(info: &PhoneInfo, changed: Changed) {
     }
 }
 
-/// Capture a PNG screenshot from `info`. Blocking: call off the main thread.
-pub(crate) fn capture(info: &PhoneInfo) -> Result<PhoneShot, PhoneError> {
-    driver(info.route).capture(info)
+/// Capture a PNG screenshot from `info` only while its route remains at
+/// `expected_gen`. Blocking: call off the main thread.
+pub(crate) fn capture_at_generation(
+    info: &PhoneInfo,
+    expected_gen: u64,
+) -> Result<PhoneShot, PhoneError> {
+    if route_generation(&info.id) != expected_gen {
+        return Err(PhoneError::failed("the phone is no longer available"));
+    }
+    match info.route {
+        PhoneRoute::Adb | PhoneRoute::AdbEndpoint => {
+            android::capture_at_generation(info, expected_gen)
+        }
+        _ => driver(info.route).capture(info),
+    }
 }
 
 /// Read the UI accessibility hierarchy of `info`. Blocking: call off the main thread.
+#[cfg(test)]
 pub(crate) fn ui_tree(info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {
-    driver(info.route).ui_tree(info)
+    ui_tree_at_generation(info, route_generation(&info.id))
 }
 
-fn route_generations() -> &'static Mutex<HashMap<PhoneId, u64>> {
-    static GENS: OnceLock<Mutex<HashMap<PhoneId, u64>>> = OnceLock::new();
-    GENS.get_or_init(Mutex::default)
+/// Read the UI accessibility hierarchy of `info` only while its route remains
+/// at `expected_gen`. Blocking: call off the main thread.
+pub(crate) fn ui_tree_at_generation(
+    info: &PhoneInfo,
+    expected_gen: u64,
+) -> Result<PhoneTree, PhoneError> {
+    if route_generation(&info.id) != expected_gen {
+        return Err(PhoneError::failed("the phone is no longer available"));
+    }
+    match info.route {
+        PhoneRoute::Adb | PhoneRoute::AdbEndpoint => {
+            android::ui_tree_at_generation(info, expected_gen)
+        }
+        _ => driver(info.route).ui_tree(info),
+    }
+}
+
+#[derive(Default)]
+struct RouteState {
+    generation: u64,
+    adb_transport: Option<String>,
+}
+
+fn route_states() -> &'static Mutex<HashMap<PhoneId, RouteState>> {
+    static STATES: OnceLock<Mutex<HashMap<PhoneId, RouteState>>> = OnceLock::new();
+    STATES.get_or_init(Mutex::default)
 }
 
 /// Current route generation for `phone_id` (0 before any revocation).
 pub(crate) fn route_generation(phone_id: &str) -> u64 {
-    route_generations()
+    route_states()
         .lock()
         .get(phone_id)
-        .copied()
-        .unwrap_or(0)
+        .map_or(0, |s| s.generation)
 }
 
-/// Advance `phone_id`'s route generation when the device becomes unavailable,
-/// disconnects, or is revoked, so queued actions and ADB fallback stop.
+/// Advance `phone_id`'s route generation and clear its verified ADB transport
+/// when the device becomes unavailable, disconnects, or is revoked, so queued
+/// actions and ADB fallback stop immediately.
 pub(crate) fn revoke_route_generation(phone_id: &str) {
-    let mut map = route_generations().lock();
-    let entry = map.entry(phone_id.to_string()).or_insert(0);
-    *entry = entry.wrapping_add(1);
+    let mut map = route_states().lock();
+    let state = map.entry(phone_id.to_string()).or_default();
+    state.generation = state.generation.wrapping_add(1);
+    state.adb_transport = None;
+}
+
+/// Record the verified ADB `transport_id` for `phone_id`'s current route
+/// generation after `Catalog` confirms its hardware identity.
+pub(crate) fn set_verified_transport(phone_id: &str, transport_id: String) {
+    route_states()
+        .lock()
+        .entry(phone_id.to_string())
+        .or_default()
+        .adb_transport = Some(transport_id);
+}
+
+/// Return the verified ADB `transport_id` for `phone_id` only while it remains
+/// at `expected_gen`.
+pub(crate) fn verified_transport_at_generation(
+    phone_id: &str,
+    expected_gen: u64,
+) -> Result<String, String> {
+    let map = route_states().lock();
+    let state = map.get(phone_id);
+    let current_gen = state.map_or(0, |s| s.generation);
+    if current_gen != expected_gen {
+        return Err("the phone is no longer available".into());
+    }
+    state
+        .and_then(|s| s.adb_transport.clone())
+        .ok_or_else(|| "the phone is no longer available".into())
 }
 
 /// Perform `action` only while `info.id` remains at `expected_gen`, preventing
@@ -498,5 +576,26 @@ mod tests {
         );
         let plan = setup(&info, false).expect("unavailable CoreDevice returns a setup plan");
         assert_eq!(plan.code, "ios-ddi");
+    }
+
+    #[test]
+    fn verified_transport_is_cleared_on_revocation_and_bound_to_generation() {
+        let id = "android:verified-transport-test";
+        let gen0 = route_generation(id);
+        assert!(verified_transport_at_generation(id, gen0).is_err());
+
+        set_verified_transport(id, "42".into());
+        assert_eq!(verified_transport_at_generation(id, gen0).unwrap(), "42");
+
+        revoke_route_generation(id);
+        let gen1 = route_generation(id);
+        assert_ne!(gen0, gen1);
+        assert!(verified_transport_at_generation(id, gen0).is_err());
+        assert!(verified_transport_at_generation(id, gen1).is_err());
+
+        // A replacement device at the same phone ID gets its own generation and transport.
+        set_verified_transport(id, "99".into());
+        assert!(verified_transport_at_generation(id, gen0).is_err());
+        assert_eq!(verified_transport_at_generation(id, gen1).unwrap(), "99");
     }
 }
