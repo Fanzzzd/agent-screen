@@ -61,6 +61,9 @@ pub(super) fn forget_glow_screens() {
 /// The user's screens, by display id and frame: not the closet, not an
 /// Agent Display or a Spare.
 fn glow_screens() -> Vec<(u32, NSRect)> {
+    if debug_has_no_user_screen() {
+        return Vec::new();
+    }
     let Some(mtm) = MainThreadMarker::new() else {
         return Vec::new();
     };
@@ -83,10 +86,22 @@ pub(crate) fn debug_has_no_user_screen() -> bool {
     DEBUG_NO_USER_SCREEN.load(Ordering::Relaxed)
 }
 
+static DEBUG_LID_CLOSES: AtomicBool = AtomicBool::new(false);
+
+/// `debugAutonomy lidCloses`, e2e instance only: the next
+/// `has_user_screen` finds a screen, and from then on none is on.
+pub(crate) fn debug_lid_closes() {
+    DEBUG_LID_CLOSES.store(true, Ordering::Relaxed);
+}
+
 /// Whether a screen of the user's is on to show the Red Glow. Main thread
 /// only; false elsewhere.
 pub(crate) fn has_user_screen() -> bool {
-    !debug_has_no_user_screen() && !glow_screens().is_empty()
+    if DEBUG_LID_CLOSES.swap(false, Ordering::Relaxed) {
+        debug_no_user_screen(true);
+        return true;
+    }
+    !glow_screens().is_empty()
 }
 
 /// The name macOS shows for each active screen, by display id. Main

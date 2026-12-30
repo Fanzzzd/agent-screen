@@ -171,10 +171,12 @@ pub struct InputQueue {
     /// How long a front request waits before its display's card says so:
     /// `WAITING_LINE_MS`, shorter in scripts (`debugFrontWait`).
     line_ms: u64,
-    /// In Auto or YOLO, what the last look found for the requests that
-    /// wait for the mode (`autonomy::mode_waiting_on`); none before the
-    /// first look.
-    pub waiting_on: Option<crate::autonomy::ModeWait>,
+    /// In Auto or YOLO, what the last look found (`set_mode_wait`).
+    waiting_on: Option<crate::autonomy::ModeWait>,
+    /// What the last look made while a call waited for each request found
+    /// (`autonomy::mode_waiting_on`); none before the first since its
+    /// latest call came to wait.
+    waits: BTreeMap<RequestId, crate::autonomy::ModeWait>,
     /// Displays `debugShow hands-wait` shows the hands line on.
     pub hands_preview: BTreeSet<DisplayId>,
 }
@@ -531,6 +533,7 @@ impl InputQueue {
             hold: None,
             line_ms: WAITING_LINE_MS,
             waiting_on: None,
+            waits: BTreeMap::new(),
             hands_preview: BTreeSet::new(),
         }
     }

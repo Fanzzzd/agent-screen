@@ -135,6 +135,7 @@ impl InputQueue {
                 EnqueueError::Closed => "the queue's display lifetime has ended",
             }.to_string()
         })?;
+        self.waits.remove(&id);
         // The caller waits for a request it can run. One without a plan
         // only asks, and must not hold a grant.
         match plan {
@@ -488,6 +489,7 @@ impl InputQueue {
             return None;
         }
         let now = self.now();
+        self.waits.remove(&id);
         let seat = self.queue.attach(id, now);
         self.tick();
         seat
@@ -551,10 +553,11 @@ impl InputQueue {
         keep
     }
 
-    /// Request `id` waits for the mode, and the last look found no screen of
-    /// the user's to show the Red Glow on.
+    /// Request `id` waits for the mode, and a look since its latest call
+    /// came to wait found no screen of the user's to show the Red Glow on.
     fn lacks_user_screen(&self, id: RequestId) -> bool {
-        self.waiting_on == Some(ModeWait::Blocked(Blocker::NoUserScreen)) && self.mode_waits(id)
+        self.waits.get(&id) == Some(&ModeWait::Blocked(Blocker::NoUserScreen))
+            && self.mode_waits(id)
     }
 
     /// Return the last observer's answer before retiring a one-shot loan.

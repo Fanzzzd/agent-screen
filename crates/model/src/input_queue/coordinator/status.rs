@@ -202,7 +202,7 @@ impl InputQueue {
                         "queued" if self.mode_waits(request.id) => Some(
                             crate::autonomy::mode_waiting_on(
                                 request.attached(),
-                                self.waiting_on,
+                                self.waits.get(&request.id).copied(),
                             ),
                         ),
                         "queued" if self.asks(request.id) => Some("approval"),
@@ -211,9 +211,10 @@ impl InputQueue {
                         _ => None,
                     },
                     "lastWaitingOn": self
-                        .waiting_on
+                        .waits
+                        .get(&request.id)
                         .filter(|_| !request.attached() && self.mode_waits(request.id))
-                        .map(crate::autonomy::ModeWait::waiting_on),
+                        .map(|wait| wait.waiting_on()),
                 })
             })
             .collect();

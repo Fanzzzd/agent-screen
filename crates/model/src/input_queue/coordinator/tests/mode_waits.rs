@@ -3,6 +3,10 @@
 
 use super::*;
 use crate::autonomy::{Blocker, Busy, ModeWait};
+use crate::input_queue::Seat;
+
+/// How a call comes to wait again for a request.
+type Again = fn(&mut InputQueue, &Owner, RequestId) -> Option<Seat>;
 
 /// With the lid closed no wait can help, so a call leaves at once, and its
 /// request runs only for a call that waits after a screen is back.
@@ -16,10 +20,10 @@ fn with_no_user_screen_a_call_leaves_at_once_and_its_request_never_runs_late() {
         let mut seat = input.submitter_seat(id);
 
         // The user's hands can come to rest: the call keeps waiting.
-        input.waiting_on = Some(ModeWait::Hands(Busy::Active));
+        input.set_mode_wait(Some(ModeWait::Hands(Busy::Active)));
         assert!(input.wait_look(Some(id), true, &mut seat, false, false));
 
-        input.waiting_on = Some(ModeWait::Blocked(Blocker::NoUserScreen));
+        input.set_mode_wait(Some(ModeWait::Blocked(Blocker::NoUserScreen)));
         assert!(!input.wait_look(Some(id), true, &mut seat, false, false));
         let r = req_status(&input, &a, id);
         assert_eq!(r["state"], "queued");
@@ -28,7 +32,7 @@ fn with_no_user_screen_a_call_leaves_at_once_and_its_request_never_runs_late() {
         assert!(r["timing"]["allowedAt"].is_null());
 
         // A screen is back: nothing runs for the call that left.
-        input.waiting_on = None;
+        input.set_mode_wait(None);
         assert!(!input.mode_wanted());
         assert!(!input.open_by_mode(mode));
         assert!(input.start_loan().is_none());
@@ -40,27 +44,111 @@ fn with_no_user_screen_a_call_leaves_at_once_and_its_request_never_runs_late() {
     }
 }
 
-/// A detached request still says what held it back as its call left.
+/// What held a request back is its own: once its last call has left, neither
+/// an idle queue nor a look for another session's request changes it.
 #[test]
-fn a_call_that_timed_out_reads_what_it_last_waited_on() {
+fn a_detached_request_keeps_what_it_last_waited_on() {
+    set_mode(Mode::Yolo);
+    let (mut input, a, b) = two();
+    let first = submit(&mut input, &a, "drag", "Drag", Some(plan(1.0)));
+    let mut seat = input.submitter_seat(first);
+    let mut other = input.attach(first);
+    input.set_mode_wait(Some(ModeWait::Hands(Busy::SystemPrompt)));
+    assert!(!input.wait_look(Some(first), true, &mut other, true, false));
+    // Another call still waits, so the next look is this request's too.
+    input.set_mode_wait(Some(ModeWait::Blocked(Blocker::Glow)));
+    let r = req_status(&input, &a, first);
+    assert_eq!(r["waitingOn"], "glowUnavailable");
+    assert!(r["lastWaitingOn"].is_null());
+    assert!(!input.wait_look(Some(first), true, &mut seat, true, false));
+
+    let last = |input: &InputQueue| {
+        let r = req_status(input, &a, first);
+        assert_eq!(r["waitingOn"], "detached");
+        r["lastWaitingOn"].clone()
+    };
+    assert_eq!(last(&input), "glowUnavailable");
+    input.set_mode_wait(None);
+    assert_eq!(last(&input), "glowUnavailable");
+    let second = submit(&mut input, &b, "drag", "Drag", Some(plan(1.0)));
+    input.set_mode_wait(Some(ModeWait::Hands(Busy::Active)));
+    assert_eq!(req_status(&input, &b, second)["waitingOn"], "userActive");
+    assert_eq!(last(&input), "glowUnavailable");
+
+    // The wait of a mode is not Ask's.
+    set_mode(Mode::Ask);
+    assert!(req_status(&input, &a, first)["lastWaitingOn"].is_null());
+}
+
+/// The grant a mode opened ends for want of a glow: the reason, found while
+/// the grant is still open, is the request's.
+#[test]
+fn a_grant_that_ends_with_no_glow_tells_its_request_why() {
     set_mode(Mode::Yolo);
     let (mut input, a) = one();
     let id = submit(&mut input, &a, "drag", "Drag", Some(plan(1.0)));
     let mut seat = input.submitter_seat(id);
-    assert!(req_status(&input, &a, id)["lastWaitingOn"].is_null());
+    assert!(input.open_by_mode(Mode::Yolo));
+    input.set_mode_wait(Some(ModeWait::Blocked(Blocker::Glow)));
+    input.revoke();
+    settle(&mut input);
+    assert_eq!(req_status(&input, &a, id)["waitingOn"], "glowUnavailable");
     assert!(!input.wait_look(Some(id), true, &mut seat, true, false));
-    for (wait, name) in [
-        (ModeWait::Blocked(Blocker::Glow), "glowUnavailable"),
-        (ModeWait::Hands(Busy::SystemPrompt), "systemPrompt"),
-    ] {
-        input.waiting_on = Some(wait);
-        let r = req_status(&input, &a, id);
-        assert_eq!(r["waitingOn"], "detached");
-        assert_eq!(r["lastWaitingOn"], name);
+    assert_eq!(
+        req_status(&input, &a, id)["lastWaitingOn"],
+        "glowUnavailable"
+    );
+}
+
+/// Only a look made while a call waits can end that call's wait: one that
+/// comes as a screen is back is not turned away by what an earlier call met.
+#[test]
+fn a_new_wait_is_not_ended_by_an_earlier_calls_missing_screen() {
+    let no_screen = Some(ModeWait::Blocked(Blocker::NoUserScreen));
+    set_mode(Mode::Auto);
+    let (mut input, a, b) = two();
+    let first = submit(&mut input, &a, "drag", "Drag", Some(plan(1.0)));
+    let mut seat = input.submitter_seat(first);
+    input.set_mode_wait(no_screen);
+    assert!(!input.wait_look(Some(first), true, &mut seat, false, false));
+
+    // A new request, before any look.
+    let second = submit(&mut input, &b, "drag", "Drag", Some(plan(1.0)));
+    let mut seat = input.submitter_seat(second);
+    assert_eq!(req_status(&input, &b, second)["waitingOn"], "pending");
+    assert!(input.wait_look(Some(second), true, &mut seat, false, false));
+    input.set_mode_wait(no_screen);
+    assert!(!input.wait_look(Some(second), true, &mut seat, false, false));
+
+    // `input_queue wait`, a retried action and a repeated ask wait anew.
+    let ways: [Again; 3] = [
+        |input, _, id| input.attach(id),
+        |input, a, id| {
+            assert_eq!(input.join(a, "drag"), Some(id));
+            input.submitter_seat(id)
+        },
+        |input, a, id| {
+            assert_eq!(submit(input, a, "drag", "Drag", Some(plan(1.0))), id);
+            input.submitter_seat(id)
+        },
+    ];
+    for again in ways {
+        let mut seat = again(&mut input, &a, first);
+        assert!(seat.is_some());
+        let r = req_status(&input, &a, first);
+        assert_eq!(r["waitingOn"], "pending");
+        assert!(r["lastWaitingOn"].is_null());
+        assert!(input.wait_look(Some(first), true, &mut seat, false, false));
+        // Still no screen: this wait's own look ends it.
+        input.set_mode_wait(no_screen);
+        assert!(!input.wait_look(Some(first), true, &mut seat, false, false));
     }
-    // The wait of a mode is not Ask's.
-    set_mode(Mode::Ask);
-    assert!(req_status(&input, &a, id)["lastWaitingOn"].is_null());
+
+    // A screen is back: the wait goes on until the grant opens.
+    let mut seat = input.attach(first);
+    assert!(input.wait_look(Some(first), true, &mut seat, false, false));
+    assert!(input.open_by_mode(Mode::Auto));
+    assert_eq!(start_id(&mut input), Some(first));
 }
 
 /// A stalled click leaves nothing behind: another session that later gets a
@@ -74,10 +162,10 @@ fn a_stalled_click_does_not_hold_back_the_next_session_on_a_reused_display() {
     // The screens go as the grant opens: it ends with no loan, and the
     // next look says why.
     assert!(input.open_by_mode(Mode::Yolo));
-    input.waiting_on = Some(ModeWait::Blocked(Blocker::Glow));
+    input.set_mode_wait(Some(ModeWait::Blocked(Blocker::Glow)));
     input.revoke();
     settle(&mut input);
-    input.waiting_on = Some(ModeWait::Blocked(Blocker::NoUserScreen));
+    input.set_mode_wait(Some(ModeWait::Blocked(Blocker::NoUserScreen)));
     let mut seat = input.submitter_seat(first);
     assert!(!input.wait_look(Some(first), true, &mut seat, false, false));
     assert_eq!(input.withdraw(&a, first), Ok(true));
@@ -88,6 +176,7 @@ fn a_stalled_click_does_not_hold_back_the_next_session_on_a_reused_display() {
     let right = |app| Some(click_plan(9, None, 9, "right_click", app));
     let second = submit(&mut input, &b, "right", "Menu", right("Chat"));
     let mut seat = input.submitter_seat(second);
+    input.set_mode_wait(Some(ModeWait::Blocked(Blocker::NoUserScreen)));
     assert!(!input.wait_look(Some(second), true, &mut seat, false, false));
     let r = req_status(&input, &b, second);
     assert_eq!(r["state"], "queued");
@@ -95,7 +184,7 @@ fn a_stalled_click_does_not_hold_back_the_next_session_on_a_reused_display() {
     assert!(input.start_loan().is_none());
 
     // A screen is back: the new session's next right click runs, alone.
-    input.waiting_on = None;
+    input.set_mode_wait(None);
     assert_eq!(input.withdraw(&b, second), Ok(true));
     let third = submit(&mut input, &b, "again", "Menu", right("Chat"));
     assert!(input.open_by_mode(Mode::Yolo));

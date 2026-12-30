@@ -9,6 +9,8 @@
 //! - With a screen back, the click that no call waits on stays unsent, and
 //!   so does the withdrawn one.
 //! - A later right click in another app gets the same answer.
+//! - So does a click whose screen goes off while the app reads the hands
+//!   (`debugAutonomy lidCloses`): the check before the grant finds it.
 //!
 //!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e noscreen
 //!
@@ -239,6 +241,35 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         "a later right click in another app says so within seconds too",
         error.code == "input_pending" && error.message.contains("noUserScreen") && took < 10.0,
         format!("{took:.1} s: {}", error.message),
+    );
+    queue(
+        "withdraw",
+        &queue("status", &Value::Null)?["requests"][0]["requestId"],
+    )?;
+
+    // The lid closes between the check that starts a look at the hands and
+    // the grant that look leads to.
+    control.call(
+        "debugAutonomy",
+        json!({ "noUserScreen": false, "lidCloses": true }),
+    )?;
+    let error = button
+        .click("left")?
+        .error
+        .context("the click ran as the screen went off")?;
+    let status = queue("status", &Value::Null)?;
+    let request = status["requests"]
+        .as_array()
+        .and_then(|all| all.iter().find(|r| r["state"] == "queued"))
+        .cloned()
+        .context("the click's request")?;
+    check(
+        "a screen that goes off during the look at the hands opens no grant either",
+        error.message.contains("noUserScreen")
+            && request["timing"]["allowedAt"].is_null()
+            && request["timing"]["startedAt"].is_null()
+            && unclicked()?,
+        format!("{}: {request}", error.message),
     );
     Ok(())
 }
