@@ -29,18 +29,11 @@ enum AdbTarget {
 }
 
 impl AdbTarget {
-    fn check_epoch(&self) -> Result<(), String> {
+    fn daemon_lease(&self) -> Result<Option<android::AdbDaemonLease>, String> {
         match self {
-            Self::Transport { adb_epoch, .. } => {
-                if crate::phone::hub::adb_daemon_epoch() != *adb_epoch {
-                    return Err(
-                        "ADB daemon restarted; rediscover the phone before continuing".into(),
-                    );
-                }
-                Ok(())
-            }
+            Self::Transport { adb_epoch, .. } => android::adb_daemon_lease(*adb_epoch).map(Some),
             #[cfg(test)]
-            Self::Serial(_) => Ok(()),
+            Self::Serial(_) => Ok(None),
         }
     }
 
@@ -78,6 +71,7 @@ pub(crate) struct Session {
     ended: Arc<AtomicBool>,
     frames: Arc<AtomicU64>,
     child: Option<Child>,
+    _daemon_lease: Option<android::AdbDaemonLease>,
     reader: Option<JoinHandle<()>>,
 }
 
@@ -161,29 +155,18 @@ impl Session {
             port,
             forwarded: true,
             child: None,
+            _daemon_lease: None,
         };
         check_cancelled()?;
-        half.child = Some(spawn_server(&target, serial, scid)?);
+        let (child, daemon_lease) = spawn_server(&target, serial, scid)?;
+        half.child = Some(child);
+        half._daemon_lease = daemon_lease;
 
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
         let mut video = connect_video(addr, &mut half, &startup_cancelled)?;
         check_cancelled()?;
-        let control_socket = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-            .map_err(|e| format!("scrcpy control socket: {e}"))?;
-        if let Err(e) = control_socket.set_nodelay(true) {
-            tracing::warn!(
-                "scrcpy: failed to enable TCP_NODELAY on control socket for {serial}: {e}"
-            );
-        }
-        control_socket
-            .set_write_timeout(Some(CONTROL_WRITE_TIMEOUT))
-            .map_err(|e| format!("scrcpy control socket write timeout: {e}"))?;
-        let control_shutdown = control_socket
-            .try_clone()
-            .map_err(|e| format!("scrcpy control socket clone: {e}"))?;
-        let control_incoming = control_socket
-            .try_clone()
-            .map_err(|e| format!("scrcpy control socket clone: {e}"))?;
+        let (control_socket, control_shutdown, control_incoming) =
+            connect_control_sockets(addr, serial)?;
         // Connected: the tunnel has done its job, as the official client does.
         // If removal fails, `half.forwarded` remains `true` so `Session::drop` retries it.
         half.remove_forward();
@@ -227,6 +210,7 @@ impl Session {
 
         let forwarded = std::mem::take(&mut half.forwarded);
         let child = half.child.take();
+        let daemon_lease = half._daemon_lease.take();
         let session = Self {
             serial: half.serial.clone(),
             target: half.target.clone(),
@@ -239,6 +223,7 @@ impl Session {
             ended,
             frames,
             child,
+            _daemon_lease: daemon_lease,
             reader: Some(reader),
         };
         if !register(&session.control, || !startup_cancelled()) {
@@ -319,6 +304,7 @@ struct Starting {
     port: u16,
     forwarded: bool,
     child: Option<Child>,
+    _daemon_lease: Option<android::AdbDaemonLease>,
 }
 
 impl Starting {
@@ -386,6 +372,29 @@ fn parse_tcp0_forward_port(stdout: &[u8]) -> Result<u16, String> {
         ));
     }
     Err("adb forward tcp:0 returned no port".into())
+}
+
+/// Open scrcpy's control socket and return its write, shutdown, and incoming
+/// clones.
+fn connect_control_sockets(
+    addr: SocketAddr,
+    serial: &str,
+) -> Result<(TcpStream, TcpStream, TcpStream), String> {
+    let control_socket = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|e| format!("scrcpy control socket: {e}"))?;
+    if let Err(e) = control_socket.set_nodelay(true) {
+        tracing::warn!("scrcpy: failed to enable TCP_NODELAY on control socket for {serial}: {e}");
+    }
+    control_socket
+        .set_write_timeout(Some(CONTROL_WRITE_TIMEOUT))
+        .map_err(|e| format!("scrcpy control socket write timeout: {e}"))?;
+    let control_shutdown = control_socket
+        .try_clone()
+        .map_err(|e| format!("scrcpy control socket clone: {e}"))?;
+    let control_incoming = control_socket
+        .try_clone()
+        .map_err(|e| format!("scrcpy control socket clone: {e}"))?;
+    Ok((control_socket, control_shutdown, control_incoming))
 }
 
 /// Read scrcpy's initial device name, codec ID, and session dimensions, then
@@ -461,11 +470,21 @@ fn push_server(target: &AdbTarget, serial: &str, jar: &std::path::Path) -> Resul
         .map_err(|e| format!("could not push scrcpy-server to {serial}: {e}"))
 }
 
-fn spawn_server(target: &AdbTarget, serial: &str, scid: u32) -> Result<Child, String> {
-    target.check_epoch()?;
+fn spawn_server(
+    target: &AdbTarget,
+    serial: &str,
+    scid: u32,
+) -> Result<(Child, Option<android::AdbDaemonLease>), String> {
+    let lease = target.daemon_lease()?;
     let adb = android::adb_path().ok_or("adb not found")?;
     let (flag, target_val) = target.flag_and_value();
-    let mut child = Command::new(adb)
+    let mut cmd = Command::new(adb);
+    if let Some(ref lease) = lease {
+        for (key, val) in lease.env_vars() {
+            cmd.env(key, val);
+        }
+    }
+    let mut child = cmd
         .args([flag, target_val, "shell"])
         .arg(format!("CLASSPATH={DEVICE_JAR}"))
         .args(["app_process", "/", "com.genymobile.scrcpy.Server"])
@@ -475,6 +494,10 @@ fn spawn_server(target: &AdbTarget, serial: &str, scid: u32) -> Result<Child, St
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not start scrcpy-server: {e}"))?;
+    if lease.as_ref().is_some_and(|l| !l.is_valid()) {
+        reap(child, Duration::ZERO);
+        return Err("ADB daemon restarted; rediscover the phone before continuing".into());
+    }
     // The server logs warnings and errors; keep them in the app's log.
     for pipe in [
         child
@@ -513,7 +536,7 @@ fn spawn_server(target: &AdbTarget, serial: &str, scid: u32) -> Result<Child, St
             return Err(format!("could not spawn scrcpy-server log reader: {err}"));
         }
     }
-    Ok(child)
+    Ok((child, lease))
 }
 
 /// Connect the video socket. The tunnel accepts before the server listens,

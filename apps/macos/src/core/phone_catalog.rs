@@ -201,8 +201,14 @@ impl Catalog {
             self.added.0.contains_key(id)
                 || self.added.0.values().any(|entry| entry.routes.contains(id))
         });
+        crate::phone::android::poll_adb_daemon_liveness();
+        let current_adb_epoch = crate::phone::hub::adb_daemon_epoch();
         for p in self.found.values_mut() {
-            if is_android(p) && !scan.hardware.contains_key(&p.id) {
+            let has_current_transport = scan
+                .transports
+                .get(&p.id)
+                .is_some_and(|(_, epoch)| *epoch == current_adb_epoch);
+            if is_android(p) && (!scan.hardware.contains_key(&p.id) || !has_current_transport) {
                 p.available = false;
                 p.status_note.get_or_insert_with(|| {
                     "Cannot confirm Android identity. Enable USB debugging and reconnect."
@@ -220,7 +226,7 @@ impl Catalog {
         self.transports = scan
             .transports
             .into_iter()
-            .filter(|(id, _)| self.identified.contains(id))
+            .filter(|(id, (_, epoch))| self.identified.contains(id) && *epoch == current_adb_epoch)
             .collect();
         for (id, serial) in scan.hardware {
             self.hardware.insert(id, format!("hardware:{serial}"));
@@ -262,8 +268,11 @@ impl Catalog {
     }
 
     pub(crate) fn transport(&self, id: &str) -> Option<(&str, u64)> {
+        crate::phone::android::poll_adb_daemon_liveness();
+        let current_adb_epoch = crate::phone::hub::adb_daemon_epoch();
         self.transports
             .get(id)
+            .filter(|(_, epoch)| *epoch == current_adb_epoch)
             .map(|(tid, epoch)| (tid.as_str(), *epoch))
     }
 
@@ -308,7 +317,7 @@ impl Catalog {
         !is_android(info)
             || (info.available
                 && self.identified.contains(&info.id)
-                && self.transports.contains_key(&info.id))
+                && self.transport(&info.id).is_some())
     }
 
     fn select(&mut self, id: &str) -> bool {
@@ -494,6 +503,7 @@ mod tests {
         }
     }
     fn scan(entries: &[(&str, &str)]) -> Discovery {
+        let adb_epoch = crate::phone::hub::adb_daemon_epoch();
         Discovery {
             devices: entries.iter().map(|(addr, _)| android(addr)).collect(),
             hardware: entries
@@ -504,7 +514,7 @@ mod tests {
             transports: entries
                 .iter()
                 .filter(|(_, key)| !key.is_empty())
-                .map(|(addr, key)| (android_id(addr), (format!("t-{key}"), 0)))
+                .map(|(addr, key)| (android_id(addr), (format!("t-{key}"), adb_epoch)))
                 .collect(),
             ..Discovery::default()
         }
@@ -512,6 +522,7 @@ mod tests {
 
     #[test]
     fn discovered_does_not_mean_added() {
+        let _epoch = crate::phone::hub::adb_epoch_test_lock().read();
         let mut catalog = Catalog::default();
         catalog.update(scan(&[("a", "one"), ("b", "two")]));
         assert_eq!(catalog.candidates().len(), 2);
@@ -525,6 +536,7 @@ mod tests {
 
     #[test]
     fn usb_and_two_addresses_share_one_choice_not_its_grant() {
+        let _epoch = crate::phone::hub::adb_epoch_test_lock().read();
         let mut catalog = Catalog::default();
         catalog.update(scan(&[
             ("usb", "physical"),
@@ -557,6 +569,7 @@ mod tests {
 
     #[test]
     fn an_approval_needs_the_device_it_named_to_be_recognized() {
+        let _epoch = crate::phone::hub::adb_epoch_test_lock().read();
         let mut catalog = Catalog::default();
         catalog.update(scan(&[("usb", "first")]));
         let asked = catalog.asked(&android("usb"));
@@ -574,6 +587,7 @@ mod tests {
 
     #[test]
     fn a_scan_that_ends_after_a_later_one_is_outdated() {
+        let _epoch = crate::phone::hub::adb_epoch_test_lock().read();
         let mut catalog = Catalog::default();
         let at = |started| Discovery {
             started,
@@ -586,6 +600,7 @@ mod tests {
 
     #[test]
     fn an_android_device_that_cannot_be_read_is_not_usable() {
+        let _epoch = crate::phone::hub::adb_epoch_test_lock().read();
         let mut catalog = Catalog::default();
         catalog.update(scan(&[("usb", "")]));
         assert!(!catalog.select("android:usb") && !catalog.recognized("android:usb"));
@@ -599,6 +614,7 @@ mod tests {
 
     #[test]
     fn an_unidentified_device_at_an_added_address_stays_unnamed() {
+        let _epoch = crate::phone::hub::adb_epoch_test_lock().read();
         let addr = "192.168.0.2:5555";
         let id = android_id(addr);
         let mut catalog = Catalog::default();
@@ -615,6 +631,7 @@ mod tests {
 
     #[test]
     fn another_device_at_the_address_voids_a_waiting_request() {
+        let _epoch = crate::phone::hub::adb_epoch_test_lock().read();
         let mut catalog = Catalog::default();
         catalog.update(scan(&[("usb", "first"), ("other", "kept")]));
         for (req, addr) in [(1, "usb"), (2, "other")] {
@@ -629,6 +646,7 @@ mod tests {
 
     #[test]
     fn another_emulator_on_a_reused_port_gets_no_access() {
+        let _epoch = crate::phone::hub::adb_epoch_test_lock().read();
         let emulator = |avd: &str| {
             let mut found = scan(&[("emulator-5554", avd)]);
             found.devices[0].is_physical = false;
@@ -649,6 +667,8 @@ mod tests {
 
     #[test]
     fn unverified_addresses_and_reused_ips_get_no_access() {
+        let _epoch = crate::phone::hub::adb_epoch_test_lock().write();
+        let epoch0 = crate::phone::hub::adb_daemon_epoch();
         let mut catalog = Catalog::default();
         let addr = "192.168.0.2:5555";
         let id = android_id(addr);
@@ -662,7 +682,7 @@ mod tests {
         );
         assert!(!catalog.selected(&id));
         // The replacement's own verified transport stays selectable immediately.
-        assert_eq!(catalog.transport(&id), Some(("t-second", 0)));
+        assert_eq!(catalog.transport(&id), Some(("t-second", epoch0)));
         assert!(catalog.select(&id));
 
         // An Android device without a verified transport cannot be selected.
@@ -670,6 +690,21 @@ mod tests {
         no_transport.transports.clear();
         catalog.update(no_transport);
         assert!(!catalog.select(&android_id("usb-missing-tid")));
+
+        // Invalidating Android routes makes stale-epoch transports unselectable
+        // and causes stale discoveries to be rejected.
+        let stale_scan_before = scan(&[("usb-stale", "fourth")]);
+        let stale_scan_after = scan(&[("usb-stale", "fourth")]);
+        catalog.update(stale_scan_before);
+        let stale_id = android_id("usb-stale");
+        assert!(catalog.can_select(&catalog.found[&stale_id]));
+        crate::phone::hub::invalidate_all_android_routes();
+        assert!(!catalog.can_select(&catalog.found[&stale_id]));
+        assert!(!catalog.select(&stale_id));
+        assert_eq!(catalog.transport(&stale_id), None);
+        catalog.update(stale_scan_after);
+        assert!(!catalog.found[&stale_id].available);
+        assert!(!catalog.select(&stale_id));
     }
 
     #[test]

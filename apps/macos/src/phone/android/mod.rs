@@ -6,6 +6,7 @@
 //! behind `PhoneDriver`.
 
 mod actions;
+mod adb_daemon;
 mod adb_exec;
 mod adb_path;
 mod capture;
@@ -16,6 +17,10 @@ use super::WarnThrottle;
 use std::sync::OnceLock;
 use std::time::Duration;
 
+pub(crate) use adb_daemon::{
+    AdbDaemonLease, is_epoch_live as is_adb_epoch_live, lease_for_epoch as adb_daemon_lease,
+    poll_anchor_liveness as poll_adb_daemon_liveness,
+};
 #[cfg(test)]
 pub(crate) use adb_exec::run_adb_checked as adb;
 pub(crate) use adb_exec::{

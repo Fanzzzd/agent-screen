@@ -25,12 +25,28 @@ pub(crate) fn run_cmd_with_timeout<S: AsRef<OsStr>>(
     args: &[S],
     timeout: Duration,
 ) -> Result<Output, String> {
+    run_cmd_with_env_and_timeout(program, args, &[], timeout)
+}
+
+/// Run an external CLI helper with explicit environment overrides and a hard
+/// wall-clock timeout.
+pub(crate) fn run_cmd_with_env_and_timeout<S: AsRef<OsStr>>(
+    program: &Path,
+    args: &[S],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<Output, String> {
     log_spawn(program, args);
     let label = program
         .file_name()
         .and_then(|s| s.to_str())
         .unwrap_or("command");
-    output_within(Command::new(program).args(args), timeout).map_err(|e| format!("{label} {e}"))
+    let mut cmd = Command::new(program);
+    cmd.args(args);
+    for (key, val) in envs {
+        cmd.env(key, val);
+    }
+    output_within(&mut cmd, timeout).map_err(|e| format!("{label} {e}"))
 }
 
 #[cfg(test)]

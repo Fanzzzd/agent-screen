@@ -21,8 +21,14 @@
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e phoneadd
 
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
 use std::path::Path;
 use std::process::ExitCode;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::thread::JoinHandle;
+use std::time::Duration;
 
 use agent_screen_tests::control::Reply;
 use agent_screen_tests::{
@@ -49,10 +55,15 @@ fn main() -> ExitCode {
 
         stop_test_app();
         let before = set_autonomy_file(&json!({ "mode": "ask", "protected": [] }))?;
+        let adb_daemon = FakeAdbDaemon::start()?;
+        let adb_port = adb_daemon.port.to_string();
+        let adb_socket = format!("tcp:127.0.0.1:{}", adb_daemon.port);
         let adb = root().join("tests/e2e/fixtures/adb/adb");
         let result = start_test_app(&[
             ("ADB", &adb.to_string_lossy()),
             ("FAKE_ADB_DIR", &dir.to_string_lossy()),
+            ("ANDROID_ADB_SERVER_PORT", &adb_port),
+            ("ANDROID_ADB_SERVER_SOCKET", &adb_socket),
         ])
         .and_then(|()| test(&dir));
         if let Ok(control) = Control::connect() {
@@ -67,10 +78,74 @@ fn main() -> ExitCode {
                 .ok();
         }
         stop_test_app();
+        drop(adb_daemon);
         put_back_autonomy(before);
         fs_err::remove_dir_all(&dir).ok();
         result
     })
+}
+
+/// Stand-in ADB daemon socket so production's fail-closed `host:track-devices`
+/// daemon anchor stays pinned while the shell `fixtures/adb/adb` script runs.
+struct FakeAdbDaemon {
+    port: u16,
+    stop: Arc<AtomicBool>,
+    thread: Option<JoinHandle<()>>,
+}
+
+impl FakeAdbDaemon {
+    fn start() -> Result<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").context("bind fake ADB daemon")?;
+        let port = listener.local_addr()?.port();
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_bg = Arc::clone(&stop);
+        let thread = std::thread::spawn(move || {
+            let mut held = Vec::new();
+            while !stop_bg.load(Ordering::Acquire) {
+                let Ok((mut conn, _)) = listener.accept() else {
+                    break;
+                };
+                if stop_bg.load(Ordering::Acquire) {
+                    break;
+                }
+                conn.set_read_timeout(Some(Duration::from_secs(2))).ok();
+                let mut len_hex = [0u8; 4];
+                if conn.read_exact(&mut len_hex).is_err() {
+                    continue;
+                }
+                let Some(len) = std::str::from_utf8(&len_hex)
+                    .ok()
+                    .and_then(|s| usize::from_str_radix(s, 16).ok())
+                    .filter(|&n| n <= 4096)
+                else {
+                    continue;
+                };
+                let mut payload = vec![0u8; len];
+                if conn.read_exact(&mut payload).is_err() {
+                    continue;
+                }
+                if payload == b"host:track-devices" && conn.write_all(b"OKAY").is_ok() {
+                    held.push(conn);
+                }
+            }
+        });
+        Ok(Self {
+            port,
+            stop,
+            thread: Some(thread),
+        })
+    }
+}
+
+impl Drop for FakeAdbDaemon {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::Release);
+        let addr = SocketAddr::from(([127, 0, 0, 1], self.port));
+        TcpStream::connect_timeout(&addr, Duration::from_millis(100)).ok();
+        if let Some(thread) = self.thread.take() {
+            thread.join().ok();
+        }
+    }
 }
 
 /// Connect a device to the stand-in adb.

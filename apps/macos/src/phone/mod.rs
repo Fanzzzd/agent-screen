@@ -24,7 +24,7 @@ mod warn;
 pub(crate) mod window;
 pub(crate) mod xcode;
 
-pub(crate) use exec::run_cmd_with_timeout;
+pub(crate) use exec::{run_cmd_with_env_and_timeout, run_cmd_with_timeout};
 pub(crate) use hub::{
     caps, debug_state, disconnected, discover_all, mirroring_installed, open_iphone_mirroring,
     released, restart_adb, revoke_route_generation, route_generation, set_verified_transport,

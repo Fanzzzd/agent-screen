@@ -144,12 +144,21 @@ pub(crate) fn discover(scan: Scan) -> Discovery {
                 let hardware: BTreeMap<String, String> = devices
                     .iter()
                     .filter(|p| p.available)
+                    .filter(|p| {
+                        adb_transports
+                            .get(&p.serial)
+                            .is_some_and(|(_, epoch)| android::is_adb_epoch_live(*epoch))
+                    })
                     .filter_map(|p| Some((p.id.clone(), identities.get(&p.serial)?.clone())))
                     .collect();
                 let transports = devices
                     .iter()
                     .filter(|p| p.available && hardware.contains_key(&p.id))
-                    .filter_map(|p| Some((p.id.clone(), adb_transports.get(&p.serial)?.clone())))
+                    .filter_map(|p| {
+                        let (tid, epoch) = adb_transports.get(&p.serial)?;
+                        android::is_adb_epoch_live(*epoch)
+                            .then(|| (p.id.clone(), (tid.clone(), *epoch)))
+                    })
                     .collect();
                 Discovery {
                     devices,
@@ -305,6 +314,29 @@ pub(crate) fn invalidate_all_android_routes() {
             state.adb_transport = None;
         }
     }
+}
+
+/// Atomically invalidate all Android routes only if `adb_daemon_epoch` is
+/// still at `expected_epoch`, so a stale daemon watcher cannot clobber a
+/// newer daemon's routes.
+pub(crate) fn invalidate_android_routes_if_epoch(expected_epoch: u64) {
+    let mut reg = route_registry().lock();
+    if reg.adb_daemon_epoch != expected_epoch {
+        return;
+    }
+    reg.adb_daemon_epoch = reg.adb_daemon_epoch.wrapping_add(1);
+    for (id, state) in &mut reg.routes {
+        if id.starts_with("android:") {
+            state.generation = state.generation.wrapping_add(1);
+            state.adb_transport = None;
+        }
+    }
+}
+
+#[cfg(test)]
+pub(crate) fn adb_epoch_test_lock() -> &'static parking_lot::RwLock<()> {
+    static LOCK: OnceLock<parking_lot::RwLock<()>> = OnceLock::new();
+    LOCK.get_or_init(|| parking_lot::RwLock::new(()))
 }
 
 /// Current route generation for `phone_id` (0 before any revocation).
@@ -610,6 +642,7 @@ mod tests {
 
     #[test]
     fn verified_transport_is_cleared_on_revocation_and_daemon_restart() {
+        let _epoch_guard = adb_epoch_test_lock().write();
         let id = "android:verified-transport-test";
         let gen0 = route_generation(id);
         let epoch0 = adb_daemon_epoch();
