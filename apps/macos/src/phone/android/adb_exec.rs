@@ -122,21 +122,23 @@ pub(crate) fn disconnect_wireless(addr: &str) -> Result<String, String> {
     Ok(stdout)
 }
 
-/// Whether `adb` reported starting a fresh daemon during this invocation.
-pub(super) fn adb_started_daemon(stdout: &[u8], stderr: &[u8]) -> bool {
-    for stream in [stdout, stderr] {
-        let lower = String::from_utf8_lossy(stream).to_ascii_lowercase();
-        if lower.contains("daemon not running") || lower.contains("daemon started successfully") {
-            return true;
-        }
-    }
-    false
+/// Whether an unproxied `adb` invocation reported starting a fresh daemon on
+/// `stderr`.
+fn adb_started_daemon(stderr: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    lower.contains("daemon not running") || lower.contains("daemon started successfully")
 }
 
-/// Run an `adb` command with a hard wall-clock timeout and concurrent pipe
-/// draining so a hung daemon or large screenshot never wedges Agent Screen.
+/// Run an unproxied `adb` command (`start-server`, `kill-server`, `connect`,
+/// `disconnect`) with a hard wall-clock timeout and concurrent pipe draining.
 pub(super) fn run_adb(args: &[&str], timeout: Duration) -> Result<Output, String> {
-    run_adb_with_envs(args, &[], timeout)
+    let epoch_before = crate::phone::hub::adb_daemon_epoch();
+    let out = run_adb_with_envs(args, &[], timeout)?;
+    if adb_started_daemon(&out.stderr) {
+        adb_daemon::poll_anchor_liveness();
+        crate::phone::hub::invalidate_android_routes_if_epoch(epoch_before);
+    }
+    Ok(out)
 }
 
 fn run_adb_with_envs(
@@ -159,10 +161,6 @@ fn run_adb_with_envs(
             );
             err
         })?;
-    if adb_started_daemon(&out.stdout, &out.stderr) {
-        adb_daemon::retire_anchor();
-        crate::phone::hub::invalidate_all_android_routes();
-    }
     let stdout_lossy = String::from_utf8_lossy(&out.stdout);
     let stderr_lossy = String::from_utf8_lossy(&out.stderr);
     if let Some(line) = adb_server_version_mismatch_line(&stdout_lossy, &stderr_lossy) {
