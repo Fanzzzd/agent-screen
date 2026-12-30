@@ -5,11 +5,15 @@
 
 use super::Button;
 use super::on_agent_display_at;
-use super::worker::Worker;
+use super::worker::{PostedDown, Worker};
 use crate::mac::cg;
 use agent_screen_model::app_turn::What;
 use objc2_app_kit::{NSPasteboard, NSPasteboardNameDrag};
-use objc2_core_graphics::{CGEventFlags, CGWindowLevelForKey, CGWindowLevelKey};
+use objc2_core_graphics::{
+    CGEventFlags, CGEventSource, CGEventSourceStateID, CGMouseButton, CGWindowLevelForKey,
+    CGWindowLevelKey,
+};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 use std::time::{Duration, Instant};
 
@@ -28,6 +32,11 @@ pub(crate) enum Carried {
     Taken,
     /// Nothing at the drop point took it.
     Refused,
+    /// No image showed, and the user or another agent dragged meanwhile, so
+    /// whether this drag opened a session can't be told.
+    Unseen,
+    /// The user's keyboard couldn't be kept theirs, so nothing was dragged.
+    Unkept,
 }
 
 /// How much of an agent's drag went out.
@@ -42,11 +51,50 @@ pub(crate) enum Dragged {
     Nowhere,
 }
 
-/// The drag pasteboard's count. An app writes there right before its
-/// session opens, which is sooner than the image shows.
-pub(super) fn written() -> isize {
-    // SAFETY: AppKit's name constant lives as long as the process.
-    NSPasteboard::pasteboardWithName(unsafe { NSPasteboardNameDrag }).changeCount()
+/// Agents' drags in progress, on every display.
+static DRAGS: AtomicUsize = AtomicUsize::new(0);
+
+/// The drag pasteboard's count when a drag first moved. An app writes there
+/// right before its session opens, which is sooner than the image shows. A
+/// session that is taken at once may end with no image seen.
+pub(super) struct Before {
+    count: isize,
+    /// Set once the count changed: whether only this drag can have done it.
+    ours: Option<bool>,
+}
+
+impl Before {
+    pub(super) fn now() -> Self {
+        DRAGS.fetch_add(1, Ordering::SeqCst);
+        Self {
+            count: Self::count(),
+            ours: None,
+        }
+    }
+
+    fn count() -> isize {
+        // SAFETY: AppKit's name constant lives as long as the process.
+        NSPasteboard::pasteboardWithName(unsafe { NSPasteboardNameDrag }).changeCount()
+    }
+
+    /// Whether the count changed since the last look.
+    fn changed(&mut self) -> bool {
+        if self.ours.is_some() || Self::count() == self.count {
+            return false;
+        }
+        self.ours = Some(DRAGS.load(Ordering::SeqCst) == 1 && !users_button_down());
+        true
+    }
+}
+
+impl Drop for Before {
+    fn drop(&mut self) {
+        DRAGS.fetch_sub(1, Ordering::SeqCst);
+    }
+}
+
+fn users_button_down() -> bool {
+    CGEventSource::button_state(CGEventSourceStateID::HIDSystemState, CGMouseButton::Left)
 }
 
 /// Whether a drag's image shows on an Agent Display.
@@ -89,7 +137,7 @@ impl Worker {
         let Some(g) = &mut self.posted else {
             return false;
         };
-        g.written.take_if(|before| written() != *before).is_some() || image_shows()
+        g.before.as_mut().is_some_and(Before::changed) || image_shows()
     }
 
     fn carry(
@@ -101,13 +149,15 @@ impl Worker {
         let Some(g) = &self.posted else { return false };
         let (target, group, to) = (g.target, g.group, g.drop.unwrap_or(to));
         let started = Instant::now();
+        // The session takes the user's keyboard until it ends.
+        if let Some(keys) = self.posted.as_mut().and_then(|g| g.keys.as_mut()) {
+            keys.hold_keys();
+        }
         // The app's turn is this gesture's already. The session may end in
         // a moment, so the first move goes at once.
-        self.post_drag(to, (target, group), button, flags, allowed);
-        // The session takes the user's keyboard until it ends (`drag_keys`).
-        let front = super::server_front();
-        let _keys = (front > 0 && front != target.pid && front != crate::num::own_pid())
-            .then(|| crate::mac::key_hold::start_yielding(front));
+        if !self.post_drag(to, (target, group), button, flags, allowed) {
+            return false;
+        }
         let mut shows = image_shows();
         while !shows && started.elapsed() < SHOWS_WITHIN {
             thread::sleep(LOOK_EVERY);
@@ -121,17 +171,22 @@ impl Worker {
             }
             shows = image_shows();
         }
-        let taken = !shown || !shows && started.elapsed() < TAKEN_WITHIN;
+        let ours = |g: &PostedDown| g.before.as_ref().and_then(|b| b.ours) == Some(true);
+        let ended = if !shown && self.posted.as_ref().is_some_and(ours) {
+            Carried::Taken
+        } else if !shown {
+            Carried::Unseen
+        } else if !shows && started.elapsed() < TAKEN_WITHIN {
+            Carried::Taken
+        } else {
+            Carried::Refused
+        };
         tracing::debug!(
-            "input: the drag's session ended after {:?}, taken {taken}",
+            "input: the drag's session ended after {:?}: {ended:?}",
             started.elapsed()
         );
         if let Some(g) = &mut self.posted {
-            g.carried = Some(if taken {
-                Carried::Taken
-            } else {
-                Carried::Refused
-            });
+            g.carried = Some(ended);
         }
         true
     }

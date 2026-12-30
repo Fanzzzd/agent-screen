@@ -590,7 +590,10 @@ pub(crate) fn keep_user_window_above(target: WindowTarget) {
     if user_window_below(&order, target.window_id, window_id)
         && let Some(element) = ax::window_element(WindowTarget { pid, window_id })
     {
-        let still = || crate::mac::app::frontmost_pid() == Some(pid);
+        let still = || {
+            crate::mac::app::frontmost_pid() == Some(pid)
+                && ax::focused_window_id(pid) == Some(window_id)
+        };
         let _ = ax::perform_if(&element, "AXRaise", still);
     }
 }

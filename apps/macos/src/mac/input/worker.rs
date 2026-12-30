@@ -1,6 +1,6 @@
 use super::activation::Active;
 use super::drag_keys::KeptKeys;
-use super::drag_session::Carried;
+use super::drag_session::{Before, Carried};
 use super::forwarder::AgentStop;
 use super::hand_back::Restore;
 use super::held_chord::HeldKey;
@@ -46,9 +46,8 @@ pub(super) struct PostedDown {
     pub(super) drop: Option<(f64, f64)>,
     /// Set once a system drag session took the gesture over and ended.
     pub(super) carried: Option<Carried>,
-    /// The drag pasteboard's count before the first move.
-    pub(super) written: Option<isize>,
     /// From its first move on.
+    pub(super) before: Option<Before>,
     pub(super) keys: Option<KeptKeys>,
 }
 

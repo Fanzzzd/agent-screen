@@ -171,3 +171,69 @@ async fn steps_without_an_app_need_a_window_first() {
     assert!(error.message.contains("give app"));
     assert_eq!(methods(&calls), Vec::<String>::new());
 }
+
+#[tokio::test]
+async fn an_app_with_no_window_runs_no_step_in_another_apps() {
+    let mut script = opening();
+    script.extend([
+        opening().remove(0),
+        (
+            "launchApp",
+            Ok(json!({ "note": "Notes is still starting." })),
+        ),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let (control, calls) = scripted(script);
+    let forms = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &forms, &control).await.unwrap();
+    let notes = args(json!({ "app": "Notes", "steps": [{ "do": "click", "element": 2 }] }));
+    let Err(error) = call("operate", &notes, &control).await else {
+        panic!("Notes shows no window");
+    };
+    assert!(
+        error.message.contains("Notes shows no window yet"),
+        "{}",
+        error.message
+    );
+    assert!(!methods(&calls).contains(&"elementAction".to_string()));
+}
+
+#[tokio::test]
+async fn a_refused_drop_stops_before_the_next_step() {
+    let mut script = opening();
+    script.extend([
+        ("drag", Err("Nothing took the drop")),
+        ("listWindows", Ok(windows(&[5]))),
+        ("listWindows", Ok(windows(&[5]))),
+        ("windowState", Ok(state(5, FORM))),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let (control, calls) = scripted(script);
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let steps = args(json!({ "steps": [
+        { "do": "drag", "element": 3, "to_element": 4 },
+        { "do": "click", "element": 2 },
+    ] }));
+    let said = said(&call("operate", &steps, &control).await.unwrap());
+    assert!(said.contains("Step 1 (drag) failed"), "{said}");
+    assert!(!methods(&calls).contains(&"elementAction".to_string()));
+}
+
+#[tokio::test]
+async fn a_closed_menu_lists_its_items_to_press_next() {
+    let mut script = opening();
+    script.extend([
+        (
+            "elementAction",
+            Ok(json!({ "menu": "[7] menuitem \"Archive\"" })),
+        ),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let (control, _) = scripted(script);
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let steps = args(json!({ "steps": [{ "do": "click", "element": 2 }] }));
+    let said = said(&call("operate", &steps, &control).await.unwrap());
+    assert!(said.contains("[7] menuitem \"Archive\""), "{said}");
+}

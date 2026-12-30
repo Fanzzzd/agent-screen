@@ -24,7 +24,7 @@ fn dragging(pid: i32, moved: bool) -> Worker {
         moved,
         drop: None,
         carried: None,
-        written: None,
+        before: None,
         keys: None,
     });
     worker

@@ -77,10 +77,12 @@ impl Worker {
             return false;
         }
         let shown = on_users_screens(window.pid);
+        // Held before the record goes out: a stop may come right after it.
+        self.keep_active(window);
         if self.send_focus_checked(window, window, stopped) != WakeOutcome::Done {
+            self.active = None;
             return false;
         }
-        self.keep_active(window);
         // SAFETY: plain integers in; the native side checks SkyLight's symbols and the front process before posting.
         unsafe { super::SSKeyForHost(window.pid, window.pid, window.window_id) };
         let until = Instant::now() + SETTLE;

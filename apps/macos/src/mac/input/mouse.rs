@@ -1,5 +1,5 @@
 use super::drag_keys::KeptKeys;
-use super::drag_session;
+use super::drag_session::{Before, Carried};
 use super::focus::{Stops, display_of};
 use super::forwarder::AgentStop;
 use super::hand_back::TakenBy;
@@ -219,7 +219,7 @@ impl Worker {
             moved: false,
             drop: None,
             carried: None,
-            written: None,
+            before: None,
             keys: None,
         });
         true
@@ -343,8 +343,8 @@ impl Worker {
             return false;
         };
         let Some(g) = &self.posted else { return false };
-        if g.carried.is_some() {
-            return true;
+        if let Some(ended) = g.carried {
+            return ended != Carried::Unkept;
         }
         let first = !g.moved;
         let (target, group) = (g.target, g.group);
@@ -357,10 +357,14 @@ impl Worker {
         // past that at once. A hand's first moves are a point or so each: so
         // are these, up to 8 points, before the agent's move.
         if first {
-            let keys = KeptKeys::during_drag_of(target.pid);
+            let kept = KeptKeys::during_drag_of(target.pid);
             if let Some(g) = &mut self.posted {
+                g.before = Some(Before::now());
+                let Ok(keys) = kept else {
+                    g.carried = Some(Carried::Unkept);
+                    return false;
+                };
                 g.keys = keys;
-                g.written = Some(drag_session::written());
             }
             let (dx, dy) = (to.0 - from.0, to.1 - from.1);
             let length = dx.hypot(dy);
@@ -385,6 +389,9 @@ impl Worker {
             let pause = Duration::from_millis(100);
             if self.pause_in_drag(pause, to, (button, flags), &allowed) {
                 return true;
+            }
+            if let Some(keys) = self.posted.as_mut().and_then(|g| g.keys.as_mut()) {
+                keys.let_keys_go();
             }
         }
         self.post_drag(to, (target, group), button, flags, &allowed) || sent

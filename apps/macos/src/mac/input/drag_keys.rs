@@ -3,8 +3,9 @@
 //! tells the app in front that it lost the keyboard, which closes its
 //! popovers, and sends the user's keys to the dragging app until the
 //! session ends, tens of milliseconds later. A tap on the front app drops
-//! the notice, and `drag_session` holds the keys typed meanwhile.
+//! the notice, and a hold keeps the keys typed meanwhile for that app.
 
+use crate::mac::key_hold::{self, Hold};
 use objc2_core_foundation::{CFMachPort, CFRunLoop, kCFRunLoopDefaultMode};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventTapOptions, CGEventTapPlacement, CGEventTapProxy, CGEventType,
@@ -32,20 +33,29 @@ struct Watch {
 }
 
 /// The user's keyboard, kept until this drops.
-pub(super) struct KeptKeys(Arc<Watch>);
+pub(super) struct KeptKeys {
+    front: i32,
+    watch: Arc<Watch>,
+    hold: Option<Hold>,
+}
+
+/// The user's keyboard can't be kept, so nothing may be dragged.
+pub(super) struct Unkept;
 
 impl Drop for KeptKeys {
     fn drop(&mut self) {
-        self.0.done.store(true, Ordering::Release);
+        self.watch.done.store(true, Ordering::Release);
     }
 }
 
 impl KeptKeys {
-    /// Watch the app in front for `taker`'s drag. None when `taker` is in
-    /// front itself, or the tap can't be made: the drag still runs.
-    pub(super) fn during_drag_of(taker: i32) -> Option<Self> {
-        let front = Some(super::server_front())
-            .filter(|&pid| pid > 0 && pid != taker && pid != crate::num::own_pid())?;
+    /// Keep the front app's keyboard from before `taker`'s drag moves. None
+    /// when `taker` is in front itself, and has it anyway.
+    pub(super) fn during_drag_of(taker: i32) -> Result<Option<Self>, Unkept> {
+        let front = super::server_front();
+        if front <= 0 || front == taker || front == crate::num::own_pid() {
+            return Ok(None);
+        }
         let watch = Arc::new(Watch {
             taker,
             untold: AtomicBool::new(false),
@@ -56,13 +66,38 @@ impl KeptKeys {
         std::thread::Builder::new()
             .name("drag-keys".into())
             .spawn(move || run(front, &seen_by, &ready))
-            .ok()?;
-        let kept = Self(watch);
-        if made.recv_timeout(Duration::from_millis(100)) != Ok(true) {
-            tracing::debug!("input: no tap on pid {front} for a drag of pid {taker}");
-            return None;
+            .map_err(|_error| Unkept)?;
+        let mut kept = Self {
+            front,
+            watch,
+            hold: None,
+        };
+        if made.recv_timeout(Duration::from_millis(500)) != Ok(true) || !kept.hold_keys() {
+            tracing::info!("input: pid {front}'s keys can't be kept from pid {taker}'s drag");
+            return Err(Unkept);
         }
-        Some(kept)
+        Ok(Some(kept))
+    }
+
+    /// Hold the keys the user types. False when nothing holds them.
+    pub(super) fn hold_keys(&mut self) -> bool {
+        if self.hold.as_ref().is_some_and(Hold::holding) {
+            return true;
+        }
+        // The last drag's hold may still be ending, and lets no other start.
+        for _ in 0..20 {
+            self.hold = key_hold::start_yielding(self.front);
+            if self.hold.is_some() {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        key_hold::any_holding()
+    }
+
+    /// No session opened with the first moves: the keys go on, until one does.
+    pub(super) fn let_keys_go(&mut self) {
+        self.hold = None;
     }
 }
 

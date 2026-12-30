@@ -1,3 +1,4 @@
+use super::drag_session::Carried;
 use super::forwarder::Forwarder;
 use super::mouse::PointerSource;
 use super::stamping::WHEEL_GAP;
@@ -178,7 +179,13 @@ impl Forwarder {
             if carried.is_none() {
                 thread::sleep(Duration::from_millis(100));
             }
-            w.mouse_up(to, Button::Left, 1, flags(m));
+            // A drag that never moved lets go where it pressed.
+            let end = if carried == Some(Carried::Unkept) {
+                from
+            } else {
+                to
+            };
+            w.mouse_up(end, Button::Left, 1, flags(m));
             Ok(carried.map_or(Dragged::All, Dragged::Carried))
         })
         .await

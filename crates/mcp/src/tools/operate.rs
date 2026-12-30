@@ -3,7 +3,7 @@
 //! server's to keep, so the model spends its turns on the task alone.
 
 use super::args::decode;
-use super::elements::{ReadResult, put_first, send, window_state};
+use super::elements::{ReadResult, format_menu_reply, put_first, send, window_state};
 use super::feedback::Feedback;
 use super::schema::computer::{ComputerActionParam, ComputerParams, NextAction};
 use super::schema::elements::{ActOnElementParams, ElementActionParam};
@@ -24,11 +24,22 @@ pub(super) async fn operate(
     cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let mut done = run(p, session, control, cancel).await;
-    if let Err(error) = &mut done
-        && error.code == "ended"
-    {
-        control.operates_nowhere(&session.key);
-        error.message += ". operate makes one itself when you give app";
+    if let Err(error) = &mut done {
+        if error.code == "ended" {
+            control.operates_nowhere(&session.key);
+            error.message += ". operate makes one itself when you give app";
+        } else if error.queue.is_none()
+            && !over(error)
+            && let Some(at) = control.operating(&session.key)
+        {
+            end_later(
+                at.display,
+                &mut Output::Content(Vec::new()),
+                control,
+                cancel,
+            )
+            .await;
+        }
     }
     done
 }
@@ -50,6 +61,7 @@ async fn run(
             ));
         }
     };
+    control.operates(&session.key, at);
     let run = Run {
         display: at.display,
         control,
@@ -95,7 +107,9 @@ async fn run(
             break;
         }
     }
-    let mut output = if let Some(reply) = menu {
+    let mut output = if let Some(listed) = menu.as_ref().and_then(format_menu_reply) {
+        listed
+    } else if let Some(reply) = menu {
         let request = on_element(at, 0, ElementActionParam::Press, None);
         let shown = Feedback::Element {
             request: &request,
@@ -121,9 +135,19 @@ async fn run(
     {
         put_first(content, &mut None, told.join("\n"));
     }
-    let keep = super::schema::apps::DispositionParam::Keep;
-    displays::finish(at.display, keep, &mut output, control, cancel).await;
+    end_later(at.display, &mut output, control, cancel).await;
     Ok(output)
+}
+
+/// Has the display end by itself once nothing uses it.
+async fn end_later(
+    display: i64,
+    output: &mut Output,
+    control: &Control,
+    cancel: &CancellationToken,
+) {
+    let keep = super::schema::apps::DispositionParam::Keep;
+    displays::finish(display, keep, output, control, cancel).await;
 }
 
 fn ran(steps: usize) -> String {
@@ -164,32 +188,58 @@ async fn open(
     cancel: &CancellationToken,
 ) -> Result<Operating, ControlError> {
     let (display, _) = windows::own_display(session, control, cancel).await?;
+    let opened = open_on(
+        display,
+        (app, open),
+        user_instruction,
+        session,
+        control,
+        cancel,
+    )
+    .await;
+    if opened
+        .as_ref()
+        .is_err_and(|error| error.queue.is_none() && !over(error))
+    {
+        end_later(display, &mut Output::Content(Vec::new()), control, cancel).await;
+    }
+    opened
+}
+
+async fn open_on(
+    display: i64,
+    (app, open): (String, Option<String>),
+    user_instruction: Option<String>,
+    session: &Session,
+    control: &Control,
+    cancel: &CancellationToken,
+) -> Result<Operating, ControlError> {
     let args = |value: Value| -> Object { value.as_object().cloned().unwrap_or_default() };
-    let window = if user_instruction.is_some() && open.is_none() {
+    let opened = if user_instruction.is_some() && open.is_none() {
         let args = args(
             json!({ "display_id": display, "app": app, "user_instruction": user_instruction }),
         );
         let placed = windows::place_window(decode(&args)?, None, session, control, cancel);
         match placed.await?.0 {
-            Output::Object(out) | Output::ObjectWithImage(out, _) => out["windowId"].as_i64(),
-            Output::Content(_) => None,
+            Output::Object(out) | Output::ObjectWithImage(out, _) => out,
+            Output::Content(_) => Value::Null,
         }
     } else {
         let args = args(json!({ "display_id": display, "app": app, "open": open }));
         match windows::launch_app(decode(&args)?, session, control, cancel).await? {
-            Output::Object(out) | Output::ObjectWithImage(out, _) => {
-                out["window"]["windowId"].as_i64()
-            }
-            Output::Content(_) => None,
+            Output::Object(out) | Output::ObjectWithImage(out, _) => out,
+            Output::Content(_) => Value::Null,
         }
     };
+    let window = opened["windowId"]
+        .as_i64()
+        .or_else(|| opened["window"]["windowId"].as_i64())
+        .ok_or_else(|| {
+            let why = opened["note"].as_str().unwrap_or_default();
+            let said = format!("{app} shows no window yet, so no step ran. {why}");
+            ControlError::new("not_found", said.trim_end())
+        })?;
     let front = front_of(control, display, cancel).await?;
-    let window = window.or(front).ok_or_else(|| {
-        ControlError::new(
-            "not_found",
-            format!("{app} opened no window yet; call operate again without app"),
-        )
-    })?;
     Ok(Operating {
         display,
         window,

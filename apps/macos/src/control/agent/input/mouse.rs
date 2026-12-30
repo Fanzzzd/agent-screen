@@ -215,10 +215,16 @@ impl DragCall<'_> {
                 || !matches!(web_route(from, cx).await, Route::Posted)
             {
                 agent_screen_model::real_drag::BETWEEN_APPS
-            } else if self.sent(aim, cx).await? == Dragged::Carried(Carried::Taken) {
-                return Ok(Some(finished(id, Ok(json!({ "route": "posted" })))));
             } else {
-                agent_screen_model::real_drag::BETWEEN_WINDOWS
+                match self.sent(aim, cx).await? {
+                    Dragged::Carried(Carried::Taken) => {
+                        return Ok(Some(finished(id, Ok(json!({ "route": "posted" })))));
+                    }
+                    Dragged::Carried(Carried::Unseen) => {
+                        return Err(ControlError::failed(agent_screen_model::real_drag::UNSEEN));
+                    }
+                    _ => agent_screen_model::real_drag::BETWEEN_WINDOWS,
+                }
             };
             return Ok(Some(self.queue(why, aim, cx).await));
         }
@@ -273,11 +279,15 @@ impl DragCall<'_> {
     }
 
     async fn post(&self, aim: Option<Aimed>, cx: &mut AsyncApp) -> Acted {
-        let mut answer = json!({ "route": "posted" });
-        if self.sent(aim, cx).await? == Dragged::Carried(Carried::Refused) {
-            answer["note"] = json!(agent_screen_model::real_drag::REFUSED);
+        match self.sent(aim, cx).await? {
+            Dragged::Carried(Carried::Refused) => {
+                Err(ControlError::failed(agent_screen_model::real_drag::REFUSED))
+            }
+            Dragged::Carried(Carried::Unseen) => {
+                Err(ControlError::failed(agent_screen_model::real_drag::UNSEEN))
+            }
+            _ => Ok(finished(self.id, Ok(json!({ "route": "posted" })))),
         }
-        Ok(finished(self.id, Ok(answer)))
     }
 
     /// Send the drag in the background: how it ended, when it reached a
@@ -308,6 +318,7 @@ impl DragCall<'_> {
         }
         let released = match dragged {
             Dragged::Stopped(at) => at,
+            Dragged::Carried(Carried::Unkept) => from,
             _ => to,
         };
         show_pointer(core, id, released, false, cx);
@@ -315,6 +326,9 @@ impl DragCall<'_> {
             return Err(ControlError::takeover(format!(
                 "the user took over display {id} during the drag, which let go short of its target; near the start, the release may have acted on what it grabbed. Call wait_for_control to wait until they hand it back."
             )));
+        }
+        if dragged == Dragged::Carried(Carried::Unkept) {
+            return Err(ControlError::failed(agent_screen_model::real_drag::UNKEPT));
         }
         if dragged == Dragged::Nowhere
             && let Some(busy) = app_busy(core, &forwarder, cx).await

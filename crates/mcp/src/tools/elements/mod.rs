@@ -196,7 +196,7 @@ fn format_read_text_reply(reply: &Object) -> Output {
     Output::Content(vec![text(out.trim_end().to_string())])
 }
 
-fn format_menu_reply(reply: &Object) -> Option<Output> {
+pub(super) fn format_menu_reply(reply: &Object) -> Option<Output> {
     let menu = reply.get("menu").and_then(Value::as_str)?;
     let completeness = Completeness::from_wire_json(
         reply.get("truncated").and_then(Value::as_bool),
