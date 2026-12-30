@@ -20,6 +20,7 @@ pub(super) enum ViewerQueueItem {
     Type {
         info: PhoneInfo,
         text: String,
+        route_gen: u64,
         on_done: Option<InputDone>,
     },
     Job(Box<dyn FnOnce() + Send>),
@@ -66,12 +67,15 @@ impl ViewerInputQueue {
     }
 
     pub(super) fn push_type(&mut self, info: PhoneInfo, text: String, on_done: Option<InputDone>) {
+        let route_gen = hub::route_generation(&info.id);
         if let Some(ViewerQueueItem::Type {
             info: prev_info,
             text: prev_text,
+            route_gen: prev_gen,
             on_done: prev_done,
         }) = self.items.back_mut()
             && prev_info.id == info.id
+            && *prev_gen == route_gen
         {
             *prev_info = info;
             prev_text.push_str(&text);
@@ -84,6 +88,7 @@ impl ViewerInputQueue {
         self.items.push_back(ViewerQueueItem::Type {
             info,
             text,
+            route_gen,
             on_done,
         });
     }
@@ -158,10 +163,11 @@ fn run_item(item: ViewerQueueItem) {
         ViewerQueueItem::Type {
             info,
             text,
+            route_gen,
             on_done,
         } => {
             let res = as_user(|| {
-                hub::perform(&info, &PhoneAction::Type(text))
+                hub::perform_at_generation(&info, &PhoneAction::Type(text), route_gen)
                     .map(|_| ())
                     .map_err(Into::into)
             });

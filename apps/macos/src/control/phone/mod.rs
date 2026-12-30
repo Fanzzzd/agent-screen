@@ -525,14 +525,15 @@ async fn perform(
     action: PhoneAction,
     cx: &mut AsyncApp,
 ) -> Result<(ActionOutput, PhoneInput), ControlError> {
-    let mut input = core
+    let (mut input, route_gen) = core
         .update(cx, |c, cx| {
             let input = c.phones.begin_input(&info.id)?;
+            let route_gen = phone::route_generation(&info.id);
             if let Some((x, y)) = action.pointer_target() {
                 c.phones.note_pointer(&info.id, x, y, true);
                 cx.notify();
             }
-            Some(input)
+            Some((input, route_gen))
         })
         .ok_or_else(|| ControlError::failed("phone input is no longer available"))?;
     let info = info.clone();
@@ -540,7 +541,10 @@ async fn perform(
     let (done, sent) = futures::channel::oneshot::channel();
     let core = core.clone();
     cx.spawn(async move |cx| {
-        let result = off(cx, move || phone::perform(&info, &action)).await;
+        let result = off(cx, move || {
+            phone::perform_at_generation(&info, &action, route_gen)
+        })
+        .await;
         core.update(cx, |c, _| c.phones.finish_input(&mut input));
         done.send((result, input)).ok();
     })

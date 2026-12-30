@@ -10,11 +10,13 @@ use super::{
     ActionOutput, DirectInput, PhoneAction, PhoneShot, android, ios_cd, ios_mirroring, ios_sim,
     ios_usb, remote, synthetic, viewer_input, window,
 };
-use agent_screen_model::phone::{PhoneInfo, PhoneRoute};
+use agent_screen_model::phone::{PhoneId, PhoneInfo, PhoneRoute};
 use agent_screen_model::phone_caps::{PhoneCaps, PointerMode};
 use agent_screen_model::phone_tree::PhoneTree;
+use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, HashMap};
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 static ANDROID: android::AndroidDriver = android::AndroidDriver;
@@ -225,8 +227,48 @@ pub(crate) fn ui_tree(info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {
     driver(info.route).ui_tree(info)
 }
 
+fn route_generations() -> &'static Mutex<HashMap<PhoneId, u64>> {
+    static GENS: OnceLock<Mutex<HashMap<PhoneId, u64>>> = OnceLock::new();
+    GENS.get_or_init(Mutex::default)
+}
+
+/// Current route generation for `phone_id` (0 before any revocation).
+pub(crate) fn route_generation(phone_id: &str) -> u64 {
+    route_generations()
+        .lock()
+        .get(phone_id)
+        .copied()
+        .unwrap_or(0)
+}
+
+/// Advance `phone_id`'s route generation when the device becomes unavailable,
+/// disconnects, or is revoked, so queued actions and ADB fallback stop.
+pub(crate) fn revoke_route_generation(phone_id: &str) {
+    let mut map = route_generations().lock();
+    let entry = map.entry(phone_id.to_string()).or_insert(0);
+    *entry = entry.wrapping_add(1);
+}
+
 pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError> {
     driver(info.route).perform(info, action)
+}
+
+/// Perform `action` only while `info.id` remains at `expected_gen`, preventing
+/// a revoked or replaced device from receiving queued input or ADB fallback.
+pub(crate) fn perform_at_generation(
+    info: &PhoneInfo,
+    action: &PhoneAction,
+    expected_gen: u64,
+) -> Result<ActionOutput, PhoneError> {
+    if route_generation(&info.id) != expected_gen {
+        return Err(PhoneError::failed("the phone is no longer available"));
+    }
+    match info.route {
+        PhoneRoute::Adb | PhoneRoute::AdbEndpoint => {
+            android::driver::perform_at_generation(info, action, expected_gen)
+        }
+        _ => driver(info.route).perform(info, action),
+    }
 }
 
 /// Forward a real-time pointer/wheel event to `info`'s driver.
@@ -281,6 +323,7 @@ pub(crate) fn released(phone_id: &str) {
 /// Tear down managed helpers, cached sessions, and Viewer worker threads when
 /// `phone_id` disconnects or is removed by the user.
 pub(crate) fn disconnected(phone_id: &str) {
+    revoke_route_generation(phone_id);
     viewer_input::stop_for_phone(phone_id);
     let pid = phone_id.to_string();
     ANDROID.disconnect(&pid);

@@ -229,8 +229,9 @@ impl Shell {
             Self::report_refusal(id, what, rx, cx);
             return;
         }
+        let route_gen = phone::route_generation(&info.id);
         Self::phone_viewer_job(id, what, cx, move || {
-            phone::perform(&info, &action).map(|_| ())
+            phone::perform_at_generation(&info, &action, route_gen).map(|_| ())
         });
     }
 }

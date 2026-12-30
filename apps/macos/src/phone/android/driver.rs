@@ -28,6 +28,31 @@ fn perform_action(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput
     Ok(ActionOutput { note, apps })
 }
 
+/// Execute an Android action bound to `expected_gen`, blocking both initial
+/// dispatch and ADB fallback once the phone's route generation is revoked.
+pub(crate) fn perform_at_generation(
+    info: &PhoneInfo,
+    action: &PhoneAction,
+    expected_gen: u64,
+) -> Result<ActionOutput, PhoneError> {
+    if crate::phone::hub::route_generation(&info.id) != expected_gen {
+        return Err(PhoneError::failed("the phone is no longer available"));
+    }
+    let serial = &info.serial;
+    let mut note = None;
+    let mut apps = None;
+
+    settle(crate::phone::scrcpy::perform(info, action), serial, || {
+        if crate::phone::hub::route_generation(&info.id) != expected_gen {
+            return Err("the phone is no longer available".into());
+        }
+        perform_adb(info, action, &mut note, &mut apps)
+    })
+    .map_err(PhoneError::failed)?;
+
+    Ok(ActionOutput { note, apps })
+}
+
 pub(crate) struct AndroidDriver;
 
 impl PhoneDriver for AndroidDriver {
@@ -191,5 +216,25 @@ mod tests {
             )),
             (Err("coordinate is required for tap".to_string()), false)
         );
+    }
+
+    #[test]
+    fn revoked_generation_blocks_android_perform_before_adb() {
+        let info = PhoneInfo {
+            id: "android:revoked-gen-test".into(),
+            serial: "revoked-gen-test".into(),
+            platform: agent_screen_model::phone::PhonePlatform::Android,
+            route: agent_screen_model::phone::PhoneRoute::Adb,
+            name: "Pixel".into(),
+            os_version: None,
+            screen_size: (1080, 2400),
+            available: true,
+            status_note: None,
+            is_physical: true,
+        };
+        let gen0 = crate::phone::hub::route_generation(&info.id);
+        crate::phone::hub::revoke_route_generation(&info.id);
+        let res = perform_at_generation(&info, &PhoneAction::Type("hello".into()), gen0);
+        assert!(res.is_err());
     }
 }

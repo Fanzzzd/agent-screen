@@ -545,6 +545,7 @@ impl Core {
             .collect();
         for info in &infos {
             if !info.available {
+                crate::phone::revoke_route_generation(&info.id);
                 crate::phone::cancel_pending_viewer_input(&info.id);
             }
         }

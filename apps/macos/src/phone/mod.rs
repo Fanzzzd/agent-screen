@@ -27,7 +27,7 @@ pub(crate) mod xcode;
 pub(crate) use exec::run_cmd_with_timeout;
 pub(crate) use hub::{
     caps, debug_state, disconnected, discover_all, mirroring_installed, open_iphone_mirroring,
-    released, restart_adb, shutdown,
+    released, restart_adb, revoke_route_generation, route_generation, shutdown,
 };
 pub(crate) use hub::{media_busy, secure_overlay};
 pub(crate) use hub::{on_surface_opened, run_setup, setup};
@@ -109,6 +109,15 @@ pub(crate) fn ui_tree(info: &PhoneInfo) -> Result<PhoneTree, String> {
 /// Perform an action on `info`. Blocking: call off the main thread.
 pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
     hub::perform(info, action).map_err(Into::into)
+}
+
+/// Perform an action on `info` only while its route remains at `expected_gen`.
+pub(crate) fn perform_at_generation(
+    info: &PhoneInfo,
+    action: &PhoneAction,
+    expected_gen: u64,
+) -> Result<ActionOutput, String> {
+    hub::perform_at_generation(info, action, expected_gen).map_err(Into::into)
 }
 
 /// Forward a real-time pointer/scroll event to `info`'s live input seam.
