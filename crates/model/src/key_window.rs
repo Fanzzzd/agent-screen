@@ -19,6 +19,8 @@ pub struct KeyTarget {
 pub enum Loss {
     Left,
     Closed,
+    /// Another window of the app keeps the keyboard.
+    Sibling,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]

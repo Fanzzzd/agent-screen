@@ -592,6 +592,16 @@ impl Worker {
             }
             return false;
         }
+        if let Some(window) = self.sibling_keeps_keys(target, host, reach) {
+            tracing::warn!(
+                "input: keys for {target:?} refused: another window of its app has them"
+            );
+            self.lost = Some(Lost {
+                window,
+                reason: Loss::Sibling,
+            });
+            return false;
+        }
         let KeyWindow::Elsewhere(focused) = reach else {
             return true;
         };
@@ -611,6 +621,33 @@ impl Worker {
             window: agent_screen_model::key_window::RefusedWindow::classify(focused, listed_title),
         });
         false
+    }
+
+    /// The window a call named for its keys, while the app would give them
+    /// to another of its windows.
+    fn sibling_keeps_keys(
+        &self,
+        target: WindowTarget,
+        host: WindowTarget,
+        reach: KeyWindow,
+    ) -> Option<KeyTarget> {
+        if self.named != Some(target) || target.pid != host.pid || reach != KeyWindow::AgentDisplay
+        {
+            return None;
+        }
+        let focused = crate::mac::ax::focused_window_id(target.pid)?;
+        let sheets = crate::mac::ax::sheets(target).unwrap_or_default();
+        let own = [
+            Some(target.window_id),
+            crate::mac::ax::host_window_id(target),
+        ];
+        if own.contains(&Some(focused)) || sheets.iter().any(|s| s.window == Some(focused)) {
+            return None;
+        }
+        match &self.focused {
+            Focus::Window(window) => Some(window.clone()),
+            _ => None,
+        }
     }
 
     /// Whether keys posted to `target`'s app now stay on the Agent
@@ -636,7 +673,7 @@ impl Worker {
         // accessibility, as for its own main window, without coming to the
         // front; the window is on an Agent Display. Never in the user's
         // front app, where it would take their keys, and never after Takeover.
-        if !reach.safe()
+        if (!reach.safe() || self.sibling_keeps_keys(target, host, reach).is_some())
             && app_or_host_front_state(target, host).is_background()
             && !stopped()
             && crate::mac::ax::make_main_if(target, || {

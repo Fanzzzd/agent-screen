@@ -9,7 +9,7 @@ use super::schema::computer::{ComputerActionParam, ComputerParams, NextAction};
 use super::schema::elements::{ActOnElementParams, ElementActionParam};
 use super::schema::operate::{Do, OperateParams, Place, Step};
 use super::schema::parameters::{Coordinate, DisplayIdParam, WindowIdParam, tree_scope};
-use super::{Output, computer, displays, windows};
+use super::{Output, computer, displays, text, windows};
 use crate::control::{Control, ControlError, Object, Operating};
 use crate::protocol::{ControlMethod, DisplayOnlyRequest};
 use crate::session::Session;
@@ -48,7 +48,7 @@ async fn run(
     cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let steps = p.steps.unwrap_or_default();
-    let mut at = match (p.app, p.window, control.operating(&session.key)) {
+    let at = match (p.app, p.window, control.operating(&session.key)) {
         (Some(app), ..) => {
             let (display, _) = windows::own_display(session, control, cancel).await?;
             *on = Some(display);
@@ -73,6 +73,7 @@ async fn run(
     let mut told = Vec::new();
     let mut menu = None;
     let total = steps.len();
+    let mut done = 0;
     for (i, step) in steps.into_iter().enumerate() {
         let n = i + 1;
         let what = step.r#do;
@@ -102,37 +103,36 @@ async fn run(
             }
             break;
         }
+        done = n;
         if !edits || n == total {
-            run.settle().await?;
+            run.settle().await.map_err(|error| ran_before(error, n))?;
         }
-        if n < total && run.front().await? != at.front {
-            told.push(format!("{}Stopped there: another window came up.", ran(n)));
-            break;
+        if n < total {
+            let front = run.front().await.map_err(|error| ran_before(error, n))?;
+            if front != at.front {
+                let why = front.map_or("the window closed", |_| "another window came up");
+                told.push(format!("{}Stopped there: {why}.", ran(n)));
+                break;
+            }
         }
     }
-    let mut output = if let Some(listed) = menu.as_ref().and_then(format_menu_reply) {
-        listed
-    } else if let Some(reply) = menu {
-        let request = on_element(at, 0, ElementActionParam::Press, None);
-        let shown = Feedback::Element {
-            request: &request,
-            reply,
-        };
-        let (mut output, pending) = shown.read(control, at.display, cancel).await?;
-        if let Some(pending) = pending {
-            pending.finish(control, &mut output);
+    let seen = run.look(at, menu, session).await;
+    let (mut output, now) = seen.map_err(|mut error| {
+        if told.is_empty() {
+            return ran_before(error, done);
         }
-        output
+        told.push(error.message);
+        error.message = told.join("\n");
+        error
+    })?;
+    if let Some(now) = now {
+        control.operates(&session.key, now);
     } else {
-        let front = run.front().await?;
-        let here = run.windows().await?;
-        if front != at.front || !here.contains(&at.window) {
-            at.window = front.unwrap_or(at.window);
-            at.front = front;
+        control.operates_nowhere(&session.key);
+        if told.is_empty() && done > 0 {
+            told.push(ran(done).trim_end().to_string());
         }
-        show(at, session, control, cancel).await?
-    };
-    control.operates(&session.key, at);
+    }
     if let Output::Content(content) = &mut output
         && !told.is_empty()
     {
@@ -313,6 +313,42 @@ struct Run<'a> {
 }
 
 impl Run<'_> {
+    /// What the model sees after its steps, and where the next ones go:
+    /// nowhere once no window is left.
+    async fn look(
+        &self,
+        mut at: Operating,
+        menu: Option<Object>,
+        session: &Session,
+    ) -> Result<(Output, Option<Operating>), ControlError> {
+        let (control, cancel) = (self.control, self.cancel);
+        if let Some(listed) = menu.as_ref().and_then(format_menu_reply) {
+            return Ok((listed, Some(at)));
+        }
+        if let Some(reply) = menu {
+            let request = on_element(at, 0, ElementActionParam::Press, None);
+            let shown = Feedback::Element {
+                request: &request,
+                reply,
+            };
+            let (mut output, pending) = shown.read(control, at.display, cancel).await?;
+            if let Some(pending) = pending {
+                pending.finish(control, &mut output);
+            }
+            return Ok((output, Some(at)));
+        }
+        let here = self.windows().await?;
+        let Some(front) = here.first().copied() else {
+            let none = "No window is open on the display now. Give app to open one.";
+            return Ok((Output::Content(vec![text(none)]), None));
+        };
+        if Some(front) != at.front || !here.contains(&at.window) {
+            at.window = front;
+            at.front = Some(front);
+        }
+        Ok((show(at, session, control, cancel).await?, Some(at)))
+    }
+
     async fn windows(&self) -> Result<Vec<i64>, ControlError> {
         listed(self.control, self.display, self.cancel).await
     }

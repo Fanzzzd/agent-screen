@@ -593,6 +593,10 @@ pub(super) async fn keys_refused_known(
                 "or call place_window to bring the window back",
             ),
             Loss::Closed => ("closed".into(), "or launch it again"),
+            Loss::Sibling => (
+                "didn't get the keyboard: another window of the app keeps it".into(),
+                "or close the other one",
+            ),
         };
         let mut error = ControlError::not_found(format!(
             "{} window{title} {why}. Nothing was sent. Click a window on display {id} {next}.",

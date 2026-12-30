@@ -28,7 +28,6 @@ fn opening() -> Vec<super::ScriptStep> {
         ("placeWindow", Ok(json!({ "placed": true, "windowId": 5 }))),
         ("listWindows", Ok(windows(&[5]))),
         ("listWindows", Ok(windows(&[5]))),
-        ("listWindows", Ok(windows(&[5]))),
         ("windowState", Ok(state(5, FORM))),
         ("finishDisplay", Ok(json!({}))),
     ]
@@ -68,7 +67,6 @@ async fn steps_go_on_in_the_same_window_until_another_comes_up() {
         ("settle", Ok(json!({}))),
         ("listWindows", Ok(windows(&[9, 5]))),
         ("listWindows", Ok(windows(&[9, 5]))),
-        ("listWindows", Ok(windows(&[9, 5]))),
         (
             "windowState",
             Ok(state(9, "[0] sheet \"Sure?\" at (640,400) 200×100")),
@@ -105,7 +103,6 @@ async fn a_failed_step_still_shows_the_window() {
     script.extend([
         ("elementAction", Err("no element 99")),
         ("listWindows", Ok(windows(&[5]))),
-        ("listWindows", Ok(windows(&[5]))),
         ("windowState", Ok(state(5, FORM))),
         ("finishDisplay", Ok(json!({}))),
     ]);
@@ -127,7 +124,6 @@ async fn a_row_drops_between_two_others() {
     script.extend([
         ("drag", Ok(json!({}))),
         ("settle", Ok(json!({}))),
-        ("listWindows", Ok(windows(&[5]))),
         ("listWindows", Ok(windows(&[5]))),
         ("windowState", Ok(state(5, FORM))),
         ("finishDisplay", Ok(json!({}))),
@@ -209,7 +205,6 @@ async fn a_refused_drop_stops_before_the_next_step() {
     script.extend([
         ("drag", Err("Nothing took the drop")),
         ("listWindows", Ok(windows(&[5]))),
-        ("listWindows", Ok(windows(&[5]))),
         ("windowState", Ok(state(5, FORM))),
         ("finishDisplay", Ok(json!({}))),
     ]);
@@ -249,7 +244,6 @@ async fn keys_go_to_the_window_the_call_names() {
     script.extend([
         ("key", Ok(json!({}))),
         ("settle", Ok(json!({}))),
-        ("listWindows", Ok(windows(&[5, 9]))),
         ("listWindows", Ok(windows(&[5, 9]))),
         ("windowState", Ok(state(9, FORM))),
         ("finishDisplay", Ok(json!({}))),
@@ -293,4 +287,52 @@ async fn an_app_that_fails_to_open_ends_the_display_made_for_it() {
         .map(|(_, params)| &params["displayId"])
         .collect();
     assert_eq!(ended, [3, 4]);
+}
+
+#[tokio::test]
+async fn closing_the_last_window_says_so_and_forgets_it() {
+    let mut script = opening();
+    script.extend([
+        ("key", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        ("listWindows", Ok(windows(&[]))),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let (control, _) = scripted(script);
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let close = args(json!({ "steps": [{ "do": "key", "text": "cmd+w" }] }));
+    let said = said(&call("operate", &close, &control).await.unwrap());
+    assert!(said.starts_with("Step 1 ran"), "{said}");
+    assert!(said.contains("No window is open"), "{said}");
+    let Err(error) = call("operate", &args(json!({})), &control).await else {
+        panic!("nothing is open any more");
+    };
+    assert!(error.message.contains("give app"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn a_last_look_that_fails_still_says_which_steps_ran() {
+    let mut script = opening();
+    script.extend([
+        ("key", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        ("listWindows", Ok(windows(&[5]))),
+        ("windowState", Err("the app didn't answer")),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let (control, _) = scripted(script);
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let save = args(json!({ "steps": [{ "do": "key", "text": "cmd+s" }] }));
+    let Err(error) = call("operate", &save, &control).await else {
+        panic!("the read failed");
+    };
+    assert!(
+        error
+            .message
+            .starts_with("Step 1 ran; don't repeat it. the app"),
+        "{}",
+        error.message
+    );
 }
