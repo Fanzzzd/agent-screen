@@ -23,9 +23,10 @@ fn local_desktop_preview() -> bool {
 impl Shell {
     /// Show the Red Glow as the Input Queue, a Keyboard Borrow, a front
     /// hold and a preview call for (`agent_screen_model::glow`). Returns
-    /// whether every user screen shows it, as real input may run only then.
+    /// whether every user screen shows it, as a Keyboard Borrow or a front
+    /// hold may run only then.
     pub(crate) fn sync_glow(&mut self, cx: &mut Context<Self>) -> bool {
-        self.sync_glow_result(cx).covered
+        self.sync_glow_result(cx).cover == native::Cover::Users
     }
 
     pub(super) fn sync_glow_result(&mut self, cx: &mut Context<Self>) -> native::GlowShown {
@@ -51,19 +52,16 @@ impl Shell {
             let mode_grant = self.core.read(cx).input_queue.queue.mode_grant();
             let is_auto =
                 self.mode_opened && mode_grant == Some(agent_screen_model::autonomy::Mode::Auto);
-            if !shown.covered || (is_auto && shown.fresh) {
+            if !shown.covered() || (is_auto && shown.fresh) {
                 tracing::warn!(
-                    "red glow: sync during a loan was not ready (covered={}, fresh={}); revoking grant",
-                    shown.covered,
+                    "red glow: sync during a loan was not ready (cover={:?}, fresh={}); revoking grant",
+                    shown.cover,
                     shown.fresh
                 );
-                if !shown.covered && mode_grant.is_some() {
+                if !shown.covered() && mode_grant.is_some() {
                     self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
                 }
-                self.core.update(cx, |core, cx| {
-                    core.input_queue.revoke();
-                    cx.notify();
-                });
+                self.end_uncovered(shown, cx);
             }
         }
         if facts.keyboard_borrow || facts.input_locked || input_bar::previewing() {
@@ -72,6 +70,47 @@ impl Shell {
             self.sync_bar(false, cx);
         }
         shown
+    }
+
+    /// End a grant that waits between loans once the Red Glow no longer
+    /// covers what it started under. One the mode opened doesn't stay open
+    /// behind an armed hold with no glow: ending it lets the hold go and
+    /// puts the front back, and the next try waits. One the user allowed
+    /// waits for the glow, unless the lid closed or opened. Whether it ended.
+    pub(super) fn end_if_uncovered(
+        &mut self,
+        shown: native::GlowShown,
+        cx: &mut Context<Self>,
+    ) -> bool {
+        let queue = &self.core.read(cx).input_queue.queue;
+        let by_mode = queue.mode_grant().is_some();
+        let moved = shown.cover == native::Cover::Moved && queue.grant().is_some();
+        if shown.covered() || !(by_mode || moved) {
+            return false;
+        }
+        tracing::warn!(
+            "input queue: the Red Glow is {:?}; the grant ends",
+            shown.cover
+        );
+        if by_mode {
+            self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
+        }
+        self.end_uncovered(shown, cx);
+        true
+    }
+
+    /// End the open grant, as the Red Glow no longer covers what it started
+    /// under. After the lid closed or opened, the pointer and front go back
+    /// even for a grant the user allowed: nobody touched them.
+    fn end_uncovered(&self, shown: native::GlowShown, cx: &mut Context<Self>) {
+        self.core.update(cx, |core, cx| {
+            if shown.cover == native::Cover::Moved {
+                core.input_queue.stop();
+            } else {
+                core.input_queue.revoke();
+            }
+            cx.notify();
+        });
     }
 
     /// Preview the Red Glow in `glow`, or end the preview with Off. It ends

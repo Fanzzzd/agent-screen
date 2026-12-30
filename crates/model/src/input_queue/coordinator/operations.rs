@@ -554,7 +554,7 @@ impl InputQueue {
     }
 
     /// Request `id` waits for the mode, and a look since its latest call
-    /// came to wait found no screen of the user's to show the Red Glow on.
+    /// came to wait found no screen to show the Red Glow on.
     fn lacks_user_screen(&self, id: RequestId) -> bool {
         self.waits.get(&id) == Some(&ModeWait::Blocked(Blocker::NoUserScreen))
             && self.mode_waits(id)

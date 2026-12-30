@@ -8,6 +8,7 @@
 //! and the lock, sleep and session observers that end a grant or a
 //! Keyboard Borrow. They leave the Autonomy Mode alone.
 
+use agent_screen_model::glow::place::ASLEEP;
 use agent_screen_model::user_activity::{Hands, SAMPLE_MS, Sample, Tracker, WAITING_SAMPLE_MS};
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -367,9 +368,27 @@ pub(crate) fn live_guards() -> (bool, bool, bool) {
 /// Why real input must not go now, read live: the screen is locked, all
 /// the user's displays sleep, or another user's session is in front. None
 /// when it may. Honors `debugActivity`'s `locked`, `awake` and `onConsole`
-/// overrides in tests. Every grant step and borrowed key checks it, so
-/// input never lands behind the lock screen or in another session.
+/// overrides in tests. Every borrowed key checks it, so input never lands
+/// behind the lock screen or in another session.
 pub(crate) fn session_pause() -> Option<&'static str> {
+    pause_unless(|| (!super::cg::users_awake()).then_some(ASLEEP))
+}
+
+/// `session_pause` for a loan's next real event to `display`: the Red Glow
+/// must still show on every screen it started on (`glow_place::lapse`),
+/// which with the lid closed are the Agent Displays.
+pub(crate) fn loan_pause(display: u32) -> Option<&'static str> {
+    pause_unless(|| super::glow_place::lapse(display))
+}
+
+/// `session_pause` for putting a window back once a loan is over, with the
+/// glow perhaps gone: some screen that could show it must be awake.
+pub(crate) fn return_pause() -> Option<&'static str> {
+    pause_unless(|| (!super::glow_place::awake()).then_some(ASLEEP))
+}
+
+/// `screens` says why the displays rule input out.
+fn pause_unless(screens: impl FnOnce() -> Option<&'static str>) -> Option<&'static str> {
     let (locked, awake, console) = {
         let state = state();
         let flag = |key: &str| state.over.as_ref()?.get(key)?.as_bool();
@@ -379,8 +398,13 @@ pub(crate) fn session_pause() -> Option<&'static str> {
     if locked.unwrap_or(locked_now) {
         return Some("the Mac's screen is locked");
     }
-    if !awake.unwrap_or_else(super::cg::users_awake) {
-        return Some("the Mac's displays are asleep");
+    let screens = match awake {
+        Some(false) => Some(ASLEEP),
+        Some(true) => None,
+        None => screens(),
+    };
+    if screens.is_some() {
+        return screens;
     }
     if !console.unwrap_or(on_console) {
         return Some("another user's session is in front");

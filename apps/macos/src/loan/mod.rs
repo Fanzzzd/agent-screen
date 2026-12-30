@@ -101,9 +101,10 @@ fn run_gated_with<G, R>(
 
 /// Check whether the next step of a loan may post: the loan and its lock
 /// generation stand, the display keeps its geometry, the screen is unlocked
-/// and awake with this session on the console (`activity::session_pause`), and
-/// `check` passes. Every click, menu item, drag step and direct action reads
-/// it right before it posts, on an Agent Display and a User Display alike.
+/// with this session on the console, the Red Glow still shows on every
+/// screen it started on (`activity::loan_pause`), and `check` passes. Every
+/// click, menu item, drag step and direct action reads it right before it
+/// posts, on an Agent Display and a User Display alike.
 fn check_containment(
     display: DisplayId,
     area: Rect,
@@ -114,7 +115,7 @@ fn check_containment(
         Some("the loan was cancelled")
     } else if cg::display_bounds(display) != area {
         Some("the display geometry changed")
-    } else if let Some(why) = crate::mac::activity::session_pause() {
+    } else if let Some(why) = crate::mac::activity::loan_pause(display) {
         Some(why)
     } else {
         check()

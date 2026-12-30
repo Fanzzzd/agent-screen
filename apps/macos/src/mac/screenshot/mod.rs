@@ -158,7 +158,7 @@ pub(super) struct FilterPlan {
     stamp: u64,
     area: Rect,
     agent: bool,
-    bar: HashSet<u32>,
+    left_out: HashSet<u32>,
 }
 
 impl FilterPlan {
@@ -170,7 +170,7 @@ impl FilterPlan {
             stamp: super::cg::display_change_stamp(),
             area,
             agent,
-            bar: bar_windows(area, agent, frames),
+            left_out: left_out(area, agent, frames, &super::glow_place::windows()),
         }
     }
 
@@ -191,15 +191,15 @@ impl FilterPlan {
         let list = || content_with_ids(Some(frames.iter().map(|f| f.0).collect()));
         let mut content = list()?;
         let mut windows = content.windows();
-        let in_bar = |w: &&SCWindow| self.bar.contains(&w.window_id());
-        let mut excluded: Vec<_> = windows.iter().filter(in_bar).collect();
-        if excluded.len() != self.bar.len() {
+        let left_out = |w: &&SCWindow| self.left_out.contains(&w.window_id());
+        let mut excluded: Vec<_> = windows.iter().filter(left_out).collect();
+        if excluded.len() != self.left_out.len() {
             forget();
             content = list()?;
             windows = content.windows();
-            excluded = windows.iter().filter(in_bar).collect();
+            excluded = windows.iter().filter(left_out).collect();
         }
-        let complete = excluded.len() == self.bar.len();
+        let complete = excluded.len() == self.left_out.len();
         let display = content
             .displays()
             .into_iter()
@@ -227,18 +227,17 @@ impl FilterPlan {
 
 // The system bar, its status items and the recording dot occupy the top
 // 40 pt. Full-screen overlays and the user's own displays keep their bars.
-fn bar_windows(area: Rect, agent: bool, frames: &[WindowFrame]) -> HashSet<u32> {
+// The Red Glow is for whoever watches the display, not part of the app the
+// agent looks at.
+fn left_out(area: Rect, agent: bool, frames: &[WindowFrame], glow: &HashSet<u32>) -> HashSet<u32> {
     if !agent {
         return HashSet::new();
     }
     frames
         .iter()
-        .filter(|&&(_, layer, f)| {
-            layer >= 24
-                && f.height <= 40.
-                && f.y >= area.y - 1.
-                && f.y < area.y + 40.
-                && area.intersects(&f)
+        .filter(|&&(id, layer, f)| {
+            let in_bar = layer >= 24 && f.height <= 40. && f.y >= area.y - 1. && f.y < area.y + 40.;
+            (in_bar || glow.contains(&id)) && area.intersects(&f)
         })
         .map(|f| f.0)
         .collect()
@@ -338,7 +337,7 @@ fn plain_filter(id: DisplayId) -> Result<Option<SCContentFilter>, String> {
                 && f.width > 1.
                 && f.height > 1.
                 && plan.area.intersects(f)
-                && !plan.bar.contains(window)
+                && !plan.left_out.contains(window)
         });
     let (filter, _) = plan.build(&frames, true)?;
     Ok((!empty).then_some(filter))

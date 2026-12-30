@@ -10,17 +10,22 @@ use std::time::Duration;
 type Point = (f64, f64);
 pub(super) const RETRY_DELAY: Duration = Duration::from_millis(16);
 
+/// Where a grant may put the user's pointer back: on their screens, or with
+/// none connected, on the Agent Displays the Red Glow shows on, where the
+/// pointer already was.
 pub(super) fn user_displays() -> (DisplayChangeState, Vec<Rect>) {
     let change = cg::display_change_state();
-    let users = if change.reconfiguring {
-        Vec::new()
-    } else {
-        cg::physical_displays()
-            .into_iter()
-            .map(cg::display_bounds)
-            .collect()
-    };
-    (change, users)
+    if change.reconfiguring {
+        return (change, Vec::new());
+    }
+    let mut displays = cg::physical_displays();
+    if displays.is_empty() {
+        displays.extend(crate::mac::glow_place::agents_alone());
+    }
+    (
+        change,
+        displays.into_iter().map(cg::display_bounds).collect(),
+    )
 }
 
 fn execute(

@@ -73,7 +73,7 @@ impl Shell {
             restoring: self.restoring,
             borrowing: crate::mac::ime::borrowing(),
             watching: crate::mac::real_input::watching(),
-            no_user_screen: wanted && !crate::mac::native::has_user_screen(),
+            no_user_screen: wanted && !crate::mac::native::can_glow(),
         }
     }
 
@@ -108,8 +108,8 @@ impl Shell {
                 && input.mode_wanted()
         };
         // So may what blocks it: a Keyboard Borrow that started during those
-        // reads owns the armed hold, and with the observer or the user's
-        // last screen gone there is no glow, so no real input.
+        // reads owns the armed hold, and with the observer or the last
+        // screen for the glow gone there is no real input.
         match autonomy::open_step(mode, still, self.mode_blockers(still)) {
             OpenStep::Look => {}
             OpenStep::Blocked(blocker) => {

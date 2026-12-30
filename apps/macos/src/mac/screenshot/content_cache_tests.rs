@@ -30,7 +30,7 @@ fn set(ids: &[u32]) -> HashSet<u32> {
 }
 
 #[test]
-fn bar_filter_tracks_moving_items_without_hiding_overlays_or_other_screens() {
+fn pictures_leave_out_the_bar_and_the_glow_but_no_other_overlay_or_screen() {
     let area = Rect::new(-800., 100., 800., 600.);
     let mut frames = [
         (1, 24, Rect::new(-800., 100., 800., 25.)),
@@ -38,11 +38,14 @@ fn bar_filter_tracks_moving_items_without_hiding_overlays_or_other_screens() {
         (3, 25, area),
         (4, 25, Rect::new(0., 100., 25., 22.)),
         (5, 0, Rect::new(-100., 100., 60., 30.)),
+        (6, 1000, area),
+        (7, 1000, Rect::new(0., 100., 800., 600.)),
     ];
-    assert!(bar_windows(area, false, &frames).is_empty());
-    assert_eq!(bar_windows(area, true, &frames), set(&[1, 2]));
+    let glow = set(&[6, 7]);
+    assert!(left_out(area, false, &frames, &glow).is_empty());
+    assert_eq!(left_out(area, true, &frames, &glow), set(&[1, 2, 6]));
     frames[1].2.y += 40.;
-    assert_eq!(bar_windows(area, true, &frames), set(&[1]));
+    assert_eq!(left_out(area, true, &frames, &glow), set(&[1, 6]));
 }
 
 #[test]

@@ -295,8 +295,8 @@ pub enum Blocker {
     /// The Red Glow didn't show for a grant the mode opened, which then
     /// ended.
     Glow,
-    /// No screen of the user's is on, as with the lid closed: there is
-    /// nowhere to show the Red Glow.
+    /// There is nowhere to show the Red Glow, as while the user's displays
+    /// sleep (`glow::place::Place::Nowhere`).
     NoUserScreen,
 }
 
@@ -402,7 +402,7 @@ pub struct Blockers {
     pub borrowing: bool,
     /// The input observer runs.
     pub watching: bool,
-    /// None of the user's screens is on.
+    /// No screen can show the Red Glow.
     pub no_user_screen: bool,
 }
 

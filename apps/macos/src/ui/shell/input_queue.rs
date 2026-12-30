@@ -276,16 +276,11 @@ impl Shell {
             self.revoke_input(cx);
             return;
         }
-        if !self.sync_glow(cx) {
-            // No glow, no real input. A grant the mode opened doesn't stay
-            // open behind an armed hold with no glow: it ends, which lets
-            // the hold go and puts the front back, and the next try waits.
-            if self.core.read(cx).input_queue.queue.mode_grant().is_some() {
-                tracing::warn!(
-                    "autonomy: the Red Glow didn't show; the grant the mode opened ends"
-                );
-                self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
-                self.revoke_input(cx);
+        let shown = self.sync_glow_result(cx);
+        if !shown.covered() {
+            // No glow, no real input.
+            if self.end_if_uncovered(shown, cx) {
+                self.drive_queue(cx);
             }
             return;
         }
@@ -435,10 +430,19 @@ impl Shell {
         self.glow.loan_started();
         self.loan_running = true;
         let shown = self.sync_glow_result(cx);
-        if !shown.covered || (is_auto && shown.fresh) {
+        let off_target = shown.cover == native::Cover::Agents
+            && self
+                .core
+                .read(cx)
+                .displays
+                .get(display)
+                .is_none_or(|d| d.kind != crate::model::DisplayKind::Virtual);
+        if !shown.covered() || off_target || (is_auto && shown.fresh) {
             self.loan_running = false;
             self.release_loan_lock();
-            let why = if !shown.covered {
+            let why = if off_target {
+                agent_screen_model::glow::place::NOT_ON_TARGET
+            } else if !shown.covered() {
                 "the Red Glow could not cover every user screen"
             } else {
                 "the screens changed before the Red Glow warning finished"

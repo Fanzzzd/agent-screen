@@ -2,13 +2,14 @@ use super::BORDER_LEVEL;
 use super::monitors::screen_number;
 use agent_screen_model::glow;
 use agent_screen_model::glow::Glow;
+use agent_screen_model::glow::place::Place;
 use objc2::rc::Retained;
 use objc2::runtime::AnyObject;
 use objc2::{MainThreadMarker, MainThreadOnly};
 use objc2_app_kit::{NSColor, NSWindow, NSWindowCollectionBehavior};
 use objc2_foundation::{NSPoint, NSRect, NSString};
 use std::cell::RefCell;
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 // MARK: Red Glow
@@ -34,6 +35,8 @@ struct GlowScreen {
 struct GlowWindows {
     screens: Vec<GlowScreen>,
     shown: Option<Glow>,
+    /// Where it first showed since it was last off.
+    began: Place,
     /// The screens changed since the windows were built.
     stale: bool,
 }
@@ -58,26 +61,35 @@ pub(super) fn forget_glow_screens() {
     });
 }
 
-/// The user's screens, by display id and frame: not the closet, not an
-/// Agent Display or a Spare.
-fn glow_screens() -> Vec<(u32, NSRect)> {
-    if debug_has_no_user_screen() {
-        return Vec::new();
-    }
-    let Some(mtm) = MainThreadMarker::new() else {
-        return Vec::new();
+/// Where the glow may show now, and the screens it shows on there, by
+/// display id and frame.
+fn glow_screens() -> (Place, Vec<(u32, NSRect)>) {
+    use crate::mac::{cg, glow_place};
+    let Some(mtm) = MainThreadMarker::new().filter(|_| !debug_has_no_user_screen()) else {
+        return (Place::Nowhere, Vec::new());
     };
-    objc2_app_kit::NSScreen::screens(mtm)
+    let mut screens: Vec<(u32, NSRect)> = objc2_app_kit::NSScreen::screens(mtm)
         .iter()
         .filter_map(|screen| Some((screen_number(&screen)?, screen.frame())))
-        .filter(|&(id, _)| !crate::mac::cg::is_closet(id) && !crate::mac::cg::is_agent_screen(id))
-        .collect()
+        .filter(|&(id, _)| !cg::is_closet(id))
+        .collect();
+    let simulated = glow_place::debug_lid_is_closed();
+    let users = screens
+        .iter()
+        .map(|&(id, _)| id)
+        .filter(|&id| !simulated && !cg::is_agent_screen(id))
+        .collect();
+    let place = Place::find(users, glow_place::agents_alone);
+    let on = place.displays();
+    let beside = simulated && place != Place::Nowhere;
+    screens.retain(|(id, _)| on.contains(id) || beside && !cg::is_agent_screen(*id));
+    (place, screens)
 }
 
 static DEBUG_NO_USER_SCREEN: AtomicBool = AtomicBool::new(false);
 
-/// `debugAutonomy noUserScreen`, e2e instance only: read as with the lid
-/// closed.
+/// `debugAutonomy noUserScreen`, e2e instance only: read as with no screen
+/// that can show the glow, as while the user's displays sleep.
 pub(crate) fn debug_no_user_screen(on: bool) {
     DEBUG_NO_USER_SCREEN.store(on, Ordering::Relaxed);
 }
@@ -89,19 +101,26 @@ pub(crate) fn debug_has_no_user_screen() -> bool {
 static DEBUG_LID_CLOSES: AtomicBool = AtomicBool::new(false);
 
 /// `debugAutonomy lidCloses`, e2e instance only: the next
-/// `has_user_screen` finds a screen, and from then on none is on.
+/// `can_glow` finds a screen, and from then on none can show the glow.
 pub(crate) fn debug_lid_closes() {
     DEBUG_LID_CLOSES.store(true, Ordering::Relaxed);
 }
 
-/// Whether a screen of the user's is on to show the Red Glow. Main thread
-/// only; false elsewhere.
-pub(crate) fn has_user_screen() -> bool {
+/// Whether a screen is on that can show the Red Glow: one of the user's,
+/// or with none connected, the Agent Displays. Main thread only; false
+/// elsewhere.
+pub(crate) fn can_glow() -> bool {
     if DEBUG_LID_CLOSES.swap(false, Ordering::Relaxed) {
         debug_no_user_screen(true);
         return true;
     }
-    !glow_screens().is_empty()
+    glow_screens().0 != Place::Nowhere
+}
+
+/// Whether a screen of the user's own is on that can show the Red Glow, as
+/// a front hold needs. Main thread only; false elsewhere.
+pub(crate) fn user_screen_can_glow() -> bool {
+    matches!(glow_screens().0, Place::Users(_))
 }
 
 /// The name macOS shows for each active screen, by display id. Main
@@ -127,26 +146,49 @@ fn same_frame(a: NSRect, b: NSRect) -> bool {
         && a.size.height == b.size.height
 }
 
-/// Result of syncing the Red Glow windows on the user's screens.
+/// Which screens a synced Red Glow covers.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Cover {
+    /// It is off, or a screen lacks a visible glow window.
+    Missing,
+    /// It went from the user's screens to Agent Displays or back since it
+    /// came on, as when the lid closes or opens: what runs under it ends.
+    Moved,
+    /// Every screen of the user's.
+    Users,
+    /// Every Agent Display, with no screen of the user's connected.
+    Agents,
+}
+
+/// Result of syncing the Red Glow windows.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) struct GlowShown {
-    /// Whether every user screen currently has a visible glow window.
-    pub covered: bool,
+    pub cover: Cover,
     /// Whether the glow windows were rebuilt or any window newly appeared.
     pub fresh: bool,
 }
 
+impl GlowShown {
+    const OFF: Self = Self {
+        cover: Cover::Missing,
+        fresh: false,
+    };
+
+    pub(crate) fn covered(self) -> bool {
+        matches!(self.cover, Cover::Users | Cover::Agents)
+    }
+}
+
 /// Show the Red Glow in `state` on every user screen at once, or none for
-/// Off, at once. Clicks pass through; it never shows on an Agent Display,
-/// a Spare or the closet. The windows are kept and reused, and built anew
-/// when the screens change. Reports whether every user screen has a visible
-/// glow window, and whether any glow window was rebuilt or newly appeared.
+/// Off, at once. With no screen of the user's connected, it shows on every
+/// Agent Display instead (`glow::place`); never on the closet. Clicks pass
+/// through. The windows are kept and reused, and built anew when the
+/// screens change. Reports which screens it covers, and whether any glow
+/// window was rebuilt or newly appeared.
 pub(crate) fn show_glow(state: Glow) -> GlowShown {
+    use crate::mac::glow_place::publish;
     let Some(mtm) = MainThreadMarker::new() else {
-        return GlowShown {
-            covered: false,
-            fresh: false,
-        };
+        return GlowShown::OFF;
     };
     GLOW.with(|g| {
         let mut g = g.borrow_mut();
@@ -158,12 +200,11 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
                 screen.rims.removeAllAnimations();
             }
             g.shown = None;
-            return GlowShown {
-                covered: false,
-                fresh: false,
-            };
+            g.began = Place::Nowhere;
+            publish(Place::Nowhere, HashSet::new());
+            return GlowShown::OFF;
         };
-        let now = glow_screens();
+        let (place, now) = glow_screens();
         let built = g.screens.len() == now.len()
             && g.screens
                 .iter()
@@ -176,7 +217,7 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
             }
             g.screens = screen_shapes()
                 .into_iter()
-                .filter(|(id, _, _)| !crate::mac::cg::is_agent_screen(*id))
+                .filter(|(id, _, _)| now.iter().any(|(on, _)| on == id))
                 .filter_map(|(id, frame, shape)| build_glow(mtm, id, frame, shape))
                 .collect();
             g.stale = false;
@@ -203,16 +244,42 @@ pub(crate) fn show_glow(state: Glow) -> GlowShown {
             }
         }
         g.shown = Some(state);
-        let expected: Vec<u32> = now.iter().map(|(id, _)| *id).collect();
+        let mut expected = place.displays();
+        expected.extend(now.iter().map(|(id, _)| *id));
         let shown: Vec<(u32, bool)> = g
             .screens
             .iter()
             .map(|s| (s.display, s.window.isVisible()))
             .collect();
-        GlowShown {
-            covered: glow::covers_all(&expected, &shown),
-            fresh,
+        if g.began == Place::Nowhere {
+            g.began = place.clone();
         }
+        let cover = if !glow::covers_all(&expected, &shown) {
+            Cover::Missing
+        } else if g.began.moved(&place) {
+            Cover::Moved
+        } else {
+            match place {
+                Place::Nowhere => Cover::Missing,
+                Place::Users(_) => Cover::Users,
+                Place::Agents(_) => Cover::Agents,
+            }
+        };
+        let windows = g
+            .screens
+            .iter()
+            .map(|s| super::window_number(&s.window))
+            .collect();
+        let shown = GlowShown { cover, fresh };
+        publish(
+            if shown.covered() {
+                place
+            } else {
+                Place::Nowhere
+            },
+            windows,
+        );
+        shown
     })
 }
 

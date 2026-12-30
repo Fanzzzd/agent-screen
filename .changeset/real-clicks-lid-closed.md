@@ -1,0 +1,5 @@
+---
+default: patch
+---
+
+With the lid closed and no other screen connected, agents could not make real clicks at all, even in YOLO on an unlocked Mac: the red glow had no screen of yours to show on. Now the glow shows on every Agent Display instead, where someone watching over a remote desktop can see it, and real left and right clicks, menus and drags on an Agent Display work. Your pointer and front app come back afterwards. Opening the lid or connecting a screen ends what runs. `⌃⌥⌘.` still stops it at once; the Input Bar doesn't show, as it has no screen of yours to sit on. A locked Mac or sleeping displays still allow no real input.

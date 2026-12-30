@@ -176,13 +176,8 @@ impl Shell {
         self.space_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
         let shown = self.sync_glow_result(cx);
-        if !self.loan_running
-            && !shown.covered
-            && self.core.read(cx).input_queue.queue.mode_grant().is_some()
-        {
-            tracing::warn!("autonomy: the Red Glow lost coverage on screen change; ending grant");
-            self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
-            self.revoke_input(cx);
+        if !self.loan_running && self.end_if_uncovered(shown, cx) {
+            self.drive_queue(cx);
         }
         self.core.update(cx, |core, cx| {
             core.displays_changed(cx);

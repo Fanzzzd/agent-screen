@@ -330,6 +330,7 @@ pub const SCRIPTS: &[Script] = &[
     script("launchagain", &[Windows], Full, Agent, 1).hands_off(),
     script("launchfront", &[Windows], Full, Agent, 1).hands_off(),
     script("launchhere", &[Windows, ViewerInput], Full, Hook, 2).hands_off(),
+    script("lidclosed", &[InputQueue, Autonomy], Full, Real, 1).hands_off().manual(HOLDS_KEYS),
     script("load", &[Performance], Full, Agent, 12).hands_off().manual(MEASURES),
     script("loanfocus", &[InputQueue, Windows], Full, Hook, 1).hands_off(),
     script("mcpclients", &[Displays], Full, Agent, 0),

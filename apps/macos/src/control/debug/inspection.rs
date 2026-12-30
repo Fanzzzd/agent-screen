@@ -400,15 +400,14 @@ pub(super) fn debug_card(cx: &mut AsyncApp) -> Value {
     })
 }
 
-/// The Autonomy Mode as it is: the setting, whether the Stop chord is
-/// registered, the Kept Windows, the Protected Apps resolved and the
-/// clients' apps, and the monitor's tracker.
-pub(super) fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value {
-    // What a mode's grant waits on when Agent Screen can't open one:
-    // `holdFails` makes the armed hold fail to start, `observerDown` makes
-    // the input observer read as not running, `noUserScreen` reads as with
-    // the lid closed, and `lidCloses` as with the lid closing right after
-    // the next check for a screen. None of these sends input.
+/// What a mode's grant waits on when Agent Screen can't open one:
+/// `holdFails` makes the armed hold fail to start, `observerDown` makes the
+/// input observer read as not running, `noUserScreen` reads as with no
+/// screen that can show the glow, and `lidCloses` as with the last one going
+/// off right after the next check for a screen. `lidClosed` reads as with
+/// the user's screens gone and the Agent Displays left. None of these sends
+/// input.
+fn debug_blockers(p: &Args<'_>) {
     if let Some(on) = p.bool("holdFails") {
         armed_hold::debug_fail(on);
     }
@@ -418,9 +417,19 @@ pub(super) fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
     if let Some(on) = p.bool("noUserScreen") {
         crate::mac::native::debug_no_user_screen(on);
     }
+    if let Some(on) = p.bool("lidClosed") {
+        crate::mac::glow_place::debug_lid_closed(on);
+    }
     if p.bool("lidCloses") == Some(true) {
         crate::mac::native::debug_lid_closes();
     }
+}
+
+/// The Autonomy Mode as it is: the setting, whether the Stop chord is
+/// registered, the Kept Windows, the Protected Apps resolved and the
+/// clients' apps, and the monitor's tracker.
+pub(super) fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncApp) -> Value {
+    debug_blockers(p);
     // The once-a-second tick doesn't drive the mode's attempts: only its
     // own re-look does.
     if let Some(on) = p.bool("tickOff") {
@@ -515,6 +524,7 @@ pub(super) fn debug_autonomy(core: &Entity<Core>, p: &Args<'_>, cx: &mut AsyncAp
             "holdFails": armed_hold::debug_failing(),
             "observerDown": crate::mac::real_input::debug_is_down(),
             "noUserScreen": crate::mac::native::debug_has_no_user_screen(),
+            "lidClosed": crate::mac::glow_place::debug_lid_is_closed(),
             "tickOff": crate::ui::shell::DEBUG_TICK_OFF.load(std::sync::atomic::Ordering::Relaxed),
         });
         reply

@@ -64,7 +64,7 @@ impl GlowState {
         }
         let shown = native::show_glow(state);
         self.lead
-            .sync(state, shown.covered, shown.fresh, Instant::now());
+            .sync(state, shown.covered(), shown.fresh, Instant::now());
         shown
     }
 
