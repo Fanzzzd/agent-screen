@@ -212,15 +212,12 @@ impl TouchScroll {
         if event.phase == WheelPhase::Ended {
             if let Some(contact) = self.active {
                 if has_delta {
-                    let nx = contact.pos.0 + dx;
-                    let ny = contact.pos.1 + dy;
-                    if nx >= bounds.0 && nx <= bounds.1 && ny >= bounds.2 && ny <= bounds.3 {
-                        cmds.push(TouchCmd::Move(nx, ny));
-                        self.active = Some(ActiveContact {
-                            pos: (nx, ny),
-                            last_event_at: now,
-                        });
-                    }
+                    let pos = clamp_point(contact.pos.0 + dx, contact.pos.1 + dy, bounds);
+                    cmds.push(TouchCmd::Move(pos.0, pos.1));
+                    self.active = Some(ActiveContact {
+                        pos,
+                        last_event_at: now,
+                    });
                 }
                 cmds.extend(self.lift_active());
             }
@@ -516,6 +513,27 @@ mod tests {
             }
             all.extend(ts.on_wheel(ev(x, y, 0.0, 0.0, WheelPhase::Ended), ms(60)));
             assert_no_tap(&all, &format!("({x}, {y}) steps {steps:?}"));
+        }
+
+        // A final nonzero Ended step that crosses a bound must clamp and move
+        // before lifting instead of dropping the move and lifting as a tap.
+        for (x, y, first, final_step) in [
+            (645.0, min_y, (0.0, 1.0), (0.0, -200.0)),
+            (645.0, max_y, (0.0, -1.0), (0.0, 200.0)),
+            (min_x, 1400.0, (0.0, -1.0), (-200.0, 0.0)),
+            (max_x, 1400.0, (0.0, 1.0), (200.0, 0.0)),
+        ] {
+            let mut ts = TouchScroll::new();
+            let mut all = Vec::new();
+            all.extend(ts.on_wheel(ev(x, y, first.0, first.1, WheelPhase::Changed), ms(0)));
+            all.extend(ts.on_wheel(
+                ev(x, y, final_step.0, final_step.1, WheelPhase::Ended),
+                ms(16),
+            ));
+            assert_no_tap(
+                &all,
+                &format!("({x}, {y}) changed {first:?} ended {final_step:?}"),
+            );
         }
     }
 
