@@ -323,13 +323,19 @@ fn click_may_go(shown: &[Listed], at: (f64, f64), now: &[Listed]) -> bool {
     aimed_popup(shown, at).is_none_or(|aim| aim_holds(&aim, at, now))
 }
 
+/// A window and its frame, in global points.
+pub type Framed = (u32, Rect);
+
 /// Whether a press aimed at pop-up `aim` may go out, as it is about to:
-/// the window it hits (`hit`, the window that takes the press and the
-/// app's window hosting it) is that pop-up. Checked after every wait
-/// before the press, so one that closed meanwhile gets nothing, and
-/// neither does the window under it.
-pub fn press_reaches(aim: u32, hit: Option<(u32, u32)>) -> bool {
-    hit.is_some_and(|(target, host)| target == aim || host == aim)
+/// one of the windows it hits (`hit`, the app's window and the one that
+/// takes the press, which can be a view another process draws in it) is
+/// that pop-up, with the frame the agent saw. Checked after every wait
+/// before the press, so one that closed, moved or changed size meanwhile
+/// gets nothing, and neither does the window under it.
+pub fn press_reaches(aim: Framed, hit: Option<[Framed; 2]>) -> bool {
+    hit.into_iter()
+        .flatten()
+        .any(|(window, frame)| window == aim.0 && same_frame(&frame, &aim.1))
 }
 
 /// Why a loan with the user's pointer pressed nothing: its click or drag
@@ -511,8 +517,6 @@ mod tests {
         ));
         let aim = aimed_popup(&shown, at).unwrap();
         assert!(aim_holds(&aim, at, &shown));
-        assert!(press_reaches(aim.window, Some((5, 5))));
-        assert!(!press_reaches(aim.window, Some((1, 1))));
     }
 
     #[test]
@@ -686,13 +690,25 @@ mod tests {
 
     #[test]
     fn a_press_goes_out_only_onto_the_pop_up_it_is_aimed_at() {
-        // The pop-up takes the press itself.
-        assert!(press_reaches(2, Some((2, 2))));
-        // A view another process draws in it.
-        assert!(press_reaches(2, Some((30, 2))));
+        let popup = (2, card(2).bounds);
+        let view = (30, popup.1.inset(12.0, 12.0));
+        // The pop-up takes the press itself, or a view another process
+        // draws in it does.
+        for hit in [[popup, popup], [popup, view]] {
+            assert!(press_reaches(popup, Some(hit)));
+        }
+        // Screenshot pixels put the frame less than a point off.
+        assert!(press_reaches(
+            (2, popup.1.offset(0.9, -0.9)),
+            Some([popup; 2])
+        ));
+        // It moved or changed size.
+        for frame in [popup.1.offset(0.0, -15.0), popup.1.inset(0.0, -10.0)] {
+            assert!(!press_reaches(popup, Some([(2, frame), view])));
+        }
         // It closed: the window under it is there, or nothing.
-        assert!(!press_reaches(2, Some((1, 1))));
-        assert!(!press_reaches(2, None));
+        assert!(!press_reaches(popup, Some([(1, main().bounds); 2])));
+        assert!(!press_reaches(popup, None));
     }
 
     #[test]

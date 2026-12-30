@@ -23,7 +23,7 @@
 //! - A2: with the card open again, it closes after the click's first look
 //!   and before its press, which a test hook holds back
 //!   (`debugPressDelay`). The click is refused the same way and nothing
-//!   is sent.
+//!   is sent. So it is when the card only moves up, still under the point.
 //! - A2: a press without coordinates, with the Agent Pointer left over the
 //!   card's "more" and the card closed since, is refused the same way, and
 //!   so is a drag that starts there.
@@ -76,6 +76,8 @@ use anyhow::{Context, Result, ensure};
 mod closed_at_once;
 #[path = "handoverpopups/context_menu.rs"]
 mod context_menu;
+#[path = "handoverpopups/late_change.rs"]
+mod late_change;
 
 fn main() -> ExitCode {
     e2e_only_main(|| {
@@ -334,52 +336,7 @@ fn background(
         format!("{title:?} / {}", stale.first_text()),
     );
 
-    // A2. A card still open as the click arrives closes before the press:
-    // the click's first look finds it, and the press must look again.
-    let opened = click(client, id, avatar, false)?;
-    sleep_ms(300);
-    ensure!(
-        !opened.is_error && cursor.title(client, id).contains("card=1"),
-        "setup: PopupsCursor's card didn't open for the late close: {}",
-        opened.first_text()
-    );
-    // An empty spot of the card: under it is the main window, which says
-    // `got=main` when pressed. The press waits on the input thread
-    // (debugPressDelay), and the card closes meanwhile.
-    let spot = cursor.point(client, id, "card", (40.0, 120.0))?;
-    let closes = cursor.log().matches("close card why=signal").count();
-    stage.call("debugPressDelay", json!({ "ms": 1200 }))?;
-    let pid = cursor.pid.to_string();
-    let closer = std::thread::spawn(move || {
-        sleep_ms(500);
-        std::process::Command::new("/bin/kill")
-            .args(["-USR1", &pid])
-            .status()
-            .ok();
-    });
-    let asked = std::time::Instant::now();
-    let late = click(client, id, spot, false);
-    let took = asked.elapsed();
-    closer.join().ok();
-    stage.call("debugPressDelay", json!({ "ms": 0 }))?;
-    let late = late?;
-    sleep_ms(300);
-    let title = cursor.title(client, id);
-    let log = cursor.log();
-    // Refused at the click's first look, it would have answered at once.
-    ensure!(
-        log.matches("close card why=signal").count() == closes + 1 && took.as_millis() >= 1000,
-        "setup: the card didn't close while the press waited ({} ms): {title:?} / {}\n{log}",
-        took.as_millis(),
-        late.first_text()
-    );
-    check(
-        "A2: a click whose pop-up closes after its first look, as the press goes out, is refused, and nothing reaches the window under it",
-        late.is_error
-            && late.text().contains("closed before this click")
-            && title.contains("got=none"),
-        format!("{title:?} / {}", late.first_text()),
-    );
+    late_change::background(stage, client, id, cursor, avatar)?;
 
     // A2. A press without coordinates goes to the Agent Pointer, which a
     // move left over the card's "more". The card closes, and the press is

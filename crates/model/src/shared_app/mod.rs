@@ -400,8 +400,8 @@ pub fn press_still_bound(aimed: (u32, u32), now: Option<(u32, u32)>, own: &[u32]
 /// How a click checked as it goes out ended, from whether any press of it
 /// went out (`delivered`), whether one was held back because the user's
 /// window of the app took focus (`front_took`), and whether one was held
-/// back because the element's window was no longer at the point
-/// (`moved`).
+/// back because the element's window was no longer at the point or the
+/// pop-up there moved (`moved`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClickEnd {
     /// Every press went out.

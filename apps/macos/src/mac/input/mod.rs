@@ -178,11 +178,11 @@ pub(crate) struct Clicked {
     /// window of the app of this window, the one hosting the point, had
     /// focus as it was about to go out.
     pub front_took: Option<WindowTarget>,
-    /// A press of a click bound to an element's window was held back: the
-    /// window there was no longer the element's, or `Admit` said no.
+    /// A press was held back: the window there was no longer the element's
+    /// the click is bound to, `Admit` said no, or the pop-up moved.
     pub moved: bool,
     /// A press of a click aimed at a pop-up was held back: the pop-up was
-    /// no longer at the point (`open_menu::press_reaches`).
+    /// no longer where it was (`open_menu::press_reaches`).
     pub closed: bool,
 }
 

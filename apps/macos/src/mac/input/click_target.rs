@@ -2,7 +2,7 @@ use super::RealClickHit;
 use super::routing::{Hit, hits, hits_fresh, topmost_hit_in};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
-use agent_screen_model::open_menu::{AIM_GONE, Listed, Menu, press_reaches};
+use agent_screen_model::open_menu::{AIM_GONE, Framed, Listed, Menu, press_reaches};
 use agent_screen_model::popup_hold::visible;
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 
@@ -69,7 +69,7 @@ pub(crate) fn real_click_hit_pid(
     at: (f64, f64),
     window: WindowTarget,
     menu: Option<WindowTarget>,
-    aim: Option<u32>,
+    aim: Option<Framed>,
     right_release: Option<(&[Listed], Rect)>,
 ) -> Result<i32, &'static str> {
     checked_click_hit(&hits_fresh(), at, window, menu, aim, right_release)
@@ -94,7 +94,7 @@ pub(super) fn checked_click_hit(
     at: (f64, f64),
     window: WindowTarget,
     menu: Option<WindowTarget>,
-    aim: Option<u32>,
+    aim: Option<Framed>,
     right_release: Option<(&[Listed], Rect)>,
 ) -> Result<i32, &'static str> {
     let (mut hit, behind) = hits
@@ -119,7 +119,7 @@ pub(super) fn checked_click_hit(
         hit = topmost_hit_in(behind, at);
     }
     if let Some(aim) = aim
-        && !press_reaches(aim, hit.map(|h| (h.target.window_id, h.host.window_id)))
+        && !press_reaches(aim, hit.map(Hit::windows))
     {
         return Err(AIM_GONE);
     }

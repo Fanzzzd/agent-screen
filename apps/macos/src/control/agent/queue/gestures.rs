@@ -92,7 +92,7 @@ pub(in crate::control::agent) async fn queued_drag(
         from,
         to,
         flags: crate::mac::input::flags(modifiers).0,
-        aim: aim.map(|aim| aim.window),
+        aim: aim.map(|aim| aim.popup),
     });
     let operation = format!(
         "drag:{}:{from:?}:{to:?}:{}",
@@ -402,7 +402,7 @@ async fn click_plan(
         element: element.map(Box::new),
         named: None,
         asked_ms: 0,
-        aim: aim.map(|aim| aim.window),
+        aim: aim.map(|aim| aim.popup),
     })
 }
 

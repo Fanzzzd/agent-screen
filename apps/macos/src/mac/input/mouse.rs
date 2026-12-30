@@ -90,15 +90,8 @@ impl Worker {
             return None;
         }
         // A press aimed at a pop-up goes only onto it, checked here, as the
-        // press goes out: once it closed, the window under it gets nothing.
-        if let Some(aim) = self.aim
-            && !press_reaches(aim, hit.map(|h| (h.target.window_id, h.host.window_id)))
-        {
-            tracing::info!(
-                "input: press at {at:?} found {:?} there, not the pop-up {aim} it was aimed at; nothing sent",
-                hit.map(|h| h.target.window_id)
-            );
-            self.closed = true;
+        // press goes out: once it closed or moved, nothing is sent.
+        if !self.still_aimed(at, hit) {
             return None;
         }
         let popup_menu = i64::from(CGWindowLevelForKey(
@@ -221,6 +214,25 @@ impl Worker {
         true
     }
 
+    /// Whether a press at `at`, which hits `hit`, may go out: it is aimed at
+    /// no pop-up, or at one that is still there (`press_reaches`). On a miss it
+    /// records why, and nothing is sent.
+    pub(super) fn still_aimed(&mut self, at: (f64, f64), hit: Option<Hit>) -> bool {
+        let Some(aim) = self.aim else { return true };
+        let now = hit.map(Hit::windows);
+        if press_reaches(aim, now) {
+            return true;
+        }
+        tracing::info!(
+            "input: press at {at:?} finds {now:?} there, not the pop-up {aim:?} it was aimed at; nothing sent"
+        );
+        self.closed = true;
+        // After a first press, a pop-up that is there but moved leaves the
+        // click unfinished; one that closed took it.
+        self.moved = now.is_some_and(|now| now.iter().any(|(window, _)| *window == aim.0));
+        false
+    }
+
     /// Whether an element's click (`Forwarder::click_in`) may still press
     /// `hit` at `at`, after a wait: hit-tested again, the point shows the
     /// same window, one of the element's own (`press_still_bound`), and
@@ -229,15 +241,8 @@ impl Worker {
     fn still_goes(&mut self, at: (f64, f64), hit: Hit) -> bool {
         // A press aimed at a pop-up: the pop-up may have closed during the
         // wait, as when the grant that held its app in front ended.
-        if let Some(aim) = self.aim {
-            let now = topmost_hit_in(&hits(), at).map(|h| (h.target.window_id, h.host.window_id));
-            if !press_reaches(aim, now) {
-                tracing::info!(
-                    "input: press at {at:?} now finds {now:?} there, not the pop-up {aim} it was aimed at; nothing sent"
-                );
-                self.closed = true;
-                return false;
-            }
+        if self.aim.is_some() && !self.still_aimed(at, topmost_hit_in(&hits(), at)) {
+            return false;
         }
         if let Some(own) = &self.expect {
             let ids = |h: &Hit| (h.target.window_id, h.host.window_id);

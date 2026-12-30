@@ -28,7 +28,7 @@ thread_local! {
         std::cell::RefCell::new(std::collections::HashMap::new());
 }
 
-use agent_screen_model::open_menu::{Aim, Listed, Menu, ReportedPopup};
+use agent_screen_model::open_menu::{Aim, Framed, Listed, Menu, ReportedPopup};
 
 /// A screenshot as it begins.
 pub(in crate::control::agent) struct ShotStart {
@@ -125,20 +125,18 @@ pub(in crate::control) const AIMED_POPUP: &str = "aimedPopup";
 /// its call was made with, at the press's point.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::control::agent) struct Aimed {
-    /// The pop-up's window.
-    pub(in crate::control::agent) window: u32,
+    /// The pop-up, with its frame as the agent saw it.
+    pub(in crate::control::agent) popup: Framed,
     /// Where the press goes, in global points, as `press_point` resolved
     /// it for the look that found the pop-up.
     pub(in crate::control::agent) at: (f64, f64),
-    /// The pop-up's frame as the agent saw it, in global points.
-    pub(in crate::control::agent) bounds: Rect,
 }
 
 impl Aimed {
     pub(in crate::control::agent) fn to_json(self) -> Value {
-        let b = self.bounds;
+        let (window, b) = self.popup;
         json!({
-            "window": self.window,
+            "window": window,
             "x": self.at.0,
             "y": self.at.1,
             "bounds": [b.x, b.y, b.width, b.height],
@@ -151,9 +149,11 @@ pub(in crate::control::agent) fn aimed_popup(p: &Args<'_>) -> Option<Aimed> {
     let aim = super::super::wire::aimed_popup_value(p)?;
     let bound = |i: usize| aim.get("bounds")?.get(i)?.as_f64();
     Some(Aimed {
-        window: u32::try_from(aim.get("window")?.as_u64()?).ok()?,
+        popup: (
+            u32::try_from(aim.get("window")?.as_u64()?).ok()?,
+            Rect::new(bound(0)?, bound(1)?, bound(2)?, bound(3)?),
+        ),
         at: (aim.get("x")?.as_f64()?, aim.get("y")?.as_f64()?),
-        bounds: Rect::new(bound(0)?, bound(1)?, bound(2)?, bound(3)?),
     })
 }
 
@@ -230,25 +230,13 @@ pub(in crate::control::agent) async fn aimed_at(
     let Some(aim) = aim else {
         return Ok(());
     };
-    let (hit, frame) = off(cx, move || {
-        (
-            crate::mac::input::press_hit_at(at),
-            crate::mac::input::reachable_listed()
-                .unwrap_or_default()
-                .into_iter()
-                .find(|w| w.window == aim.window)
-                .map(|w| w.bounds),
-        )
-    })
-    .await;
-    if agent_screen_model::open_menu::press_reaches(aim.window, hit)
-        && frame.is_some_and(|frame| agent_screen_model::open_menu::same_frame(&frame, &aim.bounds))
-    {
+    let hit = off(cx, move || crate::mac::input::press_hit_at(at)).await;
+    if agent_screen_model::open_menu::press_reaches(aim.popup, hit) {
         return Ok(());
     }
     tracing::info!(
-        "input: a press at {at:?} now finds {hit:?} there, and the pop-up {} it is aimed at is at {frame:?}; nothing sent",
-        aim.window
+        "input: a press at {at:?} now finds {hit:?} there, not the pop-up {:?} it is aimed at; nothing sent",
+        aim.popup
     );
     Err(popup_closed(id, p))
 }
@@ -451,9 +439,8 @@ fn check_aim(
     now: &[Listed],
 ) -> Result<Aimed, ControlError> {
     let target = Aimed {
-        window: aim.window,
+        popup: (aim.window, aim.bounds),
         at,
-        bounds: aim.bounds,
     };
     if agent_screen_model::open_menu::aim_holds(&aim, at, now) {
         return Ok(target);

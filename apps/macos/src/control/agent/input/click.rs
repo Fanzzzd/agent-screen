@@ -150,7 +150,7 @@ pub(in crate::control::agent) async fn click_action(
         None => hit_window.map(|(t, _)| t),
     };
     if let Some(target) = front_target
-        && let Some(answer) = call.beside_user_window(target, cx).await?
+        && let Some(answer) = call.beside_user_window(target, aim, cx).await?
     {
         return Ok(answer);
     }
@@ -257,9 +257,13 @@ impl ClickCall<'_> {
     async fn beside_user_window(
         &self,
         target: crate::model::WindowTarget,
+        aim: Option<Aimed>,
         cx: &mut AsyncApp,
     ) -> Result<Option<Reply>, ControlError> {
         let (core, id, point, count) = (self.core, self.id, self.point, self.count);
+        // Finding who has focus and giving it can wait on another app, and
+        // the press then takes the element at the point.
+        let p = self.p;
         let plain = self.modifiers == crate::keychord::Modifiers::default();
         let left = self.button == Button::Left;
         let forwarder = self.forwarder()?;
@@ -277,6 +281,7 @@ impl ClickCall<'_> {
                 let _ = show_pointer(core, id, point, true, cx);
                 forwarder.focus(target).await;
                 self.still_acting(cx)?;
+                aimed_at(id, p, aim, point, cx).await?;
                 let beside = Beside::users_window(target, focused);
                 let clicked = shared_app::click(
                     core,
@@ -301,6 +306,7 @@ impl ClickCall<'_> {
             _ if shared => {
                 self.still_acting(cx)?;
                 let _ = show_pointer(core, id, point, true, cx);
+                aimed_at(id, p, aim, point, cx).await?;
                 let clicked = shared_app::click_unverified(
                     core,
                     id,
@@ -355,7 +361,7 @@ impl ClickCall<'_> {
                 self.modifiers,
                 own,
                 check_front,
-                aim.map(|aim| aim.window),
+                aim.map(|aim| aim.popup),
                 self.admit(),
             )
             .await;

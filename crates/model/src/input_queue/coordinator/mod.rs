@@ -349,7 +349,7 @@ pub struct Drag {
     /// The pop-up the agent's screenshot showed at `from`, when the drag
     /// is aimed at one: the loan presses only while it is still there
     /// (`open_menu::press_reaches`, #348).
-    pub aim: Option<u32>,
+    pub aim: Option<crate::open_menu::Framed>,
 }
 
 /// An item of an Electron app's menu bar, chosen with a real click on the
@@ -398,7 +398,7 @@ pub struct Click {
     /// The pop-up the agent's screenshot showed at `at`, when the click is
     /// aimed at one: the loan presses only while it is still there
     /// (`open_menu::press_reaches`, #348).
-    pub aim: Option<u32>,
+    pub aim: Option<crate::open_menu::Framed>,
 }
 
 impl Plan {

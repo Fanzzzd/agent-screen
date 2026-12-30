@@ -75,7 +75,7 @@ fn only_right_up_accepts_a_new_menu_covering_the_original_hit() {
     for layer in [MENU_LAYER, 0] {
         let now = [Hit { layer, ..menu }, host];
         assert_eq!(
-            checked_click_hit(&now, at, owner, None, Some(1), release),
+            checked_click_hit(&now, at, owner, None, Some((1, area)), release),
             Ok(7),
             "menu opened on rightMouseDown at level {layer}"
         );
@@ -120,9 +120,51 @@ fn only_right_up_accepts_a_new_menu_covering_the_original_hit() {
     let replacement = hit(win(7, 3), win(7, 3), area, 0);
     assert!(checked_click_hit(&[menu, replacement], at, owner, None, None, release).is_err());
     assert_eq!(
-        checked_click_hit(&[menu], at, owner, None, Some(1), release),
+        checked_click_hit(&[menu], at, owner, None, Some((1, area)), release),
         Err(AIM_GONE)
     );
+}
+
+/// Every background click, press and drag asks this as it goes out, after
+/// each wait on the input thread.
+#[test]
+fn a_press_goes_out_only_onto_the_pop_up_where_the_agent_saw_it() {
+    use super::super::worker::Worker;
+
+    let at = (1100.0, 100.0);
+    let seen = Rect::new(1040.0, 40.0, 180.0, 90.0);
+    let main = hit(
+        win(7, 1),
+        win(7, 1),
+        Rect::new(1000.0, 0.0, 800.0, 600.0),
+        0,
+    );
+    let popup = hit(win(7, 2), win(7, 2), seen, 0);
+    let hosted = Hit {
+        target: win(8, 3),
+        content: Some(seen.inset(12.0, 12.0)),
+        ..popup
+    };
+    let press = |aim, now: &[Hit]| {
+        let mut worker = Worker::new();
+        worker.aim = aim;
+        let goes = worker.still_aimed(at, topmost_hit_in(now, at));
+        assert_eq!(worker.closed, !goes);
+        (goes, worker.moved)
+    };
+    let aimed = |now: &[Hit]| press(Some((2, seen)), now);
+    for popup in [popup, hosted] {
+        assert_eq!(aimed(&[popup, main]), (true, false));
+        for bounds in [seen.offset(0.0, -15.0), seen.inset(0.0, -10.0)] {
+            assert!(bounds.contains(at));
+            let now = [Hit { bounds, ..popup }, main];
+            assert_eq!(aimed(&now), (false, true));
+            assert_eq!(press(None, &now), (true, false), "aimed at no pop-up");
+        }
+    }
+    assert_eq!(aimed(&[main]), (false, false), "closed");
+    let view = hosted.content.map(|frame| (3, frame));
+    assert_eq!(press(view, &[hosted, main]), (true, false));
 }
 
 #[test]

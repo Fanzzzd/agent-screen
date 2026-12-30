@@ -225,7 +225,7 @@ impl DragCall<'_> {
                 aimed_at(id, p, aim, from, cx).await?;
                 let navigates = Some(numbers::Sent::Navigate);
                 let _going = going_out(core, id, navigates, cx);
-                let dragged = pipe_drag(core, id, page, from, to, modifiers, cx).await;
+                let dragged = pipe_drag(core, id, page, (from, to), modifiers, (aim, p), cx).await;
                 note_sent(core, id, &dragged, Some(numbers::Sent::Navigate), None, cx);
                 return Ok(Some(dragged));
             }
@@ -280,7 +280,7 @@ impl DragCall<'_> {
         let forwarder = show_pointer(core, id, from, true, cx);
         let _going = going_out(core, id, Some(numbers::Sent::Navigate), cx);
         let Ok(dragged) = forwarder
-            .drag(from, to, modifiers, aim.map(|aim| aim.window))
+            .drag(from, to, modifiers, aim.map(|aim| aim.popup))
             .await
         else {
             return Err(popup_closed(id, p));
@@ -408,7 +408,7 @@ pub(in crate::control::agent) async fn mouse_button_action(
     let what = Some(numbers::Sent::Click(point));
     let _going = going_out(core, id, what, cx);
     let Ok((hit, busy)) = forwarder
-        .button(point, down, modifiers, aim.map(|aim| aim.window))
+        .button(point, down, modifiers, aim.map(|aim| aim.popup))
         .await
     else {
         return Err(popup_closed(id, p));
@@ -487,6 +487,7 @@ impl PipePress<'_> {
                 // Keys go to the window pressed, as after a click.
                 let window = page.window();
                 show_pointer(core, id, point, true, cx).focus(window).await;
+                aimed_at(id, p, aim, point, cx).await?;
                 ensure_still_acting(core, id, generation, "before the press was sent", cx)?;
                 let window = window.window_id;
                 let bits = modifier_bits(modifiers);
