@@ -20,7 +20,8 @@ use agent_screen_tests::{
 use anyhow::{Context, Result};
 
 const KEY: &str = "listdrag";
-const TITLE_BAR: i64 = 28;
+/// The height of each window's content, five rows.
+const CONTENT: i64 = 200;
 const ROW: i64 = 40;
 
 fn main() -> ExitCode {
@@ -76,12 +77,13 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
         Ok((
             found["windowId"].as_u64().context("window id")?,
             found["x"].as_i64().context("x")?,
-            found["y"].as_i64().context("y")?,
+            found["y"].as_i64().context("y")? + found["height"].as_i64().context("height")?
+                - CONTENT,
         ))
     };
     let (list, x, y) = window("NoteList")?;
     let (_, box_x, box_y) = window("Box")?;
-    let row = |n: i64| (x + 60, y + TITLE_BAR + ROW * n + ROW / 2);
+    let row = |n: i64| (x + 60, y + ROW * n + ROW / 2);
     let shows = |what: &str| {
         within(3, || {
             window_title(c, KEY, id, list).is_ok_and(|title| title.contains(what))
@@ -122,7 +124,7 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
     report("a click selects a row", "sel=B", &clicked);
 
     // The gap under the last row, and the gap above the first.
-    let end = (x + 60, y + TITLE_BAR + ROW * 4 - 3);
+    let end = (x + 60, y + ROW * 4 - 3);
     let moved = drag(row(0), end);
     report(
         "a drag moves the first row to the end",
@@ -131,7 +133,7 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
     );
     let undone = key("cmd+z");
     report("cmd+z undoes the move", "order=ABCD", &undone);
-    let start = (x + 60, y + TITLE_BAR + 3);
+    let start = (x + 60, y + 3);
     let moved = drag(row(3), start);
     report(
         "a drag moves the last row to the start",
@@ -139,7 +141,7 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
         &moved,
     );
 
-    let dropped = drag(row(2), (box_x + 160, box_y + TITLE_BAR + 100));
+    let dropped = drag(row(2), (box_x + 160, box_y + 100));
     report(
         "a drag carries a row to the app's other window",
         "box=B",
