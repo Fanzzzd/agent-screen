@@ -119,8 +119,7 @@ fn abort_release(
 ) {
     super::press_escape(poster, target_pid, can_escape);
     let drag = |to| poster.event(CGEventType::LeftMouseDragged, to);
-    if let Some(safe_at) = poster.release_place(release.at, drag, find_safe_release) {
-        release.at = safe_at;
+    if poster.back_out(release, drag, find_safe_release, |_| true) {
         return;
     }
     release.abort_to_source(Some(target_pid), from, can_escape);
@@ -273,7 +272,10 @@ pub(crate) fn drag(
         thread::sleep(Duration::from_millis(rest));
     }
     if stopped.is_none() {
-        stopped = allowed(at).and_then(|()| check_front(target.pid)).err();
+        stopped = allowed(at)
+            .and_then(|()| check_front(target.pid))
+            .and_then(|()| release.finish(gate))
+            .err();
     }
     // If the drag aborted, cancel any active drag session with Escape directed
     // ONLY to `target.pid` via `CGEvent::post_to_pid` while `!touched()`,
@@ -330,11 +332,11 @@ fn abort_click(
     can_post_to_target: &impl Fn() -> bool,
 ) {
     let drag = |to| poster.mouse(dragged, to, button, 1);
-    if let Some(safe_at) = poster.release_place(held.at, drag, find_safe_release) {
-        held.at = safe_at;
+    if poster.back_out(held, drag, find_safe_release, |_| true) {
         return;
     }
     if !secure_blocked() && can_post_to_target() {
+        CGEvent::set_location(Some(&held.event), CGPoint::new(held.at.0, held.at.1));
         crate::mac::ime::note_posted();
         CGEvent::post_to_pid(pid, Some(&held.event));
     }
@@ -407,7 +409,13 @@ pub(crate) fn click_at(
             Event::Up(_) => before_right_down.take(),
             _ => None,
         };
-        if let Err(why) = allowed(before.as_deref()).and_then(|()| check_front(pid)) {
+        let ready = allowed(before.as_deref())
+            .and_then(|()| check_front(pid))
+            .and_then(|()| match (event, release.as_mut()) {
+                (Event::Up(_), Some(held)) => held.finish(gate),
+                _ => Ok(()),
+            });
+        if let Err(why) = ready {
             if let Some(held) = release.as_mut().filter(|held| held.pressed) {
                 abort_click(
                     &poster,
@@ -509,13 +517,14 @@ pub(super) fn click(
     thread::sleep(Duration::from_millis(50));
     // The point may have gone under Agent Screen's own window or a
     // Protected App, or the approval ended, while the button was down.
-    if let Err(stopped) = still_there().and_then(|()| allowed(at)) {
+    if let Err(stopped) = still_there()
+        .and_then(|()| allowed(at))
+        .and_then(|()| release.finish(poster.gate))
+    {
         let menus = (abort.close)();
         let drag = |to| poster.event(CGEventType::LeftMouseDragged, to);
         let find = |held| (abort.find_safe_release)(held, &menus);
-        if let Some(safe_at) = poster.release_place(at, drag, find) {
-            release.at = safe_at;
-        } else {
+        if !poster.back_out(&mut release, drag, find, |_| true) {
             if let Some(off) = (abort.area_now)().and_then(|area| point_off_menus(area, &menus))
                 && !secure_blocked()
                 && (abort.can_post_to_target)()

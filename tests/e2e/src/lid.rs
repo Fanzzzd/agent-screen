@@ -89,11 +89,28 @@ pub fn request_ids(reply: &Value) -> Vec<u64> {
         .collect()
 }
 
-/// Whether a request waited for a screen and was withdrawn without ever
-/// being allowed or sent, from its two `inputQueue` entries: before the
+/// The one request an `inputQueue` reply lists beside those `known`.
+pub fn new_request(reply: &Value, known: &[u64]) -> Result<Value> {
+    let mut new = reply["requests"]
+        .as_array()
+        .into_iter()
+        .flatten()
+        .filter(|r| {
+            r["requestId"]
+                .as_u64()
+                .is_none_or(|id| !known.contains(&id))
+        });
+    match (new.next(), new.next()) {
+        (Some(one), None) if one["requestId"].is_u64() => Ok(one.clone()),
+        _ => bail!("not one new request beside {known:?}: {reply}"),
+    }
+}
+
+/// Whether a request waited on `on` and was withdrawn without ever being
+/// allowed or sent, from its two `inputQueue` entries: before the
 /// withdrawal, and in its answer.
-pub fn never_ran(asked: &Value, withdrawn: &Value) -> bool {
-    asked["lastWaitingOn"] == "noUserScreen"
+pub fn never_ran(on: &str, asked: &Value, withdrawn: &Value) -> bool {
+    (asked["waitingOn"] == on || asked["lastWaitingOn"] == on)
         && asked["timing"]["allowedAt"].is_null()
         && asked["timing"]["startedAt"].is_null()
         && asked["requestId"].is_u64()
@@ -215,16 +232,27 @@ mod tests {
 
         let reply = input.status_with_queue(&Displays::<()>::default(), &owner, None, false);
         assert_eq!(request_ids(&reply), [id]);
+        assert_eq!(new_request(&reply, &[id + 1]).unwrap()["requestId"], id);
+        assert!(new_request(&reply, &[id]).is_err(), "an older request");
+        let two = json!({ "requests": [{ "requestId": 1 }, { "requestId": 2 }] });
+        assert!(new_request(&two, &[]).is_err(), "whose is the click?");
         assert_eq!(reply["grantActive"], false);
         let asked = entry(&input, &owner, id);
-        assert!(!never_ran(&asked, &asked), "it can still run");
+        assert!(
+            !never_ran("noUserScreen", &asked, &asked),
+            "it can still run"
+        );
         assert!(input.withdraw(&owner, id).unwrap());
         let withdrawn = entry(&input, &owner, id);
-        assert!(never_ran(&asked, &withdrawn), "{asked} {withdrawn}");
-        assert!(!never_ran(&Value::Null, &withdrawn));
+        assert!(
+            never_ran("noUserScreen", &asked, &withdrawn),
+            "{asked} {withdrawn}"
+        );
+        assert!(!never_ran("noUserScreen", &Value::Null, &withdrawn));
+        assert!(!never_ran("glowUnavailable", &asked, &withdrawn));
 
         let mut allowed = asked;
         allowed["timing"]["allowedAt"] = json!(1);
-        assert!(!never_ran(&allowed, &withdrawn));
+        assert!(!never_ran("noUserScreen", &allowed, &withdrawn));
     }
 }

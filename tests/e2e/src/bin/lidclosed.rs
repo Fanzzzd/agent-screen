@@ -37,7 +37,7 @@ use std::process::ExitCode;
 use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
 use agent_screen_tests::{
-    Control, Lid, Point, Value, check, cursor, e2e_only_main, e2e_println, failed, hid,
+    Control, Lid, Point, Value, beside, check, cursor, e2e_only_main, e2e_println, failed, hid,
     hidclick_app, json, lid, locked, never_ran, probe, put_back_autonomy, request_ids, run,
     set_autonomy_file, skip, sleep_ms, start_test_app, stop_test_app,
 };
@@ -429,13 +429,7 @@ fn test(
 }
 
 fn check_left(rig: &Rig<'_>, agents: &[u64]) -> Result<()> {
-    let stop = AtomicBool::new(false);
-    let (clicked, glowed) = std::thread::scope(|scope| {
-        let watcher = scope.spawn(|| Rig::glowed(&stop));
-        let clicked = rig.click("left", (0, 0));
-        stop.store(true, Ordering::Relaxed);
-        (clicked, watcher.join().unwrap_or_default())
-    });
+    let (clicked, glowed) = beside(Rig::glowed, || rig.click("left", (0, 0)));
     sleep_ms(300);
     let title = rig.title()?;
     check(
@@ -562,7 +556,7 @@ fn check_cover_lost(rig: &Rig<'_>, simulate: bool) -> Result<()> {
             && stopped.len() == 1
             && stopped
                 .iter()
-                .all(|(asked, withdrawn)| never_ran(asked, withdrawn))
+                .all(|(asked, withdrawn)| never_ran("noUserScreen", asked, withdrawn))
             && counts(&before) == counts(&after)
             && status["grantActive"] == false,
         format!("{before} -> {after}; {refused:?}; {stopped:?}"),

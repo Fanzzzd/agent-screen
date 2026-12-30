@@ -63,6 +63,7 @@ pub(crate) fn save() -> Option<Saved> {
         let home = portal_home.or_else(cursor_location)?;
         turn.save(home)?
     };
+    returning::grant_begins();
     let front = crate::mac::app::frontmost_pid();
     let theirs = front.filter(|&p| p != crate::num::own_pid());
     let window = theirs.and_then(crate::mac::ax::focused_window_id);

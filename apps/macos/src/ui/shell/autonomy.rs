@@ -50,10 +50,12 @@ impl Shell {
             preview: self.glow.previewing(),
         };
         let shown = self.glow.show(facts);
-        if !shown.covered() {
-            // Without the glow the user's input is theirs, whatever still
-            // runs or returns.
-            self.release_loan_lock();
+        // Without the glow the user's input is theirs, whatever still runs
+        // or returns.
+        if !shown.covered()
+            && let Some(id) = self.loan_lock_id.take()
+        {
+            crate::mac::real_input::hand_back(id);
         }
         if self.loan_running && self.core.read(cx).input_queue.queue.grant().is_some() {
             let mode_grant = self.core.read(cx).input_queue.queue.mode_grant();

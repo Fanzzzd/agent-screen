@@ -7,7 +7,7 @@ use anyhow::{Context, Result};
 use std::io::Read as _;
 use std::process::{ChildStdin, Stdio};
 use std::sync::OnceLock;
-use std::sync::atomic::Ordering;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 static LANGUAGE: OnceLock<Lang> = OnceLock::new();
@@ -103,8 +103,7 @@ pub(crate) fn script_name() -> String {
 
 /// Set once `run` has started the body: only then does an action count
 /// down first.
-pub(crate) static RUNNING: std::sync::atomic::AtomicBool =
-    std::sync::atomic::AtomicBool::new(false);
+pub(crate) static RUNNING: AtomicBool = AtomicBool::new(false);
 static COUNTDOWN: std::sync::Once = std::sync::Once::new();
 
 /// Count down from 3 on the sign, once per run, and return once the count
@@ -634,31 +633,56 @@ impl Drop for Holder {
     }
 }
 
+/// What `f` gives, and what `watch` saw beside it. `watch` ends once its flag
+/// is set, which is as soon as `f` returns or panics.
+pub fn beside<W: Send, R>(
+    watch: impl FnOnce(&AtomicBool) -> W + Send,
+    f: impl FnOnce() -> R,
+) -> (R, W) {
+    struct Ends<'a>(&'a AtomicBool);
+    impl Drop for Ends<'_> {
+        fn drop(&mut self) {
+            self.0.store(true, Ordering::Relaxed);
+        }
+    }
+    let over = AtomicBool::new(false);
+    std::thread::scope(|scope| {
+        let watching = scope.spawn(|| watch(&over));
+        let ends = Ends(&over);
+        let result = f();
+        drop(ends);
+        match watching.join() {
+            Ok(seen) => (result, seen),
+            Err(panic) => std::panic::resume_unwind(panic),
+        }
+    })
+}
+
 /// The Red Glow's states and the mode that opened the Input Grant
 /// (`debugAutonomy`'s `grant`), as a second connection reads them every
-/// 30 ms until `stop` is set.
-pub fn watch_glow(stop: &std::sync::atomic::AtomicBool) -> (Vec<String>, Vec<String>) {
+/// 30 ms until `stop` is set. An error when any read failed: a grant could
+/// have come and gone in it.
+pub fn watch_glow(stop: &AtomicBool) -> Result<(Vec<String>, Vec<String>)> {
     let mut glow = Vec::new();
     let mut opened = Vec::new();
-    let Ok(control) = Control::connect() else {
-        return (glow, opened);
-    };
-    while !stop.load(Ordering::Relaxed) {
-        if let Ok(g) = control.call("debugGlow", serde_json::json!({ "alpha": false }))
-            && let Some(state) = g["state"].as_str()
-            && glow.last().map(String::as_str) != Some(state)
-        {
+    let control = Control::connect()?;
+    loop {
+        let read = control.call("debugGlow", serde_json::json!({ "alpha": false }))?;
+        let state = read["state"].as_str().context("the glow's state")?;
+        if glow.last().map(String::as_str) != Some(state) {
             glow.push(state.to_string());
         }
-        if let Ok(a) = control.call("debugAutonomy", serde_json::json!({}))
-            && let Some(by) = a["grant"].as_str()
+        let read = control.call("debugAutonomy", serde_json::json!({}))?;
+        if let Some(by) = read["grant"].as_str()
             && opened.last().map(String::as_str) != Some(by)
         {
             opened.push(by.to_string());
         }
+        if stop.load(Ordering::Relaxed) {
+            return Ok((glow, opened));
+        }
         sleep_ms(30);
     }
-    (glow, opened)
 }
 
 /// Wait up to `ms` for the Red Glow to read `state`.
@@ -681,4 +705,34 @@ pub fn at_rest(control: &Control) -> bool {
     control
         .call("debugAutonomy", serde_json::json!({}))
         .is_ok_and(|s| s["tracker"]["hands"]["atRest"] == true)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn until(over: &AtomicBool) -> bool {
+        let began = Instant::now();
+        while !over.load(Ordering::Relaxed) && began.elapsed() < Duration::from_secs(20) {
+            sleep_ms(5);
+        }
+        over.load(Ordering::Relaxed)
+    }
+
+    #[test]
+    fn a_watch_ends_however_the_work_beside_it_does() {
+        let (done, ended) = beside(until, || Ok::<_, &str>(1));
+        assert_eq!((done, ended), (Ok(1), true));
+        let (failed, ended) = beside(until, || {
+            Err::<(), _>("withdraw failed")?;
+            Ok::<_, &str>(())
+        });
+        assert_eq!((failed, ended), (Err("withdraw failed"), true));
+
+        let ended = AtomicBool::new(false);
+        let watch = |over: &AtomicBool| ended.store(until(over), Ordering::Relaxed);
+        let panics = std::panic::AssertUnwindSafe(|| beside(watch, || panic!("mid-check")));
+        assert!(std::panic::catch_unwind(panics).is_err());
+        assert!(ended.load(Ordering::Relaxed));
+    }
 }

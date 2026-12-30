@@ -6,6 +6,7 @@ use agent_screen_model::model::Rect;
 use agent_screen_model::pointer_turn::{
     Grant, PointerLayout, PointerReturn, PointerTurn, ReturnResult,
 };
+use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
 type Point = (f64, f64);
@@ -55,6 +56,23 @@ fn execute(
     )
 }
 
+/// The user's input as `hand_back` gave it to them with a grant still to
+/// return from.
+static HANDED_BACK: Mutex<Option<UserStill>> = Mutex::new(None);
+
+/// Let the input lock `id` go before its grant's return is over: what the
+/// user does from here on ends that return, whoever opened the grant.
+pub(crate) fn hand_back(id: armed_hold::LockId) {
+    let still = UserStill::capture();
+    *HANDED_BACK.lock() = Some(still);
+    armed_hold::let_go(id);
+}
+
+/// A new grant begins, with the user's input theirs until it locks.
+pub(super) fn grant_begins() {
+    *HANDED_BACK.lock() = None;
+}
+
 /// One return of the user's pointer and front app, from its start.
 pub(super) struct Return {
     still: UserStill,
@@ -93,7 +111,18 @@ impl Return {
     }
 
     fn left_alone(&self, touch_allowed: bool) -> bool {
-        self.stop_chords == armed_hold::stop_chords() && self.still.left_alone(touch_allowed)
+        let handed_back = *HANDED_BACK.lock();
+        self.stop_chords == armed_hold::stop_chords()
+            && self.left_alone_with(touch_allowed, handed_back, UserStill::left_alone)
+    }
+
+    fn left_alone_with(
+        &self,
+        touch_allowed: bool,
+        handed_back: Option<UserStill>,
+        since: impl Fn(&UserStill, bool) -> bool,
+    ) -> bool {
+        since(&self.still, touch_allowed) && handed_back.is_none_or(|still| since(&still, false))
     }
 }
 
@@ -147,19 +176,58 @@ mod tests {
     use agent_screen_model::autonomy::Mode;
     use std::cell::Cell;
 
-    /// Whether a return goes ahead with `input` and `emergency` as counted
-    /// now, from 10 and 2 as it began.
-    fn goes_ahead(by_mode: bool, waited: bool, input: u64, emergency: u64) -> bool {
-        let token = Some(ObserverToken::for_test(3));
-        let still = UserStill {
-            token,
-            input_seq: 10,
+    fn still_since(input_seq: u64) -> UserStill {
+        UserStill {
+            token: Some(ObserverToken::for_test(3)),
+            input_seq,
             activity_seq: 20,
             emergency_seq: 2,
-        };
-        let back = Return::after(still, by_mode, waited, 0);
-        back.still
-            .left_alone_with(back.touch_allowed, || token, || input, || emergency)
+        }
+    }
+
+    /// Whether `back` goes ahead with `input` and `emergency` as counted now.
+    fn stands(back: &Return, handed_back: Option<UserStill>, input: u64, emergency: u64) -> bool {
+        back.left_alone_with(back.touch_allowed, handed_back, |still, touch_allowed| {
+            still.left_alone_with(touch_allowed, || still.token, || input, || emergency)
+        })
+    }
+
+    /// `stands` for a return that began at 10 inputs and 2 unlocks, its
+    /// lock kept to the end.
+    fn goes_ahead(by_mode: bool, waited: bool, input: u64, emergency: u64) -> bool {
+        let back = Return::after(still_since(10), by_mode, waited, 0);
+        stands(&back, None, input, emergency)
+    }
+
+    /// The glow left at 9 inputs, and the user went on before the return
+    /// began at 10.
+    #[test]
+    fn a_touch_after_the_input_was_handed_back_ends_any_return() {
+        for by_mode in [true, false] {
+            for waited in [true, false] {
+                let back = Return::after(still_since(10), by_mode, waited, 0);
+                assert!(stands(&back, Some(still_since(10)), 10, 2), "no touch");
+                assert!(!stands(&back, Some(still_since(9)), 10, 2), "before it");
+                assert!(!stands(&back, Some(still_since(10)), 11, 2), "during it");
+            }
+        }
+    }
+
+    /// No observer watches here, so nothing after the lock went can count
+    /// as stillness.
+    #[test]
+    fn a_return_minds_the_lock_handed_back_in_its_own_grant_only() {
+        let _g = armed_hold::TEST_LOCK.lock();
+        let chords = armed_hold::stop_chords();
+        grant_begins();
+        let running = Return::begin(true, chords);
+        assert!(!running.taken_back());
+        hand_back(armed_hold::test_start_lock(Mode::Yolo));
+        assert!(!armed_hold::locked());
+        assert!(running.taken_back(), "the glow left during the return");
+        assert!(Return::begin(true, chords).taken_back(), "or before it");
+        grant_begins();
+        assert!(!Return::begin(true, chords).taken_back());
     }
 
     #[test]

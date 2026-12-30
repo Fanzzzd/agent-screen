@@ -41,6 +41,8 @@ pub(crate) use restore::{
     still_front,
 };
 
+pub(crate) use returning::hand_back;
+
 #[cfg(test)]
 mod tests;
 
@@ -235,10 +237,10 @@ impl Poster<'_> {
     }
 }
 
-/// Allocate the release before pressing, and keep it armed through unwinds.
-/// A physical button the user just pressed is theirs to release. Always posts
-/// at the last verified `self.at` (never at an unverified live cursor that
-/// may have moved over a Protected App).
+/// Allocate the release before pressing, and keep it armed through unwinds,
+/// which post it at the last verified `self.at`, never at an unverified live
+/// cursor that may have moved over a Protected App. A physical button the
+/// user just pressed is theirs to release.
 struct Release {
     event: CFRetained<CGEvent>,
     at: (f64, f64),
@@ -248,6 +250,25 @@ struct Release {
 }
 
 impl Release {
+    /// Post the release at `at` through `gated`, which has the last word
+    /// after everything that may block. True too when the button is the
+    /// user's to release.
+    fn post(&self, at: (f64, f64), gated: impl FnOnce(&dyn Fn()) -> bool) -> bool {
+        let due = || buttons().should_release_synthetic(self.button);
+        CGEvent::set_location(Some(&self.event), CGPoint::new(at.0, at.1));
+        post_in(&self.event, |send| due() && gated(send)) || !due()
+    }
+
+    /// End a press that ran its course, while `gate` still lets the loan's
+    /// input out.
+    fn finish(&mut self, gate: super::armed_hold::LoanGate<'_>) -> Result<(), &'static str> {
+        if !self.post(self.at, |send| gate.post(send)) {
+            return Err(interruption().unwrap_or("the approval ended before the release"));
+        }
+        self.pressed = false;
+        Ok(())
+    }
+
     fn abort_to_source(
         &mut self,
         source: Option<i32>,
@@ -295,10 +316,11 @@ fn dispatch_abort(
 
 impl Drop for Release {
     fn drop(&mut self) {
-        if self.pressed && buttons().should_release_synthetic(self.button) {
-            CGEvent::set_location(Some(&self.event), CGPoint::new(self.at.0, self.at.1));
-            super::ime::note_posted();
-            CGEvent::post(CGEventTapLocation::HIDEventTap, Some(&self.event));
+        if self.pressed {
+            self.post(self.at, |send| {
+                send();
+                true
+            });
         }
     }
 }

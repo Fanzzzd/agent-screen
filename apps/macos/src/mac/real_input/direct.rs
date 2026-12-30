@@ -249,19 +249,19 @@ pub(crate) fn direct_drag(
         release.at = next;
         thread::sleep(STEP_GAP);
     }
-    if stopped.is_none() && !allowed(release.at, DragPhase::Release) {
-        stopped = Some(super::interruption().unwrap_or("the approval ended before release"));
+    if stopped.is_none() {
+        stopped = if allowed(release.at, DragPhase::Release) {
+            release.finish(gate).err()
+        } else {
+            Some(super::interruption().unwrap_or("the approval ended before release"))
+        };
     }
     if stopped.is_some() {
         if let Some(src_pid) = source_pid {
             super::press_escape(&poster, src_pid, &can_escape);
         }
         let drag = |at| poster.mouse(dragged, at, cg_button, 1);
-        let safe = poster.release_place(release.at, drag, find_safe_release);
-        // The window it would drop on can move there meanwhile.
-        if let Some(at) = safe.filter(|&at| verify_safe_release(at)) {
-            release.at = at;
-        } else {
+        if !poster.back_out(&mut release, drag, find_safe_release, verify_safe_release) {
             release.abort_to_source(source_pid, from, can_escape);
             tracing::warn!(
                 "input queue: no safe direct drag release on the target display; suppressing global mouse-up"
