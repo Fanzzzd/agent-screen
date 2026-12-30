@@ -41,12 +41,22 @@ impl Session {
     /// second while `app_process` boots): call off the main thread.
     pub(crate) fn start(
         serial: &str,
+        cancelled: impl Fn() -> bool,
         on_frame: impl Fn(CFRetained<CVPixelBuffer>) + Send + 'static,
     ) -> Result<Self, String> {
+        let check_cancelled = || {
+            if cancelled() {
+                Err("scrcpy startup cancelled".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        check_cancelled()?;
         let jar = server_path().ok_or(
             "scrcpy-server is missing; run apps/macos/scripts/scrcpy.sh or set AGENTSCREEN_SCRCPY_SERVER",
         )?;
         push_server(serial, &jar)?;
+        check_cancelled()?;
 
         let scid = random_scid();
         let socket = proto::socket_name(scid);
@@ -63,10 +73,12 @@ impl Session {
             forwarded: true,
             child: None,
         };
+        check_cancelled()?;
         half.child = Some(spawn_server(serial, scid)?);
 
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let mut video = connect_video(addr, &mut half)?;
+        let mut video = connect_video(addr, &mut half, &cancelled)?;
+        check_cancelled()?;
         let control_socket = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
             .map_err(|e| format!("scrcpy control socket: {e}"))?;
         if let Err(e) = control_socket.set_nodelay(true) {
@@ -119,6 +131,7 @@ impl Session {
         video
             .set_read_timeout(None)
             .map_err(|e| format!("scrcpy video socket clear read timeout: {e}"))?;
+        check_cancelled()?;
 
         let control = Arc::new(Control::new(
             serial.to_string(),
@@ -150,13 +163,9 @@ impl Session {
                 .map_err(|e| e.to_string())?
         };
 
-        registry()
-            .lock()
-            .insert(serial.to_string(), Arc::downgrade(&control));
-        tracing::info!("scrcpy stream of {serial} started at {width}x{height}");
         let forwarded = std::mem::take(&mut half.forwarded);
         let child = half.child.take();
-        Ok(Self {
+        let session = Self {
             serial: half.serial.clone(),
             port,
             forwarded,
@@ -168,7 +177,13 @@ impl Session {
             frames,
             child,
             reader: Some(reader),
-        })
+        };
+        check_cancelled()?;
+        registry()
+            .lock()
+            .insert(serial.to_string(), Arc::downgrade(&session.control));
+        tracing::info!("scrcpy stream of {serial} started at {width}x{height}");
+        Ok(session)
     }
 
     /// Whether the stream stopped by itself (the phone went away, the server
@@ -405,8 +420,15 @@ fn spawn_server(serial: &str, scid: u32) -> Result<Child, String> {
 
 /// Connect the video socket. The tunnel accepts before the server listens,
 /// so a connection counts once the server's dummy byte arrives.
-fn connect_video(addr: SocketAddr, half: &mut Starting) -> Result<TcpStream, String> {
+fn connect_video(
+    addr: SocketAddr,
+    half: &mut Starting,
+    cancelled: &impl Fn() -> bool,
+) -> Result<TcpStream, String> {
     connect_video_with(addr, Instant::now() + CONNECT_DEADLINE, || {
+        if cancelled() {
+            return Err("scrcpy startup cancelled".to_string());
+        }
         if let Some(child) = half.child.as_mut() {
             match child.try_wait() {
                 Ok(Some(status)) => {

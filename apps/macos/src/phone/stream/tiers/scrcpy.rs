@@ -41,9 +41,14 @@ pub(super) fn open(
     ctx: StreamCtx,
 ) -> Result<Box<dyn StreamTransport>, StreamFault> {
     let sink_cb = ctx.sink.clone();
-    let session = scrcpy::Session::start(&info.serial, move |pb| {
-        sink_cb.publish(pb);
-    })
+    let sink_cancel = ctx.sink.clone();
+    let session = scrcpy::Session::start(
+        &info.serial,
+        move || sink_cancel.is_halted(),
+        move |pb| {
+            sink_cb.publish(pb);
+        },
+    )
     .map_err(|err| {
         tracing::warn!(
             "scrcpy stream of {} unavailable, polling screencap: {err}",
