@@ -211,8 +211,8 @@ pub fn drag_waypoints(
     let dy = i64::from(to_y) - fy;
     let total = i64::from(steps);
     for step in 1..=total {
-        let x = i32::try_from(fx + (dx * step + total / 2) / total).unwrap_or(to_x);
-        let y = i32::try_from(fy + (dy * step + total / 2) / total).unwrap_or(to_y);
+        let x = i32::try_from(fx + (dx * step + total / 2).div_euclid(total)).unwrap_or(to_x);
+        let y = i32::try_from(fy + (dy * step + total / 2).div_euclid(total)).unwrap_or(to_y);
         out.push((x, y));
     }
     out
@@ -547,6 +547,8 @@ mod tests {
 
         let pts = drag_waypoints(10, 20, 90, 100, 4);
         assert_eq!(pts, vec![(30, 40), (50, 60), (70, 80), (90, 100)]);
+        let back = drag_waypoints(90, 100, 13, 21, 8);
+        assert_eq!(back.last(), Some(&(13, 21)), "up and left too");
 
         // Emoji requires a UTF-16 surrogate pair.
         assert_eq!(encode_unicode_units("A😀").len(), 3);

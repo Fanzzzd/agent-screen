@@ -16,7 +16,7 @@ pub(crate) use before_change::{
 #[cfg(test)]
 pub(crate) use lanes::Lanes;
 pub(crate) use lanes::{
-    NOW_ON_SCREEN, SpaceMove, file_for_agent_if, in_window_lane, is_users,
+    NOW_ON_SCREEN, SpaceMove, file_for_agent_if, in_window_lane, is_users, keep_user_window_above,
     move_to_space_unless_returned_if, place_for_agent, place_for_agent_if, place_from_review_if,
     place_handed_over_if, place_stranded_on_review_if, put_back_unless_returned,
     put_back_unless_returned_if, raise_on_display_if, recover_own_if, return_home,

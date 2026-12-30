@@ -7,7 +7,9 @@ use crate::linux::atspi::{ElementOutcome, LiveElement};
 use crate::linux::elements::Outgoing;
 use crate::linux::input::{Aim, Aimed, ControlWatch, InputCommand, MouseButton, TaskCancel};
 use crate::linux::sway_query::{read_windows_until, read_windows_within};
+use agent_screen_model::model::{Placed, Rect};
 use agent_screen_model::numbers::{Face, Live, Numbers, Sent, Stale, Stamp, edits};
+use anyhow::Context as _;
 use std::time::{Duration, Instant};
 use tokio::runtime::Handle;
 
@@ -192,7 +194,7 @@ pub(crate) async fn element_action(
     let live = LiveElement::find(&display.env.atspi_address, &window, target).await?;
     let what = Sent::of_action(action, gate.stamp.face(), None);
     let outcome = live
-        .perform(action, value, &|face| {
+        .perform(action, value, window.content_origin, &|face| {
             Box::pin(async { gate.open(&gate.live(face).await?, what) })
         })
         .await?;
@@ -217,6 +219,17 @@ pub(crate) async fn element_action(
             if let Some(sel) = selected {
                 out.insert("selected".into(), json!(sel));
             }
+        }
+        ElementOutcome::Located(placed) => {
+            let (width, height) = (f64::from(display.width), f64::from(display.height));
+            let (x, y, wide, high) = window.rect;
+            let [x, y, wide, high] = [x, y, wide, high].map(f64::from);
+            let shot = placed
+                .inside(Rect::new(x, y, wide, high))
+                .in_shot(Rect::new(0.0, 0.0, width, height), display.shot_scale())
+                .context(Placed::HIDDEN)?;
+            out.insert("at".into(), json!(shot.at));
+            out.insert("shown".into(), json!(shot.shown));
         }
         ElementOutcome::Click { right } => {
             let button = if right {

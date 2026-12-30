@@ -10,6 +10,7 @@ use super::{Element, SnapshotError, file_url_path};
 use crate::model::{Rect, WindowTarget};
 use crate::numbers::{Face, Live};
 use agent_screen_model::hosted_panel::Sheet;
+use agent_screen_model::model::Placed;
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFBoolean, CFRetained, CFType, CGPoint, CGSize};
 use std::ffi::c_void;
@@ -121,6 +122,34 @@ pub(crate) fn frame(element: &AXUIElement) -> Option<Rect> {
     let position = attribute(element, "AXPosition")?;
     let size = attribute(element, "AXSize")?;
     frame_from(&position, &size)
+}
+
+/// The element's place, inside every scroll area around it and the window,
+/// sheet, popover or menu it is in, which may reach past the next one out.
+pub(crate) fn placed(element: &AXUIElement) -> Option<Placed> {
+    const DEEP: usize = 64;
+    let mut placed = Placed::new(frame(element)?)?;
+    let mut next = element_attribute(element, "AXParent");
+    for _ in 0..DEEP {
+        let Some(around) = next.filter(|_| placed.shown().is_some()) else {
+            break;
+        };
+        let role = string_attribute(&around, "AXRole").unwrap_or_default();
+        let own = matches!(
+            role.as_str(),
+            "AXWindow" | "AXSheet" | "AXDrawer" | "AXPopover" | "AXMenu"
+        );
+        if (own || role == "AXScrollArea")
+            && let Some(clip) = frame(&around)
+        {
+            placed = placed.inside(clip);
+        }
+        if own {
+            break;
+        }
+        next = element_attribute(&around, "AXParent");
+    }
+    Some(placed)
 }
 
 /// The frame, None when the app says the element has none, the error when

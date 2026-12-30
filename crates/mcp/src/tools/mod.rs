@@ -5,6 +5,7 @@ mod computer;
 mod displays;
 mod elements;
 mod feedback;
+mod operate;
 mod queue;
 mod schema;
 mod takeover;
@@ -132,6 +133,7 @@ pub(crate) fn log_label(name: &str) -> &'static str {
         "list_windows" => "list_windows",
         "app_notes" => "app_notes",
         "set_disposition" => "set_disposition",
+        "operate" => "operate",
         "launch_app" => "launch_app",
         "input_queue" => "input_queue",
         _ => "unknown",
@@ -248,6 +250,7 @@ pub(crate) async fn run(
             "list_windows" => windows::list_windows(decode(args)?, control, &cancel).await,
             "app_notes" => queue::app_notes(decode(args)?, session, control, &cancel).await,
             "set_disposition" => windows::set_disposition(decode(args)?, control, &cancel).await,
+            "operate" => operate::operate(decode(args)?, session, control, &cancel).await,
             "launch_app" => windows::launch_app(decode(args)?, session, control, &cancel).await,
             "input_queue" => queue::input_queue(decode(args)?, control, &cancel).await,
             other => Err(ControlError::invalid(format!("unknown tool {other}"))),

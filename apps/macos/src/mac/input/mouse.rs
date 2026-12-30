@@ -1,3 +1,5 @@
+use super::drag_keys::KeptKeys;
+use super::drag_session::{Before, Carried};
 use super::focus::{Stops, display_of};
 use super::forwarder::AgentStop;
 use super::hand_back::TakenBy;
@@ -13,8 +15,24 @@ use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{bound_click_reaches, press_still_bound};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey};
-use std::thread;
 use std::time::Duration;
+
+const DRAG_STEPS: i32 = 20;
+
+/// The point nearest `at` on the way `from` a drag's source `to` its target
+/// that is a step away from both: a release at the source may act on it,
+/// though still does inside a large one.
+fn short_of(from: (f64, f64), to: (f64, f64), at: (f64, f64)) -> (f64, f64) {
+    let (dx, dy) = (to.0 - from.0, to.1 - from.1);
+    let length = dx.hypot(dy);
+    if length == 0.0 {
+        return from;
+    }
+    let step = 1.0 / f64::from(DRAG_STEPS);
+    let gone = (at.0 - from.0).hypot(at.1 - from.1) / length;
+    let t = gone.clamp(step, 1.0 - step);
+    (from.0 + dx * t, from.1 + dy * t)
+}
 
 #[derive(Clone, Copy)]
 pub(super) struct PointerSource<'a>(pub(super) &'a AgentStop);
@@ -168,11 +186,11 @@ impl Worker {
         }
         // Keys go to the window clicked, not to one that opened earlier.
         if let Some(within) = within_display {
-            self.known = windows
+            let on = windows
                 .iter()
-                .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()))
-                .map(|h| h.host.window_id)
-                .collect();
+                .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()));
+            self.known = Some(on.map(|h| h.host.window_id).collect());
+            self.named = None;
         }
         self.woken = Some((target.window_id, activations()));
         Some(target)
@@ -216,6 +234,10 @@ impl Worker {
             press: Press::SingleCall,
             at,
             moved: false,
+            drop: None,
+            carried: None,
+            before: None,
+            keys: None,
         });
         true
     }
@@ -320,8 +342,33 @@ impl Worker {
         true
     }
 
-    pub(super) fn mouse_dragged(&mut self, to: (f64, f64), button: Button, flags: CGEventFlags) {
-        self.mouse_dragged_while(to, button, flags, || true);
+    /// Move the held button from `from` to `to`, or until a system drag
+    /// session takes it there, and wait for drop targets to see it arrive.
+    /// Where to let go once `allowed` says the user took over.
+    pub(super) fn drag_along(
+        &mut self,
+        from: (f64, f64),
+        to: (f64, f64),
+        flags: CGEventFlags,
+        allowed: &dyn Fn() -> bool,
+    ) -> Option<(f64, f64)> {
+        let held = (Button::Left, flags);
+        for step in 1..=DRAG_STEPS {
+            let t = f64::from(step) / f64::from(DRAG_STEPS);
+            let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
+            self.mouse_dragged_while(at, Button::Left, flags, allowed);
+            let carried = self.pause_in_drag(Duration::from_millis(16), to, held, allowed);
+            if carried || !allowed() {
+                break;
+            }
+        }
+        let ended = |w: &Self| w.posted.as_ref().and_then(|g| g.carried);
+        if ended(self).is_none() && allowed() {
+            std::thread::sleep(Duration::from_millis(100));
+        }
+        let over = matches!(ended(self), Some(Carried::Taken | Carried::Unkept));
+        let at = self.posted.as_ref().map_or(from, |g| g.at);
+        (!over && !allowed()).then(|| short_of(from, to, at))
     }
 
     /// A drag split across calls takes a new App Turn for each move.
@@ -334,39 +381,52 @@ impl Worker {
         flags: CGEventFlags,
         allowed: impl Fn() -> bool,
     ) -> bool {
+        let sent = self.move_drag(to, button, flags, &allowed);
+        // The next move of a gesture whose end isn't known is another call,
+        // which may never come.
+        if let Some(g) = &mut self.posted
+            && g.drop.is_none()
+            && let Some(keys) = &mut g.keys
+        {
+            keys.let_keys_go();
+        }
+        sent
+    }
+
+    fn move_drag(
+        &mut self,
+        to: (f64, f64),
+        button: Button,
+        flags: CGEventFlags,
+        allowed: &dyn Fn() -> bool,
+    ) -> bool {
         let Some(from) = self.posted.as_ref().map(|g| g.at) else {
             return false;
         };
         let Some(g) = &self.posted else { return false };
+        if let Some(ended) = g.carried {
+            return ended != Carried::Unkept;
+        }
         let first = !g.moved;
         let (target, group) = (g.target, g.group);
-        if !crate::mac::app_turn::take_while(target.pid, What::Pointer, &allowed) {
+        if !crate::mac::app_turn::take_while(target.pid, What::Pointer, allowed) {
             return false;
         }
-        let mut post = |at| {
-            if !allowed() {
-                return false;
-            }
-            let Some(event) =
-                self.mouse_event(button.dragged(), at, target, button, 1, group, flags)
-            else {
-                return false;
-            };
-            if !post_now_if(&event, target.pid, false, &allowed) {
-                return false;
-            }
-            if let Some(g) = &mut self.posted {
-                g.at = at;
-                g.moved = true;
-            }
-            true
-        };
         let mut sent = false;
         // AppKit starts a resize, or a drag in an app, once the pointer
         // has gone 3 to 5 points from the press, and loses a move that jumps
         // past that at once. A hand's first moves are a point or so each: so
         // are these, up to 8 points, before the agent's move.
         if first {
+            let kept = KeptKeys::during_drag_of(target.pid);
+            if let Some(g) = &mut self.posted {
+                g.before = Some(Before::now());
+                let Ok(keys) = kept else {
+                    g.carried = Some(Carried::Unkept);
+                    return false;
+                };
+                g.keys = keys;
+            }
             let (dx, dy) = (to.0 - from.0, to.1 - from.1);
             let length = dx.hypot(dy);
             #[expect(
@@ -377,16 +437,59 @@ impl Worker {
             for k in 1..eased_steps {
                 let t = f64::from(k) / length;
                 let step = (from.0 + dx * t, from.1 + dy * t);
-                if !post(step) {
+                if !self.post_drag(step, (target, group), button, flags, allowed) {
                     return sent;
                 }
                 sent = true;
-                thread::sleep(Duration::from_millis(16));
+                let pause = Duration::from_millis(16);
+                if self.pause_in_drag(pause, to, (button, flags), allowed) {
+                    return true;
+                }
             }
             // The resize takes a moment to start: a move sent sooner is lost.
-            thread::sleep(Duration::from_millis(100));
+            let pause = Duration::from_millis(100);
+            if self.pause_in_drag(pause, to, (button, flags), allowed) {
+                return true;
+            }
+        } else if !self.keep_keys() {
+            return false;
         }
-        post(to) || sent
+        sent |= self.post_drag(to, (target, group), button, flags, allowed);
+        // A session this move opens has the user's keyboard until it ends.
+        if self
+            .posted
+            .as_ref()
+            .is_some_and(|g| g.drop.is_none() && g.keys.is_some())
+        {
+            self.pause_in_drag(Duration::from_millis(60), to, (button, flags), allowed);
+        }
+        sent
+    }
+
+    /// One move of the held button, and where the gesture then is.
+    pub(super) fn post_drag(
+        &mut self,
+        at: (f64, f64),
+        (target, group): (WindowTarget, i64),
+        button: Button,
+        flags: CGEventFlags,
+        allowed: &dyn Fn() -> bool,
+    ) -> bool {
+        if !allowed() {
+            return false;
+        }
+        let Some(event) = self.mouse_event(button.dragged(), at, target, button, 1, group, flags)
+        else {
+            return false;
+        };
+        if !post_now_if(&event, target.pid, false, allowed) {
+            return false;
+        }
+        if let Some(g) = &mut self.posted {
+            g.at = at;
+            g.moved = true;
+        }
+        true
     }
 
     pub(super) fn mouse_up(
@@ -396,13 +499,49 @@ impl Worker {
         clicks: i64,
         flags: CGEventFlags,
     ) -> bool {
+        self.mouse_up_while(at, button, clicks, flags, &|| true)
+    }
+
+    /// Release `from` a drag's source at its target `to`. Where it let go
+    /// instead when the user took over before the release went out.
+    pub(super) fn drop_at(
+        &mut self,
+        from: (f64, f64),
+        to: (f64, f64),
+        flags: CGEventFlags,
+        allowed: &dyn Fn() -> bool,
+    ) -> Option<(f64, f64)> {
+        if self.mouse_up_while(to, Button::Left, 1, flags, allowed) || self.posted.is_none() {
+            return None;
+        }
+        let at = short_of(from, to, to);
+        self.mouse_up(at, Button::Left, 1, flags);
+        Some(at)
+    }
+
+    /// The release is still owed when `allowed` held it back.
+    fn mouse_up_while(
+        &mut self,
+        at: (f64, f64),
+        button: Button,
+        clicks: i64,
+        flags: CGEventFlags,
+        allowed: &dyn Fn() -> bool,
+    ) -> bool {
         let Some(g) = &self.posted else { return false };
         let event = self.mouse_event(button.up(), at, g.target, button, clicks, g.group, flags);
         let retryable = g.press.split();
+        let held_back = std::cell::Cell::new(false);
         let sent = release_button(&mut self.posted, |press| {
             let Some(event) = event else { return false };
-            super::stamping::deliver(&event, press.target.pid, false)
+            deliver_if(&event, press.target.pid, false, || {
+                held_back.set(!allowed());
+                !held_back.get()
+            })
         });
+        if !sent && held_back.get() {
+            return false;
+        }
         if !retryable {
             self.posted = None;
         } else if let Some(press) = &mut self.posted

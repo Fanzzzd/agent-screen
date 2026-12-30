@@ -14,6 +14,7 @@ const REGISTRY: (&str, &str) = ("org.a11y.atspi.Registry", "/org/a11y/atspi/acce
 
 pub(super) const FRAME: u32 = 23;
 pub(super) const PANEL: u32 = 39;
+pub(super) const LIST: u32 = 31;
 pub(super) const BUTTON: u32 = 43;
 pub(super) const ENTRY: u32 = 79;
 pub(super) const LINK: u32 = 88;

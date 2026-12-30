@@ -452,7 +452,7 @@ pub(super) fn keys_on_display(
     list: &[Hit],
     within: Rect,
     focused: &Focus,
-    known: &[u32],
+    known: Option<&[u32]>,
 ) -> Result<Option<Hit>, Lost> {
     choose_for_keys(list, within, focused, known, |host| {
         crate::mac::windows::recorded_owner(host.window_id)
@@ -465,7 +465,7 @@ pub(super) fn choose_for_keys(
     list: &[Hit],
     within: Rect,
     focused: &Focus,
-    known: &[u32],
+    known: Option<&[u32]>,
     off_display: impl FnOnce(WindowTarget) -> bool,
 ) -> Result<Option<Hit>, Lost> {
     let on = list
@@ -476,8 +476,10 @@ pub(super) fn choose_for_keys(
         .filter(|h| matches!(focused, Focus::Window(w) if h.host.pid == w.host.pid));
     let current = cached.filter(|h| within.intersects(&h.bounds));
     let opened = current.and_then(|c| {
-        on.clone()
-            .find(|h| h.host.pid == c.host.pid && !known.contains(&h.host.window_id))
+        on.clone().find(|h| {
+            h.host.pid == c.host.pid
+                && known.is_some_and(|known| !known.contains(&h.host.window_id))
+        })
     });
     let elsewhere = current.is_none()
         && (cached.is_some() || matches!(focused, Focus::Window(w) if off_display(w.host)));

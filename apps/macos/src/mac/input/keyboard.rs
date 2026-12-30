@@ -4,10 +4,11 @@ use super::focus::{
     run_background_wake_with, title_bar_point,
 };
 use super::hand_back::TakenBy;
+#[cfg(test)]
+pub(super) use super::routing::choose_for_keys;
+pub(super) use super::routing::focused_hit;
 pub(super) use super::routing::keys_on_display;
 use super::routing::{Hit, hits};
-#[cfg(test)]
-pub(super) use super::routing::{choose_for_keys, focused_hit};
 use super::stamping::{character_events, deliver, deliver_guarded, key_event, post_now};
 use super::worker::Worker;
 use super::{
@@ -18,7 +19,7 @@ use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::key_window::{
-    AppWindow, Focus, KeyTarget, KeyWindow, PostGate, remote_stream_front_safe,
+    AppWindow, Focus, KeyTarget, KeyWindow, Loss, Lost, PostGate, remote_stream_front_safe,
 };
 use agent_screen_model::shared_app;
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventType};
@@ -93,7 +94,14 @@ impl Worker {
             // A focus record doesn't make another window of an app in the
             // background key again; a click does.
             self.woken = None;
-        } else if self.focused_at == Some(activations()) {
+        }
+        if target == host && !was_front && self.hold_active(target, stopped) {
+            self.woken = Some((target.window_id, activations()));
+            self.focused_at = Some(activations());
+            return WakeOutcome::Done;
+        }
+        if before.is_none_or(|id| id == target.window_id) && self.focused_at == Some(activations())
+        {
             return WakeOutcome::Done;
         }
         // Nor while the app names any window key, the target included:
@@ -208,7 +216,7 @@ impl Worker {
         }
     }
 
-    fn select_target(&mut self, target: WindowTarget, host: WindowTarget) {
+    pub(super) fn select_target(&mut self, target: WindowTarget, host: WindowTarget) {
         self.lost = None;
         if matches!(&self.focused, Focus::Window(w) if w.target == target && w.host == host) {
             return;
@@ -584,6 +592,16 @@ impl Worker {
             }
             return false;
         }
+        if let Some(window) = self.sibling_keeps_keys(target, host, reach) {
+            tracing::warn!(
+                "input: keys for {target:?} refused: another window of its app has them"
+            );
+            self.lost = Some(Lost {
+                window,
+                reason: Loss::Sibling,
+            });
+            return false;
+        }
         let KeyWindow::Elsewhere(focused) = reach else {
             return true;
         };
@@ -603,6 +621,34 @@ impl Worker {
             window: agent_screen_model::key_window::RefusedWindow::classify(focused, listed_title),
         });
         false
+    }
+
+    /// The window a call named for its keys, while the app would give them
+    /// to another of its windows.
+    fn sibling_keeps_keys(
+        &self,
+        target: WindowTarget,
+        host: WindowTarget,
+        reach: KeyWindow,
+    ) -> Option<KeyTarget> {
+        let KeyWindow::AgentDisplay(Some(focused)) = reach else {
+            return None;
+        };
+        if self.named != Some(target) || target.pid != host.pid {
+            return None;
+        }
+        let sheets = crate::mac::ax::sheets(target).unwrap_or_default();
+        let own = [
+            Some(target.window_id),
+            crate::mac::ax::host_window_id(target),
+        ];
+        if own.contains(&Some(focused)) || sheets.iter().any(|s| s.window == Some(focused)) {
+            return None;
+        }
+        match &self.focused {
+            Focus::Window(window) => Some(window.clone()),
+            _ => None,
+        }
     }
 
     /// Whether keys posted to `target`'s app now stay on the Agent
@@ -628,7 +674,7 @@ impl Worker {
         // accessibility, as for its own main window, without coming to the
         // front; the window is on an Agent Display. Never in the user's
         // front app, where it would take their keys, and never after Takeover.
-        if !reach.safe()
+        if (!reach.safe() || self.sibling_keeps_keys(target, host, reach).is_some())
             && app_or_host_front_state(target, host).is_background()
             && !stopped()
             && crate::mac::ax::make_main_if(target, || {
@@ -653,11 +699,10 @@ impl Worker {
         self.pressed_panels
             .retain(|&id| list.iter().any(|h| h.target.window_id == id));
         let picked = self.choose(&list, within)?;
-        self.known = list
+        let on = list
             .iter()
-            .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()))
-            .map(|h| h.host.window_id)
-            .collect();
+            .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()));
+        self.known = Some(on.map(|h| h.host.window_id).collect());
         Some(picked)
     }
 
@@ -666,7 +711,19 @@ impl Worker {
     }
 
     pub(super) fn choose(&mut self, list: &[Hit], within: Rect) -> Option<Hit> {
-        match keys_on_display(list, within, &self.focused, &self.known) {
+        let picked = match &self.focused {
+            Focus::Window(window)
+                if self.named == Some(window.target)
+                    && focused_hit(list, Some(window.target)).is_none() =>
+            {
+                Err(Lost {
+                    window: window.clone(),
+                    reason: Loss::Closed,
+                })
+            }
+            focused => keys_on_display(list, within, focused, self.known.as_deref()),
+        };
+        match picked {
             Ok(picked) => picked,
             Err(lost) => {
                 self.focused = Focus::Lost(lost.clone());

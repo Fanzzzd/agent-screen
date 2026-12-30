@@ -97,6 +97,12 @@ bool SSFocusWithoutRaise(pid_t pid, CGWindowID windowID);
 /// Like `SSFocusWithoutRaise`, also aborting when a hosted panel's host app
 /// (`hostPid`) is WindowServer's front process (#696).
 bool SSFocusWithoutRaiseForHost(pid_t pid, pid_t hostPid, CGWindowID windowID);
+/// Make `windowID` the key window of `pid`, a background app that takes
+/// itself for active. Raises nothing. False when `pid` or `hostPid` is in front.
+bool SSKeyForHost(pid_t pid, pid_t hostPid, CGWindowID windowID);
+/// Undo `SSFocusWithoutRaiseForHost`: AppKit in `pid` takes its app for
+/// inactive again. Same refusals.
+bool SSUnfocusForHost(pid_t pid, pid_t hostPid, CGWindowID windowID);
 /// Live WindowServer frontmost state for `pid` (via its own `windowID`, or 0 when
 /// that isn't known) and `hostPid`,
 /// resolving both PSNs before reading the front process (#696):

@@ -22,6 +22,10 @@ fn dragging(pid: i32, moved: bool) -> Worker {
         press: Press::AgentHeld,
         at: PREVIOUS,
         moved,
+        drop: None,
+        carried: None,
+        before: None,
+        keys: None,
     });
     worker
 }
@@ -345,7 +349,7 @@ fn a_refused_drag_step_keeps_the_last_point_for_takeover() {
     let refusal = app_turn::Busy::KeyWindow { pid, holder: 98 };
     app_turn::note(refusal);
     let mut worker = dragging(pid, true);
-    worker.mouse_dragged((220.0, 80.0), Button::Left, CGEventFlags::empty());
+    worker.mouse_dragged_while((220.0, 80.0), Button::Left, CGEventFlags::empty(), || true);
     let released_at = worker.posted.take().map(|g| g.at);
     assert_eq!(app_turn::job_done(), Some(refusal));
     assert_eq!(released_at, Some(PREVIOUS));
@@ -366,4 +370,38 @@ fn takeover_after_the_turn_prevents_the_first_drag_step() {
         worker.posted.take().map(|g| (g.at, g.moved)),
         Some((PREVIOUS, false))
     );
+}
+
+#[test]
+fn takeover_lets_go_a_step_away_from_both_ends_of_a_drag() {
+    let to = (227.0, 232.0);
+    for (at, let_go) in [
+        (PREVIOUS, (37.0, 42.0)),
+        ((127.0, 132.0), (127.0, 132.0)),
+        // The last move went out, and the drop has not.
+        (to, (217.0, 222.0)),
+    ] {
+        let mut worker = dragging(i32::MAX - 2, true);
+        if let Some(g) = &mut worker.posted {
+            g.at = at;
+        }
+        let stopped = worker.drag_along(PREVIOUS, to, CGEventFlags::empty(), &|| false);
+        let (x, y) = stopped.unwrap();
+        assert!((x - let_go.0).abs() < 1e-6 && (y - let_go.1).abs() < 1e-6);
+        assert_eq!(
+            worker.posted.take().map(|g| g.at),
+            Some(at),
+            "no more moves"
+        );
+    }
+}
+
+#[test]
+fn takeover_as_the_drop_goes_out_lets_go_short_of_the_target() {
+    let mut worker = dragging(i32::MAX - 3, true);
+    let to = (227.0, 232.0);
+    let (x, y) = worker
+        .drop_at(PREVIOUS, to, CGEventFlags::empty(), &|| false)
+        .unwrap();
+    assert!((x - 217.0).abs() < 1e-6 && (y - 222.0).abs() < 1e-6);
 }

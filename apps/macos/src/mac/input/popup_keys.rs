@@ -6,7 +6,7 @@ use super::focus::{
 };
 use super::forwarder::{AgentStop, Forwarder};
 use super::hand_back::TakenBy;
-use super::stamping::{deliver_guarded, post_now, unicode_key_events};
+use super::stamping::{deliver_guarded, key_sent_within, letter_key_events, post_now};
 use super::worker::Worker;
 use super::{
     Admit, FrontState, PopupTyped, app_or_host_front_cached, app_or_host_front_live,
@@ -24,6 +24,14 @@ use std::time::{Duration, Instant};
 
 /// How long `settle_key` waits for the pop-up to show a new item.
 const KEY_SETTLE: Duration = Duration::from_millis(90);
+
+/// The pause between keys for an `AppKit` pop-up, which shows nothing new
+/// until the typing stops.
+const NATIVE_KEY_GAP: Duration = Duration::from_millis(8);
+
+/// How long an `AppKit` pop-up may take to choose the item once the typing
+/// stops. It drops the search if its app stops being active before that.
+const NATIVE_COMMIT: Duration = Duration::from_millis(1800);
 
 /// After a key, give the app a moment to take it and to run what a new
 /// choice triggers, such as a change handler that focuses another field,
@@ -48,10 +56,13 @@ fn settle_key(element: &Sendable, before: Option<&str>, until: Instant) {
     }
 }
 
-/// Wait out a type-ahead search an earlier title may have started, or
+/// How long a type-ahead search may go on after its last key.
+const SEARCH: Duration = Duration::from_millis(1200);
+
+/// Wait out the search that a key sent at `last_key` may have started, or
 /// until the user takes over. False on a Takeover.
-pub(super) fn wait_typeahead(stopped: &AgentStop) -> bool {
-    let until = Instant::now() + Duration::from_millis(1200);
+pub(super) fn wait_typeahead(last_key: Option<Instant>, stopped: &AgentStop) -> bool {
+    let until = last_key.map_or_else(Instant::now, |at| at + SEARCH);
     while Instant::now() < until {
         if stopped.is_set() {
             return false;
@@ -142,6 +153,8 @@ struct Button {
     /// (#205); the service then has window 0 here, since `target`'s window
     /// is the host's.
     keys: WindowTarget,
+    /// Drawn by its app, not by a web page.
+    native: bool,
     within: Rect,
 }
 
@@ -151,6 +164,7 @@ impl Button {
         let remote = element_pid != target.pid && cg::is_remote_view_service(element_pid);
         Self {
             target,
+            native: ax::in_web_area(element.get()) == Some(false),
             element,
             element_pid,
             keys: key_target(target, remote.then_some(element_pid)),
@@ -170,6 +184,17 @@ impl Button {
 
     fn front(&self) -> FrontState {
         app_or_host_front_state(self.keys, self.target)
+    }
+
+    /// Wait until the pop-up shows another item than `before`.
+    fn await_choice(&self, before: Option<&str>, stopped: &dyn Fn() -> bool) {
+        let until = Instant::now() + NATIVE_COMMIT;
+        while Instant::now() < until
+            && !stopped()
+            && ax::string_attribute(self.element.get(), "AXValue").as_deref() == before
+        {
+            thread::sleep(Duration::from_millis(10));
+        }
     }
 
     /// Whether a key now reaches the button: its window is on the display
@@ -206,7 +231,7 @@ impl Button {
             return Err(PopupTyped::Busy);
         }
         // Keys typed while an earlier search goes on add to it.
-        if !wait_typeahead(stopped) {
+        if !wait_typeahead(key_sent_within(self.keys.pid, SEARCH), stopped) {
             return Err(PopupTyped::Stopped(0));
         }
         if !self.placed() {
@@ -305,9 +330,11 @@ impl Button {
             w,
             keys,
             stopped,
-            |w, character| unicode_key_events(w.source.as_deref(), character),
+            |w, character| letter_key_events(w.source.as_deref(), character),
             |w, typed, (down, up)| {
-                if typed > 0 {
+                if typed > 0 && self.native {
+                    thread::sleep(NATIVE_KEY_GAP);
+                } else if typed > 0 {
                     let until = asked + pacer.settle_until(clock(Instant::now()));
                     settle_key(&self.element, shown.as_deref(), until);
                 }
@@ -428,7 +455,16 @@ impl Forwarder {
             };
             match button.ready(w, gate, &stopped, &admit) {
                 Ok(_) if !admit() => PopupTyped::Stopped(0),
-                Ok(asked) => button.type_keys(w, &keys, gate, asked, &|| stopped.is_set()),
+                Ok(asked) => {
+                    let active = button.native && w.hold_active(target, &|| stopped.is_set());
+                    let asked = asked.max(Instant::now());
+                    let before = ax::string_attribute(button.element.get(), "AXValue");
+                    let typed = button.type_keys(w, &keys, gate, asked, &|| stopped.is_set());
+                    if active && typed == PopupTyped::Typed {
+                        button.await_choice(before.as_deref(), &|| stopped.is_set());
+                    }
+                    typed
+                }
                 Err(why) => why,
             }
         })

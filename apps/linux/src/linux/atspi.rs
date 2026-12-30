@@ -7,14 +7,17 @@
 use super::AtspiRef;
 use super::atspi_format::{
     ATSPI_CHILD_CAP, FormattedNode, RoleKind, classify_indexed_child, classify_name_read,
-    collect_child_refs, format_node_line, is_password_role, map_atspi_role,
+    collect_child_refs, format_node_line, hides_overflow, is_password_role, map_atspi_role,
     window_coords_to_display_center,
 };
 use super::sway_ipc::SwayWindow;
 use agent_screen_model::tree::{
     Completeness, Cut, MAX_DEPTH, MAX_ELEMENTS, MAX_VISITS, TruncationReasons, cut_line,
 };
-use agent_screen_model::{model::Rect, numbers::Face};
+use agent_screen_model::{
+    model::{Placed, Rect},
+    numbers::Face,
+};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
 mod action;
@@ -80,6 +83,8 @@ pub(crate) enum ElementOutcome {
         text: String,
         selected: Option<String>,
     },
+    /// Where the element is in the compositor.
+    Located(Placed),
     /// Nothing was done yet: the element takes a virtual pointer click.
     Click {
         right: bool,
@@ -538,6 +543,17 @@ async fn get_bounds(
     window_origin: (i32, i32),
     scale: f64,
 ) -> Option<(i32, i32, i32, i32)> {
+    let extents = get_extents(conn, node, window_origin).await?;
+    window_coords_to_display_center((0, 0), extents, scale)
+}
+
+/// The top left corner and size in compositor pixels, as the app gives them.
+async fn get_extents(
+    conn: &Connection,
+    node: &AtspiRef,
+    window_origin: (i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    let has_area = |(_, _, width, height): &(i32, i32, i32, i32)| *width > 0 && *height > 0;
     let proxy = uncached_proxy(
         conn,
         node.bus_name.as_str(),
@@ -553,17 +569,13 @@ async fn get_bounds(
     if in_window.as_ref().is_err_and(call_timed_out) {
         return None;
     }
-    if let Ok(extents) = in_window
-        && let Some(center) = window_coords_to_display_center(window_origin, extents, scale)
-    {
-        return Some(center);
+    if let Some((x, y, width, height)) = in_window.ok().filter(has_area) {
+        let (left, top) = window_origin;
+        return Some((left.saturating_add(x), top.saturating_add(y), width, height));
     }
-    if let Ok(extents) = proxy
+    proxy
         .call::<_, _, (i32, i32, i32, i32)>("GetExtents", &(COORD_TYPE_SCREEN,))
         .await
-        && let Some(center) = window_coords_to_display_center((0, 0), extents, scale)
-    {
-        return Some(center);
-    }
-    None
+        .ok()
+        .filter(has_area)
 }

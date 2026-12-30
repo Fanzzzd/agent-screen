@@ -2,10 +2,12 @@
 
 use super::super::Args;
 use super::super::displays::lifetime::input_display;
+use super::super::elements::window_on;
 use super::super::user_display::{
     DisplayBinding, direct_keyboard_target_pid, display_binding, live_user_display_guard,
     queued_direct_input,
 };
+use super::super::wire::window_id_arg;
 use super::keyboard_borrow::through_input_method;
 use super::{Acted, RunStop, finished, going_out, note_sent, stopped_input};
 use crate::control::server::ControlError;
@@ -13,7 +15,9 @@ use crate::control::server::cast;
 use crate::control::shared_app::Beside;
 use crate::control::{off, shared_app};
 use crate::core::Core;
-use crate::keychord::{KeyChord, navigates, text_navigates};
+use crate::keychord::{
+    CLIPBOARD_IS_THE_USERS, KeyChord, navigates, text_navigates, writes_clipboard,
+};
 use crate::mac::app_turn::{Stop, hold_all_while};
 use crate::mac::input::Sent;
 use crate::mac::{app, ax, cg, windows};
@@ -74,7 +78,24 @@ pub(in crate::control::agent) async fn type_action(
         note_sent(core, id, &typed, what, None, cx);
         return Ok(typed);
     }
+    aim_keys(core, id, p, cx).await?;
     type_on_agent_display(core, id, &text, stop, cx).await
+}
+
+/// Has keys sent with a `windowId` go to that window, wherever the last
+/// click was.
+async fn aim_keys(
+    core: &Entity<Core>,
+    id: DisplayId,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    if window_id_arg(p).is_some() {
+        let window = window_on(core, id, p, cx).await?;
+        let forwarder = core.update(cx, |c, _| c.forwarder(id));
+        forwarder.aim_at_window(window.target).await;
+    }
+    Ok(())
 }
 
 async fn type_on_agent_display(
@@ -165,7 +186,7 @@ async fn type_on_agent_display(
                         ),
                     ));
                 }
-                Sent::All | Sent::Stopped(_) => {
+                Sent::All => {
                     zero_fronts = 0;
                     done += length;
                 }
@@ -216,6 +237,9 @@ pub(in crate::control::agent) async fn key_action(
         input_source,
         repeat,
     } = params;
+    if chords.iter().any(|chord| writes_clipboard(*chord)) {
+        return Err(ControlError::invalid(CLIPBOARD_IS_THE_USERS));
+    }
     if via_input_method {
         let what = keys_send(&chords);
         let _going = going_out(core, id, what, cx);
@@ -223,6 +247,7 @@ pub(in crate::control::agent) async fn key_action(
         note_sent(core, id, &pressed, what, None, cx);
         return Ok(pressed);
     }
+    aim_keys(core, id, p, cx).await?;
     let forwarder = core.update(cx, |c, _| c.forwarder(id)).for_run(stop);
     let bounds = cg::display_bounds(id);
     let names: Vec<&str> = keys.split_whitespace().collect();
@@ -568,6 +593,10 @@ pub(super) async fn keys_refused_known(
                 "or call place_window to bring the window back",
             ),
             Loss::Closed => ("closed".into(), "or launch it again"),
+            Loss::Sibling => (
+                "didn't get the keyboard: another window of the app keeps it".into(),
+                "or close the other one",
+            ),
         };
         let mut error = ControlError::not_found(format!(
             "{} window{title} {why}. Nothing was sent. Click a window on display {id} {next}.",

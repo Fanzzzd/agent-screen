@@ -41,6 +41,19 @@ impl Rect {
             && self.y < other.max_y()
             && other.y < self.max_y()
     }
+    /// The part both share, None when they share no area.
+    #[must_use]
+    pub fn intersection(&self, other: &Self) -> Option<Self> {
+        let (x, y) = (self.x.max(other.x), self.y.max(other.y));
+        self.intersects(other).then(|| {
+            Self::new(
+                x,
+                y,
+                self.max_x().min(other.max_x()) - x,
+                self.max_y().min(other.max_y()) - y,
+            )
+        })
+    }
     #[must_use]
     pub fn offset(&self, dx: f64, dy: f64) -> Self {
         Self::new(self.x + dx, self.y + dy, self.width, self.height)
@@ -152,4 +165,70 @@ pub fn shot_scale((width, height): (f64, f64)) -> f64 {
     (LONG_EDGE / width.max(height))
         .min((PIXELS / (width * height)).sqrt())
         .min(1.0)
+}
+
+/// Where an element is, and the part of it that shows.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Placed {
+    whole: Rect,
+    shown: Option<Rect>,
+}
+
+/// A [`Placed`] element's two frames for an agent, each as a center and size
+/// in screenshot pixels.
+#[derive(Clone, Copy, Debug, PartialEq, serde::Serialize)]
+pub struct PlacedInShot {
+    pub at: [f64; 4],
+    pub shown: [f64; 4],
+}
+
+impl Placed {
+    pub const NOWHERE: &str = "the app gives the element no place; use at";
+    pub const HIDDEN: &str =
+        "the element is scrolled out of view. Scroll to it first, then use its number again";
+
+    pub fn new(whole: Rect) -> Option<Self> {
+        whole.has_finite_area().then_some(Self {
+            whole,
+            shown: Some(whole),
+        })
+    }
+
+    /// Fewer points than this may be rounded away on the way to the app, and
+    /// the element next to it would get the input.
+    const ENOUGH: f64 = 4.0;
+
+    /// Keep only what `frame`, such as a list around the element, shows. One
+    /// without an area says nothing.
+    #[must_use]
+    pub fn inside(self, frame: Rect) -> Self {
+        if !frame.has_finite_area() {
+            return self;
+        }
+        let whole = self.whole;
+        let enough = |shown: &Rect| {
+            shown.width >= whole.width.min(Self::ENOUGH)
+                && shown.height >= whole.height.min(Self::ENOUGH)
+        };
+        let shown = self.shown.and_then(|shown| shown.intersection(&frame));
+        let shown = shown.filter(enough);
+        Self { shown, ..self }
+    }
+
+    pub fn shown(&self) -> Option<Rect> {
+        self.shown
+    }
+
+    /// None when nothing of it shows on the display at `area`.
+    pub fn in_shot(&self, area: Rect, scale: f64) -> Option<PlacedInShot> {
+        let pixels = |f: Rect| {
+            let (x, y) = f.mid();
+            [x - area.x, y - area.y, f.width, f.height].map(|n| n * scale)
+        };
+        let shown = self.inside(area).shown?;
+        Some(PlacedInShot {
+            at: pixels(self.whole),
+            shown: pixels(shown),
+        })
+    }
 }

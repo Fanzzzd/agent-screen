@@ -363,6 +363,7 @@ fn unsupported_click_modifiers_and_input_method_options_are_rejected() {
             "type",
             &to_params(&TypeRequest {
                 display_id,
+                window_id: None,
                 text: "hi".into(),
                 via_input_method: true,
                 input_source: None,
@@ -379,6 +380,7 @@ fn unsupported_click_modifiers_and_input_method_options_are_rejected() {
             "type",
             &to_params(&TypeRequest {
                 display_id,
+                window_id: None,
                 text: "hi".into(),
                 via_input_method: false,
                 input_source: Some("zh-CN".into()),
@@ -395,6 +397,7 @@ fn unsupported_click_modifiers_and_input_method_options_are_rejected() {
             "key",
             &to_params(&KeyRequest {
                 display_id,
+                window_id: None,
                 keys: "Return".into(),
                 via_input_method: true,
                 input_source: None,

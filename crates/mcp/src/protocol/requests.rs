@@ -241,6 +241,9 @@ pub struct HoldKeyRequest {
 #[serde(rename_all = "camelCase")]
 pub struct TypeRequest {
     pub display_id: i64,
+    /// The window the keys are for; without it, the one clicked last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<i64>,
     pub text: String,
     #[serde(default)]
     pub via_input_method: bool,
@@ -256,6 +259,9 @@ pub struct TypeRequest {
 #[serde(rename_all = "camelCase")]
 pub struct KeyRequest {
     pub display_id: i64,
+    /// The window the keys are for; without it, the one clicked last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<i64>,
     pub keys: String,
     #[serde(default)]
     pub via_input_method: bool,

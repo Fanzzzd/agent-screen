@@ -355,6 +355,7 @@ fn keyboard_and_element_requests_serialize_to_expected_wire_json() {
         },
         "key": KeyRequest {
             display_id: 7,
+            window_id: None,
             keys: "cmd+l".into(),
             via_input_method: false,
             input_source: None,
@@ -363,6 +364,7 @@ fn keyboard_and_element_requests_serialize_to_expected_wire_json() {
         },
         "type": TypeRequest {
             display_id: 7,
+            window_id: None,
             text: "hello".into(),
             via_input_method: false,
             input_source: None,

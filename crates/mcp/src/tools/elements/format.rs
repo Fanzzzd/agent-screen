@@ -43,6 +43,20 @@ impl WindowState {
         self.with_image(body)
     }
 
+    /// The tree under one line that names the window, then the image.
+    pub(super) fn brief(self, _depth: Option<usize>) -> Vec<Value> {
+        let tree = self.snapshot.tree.trim_end();
+        let body = if tree.is_empty() {
+            format!(
+                "{}{} It lists no elements: use at.",
+                self.header, self.strayed
+            )
+        } else {
+            format!("{}{}\n{tree}", self.header, self.strayed)
+        };
+        self.with_image(body)
+    }
+
     pub(super) fn automatic(self, depth: Option<usize>) -> Vec<Value> {
         let Some(before) = &self.before else {
             return self.content(depth);

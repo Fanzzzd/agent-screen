@@ -1,6 +1,7 @@
 use super::{
-    AtspiRef, Connection, Context, ElementOutcome, Face, Result, StaleElement, SwayWindow, belongs,
-    connect_atspi, find_window_accessible, get_bounds, get_name, get_role, gone, is_password_role,
+    AtspiRef, Connection, Context, ElementOutcome, Face, MAX_ANCESTORS, Placed, Rect, Result,
+    StaleElement, SwayWindow, belongs, connect_atspi, find_window_accessible, get_bounds,
+    get_extents, get_name, get_parent, get_role, gone, hides_overflow, is_password_role,
     map_atspi_role, node_proxy,
     patience::{LOOK, call_timed_out, heard, is_error, said, unsupported, within},
 };
@@ -62,13 +63,46 @@ impl LiveElement {
         Ok((f64::from(cx), f64::from(cy)))
     }
 
+    /// The element's place, inside every list and scroll pane around it.
+    async fn placed(&self, window_origin: (i32, i32)) -> Result<Placed> {
+        let frame = async |node: &AtspiRef| {
+            let (x, y, width, height) = get_extents(&self.conn, node, window_origin).await?;
+            let [x, y, width, height] = [x, y, width, height].map(f64::from);
+            Some(Rect::new(x, y, width, height))
+        };
+        let whole = frame(&self.target).await.and_then(Placed::new);
+        let mut placed = whole.context(Placed::NOWHERE)?;
+        let mut at = self.target.clone();
+        for _ in 0..MAX_ANCESTORS {
+            if at == self.frame {
+                return Ok(placed);
+            }
+            at = get_parent(&self.conn, &at)
+                .await
+                .map_err(|why| gone(&why))?;
+            let role = get_role(&self.conn, &at).await.map_err(|why| gone(&why))?;
+            if hides_overflow(role)
+                && let Some(clip) = frame(&at).await
+            {
+                placed = placed.inside(clip);
+            }
+        }
+        Err(StaleElement.into())
+    }
+
     pub(crate) async fn perform(
         &self,
         action: &str,
         value: Option<&str>,
+        window_origin: (i32, i32),
         go: &Go<'_>,
     ) -> Result<ElementOutcome> {
         match action {
+            "locate" => {
+                go(self.face().await?).await?;
+                let placed = within(LOOK, self.placed(window_origin)).await?;
+                return Ok(ElementOutcome::Located(placed));
+            }
             "read_text" => {
                 go(self.face().await?).await?;
                 return within(LOOK, read_element_text(&self.conn, &self.target)).await;

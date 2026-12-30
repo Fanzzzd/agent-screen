@@ -1,8 +1,9 @@
+use super::drag_session::Carried;
 use super::forwarder::Forwarder;
 use super::mouse::PointerSource;
 use super::stamping::WHEEL_GAP;
 use super::worker::{Press, Worker};
-use super::{Admit, Button, Clicked, PRESS_DELAY_MS, PopupClosed, Sent, flags};
+use super::{Admit, Button, Clicked, Dragged, PRESS_DELAY_MS, PopupClosed, flags};
 use crate::keychord::Modifiers;
 use crate::mac::app_turn::Busy;
 use crate::model::WindowTarget;
@@ -17,8 +18,6 @@ use std::time::Duration;
 pub(crate) struct Interrupted {
     pub(crate) sent: bool,
 }
-
-const DRAG_STEPS: i32 = 20;
 
 /// The background route can finish with a shared app's accessibility press.
 #[derive(Debug, PartialEq, Eq)]
@@ -134,13 +133,13 @@ impl Forwarder {
         to: (f64, f64),
         m: Modifiers,
         aim: Option<Framed>,
-    ) -> Result<Sent, PopupClosed> {
+    ) -> Result<Dragged, PopupClosed> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             // A takeover since the agent asked: nothing is pressed. The
             // caller reads `agent_stopped`.
             if stopped.is_set() {
-                return Ok(Sent::Nowhere);
+                return Ok(Dragged::Nowhere);
             }
             w.aim = aim;
             w.closed = false;
@@ -150,29 +149,37 @@ impl Forwarder {
                 return Err(PopupClosed);
             }
             if pressed.is_none() {
-                return Ok(Sent::Nowhere);
+                return Ok(Dragged::Nowhere);
+            }
+            if let Some(g) = &mut w.posted {
+                g.drop = Some(to);
             }
             thread::sleep(Duration::from_millis(100));
-            for step in 1..=DRAG_STEPS {
-                let t = f64::from(step) / f64::from(DRAG_STEPS);
-                let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-                w.mouse_dragged(at, Button::Left, flags(m));
-                // The user took over: let go where the pointer is, short of
-                // the drop the agent was heading for. Checked after a move,
-                // so the release is at least a step away from the source,
-                // though still inside a large one.
-                if stopped.is_set() {
-                    w.mouse_up(at, Button::Left, 1, flags(m));
-                    return Ok(Sent::Stopped(at));
+            let allowed = || !stopped.is_set();
+            if let Some(at) = w.drag_along(from, to, flags(m), &allowed) {
+                w.mouse_up(at, Button::Left, 1, flags(m));
+                return Ok(Dragged::Stopped(at));
+            }
+            let carried = w.posted.as_ref().and_then(|g| g.carried);
+            match carried {
+                // A drag that never moved lets go where it pressed.
+                Some(Carried::Unkept) => {
+                    w.mouse_up(from, Button::Left, 1, flags(m));
                 }
-                thread::sleep(Duration::from_millis(16));
+                // The drop is over: this release drops nothing.
+                Some(Carried::Taken) => {
+                    w.mouse_up(to, Button::Left, 1, flags(m));
+                }
+                _ => {
+                    if let Some(at) = w.drop_at(from, to, flags(m), &allowed) {
+                        return Ok(Dragged::Stopped(at));
+                    }
+                }
             }
-            thread::sleep(Duration::from_millis(100));
-            w.mouse_up(to, Button::Left, 1, flags(m));
-            Ok(Sent::All)
+            Ok(carried.map_or(Dragged::All, Dragged::Carried))
         })
         .await
-        .unwrap_or(Ok(Sent::Nowhere))
+        .unwrap_or(Ok(Dragged::Nowhere))
     }
 
     /// A queued click and an accessibility press both bypass `mouse_down`.

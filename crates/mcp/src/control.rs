@@ -123,8 +123,19 @@ pub struct Control {
     pictures: Arc<parking_lot::Mutex<pictures::Pictures>>,
     /// The App Notes each session was shown (ADR 0037).
     notes_seen: crate::session::NotesSeen,
+    /// Where each session's `operate` left off.
+    operating: parking_lot::Mutex<std::collections::HashMap<String, Operating>>,
     /// Cancels background tasks owned by this `Control` when dropped.
     cancel: CancellationToken,
+}
+
+/// Where a session's `operate` works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Operating {
+    pub(crate) display: i64,
+    pub(crate) window: i64,
+    /// The display's front window when the session last saw it.
+    pub(crate) front: Option<i64>,
 }
 
 impl Drop for Control {
@@ -286,6 +297,7 @@ impl Control {
             trees: parking_lot::Mutex::default(),
             pictures: Arc::default(),
             notes_seen: crate::session::NotesSeen::default(),
+            operating: parking_lot::Mutex::default(),
             cancel: CancellationToken::new(),
         }
     }
@@ -296,6 +308,18 @@ impl Control {
 
     pub fn notes_seen(&self) -> &crate::session::NotesSeen {
         &self.notes_seen
+    }
+
+    pub(crate) fn operating(&self, session: &str) -> Option<Operating> {
+        self.operating.lock().get(session).copied()
+    }
+
+    pub(crate) fn operates(&self, session: &str, at: Operating) {
+        self.operating.lock().insert(session.to_string(), at);
+    }
+
+    pub(crate) fn operates_nowhere(&self, session: &str) {
+        self.operating.lock().remove(session);
     }
 
     /// Invoke a production control method with a typed serializable request.

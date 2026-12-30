@@ -333,10 +333,10 @@ fn every_protocol_version_gets_its_own_wire_shape() {
             init["result"]["instructions"]
                 .as_str()
                 .unwrap()
-                .contains("create_display")
+                .contains("operate")
         );
         let (names, listed) = client.tool_names();
-        assert_eq!(names.len(), 20, "{version}");
+        assert_eq!(names.len(), 21, "{version}");
         let list = &listed["result"];
         for field in ["resultType", "ttlMs", "cacheScope"] {
             assert!(
@@ -368,14 +368,9 @@ fn every_protocol_version_gets_its_own_wire_shape() {
         found["_meta"]["io.modelcontextprotocol/serverInfo"]["name"], "agent-screen",
         "{found}"
     );
-    assert!(
-        found["instructions"]
-            .as_str()
-            .unwrap()
-            .contains("create_display")
-    );
+    assert!(found["instructions"].as_str().unwrap().contains("operate"));
     let (names, listed) = client.tool_names();
-    assert_eq!(names.len(), 20);
+    assert_eq!(names.len(), 21);
     let list = &listed["result"];
     assert_eq!(list["resultType"], "complete", "{list}");
     assert_eq!(list["ttlMs"], 3_600_000, "{list}");

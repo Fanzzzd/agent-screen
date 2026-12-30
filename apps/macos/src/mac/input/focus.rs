@@ -728,7 +728,7 @@ mod remote_cache_tests {
                 &host_listed,
                 &remote_listed,
             ),
-            KeyWindow::AgentDisplay
+            KeyWindow::AgentDisplay(Some(8441))
         );
 
         // Once the cache contains both target and focused sheet, no fresh scan runs.

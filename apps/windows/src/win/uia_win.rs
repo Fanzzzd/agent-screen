@@ -1,6 +1,6 @@
 use super::{
     UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns, UiaRuntimeId, UiaTreeRead,
-    UiaWalkStep, classify_uia_hresult,
+    UiaWalkStep, classify_uia_hresult, hides_overflow,
 };
 use crate::win::ccd::ScreenRect;
 use agent_screen_model::tree::{MAX_DEPTH, MAX_VISITS, TruncationReasons};
@@ -17,10 +17,11 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Expanded, ExpandCollapseState_PartiallyExpanded,
     IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationRangeValuePattern, IUIAutomationScrollItemPattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern,
-    IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_ExpandCollapsePatternId,
-    UIA_InvokePatternId, UIA_RangeValuePatternId, UIA_ScrollItemPatternId,
-    UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTextPattern,
+    IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_RangeValuePatternId,
+    UIA_ScrollItemPatternId, UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::core::{BOOL, BSTR};
 
@@ -228,11 +229,7 @@ fn read_node_recursive(
         let name = elem
             .CurrentName()
             .map_or_else(|_| String::new(), |b| b.to_string());
-        let bounds = elem.CurrentBoundingRectangle().ok().and_then(|r| {
-            let w = u32::try_from(r.right.saturating_sub(r.left)).ok()?;
-            let h = u32::try_from(r.bottom.saturating_sub(r.top)).ok()?;
-            (w > 0 && h > 0).then(|| ScreenRect::new(r.left, r.top, w, h))
-        });
+        let bounds = bounds_of(elem);
         let enabled = elem.CurrentIsEnabled().is_ok_and(BOOL::as_bool);
         let focused = elem.CurrentHasKeyboardFocus().is_ok_and(BOOL::as_bool);
         // Fail closed: if UIA cannot report `IsPassword`, treat the control as a password field.
@@ -432,6 +429,43 @@ unsafe fn execute_press(
     ))
 }
 
+/// The element's place on the screen, if it has any.
+unsafe fn bounds_of(elem: &IUIAutomationElement) -> Option<ScreenRect> {
+    // SAFETY: a property read on a valid COM `IUIAutomationElement`.
+    let r = unsafe { elem.CurrentBoundingRectangle() }.ok()?;
+    let w = u32::try_from(r.right.saturating_sub(r.left)).ok()?;
+    let h = u32::try_from(r.bottom.saturating_sub(r.top)).ok()?;
+    (w > 0 && h > 0).then(|| ScreenRect::new(r.left, r.top, w, h))
+}
+
+/// The bounds of every ancestor that shows its children only inside them.
+fn bounds_around(elem: &IUIAutomationElement) -> Result<Vec<ScreenRect>, UiaError> {
+    let uia = create_automation()?;
+    // SAFETY: walking the control view up from a valid element.
+    unsafe {
+        let walker = uia
+            .ControlViewWalker()
+            .map_err(|e| UiaError::Platform(format!("ControlViewWalker: {e}")))?;
+        let mut around = Vec::new();
+        let mut next = walker.GetParentElement(elem).ok();
+        for _ in 0..MAX_DEPTH {
+            let Some(parent) = next else { break };
+            let scrolls = parent
+                .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                .is_ok();
+            if scrolls
+                || parent
+                    .CurrentControlType()
+                    .is_ok_and(|t| hides_overflow(t.0))
+            {
+                around.extend(bounds_of(&parent));
+            }
+            next = walker.GetParentElement(&parent).ok();
+        }
+        Ok(around)
+    }
+}
+
 unsafe fn execute_read_text(elem: &IUIAutomationElement) -> UiaActionOutcome {
     // SAFETY: querying read-only COM ValuePattern and TextPattern on a valid element.
     unsafe {
@@ -531,6 +565,13 @@ unsafe fn execute_pattern(
                 pat.SetValue(&BSTR::from(current.as_str()))
                     .map_err(|e| UiaError::Platform(format!("SetValue(insert): {e}")))?;
                 Ok(UiaActionOutcome::Done { note: None })
+            }
+            UiaAction::Locate => {
+                start()?;
+                Ok(UiaActionOutcome::Located {
+                    bounds: bounds_of(elem),
+                    around: bounds_around(elem)?,
+                })
             }
             UiaAction::ReadText => {
                 start()?;

@@ -448,6 +448,44 @@ pub enum FrameWrite {
 /// apps round to whole points, some to their content's units.
 const SAME_FRAME: f64 = 1.0;
 
+/// How long a call watches a window it just placed before it answers. The
+/// watch after the answer goes on for 3 s and puts back one that leaves.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Watch {
+    pub every: core::time::Duration,
+    pub looks: u32,
+}
+
+impl Watch {
+    /// For a window that something may move again.
+    pub const LONG: Self = Self {
+        every: core::time::Duration::from_millis(250),
+        looks: 6,
+    };
+}
+
+/// The looks in a row a window must be in its place before the call answers.
+pub const STAYED: u32 = 2;
+
+/// A window manager may lay a window out again right after the displays
+/// changed, and an app that took its window off a display before may do so
+/// again (#47): only then is the watch long. Otherwise nothing else moves
+/// it, and the looks only confirm the move.
+pub fn watch_placed(window_manager: bool, displays_just_changed: bool, left_before: bool) -> Watch {
+    match (window_manager, displays_just_changed) {
+        _ if left_before => Watch::LONG,
+        (true, true) => Watch::LONG,
+        (true, false) => Watch {
+            looks: STAYED,
+            ..Watch::LONG
+        },
+        (false, _) => Watch {
+            every: core::time::Duration::from_millis(50),
+            looks: STAYED,
+        },
+    }
+}
+
 /// What a write asking for `asked` did to a window at `before` that is at
 /// `after` once it settled. All three are global frames in points.
 pub fn frame_write(before: Rect, asked: Rect, after: Rect) -> FrameWrite {
@@ -514,6 +552,15 @@ pub fn raise_step(
     } else {
         RaiseStep::Raise
     }
+}
+
+/// Whether the user's focused window `user` goes above `window` again
+/// before the agent sends that one home: it lies below it in `order`, the
+/// normal windows on every screen, front to back, as an input to a window
+/// orders it front across screens.
+pub fn user_window_below(order: &[u32], window: u32, user: u32) -> bool {
+    let at = |id| order.iter().position(|&w| w == id);
+    matches!((at(window), at(user)), (Some(window), Some(user)) if window < user)
 }
 
 /// What `list_windows` says about a window of macOS itself that no one

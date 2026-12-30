@@ -70,6 +70,8 @@ pub(crate) struct SemanticState {
     pub(crate) read_tree_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) uia_find_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     pub(crate) uia_act_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The lists around an element that `locate` finds.
+    pub(crate) uia_around: Vec<ScreenRect>,
     pub(crate) fail_send_input: bool,
     pub(crate) fail_delivery: Option<Failure>,
     pub(crate) fail_ping: bool,
@@ -642,6 +644,10 @@ impl HostBackend for SemanticMockBackend {
             .push((hwnd, runtime_id.to_vec(), action.clone()));
         match action {
             UiaAction::Press => Ok(UiaActionOutcome::Done { note: None }),
+            UiaAction::Locate => Ok(UiaActionOutcome::Located {
+                bounds: node.bounds,
+                around: st.uia_around.clone(),
+            }),
             UiaAction::ReadText => Ok(UiaActionOutcome::ReadText {
                 text: node.value,
                 selected: Some("notes".into()),
