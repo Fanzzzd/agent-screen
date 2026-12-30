@@ -287,35 +287,22 @@ impl Shell {
                         .collect()
                 };
                 let before = tiles(shell, cx);
-                let gone = shell.core.update(cx, |core, cx| {
-                    core.sync_phones_with_grace(discovered, 3, cx)
+                shell.core.update(cx, |core, cx| {
+                    core.sync_phones_with_grace(discovered, 3, cx);
                 });
-                let infos: Vec<agent_screen_model::phone::PhoneInfo> = shell
-                    .core
-                    .read(cx)
-                    .phones
-                    .devices
-                    .values()
-                    .map(|p| p.info.clone())
-                    .collect();
                 if shell.viewer_open
                     && let Some(vid) = shell.viewer_phone.clone()
-                    && !shell.core.read(cx).phones.is_absent(&vid)
-                    && let Some(info) = infos.iter().find(|i| i.id == vid && !i.available).cloned()
+                    && let Some(info) = {
+                        let core = shell.core.read(cx);
+                        core.phones
+                            .get(&vid)
+                            .filter(|p| !core.phones.is_absent(&vid) && !p.info.available)
+                            .map(|p| p.info.clone())
+                    }
                 {
                     let changed = Self::make_phone_changed_cb(cx);
                     phone::on_surface_opened(&info, changed);
                 }
-                shell.phone_streams.update(cx, |s, cx| {
-                    for id in &gone {
-                        s.drop_phone(id);
-                    }
-                    // A phone set up while Peek or the Viewer shows it
-                    // starts its picture.
-                    for info in &infos {
-                        s.update_info(info, cx);
-                    }
-                });
                 if shell.peek.shown() && tiles(shell, cx) != before {
                     shell.show_peek(cx);
                 }

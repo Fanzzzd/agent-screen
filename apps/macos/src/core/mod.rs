@@ -529,7 +529,7 @@ impl Core {
     }
 
     /// Merge freshly discovered phones without dropping live session/Takeover state.
-    fn sync_selected(&mut self, max_misses: u8, cx: &mut Context<Self>) -> Vec<PhoneId> {
+    fn sync_selected(&mut self, max_misses: u8, cx: &mut Context<Self>) {
         let gone =
             self.phones
                 .sync_with_grace(self.selected_devices(), max_misses, self.elapsed_ms());
@@ -537,9 +537,24 @@ impl Core {
             crate::phone::disconnected(id);
             self.wake_phone_control(id, &serde_json::json!({ "event": "disconnected" }));
         }
+        let infos: Vec<_> = self
+            .phones
+            .devices
+            .values()
+            .map(|p| p.info.clone())
+            .collect();
+        self.phone_streams.update(cx, |streams, cx| {
+            for id in &gone {
+                streams.drop_phone(id);
+            }
+            // A phone set up or invalidated while Peek or the Viewer shows it
+            // updates its stream immediately, whichever scan path ran.
+            for info in &infos {
+                streams.update_info(info, cx);
+            }
+        });
         self.fail_stale_access_waiters();
         cx.notify();
-        gone
     }
 }
 

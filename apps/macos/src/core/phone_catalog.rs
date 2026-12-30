@@ -430,13 +430,13 @@ impl Core {
         scan: Discovery,
         misses: u8,
         cx: &mut Context<Self>,
-    ) -> Vec<PhoneId> {
+    ) {
         if self.catalog.outdated(&scan) {
-            return Vec::new();
+            return;
         }
         let before = self.catalog.added.clone();
-        let mut gone = self.catalog.update(scan);
-        for id in &gone {
+        let revoked = self.catalog.update(scan);
+        for id in &revoked {
             self.revoke_route(id, cx);
         }
         if before != self.catalog.added {
@@ -445,8 +445,7 @@ impl Core {
         for req in self.catalog.replaced() {
             self.cancel_phone_access(req, cx);
         }
-        gone.extend(self.sync_selected(misses, cx));
-        gone
+        self.sync_selected(misses, cx);
     }
 
     pub(super) fn selected_devices(&self) -> Vec<PhoneInfo> {

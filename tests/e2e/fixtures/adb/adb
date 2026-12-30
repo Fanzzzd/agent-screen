@@ -39,7 +39,7 @@ case "$*" in
     echo "boot-$(transport "$dir/devices/$target")" ;;
   "shell getprop ro.build.version.release") echo 16 ;;
   "shell wm size") echo "Physical size: 720x1600" ;;
-  "exec-out screencap -p") cat "$dir/screen.png" ;;
+  "exec-out screencap -p") echo "$target" >>"$dir/screencap.log"; cat "$dir/screen.png" ;;
   "shell input "*) echo "$target $*" >>"$dir/input.log" ;;
   *) echo "unsupported by the test adb: $*" >&2; exit 1 ;;
 esac

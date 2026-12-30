@@ -103,6 +103,11 @@ impl Supervisor {
                 Flow::Restart => continue,
                 Flow::Next => {}
             }
+            match self.validity(&snap, cx) {
+                ValidCheck::Valid => {}
+                ValidCheck::Changed => continue,
+                ValidCheck::Gone => break,
+            }
             if !self.publish(self.run.status(), cx) {
                 break;
             }

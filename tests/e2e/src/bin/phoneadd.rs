@@ -26,8 +26,8 @@ use std::process::ExitCode;
 
 use agent_screen_tests::control::Reply;
 use agent_screen_tests::{
-    Control, check, json, put_back_autonomy, root, run_e2e_only, set_autonomy_file, start_test_app,
-    stop_test_app, within_every, write_picture,
+    Control, check, json, put_back_autonomy, root, run_e2e_only, set_autonomy_file, sleep_ms,
+    start_test_app, stop_test_app, within_every, write_picture,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -56,6 +56,9 @@ fn main() -> ExitCode {
         ])
         .and_then(|()| test(&dir));
         if let Ok(control) = Control::connect() {
+            control
+                .call("debugShow", json!({ "surface": "collapse" }))
+                .ok();
             for phone in [USB, LAN, OTHER, EMULATOR] {
                 show(&control, "add-device-drop", phone).ok();
             }
@@ -398,6 +401,12 @@ fn a_device_swapped_during_a_scan_is_not_offered(control: &Control, dir: &Path) 
     Ok(())
 }
 
+fn screencaps(dir: &Path) -> usize {
+    std::fs::read_to_string(dir.join("screencap.log"))
+        .map(|s| s.lines().count())
+        .unwrap_or(0)
+}
+
 /// The user's own words skip the card, so the phone must be recognized.
 fn an_unread_device_gets_no_session_without_a_card(control: &Control, dir: &Path) -> Result<()> {
     show(control, "add-device", OTHER)?;
@@ -421,6 +430,14 @@ fn an_unread_device_gets_no_session_without_a_card(control: &Control, dir: &Path
             )?
             .reply()
     };
+    show(control, "phone-viewer", OTHER)?;
+    let streaming = within_every(100, 30, || {
+        control.call("debugPhones", json!({})).is_ok_and(|p| {
+            p["phoneStreams"][OTHER]["tier"].as_str() == Some("poll")
+                && p["phoneStreams"][OTHER]["frames"].as_u64().unwrap_or(0) > 0
+        })
+    });
+    check("the Viewer streams the recognized phone", streaming, OTHER);
     plug(dir, OTHER, "unread", "Galaxy_S25")?;
     let refused = use_it()?.error.map(|e| e.message).unwrap_or_default();
     check(
@@ -428,6 +445,17 @@ fn an_unread_device_gets_no_session_without_a_card(control: &Control, dir: &Path
         refused.contains("Cannot confirm Android identity"),
         &refused,
     );
+    let tier = control.call("debugPhones", json!({}))?["phoneStreams"][OTHER]["tier"].clone();
+    sleep_ms(200);
+    let before_caps = screencaps(dir);
+    sleep_ms(400);
+    let after_caps = screencaps(dir);
+    check(
+        "an agent scan stops Viewer capture when Android identity fails",
+        tier.is_null() && after_caps == before_caps,
+        format!("tier {tier}, screencaps {before_caps} -> {after_caps}"),
+    );
+    show(control, "collapse", OTHER)?;
     plug(dir, OTHER, "FOURTHHW", "Galaxy_S25")?;
     let reply = use_it()?;
     check(
