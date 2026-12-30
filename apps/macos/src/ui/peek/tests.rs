@@ -13,12 +13,14 @@ fn empty_peek_gives_room_for_both_add_tiles() {
 fn a_few_displays_get_full_size_tiles() {
     let (width, _, tile) = Peek::size(3, &[], 1424.0);
     assert_eq!(tile, TILE_WIDTH);
-    assert_eq!(width, 20. + 3. * 218. + 44.);
+    assert_eq!(
+        width,
+        f64::from(PADDING * 2. + 3. * (TILE_WIDTH + SPACING) + NARROW)
+    );
 }
 
 #[test]
 fn many_displays_shrink_their_tiles_to_fit() {
-    // Seven full-size tiles need 1590 pt on a 1424 pt screen.
     let (width, height, tile) = Peek::size(7, &[], 1424.0);
     assert!((MIN_TILE..TILE_WIDTH).contains(&tile));
     assert!(width <= 1424.0 + 0.5);

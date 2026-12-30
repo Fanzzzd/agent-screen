@@ -56,7 +56,8 @@ pub(super) async fn window_state(
         .update(cx, |c, _| c.phones.begin_tree_read(&info.id))
         .ok_or_else(|| ended(handle, EndReason::Finished, true))?;
     let target = info.clone();
-    let tree = off(cx, move || phone::ui_tree(&target)).await;
+    let route_gen = phone::route_generation(&target.id);
+    let tree = off(cx, move || phone::ui_tree_at_generation(&target, route_gen)).await;
     let (_, now_att) = owned_phone(core, connection, p, handle, &info.id, false, cx)?;
     if now_att != attachment_id {
         return Err(ended(handle, EndReason::Finished, true));

@@ -56,7 +56,6 @@ pub(super) fn legacy_files(dir: &Path, scope: Scope, instance: Option<&str>) -> 
             ("reports", named("reports", ".json")),
             ("update-channel", named("update-channel", ".json")),
             ("update-told", named("update", ".json")),
-            ("dismissed-phones", named("dismissed-phones", ".json")),
             ("desktop-picture", named("desktop-picture", ".txt")),
             ("serials", Some(bare("serials"))),
             ("bad-units", Some(bare("bad-units"))),

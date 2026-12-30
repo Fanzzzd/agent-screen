@@ -1,6 +1,7 @@
 //! The user ending what an agent may be using (Dismissal in `CONTEXT.md`).
 //! Every button and menu item for it goes through `Shell::dismiss`, which
-//! asks first while an Agent Session would lose it.
+//! asks first while an Agent Session would lose it. Add Device removes and
+//! switches phones on its own confirmation pages instead.
 
 use super::Shell;
 use crate::i18n::t;
@@ -96,7 +97,7 @@ impl Shell {
             Dismissal::Phone(_) | Dismissal::PhoneAgent(_) => false,
         });
         let removed = match what {
-            Dismissal::Phone(id) => core.phones.removed_with(id),
+            Dismissal::Phone(id) => core.catalog.related(id),
             Dismissal::PhoneAgent(id) => vec![id.clone()],
             Dismissal::Display(_) | Dismissal::App | Dismissal::Reopen(_) => Vec::new(),
         };

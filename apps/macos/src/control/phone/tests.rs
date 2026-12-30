@@ -1,7 +1,27 @@
 use super::elements::{apply_optional_screenshot, element_error, interrupted};
 use crate::control::server::ControlError;
-use agent_screen_model::phone::ElementError;
+use agent_screen_model::phone::{ElementError, PhoneInfo, PhonePlatform, PhoneRoute};
 use serde_json::json;
+
+#[test]
+fn only_a_usb_iphone_still_there_can_get_ready_after_the_answer() {
+    let info = |route, platform, available| PhoneInfo {
+        id: "phone".into(),
+        serial: "phone".into(),
+        platform,
+        route,
+        name: "Phone".into(),
+        available,
+        is_physical: true,
+        os_version: None,
+        status_note: None,
+        screen_size: (0, 0),
+    };
+    let iphone = info(PhoneRoute::IosCoreDevice, PhonePlatform::IosUsb, false);
+    assert!(super::ready(&iphone, false) && !super::ready(&iphone, true));
+    let android = |available| info(PhoneRoute::Adb, PhonePlatform::Android, available);
+    assert!(super::ready(&android(true), false) && !super::ready(&android(false), false));
+}
 
 #[test]
 fn phone_element_errors_distinguish_refusal_from_interrupted_typing() {

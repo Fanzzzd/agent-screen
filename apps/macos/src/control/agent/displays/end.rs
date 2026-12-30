@@ -3,7 +3,7 @@
 
 use super::super::Args;
 use super::super::user_display::DisplayBinding;
-use super::lifetime::{ended_during_lifetime_in, ended_error};
+use super::lifetime::{ended_during_lifetime_in, ended_error, missing_display};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::{Core, EndSeed};
@@ -133,9 +133,7 @@ pub(crate) fn classify_end_request<H>(
         None if is_physical_display(id) => EndRequestPlan::Error(ControlError::not_found(format!(
             "screen {id} is not attached; call use_display to attach to it"
         ))),
-        None => EndRequestPlan::Error(ControlError::not_found(format!(
-            "display {id} does not exist; call create_display again"
-        ))),
+        None => EndRequestPlan::Error(missing_display(id)),
     }
 }
 

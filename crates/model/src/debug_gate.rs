@@ -106,6 +106,11 @@ pub const METHODS: &[(&str, Reach)] = &[
 const PREVIEW_SURFACES: &[&str] = &[
     "access",
     "add-device",
+    "add-device-mirror",
+    "add-device-network",
+    "add-device-remove",
+    "add-device-routes",
+    "add-device-switch",
     "assist-hide",
     "assist-preview",
     "assist-preview-duplicate",
@@ -370,6 +375,19 @@ mod tests {
         "debugWebPreview",
         "debugWindowSpaces",
     ];
+
+    #[test]
+    fn only_the_e2e_instance_adds_or_removes_phones() {
+        for surface in ["add-device-add", "add-device-drop"] {
+            for (instance, answers) in [(None, false), (Some("dev"), false), (Some("e2e"), true)] {
+                assert_eq!(
+                    allowed("debugShow", Some(surface), true, true, instance),
+                    answers,
+                    "{surface} on {instance:?}"
+                );
+            }
+        }
+    }
 
     #[test]
     fn every_method_is_listed_once() {

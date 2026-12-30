@@ -42,9 +42,7 @@ pub(in crate::control) fn display(
                         "screen {id} is not attached; call use_display to attach to it"
                     )))
                 } else {
-                    Err(ControlError::not_found(format!(
-                        "display {id} does not exist; call create_display again"
-                    )))
+                    Err(missing_display(id))
                 }
             }
         },
@@ -115,6 +113,17 @@ pub(in crate::control::agent) async fn input_display(
     )?;
     watch_opened(id, before, cx);
     Ok(id)
+}
+
+/// No display has this handle, or its phone was removed or switched.
+pub(in crate::control::agent) fn missing_display(id: DisplayId) -> ControlError {
+    ControlError::not_found(if agent_screen_model::phone::is_phone_handle(id) {
+        format!(
+            "phone {id} was removed or switched to another connection; call use_display with phone to ask for it"
+        )
+    } else {
+        format!("display {id} does not exist; call create_display again")
+    })
 }
 
 /// The error for a call on an ended display: why it ended and what to do

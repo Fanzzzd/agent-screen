@@ -185,7 +185,7 @@ impl PhoneStreams {
 
     pub(crate) fn drop_phone(&mut self, id: &str) {
         if let Some(entry) = self.entries.remove(id) {
-            entry.latest.bump_epoch();
+            entry.latest.revoke();
         }
     }
 }

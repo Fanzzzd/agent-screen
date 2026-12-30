@@ -25,7 +25,7 @@ use std::path::PathBuf;
 use std::sync::OnceLock;
 use std::time::Duration;
 
-pub(crate) use control::{control, is_live};
+pub(crate) use control::is_live;
 pub(crate) use gesture::{PerformOutcome, dispatch_direct, perform};
 pub(crate) use session::Session;
 

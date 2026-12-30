@@ -126,10 +126,7 @@ fn tile_status(
     label: &str,
     theme: &Theme,
 ) -> (String, gpui::Hsla, String, gpui::Hsla) {
-    let platform = t(
-        phone.info.platform.display_name_en(),
-        phone.info.platform.display_name_zh(),
-    );
+    let platform = crate::ui::device_card::route_label(&phone.info);
     let (status_text, status_color) = if phone.takeover {
         (
             t("You're in control", "你正在操作").to_string(),

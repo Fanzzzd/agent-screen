@@ -1,10 +1,10 @@
 //! The `Phones` registry: discovered phones, their display handles, and the
-//! order the user sees them in. Dismissal and attachment live in submodules.
+//! order the user sees them in. Attachment and element numbers live in
+//! submodules.
 
 #[cfg(not(test))]
 use crate::prelude::*;
 mod attachment;
-mod dismissal;
 mod elements;
 
 pub use attachment::owner_matches;
@@ -55,36 +55,12 @@ impl Absence {
 }
 
 /// Pure state registry for discovered phones, claims, Takeover, Kept phones,
-/// dismissed phones, and pending access requests.
+/// and pending access requests.
 #[derive(Default, Debug)]
 pub struct Phones {
     pub devices: BTreeMap<PhoneId, PhoneSession>,
     /// Phones the user declined or explicitly disconnected from an agent.
     pub kept: BTreeSet<PhoneId>,
-    /// Phones the user removed from Peek/Agent Screen until explicitly added
-    /// back through Add Device.
-    pub dismissed: BTreeSet<PhoneId>,
-    /// Lowercased device name recorded when a named iPhone Mirroring entry is
-    /// dismissed, persisted so restoring its matching USB iPhone while
-    /// Mirroring is closed clears the Mirroring dismissal immediately.
-    dismissed_mirroring_names: BTreeMap<PhoneId, String>,
-    /// Lowercased device name recorded when a USB iPhone (non-iPadOS) is
-    /// dismissed, persisted so restoring its matching Mirroring entry while USB
-    /// is unplugged clears a unique offline USB dismissal immediately.
-    dismissed_usb_names: BTreeMap<PhoneId, String>,
-    /// Monotonic sequence number ordering user `dismiss` and `restore` actions
-    /// across restarts so an older twin dismissal can never undo a newer
-    /// explicit restore when an ambiguous same-name peer later disconnects.
-    dismiss_seq: u64,
-    /// Sequence number at which each currently dismissed phone was dismissed.
-    dismissed_seq: BTreeMap<PhoneId, u64>,
-    /// Sequence number at which each non-Mirroring phone ID was last explicitly
-    /// restored (unique per device ID).
-    restored_seq: BTreeMap<PhoneId, u64>,
-    /// Sequence number at which iPhone Mirroring was last explicitly restored,
-    /// keyed by lowercased device name (since Mirroring reuses one shared ID
-    /// across different physical iPhones).
-    restored_mirroring_seq: BTreeMap<String, u64>,
     pub requests: VecDeque<PhoneAccessRequest>,
     next_request_id: u64,
     next_attachment_id: u64,
@@ -92,6 +68,7 @@ pub struct Phones {
     /// Display handles by phone, stable for the app's run so a phone
     /// unplugged and plugged back keeps its `display_id`.
     handles: BTreeMap<PhoneId, u32>,
+    next_handle: u32,
     elements: BTreeMap<PhoneId, elements::Elements>,
     /// Last session `(session_key, connection)` that attached each phone in
     /// this app run, preserved across detach/unplug so an ended-display reply
@@ -161,9 +138,7 @@ impl Phones {
             if let Some(view) = self.elements.get_mut(&id) {
                 view.clear();
             }
-            // Dismissed devices leave immediately so offline-restore and
-            // twin-propagation state stay exact.
-            if self.dismissed.contains(&id) || max_misses == 1 {
+            if max_misses == 1 {
                 gone.push(id);
                 continue;
             }
@@ -191,60 +166,7 @@ impl Phones {
             self.requests.retain(|r| &r.phone_id != id);
         }
         self.absent.retain(|id, _| self.devices.contains_key(id));
-        self.sync_dismissals();
         gone
-    }
-
-    fn sync_dismissals(&mut self) {
-        // Propagate dismissal across an active, explicitly named iPhone
-        // Mirroring + USB pair (never for unnamed "iPhone Mirroring" or iPads),
-        // UNLESS the visible side was explicitly restored more recently than
-        // the hidden side was dismissed (scoped by Mirroring device name so
-        // restoring Mirroring for iPhone A never suppresses propagation for
-        // iPhone B, and dismissing Mirroring for iPhone A or an unnamed
-        // Mirroring window never hides USB B).
-        if let Some((mirroring_id, usb_id)) = self.active_named_mirroring_usb_pair() {
-            let m_name = self
-                .devices
-                .get(&mirroring_id)
-                .and_then(|p| Self::mirroring_device_name(&p.info));
-            let m_dismissed = self.dismissed.contains(&mirroring_id);
-            let u_dismissed = self.dismissed.contains(&usb_id);
-            if m_dismissed && !u_dismissed {
-                let name_matches = m_name.as_ref().is_some_and(|cur| {
-                    self.dismissed_mirroring_names
-                        .get(&mirroring_id)
-                        .is_some_and(|recorded| recorded == cur)
-                });
-                let m_seq = self.dismissed_seq.get(&mirroring_id).copied().unwrap_or(0);
-                let u_restored = self.restored_seq.get(&usb_id).copied();
-                if name_matches && u_restored.is_none_or(|r| r <= m_seq) {
-                    self.dismissed.insert(usb_id.clone());
-                    self.dismissed_seq.insert(usb_id.clone(), m_seq);
-                    self.restored_seq.remove(&usb_id);
-                    self.note_dismissed_name(&mirroring_id);
-                    self.note_dismissed_name(&usb_id);
-                    self.detach(&usb_id, true);
-                    self.requests.retain(|r| r.phone_id != usb_id);
-                }
-            } else if u_dismissed && !m_dismissed {
-                let u_seq = self.dismissed_seq.get(&usb_id).copied().unwrap_or(0);
-                let m_restored = m_name
-                    .as_deref()
-                    .and_then(|name| self.restored_mirroring_seq.get(name).copied());
-                if m_restored.is_none_or(|r| r <= u_seq) {
-                    self.dismissed.insert(mirroring_id.clone());
-                    self.dismissed_seq.insert(mirroring_id.clone(), u_seq);
-                    if let Some(name) = m_name {
-                        self.restored_mirroring_seq.remove(&name);
-                    }
-                    self.note_dismissed_name(&mirroring_id);
-                    self.note_dismissed_name(&usb_id);
-                    self.detach(&mirroring_id, true);
-                    self.requests.retain(|r| r.phone_id != mirroring_id);
-                }
-            }
-        }
     }
 
     pub fn get(&self, id: &str) -> Option<&PhoneSession> {
@@ -256,13 +178,20 @@ impl Phones {
         if let Some(handle) = self.handles.get(phone_id) {
             return *handle;
         }
-        #[expect(
-            clippy::cast_possible_truncation,
-            reason = "one app run sees far fewer than u32::MAX phones"
-        )]
-        let handle = PHONE_HANDLE_BASE + (self.handles.len() as u32 % PHONE_HANDLE_SPAN);
+        let handle = PHONE_HANDLE_BASE + self.next_handle;
+        self.next_handle = (self.next_handle + 1) % PHONE_HANDLE_SPAN;
         self.handles.insert(phone_id.to_string(), handle);
         handle
+    }
+
+    /// Retire a removed or switched route so re-adding it never revives an old handle.
+    pub fn retire_handle(&mut self, id: &str) {
+        self.handles.remove(id);
+        self.last_owner.remove(id);
+        self.absent.remove(id);
+        if let Some(view) = self.elements.get_mut(id) {
+            view.clear();
+        }
     }
 
     /// The phone a display handle names, if it was ever assigned.
@@ -276,9 +205,9 @@ impl Phones {
         self.devices.get_mut(id)
     }
 
-    /// All discovered phones sorted by live/available/name/id, including
-    /// dismissed ones.
-    fn ordered_all(&self) -> Vec<&PhoneSession> {
+    /// Added phones for Peek and agent listings: live agent-owned phones first,
+    /// then available idle phones, then unavailable ones, sorted by name/id.
+    pub fn ordered(&self) -> Vec<&PhoneSession> {
         let mut list: Vec<&PhoneSession> = self.devices.values().collect();
         list.sort_by(|a, b| {
             let rank = |p: &PhoneSession| -> u8 {
@@ -298,16 +227,6 @@ impl Phones {
         list
     }
 
-    /// Ordered active (non-dismissed) phones for Peek and agent listings: live
-    /// agent-owned phones first, then available idle phones, then unavailable
-    /// ones, sorted by name/id.
-    pub fn ordered(&self) -> Vec<&PhoneSession> {
-        self.ordered_all()
-            .into_iter()
-            .filter(|p| !self.dismissed.contains(&p.info.id))
-            .collect()
-    }
-
     /// The phones the user sees, one per physical phone (#378): as
     /// [`Phones::ordered`], without the entry [`hidden_duplicates`] hides
     /// when iPhone Mirroring shows an iPhone that is also on USB.
@@ -323,7 +242,7 @@ impl Phones {
     /// The other entry for the same physical phone as `phone_id`, when
     /// [`mirrored_usb`] pairs them.
     pub fn same_phone(&self, phone_id: &str) -> Option<&PhoneId> {
-        let ordered = self.ordered_all();
+        let ordered = self.ordered();
         let (mirroring, usb) = mirrored_usb(&ordered)?;
         if mirroring.info.id == phone_id {
             Some(&usb.info.id)

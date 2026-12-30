@@ -140,14 +140,32 @@ impl Shell {
         })
     }
 
-    /// Open the Add Device card under the menu bar icon and scan for connected
-    /// phones/simulators and EraMesh/Tailscale peers immediately.
+    /// Open Add Device and discover local devices. Network lookup is opt-in.
     pub(crate) fn open_device_card(&mut self, cx: &mut Context<Self>) {
         self.hide_peek(cx);
         self.device_card_wanted = true;
-        Self::refresh_mesh(cx);
+        self.core.update(cx, |core, _| core.catalog.network = false);
+        if let Some((card, _)) = &self.device_card {
+            card.update(cx, |c, _, _| c.reset_page()).ok();
+        }
         self.refresh_phones(cx);
         self.sync_card(cx);
+    }
+
+    pub(crate) fn toggle_network(&mut self, cx: &mut Context<Self>) {
+        self.core.update(cx, |c, cx| {
+            c.catalog.network = !c.catalog.network;
+            cx.notify();
+        });
+        self.rescan_network(cx);
+        self.refresh_phones(cx);
+        self.sync_device_card(cx);
+    }
+
+    pub(crate) fn rescan_network(&self, cx: &mut Context<Self>) {
+        if self.core.read(cx).catalog.network {
+            Self::refresh_mesh(cx);
+        }
     }
 
     /// Close the Add Device card.
@@ -191,25 +209,26 @@ impl Shell {
             }
             return;
         };
-        let (removed, active, has_offline) = {
-            let core = self.core.read(cx);
-            (
-                core.phones.dismissed_shown().len(),
-                core.phones.shown().len(),
-                core.phones.dismissed_offline_count() > 0,
-            )
+        let catalog = &self.core.read(cx).catalog;
+        let count = catalog.added().count();
+        let remote_suggestions = if catalog.network {
+            device_card::mesh_suggestion_count()
+        } else {
+            0
         };
-        let remote_suggestions = device_card::mesh_suggestion_count();
         let has_remote_error = card
             .read(cx)
             .is_ok_and(device_card::DeviceCard::has_remote_error);
-        let raw_h = device_card::height(
-            removed,
-            active,
-            remote_suggestions,
-            has_offline,
-            has_remote_error,
-        );
+        let page = card.read(cx).ok().and_then(|c| c.page_height(catalog));
+        let raw_h = page.unwrap_or_else(|| {
+            device_card::height(
+                catalog.candidates().len(),
+                count,
+                remote_suggestions,
+                catalog.network,
+                has_remote_error,
+            )
+        });
         #[expect(
             clippy::cast_possible_truncation,
             reason = "a screen's height in points fits f32"

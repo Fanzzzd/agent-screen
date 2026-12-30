@@ -233,9 +233,10 @@ impl Shell {
             self.icon.set_working(working);
         }
         let viewer_phone_gone = self.viewer_open
-            && self.viewer_phone.as_ref().is_some_and(|pid| {
-                !core.phones.devices.contains_key(pid) || core.phones.is_dismissed(pid)
-            });
+            && self
+                .viewer_phone
+                .as_ref()
+                .is_some_and(|pid| !core.phones.devices.contains_key(pid));
         // Red while YOLO is on (ADR 0025); Settings follows the mode.
         let yolo = core.autonomy.mode() == agent_screen_model::autonomy::Mode::Yolo;
         if self.glow.icon_yolo_changed(yolo) {

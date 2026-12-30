@@ -197,7 +197,7 @@ pub(crate) fn discover() -> Vec<PhoneInfo> {
             };
             let scale = cached_scale_for(win.target.window_id);
             vec![PhoneInfo {
-                id: iphone_mirroring_id("default"),
+                id: window_id(&win),
                 platform: PhonePlatform::IphoneMirroring,
                 route: PhoneRoute::IphoneMirroring,
                 name,
@@ -209,23 +209,21 @@ pub(crate) fn discover() -> Vec<PhoneInfo> {
                 is_physical: true,
             }]
         }
-        None => vec![PhoneInfo {
-            id: iphone_mirroring_id("default"),
-            platform: PhonePlatform::IphoneMirroring,
-            route: PhoneRoute::IphoneMirroring,
-            name: "iPhone Mirroring".to_string(),
-            serial: BUNDLE_ID.to_string(),
-            os_version: None,
-            screen_size: (390, 844),
-            available: false,
-            status_note: Some(WINDOW_CLOSED.to_string()),
-            is_physical: true,
-        }],
+        None => Vec::new(),
     }
 }
 
-fn require_window() -> Result<windows::Window, String> {
-    find_mirroring_window().ok_or_else(|| WINDOW_CLOSED.to_string())
+fn window_id(win: &windows::Window) -> PhoneId {
+    iphone_mirroring_id(&format!(
+        "window:{}-{}",
+        win.target.pid, win.target.window_id
+    ))
+}
+
+fn require_window(info: &PhoneInfo) -> Result<windows::Window, String> {
+    find_mirroring_window()
+        .filter(|win| window_id(win) == info.id)
+        .ok_or_else(|| WINDOW_CLOSED.to_string())
 }
 
 /// The live iPhone Mirroring window for zero-latency Viewer pointer/scroll
@@ -243,7 +241,7 @@ pub(crate) fn phone_window(info: &PhoneInfo) -> Result<PhoneWindow, String> {
     let (target, bounds, content) = if let Some((target, bounds, content, _)) = found {
         (target, bounds, content)
     } else {
-        let win = require_window()?;
+        let win = require_window(info)?;
         let content = global_content_rect(win.bounds);
         cache().insert(info.id.clone(), (win.target, win.bounds, content, now));
         (win.target, win.bounds, content)
@@ -257,13 +255,15 @@ pub(crate) fn phone_window(info: &PhoneInfo) -> Result<PhoneWindow, String> {
 }
 
 /// The mirroring window and its global bounds in display points.
-pub(crate) fn stream_window() -> Option<(u32, Rect)> {
-    find_mirroring_window().map(|w| (w.target.window_id, w.bounds))
+pub(crate) fn stream_window(info: &PhoneInfo) -> Option<(u32, Rect)> {
+    require_window(info)
+        .ok()
+        .map(|w| (w.target.window_id, w.bounds))
 }
 
 /// Capture the live iPhone Mirroring display region via ScreenCaptureKit as PNG.
-pub(crate) fn capture() -> Result<PhoneShot, String> {
-    let win = require_window()?;
+pub(crate) fn capture(info: &PhoneInfo) -> Result<PhoneShot, String> {
+    let win = require_window(info)?;
     let local = local_content_rect(win.bounds);
     let size = (local.width.max(1.0), local.height.max(1.0));
     let shot = screenshot::window_region_png(win.target, local, size)?;
@@ -288,7 +288,7 @@ pub(crate) fn ui_tree() -> Result<PhoneTree, String> {
 }
 
 pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
-    let win = require_window()?;
+    let win = require_window(info)?;
     let content = global_content_rect(win.bounds);
     let screen = (
         crate::num::round_u32(content.width).max(1),
@@ -395,8 +395,8 @@ impl PhoneDriver for IosMirroringDriver {
         }
     }
 
-    fn capture(&self, _info: &PhoneInfo) -> Result<PhoneShot, PhoneError> {
-        capture().map_err(PhoneError::failed)
+    fn capture(&self, info: &PhoneInfo) -> Result<PhoneShot, PhoneError> {
+        capture(info).map_err(PhoneError::failed)
     }
 
     fn ui_tree(&self, _info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {

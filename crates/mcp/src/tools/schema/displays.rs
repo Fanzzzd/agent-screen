@@ -99,7 +99,7 @@ pub(super) fn tools() -> Vec<Value> {
                 "Prefer create_display for isolated background GUI work; call end_display to detach without closing or moving any window.",
                 "With phone, attach instead to a phone connected to this Mac: an Android device or emulator (ADB), an iPhone over USB",
                 "(iOS 27 or later), iPhone Mirroring or a booted iOS Simulator. The reply has display_kind phone, a screenshot, and phones,",
-                "every connected phone. Use computer with screenshot coordinates on iOS. computer, request_help, request_control,",
+                "every phone the user added. Asking for one they haven't added shows them a card to add it. Use computer with screenshot coordinates on iOS. computer, request_help, request_control,",
                 "wait_for_control and end_display work on it. Ask the user to operate a phone first, or quote their words in",
                 "user_instruction. Pass \"any\" when one phone is connected; otherwise pick a phone_id or platform.",
             ],

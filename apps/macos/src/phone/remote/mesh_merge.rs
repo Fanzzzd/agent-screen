@@ -7,12 +7,12 @@ use super::adb_bridge::{
 use super::endpoints::current_mesh;
 use super::{REMOTE_PROBE_WORKERS, android_last_errors, endpoints, run_parallel_bounded};
 use crate::phone::android;
-use agent_screen_model::phone::{PhoneInfo, PhonePlatform, PhoneRoute};
+use agent_screen_model::phone::{PhoneId, PhoneInfo, PhonePlatform, PhoneRoute, android_id};
 use agent_screen_model::remote_phone::{
     MeshNetwork, MeshSnapshot, RemoteEndpoint, format_host_port,
 };
 use parking_lot::Mutex;
-use std::collections::HashMap;
+use std::collections::{BTreeMap, HashMap};
 use std::net::IpAddr;
 use std::time::Instant;
 
@@ -77,7 +77,7 @@ fn merge_remote_android_with<D, C, R>(
 ) where
     D: Fn(&str) + Sync,
     C: Fn(&str) -> Result<String, String> + Sync,
-    R: FnOnce() -> Vec<PhoneInfo>,
+    R: FnOnce(Vec<PhoneId>) -> Vec<PhoneInfo>,
 {
     if android_endpoints.is_empty() {
         return;
@@ -135,7 +135,12 @@ fn merge_remote_android_with<D, C, R>(
     }
 
     if connected_new_android {
-        let refreshed = rediscover();
+        let addresses = android_endpoints
+            .iter()
+            .map(RemoteEndpoint::phone_id)
+            .chain(alias_map.values().flatten().map(|addr| android_id(addr)))
+            .collect();
+        let refreshed = rediscover(addresses);
         for fresh in refreshed {
             if let Some(existing) = all.iter_mut().find(|p| p.id == fresh.id) {
                 *existing = fresh;
@@ -204,18 +209,32 @@ fn due_connects(
 }
 
 /// Mark each endpoint's phone as reached over the network, or add an offline
-/// card with the last connect error.
+/// card with the last connect error. A phone saved under several addresses
+/// keeps the first one's ID.
 fn label_endpoints(
     all: &mut Vec<PhoneInfo>,
     android_endpoints: &[RemoteEndpoint],
     alias_map: &HashMap<String, Vec<String>>,
 ) {
+    let mut labeled = Vec::new();
     for ep in android_endpoints {
         let id = ep.phone_id();
         let aliases = alias_map.get(&id).map(Vec::as_slice).unwrap_or(&[]);
-        if let Some(idx) = find_matching_android_index(all, ep, aliases) {
+        let addr = ep.addr_string();
+        let matching = find_matching_android_index(all, ep, aliases).or_else(|| {
+            labeled
+                .iter()
+                .copied()
+                .find(|&i: &usize| all[i].serial == addr)
+        });
+        if let Some(idx) = matching {
             android_last_errors().lock().remove(&id);
+            if labeled.contains(&idx) {
+                continue;
+            }
+            labeled.push(idx);
             let existing = &mut all[idx];
+            existing.id = id;
             existing.route = PhoneRoute::AdbEndpoint;
             if ep.name.is_some() || ep.network != MeshNetwork::Direct {
                 let badge = ep.network.label();
@@ -258,8 +277,17 @@ fn offline_android_card(id: String, ep: &RemoteEndpoint, note: String) -> PhoneI
 }
 
 /// Connect due remote Android endpoints in parallel and merge them into `all`.
-pub(crate) fn merge_remote_android(all: &mut Vec<PhoneInfo>) {
-    let android_endpoints = endpoints();
+pub(crate) fn merge_remote_android(
+    all: &mut Vec<PhoneInfo>,
+    scan: &crate::phone::hub::Scan,
+    identities: &mut BTreeMap<String, String>,
+    transports: &mut BTreeMap<String, (String, u64)>,
+) {
+    let mut android_endpoints: Vec<_> = endpoints()
+        .into_iter()
+        .filter(|e| scan.network || scan.selected.contains(&e.phone_id()))
+        .collect();
+    android_endpoints.sort_by_key(|e| !scan.selected.contains(&e.phone_id()));
     if android_endpoints.is_empty() {
         return;
     }
@@ -285,7 +313,15 @@ pub(crate) fn merge_remote_android(all: &mut Vec<PhoneInfo>) {
         AndroidMergeOps {
             disconnect: disconnect_wireless_logged,
             connect: android::connect_wireless,
-            rediscover: android::discover,
+            rediscover: |addresses| {
+                // Only what the scan covers and the endpoints it connected.
+                let scan = crate::phone::hub::Scan {
+                    selected: scan.selected.iter().cloned().chain(addresses).collect(),
+                    local: scan.local,
+                    network: scan.network,
+                };
+                android::discover(&scan, identities, transports)
+            },
         },
     );
     // Preserve stable remote phone IDs and display names for bridged endpoints.
@@ -315,6 +351,23 @@ pub(crate) fn merge_remote_android(all: &mut Vec<PhoneInfo>) {
 mod tests {
     use super::*;
     use agent_screen_model::remote_phone::parse_remote_input;
+    use std::collections::BTreeSet;
+
+    #[test]
+    fn a_phone_saved_under_two_addresses_keeps_the_first() {
+        let ip = parse_remote_input("10.223.1.9:5555").unwrap();
+        let host = parse_remote_input("pixel.mesh:5555").unwrap();
+        let aliases = HashMap::from([(host.phone_id(), vec!["10.223.1.9:5555".to_owned()])]);
+        for order in [[&ip, &host], [&host, &ip]] {
+            let mut phone =
+                offline_android_card("android:10.223.1.9:5555".into(), &ip, String::new());
+            phone.available = true;
+            let mut all = vec![phone];
+            label_endpoints(&mut all, &order.map(Clone::clone), &aliases);
+            assert_eq!(all.len(), 1);
+            assert_eq!(all[0].id, order[0].phone_id());
+        }
+    }
 
     #[test]
     fn merge_remote_android_disconnects_offline_zombie_and_dedups_hostname_ip() {
@@ -364,7 +417,7 @@ mod tests {
         let backoff = Mutex::new(AdbBackoffTracker::default());
         merge_remote_android_with(
             &mut all,
-            &[ep_offline.clone(), ep_dns],
+            &[ep_offline.clone(), ep_dns.clone()],
             &mesh,
             &backoff,
             AndroidMergeOps {
@@ -375,7 +428,14 @@ mod tests {
                     log_events.lock().push(format!("connect:{addr}"));
                     Ok(format!("connected to {addr}"))
                 },
-                rediscover: || {
+                rediscover: |addresses: Vec<PhoneId>| {
+                    let looked: BTreeSet<_> = addresses.into_iter().collect();
+                    let saved = [
+                        ep_offline.phone_id(),
+                        ep_dns.phone_id(),
+                        android_id("10.223.1.9:5555"),
+                    ];
+                    assert_eq!(looked, saved.into());
                     vec![PhoneInfo {
                         id: ep_offline.phone_id(),
                         platform: PhonePlatform::Android,
@@ -423,7 +483,7 @@ mod tests {
                 connect: |_: &str| {
                     Err("unable to connect to 100.88.1.50:5555: Connection refused".into())
                 },
-                rediscover: Vec::new,
+                rediscover: |_| Vec::new(),
             },
         );
         assert_eq!(all.len(), 1);

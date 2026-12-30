@@ -269,7 +269,7 @@ fn an_area_and_a_tier_narrow_the_choice() {
     });
     assert_eq!(
         names(&core_peek.scripts),
-        ["peekhover", "phonesetup", "panelshadow"]
+        ["peekhover", "phoneadd", "phonesetup", "panelshadow"]
     );
     assert!(core_peek.by_hand.is_empty());
 

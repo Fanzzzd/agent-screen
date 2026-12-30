@@ -42,9 +42,6 @@ impl Phones {
         owner: Owner,
         user_instruction: Option<String>,
     ) -> Result<AttachAttempt, String> {
-        if self.is_dismissed(phone_id) {
-            return Err("phone has been removed".into());
-        }
         let Some(phone) = self.devices.get_mut(phone_id) else {
             return Err("phone not found".into());
         };

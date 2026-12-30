@@ -1,5 +1,6 @@
 //! Running `adb` with a timeout, and the wireless `connect`/`disconnect` verbs.
 
+use super::adb_daemon::{self, AdbDaemonLease, DAEMON_RESTARTED_MSG};
 use super::adb_path::adb_resolved;
 use super::warn_throttle;
 use agent_screen_model::phone::{adb_server_version_mismatch_line, sh_single_quote};
@@ -7,8 +8,14 @@ use std::process::Output;
 use std::time::Duration;
 
 /// Restart the local ADB daemon (`kill-server` followed by `start-server`) so
-/// an offline or stuck USB phone can re-authorize cleanly.
+/// an offline or stuck USB phone can re-authorize cleanly. Invalidates all
+/// cached Android route generations and verified transport IDs before and after
+/// the restart because ADB allocates `transport_id` from a process-local
+/// counter starting at 1.
 pub(crate) fn restart_server() -> Result<(), String> {
+    let _lifecycle = adb_daemon::lock_daemon_lifecycle();
+    adb_daemon::retire_anchor();
+    crate::phone::hub::invalidate_all_android_routes();
     match run_adb(&["kill-server"], Duration::from_secs(5)) {
         Ok(out) if !out.status.success() => {
             let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
@@ -38,6 +45,8 @@ pub(crate) fn restart_server() -> Result<(), String> {
             stderr
         });
     }
+    adb_daemon::retire_anchor();
+    crate::phone::hub::invalidate_all_android_routes();
     Ok(())
 }
 
@@ -114,23 +123,45 @@ pub(crate) fn disconnect_wireless(addr: &str) -> Result<String, String> {
     Ok(stdout)
 }
 
-/// Run an `adb` command with a hard wall-clock timeout and concurrent pipe
-/// draining so a hung daemon or large screenshot never wedges Agent Screen.
+/// Whether an unproxied `adb` invocation reported starting a fresh daemon on
+/// `stderr`.
+fn adb_started_daemon(stderr: &[u8]) -> bool {
+    let lower = String::from_utf8_lossy(stderr).to_ascii_lowercase();
+    lower.contains("daemon not running") || lower.contains("daemon started successfully")
+}
+
+/// Run an unproxied `adb` command (`start-server`, `kill-server`, `connect`,
+/// `disconnect`) with a hard wall-clock timeout and concurrent pipe draining.
 pub(super) fn run_adb(args: &[&str], timeout: Duration) -> Result<Output, String> {
+    let epoch_before = crate::phone::hub::adb_daemon_epoch();
+    let out = run_adb_with_envs(args, &[], timeout)?;
+    if adb_started_daemon(&out.stderr) {
+        adb_daemon::poll_anchor_liveness();
+        crate::phone::hub::invalidate_android_routes_if_epoch(epoch_before);
+    }
+    Ok(out)
+}
+
+fn run_adb_with_envs(
+    args: &[&str],
+    envs: &[(&str, &str)],
+    timeout: Duration,
+) -> Result<Output, String> {
     let (src, bin) = adb_resolved().ok_or_else(|| {
         "adb not found; reinstall Agent Screen or run apps/macos/scripts/adb.sh".to_string()
     })?;
-    let out = crate::phone::run_cmd_with_timeout(&bin, args, timeout).map_err(|err| {
-        warn_throttle().warn(
-            "adb-exec",
-            &format!(
-                "adb: {} ({}) execution failed: {err}",
-                bin.display(),
-                src.as_str()
-            ),
-        );
-        err
-    })?;
+    let out =
+        crate::phone::run_cmd_with_env_and_timeout(&bin, args, envs, timeout).map_err(|err| {
+            warn_throttle().warn(
+                "adb-exec",
+                &format!(
+                    "adb: {} ({}) execution failed: {err}",
+                    bin.display(),
+                    src.as_str()
+                ),
+            );
+            err
+        })?;
     let stdout_lossy = String::from_utf8_lossy(&out.stdout);
     let stderr_lossy = String::from_utf8_lossy(&out.stderr);
     if let Some(line) = adb_server_version_mismatch_line(&stdout_lossy, &stderr_lossy) {
@@ -146,17 +177,44 @@ pub(super) fn run_adb(args: &[&str], timeout: Duration) -> Result<Output, String
     Ok(out)
 }
 
-/// Run `adb -s <serial> <args>`, failing on a non-zero exit.
-pub(crate) fn run_adb_checked(
-    serial: &str,
+/// Run an `adb` command pinned to the verified daemon held by `lease`.
+pub(super) fn run_adb_with_lease(
+    lease: &AdbDaemonLease,
     args: &[&str],
     timeout: Duration,
-) -> Result<Vec<u8>, String> {
+) -> Result<Output, String> {
+    if !lease.is_valid() {
+        return Err(DAEMON_RESTARTED_MSG.to_owned());
+    }
+    let owned_envs = lease.env_vars();
+    let env_refs: Vec<(&str, &str)> = owned_envs
+        .iter()
+        .map(|(k, v)| (k.as_str(), v.as_str()))
+        .collect();
+    let out = run_adb_with_envs(args, &env_refs, timeout)?;
+    if !lease.is_valid() {
+        return Err(DAEMON_RESTARTED_MSG.to_owned());
+    }
+    Ok(out)
+}
+
+/// Run `adb -t <transport_id> <args>` pinned to the verified daemon connection
+/// for `expected_adb_epoch`, failing closed if the daemon changes or restarts.
+pub(super) fn run_adb_transport(
+    transport_id: &str,
+    expected_adb_epoch: u64,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Output, String> {
+    let lease = adb_daemon::lease_for_epoch(expected_adb_epoch)?;
     let mut full = Vec::with_capacity(args.len() + 2);
-    full.push("-s");
-    full.push(serial);
+    full.push("-t");
+    full.push(transport_id);
     full.extend_from_slice(args);
-    let out = run_adb(&full, timeout)?;
+    run_adb_with_lease(&lease, &full, timeout)
+}
+
+fn check_adb_output(out: Output) -> Result<Vec<u8>, String> {
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
@@ -168,6 +226,36 @@ pub(crate) fn run_adb_checked(
         });
     }
     Ok(out.stdout)
+}
+
+/// Run `adb -s <serial> <args>`, failing on a non-zero exit.
+#[cfg(test)]
+pub(crate) fn run_adb_checked(
+    serial: &str,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let mut full = Vec::with_capacity(args.len() + 2);
+    full.push("-s");
+    full.push(serial);
+    full.extend_from_slice(args);
+    check_adb_output(run_adb(&full, timeout)?)
+}
+
+/// Run `adb -t <transport_id> <args>` bound to `expected_adb_epoch`, failing
+/// on a non-zero exit or daemon restart.
+pub(crate) fn run_adb_transport_checked(
+    transport_id: &str,
+    expected_adb_epoch: u64,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    check_adb_output(run_adb_transport(
+        transport_id,
+        expected_adb_epoch,
+        args,
+        timeout,
+    )?)
 }
 
 /// Quote an agent-supplied argument for the phone's `sh` (see `sh_single_quote`).

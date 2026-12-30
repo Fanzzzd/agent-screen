@@ -9,6 +9,7 @@ pub(crate) mod hooks;
 pub(crate) mod kept;
 mod launch;
 mod lifecycle;
+mod phone_catalog;
 mod phones;
 mod repark;
 mod spares;
@@ -32,10 +33,10 @@ use crate::model::{DisplayId, Displays, WindowId};
 use crate::numbers::{Numbers, Traffic};
 use agent_screen_model::arrangement::OldSide;
 use agent_screen_model::budget::{ColorState, Holds, Keeper, Keeps, MadeLimit, Making, Room};
-use agent_screen_model::phone::{PhoneId, PhoneInfo, Phones};
+use agent_screen_model::phone::{PhoneId, Phones};
 use agent_screen_model::retry::Backoff;
 use gpui::{App, AppContext, AsyncApp, Context, Entity};
-use phones::{load_dismissed_phones_into, save_dismissed_phones};
+pub(crate) use phone_catalog::Catalog;
 use rustc_hash::{FxHashMap, FxHashSet};
 use spares::{MADE, MADE_WINDOW, evacuate_spare_windows};
 use std::collections::{HashMap, HashSet};
@@ -80,9 +81,10 @@ pub(crate) struct Core {
     /// Connected physical and simulated phones (Android ADB, iPhone USB,
     /// iPhone Mirroring, iOS Simulator).
     pub phones: Phones,
+    pub(crate) catalog: Catalog,
     pub phone_streams: Entity<crate::phone::stream::PhoneStreams>,
     /// Pending user approval cards for `useDisplay` with `phone`, keyed by request id.
-    phone_access_waiters: FxHashMap<u64, futures::channel::oneshot::Sender<bool>>,
+    phone_access_waiters: FxHashMap<u64, futures::channel::oneshot::Sender<Option<PhoneId>>>,
     /// Agent calls waiting in `waitForControl` on a phone handle.
     phone_control_waiters:
         HashMap<PhoneId, Vec<futures::channel::oneshot::Sender<serde_json::Value>>>,
@@ -253,12 +255,12 @@ impl Core {
         displays.bind_unheld(windows::unheld_handle());
         displays.bind_session_displays(windows::session_displays_handle());
         displays.transit = agent_screen_model::transit::Transit::new(crate::transit::load());
-        let mut phones = Phones::default();
-        load_dismissed_phones_into(&mut phones);
+        let phones = Phones::default();
         crate::phone::remote::load_from_store();
         Self {
             displays,
             phones,
+            catalog: Catalog::load(),
             phone_streams: cx.new(|_| crate::phone::stream::PhoneStreams::new()),
             phone_access_waiters: FxHashMap::default(),
             phone_control_waiters: HashMap::new(),
@@ -527,33 +529,40 @@ impl Core {
     }
 
     /// Merge freshly discovered phones without dropping live session/Takeover state.
-    pub(crate) fn sync_phones_with_grace(
-        &mut self,
-        discovered: Vec<PhoneInfo>,
-        max_misses: u8,
-        cx: &mut Context<Self>,
-    ) -> Vec<PhoneId> {
-        let dismissed_before = self.phones.dismissed.clone();
-        let persisted_before = self.phones.dismissed_to_json();
-        let gone = self
-            .phones
-            .sync_with_grace(discovered, max_misses, self.elapsed_ms());
-        let newly_dismissed: Vec<PhoneId> = self
-            .phones
-            .dismissed
-            .difference(&dismissed_before)
-            .cloned()
-            .collect();
-        if self.phones.dismissed_to_json() != persisted_before {
-            save_dismissed_phones(&self.phones);
-        }
-        for id in gone.iter().chain(newly_dismissed.iter()) {
+    fn sync_selected(&mut self, max_misses: u8, cx: &mut Context<Self>) {
+        let gone =
+            self.phones
+                .sync_with_grace(self.selected_devices(), max_misses, self.elapsed_ms());
+        for id in &gone {
             crate::phone::disconnected(id);
             self.wake_phone_control(id, &serde_json::json!({ "event": "disconnected" }));
         }
+        let infos: Vec<_> = self
+            .phones
+            .devices
+            .values()
+            .map(|p| p.info.clone())
+            .collect();
+        for info in &infos {
+            if !info.available {
+                crate::phone::revoke_route_generation(&info.id);
+                crate::phone::cancel_pending_viewer_input(&info.id);
+            } else if let Some((transport, adb_epoch)) = self.catalog.transport(&info.id) {
+                crate::phone::set_verified_transport(&info.id, transport.to_owned(), adb_epoch);
+            }
+        }
+        self.phone_streams.update(cx, |streams, cx| {
+            for id in &gone {
+                streams.drop_phone(id);
+            }
+            // A phone set up or invalidated while Peek or the Viewer shows it
+            // updates its stream immediately, whichever scan path ran.
+            for info in &infos {
+                streams.update_info(info, cx);
+            }
+        });
         self.fail_stale_access_waiters();
         cx.notify();
-        gone
     }
 }
 

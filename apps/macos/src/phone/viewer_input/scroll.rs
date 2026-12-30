@@ -145,6 +145,7 @@ pub(super) fn cancel_pending_swipe_scroll(phone_id: &str) {
 
 fn dispatch_scroll_for_worker(
     info: &PhoneInfo,
+    route_gen: u64,
     input: DirectInput,
     worker: &ScrollWorker,
     popped_gen: u64,
@@ -164,7 +165,9 @@ fn dispatch_scroll_for_worker(
             direction: dir,
             amount: Some(amount),
         });
-        return hub::perform(info, &action).map(|_| ()).map_err(Into::into);
+        return hub::perform_at_generation(info, &action, route_gen)
+            .map(|_| ())
+            .map_err(Into::into);
     }
 
     if let Some(find_window) = hub::phone_window_lookup(info.route) {
@@ -180,7 +183,7 @@ fn dispatch_scroll_for_worker(
     if !worker.is_current(popped_gen) {
         return Ok(());
     }
-    hub::live_input(info, input).map_err(Into::into)
+    hub::live_input_at_generation(info, input, route_gen).map_err(Into::into)
 }
 
 /// Wait for the next scroll to send, honoring a swipe burst's debounce.
@@ -217,7 +220,9 @@ fn run_scroll_worker(worker: &ScrollWorker) {
             dy: item.dy,
             phase: item.phase,
         };
-        let result = as_user(|| dispatch_scroll_for_worker(&item.info, input, worker, popped_gen));
+        let result = as_user(|| {
+            dispatch_scroll_for_worker(&item.info, item.route_gen, input, worker, popped_gen)
+        });
         if let Some(cb) = item.on_done {
             cb(result);
         }
@@ -277,9 +282,11 @@ pub(crate) fn enqueue_viewer_scroll(
             return;
         }
     };
+    let route_gen = hub::route_generation(&info.id);
     worker.state().push(
         PendingScroll {
             info,
+            route_gen,
             x,
             y,
             dx,

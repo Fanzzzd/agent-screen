@@ -394,27 +394,6 @@ fn sync_with_grace_holds_transient_misses_and_evicts_on_limit() {
 }
 
 #[test]
-fn sync_with_grace_evicts_dismissed_phone_immediately_when_absent() {
-    let mut phones = Phones::default();
-    let info = PhoneInfo {
-        id: ios_usb_id("UDID-1"),
-        platform: PhonePlatform::IosUsb,
-        route: PhoneRoute::IosCoreDevice,
-        name: "iPhone".into(),
-        serial: "UDID-1".into(),
-        os_version: Some("18.2".into()),
-        screen_size: (1179, 2556),
-        available: true,
-        status_note: None,
-        is_physical: true,
-    };
-    phones.sync_with_grace(vec![info.clone()], 3, 0);
-    phones.dismiss(&info.id);
-    assert_eq!(phones.sync_with_grace(vec![], 3, 0), vec![info.id.clone()]);
-    assert!(phones.get(&info.id).is_none());
-}
-
-#[test]
 fn a_lost_connection_lists_the_phone_unavailable_until_discovery_sees_it_ready() {
     // #452: discovery called the iPhone ready, the attach's first
     // screenshot found its USB connection gone.
@@ -452,4 +431,28 @@ fn a_lost_connection_lists_the_phone_unavailable_until_discovery_sees_it_ready()
     let back = phones.get(&info.id).expect("back");
     assert!(back.info.available);
     assert!(back.info.status_note.is_none());
+}
+
+#[test]
+fn retiring_an_explicitly_removed_route_invalidates_prior_handles() {
+    let mut phones = Phones::default();
+    let old = phones.handle("android:phone");
+    phones.retire_handle("android:phone");
+    let new = phones.handle("android:phone");
+    assert_ne!(old, new);
+    assert!(phones.by_handle(old).is_none());
+    assert_eq!(
+        phones.by_handle(new).map(String::as_str),
+        Some("android:phone")
+    );
+}
+
+#[test]
+fn window_scoped_mirror_does_not_guess_from_name_or_usb_count() {
+    let usb = session("ios-usb:u", "Phone", PhonePlatform::IosUsb, true);
+    let mut mirror = mirroring("iPhone Mirroring (Phone)", true);
+    mirror.info.id = "ios-mirror:window:100-200".into();
+    let phones = registry(&[&usb, &mirror]);
+    assert_eq!(phones.shown().len(), 2);
+    assert!(phones.same_phone(&usb.info.id).is_none());
 }

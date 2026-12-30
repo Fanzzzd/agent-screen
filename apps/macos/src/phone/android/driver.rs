@@ -3,7 +3,7 @@
 use super::actions::perform_adb;
 use super::adb_exec::restart_server;
 use super::adb_path::adb_resolved;
-use super::capture::{capture, ui_tree};
+use super::capture::{capture_at_generation as capture_adb, ui_tree_at_generation as ui_tree_adb};
 use crate::phone::driver::{Changed, PhoneDriver, PhoneError};
 use crate::phone::scrcpy::PerformOutcome;
 use crate::phone::setup::{SetupAction, SetupPlan, plan_for_android};
@@ -12,20 +12,55 @@ use agent_screen_model::phone::{PhoneId, PhoneInfo};
 use agent_screen_model::phone_caps::{PhoneCaps, PointerMode, WheelMode, base_caps};
 use agent_screen_model::phone_tree::PhoneTree;
 
-/// Execute an action on an Android device without taking the post-action
-/// screenshot (owned by `hub::perform`).
-fn perform_action(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
+/// Execute an Android action bound to `expected_gen`, blocking both initial
+/// dispatch and ADB fallback once the phone's route generation is revoked.
+pub(crate) fn perform_at_generation(
+    info: &PhoneInfo,
+    action: &PhoneAction,
+    expected_gen: u64,
+) -> Result<ActionOutput, PhoneError> {
+    if crate::phone::hub::route_generation(&info.id) != expected_gen {
+        return Err(PhoneError::failed("the phone is no longer available"));
+    }
     let serial = &info.serial;
     let mut note = None;
     let mut apps = None;
 
-    // A live scrcpy session (the Viewer, Peek or the card shows the phone)
-    // injects in milliseconds; `adb shell input` stays the fallback.
-    settle(crate::phone::scrcpy::perform(info, action), serial, || {
-        perform_adb(info, action, &mut note, &mut apps)
-    })?;
+    settle(
+        crate::phone::scrcpy::perform(info, action, expected_gen),
+        serial,
+        || perform_adb(info, action, expected_gen, &mut note, &mut apps),
+    )
+    .map_err(PhoneError::failed)?;
 
     Ok(ActionOutput { note, apps })
+}
+
+/// Capture a PNG screenshot from `info` only while its route remains at
+/// `expected_gen`.
+pub(crate) fn capture_at_generation(
+    info: &PhoneInfo,
+    expected_gen: u64,
+) -> Result<PhoneShot, PhoneError> {
+    capture_adb(info, expected_gen).map_err(PhoneError::failed)
+}
+
+/// Read the UI tree of `info` only while its route remains at `expected_gen`.
+pub(crate) fn ui_tree_at_generation(
+    info: &PhoneInfo,
+    expected_gen: u64,
+) -> Result<PhoneTree, PhoneError> {
+    ui_tree_adb(info, expected_gen).map_err(PhoneError::failed)
+}
+
+/// Forward a live Android pointer/scroll event bound to `expected_gen`,
+/// preventing a paused worker from writing into a replacement session.
+pub(crate) fn live_input_at_generation(
+    info: &PhoneInfo,
+    input: DirectInput,
+    expected_gen: u64,
+) -> Result<(), PhoneError> {
+    crate::phone::scrcpy::dispatch_direct(info, input, expected_gen).map_err(PhoneError::failed)
 }
 
 pub(crate) struct AndroidDriver;
@@ -79,19 +114,19 @@ impl PhoneDriver for AndroidDriver {
     }
 
     fn capture(&self, info: &PhoneInfo) -> Result<PhoneShot, PhoneError> {
-        capture(&info.serial).map_err(PhoneError::failed)
+        capture_at_generation(info, crate::phone::hub::route_generation(&info.id))
     }
 
     fn ui_tree(&self, info: &PhoneInfo) -> Result<PhoneTree, PhoneError> {
-        ui_tree(&info.serial).map_err(PhoneError::failed)
+        ui_tree_at_generation(info, crate::phone::hub::route_generation(&info.id))
     }
 
     fn perform(&self, info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, PhoneError> {
-        perform_action(info, action).map_err(PhoneError::failed)
+        perform_at_generation(info, action, crate::phone::hub::route_generation(&info.id))
     }
 
     fn live_input(&self, info: &PhoneInfo, input: DirectInput) -> Result<(), PhoneError> {
-        crate::phone::scrcpy::dispatch_direct(info, input).map_err(PhoneError::failed)
+        live_input_at_generation(info, input, crate::phone::hub::route_generation(&info.id))
     }
 
     fn release(&self, _id: &PhoneId) {}
@@ -191,5 +226,25 @@ mod tests {
             )),
             (Err("coordinate is required for tap".to_string()), false)
         );
+    }
+
+    #[test]
+    fn revoked_generation_blocks_android_perform_before_adb() {
+        let info = PhoneInfo {
+            id: "android:revoked-gen-test".into(),
+            serial: "revoked-gen-test".into(),
+            platform: agent_screen_model::phone::PhonePlatform::Android,
+            route: agent_screen_model::phone::PhoneRoute::Adb,
+            name: "Pixel".into(),
+            os_version: None,
+            screen_size: (1080, 2400),
+            available: true,
+            status_note: None,
+            is_physical: true,
+        };
+        let gen0 = crate::phone::hub::route_generation(&info.id);
+        crate::phone::hub::revoke_route_generation(&info.id);
+        let res = perform_at_generation(&info, &PhoneAction::Type("hello".into()), gen0);
+        assert!(res.is_err());
     }
 }

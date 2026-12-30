@@ -70,7 +70,11 @@ brew install --cask agent-screen
 
 - **窗口移交与轮用。** 你可以直接把窗口拖进 Agent 显示器，或给会话授予可随时撤销的窗口授权。你移交出去的窗口会在显示器结束时自动还回原处。如果原显示器已断开，窗口会回到你其他可用的屏幕上。你在 Peek 中自行创建的 Agent 显示器上的窗口仍算作你的窗口。Agent 会通过卡片请求或按你的自主模式取用。只有原显示器仍开着且没有会话占用，窗口才会回到那里。多个会话共享同一 app 或窗口时，会通过轮用（Window Turn）和轮流输入（App Turn）自动排队协调。如果 agent 等待松开鼠标键超时，可以重试 `left_mouse_up`。接手或新的按下操作也会在 app 最后收到的位置重试松开。
 
-- **连接手机屏幕。** agent 可通过 `use_display` 操控 Android 真机与模拟器、USB 连接的 iPhone、iPhone 镜像以及已启动的 iOS 模拟器。USB 控制需要 iOS 27 或更高版本，使用 CoreDevice，无需安装 Xcode。较早版本的 iPhone 可在支持时使用“iPhone 镜像”。agent 通过截图和坐标操作 iOS，Android 还提供带编号的元素树。agent 可以直接按截图坐标点击。元素编号过期时，重新读取元素树后再按编号操作。CoreDevice 会话期间 USB 断开后，三分钟内重新接入同一台 iPhone 即可恢复。断开期间无法输入或截图。应用内置 ADB 和 scrcpy。Android 和 CoreDevice 串流最高可达 60 fps，Peek 与 Viewer 均支持直接触控与实体按键。
+- **按需添加手机。** 在 Peek 点击“添加设备”查找手机或模拟器。未添加设备时，打开 Peek 不扫描手机。Agent 也可以通过 `use_display` 发起一次查找。点击“添加并允许”会记住所选设备，并允许本次控制。后续请求按自主模式处理。升级后，曾自动发现的本地设备需要手动添加一次。
+
+- **连接方式。** 使用网络连接 Android 时，展开“局域网 · Tailscale · EraMesh”，连接地址后再添加设备。硬件序列号相同的 Android 连接归到同一台设备下。使用“iPhone 镜像”时，确认对应的 USB 手机或单独添加镜像窗口。窗口关闭后关联失效。在“管理”中可以切换连接或移除整台设备。切换会结束当前控制，掉线时不会自动改用其他连接。
+
+- **支持的手机屏幕。** agent 可通过 `use_display` 操控 Android 真机与模拟器、USB 连接的 iPhone、iPhone 镜像以及已启动的 iOS 模拟器。USB 控制需要 iOS 27 或更高版本，使用 CoreDevice，无需安装 Xcode。较早版本的 iPhone 可在支持时使用“iPhone 镜像”。agent 通过截图和坐标操作 iOS，Android 还提供带编号的元素树。agent 可以直接按截图坐标点击。元素编号过期时，重新读取元素树后再按编号操作。CoreDevice 会话期间 USB 断开后，三分钟内重新接入同一台 iPhone 即可恢复。断开期间无法输入或截图。应用内置 ADB 和 scrcpy。Android 和 CoreDevice 串流最高可达 60 fps，Peek 与 Viewer 均支持直接触控与实体按键。
 
 - **手机连接设置。** 在菜单栏点开手机卡片，按 Viewer 提示操作。点“复制给 agent”可复制一段英文排查说明，包含应用构建版本、连接方式、可识别的系统版本和当前阶段，不含设备名称、序列号、网络地址或原始报错。需要原始报错时，点“查看详情”再点“复制详情”。其中可能包含网络地址，分享前请检查内容。
 

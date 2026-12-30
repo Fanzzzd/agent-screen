@@ -531,6 +531,27 @@ impl Shell {
             "update-menu-restart" => self.install_update(cx),
             "add-device" => self.open_device_card(cx),
             "add-device-close" => self.dismiss_device_card(cx),
+            "add-device-routes" | "add-device-mirror" | "add-device-switch"
+            | "add-device-remove" => {
+                let id = self.debug_phone.take().ok_or("phoneId required")?;
+                if !self.device_card_wanted {
+                    self.open_device_card(cx);
+                }
+                let (card, _) = self.device_card.as_ref().ok_or("no device card")?;
+                card.update(cx, |c, _, cx| c.preview(surface, id, cx))
+                    .map_err(|e| e.to_string())??;
+                self.sync_device_card_size(cx);
+            }
+            "add-device-network" => self.toggle_network(cx),
+            "add-device-add" => {
+                let id = self.debug_phone.take().ok_or("phoneId required")?;
+                let old = self.core.read(cx).catalog.active_for(&id).cloned();
+                self.change_phone(&id, old.as_deref(), cx);
+            }
+            "add-device-drop" => {
+                let id = self.debug_phone.take().ok_or("phoneId required")?;
+                self.remove_phone(&id, cx);
+            }
             // The crash card, with a sample crash, or its buttons as a click
             // presses them for the crash it shows. Report… puts the crash on
             // the Bug Report Card; nothing opens.
