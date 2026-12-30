@@ -190,7 +190,11 @@ fn status_note_for_state(state: &AdbDeviceState) -> Option<String> {
 }
 
 fn attach_or_start_daemon() -> Result<AdbDaemonLease, String> {
-    if let Ok(lease) = adb_daemon::acquire_or_attach() {
+    if let Some(lease) = adb_daemon::try_reuse_live()? {
+        return Ok(lease);
+    }
+    let lifecycle = adb_daemon::lock_daemon_lifecycle();
+    if let Ok(lease) = adb_daemon::acquire_or_attach_locked(&lifecycle) {
         return Ok(lease);
     }
     let start = run_adb(&["start-server"], DISCOVER_TIMEOUT)?;
@@ -204,7 +208,7 @@ fn attach_or_start_daemon() -> Result<AdbDaemonLease, String> {
             format!("adb start-server failed: {detail}")
         });
     }
-    adb_daemon::acquire_or_attach()
+    adb_daemon::acquire_or_attach_locked(&lifecycle)
 }
 
 fn list_adb_devices(lease: &AdbDaemonLease) -> Option<String> {

@@ -131,6 +131,13 @@ fn anchor_slot() -> &'static Mutex<Option<Arc<AnchorInner>>> {
     ANCHOR.get_or_init(|| Mutex::new(None))
 }
 
+/// Serializes ADB daemon restarts (`kill-server`/`start-server`) against
+/// fresh anchor attachment and publication so neither can clobber the other.
+pub(super) fn lock_daemon_lifecycle() -> parking_lot::MutexGuard<'static, ()> {
+    static LIFECYCLE: OnceLock<Mutex<()>> = OnceLock::new();
+    LIFECYCLE.get_or_init(|| Mutex::new(())).lock()
+}
+
 /// Retire any current daemon anchor so in-flight proxy requests fail closed
 /// immediately and the next discovery attaches to the new daemon.
 pub(super) fn retire_anchor() {
@@ -199,25 +206,50 @@ pub(crate) fn lease_for_epoch(expected_epoch: u64) -> Result<AdbDaemonLease, Str
     Ok(lease)
 }
 
-/// Reuse the live ADB daemon anchor or attach a fresh one to the configured
-/// ADB server address.
-pub(super) fn acquire_or_attach() -> Result<AdbDaemonLease, String> {
+/// Reuse the currently active live ADB daemon anchor without acquiring the
+/// daemon lifecycle lock, or return `None` if a fresh attach is needed.
+pub(super) fn try_reuse_live() -> Result<Option<AdbDaemonLease>, String> {
     let addrs = resolve_adb_server_addrs()?;
-    attach_to_addrs(&addrs)
+    Ok(try_reuse_live_for_addrs(&addrs))
 }
 
-fn attach_to_addrs(addrs: &[SocketAddr]) -> Result<AdbDaemonLease, String> {
+fn try_reuse_live_for_addrs(addrs: &[SocketAddr]) -> Option<AdbDaemonLease> {
     let existing = {
         let guard = anchor_slot().lock();
         guard.as_ref().map(|a| AdbDaemonLease::new(Arc::clone(a)))
     };
     if let Some(lease) = existing {
         if lease.is_valid() && addrs.contains(&lease.anchor.upstream_addr) {
-            return Ok(lease);
+            return Some(lease);
         }
         let stale = Arc::clone(&lease.anchor);
         drop(lease);
         retire_anchor_if_same(&stale);
+    }
+    None
+}
+
+/// Reuse the live ADB daemon anchor or attach a fresh one while the caller
+/// holds [`lock_daemon_lifecycle`].
+pub(super) fn acquire_or_attach_locked(
+    _lifecycle: &parking_lot::MutexGuard<'static, ()>,
+) -> Result<AdbDaemonLease, String> {
+    let addrs = resolve_adb_server_addrs()?;
+    attach_to_addrs_locked(&addrs)
+}
+
+#[cfg(test)]
+fn attach_to_addrs(addrs: &[SocketAddr]) -> Result<AdbDaemonLease, String> {
+    if let Some(lease) = try_reuse_live_for_addrs(addrs) {
+        return Ok(lease);
+    }
+    let _lifecycle = lock_daemon_lifecycle();
+    attach_to_addrs_locked(addrs)
+}
+
+fn attach_to_addrs_locked(addrs: &[SocketAddr]) -> Result<AdbDaemonLease, String> {
+    if let Some(lease) = try_reuse_live_for_addrs(addrs) {
+        return Ok(lease);
     }
 
     let (tracker, upstream_addr, daemon_pid) = connect_tracker(addrs)?;
