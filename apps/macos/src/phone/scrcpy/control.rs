@@ -349,9 +349,10 @@ pub(super) fn lookup(serial: &str) -> ControlLookup {
     let Some(c) = registry().lock().get(serial).and_then(Weak::upgrade) else {
         return ControlLookup::None;
     };
+    let alive = c.alive.load(Ordering::Acquire);
     if c.is_revoked() {
         ControlLookup::Revoked
-    } else if c.alive.load(Ordering::Acquire) {
+    } else if alive {
         ControlLookup::Live(c)
     } else {
         ControlLookup::None
