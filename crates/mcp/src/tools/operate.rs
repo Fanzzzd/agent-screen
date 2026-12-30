@@ -23,36 +23,38 @@ pub(super) async fn operate(
     control: &Control,
     cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
-    let mut done = run(p, session, control, cancel).await;
+    let mut display = None;
+    let mut done = run(p, &mut display, session, control, cancel).await;
     if let Err(error) = &mut done {
         if error.code == "ended" {
             control.operates_nowhere(&session.key);
             error.message += ". operate makes one itself when you give app";
         } else if error.queue.is_none()
             && !over(error)
-            && let Some(at) = control.operating(&session.key)
+            && let Some(display) = display
         {
-            end_later(
-                at.display,
-                &mut Output::Content(Vec::new()),
-                control,
-                cancel,
-            )
-            .await;
+            end_later(display, &mut Output::Content(Vec::new()), control, cancel).await;
         }
     }
     done
 }
 
+/// `on` is the display the call works on, as soon as there is one.
 async fn run(
     p: OperateParams,
+    on: &mut Option<i64>,
     session: &Session,
     control: &Control,
     cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let steps = p.steps.unwrap_or_default();
     let mut at = match (p.app, p.window, control.operating(&session.key)) {
-        (Some(app), ..) => open(app, p.open, p.user_instruction, session, control, cancel).await?,
+        (Some(app), ..) => {
+            let (display, _) = windows::own_display(session, control, cancel).await?;
+            *on = Some(display);
+            let what = (app, p.open);
+            open_on(display, what, p.user_instruction, session, control, cancel).await?
+        }
         (None, Some(window), Some(at)) => Operating { window, ..at },
         (None, None, Some(at)) => at,
         (None, _, None) => {
@@ -61,6 +63,7 @@ async fn run(
             ));
         }
     };
+    *on = Some(at.display);
     control.operates(&session.key, at);
     let run = Run {
         display: at.display,
@@ -179,35 +182,6 @@ fn opened_menu(reply: &Object) -> bool {
 
 /// Puts `app` on this session's display: the user's open window when they
 /// asked for work in it, else a window of its own.
-async fn open(
-    app: String,
-    open: Option<String>,
-    user_instruction: Option<String>,
-    session: &Session,
-    control: &Control,
-    cancel: &CancellationToken,
-) -> Result<Operating, ControlError> {
-    let (display, _) = windows::own_display(session, control, cancel).await?;
-    let opened = open_on(
-        display,
-        (app, open),
-        user_instruction,
-        session,
-        control,
-        cancel,
-    )
-    .await;
-    // `operate` does it for a session that has worked somewhere before.
-    if control.operating(&session.key).is_none()
-        && opened
-            .as_ref()
-            .is_err_and(|error| error.queue.is_none() && !over(error))
-    {
-        end_later(display, &mut Output::Content(Vec::new()), control, cancel).await;
-    }
-    opened
-}
-
 async fn open_on(
     display: i64,
     (app, open): (String, Option<String>),

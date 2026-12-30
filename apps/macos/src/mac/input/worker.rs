@@ -66,8 +66,12 @@ pub(super) struct Worker {
     /// agent's: a Takeover since the first try, too.
     pub(super) retry: Option<(Instant, AgentStop)>,
     /// The display's windows when keys last went out, to tell one a
-    /// shortcut opened since.
-    pub(super) known: Vec<u32>,
+    /// shortcut opened since. None before the first keys to a window that
+    /// was picked by itself: then no other counts as opened since.
+    pub(super) known: Option<Vec<u32>>,
+    /// The window a call named for its keys, until `keys_done`: once it
+    /// closes, they go to no other.
+    pub(super) named: Option<WindowTarget>,
     /// The app told that it is active.
     pub(super) active: Option<Active>,
     /// Apps that get no activation.
@@ -124,7 +128,8 @@ impl Worker {
             woken: None,
             restore: Vec::new(),
             retry: None,
-            known: Vec::new(),
+            known: None,
+            named: None,
             active: None,
             never_active: BTreeSet::new(),
             pressed_panels: Vec::new(),

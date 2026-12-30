@@ -4,10 +4,11 @@ use super::focus::{
     run_background_wake_with, title_bar_point,
 };
 use super::hand_back::TakenBy;
+#[cfg(test)]
+pub(super) use super::routing::choose_for_keys;
+pub(super) use super::routing::focused_hit;
 pub(super) use super::routing::keys_on_display;
 use super::routing::{Hit, hits};
-#[cfg(test)]
-pub(super) use super::routing::{choose_for_keys, focused_hit};
 use super::stamping::{character_events, deliver, deliver_guarded, key_event, post_now};
 use super::worker::Worker;
 use super::{
@@ -18,7 +19,7 @@ use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::key_window::{
-    AppWindow, Focus, KeyTarget, KeyWindow, PostGate, remote_stream_front_safe,
+    AppWindow, Focus, KeyTarget, KeyWindow, Loss, Lost, PostGate, remote_stream_front_safe,
 };
 use agent_screen_model::shared_app;
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventType};
@@ -660,11 +661,10 @@ impl Worker {
         self.pressed_panels
             .retain(|&id| list.iter().any(|h| h.target.window_id == id));
         let picked = self.choose(&list, within)?;
-        self.known = list
+        let on = list
             .iter()
-            .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()))
-            .map(|h| h.host.window_id)
-            .collect();
+            .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()));
+        self.known = Some(on.map(|h| h.host.window_id).collect());
         Some(picked)
     }
 
@@ -673,7 +673,19 @@ impl Worker {
     }
 
     pub(super) fn choose(&mut self, list: &[Hit], within: Rect) -> Option<Hit> {
-        match keys_on_display(list, within, &self.focused, &self.known) {
+        let picked = match &self.focused {
+            Focus::Window(window)
+                if self.named == Some(window.target)
+                    && focused_hit(list, Some(window.target)).is_none() =>
+            {
+                Err(Lost {
+                    window: window.clone(),
+                    reason: Loss::Closed,
+                })
+            }
+            focused => keys_on_display(list, within, focused, self.known.as_deref()),
+        };
+        match picked {
             Ok(picked) => picked,
             Err(lost) => {
                 self.focused = Focus::Lost(lost.clone());

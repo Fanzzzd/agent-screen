@@ -263,3 +263,34 @@ async fn keys_go_to_the_window_the_call_names() {
     let (_, key) = calls.iter().find(|(method, _)| method == "key").unwrap();
     assert_eq!(key["windowId"], 9);
 }
+
+#[tokio::test]
+async fn an_app_that_fails_to_open_ends_the_display_made_for_it() {
+    let (control, calls) = scripted(
+        opening()
+            .into_iter()
+            .chain([
+                (
+                    "createDisplay",
+                    Ok(json!({ "displayId": 4, "width": 1280, "height": 800, "scale": 1.0 })),
+                ),
+                ("launchApp", Err("no app named Nots")),
+                ("finishDisplay", Ok(json!({}))),
+            ])
+            .collect(),
+    );
+    let forms = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &forms, &control).await.unwrap();
+    assert!(
+        call("operate", &args(json!({ "app": "Nots" })), &control)
+            .await
+            .is_err()
+    );
+    let calls = calls.lock();
+    let ended: Vec<&Value> = calls
+        .iter()
+        .filter(|(method, _)| method == "finishDisplay")
+        .map(|(_, params)| &params["displayId"])
+        .collect();
+    assert_eq!(ended, [3, 4]);
+}

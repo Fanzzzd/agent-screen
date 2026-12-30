@@ -47,7 +47,7 @@ pub(super) struct Probe {
     previous: Option<Look>,
     /// The lookup waiting to run: the window keys went to, the display,
     /// and its number.
-    pub(super) waiting: Option<(KeyFocus, Vec<u32>, Rect, u64)>,
+    pub(super) waiting: Option<(KeyFocus, Option<Vec<u32>>, Rect, u64)>,
 }
 
 impl Probe {
@@ -245,7 +245,7 @@ pub(super) fn inspect_loop(
         let Some((focused, known, within, ticket)) = waiting else {
             continue;
         };
-        let target = keys_on_display(&hits(), within, &focused, &known)
+        let target = keys_on_display(&hits(), within, &focused, known.as_deref())
             .ok()
             .flatten()
             .map(|h| h.target);

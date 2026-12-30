@@ -169,11 +169,11 @@ impl Worker {
         }
         // Keys go to the window clicked, not to one that opened earlier.
         if let Some(within) = within_display {
-            self.known = windows
+            let on = windows
                 .iter()
-                .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()))
-                .map(|h| h.host.window_id)
-                .collect();
+                .filter(|h| h.layer == 0 && within.contains(h.bounds.mid()));
+            self.known = Some(on.map(|h| h.host.window_id).collect());
+            self.named = None;
         }
         self.woken = Some((target.window_id, activations()));
         Some(target)
@@ -339,6 +339,25 @@ impl Worker {
         flags: CGEventFlags,
         allowed: impl Fn() -> bool,
     ) -> bool {
+        let sent = self.move_drag(to, button, flags, &allowed);
+        // The next move of a gesture whose end isn't known is another call,
+        // which may never come.
+        if let Some(g) = &mut self.posted
+            && g.drop.is_none()
+            && let Some(keys) = &mut g.keys
+        {
+            keys.let_keys_go();
+        }
+        sent
+    }
+
+    fn move_drag(
+        &mut self,
+        to: (f64, f64),
+        button: Button,
+        flags: CGEventFlags,
+        allowed: &dyn Fn() -> bool,
+    ) -> bool {
         let Some(from) = self.posted.as_ref().map(|g| g.at) else {
             return false;
         };
@@ -348,7 +367,7 @@ impl Worker {
         }
         let first = !g.moved;
         let (target, group) = (g.target, g.group);
-        if !crate::mac::app_turn::take_while(target.pid, What::Pointer, &allowed) {
+        if !crate::mac::app_turn::take_while(target.pid, What::Pointer, allowed) {
             return false;
         }
         let mut sent = false;
@@ -376,36 +395,31 @@ impl Worker {
             for k in 1..eased_steps {
                 let t = f64::from(k) / length;
                 let step = (from.0 + dx * t, from.1 + dy * t);
-                if !self.post_drag(step, (target, group), button, flags, &allowed) {
+                if !self.post_drag(step, (target, group), button, flags, allowed) {
                     return sent;
                 }
                 sent = true;
                 let pause = Duration::from_millis(16);
-                if self.pause_in_drag(pause, to, (button, flags), &allowed) {
+                if self.pause_in_drag(pause, to, (button, flags), allowed) {
                     return true;
                 }
             }
             // The resize takes a moment to start: a move sent sooner is lost.
             let pause = Duration::from_millis(100);
-            if self.pause_in_drag(pause, to, (button, flags), &allowed) {
+            if self.pause_in_drag(pause, to, (button, flags), allowed) {
                 return true;
             }
         } else if !self.keep_keys() {
             return false;
         }
-        sent |= self.post_drag(to, (target, group), button, flags, &allowed);
-        // The next move of a gesture whose end isn't known is another call.
+        sent |= self.post_drag(to, (target, group), button, flags, allowed);
+        // A session this move opens has the user's keyboard until it ends.
         if self
             .posted
             .as_ref()
             .is_some_and(|g| g.drop.is_none() && g.keys.is_some())
         {
-            let pause = Duration::from_millis(60);
-            if !self.pause_in_drag(pause, to, (button, flags), &allowed)
-                && let Some(keys) = self.posted.as_mut().and_then(|g| g.keys.as_mut())
-            {
-                keys.let_keys_go();
-            }
+            self.pause_in_drag(Duration::from_millis(60), to, (button, flags), allowed);
         }
         sent
     }

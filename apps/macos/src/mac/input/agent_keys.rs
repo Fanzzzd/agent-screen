@@ -5,6 +5,7 @@ use super::forwarder::Forwarder;
 use super::hand_back::TakenBy;
 use super::held_chord::HeldChord;
 use super::readback::{ReadbackOutcome, wait_readback_with};
+use super::routing::{focused_hit, hits};
 use super::stamping::{character_events, deliver_guarded, key_event, post_now};
 use super::worker::Worker;
 use super::{
@@ -15,7 +16,6 @@ use crate::keychord::KeyChord;
 use crate::mac::app_turn;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
-use agent_screen_model::key_window::Focus;
 use agent_screen_model::key_window::PostGate;
 use objc2_core_graphics::CGEvent;
 use std::thread;
@@ -257,11 +257,16 @@ impl Forwarder {
     pub(crate) async fn aim_at_window(&self, target: WindowTarget) {
         let stopped = self.stopped.clone();
         self.run(move |w| {
-            let there = matches!(&w.focused, Focus::Window(w)
-                if [w.target.window_id, w.host.window_id].contains(&target.window_id));
-            if !there && !stopped.is_set() {
+            if stopped.is_set() {
+                return;
+            }
+            let there = focused_hit(&hits(), w.focused.target())
+                .is_some_and(|h| [h.target, h.host].contains(&target));
+            if !there {
                 w.select_target(target, target);
             }
+            w.known = None;
+            w.named = w.focused.target();
         })
         .await;
     }
@@ -369,7 +374,11 @@ impl Forwarder {
     /// shared app, if the agent's keys took it.
     pub(crate) async fn keys_done(&self) {
         let taken_over = self.taken_over().until_takeover();
-        self.run(move |w| w.restore_focus(&taken_over)).await;
+        self.run(move |w| {
+            w.named = None;
+            w.restore_focus(&taken_over);
+        })
+        .await;
     }
 
     /// Mark the keyboard target lost (`Lost(Left)`) if it is `target`, as when
