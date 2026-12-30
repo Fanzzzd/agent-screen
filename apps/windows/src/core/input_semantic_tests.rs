@@ -1,5 +1,5 @@
 use super::WindowsCore;
-use super::semantic_mock::SemanticMockBackend;
+use super::semantic_mock::{SAMPLE_PID, SemanticMockBackend};
 use super::tests::{create_default_display, to_params};
 use agent_screen_mcp::protocol::{
     DisplayOnlyRequest, DragRequest, ElementActionRequest, KeyRequest, MouseButtonRequest,
@@ -324,11 +324,10 @@ fn protected_app_blocks_semantic_uia_even_with_real_input_and_rejects_split_send
         }),
     )
     .unwrap();
-    backend
-        .state
-        .lock()
-        .process_names
-        .insert(4200, r"C:\Program Files\1Password\1Password.exe".into());
+    backend.state.lock().process_names.insert(
+        SAMPLE_PID,
+        r"C:\Program Files\1Password\1Password.exe".into(),
+    );
 
     // 1. Semantic UIA `press` with `real_input: true` MUST still be forbidden (no UIA bypass).
     let mut press_real = element_action_req(display_id, 1, "press");
@@ -352,7 +351,7 @@ fn protected_app_blocks_semantic_uia_even_with_real_input_and_rejects_split_send
         .state
         .lock()
         .process_names
-        .insert(4200, r"C:\Program Files\Sample\sample.exe".into());
+        .insert(SAMPLE_PID, r"C:\Program Files\Sample\sample.exe".into());
     let split_err = core
         .dispatch(
             6,

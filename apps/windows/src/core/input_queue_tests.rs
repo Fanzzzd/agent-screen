@@ -1,5 +1,5 @@
 use super::WindowsCore;
-use super::semantic_mock::SemanticMockBackend;
+use super::semantic_mock::{SAMPLE_PID, SemanticMockBackend};
 use super::tests::{create_default_display, to_params};
 use crate::win::ccd::ScreenRect;
 use crate::win::windows::WindowInfo;
@@ -177,11 +177,10 @@ fn protected_apps_uipi_elevation_and_hold_key_policies() {
     );
 
     // 1. Protected App blocks background input AND requires user approval even in YOLO.
-    backend
-        .state
-        .lock()
-        .process_names
-        .insert(4200, r"C:\Program Files\1Password\1Password.exe".into());
+    backend.state.lock().process_names.insert(
+        SAMPLE_PID,
+        r"C:\Program Files\1Password\1Password.exe".into(),
+    );
     let bg_click = ClickRequest {
         real_input: false,
         ..real_click(display_id, vec![])
@@ -210,7 +209,7 @@ fn protected_apps_uipi_elevation_and_hold_key_policies() {
             ..Hands::default()
         },
     );
-    backend.state.lock().elevated_pids.insert(4200);
+    backend.state.lock().elevated_pids.insert(SAMPLE_PID);
     let uipi_err = core
         .dispatch(5, "click", &to_params(&real_click(display_id, vec![])))
         .unwrap_err();
@@ -218,12 +217,12 @@ fn protected_apps_uipi_elevation_and_hold_key_policies() {
     assert!(uipi_err.message.contains("request_help"));
 
     // 3. holdKey and modified scroll pass duration/modifiers through guarded SendInput.
-    backend.state.lock().elevated_pids.remove(&4200);
+    backend.state.lock().elevated_pids.remove(&SAMPLE_PID);
     backend
         .state
         .lock()
         .process_names
-        .insert(4200, r"C:\Program Files\Sample\sample.exe".into());
+        .insert(SAMPLE_PID, r"C:\Program Files\Sample\sample.exe".into());
 
     let hold_ok = core
         .dispatch(
@@ -362,7 +361,7 @@ fn protected_approval_binds_to_operation_and_unknown_image_fails_closed() {
         .unwrap();
 
     // 1. Unknown process image name fails closed as Protected.
-    backend.state.lock().process_names.remove(&4200);
+    backend.state.lock().process_names.remove(&SAMPLE_PID);
     let bg_unknown = core
         .dispatch(
             12,
@@ -693,7 +692,7 @@ fn unrelated_peer_disconnect_does_not_cancel_active_loan_but_owner_disconnect_do
 
     // Enqueue and approve a foreground loan owned by connection 30 on disp_a.
     let err = core
-        .admit_test_foreground_permit(30, disp_a, 4200, "hold_key:a")
+        .admit_test_foreground_permit(30, disp_a, SAMPLE_PID, "hold_key:a")
         .expect_err("first request in Ask mode queues");
     assert_eq!(err.code, "input_pending");
     let snap = core.ui_snapshot().queue;
@@ -701,7 +700,7 @@ fn unrelated_peer_disconnect_does_not_cancel_active_loan_but_owner_disconnect_do
     assert!(core.allow_input_queue_reviewed(snap.approval, &ids));
 
     let permit = core
-        .admit_test_foreground_permit(30, disp_a, 4200, "hold_key:a")
+        .admit_test_foreground_permit(30, disp_a, SAMPLE_PID, "hold_key:a")
         .expect("approved foreground loan must admit");
     assert!(!permit.is_cancelled());
 
