@@ -203,12 +203,19 @@ impl Catalog {
         });
         crate::phone::android::poll_adb_daemon_liveness();
         let current_adb_epoch = crate::phone::hub::adb_daemon_epoch();
+        let current_hardware: BTreeMap<PhoneId, String> = scan
+            .hardware
+            .into_iter()
+            .filter(|(id, _)| {
+                !id.starts_with("android:")
+                    || scan
+                        .transports
+                        .get(id)
+                        .is_some_and(|(_, epoch)| *epoch == current_adb_epoch)
+            })
+            .collect();
         for p in self.found.values_mut() {
-            let has_current_transport = scan
-                .transports
-                .get(&p.id)
-                .is_some_and(|(_, epoch)| *epoch == current_adb_epoch);
-            if is_android(p) && (!scan.hardware.contains_key(&p.id) || !has_current_transport) {
+            if is_android(p) && !current_hardware.contains_key(&p.id) {
                 p.available = false;
                 p.status_note.get_or_insert_with(|| {
                     "Cannot confirm Android identity. Enable USB debugging and reconnect."
@@ -222,13 +229,13 @@ impl Catalog {
                 }
             }
         }
-        self.identified = scan.hardware.keys().cloned().collect();
+        self.identified = current_hardware.keys().cloned().collect();
         self.transports = scan
             .transports
             .into_iter()
             .filter(|(id, (_, epoch))| self.identified.contains(id) && *epoch == current_adb_epoch)
             .collect();
-        for (id, serial) in scan.hardware {
+        for (id, serial) in current_hardware {
             self.hardware.insert(id, format!("hardware:{serial}"));
         }
         if let Some((mir, _)) = &self.mirror
@@ -691,10 +698,12 @@ mod tests {
         catalog.update(no_transport);
         assert!(!catalog.select(&android_id("usb-missing-tid")));
 
-        // Invalidating Android routes makes stale-epoch transports unselectable
-        // and causes stale discoveries to be rejected.
+        // Invalidating Android routes makes stale-epoch transports unselectable,
+        // rejects stale discoveries, and does not import stale hardware to
+        // falsely revoke an already-added phone.
         let stale_scan_before = scan(&[("usb-stale", "fourth")]);
         let stale_scan_after = scan(&[("usb-stale", "fourth")]);
+        let stale_mismatch_for_added = scan(&[(addr, "stale-mismatch")]);
         catalog.update(stale_scan_before);
         let stale_id = android_id("usb-stale");
         assert!(catalog.can_select(&catalog.found[&stale_id]));
@@ -702,6 +711,9 @@ mod tests {
         assert!(!catalog.can_select(&catalog.found[&stale_id]));
         assert!(!catalog.select(&stale_id));
         assert_eq!(catalog.transport(&stale_id), None);
+        assert!(catalog.update(stale_mismatch_for_added).is_empty());
+        assert!(catalog.selected(&id));
+        assert!(!catalog.found[&id].available);
         catalog.update(stale_scan_after);
         assert!(!catalog.found[&stale_id].available);
         assert!(!catalog.select(&stale_id));

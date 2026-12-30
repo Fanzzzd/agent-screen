@@ -62,6 +62,7 @@ fn main() -> ExitCode {
         let result = start_test_app(&[
             ("ADB", &adb.to_string_lossy()),
             ("FAKE_ADB_DIR", &dir.to_string_lossy()),
+            ("ADB_SERVER_SOCKET", &adb_socket),
             ("ANDROID_ADB_SERVER_PORT", &adb_port),
             ("ANDROID_ADB_SERVER_SOCKET", &adb_socket),
         ])

@@ -9,6 +9,7 @@ mod actions;
 mod adb_daemon;
 mod adb_exec;
 mod adb_path;
+mod adb_peer;
 mod capture;
 mod devices;
 mod driver;
