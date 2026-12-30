@@ -41,7 +41,9 @@
 //!   held the same way.
 //! - B2: a background click on the menu's second item chooses it. The hold
 //!   ends with that input: your pointer and front app come back.
-//! - A real right click holds a context menu for a real left click.
+//! - A real right click holds a context menu for a real left click. Once
+//!   the menu closes by itself, a click on its item is refused, and one
+//!   screenshot later the same right click opens it again.
 //! - B3: the card opens again with `real_input`; once it closes (SIGUSR1)
 //!   the hold ends by itself.
 //! - B4: a `real_input` click on the search box opens its results pop-up,
@@ -667,6 +669,7 @@ fn real_steps(
     );
 
     context_menu::choose(stage, client, id, popups, avatar, back)?;
+    context_menu::reopen(stage, client, id, popups, avatar, back)?;
     // B3. The card opens again, and the hold ends once it closes.
     stage.call("debugActivity", json!({ "idleMs": 9000 }))?;
     sleep_ms(1200);

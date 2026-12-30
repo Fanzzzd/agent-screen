@@ -6,6 +6,7 @@ use super::{
 use crate::prelude::*;
 use crate::request::Requests;
 use alloc::collections::BTreeMap;
+use alloc::sync::Arc;
 
 pub struct Display<H> {
     pub id: DisplayId,
@@ -32,7 +33,7 @@ pub struct Display<H> {
     /// How many calls of its session named it.
     pub(super) calls: u64,
     /// Held by each of them that still runs.
-    pub running: alloc::sync::Arc<()>,
+    pub running: Arc<()>,
     /// Set once the owning Agent Session stopped using the display.
     pub ended: Option<EndReason>,
     /// Windows Agent Screen put on this display, by id.
@@ -64,7 +65,9 @@ pub struct Display<H> {
     pub(super) keyboard_borrows: u32,
     pub pointer: Option<AgentPointer>,
     /// The last input's pop-up, even if it closed before the screenshot.
-    pub reported_popup: Option<crate::open_menu::ReportedPopup>,
+    /// Each report is its own `Arc`, so a screenshot can tell the report it
+    /// began with from a later one for the same window.
+    pub reported_popup: Option<Arc<crate::open_menu::ReportedPopup>>,
     pub(crate) handover_serial: u64,
     /// Monotonic per-window record version on this display, bumped whenever a
     /// record is claimed, moved, handed over, transferred, or forgotten (#413).

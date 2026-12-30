@@ -10,6 +10,7 @@ use crate::model::{DisplayId, Displays, Rect};
 use agent_screen_mcp::protocol::ControlMethod;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
+use std::sync::Arc;
 use std::time::Duration;
 
 thread_local! {
@@ -171,7 +172,7 @@ async fn until_faded(core: &Entity<Core>, id: DisplayId, closed: Vec<u32>, cx: &
     if closed.is_empty() {
         return;
     }
-    let closed = std::sync::Arc::new(closed);
+    let closed = Arc::new(closed);
     // One deadline for all of it, slow WindowServer queries too.
     let deadline = cx
         .background_executor()
@@ -268,7 +269,7 @@ pub(in crate::control::agent) async fn popup_at(
 ) -> Result<Option<Aimed>, ControlError> {
     let mut aim = shown_aim(id, at);
     if let Some(pixel) = real_pixel
-        && let Some(popup) = core.read_with(cx, |c, _| c.displays.get(id)?.reported_popup)
+        && let Some(popup) = popup_report(core, id, cx)
     {
         aim = popup
             .real_click_aim(pixel, aim)
@@ -312,7 +313,7 @@ fn check_aim(
 }
 
 /// Forget the screenshot after a shown pop-up closes. A reported frame still guards
-/// real clicks until the next successful input.
+/// real clicks until the next successful input or `retire_popup_report`.
 pub(in crate::control::agent) fn forget_shown(id: DisplayId) {
     SHOWN.with(|m| m.borrow_mut().remove(&id));
 }
@@ -374,7 +375,37 @@ pub(in crate::control::agent) fn record_input_popup<H>(
         && let Some(display) = displays.get_mut(id)
     {
         SHOWN.with(|m| m.borrow_mut().remove(&id));
-        display.reported_popup = reply.get("popup").and_then(reported_popup);
+        display.reported_popup = reply.get("popup").and_then(reported_popup).map(Arc::new);
+    }
+}
+
+/// The pop-up the last input on display `id` reported, if any.
+pub(in crate::control::agent) fn popup_report(
+    core: &Entity<Core>,
+    id: DisplayId,
+    cx: &mut AsyncApp,
+) -> Option<Arc<ReportedPopup>> {
+    core.read_with(cx, |c, _| c.displays.get(id)?.reported_popup.clone())
+}
+
+/// Drop the report a full screenshot the agent asked for has replaced.
+/// `before` is the report read before the capture and `shown` the windows
+/// read with it. A report made during the capture is newer than the picture
+/// and stays, as does one whose pop-up the picture still shows.
+pub(in crate::control::agent) fn retire_popup_report<H>(
+    displays: &mut Displays<H>,
+    id: DisplayId,
+    before: &Arc<ReportedPopup>,
+    shown: &[Listed],
+) {
+    if let Some(display) = displays.get_mut(id)
+        && display
+            .reported_popup
+            .as_ref()
+            .is_some_and(|report| Arc::ptr_eq(report, before))
+        && !agent_screen_model::popup_hold::visible(shown, before.window)
+    {
+        display.reported_popup = None;
     }
 }
 
@@ -474,7 +505,7 @@ fn older_menu_check_cannot_clear_a_newer_reported_popup() {
     // The key's menu is still fading when the click finishes its check.
     finish_menu_check(id, ControlMethod::Click, &[], false, &mut click, vec![]);
     finish_menu_check(id, ControlMethod::Key, &[1], false, &mut key, vec![]);
-    let popup = displays.get(id).unwrap().reported_popup;
+    let popup = displays.get(id).unwrap().reported_popup.as_ref();
     assert_eq!(popup.map(|p| p.window), Some(2));
 }
 
@@ -487,11 +518,11 @@ fn an_old_input_cannot_clear_the_reclaimed_displays_popup() {
     displays.remove(id).unwrap();
     displays.add(id, String::new(), (800.0, 600.0), None, ());
     let display = displays.get_mut(id).unwrap();
-    let popup = ReportedPopup {
+    let popup = Arc::new(ReportedPopup {
         window: 3,
         frame: Rect::new(100.0, 100.0, 200.0, 100.0),
-    };
-    display.reported_popup = Some(popup);
+    });
+    display.reported_popup = Some(popup.clone());
     record_input_popup(&mut displays, id, old, &super::super::Params::new());
     assert_eq!(displays.get(id).unwrap().reported_popup, Some(popup));
 }
@@ -524,4 +555,116 @@ fn refusing_a_reported_panel_keeps_the_screenshot_guard_for_another_panel() {
     };
     assert!(click((150.0, 150.0), "right", &[other, main]).is_err());
     assert!(click((450.0, 150.0), "left", &[main]).is_err());
+}
+
+/// A settings window over its app's larger window, so it has a pop-up's
+/// shape itself, and the menu its pop-up button opens over the button.
+#[cfg(test)]
+mod reopen {
+    use super::*;
+    use agent_screen_model::open_menu::{ConflictingPopups, MENU_LAYER};
+
+    const BUTTON: (f64, f64) = (824.0, 369.0);
+    const MAIN: Listed = Listed {
+        window: 1,
+        pid: 7,
+        layer: 0,
+        alpha: 1.0,
+        bounds: Rect::new(0.0, 0.0, 1100.0, 760.0),
+    };
+    const SETTINGS: Listed = Listed {
+        window: 2,
+        bounds: Rect::new(300.0, 200.0, 640.0, 438.0),
+        ..MAIN
+    };
+    const MENU: Listed = Listed {
+        window: 3,
+        layer: MENU_LAYER,
+        bounds: Rect::new(798.0, 348.0, 157.0, 82.0),
+        ..MAIN
+    };
+
+    fn open_menu(displays: &mut Displays<()>, id: DisplayId) {
+        let generation = displays.live_generation(id).unwrap();
+        let click = json!({"popup": {
+            "windowId": MENU.window,
+            "frame": {"x": 798, "y": 348, "width": 157, "height": 82}
+        }});
+        record_input_popup(displays, id, generation, click.as_object().unwrap());
+    }
+
+    fn display_with_menu(id: DisplayId) -> Displays<()> {
+        let mut displays = Displays::default();
+        displays.add(id, String::new(), (1152.0, 800.0), None, ());
+        open_menu(&mut displays, id);
+        displays
+    }
+
+    fn report(displays: &Displays<()>, id: DisplayId) -> Option<Arc<ReportedPopup>> {
+        displays.get(id).unwrap().reported_popup.clone()
+    }
+
+    /// What `popup_at` decides for a real click on the button.
+    fn click(
+        displays: &Displays<()>,
+        id: DisplayId,
+        shown: &[Listed],
+        now: &[Listed],
+    ) -> Result<bool, ConflictingPopups> {
+        let mut aim = agent_screen_model::open_menu::aimed_popup(shown, BUTTON);
+        if let Some(popup) = report(displays, id) {
+            aim = popup.real_click_aim(BUTTON, aim)?;
+        }
+        Ok(aim.is_none_or(|aim| agent_screen_model::open_menu::aim_holds(&aim, BUTTON, now)))
+    }
+
+    #[test]
+    fn a_fresh_screenshot_without_the_menu_lets_its_button_open_it_again() {
+        let id = 45;
+        for windows in [&[SETTINGS, MAIN][..], &[SETTINGS][..]] {
+            let mut displays = display_with_menu(id);
+            // The menu closed and the agent has no newer picture.
+            assert_ne!(click(&displays, id, windows, windows), Ok(true));
+            let before = report(&displays, id).unwrap();
+            retire_popup_report(&mut displays, id, &before, windows);
+            assert_eq!(click(&displays, id, windows, windows), Ok(true));
+        }
+    }
+
+    #[test]
+    fn a_menu_the_screenshot_still_shows_keeps_its_guard() {
+        let id = 46;
+        let mut displays = display_with_menu(id);
+        let before = report(&displays, id).unwrap();
+        let fading = Listed { alpha: 0.4, ..MENU };
+        for menu in [MENU, fading] {
+            retire_popup_report(&mut displays, id, &before, &[menu, SETTINGS, MAIN]);
+            assert!(report(&displays, id).is_some());
+        }
+        let shown = [MENU, SETTINGS, MAIN];
+        let replaced = Listed { window: 4, ..MENU };
+        assert_eq!(click(&displays, id, &shown, &shown), Ok(true));
+        assert_eq!(click(&displays, id, &shown, &[SETTINGS, MAIN]), Ok(false));
+        assert_eq!(
+            click(&displays, id, &shown, &[replaced, SETTINGS, MAIN]),
+            Ok(false)
+        );
+    }
+
+    #[test]
+    fn a_late_screenshot_keeps_the_report_of_a_newer_click() {
+        let id = 47;
+        let mut displays = display_with_menu(id);
+        let before = report(&displays, id).unwrap();
+        // The app shows the same window at the same place again.
+        open_menu(&mut displays, id);
+        retire_popup_report(&mut displays, id, &before, &[SETTINGS, MAIN]);
+        assert!(report(&displays, id).is_some());
+        // A display made again under the same id.
+        displays.remove(id).unwrap();
+        displays.add(id, String::new(), (1152.0, 800.0), None, ());
+        open_menu(&mut displays, id);
+        retire_popup_report(&mut displays, id, &before, &[SETTINGS, MAIN]);
+        assert!(report(&displays, id).is_some());
+    }
 }
