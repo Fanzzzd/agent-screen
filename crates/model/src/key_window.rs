@@ -107,8 +107,8 @@ pub enum KeyWindow {
     Target,
     /// Another window on the target's display has it, or Accessibility
     /// doesn't say while every window of the app is on an Agent Display:
-    /// the keys stay off the user's screens.
-    AgentDisplay,
+    /// the keys stay off the user's screens. The window, when known.
+    AgentDisplay(Option<u32>),
     /// A window on another Agent Display has it, another session's: the
     /// keys would reach that session's window. Not safe.
     OtherSession(u32),
@@ -299,7 +299,7 @@ pub fn remote_key_window(
                 if view.on_other_display {
                     KeyWindow::OtherSession(view.host_id)
                 } else if view.on_agent_display {
-                    KeyWindow::AgentDisplay
+                    KeyWindow::AgentDisplay(Some(rid))
                 } else {
                     KeyWindow::Elsewhere(Some(view.host_id))
                 }
@@ -307,7 +307,7 @@ pub fn remote_key_window(
                 if host_w.on_other_display {
                     KeyWindow::OtherSession(rid)
                 } else if host_w.on_agent_display {
-                    KeyWindow::AgentDisplay
+                    KeyWindow::AgentDisplay(Some(rid))
                 } else {
                     KeyWindow::Elsewhere(Some(rid))
                 }
@@ -321,7 +321,7 @@ pub fn remote_key_window(
             } else if let Some(other) = remote_views.iter().find(|r| r.on_other_display) {
                 KeyWindow::OtherSession(other.host_id)
             } else {
-                KeyWindow::AgentDisplay
+                KeyWindow::AgentDisplay(None)
             }
         }
     }
@@ -399,10 +399,10 @@ pub fn key_window(target: u32, focused: Option<u32>, windows: &[AppWindow]) -> K
             KeyWindow::OtherSession(id)
         }
         Some(id) if windows.iter().any(|w| w.id == id && w.on_agent_display) => {
-            KeyWindow::AgentDisplay
+            KeyWindow::AgentDisplay(Some(id))
         }
         Some(id) => KeyWindow::Elsewhere(Some(id)),
-        None if windows.iter().all(|w| w.on_agent_display) => KeyWindow::AgentDisplay,
+        None if windows.iter().all(|w| w.on_agent_display) => KeyWindow::AgentDisplay(None),
         None => KeyWindow::Elsewhere(None),
     }
 }

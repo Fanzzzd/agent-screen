@@ -71,6 +71,7 @@ async fn run(
         cancel,
     };
     let mut told = Vec::new();
+    let mut stopped = None;
     let mut menu = None;
     let total = steps.len();
     let mut done = 0;
@@ -85,25 +86,22 @@ async fn run(
                 return Err(ran_before(error, i));
             }
             Err(error) => {
-                told.push(format!(
-                    "{}Step {n} ({name}) failed: {}",
-                    ran(i),
-                    error.message
-                ));
+                let failed = format!("Step {n} ({name}) failed: {}", error.message);
+                stopped = Some(ran(i) + &failed);
                 break;
             }
         };
         if let Some(note) = reply.get("note").and_then(Value::as_str) {
             told.push(format!("Step {n} ({name}): {note}"));
         }
+        done = n;
         if opened_menu(&reply) {
             menu = Some(reply);
             if n < total {
-                told.push(format!("{}Stopped there: a menu opened.", ran(n)));
+                stopped = Some(ran(n) + "Stopped there: a menu opened.");
             }
             break;
         }
-        done = n;
         if !edits || n == total {
             run.settle().await.map_err(|error| ran_before(error, n))?;
         }
@@ -111,27 +109,24 @@ async fn run(
             let front = run.front().await.map_err(|error| ran_before(error, n))?;
             if front != at.front {
                 let why = front.map_or("the window closed", |_| "another window came up");
-                told.push(format!("{}Stopped there: {why}.", ran(n)));
+                stopped = Some(format!("{}Stopped there: {why}.", ran(n)));
                 break;
             }
         }
     }
     let seen = run.look(at, menu, session).await;
+    if !matches!(seen, Ok((_, Some(_)))) && done > 0 {
+        stopped.get_or_insert_with(|| ran(done).trim_end().to_string());
+    }
+    told.extend(stopped);
     let (mut output, now) = seen.map_err(|mut error| {
-        if told.is_empty() {
-            return ran_before(error, done);
-        }
-        told.push(error.message);
+        told.push(std::mem::take(&mut error.message));
         error.message = told.join("\n");
         error
     })?;
-    if let Some(now) = now {
-        control.operates(&session.key, now);
-    } else {
-        control.operates_nowhere(&session.key);
-        if told.is_empty() && done > 0 {
-            told.push(ran(done).trim_end().to_string());
-        }
+    match now {
+        Some(now) => control.operates(&session.key, now),
+        None => control.operates_nowhere(&session.key),
     }
     if let Output::Content(content) = &mut output
         && !told.is_empty()

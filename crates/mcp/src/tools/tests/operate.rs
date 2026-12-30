@@ -293,7 +293,7 @@ async fn an_app_that_fails_to_open_ends_the_display_made_for_it() {
 async fn closing_the_last_window_says_so_and_forgets_it() {
     let mut script = opening();
     script.extend([
-        ("key", Ok(json!({}))),
+        ("key", Ok(json!({ "note": "Went in through a menu." }))),
         ("settle", Ok(json!({}))),
         ("listWindows", Ok(windows(&[]))),
         ("finishDisplay", Ok(json!({}))),
@@ -303,7 +303,8 @@ async fn closing_the_last_window_says_so_and_forgets_it() {
     call("operate", &open, &control).await.unwrap();
     let close = args(json!({ "steps": [{ "do": "key", "text": "cmd+w" }] }));
     let said = said(&call("operate", &close, &control).await.unwrap());
-    assert!(said.starts_with("Step 1 ran"), "{said}");
+    assert!(said.contains("Went in through a menu."), "{said}");
+    assert!(said.contains("Step 1 ran"), "{said}");
     assert!(said.contains("No window is open"), "{said}");
     let Err(error) = call("operate", &args(json!({})), &control).await else {
         panic!("nothing is open any more");
@@ -331,7 +332,7 @@ async fn a_last_look_that_fails_still_says_which_steps_ran() {
     assert!(
         error
             .message
-            .starts_with("Step 1 ran; don't repeat it. the app"),
+            .starts_with("Step 1 ran; don't repeat it.\nthe app"),
         "{}",
         error.message
     );

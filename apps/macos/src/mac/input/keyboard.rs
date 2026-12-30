@@ -631,11 +631,12 @@ impl Worker {
         host: WindowTarget,
         reach: KeyWindow,
     ) -> Option<KeyTarget> {
-        if self.named != Some(target) || target.pid != host.pid || reach != KeyWindow::AgentDisplay
-        {
+        let KeyWindow::AgentDisplay(Some(focused)) = reach else {
+            return None;
+        };
+        if self.named != Some(target) || target.pid != host.pid {
             return None;
         }
-        let focused = crate::mac::ax::focused_window_id(target.pid)?;
         let sheets = crate::mac::ax::sheets(target).unwrap_or_default();
         let own = [
             Some(target.window_id),

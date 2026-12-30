@@ -48,7 +48,7 @@ fn a_focused_window_not_listed_may_be_the_users() {
 #[test]
 fn another_window_on_the_same_display_keeps_them_off_the_users_screens() {
     let reach = key_window(1, Some(2), &[AGENT, OTHER_AGENT, USER]);
-    assert_eq!(reach, KeyWindow::AgentDisplay);
+    assert_eq!(reach, KeyWindow::AgentDisplay(Some(2)));
     assert!(reach.safe());
 }
 
@@ -56,7 +56,7 @@ fn another_window_on_the_same_display_keeps_them_off_the_users_screens() {
 fn unknown_focus_is_safe_only_with_no_window_elsewhere() {
     assert_eq!(
         key_window(1, None, &[AGENT, OTHER_AGENT]),
-        KeyWindow::AgentDisplay
+        KeyWindow::AgentDisplay(None)
     );
     assert_eq!(
         key_window(1, None, &[AGENT, USER]),
@@ -76,7 +76,7 @@ fn remote_panel_subsheet_focused_on_same_agent_display_is_safe() {
         &host_windows,
         &remote_views,
     );
-    assert_eq!(reach, KeyWindow::AgentDisplay);
+    assert_eq!(reach, KeyWindow::AgentDisplay(Some(8441)));
     assert!(reach.safe());
 }
 
@@ -175,7 +175,7 @@ fn remote_panel_edge_cases_fail_closed_for_other_session_unlisted_and_unknown() 
             &[host_on_this, sheet_on_this, USER],
             &[remote_on_this],
         ),
-        KeyWindow::AgentDisplay
+        KeyWindow::AgentDisplay(None)
     );
 }
 
@@ -273,17 +273,17 @@ fn remote_front_stream_stops_when_user_window_appears_off_display() {
     assert!(remote_stream_front_safe(
         PostGate::FrontStream,
         &[host_on_this, sheet_on_this],
-        KeyWindow::AgentDisplay,
+        KeyWindow::AgentDisplay(Some(2)),
     ));
     assert!(!remote_stream_front_safe(
         PostGate::FrontStream,
         &[host_on_this, sheet_on_this, USER],
-        KeyWindow::AgentDisplay,
+        KeyWindow::AgentDisplay(Some(2)),
     ));
     assert!(!remote_stream_front_safe(
         PostGate::FrontStream,
         &[],
-        KeyWindow::AgentDisplay,
+        KeyWindow::AgentDisplay(Some(2)),
     ));
 
     // FrontDiscrete (AgentDisplayFocused, single key) permits an off-display
@@ -291,7 +291,7 @@ fn remote_front_stream_stops_when_user_window_appears_off_display() {
     assert!(remote_stream_front_safe(
         PostGate::FrontDiscrete,
         &[host_on_this, sheet_on_this, USER],
-        KeyWindow::AgentDisplay,
+        KeyWindow::AgentDisplay(Some(2)),
     ));
     assert!(!remote_stream_front_safe(
         PostGate::FrontDiscrete,
