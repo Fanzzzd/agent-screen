@@ -1,100 +1,150 @@
 //! The pictures of each display a session has. Every call names them to the
 //! app, which checks a click against what those pictures show: only the
 //! client's connection knows which it has, and other calls run meanwhile.
+//!
+//! One rule says which: a picture counts until something asked for after it
+//! was sent takes its place, a picture that was sent or an input that went
+//! through. It is worked out from the log each time, so a cancel only takes
+//! its picture out, in whatever order cancels come.
 
-use super::{Control, Object, SESSION_KEY};
+use super::{Control, Object};
 use crate::protocol::ControlMethod;
 use rmcp::model::RequestId;
 use rustc_hash::FxHashMap;
 use serde_json::{Value, json};
-use std::cell::{Cell, RefCell};
+use std::cell::Cell;
+use std::collections::VecDeque;
 use std::sync::Arc;
 
-/// The picture a tool call took.
-pub(crate) struct Picture {
+/// A session's display.
+type Place = (String, i64);
+
+/// When the host read a request, in the order of `Pictures::clock`.
+#[derive(Clone, Copy, Default)]
+pub(crate) struct Asked(u64);
+
+/// A picture whose answer was sent, or an input that went through.
+pub(crate) struct Entry {
     call: RequestId,
-    session: String,
-    display: i64,
-    /// The app's `shotId`, which it gives to one picture only, or those of
-    /// the pictures the client is back to.
-    shots: Vec<u64>,
-    /// The pictures of the display the call was made with. One taken beside
-    /// this one stays: the next click can be aimed at either.
-    replaces: Vec<u64>,
-    /// Whether the whole answer went out. Until then the session has none.
-    sent: bool,
+    asked: Asked,
+    done: u64,
+    /// The app's `shotId`. None for an input.
+    shot: Option<u64>,
+}
+
+/// As many as the app keeps of a display's screenshots.
+const LOG_MAX: usize = 16;
+
+/// Names a picture that is no longer known. The app has none by it, so it
+/// refuses a click and asks for a new screenshot.
+const UNKNOWN: u64 = 0;
+
+/// What happened to a display, oldest first.
+#[derive(Default)]
+struct Log {
+    entries: VecDeque<Entry>,
+    /// When the newest entry was sent that `LOG_MAX` pushed out.
+    lost: u64,
+}
+
+impl Log {
+    fn push(&mut self, entry: Entry) {
+        self.entries.push_back(entry);
+        if self.entries.len() > LOG_MAX
+            && let Some(oldest) = self.entries.pop_front()
+        {
+            self.lost = oldest.done;
+        }
+    }
+
+    /// The pictures `call` was made with. Its own inputs count too.
+    fn seen(&self, call: &RequestId, asked: Asked) -> Vec<u64> {
+        let before = || {
+            let entries = self.entries.iter();
+            entries.filter(|entry| entry.done < asked.0 || entry.call == *call)
+        };
+        let since = before().map(|entry| entry.asked.0).max().unwrap_or(0);
+        let kept = before().filter(|entry| entry.done > since);
+        let lost = (self.lost > since).then_some(UNKNOWN);
+        lost.into_iter()
+            .chain(kept.filter_map(|entry| entry.shot))
+            .collect()
+    }
 }
 
 /// The pictures in the answers over one client's connection.
 #[derive(Default)]
-pub(crate) struct Pictures(Vec<Picture>);
-
-/// The sent pictures as the host read a request: what its caller can have
-/// seen. By session and display.
-#[derive(Clone, Default)]
-pub(crate) struct Seen(Vec<(String, i64, u64)>);
+pub(crate) struct Pictures {
+    clock: u64,
+    /// Those in answers that are not sent yet.
+    answered: Vec<(Place, Entry)>,
+    logs: FxHashMap<Place, Log>,
+}
 
 impl Pictures {
-    pub(crate) fn seen(&self) -> Seen {
-        let sent = self.0.iter().filter(|picture| picture.sent);
-        let each = sent.flat_map(|p| {
-            let named = p.shots.iter();
-            named.map(|shot| (p.session.clone(), p.display, *shot))
-        });
-        Seen(each.collect())
+    fn tick(&mut self) -> u64 {
+        self.clock += 1;
+        self.clock
+    }
+
+    pub(crate) fn asked(&mut self) -> Asked {
+        Asked(self.tick())
     }
 
     /// The answer to a call, about to go out, shows `picture`.
-    pub(crate) fn answered(&mut self, picture: Picture) {
-        self.0.push(picture);
+    pub(crate) fn answered(&mut self, picture: (Place, Entry)) {
+        self.answered.push(picture);
     }
 
     pub(crate) fn sent(&mut self, call: &RequestId) {
-        if let Some(picture) = self.0.iter_mut().find(|picture| picture.call == *call) {
-            picture.sent = true;
-            let replaced = picture.replaces.clone();
-            self.forget(&replaced);
+        let answered = self.answered.iter().position(|(_, p)| p.call == *call);
+        if let Some(index) = answered {
+            let (place, picture) = self.answered.swap_remove(index);
+            self.log(place, picture);
         }
     }
 
-    /// The client cancelled `call`, so it drops an answer already on its way
-    /// and is back to the pictures it had.
+    /// The client cancelled `call`, so it drops the answer, sent or not. An
+    /// input that went through stays.
     pub(crate) fn cancelled(&mut self, call: &RequestId) {
-        for picture in self.0.iter_mut().filter(|picture| picture.call == *call) {
-            picture.shots = std::mem::take(&mut picture.replaces);
+        self.answered.retain(|(_, picture)| picture.call != *call);
+        for log in self.logs.values_mut() {
+            log.entries
+                .retain(|entry| entry.call != *call || entry.shot.is_none());
         }
-        self.0
-            .retain(|p| p.call != *call || (p.sent && !p.shots.is_empty()));
     }
 
-    fn forget(&mut self, shots: &[u64]) {
-        for picture in &mut self.0 {
-            picture.shots.retain(|shot| !shots.contains(shot));
-        }
-        self.0.retain(|picture| !picture.shots.is_empty());
+    fn log(&mut self, place: Place, entry: Entry) {
+        let done = self.tick();
+        self.logs
+            .entry(place)
+            .or_default()
+            .push(Entry { done, ..entry });
     }
 }
 
-struct CallPictures {
-    /// The pictures the call was made with, by display.
-    had: RefCell<FxHashMap<i64, Vec<u64>>>,
+struct Call {
+    id: RequestId,
+    session: String,
+    asked: Asked,
+    /// The display it took a picture of last, and the picture.
     got: Cell<Option<(i64, u64)>>,
 }
 
-tokio::task_local! {
-    static CALL: CallPictures;
+impl Call {
+    fn entry(&self, display: i64, shot: Option<u64>) -> (Place, Entry) {
+        let entry = Entry {
+            call: self.id.clone(),
+            asked: self.asked,
+            done: 0,
+            shot,
+        };
+        ((self.session.clone(), display), entry)
+    }
 }
 
-/// `params` with `sawShots`, the pictures of its display the call was made
-/// with. An app call without it is from a client that names none.
-pub(super) fn with_pictures(mut params: Value) -> Value {
-    if SESSION_KEY.try_with(|_| ()).is_ok()
-        && let Some(display) = params.get("displayId").and_then(Value::as_i64)
-        && let Ok(had) = CALL.try_with(|call| call.had.borrow().get(&display).cloned())
-    {
-        params["sawShots"] = json!(had.unwrap_or_default());
-    }
-    params
+tokio::task_local! {
+    static CALL: Call;
 }
 
 impl Control {
@@ -102,10 +152,24 @@ impl Control {
         self.pictures.clone()
     }
 
+    /// `params` with `sawShots`, the pictures of its display the tool call was
+    /// made with. An app call without it is from a client that names none.
+    pub(super) fn with_pictures(&self, mut params: Value) -> Value {
+        if let Some(display) = params.get("displayId").and_then(Value::as_i64) {
+            CALL.try_with(|call| {
+                let pictures = self.pictures.lock();
+                let log = pictures.logs.get(&(call.session.clone(), display));
+                let seen = log.map(|log| log.seen(&call.id, call.asked));
+                params["sawShots"] = json!(seen.unwrap_or_default());
+            })
+            .ok();
+        }
+        params
+    }
+
     /// Note what the reply to `method` does to the pictures of `display`: a
-    /// screenshot adds one, and those a call was made with are out of date
-    /// once the app says so of its input. Another call in flight keeps its
-    /// own.
+    /// screenshot adds one, and the app says of an input that it outdates
+    /// those its call was made with.
     pub(super) fn note_reply(
         &self,
         method: ControlMethod,
@@ -118,44 +182,41 @@ impl Control {
             if method == ControlMethod::Screenshot {
                 let shot = reply.get("shotId").and_then(Value::as_u64);
                 call.got.set(shot.map(|shot| (display, shot)));
-            } else if outdated && let Some(had) = call.had.borrow_mut().remove(&display) {
-                self.pictures.lock().forget(&had);
+            } else if outdated {
+                let (place, input) = call.entry(display, None);
+                self.pictures.lock().log(place, input);
             }
         })
         .ok();
     }
 
-    /// Run tool call `call` of `session`, made with the pictures `seen`, and
-    /// say which picture it took last.
-    pub(crate) async fn with_seen<T>(
+    /// Run tool call `id` of `session`, read at `asked`, and say which picture
+    /// it took last.
+    pub(crate) async fn noting_pictures<T>(
         &self,
-        call: RequestId,
+        id: RequestId,
         session: &str,
-        seen: Seen,
+        asked: Asked,
         run: impl Future<Output = T>,
-    ) -> (T, Option<Picture>) {
-        let mut had = FxHashMap::<i64, Vec<u64>>::default();
-        for (_, display, shot) in seen.0.into_iter().filter(|(of, ..)| of == session) {
-            had.entry(display).or_default().push(shot);
-        }
-        let call_pictures = CallPictures {
-            had: RefCell::new(had),
+    ) -> (T, Option<(Place, Entry)>) {
+        let call = Call {
+            id,
+            session: session.to_owned(),
+            asked,
             got: Cell::new(None),
         };
-        CALL.scope(call_pictures, async {
+        CALL.scope(call, async {
             let answer = run.await;
-            let picture = CALL.with(|noted| {
-                noted.got.get().map(|(display, shot)| Picture {
-                    call,
-                    session: session.to_owned(),
-                    display,
-                    shots: vec![shot],
-                    replaces: noted.had.borrow_mut().remove(&display).unwrap_or_default(),
-                    sent: false,
-                })
+            let picture = CALL.with(|call| {
+                let (display, shot) = call.got.get()?;
+                Some(call.entry(display, Some(shot)))
             });
             (answer, picture)
         })
         .await
     }
 }
+
+#[cfg(test)]
+#[path = "pictures_tests.rs"]
+mod tests;

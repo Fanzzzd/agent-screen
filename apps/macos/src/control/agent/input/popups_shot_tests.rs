@@ -72,7 +72,7 @@ impl Stage {
     }
 
     fn start(&self, full: bool) -> ShotStart {
-        ShotStart::new(&self.displays, self.id, Some(&self.has), full).unwrap()
+        ShotStart::new(&self.displays, self.id, true, full).unwrap()
     }
 
     fn capture(&self, start: ShotStart, windows: &[Listed]) -> u64 {
@@ -193,7 +193,7 @@ fn a_picture_whose_window_list_failed_changes_no_guard() {
 fn a_client_that_names_no_picture_keeps_the_reported_guard() {
     let mut stage = Stage::new(48);
     let look = |stage: &Stage, windows: &[Listed]| {
-        let start = ShotStart::new(&stage.displays, 48, None, true).unwrap();
+        let start = ShotStart::new(&stage.displays, 48, false, true).unwrap();
         stage.capture(start, windows);
     };
     look(&stage, &CLOSED);
@@ -207,18 +207,15 @@ fn a_client_that_names_no_picture_keeps_the_reported_guard() {
     assert!(stage.clicks_with(None, &OPEN));
 }
 
+/// Even after a full one without the menu: the client can still cancel that.
 #[test]
-fn the_picture_of_an_action_or_a_zoom_says_what_the_last_full_one_did() {
-    for (full_first, clicks) in [(false, false), (true, true)] {
-        let mut stage = Stage::new(49);
-        if full_first {
-            stage.look(&CLOSED);
-        }
-        for _ in 0..2 {
-            stage.has = vec![stage.capture(stage.start(false), &CLOSED)];
-            assert_eq!(stage.clicks(&CLOSED), clicks);
-        }
-    }
+fn the_picture_of_an_action_or_a_zoom_keeps_the_reported_guard() {
+    let mut stage = Stage::new(49);
+    stage.look(&CLOSED);
+    stage.has = vec![stage.capture(stage.start(false), &CLOSED)];
+    assert!(!stage.clicks(&CLOSED));
+    stage.look(&CLOSED);
+    assert!(stage.clicks(&CLOSED));
 }
 
 #[test]
@@ -264,7 +261,7 @@ fn a_picture_of_an_ended_display_says_nothing_about_the_next_one() {
     stage
         .displays
         .add(53, String::new(), (1152.0, 800.0), None, ());
-    ShotStart::new(&stage.displays, 53, None, true).unwrap();
+    ShotStart::new(&stage.displays, 53, false, true).unwrap();
     assert!(SHOTS.with(|m| m.borrow().is_empty()));
 }
 

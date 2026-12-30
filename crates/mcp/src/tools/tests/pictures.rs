@@ -270,17 +270,30 @@ async fn a_cancelled_screenshot_leaves_the_one_beside_it_seen() {
 }
 
 #[tokio::test]
-async fn a_screenshot_cancelled_once_sent_gives_back_the_one_it_replaced() {
-    let mut client = McpClient::new(gated_app(SCREENSHOT, picture(48)), ROOMY).await;
-    client.app.release.notify_one();
-    client.look(1).await;
-    client.answer(1).await;
-    client.look(2).await;
-    client.answer(2).await;
-    client.point(3).await;
-    client.cancel(2).await;
-    client.point(4).await;
-    assert_eq!(client.said("move"), [json!([44]), json!([48])]);
+async fn screenshots_cancelled_once_sent_give_back_the_last_one_that_was_not() {
+    for (cancels, seen) in [
+        (vec![2, 3], [vec![45], vec![40]]),
+        (vec![3, 2], [vec![44], vec![40]]),
+        (vec![3, 3, 2, 3, 2], [vec![44], vec![40]]),
+    ] {
+        let mut client = McpClient::new(gated_app(SCREENSHOT, picture(40)), ROOMY).await;
+        client.app.release.notify_one();
+        for id in 1..=3 {
+            client.look(id).await;
+            client.answer(id).await;
+        }
+        client.cancel(cancels[0]).await;
+        client.point(4).await;
+        for id in &cancels[1..] {
+            client.cancel(*id).await;
+        }
+        client.point(5).await;
+        assert_eq!(
+            client.said("move"),
+            seen.map(|shots| json!(shots)),
+            "{cancels:?}"
+        );
+    }
 }
 
 #[tokio::test]

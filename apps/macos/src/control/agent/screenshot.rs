@@ -220,10 +220,10 @@ pub(super) async fn screenshot(
     // action's pop-up, and a zoom shows only part of the display. Neither
     // tells the agent that the reported pop-up is gone.
     let full = !opts.settle && region.is_none();
-    let saw = super::wire::saw_shots_arg(p);
+    let named = super::wire::saw_shots_arg(p).is_some();
     let start = core.read_with(cx, |c, _| {
         (binding.kind != crate::model::DisplayKind::User)
-            .then(|| ShotStart::new(&c.displays, id, saw.as_deref(), full))
+            .then(|| ShotStart::new(&c.displays, id, named, full))
             .flatten()
     });
     let (shot, listed) = cx

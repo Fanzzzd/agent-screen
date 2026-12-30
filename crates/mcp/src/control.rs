@@ -493,7 +493,7 @@ impl Control {
         if cancel.is_cancelled() {
             return Ok(SentRequest::CancelledBeforeWrite);
         }
-        let params = pictures::with_pictures(with_session(params));
+        let params = self.with_pictures(with_session(params));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut line =
             serde_json::to_vec(&json!({ "id": id, "method": method.as_ref(), "params": params }))

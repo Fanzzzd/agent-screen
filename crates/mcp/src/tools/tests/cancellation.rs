@@ -54,6 +54,7 @@ pub(super) fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedAp
             });
             let mut lines = BufReader::new(app_reads).lines();
             let mut held_once = false;
+            let mut shot_ids = 44..;
             while let Ok(Some(line)) = lines.next_line().await {
                 let req: Value = serde_json::from_str(&line).unwrap();
                 let method = req["method"].as_str().unwrap().to_string();
@@ -76,7 +77,7 @@ pub(super) fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedAp
                         "elementAction" => json!({"route":"real_input"}),
                         "click" => json!({"outdatesShots":true}),
                         "screenshot" => {
-                            json!({"data":"AAAA","mimeType":"image/png","shotId":44})
+                            json!({"data":"AAAA","mimeType":"image/png","shotId":shot_ids.next()})
                         }
                         _ => json!({}),
                     };

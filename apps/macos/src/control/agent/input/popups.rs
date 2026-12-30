@@ -42,23 +42,22 @@ pub(in crate::control::agent) struct ShotStart {
 }
 
 impl ShotStart {
-    /// None for a display that ended. `saw` is what the caller names, and
-    /// `full` whether it asked for a picture of the whole display. One that is
-    /// not still says what the caller's own pictures did.
+    /// None for a display that ended. `named` is whether the caller names the
+    /// pictures it has, and `full` whether it asked for a picture of the whole
+    /// display.
     pub(in crate::control::agent) fn new<H>(
         displays: &Displays<H>,
         id: DisplayId,
-        saw: Option<&[u64]>,
+        named: bool,
         full: bool,
     ) -> Option<Self> {
         let lifetime = displays.live_generation(id)?;
-        let told = guards(displays, id, saw, (0.0, 0.0)).is_some_and(|g| g.reported.is_none());
         SHOTS.with(|m| m.borrow_mut().retain(|id, _| displays.get(*id).is_some()));
         Some(Self {
             lifetime,
             began: tick(),
-            named: saw.is_some(),
-            full: saw.is_some() && (full || told),
+            named,
+            full: named && full,
         })
     }
 }

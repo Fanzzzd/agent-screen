@@ -48,8 +48,8 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for NotingPictures<T> {
             // Noted here: its handler starts later, and an answer can go out
             // first.
             JsonRpcMessage::Request(request) => {
-                let seen = self.pictures.lock().seen();
-                request.request.extensions_mut().insert(seen);
+                let asked = self.pictures.lock().asked();
+                request.request.extensions_mut().insert(asked);
             }
             JsonRpcMessage::Notification(notification) => {
                 if let ClientNotification::CancelledNotification(cancelled) =
