@@ -350,9 +350,8 @@ pub(super) fn lookup(serial: &str) -> ControlLookup {
         return ControlLookup::None;
     };
     if c.is_revoked() {
-        return ControlLookup::Revoked;
-    }
-    if c.is_alive() {
+        ControlLookup::Revoked
+    } else if c.alive.load(Ordering::Acquire) {
         ControlLookup::Live(c)
     } else {
         ControlLookup::None

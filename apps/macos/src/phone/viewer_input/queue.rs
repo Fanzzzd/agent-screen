@@ -215,20 +215,19 @@ pub(crate) fn enqueue_viewer_job(phone_id: &str, job: impl FnOnce() + Send + 'st
     worker.ready.notify_one();
 }
 
-/// Queue a transport teardown job on the phone's FIFO worker so already-queued
-/// lifts run before teardown and input cancellation never drops cleanup.
+/// Queue a transport teardown job on the phone's existing FIFO worker so
+/// already-queued lifts run before teardown and input cancellation never drops
+/// cleanup. When no worker exists (already stopped or never created), run
+/// `job` immediately without spawning a replacement worker thread.
 pub(crate) fn enqueue_viewer_teardown(phone_id: &str, job: impl FnOnce() + Send + 'static) {
     cancel_pending_swipe_scroll(phone_id);
-    let worker = match viewer_input_worker(phone_id) {
-        Ok(w) => w,
-        Err(err) => {
-            tracing::warn!("phone: running teardown inline for {phone_id}: {err}");
-            as_user(job);
-            return;
-        }
-    };
-    worker.queue().push_teardown(Box::new(job));
-    worker.ready.notify_one();
+    let existing = viewer_queues().get(phone_id).cloned();
+    if let Some(worker) = existing {
+        worker.queue().push_teardown(Box::new(job));
+        worker.ready.notify_one();
+    } else {
+        as_user(job);
+    }
 }
 
 /// Queue a Viewer `PointerDrag` onto the per-phone FIFO worker, coalescing
