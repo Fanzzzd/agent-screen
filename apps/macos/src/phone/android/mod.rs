@@ -24,7 +24,7 @@ pub(crate) use capture::capture_pixel_buffer;
 pub(crate) use devices::discover;
 #[cfg(test)]
 pub(crate) use devices::probe_size;
-pub(crate) use driver::AndroidDriver;
+pub(crate) use driver::{AndroidDriver, perform_at_generation};
 
 /// What tells the device `serial`, reached over the connection `transport`,
 /// from another one that later answers at that serial. Emulators share serials

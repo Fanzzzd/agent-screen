@@ -265,7 +265,7 @@ pub(crate) fn perform_at_generation(
     }
     match info.route {
         PhoneRoute::Adb | PhoneRoute::AdbEndpoint => {
-            android::driver::perform_at_generation(info, action, expected_gen)
+            android::perform_at_generation(info, action, expected_gen)
         }
         _ => driver(info.route).perform(info, action),
     }

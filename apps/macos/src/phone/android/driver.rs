@@ -22,7 +22,7 @@ fn perform_action(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput
     // A live scrcpy session (the Viewer, Peek or the card shows the phone)
     // injects in milliseconds; `adb shell input` stays the fallback.
     settle(crate::phone::scrcpy::perform(info, action), serial, || {
-        perform_adb(info, action, &mut note, &mut apps)
+        perform_adb(info, action, None, &mut note, &mut apps)
     })?;
 
     Ok(ActionOutput { note, apps })
@@ -43,10 +43,7 @@ pub(crate) fn perform_at_generation(
     let mut apps = None;
 
     settle(crate::phone::scrcpy::perform(info, action), serial, || {
-        if crate::phone::hub::route_generation(&info.id) != expected_gen {
-            return Err("the phone is no longer available".into());
-        }
-        perform_adb(info, action, &mut note, &mut apps)
+        perform_adb(info, action, Some(expected_gen), &mut note, &mut apps)
     })
     .map_err(PhoneError::failed)?;
 
