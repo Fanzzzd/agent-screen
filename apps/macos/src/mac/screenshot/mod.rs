@@ -150,7 +150,7 @@ fn forget() {
     CONTENT.forget();
 }
 
-type WindowFrame = (u32, i64, Rect);
+type WindowFrame = (u32, i64, Rect, i32);
 
 #[derive(PartialEq)]
 pub(super) struct FilterPlan {
@@ -159,23 +159,33 @@ pub(super) struct FilterPlan {
     area: Rect,
     agent: bool,
     left_out: HashSet<u32>,
+    /// The Red Glow's windows among `left_out`.
+    glow: HashSet<u32>,
 }
 
 impl FilterPlan {
     pub(super) fn read(id: DisplayId, frames: &[WindowFrame]) -> Self {
         let area = super::cg::display_bounds(id);
         let agent = super::cg::is_agent_screen(id);
+        let (mut left_out, mut glow) = (HashSet::new(), HashSet::new());
+        if agent {
+            glow = glow_on(area, frames, is_agent_screen_app);
+            left_out = bar_on(area, frames).chain(glow.iter().copied()).collect();
+        }
         Self {
             id,
             stamp: super::cg::display_change_stamp(),
             area,
             agent,
-            left_out: left_out(area, agent, frames, &super::glow_place::windows()),
+            left_out,
+            glow,
         }
     }
 
     /// Only a complete filter can suppress the next refresh. ScreenCaptureKit
-    /// can lag behind WindowServer when a status item first appears.
+    /// can lag behind WindowServer when a status item first appears. A picture
+    /// for the agent (`plain`) isn't taken without the glow's windows left
+    /// out; one that closed meanwhile can't be in it.
     pub(super) fn build(
         self,
         frames: &[WindowFrame],
@@ -200,6 +210,13 @@ impl FilterPlan {
             excluded = windows.iter().filter(left_out).collect();
         }
         let complete = excluded.len() == self.left_out.len();
+        if plain && !complete {
+            let listed = excluded.iter().map(|w| w.window_id()).collect();
+            let missing: HashSet<u32> = self.glow.difference(&listed).copied().collect();
+            if !missing.is_disjoint(&super::cg::on_screen_ids()) {
+                return Err(GLOW_IN_PICTURE.into());
+            }
+        }
         let display = content
             .displays()
             .into_iter()
@@ -225,22 +242,53 @@ impl FilterPlan {
     }
 }
 
+const GLOW_IN_PICTURE: &str =
+    "the Red Glow can't be left out of the picture yet; retry in a moment";
+
 // The system bar, its status items and the recording dot occupy the top
 // 40 pt. Full-screen overlays and the user's own displays keep their bars.
-// The Red Glow is for whoever watches the display, not part of the app the
-// agent looks at.
-fn left_out(area: Rect, agent: bool, frames: &[WindowFrame], glow: &HashSet<u32>) -> HashSet<u32> {
-    if !agent {
-        return HashSet::new();
-    }
+fn bar_on(area: Rect, frames: &[WindowFrame]) -> impl Iterator<Item = u32> {
     frames
         .iter()
-        .filter(|&&(id, layer, f)| {
-            let in_bar = layer >= 24 && f.height <= 40. && f.y >= area.y - 1. && f.y < area.y + 40.;
-            (in_bar || glow.contains(&id)) && area.intersects(&f)
+        .filter(move |(_, layer, f, _)| {
+            let in_bar =
+                *layer >= 24 && f.height <= 40. && f.y >= area.y - 1. && f.y < area.y + 40.;
+            in_bar && area.intersects(f)
         })
         .map(|f| f.0)
+}
+
+/// The Red Glow's windows on `area`, from every instance: only the glow
+/// sits at its level among the windows of an Agent Screen app (`ours`). It is
+/// for whoever watches the display, not part of what the agent looks at.
+fn glow_on(area: Rect, frames: &[WindowFrame], ours: impl Fn(i32) -> bool) -> HashSet<u32> {
+    let level = super::native::BORDER_LEVEL as i64;
+    frames
+        .iter()
+        .filter(|(_, layer, f, pid)| *layer == level && area.intersects(f) && ours(*pid))
+        .map(|f| f.0)
         .collect()
+}
+
+fn is_agent_screen_app(pid: i32) -> bool {
+    use agent_screen_model::tcc_reset::{OUR_IDS, TEST_PREFIX};
+    pid == crate::num::own_pid()
+        || super::app::bundle_id(pid)
+            .is_some_and(|id| OUR_IDS.contains(&id.as_str()) || id.starts_with(TEST_PREFIX))
+}
+
+/// Capture a picture for the agent through `plan`'s filter, again an error
+/// when the glow came on since the filter was made and may be in it.
+fn capture_plain(plan: &PlainPlan, config: &SCStreamConfiguration) -> Result<CGImage, String> {
+    let image =
+        SCScreenshotManager::capture_image(&plan.filter, config).map_err(|e| e.to_string())?;
+    if plan.agent {
+        let frames = super::cg::on_screen_frames_with_desktop();
+        if !glow_on(plan.area, &frames, is_agent_screen_app).is_subset(&plan.glow) {
+            return Err(GLOW_IN_PICTURE.into());
+        }
+    }
+    Ok(image)
 }
 
 pub(super) fn filter(id: DisplayId) -> Result<(SCContentFilter, Option<FilterPlan>), String> {
@@ -326,21 +374,35 @@ pub(crate) fn desktop_previews(
     }
 }
 
+/// A filter for one picture, and the glow's windows it leaves out.
+struct PlainPlan {
+    filter: SCContentFilter,
+    area: Rect,
+    agent: bool,
+    glow: HashSet<u32>,
+}
+
 /// Agent screenshots leave out wallpaper and desktop icons. ScreenCaptureKit
 /// refuses to capture an empty picture.
-fn plain_filter(id: DisplayId) -> Result<Option<SCContentFilter>, String> {
+fn plain_filter(id: DisplayId) -> Result<Option<PlainPlan>, String> {
     let frames = super::cg::on_screen_frames_with_desktop();
     let plan = FilterPlan::read(id, &frames);
     let empty = plan.agent
-        && !frames.iter().any(|(window, layer, f)| {
+        && !frames.iter().any(|(window, layer, f, _)| {
             (0..1000).contains(layer)
                 && f.width > 1.
                 && f.height > 1.
                 && plan.area.intersects(f)
                 && !plan.left_out.contains(window)
         });
+    let (area, agent, glow) = (plan.area, plan.agent, plan.glow.clone());
     let (filter, _) = plan.build(&frames, true)?;
-    Ok((!empty).then_some(filter))
+    Ok((!empty).then_some(PlainPlan {
+        filter,
+        area,
+        agent,
+        glow,
+    }))
 }
 
 /// Blocking: call off the main thread. `source` limits the capture to a
@@ -357,7 +419,7 @@ pub(crate) fn display(
         // A fresh listing every time: a cached one misses the wallpaper and
         // menu bar windows a new display gets, so they'd show, and names
         // windows that closed since, which fails the capture.
-        let Some(filter) = plain_filter(id)? else {
+        let Some(plan) = plain_filter(id)? else {
             return Ok(None);
         };
         let mut config = SCStreamConfiguration::new()
@@ -374,9 +436,7 @@ pub(crate) fn display(
             Rect::new(0.0, 0.0, bounds.width, bounds.height)
         });
         config.set_source_rect(CGRect::new(r.x, r.y, r.width, r.height));
-        SCScreenshotManager::capture_image(&filter, &config)
-            .map(Some)
-            .map_err(|e| e.to_string())
+        capture_plain(&plan, &config).map(Some)
     };
     // ScreenCaptureKit refuses a region with nothing in it, however often it
     // is asked. Cut that from a whole capture.
@@ -463,7 +523,7 @@ pub(crate) fn samples(id: DisplayId, source: Rect) -> Result<Vec<u8>, String> {
         return Err("nothing to capture".into());
     }
     let capture = || -> Result<Option<CGImage>, String> {
-        let Some(filter) = plain_filter(id)? else {
+        let Some(plan) = plain_filter(id)? else {
             return Ok(None);
         };
         let mut config = SCStreamConfiguration::new()
@@ -477,9 +537,7 @@ pub(crate) fn samples(id: DisplayId, source: Rect) -> Result<Vec<u8>, String> {
             source.width,
             source.height,
         ));
-        SCScreenshotManager::capture_image(&filter, &config)
-            .map(Some)
-            .map_err(|e| e.to_string())
+        capture_plain(&plan, &config).map(Some)
     };
     let mut result = capture();
     for wait in [100, 300] {

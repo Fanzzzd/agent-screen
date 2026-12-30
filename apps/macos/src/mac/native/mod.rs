@@ -17,7 +17,7 @@ pub(crate) use appearance::{accent, debug_appearance, watch_colors};
 #[cfg(debug_assertions)]
 pub(crate) use appearance::{backing_scale, draws_dark, forced_appearance, set_appearance};
 pub(crate) use glow::{
-    Cover, GlowProbe, GlowShown, can_glow, debug_has_no_user_screen, debug_lid_closes,
+    GlowProbe, GlowShown, can_glow, debug_has_no_user_screen, debug_lid_closes,
     debug_no_user_screen, glow_hold_breath, glow_probe, screen_names, show_glow,
     user_screen_can_glow,
 };

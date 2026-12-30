@@ -7,6 +7,8 @@ use crate::ui::displays::Displays;
 use crate::ui::input_bar;
 use crate::ui::recordings::Recordings;
 use crate::ui::setup;
+use crate::ui::stream::Streams;
+use agent_screen_model::glow::place::Cover;
 use agent_screen_model::glow::{self, Glow};
 use gpui::{
     App, AppContext, Context, Task, TitlebarOptions, WindowBounds, WindowKind, WindowOptions,
@@ -26,7 +28,7 @@ impl Shell {
     /// whether every user screen shows it, as a Keyboard Borrow or a front
     /// hold may run only then.
     pub(crate) fn sync_glow(&mut self, cx: &mut Context<Self>) -> bool {
-        self.sync_glow_result(cx).cover == native::Cover::Users
+        self.sync_glow_result(cx).cover == Cover::Users
     }
 
     pub(super) fn sync_glow_result(&mut self, cx: &mut Context<Self>) -> native::GlowShown {
@@ -61,8 +63,12 @@ impl Shell {
                 if !shown.covered() && mode_grant.is_some() {
                     self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
                 }
-                self.end_uncovered(shown, cx);
+                self.end_uncovered(cx);
             }
+        }
+        if shown.fresh {
+            // Streams already running leave the new windows out too.
+            self.streams.update(cx, Streams::refresh_filters);
         }
         if facts.keyboard_borrow || facts.input_locked || input_bar::previewing() {
             self.sync_bar(true, cx);
@@ -84,7 +90,7 @@ impl Shell {
     ) -> bool {
         let queue = &self.core.read(cx).input_queue.queue;
         let by_mode = queue.mode_grant().is_some();
-        let moved = shown.cover == native::Cover::Moved && queue.grant().is_some();
+        let moved = shown.cover == Cover::Moved && queue.grant().is_some();
         if shown.covered() || !(by_mode || moved) {
             return false;
         }
@@ -95,20 +101,16 @@ impl Shell {
         if by_mode {
             self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
         }
-        self.end_uncovered(shown, cx);
+        self.end_uncovered(cx);
         true
     }
 
     /// End the open grant, as the Red Glow no longer covers what it started
-    /// under. After the lid closed or opened, the pointer and front go back
-    /// even for a grant the user allowed: nobody touched them.
-    fn end_uncovered(&self, shown: native::GlowShown, cx: &mut Context<Self>) {
+    /// under. The user took nothing over, so the pointer and front go back,
+    /// unless they touch them before the cleanup.
+    fn end_uncovered(&self, cx: &mut Context<Self>) {
         self.core.update(cx, |core, cx| {
-            if shown.cover == native::Cover::Moved {
-                core.input_queue.stop();
-            } else {
-                core.input_queue.revoke();
-            }
+            core.input_queue.stop();
             cx.notify();
         });
     }

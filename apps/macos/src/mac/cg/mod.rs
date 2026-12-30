@@ -200,14 +200,9 @@ pub(crate) fn unit_number(id: DisplayId) -> u32 {
 /// WindowServer can hand a new virtual display a unit that AeroSpace's
 /// closet already has.
 pub(crate) fn unit_twin(id: DisplayId) -> Option<DisplayId> {
-    let mut ids = [0u32; 32];
-    let mut count = 0u32;
-    // SAFETY: `ids` has room for the 32 ids passed as `max` and `count` is a live `u32`; CoreGraphics writes at most 32 ids and the number written.
-    unsafe { CGGetOnlineDisplayList(32, ids.as_mut_ptr(), &raw mut count) };
     let unit = CGDisplayUnitNumber(id);
-    ids[..count as usize]
-        .iter()
-        .copied()
+    online()
+        .into_iter()
         .find(|&other| other != id && CGDisplayUnitNumber(other) == unit)
 }
 
@@ -249,11 +244,22 @@ pub(crate) fn is_online(id: DisplayId) -> bool {
 
 /// The online displays, the closet included, or `None` when CoreGraphics fails.
 pub(crate) fn try_online() -> Option<Vec<DisplayId>> {
-    let mut ids = [0u32; 64];
-    let mut count = 0u32;
-    // SAFETY: `ids` has room for the 64 ids passed as `max` and `count` is a live `u32`; CoreGraphics writes at most 64 ids and the number written.
-    let status = unsafe { CGGetOnlineDisplayList(64, ids.as_mut_ptr(), &raw mut count) };
-    (status == 0).then(|| ids[..count as usize].to_vec())
+    // SAFETY: `read_ids` passes room for `max` ids and a live count.
+    read_ids(|max, ids, count| unsafe { CGGetOnlineDisplayList(max, ids, count) } == 0)
+}
+
+/// `try_online` for the active displays: those macOS draws on.
+pub(crate) fn try_active() -> Option<Vec<DisplayId>> {
+    // SAFETY: as in `try_online`.
+    read_ids(|max, ids, count| unsafe { CGGetActiveDisplayList(max, ids, count) }.0 == 0)
+}
+
+/// `list` answers whether it wrote at most `max` ids and their number. A
+/// full buffer may be cut short, so it reads as a failure.
+fn read_ids(list: impl FnOnce(u32, *mut u32, *mut u32) -> bool) -> Option<Vec<DisplayId>> {
+    let (mut ids, mut count) = ([0u32; 64], 0u32);
+    let read = list(64, ids.as_mut_ptr(), &raw mut count) && count < 64;
+    read.then(|| ids[..count as usize].to_vec())
 }
 
 /// The online displays, the closet included.
@@ -425,13 +431,9 @@ pub(crate) fn users_awake() -> bool {
 }
 
 pub(crate) fn active_displays() -> Vec<DisplayId> {
-    let mut ids = [0u32; 32];
-    let mut count = 0u32;
-    // SAFETY: `ids` has room for the 32 ids passed as `max` and `count` is a live `u32`; CoreGraphics writes at most 32 ids and the number written.
-    unsafe { CGGetActiveDisplayList(32, ids.as_mut_ptr(), &raw mut count) };
-    ids[..count as usize]
-        .iter()
-        .copied()
+    try_active()
+        .unwrap_or_default()
+        .into_iter()
         .filter(|&id| !is_closet(id))
         .collect()
 }

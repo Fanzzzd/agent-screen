@@ -5,10 +5,12 @@ use agent_screen_model::model::Rect;
 use agent_screen_model::pointer_turn::{
     Grant, PointerLayout, PointerReturn, PointerTurn, ReturnResult,
 };
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 type Point = (f64, f64);
 pub(super) const RETRY_DELAY: Duration = Duration::from_millis(16);
+/// Past the guard's 500 ms wait for a completion macOS never reports.
+const SETTLE: Duration = Duration::from_millis(700);
 
 /// Where a grant may put the user's pointer back: on their screens, or with
 /// none connected, on the Agent Displays the Red Glow shows on, where the
@@ -19,8 +21,10 @@ pub(super) fn user_displays() -> (DisplayChangeState, Vec<Rect>) {
         return (change, Vec::new());
     }
     let mut displays = cg::physical_displays();
-    if displays.is_empty() {
-        displays.extend(crate::mac::glow_place::agents_alone());
+    if displays.is_empty()
+        && let Some(alone) = crate::mac::glow_place::agents_alone()
+    {
+        displays.extend(alone.displays);
     }
     (
         change,
@@ -50,10 +54,20 @@ fn execute(
     )
 }
 
+/// Wait for a display change under way to finish, for up to `SETTLE`: one
+/// that ends a grant would otherwise leave no screen to return to.
+fn settle() {
+    let until = Instant::now() + SETTLE;
+    while cg::display_change_state().reconfiguring && Instant::now() < until {
+        std::thread::sleep(RETRY_DELAY);
+    }
+}
+
 /// The caller retains Saved through both attempts. Leave TURN free during
 /// the delay so the observer can revoke the grant.
 pub(super) fn grant(id: Grant, by_mode: bool) -> bool {
     let still = UserStill::capture();
+    settle();
     let run = |attempt, allow_touch: bool| {
         let (change, users) = user_displays();
         let turn = lock_turn();

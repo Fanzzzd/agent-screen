@@ -3,6 +3,7 @@ use crate::loan::Report;
 use crate::mac::native;
 use crate::model::DisplayId;
 use crate::ui::input_bar;
+use agent_screen_model::glow::place::Cover;
 use gpui::Context;
 use objc2_foundation::NSRect;
 use std::time::{Duration, Instant};
@@ -430,7 +431,7 @@ impl Shell {
         self.glow.loan_started();
         self.loan_running = true;
         let shown = self.sync_glow_result(cx);
-        let off_target = shown.cover == native::Cover::Agents
+        let off_target = shown.cover == Cover::Agents
             && self
                 .core
                 .read(cx)

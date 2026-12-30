@@ -4,10 +4,9 @@
 
 use super::cg;
 use crate::model::DisplayId;
-use agent_screen_model::glow::place::{self, Online, Place};
+use agent_screen_model::glow::place::{self, Alone, Online, Place, Reading};
 use agent_screen_model::model::DisplayRole;
 use parking_lot::Mutex;
-use std::collections::{BTreeSet, HashSet};
 use std::sync::atomic::{AtomicBool, Ordering};
 
 unsafe extern "C" {
@@ -15,49 +14,39 @@ unsafe extern "C" {
     safe fn CGDisplayIsAsleep(display: u32) -> u32;
 }
 
-/// The glow as it shows now: where, and its windows.
-#[derive(Default)]
-struct Shown {
-    place: Place,
-    windows: HashSet<u32>,
-}
+/// Where the glow shows now.
+static SHOWN: Mutex<Place> = Mutex::new(Place::Nowhere);
 
-static SHOWN: Mutex<Option<Shown>> = Mutex::new(None);
-
-/// The glow shows on every display of `place` with `windows`. `Nowhere`
-/// when a screen lacks it, though some of its windows may show.
-pub(super) fn publish(place: Place, windows: HashSet<u32>) {
-    *SHOWN.lock() = Some(Shown { place, windows });
-}
-
-/// The glow's windows, which pictures of an Agent Display leave out.
-pub(super) fn windows() -> HashSet<u32> {
-    SHOWN
-        .lock()
-        .as_ref()
-        .map(|shown| shown.windows.clone())
-        .unwrap_or_default()
+/// The glow shows on every display of `place`. `Nowhere` before any of its
+/// windows goes, and when a screen lacks it, though some windows may show.
+pub(super) fn publish(place: Place) {
+    *SHOWN.lock() = place;
 }
 
 /// The Agent Displays the glow shows on with no screen of the user's
 /// connected, read now (`place::agents_alone`).
-pub(crate) fn agents_alone() -> BTreeSet<DisplayId> {
-    let Some(mut online) = cg::try_online() else {
-        return BTreeSet::new();
-    };
+pub(crate) fn agents_alone() -> Option<Alone> {
+    let before = cg::display_change_state();
+    let mut online = cg::try_online()?;
+    let mut active = cg::try_active()?;
     if debug_lid_is_closed() {
         online.retain(|&id| cg::is_agent_screen(id));
+        active.retain(|&id| cg::is_agent_screen(id));
     }
-    let active = cg::active_displays();
     let online: Vec<Online> = online
         .into_iter()
         .map(|id| Online {
             id,
             role: role(id),
-            lit: active.contains(&id) && CGDisplayIsAsleep(id) == 0,
+            asleep: CGDisplayIsAsleep(id) != 0,
         })
         .collect();
-    place::agents_alone(Some(&online))
+    let steady = !before.reconfiguring && cg::display_change_state() == before;
+    place::agents_alone(Some(Reading {
+        online: &online,
+        active: &active,
+        change: steady.then_some(before.generation),
+    }))
 }
 
 fn role(id: DisplayId) -> DisplayRole {
@@ -73,18 +62,14 @@ fn role(id: DisplayId) -> DisplayRole {
 /// Why real input to `target` must not go now, as far as the glow and the
 /// displays go. Read right before each event.
 pub(super) fn lapse(target: DisplayId) -> Option<&'static str> {
-    let place = SHOWN
-        .lock()
-        .as_ref()
-        .map(|shown| shown.place.clone())
-        .unwrap_or_default();
+    let place = SHOWN.lock().clone();
     place.lapse(target, cg::users_awake, agents_alone)
 }
 
 /// Whether a screen that can show the glow is awake, the user's or, with
 /// none of theirs connected, an Agent Display.
 pub(super) fn awake() -> bool {
-    cg::users_awake() || !agents_alone().is_empty()
+    cg::users_awake() || agents_alone().is_some()
 }
 
 static DEBUG_LID_CLOSED: AtomicBool = AtomicBool::new(false);

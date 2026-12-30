@@ -8,31 +8,38 @@
 //! - The agent's screenshots leave the glow out.
 //! - After each grant the pointer and the front app are back, and the glow
 //!   is off.
-//! - A grant held for a menu ends when the lid opens (simulated runs) or
-//!   no screen can show the glow (real ones), and nothing more is sent.
+//! - A grant held for a menu ends well before its own time runs out once the
+//!   glow loses its displays, and a click after that sends nothing.
 //!
-//! With the lid really closed it uses the displays as they are, and says
-//! so. With a screen of yours on, `debugAutonomy lidClosed` stands in for
-//! the lid: the app reads your screens as gone, though the glow still shows
-//! on them too. That run doesn't show that macOS delivers real input with
-//! the lid closed.
+//! The run is REAL only with the lid closed as the hardware reads it, the
+//! Mac unlocked, and only lit Agent Displays online, read again all along:
+//! the first other reading stops the clicks and fails the run. It never
+//! opens the lid: `debugAutonomy noUserScreen` stands in for losing the
+//! displays, and the output says so.
+//!
+//! With a screen of yours on it skips, unless `LIDCLOSED_SIMULATE=1`: then
+//! `debugAutonomy lidClosed` stands in for the lid, the glow shows on your
+//! screens too, and a run with no failure still ends as skipped, since it
+//! doesn't show what macOS does with the lid closed.
 //!
 //!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e lidclosed
 //!
-//! Manual: it holds your keys for up to 3 s at a time and moves your
+//! Manual: it holds your keys for up to 8 s at a time and moves your
 //! pointer. Run it when you are away. Makes 1 display. Writes only the e2e
 //! instance's Autonomy Mode, and puts it back.
 
 use std::process::ExitCode;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
 
-use agent_screen_model::model::DisplayRole;
 use agent_screen_tests::{
-    Control, Point, Value, check, cursor, e2e_only_main, e2e_println, hid, hidclick_app, json,
-    locked, online_displays, probe, put_back_autonomy, run, set_autonomy_file, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, Lid, Point, Value, check, cursor, e2e_only_main, e2e_println, failed, hid,
+    hidclick_app, json, lid, locked, probe, put_back_autonomy, run, set_autonomy_file, skip,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, ensure};
+use parking_lot::Mutex;
+use std::sync::mpsc::{self, RecvTimeoutError};
+use std::time::{Duration, Instant};
 
 const KEY: &str = "lidclosed";
 
@@ -40,6 +47,10 @@ fn main() -> ExitCode {
     e2e_only_main(|| {
         if locked() {
             skip("the screen is locked, and this test moves the real pointer");
+        }
+        let simulate = std::env::var("LIDCLOSED_SIMULATE").is_ok_and(|v| v == "1");
+        if !simulate && matches!(lid(), Ok(Lid::ScreenOn)) {
+            skip("a screen of yours is on, so the lid isn't what this run would show");
         }
         run(|| {
             stop_test_app();
@@ -53,7 +64,7 @@ fn main() -> ExitCode {
                 )?;
                 let id = made["displayId"].clone();
                 let mut pid = None;
-                let result = test(&control, &id, &mut pid);
+                let result = watched(&control, &id, &mut pid, simulate);
                 for (method, params) in [
                     (
                         "inputQueue",
@@ -83,6 +94,11 @@ fn main() -> ExitCode {
             }
             stop_test_app();
             put_back_autonomy(before);
+            if simulate && result.is_ok() && failed() == 0 {
+                skip(
+                    "SIMULATED, nothing failed: no evidence of what macOS does with the lid closed",
+                );
+            }
             result
         })
     })
@@ -101,8 +117,81 @@ fn counts(title: &str) -> [i64; 5] {
     ["down", "real", "clicks", "right", "picked"].map(|key| seen(title, key))
 }
 
+/// Reads the lid and displays every 100 ms while the test runs, and keeps
+/// the first reading that isn't `expected`.
+struct Watch {
+    expected: Lid,
+    broke: Mutex<Option<String>>,
+    reads: AtomicU32,
+}
+
+impl Watch {
+    fn look(&self) {
+        let now = lid();
+        self.reads.fetch_add(1, Ordering::Relaxed);
+        if !now.as_ref().is_ok_and(|now| *now == self.expected) {
+            self.broke.lock().get_or_insert(format!("{now:?}"));
+        }
+    }
+
+    /// Read now too: an error unless every reading was as expected.
+    fn steady(&self) -> Result<()> {
+        self.look();
+        let broke = self.broke.lock();
+        ensure!(
+            broke.is_none(),
+            "the lid or the displays changed: {:?} -> {}",
+            self.expected,
+            broke.as_deref().unwrap_or_default()
+        );
+        Ok(())
+    }
+}
+
+/// `test` with the lid and displays watched from before its first click to
+/// after its last.
+fn watched(control: &Control, id: &Value, pid: &mut Option<i64>, simulate: bool) -> Result<()> {
+    let expected = lid()?;
+    ensure!(
+        simulate == (expected == Lid::ScreenOn),
+        "setup: LIDCLOSED_SIMULATE is {simulate}, but the lid reads {expected:?}"
+    );
+    e2e_println!(
+        "{}: {expected:?}",
+        if simulate { "SIMULATED" } else { "REAL" }
+    );
+    let watch = Watch {
+        expected,
+        broke: Mutex::new(None),
+        reads: AtomicU32::new(0),
+    };
+    // Dropped when the test ends or panics, which ends the watch.
+    let (running, ended) = mpsc::channel::<()>();
+    let watch = &watch;
+    std::thread::scope(move |scope| {
+        let _running = running;
+        scope.spawn(move || {
+            while ended.recv_timeout(Duration::from_millis(100)) == Err(RecvTimeoutError::Timeout) {
+                watch.look();
+            }
+        });
+        let result = test(control, id, pid, watch, simulate);
+        let steady = watch.steady();
+        check(
+            "the lid and the displays read the same all along",
+            steady.is_ok(),
+            format!(
+                "{} readings; {steady:?}",
+                watch.reads.load(Ordering::Relaxed)
+            ),
+        );
+        result
+    })
+}
+
 struct Rig<'a> {
     control: &'a Control,
+    watch: &'a Watch,
     id: &'a Value,
     window: Value,
     middle: (i64, i64),
@@ -132,6 +221,7 @@ impl Rig<'_> {
     }
 
     fn click(&self, button: &str, (dx, dy): (i64, i64)) -> Result<Value> {
+        self.watch.steady()?;
         self.control.call(
             "click",
             json!({ "sessionKey": KEY, "displayId": self.id,
@@ -152,15 +242,24 @@ impl Rig<'_> {
         Ok(shot["data"].clone())
     }
 
-    /// Wait for the grant to end and its cleanup to be over, then check
-    /// that the pointer and front app are where they were.
-    fn check_put_back(&self, after: &str) -> Result<()> {
-        for _ in 0..80 {
+    /// Wait up to `seconds` for the grant to end and its cleanup to be over.
+    fn ended_within(&self, seconds: f64) -> Result<bool> {
+        let start = Instant::now();
+        loop {
             if self.status()?["grantActive"] == false && self.glow()?["state"] == "off" {
-                break;
+                return Ok(start.elapsed().as_secs_f64() <= seconds);
             }
-            sleep_ms(100);
+            if start.elapsed().as_secs_f64() > seconds {
+                return Ok(false);
+            }
+            sleep_ms(50);
         }
+    }
+
+    /// Check, once the grant is over, that the pointer and front app are
+    /// where they were.
+    fn check_put_back(&self, after: &str) -> Result<()> {
+        self.ended_within(8.)?;
         let (at, front) = (cursor(), probe(&["frontpid"])?);
         let glow = self.glow()?;
         check(
@@ -236,24 +335,21 @@ fn yolo(control: &Control) -> Result<()> {
     Ok(())
 }
 
-fn test(control: &Control, id: &Value, pid: &mut Option<i64>) -> Result<()> {
-    let of = |role: DisplayRole| -> Result<Vec<u64>> {
-        Ok(online_displays()?
-            .into_iter()
-            .filter(|d| d.role == role)
-            .map(|d| d.id)
-            .collect())
+fn test(
+    control: &Control,
+    id: &Value,
+    pid: &mut Option<i64>,
+    watch: &Watch,
+    simulate: bool,
+) -> Result<()> {
+    control.call("debugAutonomy", json!({ "lidClosed": simulate }))?;
+    let agents: Vec<u64> = match &watch.expected {
+        Lid::Closed(ids) => ids.iter().copied().map(u64::from).collect(),
+        Lid::ScreenOn => probe(&["agentids"])?
+            .lines()
+            .filter_map(|id| id.parse().ok())
+            .collect(),
     };
-    let simulated = !of(DisplayRole::User)?.is_empty();
-    e2e_println!(
-        "{}",
-        if simulated {
-            "SIMULATED: a screen of yours is on; this run doesn't show what macOS does with the lid closed"
-        } else {
-            "REAL: no screen of yours is online"
-        }
-    );
-    control.call("debugAutonomy", json!({ "lidClosed": simulated }))?;
 
     let launched = control.call(
         "launchApp",
@@ -271,6 +367,7 @@ fn test(control: &Control, id: &Value, pid: &mut Option<i64>) -> Result<()> {
     }
     let rig = Rig {
         control,
+        watch,
         id,
         window: frame["windowId"].clone(),
         middle: (
@@ -280,9 +377,10 @@ fn test(control: &Control, id: &Value, pid: &mut Option<i64>) -> Result<()> {
         pointer: cursor(),
         front,
     };
-    check_left(&rig, &of(DisplayRole::Agent)?)?;
+    check_left(&rig, &agents)?;
     check_menu(&rig)?;
-    check_lid_opens(&rig, simulated)
+    check_picture(&rig)?;
+    check_cover_lost(&rig, simulate)
 }
 
 fn check_left(rig: &Rig<'_>, agents: &[u64]) -> Result<()> {
@@ -336,7 +434,7 @@ fn check_menu(rig: &Rig<'_>) -> Result<()> {
     rig.check_put_back("after the menu")
 }
 
-fn check_lid_opens(rig: &Rig<'_>, simulated: bool) -> Result<()> {
+fn check_picture(rig: &Rig<'_>) -> Result<()> {
     let plain = rig.shot()?;
     rig.control
         .call("debugShow", json!({ "surface": "glow-live" }))?;
@@ -349,28 +447,62 @@ fn check_lid_opens(rig: &Rig<'_>, simulated: bool) -> Result<()> {
         plain.is_string() && plain == under && !shown_on(&glow).is_empty(),
         format!("same picture {}, glow {glow}", plain == under),
     );
+    Ok(())
+}
 
+/// How long the shell may take to see the loss, which without a display
+/// event is its once-a-second look, and to clean up.
+const END_S: f64 = 2.;
+
+fn check_cover_lost(rig: &Rig<'_>, simulate: bool) -> Result<()> {
+    e2e_println!(
+        "SIMULATED loss: a debug switch takes the glow's displays away; this doesn't test opening the lid"
+    );
     let held = rig.open_menu()?;
+    let left = held["popupHold"]["secondsLeft"]
+        .as_f64()
+        .context("setup: no pop-up hold")?;
+    // What ends the grant within END_S then isn't the hold's own end.
     ensure!(
-        !held["popupHold"].is_null(),
-        "setup: no pop-up hold: {held}"
+        left > END_S + 1.,
+        "setup: {left} s of the pop-up hold are left"
     );
     let before = rig.title()?;
-    rig.control.call(
-        "debugAutonomy",
-        if simulated {
-            json!({ "lidClosed": false })
-        } else {
-            json!({ "noUserScreen": true })
-        },
-    )?;
-    rig.check_put_back("once the glow lost its screens under a held menu")?;
-    sleep_ms(1500);
-    let (after, status) = (rig.title()?, rig.status()?);
+    let lose = |facts: Value| rig.control.call("debugAutonomy", facts);
+    lose(if simulate {
+        json!({ "lidClosed": false })
+    } else {
+        json!({ "noUserScreen": true })
+    })?;
+    let at = Instant::now();
+    let ended = rig.ended_within(END_S)?;
     check(
-        "nothing more was sent, and no grant opened again",
-        counts(&before) == counts(&after) && status["grantActive"] == false,
-        format!("{before} -> {after}; {status}"),
+        "the grant ends before the menu's hold would",
+        ended,
+        format!("{:.1} s, {left} s were left", at.elapsed().as_secs_f64()),
+    );
+    // Whatever the click finds, no display can show the glow now.
+    lose(json!({ "noUserScreen": true }))?;
+    ensure!(ended, "a grant still runs; no further click is tried");
+    rig.check_put_back("once the glow lost its displays under a held menu")?;
+    let refused = rig.click("left", (40, 14));
+    let status = rig.status()?;
+    if let Some(id) = status["requests"][0]["requestId"].as_str() {
+        rig.control.call(
+            "inputQueue",
+            json!({ "sessionKey": KEY, "displayId": rig.id, "action": "withdraw", "requestId": id }),
+        )?;
+    }
+    sleep_ms(500);
+    let after = rig.title()?;
+    check(
+        "a click on the open menu's item is refused for want of a screen, and nothing is sent",
+        refused
+            .as_ref()
+            .is_err_and(|e| format!("{e:#}").contains("noUserScreen"))
+            && counts(&before) == counts(&after)
+            && status["grantActive"] == false,
+        format!("{before} -> {after}; {refused:?}; {status}"),
     );
     Ok(())
 }

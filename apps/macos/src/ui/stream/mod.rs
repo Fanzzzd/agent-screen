@@ -112,8 +112,8 @@ impl Streams {
         self.active.get(&id).map(|s| s.latest.clone())
     }
 
-    /// Leave out of every running capture the status items that appeared
-    /// since it started. Lists shareable content off the main thread.
+    /// Leave out of every running capture the status items and Red Glow
+    /// windows that appeared since it started. Lists shareable content off the main thread.
     pub(crate) fn refresh_filters(&mut self, cx: &mut Context<Self>) {
         if self.refresh.as_ref().is_some_and(|task| !task.is_ready()) {
             return;

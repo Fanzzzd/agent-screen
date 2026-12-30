@@ -490,7 +490,7 @@ pub(super) fn mode_note(state: &Value) -> String {
     match request["waitingOn"].as_str() {
         Some("approval") | None => String::new(),
         Some("detached") if mode.acts() && last == Some(NO_USER_SCREEN) => format!(
-            "No screen can show the red glow now, as while the user's displays sleep ({NO_USER_SCREEN}). Real input runs only while the glow shows, so nothing runs this now, and a retry or input_queue wait answers the same until a screen is on: use a background action instead, or withdraw it and tell the user. "
+            "No screen can show the red glow now, as while the user's displays sleep ({NO_USER_SCREEN}). It needs one of the user's screens on or, with none of theirs connected, as with the lid closed, every connected Agent Display on: a user's screen that sleeps, or one dark Agent Display, rules it out. Real input runs only while the glow shows, so nothing runs this now, and a retry or input_queue wait answers the same until then: use a background action instead, or withdraw it and tell the user. "
         ),
         // The call that waited on it timed out: nothing runs it now.
         Some(on @ "detached") if mode.acts() => format!(
