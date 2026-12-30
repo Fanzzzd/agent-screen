@@ -10,7 +10,7 @@ use super::super::wire::own_windows;
 use super::super::{Args, reply};
 use super::drag_route::modifier_bits;
 use super::keyboard::app_busy;
-use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, popup_closed};
+use super::popups::{Aimed, aimed_at, aimed_popup, popup_closed};
 use super::{
     Acted, RunStop, check_pointer_bounds, finished, foreign_point_error, going_out,
     guard_prompt_point, note_sent, outside_menu_bar, show_pointer, stopped_input,
@@ -384,7 +384,6 @@ impl ClickCall<'_> {
         // under it. After a first press landed on it, a double click's second
         // has nowhere to go, as on a Close button.
         if clicked.closed && hit.is_none() && !stopped {
-            forget_shown(id);
             return Err(popup_closed(id, p));
         }
         if !stopped {

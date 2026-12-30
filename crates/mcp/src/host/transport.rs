@@ -5,7 +5,7 @@
 use crate::control::pictures::Pictures;
 use parking_lot::Mutex;
 use rmcp::RoleServer;
-use rmcp::model::{ClientNotification, JsonRpcMessage};
+use rmcp::model::{ClientNotification, GetExtensions, JsonRpcMessage};
 use rmcp::service::{RxJsonRpcMessage, TxJsonRpcMessage};
 use rmcp::transport::Transport;
 use std::future::{Future, poll_fn};
@@ -43,12 +43,23 @@ impl<T: Transport<RoleServer>> Transport<RoleServer> for NotingPictures<T> {
     }
 
     async fn receive(&mut self) -> Option<RxJsonRpcMessage<RoleServer>> {
-        let message = self.inner.receive().await?;
-        if let JsonRpcMessage::Notification(notification) = &message
-            && let ClientNotification::CancelledNotification(cancelled) = &notification.notification
-            && let Some(call) = &cancelled.params.request_id
-        {
-            self.pictures.lock().cancelled(call);
+        let mut message = self.inner.receive().await?;
+        match &mut message {
+            // Noted here: its handler starts later, and an answer can go out
+            // first.
+            JsonRpcMessage::Request(request) => {
+                let seen = self.pictures.lock().seen();
+                request.request.extensions_mut().insert(seen);
+            }
+            JsonRpcMessage::Notification(notification) => {
+                if let ClientNotification::CancelledNotification(cancelled) =
+                    &notification.notification
+                    && let Some(call) = &cancelled.params.request_id
+                {
+                    self.pictures.lock().cancelled(call);
+                }
+            }
+            _ => {}
         }
         Some(message)
     }

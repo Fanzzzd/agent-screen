@@ -74,6 +74,7 @@ pub(super) fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedAp
                     let result = match method.as_str() {
                         "windowState" => json!({"tree":"[1] button Save"}),
                         "elementAction" => json!({"route":"real_input"}),
+                        "click" => json!({"outdatesShots":true}),
                         "screenshot" => {
                             json!({"data":"AAAA","mimeType":"image/png","shotId":44})
                         }

@@ -8,7 +8,7 @@ use super::super::user_display::{
 use super::super::{Args, reply};
 use super::drag_route::{modifier_bits, pipe_drag, unmapped, web_route};
 use super::keyboard::{app_busy, busy_error, forwarder_stopped};
-use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, pointer_point, popup_closed};
+use super::popups::{Aimed, aimed_at, aimed_popup, pointer_point, popup_closed};
 use super::{
     Acted, GRAB, HOLDS, check_pointer_bounds, drag_to, ensure_still_acting, finished, global_in,
     going_out, guard_agent_point, live_generation, note_sent, outside_menu_bar, show_pointer,
@@ -283,7 +283,6 @@ impl DragCall<'_> {
             .drag(from, to, modifiers, aim.map(|aim| aim.window))
             .await
         else {
-            forget_shown(id);
             return Err(popup_closed(id, p));
         };
         if dragged != Sent::Nowhere {
@@ -412,7 +411,6 @@ pub(in crate::control::agent) async fn mouse_button_action(
         .button(point, down, modifiers, aim.map(|aim| aim.window))
         .await
     else {
-        forget_shown(id);
         return Err(popup_closed(id, p));
     };
     if let Some(window) = hit {

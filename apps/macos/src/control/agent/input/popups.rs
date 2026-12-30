@@ -10,13 +10,15 @@ use crate::model::{DisplayId, Displays, Rect};
 use agent_screen_mcp::protocol::ControlMethod;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::Duration;
 
 thread_local! {
-    /// The pop-up menus open on each display after the agent's last call.
-    static MENUS: std::cell::RefCell<std::collections::HashMap<DisplayId, Vec<u32>>> =
+    /// The pop-up menus open on each display after the agent's last call that
+    /// was no screenshot, and when that was (`tick`).
+    static MENUS: std::cell::RefCell<std::collections::HashMap<DisplayId, (u64, Vec<u32>)>> =
         std::cell::RefCell::new(std::collections::HashMap::new());
     /// The pop-up menus the agent's last input on each display closed,
     /// which may still be fading out.
@@ -28,62 +30,92 @@ thread_local! {
 
 use agent_screen_model::open_menu::{Aim, Listed, Menu, ReportedPopup};
 
-/// What a display was like as a screenshot of it began.
+/// A screenshot as it begins.
 pub(in crate::control::agent) struct ShotStart {
     lifetime: u64,
-    inputs: u64,
-    retires: bool,
+    began: u64,
+    /// Whether its caller names the pictures it has.
+    named: bool,
+    /// Whether a reported pop-up it does not show is gone, for a caller that
+    /// has it.
+    full: bool,
 }
 
 impl ShotStart {
-    /// None for a display that ended. `retires` says whether the picture ends
-    /// the guard of a reported pop-up it does not show.
+    /// None for a display that ended. `saw` is what the caller names, and
+    /// `full` whether it asked for a picture of the whole display. One that is
+    /// not still says what the caller's own pictures did.
     pub(in crate::control::agent) fn new<H>(
         displays: &Displays<H>,
         id: DisplayId,
-        retires: bool,
+        saw: Option<&[u64]>,
+        full: bool,
     ) -> Option<Self> {
+        let lifetime = displays.live_generation(id)?;
+        let told = guards(displays, id, saw, (0.0, 0.0)).is_some_and(|g| g.reported.is_none());
+        SHOTS.with(|m| m.borrow_mut().retain(|id, _| displays.get(*id).is_some()));
         Some(Self {
-            lifetime: displays.live_generation(id)?,
-            inputs: displays.get(id)?.inputs,
-            retires,
+            lifetime,
+            began: tick(),
+            named: saw.is_some(),
+            full: saw.is_some() && (full || told),
         })
     }
 }
 
-/// A screenshot's pop-ups, and the windows a press could reach, front to
+/// A screenshot's open menus, and the windows a press could reach, front to
 /// back, as it was taken.
 struct Shot {
-    serial: u64,
+    id: u64,
     start: ShotStart,
-    menus: Vec<Menu>,
+    menus: Vec<u32>,
     windows: Vec<Listed>,
-    /// Whether the agent is known to have it: its next click is aimed at what
-    /// it shows (`open_menu::aimed_popup`).
-    seen: bool,
 }
 
-/// A display's screenshots, oldest first. Several are seen when the agent took
-/// them at once: its click can be aimed at any of them.
+/// A display's newest screenshots, oldest first. A call names those it was
+/// made with, and is checked against them alone, whatever other calls saw or
+/// did since.
 #[derive(Default)]
 struct Shots {
-    list: Vec<Shot>,
-    /// The newest one dropped unseen, to keep to `UNSEEN_MAX`.
-    dropped: u64,
-    /// The newest one ever seen.
-    newest: u64,
+    list: VecDeque<Shot>,
+    /// What a caller that names none has: the last one it took, until its
+    /// next input.
+    unnamed: Option<u64>,
+    /// When the last input succeeded (`tick`).
+    input: u64,
 }
 
-/// Those of cancelled calls are never seen.
-const UNSEEN_MAX: usize = 16;
+const SHOTS_MAX: usize = 16;
+
+impl Shots {
+    /// The pictures a call was made with. None when one is no longer here.
+    fn named(&self, lifetime: Option<u64>, saw: Option<&[u64]>) -> Option<Vec<&Shot>> {
+        let find = |id: &u64| {
+            let mut live = self.list.iter();
+            live.find(|shot| shot.id == *id && Some(shot.start.lifetime) == lifetime)
+        };
+        match saw {
+            Some(saw) => saw.iter().map(find).collect(),
+            None => Some(self.unnamed.iter().filter_map(find).collect()),
+        }
+    }
+
+    /// Whether `named` say that the pop-up the last input reported is gone.
+    fn show_it_gone(&self, named: &[&Shot], popup: ReportedPopup) -> bool {
+        let shows =
+            |shot: &&Shot| agent_screen_model::popup_hold::visible(&shot.windows, popup.window);
+        let after = |shot: &&Shot| shot.start.full && shot.start.began > self.input;
+        named.iter().any(after) && !named.iter().any(shows)
+    }
+}
 
 /// The parameter that carries the pop-up a click, a press or a drag's
 /// press is aimed at from `handle` to the press (`Aimed`). Set by `handle`
 /// only.
 pub(in crate::control) const AIMED_POPUP: &str = "aimedPopup";
 
-/// The pop-up a press is aimed at: `open_menu::aimed_popup` of the agent's
-/// last screenshot, at the press's point.
+/// The pop-up a press is aimed at: `open_menu::aimed_popup` of a screenshot
+/// its call was made with, at the press's point.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub(in crate::control::agent) struct Aimed {
     /// The pop-up's window.
@@ -104,18 +136,6 @@ impl Aimed {
             "y": self.at.1,
             "bounds": [b.x, b.y, b.width, b.height],
         })
-    }
-
-    /// A refusal based only on a reported frame says nothing about
-    /// pop-ups elsewhere in the screenshot.
-    pub(in crate::control::agent) fn forget_if_shown(self, id: DisplayId) {
-        if shown_aims(id, self.at)
-            .iter()
-            .flatten()
-            .any(|shown| shown.window == self.window)
-        {
-            forget_shown(id);
-        }
     }
 }
 
@@ -223,7 +243,6 @@ pub(in crate::control::agent) async fn aimed_at(
         "input: a press at {at:?} now finds {hit:?} there, and the pop-up {} it is aimed at is at {frame:?}; nothing sent",
         aim.window
     );
-    aim.forget_if_shown(id);
     Err(popup_closed(id, p))
 }
 
@@ -271,9 +290,10 @@ pub(in crate::control::agent) const TYPED_UNDER_HOLD: &str = "The app stays in f
 async fn menu_still_open(
     id: DisplayId,
     method: ControlMethod,
+    saw: Option<&[u64]>,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
-    let seen = MENUS.with(|m| m.borrow().get(&id).cloned().unwrap_or_default());
+    let seen = open_menus(id, saw);
     if seen.is_empty() {
         return Ok(());
     }
@@ -281,8 +301,7 @@ async fn menu_still_open(
     if agent_screen_model::open_menu::input_may_go(&seen, &listed) {
         return Ok(());
     }
-    let open = agent_screen_model::open_menu::open(&listed);
-    MENUS.with(|m| m.borrow_mut().insert(id, open));
+    remember_menus(id, agent_screen_model::open_menu::open(&listed));
     let action = method.menu_closed_action();
     Err(ControlError::failed(format!(
         "{} macOS closes an app's open menu at the user's next click or key anywhere, on their own screen too. For a pop-up button or a web page's select, call act_on_element set_value with the item's exact full title: it chooses the item with the menu closed. Otherwise take a screenshot, open the menu again and choose its item in the next call, with act_on_element press on the item or a click on it",
@@ -332,15 +351,17 @@ pub(in crate::control::agent) async fn popup_at(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Option<Aimed>, ControlError> {
-    let mut aims = shown_aims(id, at);
-    if let Some(pixel) = real_pixel
-        && let Some(popup) = core.read_with(cx, |c, _| c.displays.get(id)?.reported_popup)
-    {
+    let saw = super::super::wire::saw_shots_arg(p);
+    let Some(Guards { mut aims, reported }) =
+        core.read_with(cx, |c, _| guards(&c.displays, id, saw.as_deref(), at))
+    else {
+        return Err(ControlError::failed(format!(
+            "Agent Screen no longer has the screenshot of display {id} this action is based on, so it can't tell what the action is aimed at, and nothing was sent. Take a screenshot and try again."
+        )));
+    };
+    if let Some((pixel, popup)) = real_pixel.zip(reported) {
         let scale = super::super::screenshot::display_scale(core, id, cx);
         let area = cg::display_bounds(id);
-        if aims.is_empty() {
-            aims.push(None);
-        }
         aims = aims
             .into_iter()
             .map(|aim| popup.real_click_aim(pixel, aim, area, scale))
@@ -360,14 +381,36 @@ pub(in crate::control::agent) async fn popup_at(
     check_aims(id, p, &aims, at, &now)
 }
 
-/// What each screenshot the agent has showed at `at`.
-fn shown_aims(id: DisplayId, at: (f64, f64)) -> Vec<Option<Aim>> {
+/// What a call's own screenshots guard its press at a point against.
+struct Guards {
+    /// What each of them showed there, at least one.
+    aims: Vec<Option<Aim>>,
+    /// The pop-up the last input reported, unless they show it is gone.
+    reported: Option<ReportedPopup>,
+}
+
+/// The guards of a call made with pictures `saw`. None when one of them is no
+/// longer known.
+fn guards<H>(
+    displays: &Displays<H>,
+    id: DisplayId,
+    saw: Option<&[u64]>,
+    at: (f64, f64),
+) -> Option<Guards> {
     SHOTS.with(|m| {
-        let shots = m.borrow();
-        let list = shots.get(&id).into_iter().flat_map(|shots| &shots.list);
-        list.filter(|shot| shot.seen)
-            .map(|shot| agent_screen_model::open_menu::aimed_popup(&shot.windows, at))
-            .collect()
+        let (all, none) = (m.borrow(), Shots::default());
+        let shots = all.get(&id).unwrap_or(&none);
+        let named = shots.named(displays.live_generation(id), saw)?;
+        let aim = |shot: &&Shot| agent_screen_model::open_menu::aimed_popup(&shot.windows, at);
+        let mut aims: Vec<_> = named.iter().map(aim).collect();
+        if aims.is_empty() {
+            aims.push(None);
+        }
+        let reported = displays.get(id).and_then(|display| display.reported_popup);
+        Some(Guards {
+            aims,
+            reported: reported.filter(|popup| !shots.show_it_gone(&named, *popup)),
+        })
     })
 }
 
@@ -402,18 +445,7 @@ fn check_aim(
     if agent_screen_model::open_menu::aim_holds(&aim, at, now) {
         return Ok(target);
     }
-    target.forget_if_shown(id);
     Err(popup_closed(id, p))
-}
-
-/// Forget the screenshot after a shown pop-up closes. A reported frame still guards
-/// real clicks until the next successful input or `confirm_shots`.
-pub(in crate::control::agent) fn forget_shown(id: DisplayId) {
-    SHOTS.with(|m| {
-        if let Some(shots) = m.borrow_mut().get_mut(&id) {
-            shots.list.retain(|shot| !shot.seen);
-        }
-    });
 }
 
 /// What the last background click on display `id` showed about its app's
@@ -431,144 +463,72 @@ pub(in crate::control::agent) async fn finish_menu_close(
     core: &Entity<Core>,
     id: DisplayId,
     method: ControlMethod,
+    saw: Option<&[u64]>,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
     let closed = CLOSED.with(|m| m.borrow_mut().remove(&id).unwrap_or_default());
     until_faded(core, id, closed, cx).await;
-    menu_still_open(id, method, cx).await
+    menu_still_open(id, method, saw, cx).await
 }
 
-pub(in crate::control::agent) fn open_menus(id: DisplayId) -> Vec<u32> {
-    MENUS.with(|m| m.borrow().get(&id).cloned().unwrap_or_default())
+/// The menus open for a call made with pictures `saw`: as the newest of them
+/// showed, or as the last other call left them after it.
+pub(in crate::control::agent) fn open_menus(id: DisplayId, saw: Option<&[u64]>) -> Vec<u32> {
+    let (checked, open) = MENUS.with(|m| m.borrow().get(&id).cloned().unwrap_or_default());
+    SHOTS.with(|m| {
+        let all = m.borrow();
+        let newest = all.get(&id).and_then(|shots| {
+            let saw = saw.unwrap_or(shots.unnamed.as_slice());
+            shots.list.iter().rfind(|shot| saw.contains(&shot.id))
+        });
+        newest
+            .filter(|shot| shot.start.began > checked)
+            .map_or(open, |shot| shot.menus.clone())
+    })
 }
 
-/// Keep a screenshot until `confirm_shot` or `shot_sent`, and number it.
-/// None when `WindowServer` did not say what was on the display (`listed`,
-/// its pop-ups and the windows a press can reach) or the display ended.
+fn remember_menus(id: DisplayId, open: Vec<u32>) {
+    MENUS.with(|m| m.borrow_mut().insert(id, (tick(), open)));
+}
+
+/// Keep a screenshot for the calls made with it, and number it. None when
+/// `WindowServer` did not say what was on the display (`listed`, its pop-ups
+/// and the windows a press can reach) or the display ended.
 pub(in crate::control::agent) fn remember_shot(
-    id: DisplayId,
+    display: DisplayId,
     start: Option<ShotStart>,
     listed: Option<(Vec<Menu>, Vec<Listed>)>,
 ) -> Option<u64> {
     let (start, (menus, windows)) = start.zip(listed)?;
-    let serial = next_serial();
+    let id = tick();
     SHOTS.with(|m| {
         let mut shots = m.borrow_mut();
-        let shots = shots.entry(id).or_default();
-        shots.list.push(Shot {
-            serial,
-            start,
-            menus,
-            windows,
-            seen: false,
-        });
-        let mut unseen = shots.list.iter().filter(|shot| !shot.seen);
-        if let Some(oldest) = unseen.next().map(|shot| shot.serial)
-            && unseen.count() == UNSEEN_MAX
-        {
-            shots.dropped = oldest;
-            shots.list.retain(|shot| shot.serial != oldest);
+        let shots = shots.entry(display).or_default();
+        if !start.named {
+            shots.unnamed = Some(id);
         }
+        if shots.list.len() == SHOTS_MAX {
+            shots.list.pop_front();
+        }
+        shots.list.push_back(Shot {
+            id,
+            start,
+            menus: agent_screen_model::open_menu::open(&menus),
+            windows,
+        });
     });
-    Some(serial)
+    Some(id)
 }
 
-/// Counts from the time in microseconds, so a client that outlives this app
-/// never names a picture of the next one, and JSON numbers hold it exactly.
-fn next_serial() -> u64 {
+/// The order of screenshots, inputs and menu checks. Counts from the time in
+/// microseconds, so a client that outlives this app never names a picture of
+/// the next one, and JSON numbers hold it exactly.
+fn tick() -> u64 {
     static NEXT: std::sync::LazyLock<AtomicU64> = std::sync::LazyLock::new(|| {
         let since = std::time::SystemTime::now().duration_since(std::time::UNIX_EPOCH);
         AtomicU64::new(since.map_or(1, |t| u64::try_from(t.as_micros()).unwrap_or(1)))
     });
     NEXT.fetch_add(1, Ordering::Relaxed)
-}
-
-/// Picture `serial` went to a client that does not say which pictures it has:
-/// it counts as seen, and a reported pop-up keeps its guard.
-pub(in crate::control::agent) fn shot_sent(id: DisplayId, serial: u64) {
-    SHOTS.with(|m| {
-        if let Some(shots) = m.borrow_mut().get_mut(&id) {
-            shots.newest = serial;
-            shots.list.retain(|shot| !shot.seen);
-            for shot in shots.list.iter_mut().filter(|shot| shot.serial == serial) {
-                shot.seen = true;
-                remember_menus(id, &shot.menus);
-            }
-        }
-    });
-}
-
-fn remember_menus(id: DisplayId, menus: &[Menu]) {
-    let open = agent_screen_model::open_menu::open(menus);
-    MENUS.with(|m| m.borrow_mut().insert(id, open));
-}
-
-/// The caller of `method` has pictures `serials` of display `id`. Refused when
-/// what it is aimed at is not known.
-pub(in crate::control::agent) fn saw_shots(
-    core: &Entity<Core>,
-    id: DisplayId,
-    method: Option<ControlMethod>,
-    serials: &[u64],
-    cx: &mut AsyncApp,
-) -> Result<(), ControlError> {
-    let known = core.update(cx, |c, _| confirm_shots(&mut c.displays, id, serials));
-    if known || !method.is_some_and(ControlMethod::checks_aimed_popup) {
-        return Ok(());
-    }
-    Err(ControlError::failed(format!(
-        "too many screenshots of display {id} were taken at once to tell what this action is aimed at, so nothing was sent. Take one screenshot and try again."
-    )))
-}
-
-/// The caller has pictures `serials` of display `id`: its next click is aimed
-/// at what one of them shows. The newest says which menus are open, and a
-/// reported pop-up that none of them shows is gone. An input after a picture
-/// began outdates what it says of both.
-///
-/// False when one of them was dropped unnamed, so what the click is aimed at
-/// is not known.
-fn confirm_shots<H>(displays: &mut Displays<H>, id: DisplayId, serials: &[u64]) -> bool {
-    let lifetime = displays.live_generation(id);
-    SHOTS.with(|m| {
-        let mut shots = m.borrow_mut();
-        let Some((shots, display)) = shots.get_mut(&id).zip(displays.get_mut(id)) else {
-            return true;
-        };
-        let known = serials.iter().all(|serial| {
-            *serial > shots.dropped || shots.list.iter().any(|shot| shot.serial == *serial)
-        });
-        let (mut arrived, mut retires) = (false, false);
-        for shot in &mut shots.list {
-            if shot.seen || !serials.contains(&shot.serial) || Some(shot.start.lifetime) != lifetime
-            {
-                continue;
-            }
-            shot.seen = true;
-            arrived = true;
-            if shot.serial > shots.newest {
-                shots.newest = shot.serial;
-                if shot.start.inputs == display.inputs {
-                    remember_menus(id, &shot.menus);
-                    retires |= shot.start.retires;
-                }
-            }
-        }
-        if arrived && let Some(oldest) = serials.iter().min() {
-            shots
-                .list
-                .retain(|shot| !shot.seen || shot.serial >= *oldest);
-        }
-        if retires
-            && let Some(popup) = display.reported_popup
-            && !shots.list.iter().any(|shot| {
-                shot.seen && agent_screen_model::popup_hold::visible(&shot.windows, popup.window)
-            })
-        {
-            display.reported_popup = None;
-        }
-        known
-    })
 }
 
 /// Use the exact screenshot pixels named by `describe_popup`, including
@@ -586,7 +546,8 @@ fn reported_popup(popup: &Value) -> Option<ReportedPopup> {
     })
 }
 
-/// A successful input replaces the last snapshot and reported frame.
+/// A successful input replaces the reported frame, and outdates what earlier
+/// screenshots say of it.
 /// A display reclaimed as a Spare must never inherit the old call's reply.
 pub(in crate::control::agent) fn record_input_popup<H>(
     displays: &mut Displays<H>,
@@ -597,8 +558,11 @@ pub(in crate::control::agent) fn record_input_popup<H>(
     if displays.is_same_live_display(id, generation)
         && let Some(display) = displays.get_mut(id)
     {
-        forget_shown(id);
-        display.inputs += 1;
+        SHOTS.with(|m| {
+            let mut shots = m.borrow_mut();
+            let shots = shots.entry(id).or_default();
+            (shots.input, shots.unnamed) = (tick(), None);
+        });
         display.reported_popup = reply.get("popup").and_then(reported_popup);
     }
 }
@@ -653,7 +617,7 @@ fn finish_menu_check(
         let closed = agent_screen_model::open_menu::closed_by(seen, &menus);
         CLOSED.with(|m| m.borrow_mut().insert(id, closed));
     }
-    MENUS.with(|m| m.borrow_mut().insert(id, menus));
+    remember_menus(id, menus);
 }
 
 #[test]
@@ -710,7 +674,7 @@ fn an_old_input_cannot_clear_the_reclaimed_displays_popup() {
 }
 
 #[test]
-fn refusing_a_reported_panel_keeps_the_screenshot_guard_for_another_panel() {
+fn a_reported_panel_and_the_one_the_screenshot_shows_both_guard() {
     let id = 42;
     let main = Listed {
         window: 1,
@@ -728,17 +692,11 @@ fn refusing_a_reported_panel_keeps_the_screenshot_guard_for_another_panel() {
         bounds: Rect::new(400.0, 100.0, 200.0, 100.0),
         ..main
     };
-    let start = ShotStart {
-        lifetime: 1,
-        inputs: 0,
-        retires: true,
-    };
-    let shot = remember_shot(id, Some(start), Some((vec![], vec![other, main])));
-    shot_sent(id, shot.unwrap());
+    let shown = [other, main];
     let click = |at: (f64, f64), button: &str, now: &[Listed]| {
         let params = json!({"x": at.0, "y": at.1, "button": button, "realInput": true});
         let p = Args::new(params.as_object().unwrap());
-        let shown = shown_aims(id, at).into_iter().next().flatten();
+        let shown = agent_screen_model::open_menu::aimed_popup(&shown, at);
         let aim = reported.real_click_aim(at, shown, main.bounds, 1.0);
         check_aims(id, &p, &[aim.unwrap()], at, now)
     };

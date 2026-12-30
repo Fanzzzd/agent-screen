@@ -458,9 +458,7 @@ impl Control {
         params: Value,
         cancel: &CancellationToken,
     ) -> Result<WireCall, ControlError> {
-        let display = (method == ControlMethod::Screenshot)
-            .then(|| params["displayId"].as_i64())
-            .flatten();
+        let display = params["displayId"].as_i64();
         let (id, rx) = match self
             .send_cancellable(connection, method, params, cancel)
             .await?
@@ -478,8 +476,8 @@ impl Control {
             }
             reply = rx => reply.unwrap_or_else(|_| Err(closed("the connection dropped"))),
         };
-        if let Ok(reply) = &reply {
-            pictures::note_picture(display, reply);
+        if let Ok(reply) = &mut reply {
+            self.note_reply(method, display, reply);
         }
         collect_reply_turns(&mut reply);
         Ok(WireCall::Replied(reply))
@@ -495,7 +493,7 @@ impl Control {
         if cancel.is_cancelled() {
             return Ok(SentRequest::CancelledBeforeWrite);
         }
-        let params = pictures::with_pictures(method, with_session(params));
+        let params = pictures::with_pictures(with_session(params));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut line =
             serde_json::to_vec(&json!({ "id": id, "method": method.as_ref(), "params": params }))

@@ -102,16 +102,30 @@ impl McpClient {
         .await;
     }
 
+    /// The app does not say that this outdates the client's pictures.
+    async fn point(&mut self, id: u64) {
+        self.call(
+            id,
+            json!({"action":"mouse_move","coordinate":[1,1],"screenshot":false}),
+        )
+        .await;
+        self.answer(id).await;
+    }
+
     async fn cancel(&mut self, id: u64) {
         self.send(cancelled(id)).await;
     }
 
     async fn next(&mut self) -> Value {
+        serde_json::from_slice(&self.rest_of_line().await).unwrap()
+    }
+
+    async fn rest_of_line(&mut self) -> Vec<u8> {
         let mut line = Vec::new();
         while line.last() != Some(&b'\n') {
             line.push(self.from_host.read_u8().await.unwrap());
         }
-        serde_json::from_slice(&line).unwrap()
+        line
     }
 
     async fn answer(&mut self, id: u64) {
@@ -157,6 +171,10 @@ async fn a_picture_that_was_sent_goes_with_the_next_call() {
     client.click(4).await;
     client.answer(4).await;
     assert_eq!(client.said("click")[1], json!([44]));
+    // What that click changed, the picture no longer shows.
+    client.click(5).await;
+    client.answer(5).await;
+    assert_eq!(client.said("click")[2], json!([]));
 }
 
 #[tokio::test]
@@ -168,14 +186,14 @@ async fn a_picture_is_not_seen_while_its_answer_is_being_written() {
     assert_eq!(client.from_host.read_u8().await.unwrap(), b'{');
     client.click(2).await;
     client.arrived("click").await;
-    assert_eq!(client.said("click"), [Value::Null]);
+    assert_eq!(client.said("click"), [json!([])]);
     // The client drops the answer it did not finish reading.
     client.cancel(1).await;
-    while client.from_host.read_u8().await.unwrap() != b'\n' {}
+    client.rest_of_line().await;
     client.answer(2).await;
     client.click(3).await;
     client.answer(3).await;
-    assert_eq!(client.said("click"), [Value::Null, Value::Null]);
+    assert_eq!(client.said("click"), [json!([]), json!([])]);
 }
 
 /// The tool ended with its picture, but rmcp reads the client's cancel
@@ -198,12 +216,41 @@ async fn an_answer_dropped_after_its_tool_ended_is_not_seen() {
         dropped += usize::from(client.next().await["id"] == 2);
         client.click(3).await;
         client.answer(3).await;
-        assert_eq!(client.said("click"), [Value::Null, Value::Null]);
+        assert_eq!(client.said("click"), [json!([]), json!([])]);
         if dropped == 8 {
             return;
         }
     }
     panic!("rmcp dropped {dropped} of 200 answers");
+}
+
+/// The runtime runs tasks in the order they wake: the host reads the click,
+/// then the last byte of the answer goes out, then the click's own task
+/// starts.
+#[tokio::test]
+async fn a_click_the_host_has_read_does_not_claim_a_picture_sent_before_it_starts() {
+    async fn asked(buffer: usize) -> McpClient {
+        let mut client = McpClient::new(gated_app(SCREENSHOT, picture(47)), buffer).await;
+        client.app.release.notify_one();
+        client.look(1).await;
+        client
+    }
+    let answer = asked(ROOMY).await.rest_of_line().await.len();
+    let mut client = asked(answer - 2).await;
+    client.from_host.read_u8().await.unwrap();
+    // The host fills the room that made, and has one byte left to write.
+    for _ in 0..20 {
+        tokio::task::yield_now().await;
+    }
+    client.click(2).await;
+    let mut most = vec![0; answer - 2];
+    client.from_host.read_exact(&mut most).await.unwrap();
+    client.arrived("click").await;
+    assert_eq!(client.rest_of_line().await, b"\n");
+    client.answer(2).await;
+    client.click(3).await;
+    client.answer(3).await;
+    assert_eq!(client.said("click"), [json!([]), json!([47])]);
 }
 
 #[tokio::test]
@@ -216,15 +263,49 @@ async fn a_cancelled_screenshot_leaves_the_one_beside_it_seen() {
     client.answer(2).await;
     client.app.release.notify_one();
     client.answer(1).await;
-    client.click(3).await;
-    client.answer(3).await;
+    client.point(3).await;
     client.cancel(1).await;
-    client.click(4).await;
-    client.answer(4).await;
-    let mut both: Vec<u64> = serde_json::from_value(client.said("click")[0].clone()).unwrap();
-    both.sort_unstable();
-    assert_eq!(both, [44, 45]);
-    assert_eq!(client.said("click")[1], json!([44]));
+    client.point(4).await;
+    assert_eq!(client.said("move"), [json!([44, 45]), json!([44])]);
+}
+
+#[tokio::test]
+async fn a_screenshot_cancelled_once_sent_gives_back_the_one_it_replaced() {
+    let mut client = McpClient::new(gated_app(SCREENSHOT, picture(48)), ROOMY).await;
+    client.app.release.notify_one();
+    client.look(1).await;
+    client.answer(1).await;
+    client.look(2).await;
+    client.answer(2).await;
+    client.point(3).await;
+    client.cancel(2).await;
+    client.point(4).await;
+    assert_eq!(client.said("move"), [json!([44]), json!([48])]);
+}
+
+#[tokio::test]
+async fn a_call_keeps_the_picture_it_was_made_with_while_others_take_new_ones() {
+    let mut client = McpClient::new(gated_app(SCREENSHOT, picture(49)), ROOMY).await;
+    client.app.release.notify_one();
+    client.look(1).await;
+    client.answer(1).await;
+    client
+        .call(
+            2,
+            json!({"action":"wait","duration":0.3,"screenshot":false,
+            "then":[{"action":"left_click","coordinate":[1,1]},
+                {"action":"left_click","coordinate":[1,1]}]}),
+        )
+        .await;
+    client.look(3).await;
+    client.answer(3).await;
+    client.point(4).await;
+    assert_eq!(client.said("move"), [json!([44])]);
+    client.answer(2).await;
+    // What the first click changed, the old picture no longer shows.
+    assert_eq!(client.said("click"), [json!([49]), json!([])]);
+    client.point(5).await;
+    assert_eq!(client.said("move")[1], json!([44]));
 }
 
 #[tokio::test]
@@ -241,7 +322,7 @@ async fn a_click_sent_beside_a_screenshot_does_not_claim_its_picture() {
     client.arrived("click").await;
     client.app.release.notify_one();
     client.answer(2).await;
-    assert_eq!(client.said("click"), [Value::Null, Value::Null]);
+    assert_eq!(client.said("click"), [json!([]), json!([])]);
     client.click(3).await;
     client.answer(3).await;
     assert_eq!(client.said("click")[2], json!([46]));

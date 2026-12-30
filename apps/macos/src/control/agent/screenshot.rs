@@ -219,8 +219,13 @@ pub(super) async fn screenshot(
     // The picture that follows an action comes with the reply that reports the
     // action's pop-up, and a zoom shows only part of the display. Neither
     // tells the agent that the reported pop-up is gone.
-    let retires = !opts.settle && region.is_none();
-    let start = core.read_with(cx, |c, _| ShotStart::new(&c.displays, id, retires));
+    let full = !opts.settle && region.is_none();
+    let saw = super::wire::saw_shots_arg(p);
+    let start = core.read_with(cx, |c, _| {
+        (binding.kind != crate::model::DisplayKind::User)
+            .then(|| ShotStart::new(&c.displays, id, saw.as_deref(), full))
+            .flatten()
+    });
     let (shot, listed) = cx
         .background_executor()
         .spawn(async move {
@@ -236,8 +241,8 @@ pub(super) async fn screenshot(
         live_user_display_guard(core, &binding, cx)?;
     }
     let mut result = shot.into_json();
-    if let Some(serial) = remember_shot(id, start, listed) {
-        result["shotId"] = json!(serial);
+    if let Some(shot) = remember_shot(id, start, listed) {
+        result["shotId"] = json!(shot);
     }
     result["scale"] = json!(scale);
     add_strayed(core, id, &mut result, cx);

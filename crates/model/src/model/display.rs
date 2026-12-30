@@ -65,9 +65,6 @@ pub struct Display<H> {
     pub pointer: Option<AgentPointer>,
     /// The last input's pop-up, even if it closed before the screenshot.
     pub reported_popup: Option<crate::open_menu::ReportedPopup>,
-    /// How many inputs succeeded, so a screenshot can tell whether one came
-    /// after it began.
-    pub inputs: u64,
     pub(crate) handover_serial: u64,
     /// Monotonic per-window record version on this display, bumped whenever a
     /// record is claimed, moved, handed over, transferred, or forgotten (#413).

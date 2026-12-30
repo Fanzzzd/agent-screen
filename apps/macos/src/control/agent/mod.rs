@@ -23,7 +23,7 @@ use self::displays::lifetime::ended_error;
 use self::input::forget_grab;
 use self::input::popups::{
     TYPED_UNDER_HOLD, finish_menu_close, open_menus, popup_still_open, record_input_popup,
-    saw_shots, shot_sent, update_menus,
+    update_menus,
 };
 use self::user_display::is_user_display;
 use self::windows::opened::forget_action;
@@ -182,10 +182,7 @@ pub(crate) async fn handle(
     let input_generation = shown
         .filter(|_| !user_disp && effects.is_some_and(ControlMethod::clears_shown_popups_on_ok))
         .and_then(|id| input::live_generation(&core, id, cx));
-    let saw = wire::take_saw_shots(&mut p);
-    if !user_disp && let Some((id, saw)) = shown.zip(saw.as_deref()) {
-        saw_shots(&core, id, effects, saw, cx)?;
-    }
+    let saw = wire::saw_shots_arg(&Args::new(&p));
     if let Some(id) = shown {
         before_input(&core, id, effects, user_disp, &mut p, cx).await?;
     }
@@ -195,7 +192,7 @@ pub(crate) async fn handle(
             (hold.owner.display == id).then_some(hold.request)
         })
     });
-    let seen = shown.map(open_menus).unwrap_or_default();
+    let seen = shown.map_or_else(Vec::new, |id| open_menus(id, saw.as_deref()));
     let mut reply = handle_one(&core, connection, method, &call, &p, cx).await;
     let listed_menu = parsed == Some(ControlMethod::ElementAction)
         && reply.as_ref().is_ok_and(|out| out.contains_key("menu"));
@@ -207,11 +204,15 @@ pub(crate) async fn handle(
     // Turn and menu checks can finish out of order. Record the input's
     // pop-up before either yields to another call on this display.
     if !listed_menu
-        && let (Some(id), Some(generation), Ok(object)) = (shown, input_generation, &reply)
+        && let (Some(id), Some(generation), Ok(object)) = (shown, input_generation, &mut reply)
     {
         core.update(cx, |c, _| {
             record_input_popup(&mut c.displays, id, generation, object);
         });
+        // The host takes this out, and names the caller's pictures no more.
+        if saw.is_some() {
+            object.insert("outdatesShots".into(), Value::Bool(true));
+        }
     }
     if let Some(call_turn) = call_turn {
         call_turn.end(&core, cx);
@@ -230,15 +231,12 @@ pub(crate) async fn handle(
             .filter(|_| parsed == Some(ControlMethod::PlaceWindow))
     });
     note_turn_after(&core, call, agent_call, turn_call.is_some(), &mut reply, cx).await;
-    if !user_disp && let Some(id) = shown {
-        if effects == Some(ControlMethod::Screenshot) {
-            let serial = reply.as_ref().ok().and_then(|r| r.get("shotId")?.as_u64());
-            if let Some(serial) = serial.filter(|_| saw.is_none()) {
-                shot_sent(id, serial);
-            }
-        } else {
-            update_menus(id, effects, seen, held.is_some(), &mut reply, cx).await;
-        }
+    // A screenshot says itself which menus are open.
+    if !user_disp
+        && effects != Some(ControlMethod::Screenshot)
+        && let Some(id) = shown
+    {
+        update_menus(id, effects, seen, held.is_some(), &mut reply, cx).await;
     }
     if let Some(request) = held
         && let Some(op) = effects.filter(|op| agent_screen_model::popup_hold::is_next_input(*op))
@@ -432,7 +430,8 @@ async fn before_input(
     {
         // A menu the last input closed, as Return choosing its item, may
         // still be fading out, and a click then gets lost.
-        finish_menu_close(core, id, m, cx).await?;
+        let saw = wire::saw_shots_arg(&Args::new(p));
+        finish_menu_close(core, id, m, saw.as_deref(), cx).await?;
     }
     // The pop-up a click, a press or a drag's press is aimed at goes with
     // the call to whichever route takes it, and into the Input Queue with

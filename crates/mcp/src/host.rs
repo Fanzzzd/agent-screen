@@ -211,9 +211,10 @@ impl ServerHandler for Host {
             (outcome, control::TURNS.with(std::cell::RefCell::take))
         });
         let run = control::SESSION_KEY.scope(session.key.clone(), run);
+        let seen = context.extensions.get().cloned().unwrap_or_default();
         let ((outcome, turns), picture) = self
             .control
-            .noting_picture(context.id.clone(), &session.key, run)
+            .with_seen(context.id.clone(), &session.key, seen, run)
             .instrument(span.clone())
             .await;
         let outcome = tools::with_turns(outcome, &turns).map_err(|error| {
