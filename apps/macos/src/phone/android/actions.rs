@@ -1,6 +1,6 @@
 //! A `PhoneAction` as `adb shell` commands, one process per input event.
 
-use super::adb_exec::{run_adb, run_adb_transport_checked, shell_arg};
+use super::adb_exec::{run_adb_transport, run_adb_transport_checked, shell_arg};
 use super::devices::parse_wm_size;
 use super::{ADB_ASCII_CHUNK_LEN, CMD_TIMEOUT};
 use crate::phone::PhoneAction;
@@ -24,8 +24,9 @@ fn adb_checked(
     args: &[&str],
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    let transport = crate::phone::hub::verified_transport_at_generation(&info.id, expected_gen)?;
-    run_adb_transport_checked(&transport, args, timeout)
+    let (transport, adb_epoch) =
+        crate::phone::hub::verified_transport_at_generation(&info.id, expected_gen)?;
+    run_adb_transport_checked(&transport, adb_epoch, args, timeout)
 }
 
 /// `action` through `adb shell` commands, one process per input event.
@@ -305,9 +306,10 @@ fn type_text(info: &PhoneInfo, expected_gen: u64, text: &str) -> Result<Option<S
     {
         return Err("text has control characters the phone's shell cannot take".into());
     }
-    let transport = crate::phone::hub::verified_transport_at_generation(&info.id, expected_gen)?;
+    let (transport, adb_epoch) =
+        crate::phone::hub::verified_transport_at_generation(&info.id, expected_gen)?;
     let cmd = format!("cmd clipboard set '{}'", text.replace('\'', "'\\''"));
-    match run_adb(&["-t", &transport, "shell", &cmd], CMD_TIMEOUT) {
+    match run_adb_transport(&transport, adb_epoch, &["shell", &cmd], CMD_TIMEOUT) {
         Ok(out) if clipboard_set_succeeded(out.status.success(), &out.stdout, &out.stderr) => {
             tracing::warn!(
                 "android {serial}: scrcpy unavailable for non-ASCII text; pasting via Android cmd clipboard"

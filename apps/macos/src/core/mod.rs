@@ -547,8 +547,8 @@ impl Core {
             if !info.available {
                 crate::phone::revoke_route_generation(&info.id);
                 crate::phone::cancel_pending_viewer_input(&info.id);
-            } else if let Some(transport) = self.catalog.transport(&info.id) {
-                crate::phone::set_verified_transport(&info.id, transport.to_owned());
+            } else if let Some((transport, adb_epoch)) = self.catalog.transport(&info.id) {
+                crate::phone::set_verified_transport(&info.id, transport.to_owned(), adb_epoch);
             }
         }
         self.phone_streams.update(cx, |streams, cx| {

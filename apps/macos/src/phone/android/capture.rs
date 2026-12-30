@@ -13,8 +13,9 @@ fn adb_checked(
     args: &[&str],
     timeout: Duration,
 ) -> Result<Vec<u8>, String> {
-    let transport = crate::phone::hub::verified_transport_at_generation(&info.id, expected_gen)?;
-    run_adb_transport_checked(&transport, args, timeout)
+    let (transport, adb_epoch) =
+        crate::phone::hub::verified_transport_at_generation(&info.id, expected_gen)?;
+    run_adb_transport_checked(&transport, adb_epoch, args, timeout)
 }
 
 /// Capture a PNG screenshot directly from the verified device transport

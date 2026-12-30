@@ -40,8 +40,8 @@ pub(crate) struct Catalog {
     added: Added,
     pub(crate) found: BTreeMap<PhoneId, PhoneInfo>,
     hardware: BTreeMap<PhoneId, String>,
-    /// Verified ADB transport IDs from the latest scan, keyed by `PhoneId`.
-    transports: BTreeMap<PhoneId, String>,
+    /// Verified ADB `(transport_id, adb_epoch)` from the latest scan, keyed by `PhoneId`.
+    transports: BTreeMap<PhoneId, (String, u64)>,
     /// Phones whose identity the latest scan read.
     identified: BTreeSet<PhoneId>,
     /// When the latest applied scan started, as `Discovery::started`.
@@ -257,13 +257,14 @@ impl Catalog {
         }
         for id in &revoked {
             self.added.0.remove(id);
-            self.transports.remove(id);
         }
         revoked
     }
 
-    pub(crate) fn transport(&self, id: &str) -> Option<&str> {
-        self.transports.get(id).map(String::as_str)
+    pub(crate) fn transport(&self, id: &str) -> Option<(&str, u64)> {
+        self.transports
+            .get(id)
+            .map(|(tid, epoch)| (tid.as_str(), *epoch))
     }
 
     pub(crate) fn asked(&self, info: &PhoneInfo) -> Asked {
@@ -304,7 +305,10 @@ impl Catalog {
     }
 
     pub(crate) fn can_select(&self, info: &PhoneInfo) -> bool {
-        !is_android(info) || (info.available && self.identified.contains(&info.id))
+        !is_android(info)
+            || (info.available
+                && self.identified.contains(&info.id)
+                && self.transports.contains_key(&info.id))
     }
 
     fn select(&mut self, id: &str) -> bool {
@@ -497,6 +501,11 @@ mod tests {
                 .filter(|(_, key)| !key.is_empty())
                 .map(|(addr, key)| (android_id(addr), (*key).to_owned()))
                 .collect(),
+            transports: entries
+                .iter()
+                .filter(|(_, key)| !key.is_empty())
+                .map(|(addr, key)| (android_id(addr), (format!("t-{key}"), 0)))
+                .collect(),
             ..Discovery::default()
         }
     }
@@ -652,6 +661,15 @@ mod tests {
             std::slice::from_ref(&id)
         );
         assert!(!catalog.selected(&id));
+        // The replacement's own verified transport stays selectable immediately.
+        assert_eq!(catalog.transport(&id), Some(("t-second", 0)));
+        assert!(catalog.select(&id));
+
+        // An Android device without a verified transport cannot be selected.
+        let mut no_transport = scan(&[("usb-missing-tid", "third")]);
+        no_transport.transports.clear();
+        catalog.update(no_transport);
+        assert!(!catalog.select(&android_id("usb-missing-tid")));
     }
 
     #[test]

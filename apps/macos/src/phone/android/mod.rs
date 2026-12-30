@@ -37,30 +37,34 @@ pub(crate) use driver::{
 /// and reuse ports, so theirs is the name of the virtual device. Some makers
 /// ship every device with one serial; such a device is known by the ID Linux
 /// makes at each start, until it restarts.
-fn identity(serial: &str, transport: &str) -> Option<String> {
+fn identity(serial: &str, transport: &str, adb_epoch: u64) -> Option<String> {
     if serial.starts_with("emulator-") {
         return ["ro.boot.qemu.avd_name", "ro.kernel.qemu.avd_name"]
             .into_iter()
-            .filter_map(|name| property(transport, name))
+            .filter_map(|name| property(transport, adb_epoch, name))
             .find(|name| is_plain(name))
             .map(|name| format!("avd:{name}"));
     }
-    let value = property(transport, "ro.serialno")?;
+    let value = property(transport, adb_epoch, "ro.serialno")?;
     if is_unique(&value) {
         return Some(value);
     }
-    read(transport, &["cat", "/proc/sys/kernel/random/boot_id"])
-        .filter(|id| is_unique(id))
-        .map(|id| format!("boot:{id}"))
+    read(
+        transport,
+        adb_epoch,
+        &["cat", "/proc/sys/kernel/random/boot_id"],
+    )
+    .filter(|id| is_unique(id))
+    .map(|id| format!("boot:{id}"))
 }
 
-fn property(transport: &str, name: &str) -> Option<String> {
-    read(transport, &["getprop", name])
+fn property(transport: &str, adb_epoch: u64, name: &str) -> Option<String> {
+    read(transport, adb_epoch, &["getprop", name])
 }
 
-fn read(transport: &str, command: &[&str]) -> Option<String> {
-    let args = [&["-t", transport, "shell"], command].concat();
-    let out = adb_exec::run_adb(&args, Duration::from_secs(2))
+fn read(transport: &str, adb_epoch: u64, command: &[&str]) -> Option<String> {
+    let args = [&["shell"], command].concat();
+    let out = adb_exec::run_adb_transport(transport, adb_epoch, &args, Duration::from_secs(2))
         .ok()
         .filter(|out| out.status.success())?;
     Some(String::from_utf8_lossy(&out.stdout).trim().to_owned())

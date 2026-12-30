@@ -281,7 +281,7 @@ pub(crate) fn merge_remote_android(
     all: &mut Vec<PhoneInfo>,
     scan: &crate::phone::hub::Scan,
     identities: &mut BTreeMap<String, String>,
-    transports: &mut BTreeMap<String, String>,
+    transports: &mut BTreeMap<String, (String, u64)>,
 ) {
     let mut android_endpoints: Vec<_> = endpoints()
         .into_iter()

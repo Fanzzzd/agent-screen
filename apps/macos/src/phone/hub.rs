@@ -66,7 +66,7 @@ pub(crate) struct Discovery {
     pub(crate) started: u64,
     pub(crate) devices: Vec<PhoneInfo>,
     pub(crate) hardware: BTreeMap<String, String>,
-    pub(crate) transports: BTreeMap<String, String>,
+    pub(crate) transports: BTreeMap<String, (String, u64)>,
 }
 
 impl From<Vec<PhoneInfo>> for Discovery {
@@ -277,15 +277,41 @@ struct RouteState {
     adb_transport: Option<String>,
 }
 
-fn route_states() -> &'static Mutex<HashMap<PhoneId, RouteState>> {
-    static STATES: OnceLock<Mutex<HashMap<PhoneId, RouteState>>> = OnceLock::new();
-    STATES.get_or_init(Mutex::default)
+#[derive(Default)]
+struct RouteRegistry {
+    adb_daemon_epoch: u64,
+    routes: HashMap<PhoneId, RouteState>,
+}
+
+fn route_registry() -> &'static Mutex<RouteRegistry> {
+    static REGISTRY: OnceLock<Mutex<RouteRegistry>> = OnceLock::new();
+    REGISTRY.get_or_init(Mutex::default)
+}
+
+/// Current local ADB daemon epoch (increments on every ADB server restart).
+pub(crate) fn adb_daemon_epoch() -> u64 {
+    route_registry().lock().adb_daemon_epoch
+}
+
+/// Advance the ADB daemon epoch and invalidate every Android route and
+/// verified transport when the local ADB daemon restarts (its `transport_id`
+/// counter resets to 1).
+pub(crate) fn invalidate_all_android_routes() {
+    let mut reg = route_registry().lock();
+    reg.adb_daemon_epoch = reg.adb_daemon_epoch.wrapping_add(1);
+    for (id, state) in &mut reg.routes {
+        if id.starts_with("android:") {
+            state.generation = state.generation.wrapping_add(1);
+            state.adb_transport = None;
+        }
+    }
 }
 
 /// Current route generation for `phone_id` (0 before any revocation).
 pub(crate) fn route_generation(phone_id: &str) -> u64 {
-    route_states()
+    route_registry()
         .lock()
+        .routes
         .get(phone_id)
         .map_or(0, |s| s.generation)
 }
@@ -294,37 +320,41 @@ pub(crate) fn route_generation(phone_id: &str) -> u64 {
 /// when the device becomes unavailable, disconnects, or is revoked, so queued
 /// actions and ADB fallback stop immediately.
 pub(crate) fn revoke_route_generation(phone_id: &str) {
-    let mut map = route_states().lock();
-    let state = map.entry(phone_id.to_string()).or_default();
+    let mut reg = route_registry().lock();
+    let state = reg.routes.entry(phone_id.to_string()).or_default();
     state.generation = state.generation.wrapping_add(1);
     state.adb_transport = None;
 }
 
 /// Record the verified ADB `transport_id` for `phone_id`'s current route
-/// generation after `Catalog` confirms its hardware identity.
-pub(crate) fn set_verified_transport(phone_id: &str, transport_id: String) {
-    route_states()
-        .lock()
+/// generation only while the local ADB daemon remains at `adb_epoch`.
+pub(crate) fn set_verified_transport(phone_id: &str, transport_id: String, adb_epoch: u64) {
+    let mut reg = route_registry().lock();
+    if reg.adb_daemon_epoch != adb_epoch {
+        return;
+    }
+    reg.routes
         .entry(phone_id.to_string())
         .or_default()
         .adb_transport = Some(transport_id);
 }
 
-/// Return the verified ADB `transport_id` for `phone_id` only while it remains
-/// at `expected_gen`.
+/// Return the verified ADB `(transport_id, adb_epoch)` for `phone_id` only
+/// while it remains at `expected_gen`.
 pub(crate) fn verified_transport_at_generation(
     phone_id: &str,
     expected_gen: u64,
-) -> Result<String, String> {
-    let map = route_states().lock();
-    let state = map.get(phone_id);
+) -> Result<(String, u64), String> {
+    let reg = route_registry().lock();
+    let state = reg.routes.get(phone_id);
     let current_gen = state.map_or(0, |s| s.generation);
     if current_gen != expected_gen {
         return Err("the phone is no longer available".into());
     }
-    state
+    let tid = state
         .and_then(|s| s.adb_transport.clone())
-        .ok_or_else(|| "the phone is no longer available".into())
+        .ok_or_else(|| "the phone is no longer available".to_string())?;
+    Ok((tid, reg.adb_daemon_epoch))
 }
 
 /// Perform `action` only while `info.id` remains at `expected_gen`, preventing
@@ -579,13 +609,17 @@ mod tests {
     }
 
     #[test]
-    fn verified_transport_is_cleared_on_revocation_and_bound_to_generation() {
+    fn verified_transport_is_cleared_on_revocation_and_daemon_restart() {
         let id = "android:verified-transport-test";
         let gen0 = route_generation(id);
+        let epoch0 = adb_daemon_epoch();
         assert!(verified_transport_at_generation(id, gen0).is_err());
 
-        set_verified_transport(id, "42".into());
-        assert_eq!(verified_transport_at_generation(id, gen0).unwrap(), "42");
+        set_verified_transport(id, "42".into(), epoch0);
+        assert_eq!(
+            verified_transport_at_generation(id, gen0).unwrap(),
+            ("42".into(), epoch0)
+        );
 
         revoke_route_generation(id);
         let gen1 = route_generation(id);
@@ -594,8 +628,27 @@ mod tests {
         assert!(verified_transport_at_generation(id, gen1).is_err());
 
         // A replacement device at the same phone ID gets its own generation and transport.
-        set_verified_transport(id, "99".into());
+        set_verified_transport(id, "99".into(), epoch0);
         assert!(verified_transport_at_generation(id, gen0).is_err());
-        assert_eq!(verified_transport_at_generation(id, gen1).unwrap(), "99");
+        assert_eq!(
+            verified_transport_at_generation(id, gen1).unwrap(),
+            ("99".into(), epoch0)
+        );
+
+        // An ADB daemon restart invalidates all Android transports and rejects old-epoch writes.
+        invalidate_all_android_routes();
+        let gen2 = route_generation(id);
+        let epoch1 = adb_daemon_epoch();
+        assert_ne!(gen1, gen2);
+        assert_ne!(epoch0, epoch1);
+        assert!(verified_transport_at_generation(id, gen1).is_err());
+        assert!(verified_transport_at_generation(id, gen2).is_err());
+        set_verified_transport(id, "1".into(), epoch0);
+        assert!(verified_transport_at_generation(id, gen2).is_err());
+        set_verified_transport(id, "1".into(), epoch1);
+        assert_eq!(
+            verified_transport_at_generation(id, gen2).unwrap(),
+            ("1".into(), epoch1)
+        );
     }
 }

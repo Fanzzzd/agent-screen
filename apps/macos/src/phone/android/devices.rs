@@ -2,7 +2,7 @@
 
 #[cfg(test)]
 use super::adb_exec::run_adb_checked;
-use super::adb_exec::{run_adb, run_adb_transport_checked};
+use super::adb_exec::{adb_started_daemon, run_adb, run_adb_transport_checked};
 use super::{DISCOVER_TIMEOUT, warn_throttle};
 use agent_screen_model::phone::{PhoneInfo, PhonePlatform, android_id};
 use std::collections::BTreeMap;
@@ -195,8 +195,9 @@ fn status_note_for_state(state: &AdbDeviceState) -> Option<String> {
 pub(crate) fn discover(
     scan: &crate::phone::hub::Scan,
     identities: &mut BTreeMap<String, String>,
-    transports: &mut BTreeMap<String, String>,
+    transports: &mut BTreeMap<String, (String, u64)>,
 ) -> Vec<PhoneInfo> {
+    let epoch_before = crate::phone::hub::adb_daemon_epoch();
     let out = match run_adb(&["devices", "-l"], DISCOVER_TIMEOUT) {
         Ok(out) => out,
         Err(err) => {
@@ -226,6 +227,15 @@ pub(crate) fn discover(
         return Vec::new();
     }
     warn_throttle().clear("adb-discover");
+    let adb_epoch = crate::phone::hub::adb_daemon_epoch();
+    let expected_epoch = if adb_started_daemon(&out.stdout, &out.stderr) {
+        epoch_before.wrapping_add(1)
+    } else {
+        epoch_before
+    };
+    if adb_epoch != expected_epoch {
+        return Vec::new();
+    }
     let text = String::from_utf8_lossy(&out.stdout);
     if !text.trim().is_empty() && !text.contains("List of devices attached") {
         warn_throttle().warn(
@@ -252,10 +262,12 @@ pub(crate) fn discover(
             .transport_id
             .as_deref()
             .filter(|_| available)
-            .and_then(|id| super::identity(&dev.serial, id).map(|key| (id, key)));
-        if let Some((tid, key)) = verified_transport {
+            .and_then(|id| super::identity(&dev.serial, id, adb_epoch).map(|key| (id, key)));
+        if let Some((tid, key)) = verified_transport
+            && crate::phone::hub::adb_daemon_epoch() == adb_epoch
+        {
             identities.insert(dev.serial.clone(), key);
-            transports.insert(dev.serial.clone(), tid.to_owned());
+            transports.insert(dev.serial.clone(), (tid.to_owned(), adb_epoch));
         }
         let name = dev.model.or(dev.device).unwrap_or_else(|| {
             if is_physical {
@@ -272,8 +284,8 @@ pub(crate) fn discover(
             .filter(|_| available && identities.contains_key(&dev.serial))
         {
             (
-                probe_size_transport(tid, &dev.serial).unwrap_or((0, 0)),
-                probe_version_transport(tid, &dev.serial),
+                probe_size_transport(tid, adb_epoch, &dev.serial).unwrap_or((0, 0)),
+                probe_version_transport(tid, adb_epoch, &dev.serial),
             )
         } else {
             ((0, 0), None)
@@ -311,10 +323,11 @@ pub(super) fn parse_wm_size(bytes: &[u8]) -> Option<(u32, u32)> {
     found
 }
 
-fn probe_size_transport(transport_id: &str, serial: &str) -> Option<(u32, u32)> {
+fn probe_size_transport(transport_id: &str, adb_epoch: u64, serial: &str) -> Option<(u32, u32)> {
     let key = format!("probe-size:{serial}");
     let bytes = match run_adb_transport_checked(
         transport_id,
+        adb_epoch,
         &["shell", "wm", "size"],
         Duration::from_secs(3),
     ) {
@@ -348,10 +361,11 @@ pub(crate) fn probe_size(serial: &str) -> Option<(u32, u32)> {
     parse_wm_size(&bytes)
 }
 
-fn probe_version_transport(transport_id: &str, serial: &str) -> Option<String> {
+fn probe_version_transport(transport_id: &str, adb_epoch: u64, serial: &str) -> Option<String> {
     let key = format!("probe-version:{serial}");
     let bytes = match run_adb_transport_checked(
         transport_id,
+        adb_epoch,
         &["shell", "getprop", "ro.build.version.release"],
         Duration::from_secs(2),
     ) {

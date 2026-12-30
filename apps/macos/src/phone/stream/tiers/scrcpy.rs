@@ -44,14 +44,16 @@ pub(super) fn open(
     if ctx.sink.is_halted() {
         return Err(StreamFault::plain("stream invalidated"));
     }
-    let transport = crate::phone::hub::verified_transport_at_generation(&info.id, route_gen)
-        .map_err(StreamFault::plain)?;
+    let (transport, adb_epoch) =
+        crate::phone::hub::verified_transport_at_generation(&info.id, route_gen)
+            .map_err(StreamFault::plain)?;
     let sink_cb = ctx.sink.clone();
     let sink_start = ctx.sink.clone();
     let sink_ctrl = ctx.sink.clone();
     let session = scrcpy::Session::start_on_transport(
         &info.serial,
         &transport,
+        adb_epoch,
         ctx.sink.id(),
         move || sink_start.is_halted(),
         std::sync::Arc::new(move || sink_ctrl.is_control_revoked()),

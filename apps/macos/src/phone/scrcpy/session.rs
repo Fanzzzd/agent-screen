@@ -20,15 +20,33 @@ use std::time::{Duration, Instant};
 
 #[derive(Clone)]
 enum AdbTarget {
-    Transport(String),
+    Transport {
+        id: String,
+        adb_epoch: u64,
+    },
     #[cfg(test)]
     Serial(String),
 }
 
 impl AdbTarget {
+    fn check_epoch(&self) -> Result<(), String> {
+        match self {
+            Self::Transport { adb_epoch, .. } => {
+                if crate::phone::hub::adb_daemon_epoch() != *adb_epoch {
+                    return Err(
+                        "ADB daemon restarted; rediscover the phone before continuing".into(),
+                    );
+                }
+                Ok(())
+            }
+            #[cfg(test)]
+            Self::Serial(_) => Ok(()),
+        }
+    }
+
     fn flag_and_value(&self) -> (&'static str, &str) {
         match self {
-            Self::Transport(tid) => ("-t", tid.as_str()),
+            Self::Transport { id, .. } => ("-t", id.as_str()),
             #[cfg(test)]
             Self::Serial(serial) => ("-s", serial.as_str()),
         }
@@ -36,7 +54,9 @@ impl AdbTarget {
 
     fn run(&self, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
         match self {
-            Self::Transport(tid) => android::adb_transport(tid, args, timeout),
+            Self::Transport { id, adb_epoch } => {
+                android::adb_transport(id, *adb_epoch, args, timeout)
+            }
             #[cfg(test)]
             Self::Serial(serial) => android::adb(serial, args, timeout),
         }
@@ -68,6 +88,7 @@ impl Session {
     pub(crate) fn start_on_transport(
         serial: &str,
         transport_id: &str,
+        adb_epoch: u64,
         owner_id: u64,
         startup_cancelled: impl Fn() -> bool,
         control_revoked: Arc<dyn Fn() -> bool + Send + Sync>,
@@ -75,7 +96,10 @@ impl Session {
     ) -> Result<Self, String> {
         Self::start_with_target(
             serial,
-            AdbTarget::Transport(transport_id.to_owned()),
+            AdbTarget::Transport {
+                id: transport_id.to_owned(),
+                adb_epoch,
+            },
             owner_id,
             startup_cancelled,
             control_revoked,
@@ -438,6 +462,7 @@ fn push_server(target: &AdbTarget, serial: &str, jar: &std::path::Path) -> Resul
 }
 
 fn spawn_server(target: &AdbTarget, serial: &str, scid: u32) -> Result<Child, String> {
+    target.check_epoch()?;
     let adb = android::adb_path().ok_or("adb not found")?;
     let (flag, target_val) = target.flag_and_value();
     let mut child = Command::new(adb)
