@@ -210,6 +210,12 @@ pub struct Record {
     /// The hidden window this display started has no confirmed placement.
     /// `list_windows` exposes it for recovery.
     pub pending_recovery: bool,
+    /// Agent Screen saw the session open this window, or the user handed it
+    /// over (`Displays::prove_opened`). A window's app, its place and a move
+    /// by `place_window` prove nothing. Gone for good once the window turns
+    /// out to be the user's.
+    #[serde(default)]
+    pub proven: bool,
 }
 
 /// Where the Agent Session last pointed or clicked, in display points.

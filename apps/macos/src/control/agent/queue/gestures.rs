@@ -5,7 +5,6 @@ use super::super::elements::stale::{stale, stale_loan};
 use super::super::input::drag_route::modifier_bits;
 use super::super::input::popups::{Aimed, aimed_at, popup_closed};
 use super::super::input::show_pointer;
-use super::super::windows::opened::user_owned;
 use super::super::{Args, reply};
 use super::{
     interrupted_note, mode_note, ran, sent_note, stopped_why, submit, submit_and_wait,
@@ -334,40 +333,30 @@ fn click_ran(
 }
 
 /// With no screen of the user's on, their windows may sit on display `id`
-/// too: `plan` may go only to windows the session holds. A further window of
-/// an app the display started is recorded first.
+/// too: `plan` may go only to windows proven the session's.
 async fn ensure_held(
     core: &Entity<Core>,
     id: DisplayId,
     plan: &Plan,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
-    let plan = plan.clone();
-    let targets = off(cx, move || {
-        crate::mac::glow_place::agents_alone().map(|_| crate::loan::input_windows(&plan, id))
-    });
-    let Some(targets) = targets.await else {
+    if !off(cx, || crate::mac::glow_place::agents_alone().is_some()).await {
         return Ok(());
-    };
-    let mut missing = Vec::new();
-    for _ in 0..2 {
-        let stage = core.update(cx, |c, _| {
-            let (_, users) = user_owned(c, id);
-            missing.retain(|w: &WindowTarget| !users.contains(&w.window_id));
-            c.displays.record_started(id, &missing);
-            c.loan_stage(id)
-        });
-        let Some(stage) = stage else { break };
-        let targets = targets.clone();
-        match off(cx, move || crate::loan::Held::find(&stage, &targets)).await {
-            Ok(_) => return Ok(()),
-            Err(others) => missing = others,
-        }
     }
-    Err(ControlError::failed(format!(
-        "Nothing was asked for or sent: {}. Use the background route, such as act_on_element, or ask the user.",
-        crate::loan::NOT_HELD
-    )))
+    let targets = crate::loan::gesture_windows(plan).unwrap_or_default();
+    let stage = core.update(cx, |c, _| {
+        c.prove_opened(id, &targets);
+        c.loan_stage(id)
+    });
+    let plan = plan.clone();
+    off(cx, move || crate::loan::Held::for_plan(stage.as_ref(), &plan))
+        .await
+        .map(drop)
+        .map_err(|why| {
+            ControlError::failed(format!(
+                "Nothing was asked for or sent: {why}. Use the background route, such as act_on_element, or ask the user."
+            ))
+        })
 }
 
 async fn click_plan(

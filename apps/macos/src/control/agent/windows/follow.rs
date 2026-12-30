@@ -301,7 +301,11 @@ impl<'a> Settling<'a> {
                     other.window_id
                 );
                 self.target = other;
-                self.claimed_serial = claim(self.core, self.id, other, self.origin, cx);
+                // Only its app says it stands in for the one that closed.
+                self.claimed_serial = self.core.update(cx, |c, cx| {
+                    cx.notify();
+                    c.displays.claim_unproven_on(self.id, other, self.origin)
+                });
             }
             Next::Stop => {
                 if let Some(tok) = self.reopen_token {

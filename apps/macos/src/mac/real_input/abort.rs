@@ -16,7 +16,8 @@ pub(super) struct Footing {
     pub(super) may_move: bool,
 }
 
-/// Where the button went up. `footing` waits for a display change under way,
+/// Where the button went up. `find` looks again once the pointer moved, as
+/// a window can come under it meanwhile. `footing` waits for a display change under way,
 /// None while it goes on. `up` asks its last argument right before the
 /// release goes out, after everything that may block.
 pub(super) fn place(
@@ -24,7 +25,6 @@ pub(super) fn place(
     footing: impl Fn() -> Option<Footing>,
     cursor: impl Fn() -> Option<Point>,
     find: impl Fn(Held) -> Option<Point>,
-    safe: impl Fn(Point) -> bool,
     drag: impl Fn(Point) -> bool,
     up: impl Fn(Held, &dyn Fn() -> bool) -> bool,
 ) -> Option<Point> {
@@ -36,16 +36,12 @@ pub(super) fn place(
         if footing() != Some(on) {
             continue;
         }
-        let to = found.filter(|&to| safe(to))?;
+        let to = found?;
         if to != at {
-            if !drag(to) {
-                continue;
+            if drag(to) {
+                held_at = to;
             }
-            held_at = to;
-            // A window can move there meanwhile.
-            if !safe(to) {
-                return None;
-            }
+            continue;
         }
         let stands = || footing() == Some(on) && (may_move || cursor() == Some(to));
         if up(Held { at: to, may_move }, &stands) {
@@ -130,7 +126,6 @@ mod tests {
         fn back_out(
             &self,
             find: impl Fn(Held) -> Option<Point>,
-            safe: impl Fn(Point) -> bool,
             meanwhile: impl Fn(),
         ) -> Option<Point> {
             place(
@@ -141,7 +136,6 @@ mod tests {
                 },
                 || self.pointer.get(),
                 find,
-                safe,
                 |to| self.drag(to),
                 |held, stands| {
                     meanwhile();
@@ -162,7 +156,7 @@ mod tests {
     #[test]
     fn a_cancelled_drag_leaves_its_target_first() {
         let mac = Mac::new(true);
-        let at = mac.back_out(off_target, |_| true, || ());
+        let at = mac.back_out(off_target, || ());
         assert_eq!(at, Some(OFF_TARGET));
         assert_eq!(mac.went(), (vec![OFF_TARGET], vec![OFF_TARGET]));
     }
@@ -172,42 +166,51 @@ mod tests {
     fn a_pointer_the_loan_no_longer_holds_is_not_moved() {
         let mac = Mac::new(false);
         mac.pointer.set(Some(ELSEWHERE));
-        let at = mac.back_out(off_target, |_| true, || ());
+        let at = mac.back_out(off_target, || ());
         assert_eq!(at, Some(ELSEWHERE), "not where the drag once was");
         assert_eq!(mac.went(), (vec![], vec![ELSEWHERE]));
 
-        let nowhere = mac.back_out(|_| None, |_| true, || ());
+        let nowhere = mac.back_out(|_| None, || ());
         assert_eq!(nowhere, None, "over a Protected App or the drop target");
         mac.pointer.set(None);
-        assert_eq!(mac.back_out(off_target, |_| true, || ()), None);
+        assert_eq!(mac.back_out(off_target, || ()), None);
         assert_eq!(mac.went(), (vec![], vec![]));
     }
 
     #[test]
-    fn missing_or_stale_points_skip_both_drag_and_global_release() {
-        for (found, safe) in [(None, true), (Some(OFF_TARGET), false)] {
-            let mac = Mac::new(true);
-            assert_eq!(mac.back_out(|_| found, |_| safe, || ()), None);
-            assert_eq!(mac.went(), (vec![], vec![]));
-        }
+    fn a_missing_point_skips_both_drag_and_global_release() {
+        let mac = Mac::new(true);
+        assert_eq!(mac.back_out(|_| None, || ()), None);
+        assert_eq!(mac.went(), (vec![], vec![]));
     }
 
     #[test]
     fn a_point_must_stay_safe_through_the_abort_move() {
         let mac = Mac::new(true);
-        let until_the_move = |_| mac.moves.borrow().is_empty();
-        assert_eq!(mac.back_out(off_target, until_the_move, || ()), None);
+        let until_the_move = |held| off_target(held).filter(|_| mac.moves.borrow().is_empty());
+        assert_eq!(mac.back_out(until_the_move, || ()), None);
         assert_eq!(mac.went(), (vec![OFF_TARGET], vec![]));
+
+        let mac = Mac::new(true);
+        let covered = |_| {
+            Some(if mac.moves.borrow().is_empty() {
+                OFF_TARGET
+            } else {
+                ELSEWHERE
+            })
+        };
+        assert_eq!(mac.back_out(covered, || ()), Some(ELSEWHERE));
+        assert_eq!(mac.went(), (vec![OFF_TARGET, ELSEWHERE], vec![ELSEWHERE]));
     }
 
     #[test]
     fn a_failed_move_cannot_release_at_the_unreached_point() {
         let mac = Mac::new(true);
-        let lock_goes = |_| {
+        let lock_goes = |held| {
             mac.holds.set(false);
-            true
+            off_target(held)
         };
-        let at = mac.back_out(off_target, lock_goes, || ());
+        let at = mac.back_out(lock_goes, || ());
         assert_eq!(at, Some(HELD), "where the pointer still is");
         assert_eq!(mac.went(), (vec![], vec![HELD]));
     }
@@ -218,14 +221,14 @@ mod tests {
     fn a_release_waits_for_a_look_that_still_stands() {
         let mac = Mac::new(false);
         let moves = || mac.pointer.set(Some(ELSEWHERE));
-        let at = mac.back_out(off_target, |_| true, moves);
+        let at = mac.back_out(off_target, moves);
         assert_eq!(at, Some(ELSEWHERE), "not where the user left");
         assert_eq!(mac.went(), (vec![], vec![ELSEWHERE]));
 
         let mac = Mac::new(false);
         let moves = || mac.pointer.set(Some(ELSEWHERE));
         let only_held = |held: Held| Some(held.at).filter(|&at| at == HELD);
-        assert_eq!(mac.back_out(only_held, |_| true, moves), None);
+        assert_eq!(mac.back_out(only_held, moves), None);
         assert_eq!(mac.went(), (vec![], vec![]), "its app alone gets it");
 
         let mac = Mac::new(true);
@@ -233,7 +236,7 @@ mod tests {
             mac.holds.set(false);
             mac.pointer.set(Some(ELSEWHERE));
         };
-        let at = mac.back_out(off_target, |_| true, stops);
+        let at = mac.back_out(off_target, stops);
         assert_eq!(at, Some(ELSEWHERE));
         assert_eq!(mac.went(), (vec![OFF_TARGET], vec![ELSEWHERE]));
     }
@@ -250,13 +253,13 @@ mod tests {
             }
             Some(held.at)
         };
-        assert_eq!(mac.back_out(find, |_| true, || ()), Some(HELD));
+        assert_eq!(mac.back_out(find, || ()), Some(HELD));
         assert_eq!((looks.get(), mac.went().1), (2, vec![HELD]));
 
-        assert_eq!(mac.back_out(off_target, |_| true, next), None);
+        assert_eq!(mac.back_out(off_target, next), None);
         mac.change.set(None);
         let look = |_: Held| panic!("nothing is where it seems");
-        assert_eq!(mac.back_out(look, |_| true, || ()), None);
+        assert_eq!(mac.back_out(look, || ()), None);
         assert_eq!(mac.went().1, []);
     }
 }

@@ -12,8 +12,8 @@
 //!   (`debugAutonomy lidCloses`) gets the same answer: the check before the
 //!   grant finds it.
 //! - With a screen the glow doesn't cover yet (`debugAutonomy
-//!   glowUnproven`), a click waits on `glowUnavailable`: no grant opens, and
-//!   the user's input is never locked.
+//!   glowUnproven`), a click is told `glowUnproven` at once too: no grant
+//!   opens, and the user's input is never locked.
 //! - A later right click in another app is told `noUserScreen` as well.
 //! - A click bound to a window that another one covers asks for nothing.
 //! - With only Agent Displays left (`debugAutonomy lidClosed`), a click on a
@@ -34,9 +34,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, Value, beside, check, control::Reply, e2e_only_main, failed, hidclick_app, json,
-    menu_choice_app, never_ran, new_request, put_back_autonomy, request_ids, run,
-    set_autonomy_file, sleep_ms, start_test_app, stop_test_app, watch_glow,
+    Control, Value, app_window_ids, beside, check, control::Reply, e2e_only_main, failed,
+    hidclick_app, json, menu_choice_app, never_ran, new_request, put_back_autonomy, request_ids,
+    run, set_autonomy_file, sleep_ms, start_test_app, stop_test_app, watch_glow,
 };
 use anyhow::{Context, Result, bail, ensure};
 
@@ -149,22 +149,22 @@ impl<'a> Fixture<'a> {
         pids: &mut Vec<i64>,
     ) -> Result<Self> {
         let name = app.file_stem().context("the app's name")?;
-        let known = listed(control, display)?;
         let child = Command::new(app.join("Contents/MacOS").join(name))
             .env("HIDCLICK_DISPLAY", display.to_string())
             .spawn()?;
         pids.push(child.id().into());
         for _ in 0..50 {
             sleep_ms(100);
-            let new = listed(control, display)?
+            let its = app_window_ids(child.id()).unwrap_or_default();
+            let shown = listed(control, display)?
                 .into_iter()
-                .find(|w| known.iter().all(|k| k["windowId"] != w["windowId"]));
-            if let Some(new) = new {
+                .find(|w| w["windowId"].as_u64().is_some_and(|id| its.contains(&id)));
+            if let Some(shown) = shown {
                 return Ok(Self {
                     control,
                     display,
                     app: name.to_string_lossy().into_owned(),
-                    window: new["windowId"].clone(),
+                    window: shown["windowId"].clone(),
                 });
             }
         }
@@ -254,6 +254,12 @@ impl<'a> Fixture<'a> {
     /// Click with `button`, which must find no screen for the glow, and
     /// withdraw that click.
     fn finds_no_screen(&self, button: &str, name: &str) -> Result<()> {
+        self.leaves_at_once(button, "noUserScreen", name)
+    }
+
+    /// Click with `button`, whose call must leave within seconds for want
+    /// of `on`, and withdraw that click.
+    fn leaves_at_once(&self, button: &str, on: &str, name: &str) -> Result<()> {
         let known = self.known()?;
         let started = Instant::now();
         let error = self
@@ -266,9 +272,9 @@ impl<'a> Fixture<'a> {
         check(
             name,
             error.code == "input_pending"
-                && error.message.contains("noUserScreen")
+                && error.message.contains(on)
                 && took < 10.0
-                && never_ran("noUserScreen", &asked, &withdrawn),
+                && never_ran(on, &asked, &withdrawn),
             format!("{took:.1} s: {}; {asked} -> {withdrawn}", error.message),
         );
         Ok(())
@@ -406,47 +412,40 @@ fn test(control: &Control, id: &Value, pids: &mut Vec<i64>) -> Result<()> {
         "with only Agent Displays left, a click on a launched window still asks",
     )?;
     Fixture::unlaunched(control, id, &hidclick_app()?, pids)?.asks_for_nothing(
-        "doesn't hold this one",
-        "a click on a window the session doesn't hold asks for nothing",
+        "nothing shows that this window is one",
+        "a click on a window that isn't the session's asks for nothing",
     )
 }
 
-/// A click with a screen the glow may lack waits until it is withdrawn.
+/// A click with a screen the glow may lack.
 fn unproven(button: &Fixture<'_>) -> Result<()> {
-    let known = button.known()?;
-    let ((reply, ended), seen) = beside(watch_glow, || {
-        // Its end lets the click's call return, and the call has its own.
+    let name = "a glow that may lack a screen turns a click away within seconds";
+    let ((left, armed), seen) = beside(watch_glow, || {
         beside(
-            |_| wait_and_withdraw(button, &known),
-            || button.click("left"),
+            |stop| armed_until(stop, button.control),
+            || button.leaves_at_once("left", "glowUnproven", name),
         )
     });
+    left?;
     let (_, opened) = seen?;
-    let (armed, asked, withdrawn) = ended?;
-    let error = reply?.error;
+    let armed = armed?;
     check(
-        "a glow that may lack a screen opens no grant and locks no input",
-        error.is_some()
-            && !armed
-            && opened.is_empty()
-            && never_ran("glowUnavailable", &asked, &withdrawn),
-        format!("armed {armed}, opened {opened:?}, {error:?}; {asked} -> {withdrawn}"),
+        "it opens no grant and locks no input",
+        !armed && opened.is_empty(),
+        format!("armed {armed}, opened {opened:?}"),
     );
     Ok(())
 }
 
-/// Whether the user's input was locked in the 3 s after a click, whose
-/// request is then withdrawn, and that request before and after.
-fn wait_and_withdraw(button: &Fixture<'_>, known: &[u64]) -> Result<(bool, Value, Value)> {
+/// Whether the user's input was locked at any look until `stop`.
+fn armed_until(stop: &AtomicBool, control: &Control) -> Result<bool> {
     let mut armed = false;
-    for _ in 0..100 {
-        sleep_ms(30);
-        let now = button.control.call("debugAutonomy", json!({}))?;
+    while !stop.load(Ordering::Relaxed) {
+        let now = control.call("debugAutonomy", json!({}))?;
         armed |= now["armedHold"]["armed"]
             .as_bool()
             .context("whether the hold is armed")?;
+        sleep_ms(30);
     }
-    let asked = button.asked(known)?;
-    let withdrawn = button.withdraw(&asked)?;
-    Ok((armed, asked, withdrawn))
+    Ok(armed)
 }

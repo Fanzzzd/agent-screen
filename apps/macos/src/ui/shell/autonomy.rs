@@ -68,7 +68,7 @@ impl Shell {
                     shown.fresh
                 );
                 if !shown.covered() && mode_grant.is_some() {
-                    self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
+                    self.glow_blocked(shown.cover, cx);
                 }
                 self.end_uncovered(cx);
             }
@@ -117,10 +117,15 @@ impl Shell {
             shown.cover
         );
         if by_mode {
-            self.mode_blocked(agent_screen_model::autonomy::Blocker::Glow, cx);
+            self.glow_blocked(shown.cover, cx);
         }
         self.end_uncovered(cx);
         true
+    }
+
+    /// The mode's grant ends for want of the glow.
+    fn glow_blocked(&mut self, cover: Cover, cx: &mut Context<Self>) {
+        self.mode_blocked(cover.blocker(native::user_screen_can_glow()), cx);
     }
 
     /// End the open grant, as the Red Glow no longer covers what it started

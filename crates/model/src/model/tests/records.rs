@@ -174,46 +174,103 @@ fn a_window_returned_given_away_or_being_handed_over_is_not_settled() {
     }
 }
 
+fn proven(d: &Displays<()>, id: DisplayId) -> Vec<u32> {
+    let own = d.get(id).unwrap().proven_records();
+    own.into_iter().map(|(w, _)| w.window_id).collect()
+}
+
 #[test]
-fn only_a_window_of_a_started_app_becomes_the_sessions_by_being_there() {
-    let window = |pid, window_id| WindowTarget { pid, window_id };
-    let own = |d: &Displays<()>| -> Vec<u32> {
-        let own = d.get(7).unwrap().own_records();
-        own.into_iter().map(|(w, _)| w.window_id).collect()
-    };
-    let mut d = displays();
-    d.add(8, "Agent Screen 2".into(), DEFAULT_SIZE, owner(2), ());
-    for (window_id, origin) in [
-        (1, Origin::Launched),
-        (2, Origin::Placed),
-        (3, Origin::HandedOver),
-    ] {
-        d.claim_on(7, window(91, window_id), origin, None);
-    }
-    d.claim_on(8, window(5, 14), Origin::Launched, None);
+fn only_what_was_seen_to_open_or_was_handed_over_is_proven() {
+    let window = |window_id| WindowTarget { pid: 5, window_id };
+    let mut d = two_of_one_session();
+    d.claim_on(7, window(1), Origin::Launched, None);
+    d.claim_on(7, window(3), Origin::HandedOver, None);
     let display = d.get_mut(7).unwrap();
     display.started.insert(5);
+    // Named by the agent, a further window of an app the display started,
+    // a stray put there, and one moved from the session's other display.
+    display.set_disposition(window(9), Disposition::Keep);
+    assert!(display.set_pending_recovery(9, true));
+    d.reconcile_new_display_windows(7, &[window(10)]);
+    d.claim_stray(7, window(11));
+    d.move_between(8, 7, window(12), true).unwrap();
+    for other in 9..=12 {
+        let display = d.get(7).unwrap();
+        assert!(display.settled_serial(window(other)).is_some(), "{other}");
+    }
+    assert_eq!(proven(&d, 7), [1, 3]);
+
+    // Placing or moving a proven window again leaves it proven.
+    d.claim_stray(7, window(1));
+    d.claim_unproven_on(7, window(3), Origin::Placed);
+    assert_eq!(proven(&d, 7), [1, 3]);
+    d.move_between(7, 8, window(1), true).unwrap();
+    assert_eq!(proven(&d, 8), [1]);
+    // The window number is another app's now.
+    let recycled = WindowTarget {
+        pid: 6,
+        window_id: 1,
+    };
+    d.claim_unproven_on(8, recycled, Origin::Placed);
+    assert!(proven(&d, 8).is_empty());
+}
+
+#[test]
+fn a_window_judged_opened_is_proven_unless_someone_else_has_it() {
+    let window = |pid, window_id| WindowTarget { pid, window_id };
+    let mut d = displays();
+    d.add(8, "Agent Screen 2".into(), DEFAULT_SIZE, owner(2), ());
+    d.claim_on(8, window(5, 14), Origin::Launched, None);
+    let display = d.get_mut(7).unwrap();
     display.user_made.insert(12);
     display.returned.insert(13);
-    // The user's, one of a placed app, then five of the started app: named,
-    // made by the user, taken back, another display's, and a plain one.
-    let there = [
-        (90, 9),
-        (91, 10),
+    display.given.insert(15);
+    display.released.insert(6);
+    display.set_disposition(window(5, 11), Disposition::Keep);
+    assert!(display.set_pending_recovery(11, true));
+    let named = display.settled_serial(window(5, 11)).unwrap();
+    let opened = [
+        (5, 10),
         (5, 11),
         (5, 12),
         (5, 13),
         (5, 14),
         (5, 15),
+        (6, 16),
     ]
-    .map(|(pid, window_id)| window(pid, window_id));
-    for named in &there[..4] {
-        display.set_disposition(*named, Disposition::Keep);
-        _ = display.set_pending_recovery(named.window_id, true);
-    }
-    assert_eq!(own(&d), [1, 2, 3], "naming a window doesn't make it one");
-    d.record_started(7, &there);
-    assert_eq!(own(&d), [1, 2, 3, 11, 15]);
-    let kept = d.get(7).unwrap().records[&11].disposition;
+    .map(|(pid, id)| window(pid, id));
+    d.prove_opened(7, &opened);
+    assert_eq!(proven(&d, 7), [10, 11]);
+    let display = d.get(7).unwrap();
+    let kept = display.records[&11].disposition;
     assert_eq!(kept, Some(Disposition::Keep));
+    assert_ne!(display.settled_serial(window(5, 11)), Some(named));
+    // Judged again, nothing that rests on a record ends.
+    let serials = display.settled_records();
+    d.prove_opened(7, &opened);
+    assert_eq!(d.get(7).unwrap().settled_records(), serials);
+}
+
+/// The verdict comes after the record, on whichever display the window is.
+#[test]
+fn a_window_that_turns_out_the_users_loses_its_proof_across_the_session() {
+    let window = |window_id| WindowTarget { pid: 5, window_id };
+    let mut d = two_of_one_session();
+    d.claim_on(7, window(1), Origin::Launched, None);
+    d.claim_on(7, window(2), Origin::Launched, None);
+    d.claim_on(7, window(3), Origin::HandedOver, None);
+    d.claim_on(8, window(4), Origin::Launched, None);
+    d.claim_on(9, window(5), Origin::Launched, None);
+    let serial = |d: &Displays<()>, id, w| d.get(id).unwrap().record_serial(w);
+    let before = [(7, 1), (8, 4), (7, 2), (7, 3), (9, 5)].map(|(id, w)| serial(&d, id, w));
+    d.mark_user_made(7, [1, 3, 4, 5]);
+    assert_eq!(proven(&d, 7), [2, 3], "the user handed one over themselves");
+    assert!(proven(&d, 8).is_empty());
+    assert_eq!(proven(&d, 9), [5]);
+    let after = [(7, 1), (8, 4), (7, 2), (7, 3), (9, 5)].map(|(id, w)| serial(&d, id, w));
+    let kept: Vec<bool> = before.iter().zip(&after).map(|(a, b)| a == b).collect();
+    assert_eq!(kept, [false, false, true, true, true]);
+    d.prove_opened(7, &[window(1)]);
+    d.claim_unproven_on(7, window(1), Origin::Placed);
+    assert_eq!(proven(&d, 7), [2, 3], "gone for good");
 }

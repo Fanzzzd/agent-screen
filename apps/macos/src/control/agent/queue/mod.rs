@@ -480,6 +480,7 @@ pub(super) fn sent_note<'a>(r: &Value, nothing_sent: &'a str) -> &'a str {
 }
 
 const NO_USER_SCREEN: &str = autonomy::Blocker::NoUserScreen.waiting_on();
+const GLOW_UNPROVEN: &str = autonomy::Blocker::GlowUnproven.waiting_on();
 
 /// In Auto or YOLO, what an `input_pending` adds: the request asks no
 /// card and runs once the user's hands rest, while a call waits on it.
@@ -491,6 +492,9 @@ pub(super) fn mode_note(state: &Value) -> String {
         Some("approval") | None => String::new(),
         Some("detached") if mode.acts() && last == Some(NO_USER_SCREEN) => format!(
             "No screen can show the red glow now, as while the user's displays sleep ({NO_USER_SCREEN}). It needs one of the user's screens on or, with none of theirs connected, as with the lid closed, every connected Agent Display on: a user's screen that sleeps, or one dark Agent Display, rules it out. Real input runs only while the glow shows, so nothing runs this now, and a retry or input_queue wait answers the same until then: use a background action instead, or withdraw it and tell the user. "
+        ),
+        Some("detached") if mode.acts() && last == Some(GLOW_UNPROVEN) => format!(
+            "Nothing proves that the red glow would show on every screen now, as while a display connects or the lid closes ({GLOW_UNPROVEN}), and real input runs only while it does. Your call stopped waiting, so nothing runs this later by itself. Take a screenshot: if you still need it, make the same action again; if it answers the same, use a background action or tell the user. "
         ),
         // The call that waited on it timed out: nothing runs it now.
         Some(on @ "detached") if mode.acts() => format!(

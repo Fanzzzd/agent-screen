@@ -1,5 +1,5 @@
 use super::come_forward;
-use super::gestures::{Abort, Checks, check_front, click};
+use super::gestures::{Abort, Checks, Veto, check_front, click};
 use super::{Outcome, Poster, begin_poster};
 use crate::mac::ax::{self, MenuLookupError};
 use crate::mac::{cg, popups};
@@ -509,7 +509,7 @@ pub(crate) fn pick_menu_item(
     path: &MenuPath,
     gate: crate::mac::armed_hold::LoanGate<'_>,
     guards: &Checks<
-        impl Fn() -> Result<(), &'static str>,
+        impl Fn(Veto<'_>) -> Result<(), &'static str>,
         impl Fn((f64, f64)) -> Option<&'static str>,
     >,
     find_safe_release: impl Fn(Held, &[Rect]) -> Option<(f64, f64)>,
@@ -527,7 +527,7 @@ pub(crate) fn pick_menu_item(
     let target_ok = || check(area.mid());
     if let Err(why) = target_ok()
         .and_then(|()| no_menu_elsewhere(pid, area))
-        .and_then(|()| come_forward(target, || guards.loan_ok(), target_ok, || gate.live()))
+        .and_then(|()| come_forward(target, || guards.loan_ok(), target_ok))
     {
         return Outcome::Refused(why);
     }

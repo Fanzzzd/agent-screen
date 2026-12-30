@@ -1,7 +1,7 @@
 //! Where a loan's windows are before its real input, so a window the input
 //! sends off its Agent Display can be put back and its escape explained.
 
-use super::Permit;
+use super::{OpenedPopup, Permit};
 use crate::mac::input::Forwarder;
 use crate::mac::real_input::UserStill;
 use crate::mac::{ax, cg, claims, windows};
@@ -16,19 +16,22 @@ pub(crate) struct Stage {
     pub(super) lifetime: (DisplayKind, u64),
     /// Each window held, with its record's serial.
     pub(super) records: Vec<(WindowTarget, u64)>,
-    /// Those of `records` that show the window is the session's.
+    /// Those of `records` that prove the window is the session's.
     pub(super) own: Vec<(WindowTarget, u64)>,
+    /// The pop-up the grant's last real click opened there.
+    pub(super) popup: Option<OpenedPopup>,
     pub(super) forwarder: Forwarder,
     pub(super) takeover_epoch: u64,
 }
 
 impl Stage {
-    pub(crate) fn new<H>(d: &Display<H>, forwarder: Forwarder) -> Self {
+    pub(crate) fn new<H>(d: &Display<H>, forwarder: Forwarder, popup: Option<OpenedPopup>) -> Self {
         Self {
             display: d.id,
             lifetime: (d.kind, d.lifetime),
             records: d.settled_records(),
-            own: d.own_records(),
+            own: d.proven_records(),
+            popup,
             takeover_epoch: forwarder.takeover_epoch(),
             forwarder,
         }
@@ -78,7 +81,7 @@ impl Baseline {
     }
 }
 
-pub(super) fn gesture_windows(plan: &Plan) -> Option<Vec<WindowTarget>> {
+pub(crate) fn gesture_windows(plan: &Plan) -> Option<Vec<WindowTarget>> {
     match plan {
         Plan::Click(click) => Some(vec![click.target]),
         Plan::MenuItem(item) => Some(vec![item.target]),
@@ -204,7 +207,7 @@ mod tests {
             connection: 1,
         };
         displays.add(7, "Task".into(), DEFAULT_SIZE, Some(owner), ());
-        let stage = Stage::new(displays.get(7).unwrap(), Forwarder::for_display(7));
+        let stage = Stage::new(displays.get(7).unwrap(), Forwarder::for_display(7), None);
         let displays = RefCell::new(displays);
         let claimed_meanwhile = |target| {
             let mut displays = displays.borrow_mut();

@@ -32,7 +32,7 @@ pub(crate) use buttons::{
 pub(crate) use direct::{
     direct_click, direct_drag, direct_hold_key, direct_key, direct_move, direct_scroll, direct_type,
 };
-pub(crate) use gestures::{Checks, click_at, drag};
+pub(crate) use gestures::{Checks, Veto, click_at, drag};
 #[cfg(test)]
 pub(crate) use observer::{activity_here, noted_here};
 #[cfg(test)]

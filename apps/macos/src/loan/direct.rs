@@ -635,10 +635,6 @@ impl Run<'_> {
             |pt, phase| self.drag_step_ok(from, to, pt, phase, &source),
             || source.get()?.app(),
             |held| destination.find_abort_point(self.display, from, held),
-            |p| {
-                destination.abort_spot(p, from).is_some()
-                    && abort_area(self.display).is_some_and(|area| area.contains(p))
-            },
         )
     }
 

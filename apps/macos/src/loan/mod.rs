@@ -11,8 +11,8 @@ mod held;
 mod permit;
 mod report;
 
-pub(crate) use baseline::{Baseline, Location, Stage, Watched};
-pub(crate) use held::{Held, NOT_HELD, input_windows};
+pub(crate) use baseline::{Baseline, Location, Stage, Watched, gesture_windows};
+pub(crate) use held::{Held, LastPopup, OpenedPopup};
 pub(crate) use permit::{GestureMark, Permit};
 pub(crate) use report::{Report, Reporting};
 
@@ -20,7 +20,7 @@ use crate::mac::armed_hold::LoanGate;
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{app_turn, ax, cg, input};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use actions::{execute_click, execute_drag, execute_menu_item};
+use actions::{Loan, execute_click, execute_drag, execute_menu_item};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::direct_input::EndpointPids;
 use agent_screen_model::input_queue::{HeldElement, Plan};
@@ -199,11 +199,18 @@ pub(crate) fn execute(
         Err(why) => return Outcome::Refused(why),
     };
     let area = cg::display_bounds(display);
-    report.begin(&plan);
+    report.begin(&plan, &held);
+    let loan = Loan {
+        display,
+        area,
+        auth,
+        user_allowed,
+        held: &held,
+    };
     match plan {
-        Plan::Click(click) => execute_click(display, area, &click, auth, user_allowed, &held),
-        Plan::MenuItem(item) => execute_menu_item(display, area, &item, auth, user_allowed, &held),
-        Plan::Drag(drag) => execute_drag(display, area, drag, auth, user_allowed, &held),
+        Plan::Click(click) => execute_click(loan, &click),
+        Plan::MenuItem(item) => execute_menu_item(loan, &item),
+        Plan::Drag(drag) => execute_drag(loan, drag),
         Plan::Direct(direct) => execute_direct(display, area, direct, auth, user_allowed, report),
     }
 }
@@ -316,5 +323,39 @@ mod tests {
         );
         assert!(!executed.get());
         armed_hold::unlock_id(next_id);
+    }
+
+    /// The look at the target may block, and Stop comes meanwhile.
+    #[test]
+    fn a_loan_that_ends_while_its_target_is_looked_at_sends_nothing() {
+        use crate::mac::armed_hold;
+
+        let _g = armed_hold::TEST_LOCK.lock();
+        let lock_id = armed_hold::test_start_lock(agent_screen_model::autonomy::Mode::Yolo);
+        let ok = AtomicBool::new(true);
+        let cover = crate::mac::glow_place::test_pass();
+        let auth = LoanAuth {
+            ok: &ok,
+            lock_id,
+            cover,
+        };
+        let held = Held::default();
+        let loan = Loan {
+            display: 90_809,
+            area: cg::display_bounds(90_809),
+            auth,
+            user_allowed: false,
+            held: &held,
+        };
+        let looked = Cell::new(false);
+        let result = loan.contained(&|| {
+            looked.set(true);
+            ok.store(false, Ordering::SeqCst);
+            None
+        });
+        assert!(looked.get());
+        assert_eq!(result, auth.live());
+        assert!(result.is_err());
+        armed_hold::unlock_id(lock_id);
     }
 }

@@ -83,7 +83,7 @@ const REPLAY_SETTLE: Duration = Duration::from_millis(200);
 /// Put the pointer and front app back. Not after the user took control:
 /// that would undo what they just did.
 pub(crate) fn restore(saved: &Saved) {
-    let _ = restore_with(saved, false, touched);
+    let _ = restore_with(saved, false);
 }
 
 /// A touch that ended a mode grant permits the initial return. The Stop
@@ -93,7 +93,7 @@ pub(crate) fn restore(saved: &Saved) {
 /// pointer and focus.
 pub(crate) fn restore_by_mode(saved: &Saved) -> bool {
     let before = crate::mac::app::frontmost_pid();
-    let Some(back) = restore_with(saved, true, || false) else {
+    let Some(back) = restore_with(saved, true) else {
         return false;
     };
     let Some(front) = saved.front else {
@@ -139,7 +139,8 @@ pub(crate) fn cursor_location() -> Option<(f64, f64)> {
 }
 
 /// None when the pointer stayed where it was.
-fn restore_with(saved: &Saved, by_mode: bool, touched: fn() -> bool) -> Option<Return> {
+fn restore_with(saved: &Saved, by_mode: bool) -> Option<Return> {
+    let touched = || !by_mode && touched();
     if touched() {
         return None;
     }
@@ -253,7 +254,6 @@ pub(crate) fn come_forward(
     target: WindowTarget,
     loan_ok: impl Fn() -> Result<(), &'static str>,
     target_ok: impl Fn() -> Result<(), &'static str>,
-    live: impl Fn() -> Result<(), &'static str>,
 ) -> Result<(), &'static str> {
     use agent_screen_model::real_click::{
         FRONT_ACTIVATE_WAIT, ForwardChecks, ForwardStep, SettleStep, TOUCHING, forward_step,
@@ -268,7 +268,6 @@ pub(crate) fn come_forward(
         aerospace,
         loan_ok: &loan_ok,
         target_ok: &target_ok,
-        live: &live,
     };
     write_main(target, || checks.activation_ok())?;
     write_front(target.pid, || checks.activation_ok())?;
@@ -332,7 +331,7 @@ pub(crate) fn come_forward(
                 SettleStep::PutBack(frame) => {
                     let placed = element
                         .as_ref()
-                        .map(|w| crate::mac::ax::set_frame_holding_gate(w, frame, checks.live));
+                        .map(|w| crate::mac::ax::set_frame_holding_gate(w, frame, &loan_ok));
                     if !placed.transpose()?.unwrap_or(false) {
                         return Err(
                             "the window moved off the Agent Display and couldn't be put back",
@@ -389,7 +388,7 @@ pub(crate) fn debug_forward(
                 thread::sleep(Duration::from_millis(2));
             }
         });
-        let came = come_forward(target, || Ok(()), || Ok(()), || Ok(()));
+        let came = come_forward(target, || Ok(()), || Ok(()));
         let ready_at = crate::num::elapsed_ms(start);
         let mut moved_after = None;
         while start.elapsed() < watch {

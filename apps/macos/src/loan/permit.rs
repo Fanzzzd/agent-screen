@@ -134,6 +134,7 @@ impl Permit {
             lifetime: (crate::model::DisplayKind::Virtual, 1),
             records: Vec::new(),
             own: Vec::new(),
+            popup: None,
             takeover_epoch: forwarder.takeover_epoch(),
             forwarder,
         };

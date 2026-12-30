@@ -483,18 +483,25 @@ impl InputQueue {
     }
 
     /// A look found `wait` for the requests a call waits for now. One no
-    /// call waits for keeps what its last call met.
+    /// call waits for keeps what its last call met. One that
+    /// `Blocker::ends_wait` outdates the calls that wait for the mode: only
+    /// a new call runs their requests, however soon it clears.
     pub fn set_mode_wait(&mut self, wait: Option<ModeWait>) {
         self.waiting_on = wait;
-        let attached = self
+        let attached: Vec<RequestId> = self
             .queue
             .requests()
-            .filter(|r| r.status == Status::Queued && r.attached());
-        for r in attached {
+            .filter(|r| r.status == Status::Queued && r.attached())
+            .map(|r| r.id)
+            .collect();
+        for id in attached {
             match wait {
-                Some(wait) => self.waits.insert(r.id, wait),
-                None => self.waits.remove(&r.id),
+                Some(wait) => self.waits.insert(id, wait),
+                None => self.waits.remove(&id),
             };
+            if self.wait_over(id) {
+                self.queue.outdate(id);
+            }
         }
     }
 }

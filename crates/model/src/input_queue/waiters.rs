@@ -1,18 +1,19 @@
 /// The agent's calls that wait for one request. A Takeover of its display
-/// outdates the calls of a front request that wait by then: what they saw
-/// is out of date, so only a call that comes after it may start the action.
+/// outdates the calls of a front request that wait by then, as what they saw
+/// is out of date, and so does nowhere to show the Red Glow for real input:
+/// only a call that comes after it may start the action.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Waiters {
     current: u32,
     outdated: u32,
-    takeovers: u64,
+    epoch: u64,
 }
 
 /// One call's place among a request's waiters. It is given up once, with
 /// `Waiters::leave`.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Seat {
-    takeovers: u64,
+    epoch: u64,
 }
 
 impl Waiters {
@@ -21,7 +22,7 @@ impl Waiters {
         Self {
             current: 1,
             outdated: 0,
-            takeovers: 0,
+            epoch: 0,
         }
     }
 
@@ -30,16 +31,14 @@ impl Waiters {
         self.latest()
     }
 
-    /// The place of a call counted since the last Takeover, as the one that
+    /// The place of a call counted since the last `outdate`, as the one that
     /// just submitted the request.
     pub(super) fn latest(&self) -> Seat {
-        Seat {
-            takeovers: self.takeovers,
-        }
+        Seat { epoch: self.epoch }
     }
 
-    pub(super) fn leave(&mut self, Seat { takeovers }: Seat) {
-        let count = if takeovers == self.takeovers {
+    pub(super) fn leave(&mut self, Seat { epoch }: Seat) {
+        let count = if epoch == self.epoch {
             &mut self.current
         } else {
             &mut self.outdated
@@ -47,14 +46,14 @@ impl Waiters {
         *count = count.saturating_sub(1);
     }
 
-    /// The display's Takeover started or ended.
+    /// Whoever waits now may start the request no more.
     pub(super) fn outdate(&mut self) {
-        self.takeovers += 1;
+        self.epoch += 1;
         self.outdated += core::mem::take(&mut self.current);
     }
 
     pub(super) fn is_outdated(&self, seat: &Seat) -> bool {
-        seat.takeovers != self.takeovers
+        seat.epoch != self.epoch
     }
 
     /// How many calls may start the request.

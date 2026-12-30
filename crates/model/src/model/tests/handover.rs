@@ -294,6 +294,7 @@ fn a_window_that_couldnt_leave_shows_again_for_another_try() {
     let display = d.get_mut(7).unwrap();
     assert!(display.give_back_failed(given));
     assert_eq!(display.handovers(), vec![users(1)]);
+    assert!(display.proven_records().is_empty(), "still the user's");
     assert_eq!(display.records[&1].home, Some(home.clone()));
     assert!(!display.returned.contains(&1));
     // The user's word stands: no grant covers the window again.

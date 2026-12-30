@@ -48,7 +48,7 @@ pub struct Display<H> {
     pub returned_records: BTreeMap<WindowId, Record>,
     /// Windows an app the agent started made with no agent action just
     /// before: the user's doing.
-    pub user_made: alloc::collections::BTreeSet<WindowId>,
+    pub(crate) user_made: alloc::collections::BTreeSet<WindowId>,
     /// Apps the agent started that the user took back a window of.
     pub released: alloc::collections::BTreeSet<i32>,
     /// The user is operating the display in the Viewer; agent input is refused.
@@ -230,12 +230,15 @@ impl<H> Display<H> {
             .collect()
     }
 
-    /// The `settled_records` that show a window is the session's: launched,
-    /// placed or handed over. `Origin::Found` says only that a window sat on
-    /// the display when the agent named it (`Displays::record_started`).
-    pub fn own_records(&self) -> Vec<(WindowTarget, u64)> {
+    /// Windows the user made in the display's apps (`Displays::mark_user_made`).
+    pub fn user_made(&self) -> &alloc::collections::BTreeSet<WindowId> {
+        &self.user_made
+    }
+
+    /// The `settled_records` that prove a window is the session's.
+    pub fn proven_records(&self) -> Vec<(WindowTarget, u64)> {
         let mut own = self.settled_records();
-        own.retain(|(w, _)| self.records[&w.window_id].origin != Origin::Found);
+        own.retain(|(w, _)| self.records[&w.window_id].proven);
         own
     }
 
@@ -254,9 +257,29 @@ impl<H> Display<H> {
         self.handing_over.get(&window).copied()
     }
 
-    /// Record a window Agent Screen put here. A Handover stays a Handover even
-    /// if the agent places the same window again.
+    /// Record a window Agent Screen put here, which it saw the session open
+    /// or the user hand over. A Handover stays a Handover even if the agent
+    /// places the same window again.
     pub fn claim(&mut self, target: WindowTarget, origin: Origin, home: Option<Home>) {
+        self.record(target, origin, home, true);
+    }
+
+    /// As `claim`, for a window that only its app or its place speaks for.
+    /// What proved it before still does.
+    pub(super) fn claim_unproven(
+        &mut self,
+        target: WindowTarget,
+        origin: Origin,
+        home: Option<Home>,
+    ) {
+        let proven = self
+            .records
+            .get(&target.window_id)
+            .is_some_and(|r| r.target == target && r.proven);
+        self.record(target, origin, home, proven);
+    }
+
+    fn record(&mut self, target: WindowTarget, origin: Origin, home: Option<Home>, proven: bool) {
         // Back on this display: no longer given away.
         self.given.remove(&target.window_id);
         if let Some(handed) = self
@@ -267,6 +290,7 @@ impl<H> Display<H> {
             // Placed here again: no longer away on its own.
             handed.left = false;
             handed.pending_recovery = false;
+            handed.proven = proven;
             self.bump_record_serial(target.window_id);
             return;
         }
@@ -282,6 +306,7 @@ impl<H> Display<H> {
                 home,
                 left: false,
                 pending_recovery: false,
+                proven,
             },
         );
         self.bump_record_serial(target.window_id);
@@ -324,7 +349,7 @@ impl<H> Display<H> {
     /// or nothing could move it. It shows and works as before, with its
     /// record and home, so the user or the agent can try again. The user's
     /// word still stands for the rest: no Window Access covers the window,
-    /// and its app stays theirs. Nothing changes when the window was placed
+    /// nothing proves it the session's, and its app stays theirs. Nothing changes when the window was placed
     /// here again or given back again meanwhile, or was the user's already
     /// before. True when the window is no longer marked returned.
     pub fn give_back_failed(&mut self, given: GivenBack) -> bool {
@@ -336,7 +361,8 @@ impl<H> Display<H> {
         {
             return false;
         }
-        if let Some(record) = given.record {
+        if let Some(mut record) = given.record {
+            record.proven = false;
             self.returned_records.remove(&window);
             self.records.insert(window, record);
             self.bump_record_serial(window);
@@ -397,6 +423,7 @@ impl<H> Display<H> {
                 home: None,
                 left: false,
                 pending_recovery: false,
+                proven: false,
             })
             .disposition = Some(disposition);
     }

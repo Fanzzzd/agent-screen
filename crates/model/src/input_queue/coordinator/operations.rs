@@ -3,7 +3,7 @@ use super::{
     Front, FrontMethod, InputQueue, OPERATION_CHARS, Outcome, Plan, REASON_CHARS, WAITING_LINE_MS,
     compact_front_operation, compact_front_operation_owned,
 };
-use crate::autonomy::{Blocker, ModeWait};
+use crate::autonomy::ModeWait;
 use crate::front_hold;
 use crate::input_queue::{EnqueueError, Owner, Request, RequestId, Seat, Status, Stop};
 use crate::model::{DisplayId, Displays, Owner as DisplayOwner};
@@ -526,8 +526,8 @@ impl InputQueue {
 
     /// One look by a call waiting on `id`: whether it keeps waiting. It
     /// waits while the request does, until `expired`, and past it while a
-    /// started loan releases its inputs. With no user screen on it leaves at
-    /// once, as waiting can't help. A call that leaves, however it
+    /// started loan releases its inputs. It leaves at once when no wait for
+    /// the glow can help (`Blocker::ends_wait`). A call that leaves, however it
     /// leaves, first gives up its place among the waiters (`seat`), so its
     /// request can't run after the call answered (#342).
     pub fn wait_look(
@@ -545,7 +545,7 @@ impl InputQueue {
                 .request(r)
                 .is_some_and(|r| matches!(r.status, Status::Running | Status::Stopping(_)))
         });
-        let expired = expired || id.is_some_and(|r| self.lacks_user_screen(r));
+        let expired = expired || id.is_some_and(|r| self.wait_over(r));
         let keep = waiting && (running || !expired);
         if !keep && let Some(r) = id {
             self.leave(r, seat);
@@ -553,11 +553,11 @@ impl InputQueue {
         keep
     }
 
-    /// Request `id` waits for the mode, and a look since its latest call
-    /// came to wait found no screen to show the Red Glow on.
-    fn lacks_user_screen(&self, id: RequestId) -> bool {
-        self.waits.get(&id) == Some(&ModeWait::Blocked(Blocker::NoUserScreen))
-            && self.mode_waits(id)
+    /// Request `id` is the mode's to run, and a look since its latest call
+    /// came to wait found that no wait can help.
+    pub(super) fn wait_over(&self, id: RequestId) -> bool {
+        matches!(self.waits.get(&id), Some(ModeWait::Blocked(blocker)) if blocker.ends_wait())
+            && self.runs_by_mode(id)
     }
 
     /// Return the last observer's answer before retiring a one-shot loan.

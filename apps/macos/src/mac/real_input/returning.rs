@@ -2,6 +2,7 @@ use super::turn::{associate, lock_turn, warp};
 use super::{UserStill, cursor_location};
 use crate::mac::armed_hold;
 use crate::mac::cg::{self, DisplayChangeState};
+use agent_screen_model::glow::place::Place;
 use agent_screen_model::model::Rect;
 use agent_screen_model::pointer_turn::{
     Grant, PointerLayout, PointerReturn, PointerTurn, ReturnResult,
@@ -22,16 +23,10 @@ pub(super) fn user_displays() -> (DisplayChangeState, Vec<Rect>) {
     if change.reconfiguring {
         return (change, Vec::new());
     }
-    let mut displays = cg::physical_displays();
-    if displays.is_empty()
-        && let Some(alone) = crate::mac::glow_place::agents_alone()
-    {
-        displays.extend(alone.displays);
-    }
-    (
-        change,
-        displays.into_iter().map(cg::display_bounds).collect(),
-    )
+    let users = cg::physical_displays().into_iter().collect();
+    let place = Place::find(users, crate::mac::glow_place::agents_alone);
+    let displays = place.displays().into_iter();
+    (change, displays.map(cg::display_bounds).collect())
 }
 
 fn execute(

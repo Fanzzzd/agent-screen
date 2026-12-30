@@ -544,6 +544,13 @@ impl Queue {
             .is_some_and(|r| r.waiters.is_outdated(seat))
     }
 
+    /// None of the calls that wait for `id` may start it any more.
+    pub(super) fn outdate(&mut self, id: RequestId) {
+        if let Some(r) = self.requests.get_mut(&id) {
+            r.waiters.outdate();
+        }
+    }
+
     /// One of the agent's calls stopped waiting; the request keeps its
     /// place, and is detached once the last waiting call leaves.
     pub fn detach(&mut self, id: RequestId, seat: Seat, now: u64) {

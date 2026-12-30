@@ -1,5 +1,6 @@
 //! What a loan did to the view the agent read, for its element numbers.
 
+use super::{Held, OpenedPopup};
 use crate::mac::ax;
 use crate::mac::real_input::Outcome;
 use crate::model::{WindowId, WindowTarget};
@@ -15,13 +16,17 @@ pub(crate) struct Report {
     pub hit: Option<WindowId>,
     /// The window whose element it edited, with what the edit left there.
     pub edited: Option<(WindowId, Stamp)>,
+    /// The records its input rested on.
+    held: Held,
+    /// The pop-up its click opened.
+    pub popup: Option<OpenedPopup>,
 }
 
 impl Report {
     /// Before the loan runs. It presses in the request's own window or not
     /// at all, but a click on the user's screen in whatever is there then
     /// ([`Reporting::lands`]).
-    pub(super) fn of(plan: &Plan) -> Self {
+    pub(super) fn of(plan: &Plan, held: &Held) -> Self {
         let hit = match plan {
             Plan::Click(click) => Some(click.menu.map_or(click.target, |(menu, _)| menu).window_id),
             Plan::Direct(_) | Plan::Drag(_) | Plan::MenuItem(_) => None,
@@ -30,6 +35,8 @@ impl Report {
             sent: plan.sent(),
             hit,
             edited: None,
+            held: held.clone(),
+            popup: None,
         }
     }
 }
@@ -39,8 +46,16 @@ impl Report {
 pub(crate) struct Reporting(RefCell<Report>);
 
 impl Reporting {
-    pub(super) fn begin(&self, plan: &Plan) {
-        self.0.replace(Report::of(plan));
+    pub(super) fn begin(&self, plan: &Plan, held: &Held) {
+        self.0.replace(Report::of(plan, held));
+    }
+
+    /// The loan's click opened app `pid`'s pop-up `window_id`.
+    pub(crate) fn opened(&self, pid: i32, window_id: WindowId) {
+        let mut report = self.0.borrow_mut();
+        let opener = std::mem::take(&mut report.held);
+        let window = WindowTarget { pid, window_id };
+        report.popup = Some(OpenedPopup { window, opener });
     }
 
     /// An element's action is about to go out through accessibility.

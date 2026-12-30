@@ -94,7 +94,7 @@ pub(crate) fn direct_click(
         Ok(())
     };
     click_through(&poster, at, click, HOVER, ready, |held| {
-        held.back_out(&find_release, |_| true, || to_app().map(|pid| (pid, at)));
+        held.back_out(&find_release, || to_app().map(|pid| (pid, at)));
     })
 }
 
@@ -137,7 +137,6 @@ pub(crate) fn direct_drag(
     go_at: impl Fn((f64, f64), DragPhase) -> bool,
     source: impl Fn() -> Option<i32>,
     find_safe_release: impl Fn(Held) -> Option<(f64, f64)>,
-    verify_safe_release: impl Fn((f64, f64)) -> bool,
 ) -> Outcome {
     let (_session, poster) = match begin_poster(None, flags, gate) {
         Ok(v) => v,
@@ -192,9 +191,7 @@ pub(crate) fn direct_drag(
         if let Some(pid) = source() {
             super::press_escape(&poster, pid, &|| source().is_some());
         }
-        release.back_out(find_safe_release, verify_safe_release, || {
-            source().map(|pid| (pid, from))
-        });
+        release.back_out(find_safe_release, || source().map(|pid| (pid, from)));
     }
     thread::sleep(AFTER_RELEASE);
     match stopped {

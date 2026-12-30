@@ -2,7 +2,6 @@
 //! `agent_screen_model::launch::LaunchCoordinator`.
 
 use super::super::displays::lifetime::ended_during_lifetime_in;
-use super::super::displays::sync_user_made;
 use super::super::windows::strays::undecided;
 use super::Launched;
 use crate::control::server::ControlError;
@@ -648,14 +647,14 @@ pub(super) fn evaluate_late_window_on_core(
     cx: &mut AsyncApp,
 ) -> LateWindowVerdict {
     core.update(cx, |c, _| {
-        sync_user_made(c, check.display_id);
+        c.sync_user_made(check.display_id);
         let (display_live, display_takeover, is_user_window) =
             match c.displays.get(check.display_id) {
                 Some(d) => {
                     let live = c
                         .displays
                         .is_same_live_display(check.display_id, check.display_lifetime);
-                    let user_win = d.user_made.contains(&check.window_id)
+                    let user_win = d.user_made().contains(&check.window_id)
                         || d.returned.contains(&check.window_id)
                         || d.released.contains(&check.pid)
                         || c.autonomy.kept.contains(check.window_id)

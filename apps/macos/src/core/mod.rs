@@ -137,6 +137,7 @@ pub(crate) struct Core {
     /// display. Dropped with the display.
     pub elements: FxHashMap<(DisplayId, WindowId), Numbers<ax::Element>>,
     traffic: FxHashMap<DisplayId, Traffic>,
+    last_popup: crate::loan::LastPopup,
     /// Connections that have closed. A request from one can still be queued
     /// behind its close, and must not create a display nobody owns.
     pub closed: FxHashSet<u64>,
@@ -282,6 +283,7 @@ impl Core {
             forwarders: FxHashMap::default(),
             live_flags: FxHashMap::default(),
             elements: FxHashMap::default(),
+            last_popup: crate::loan::LastPopup::default(),
             traffic: FxHashMap::default(),
             closed: FxHashSet::default(),
             closed_order: std::collections::VecDeque::new(),

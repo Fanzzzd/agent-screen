@@ -6,7 +6,7 @@ impl<H> Displays<H> {
     /// Claim a stray and protect its turn until placement finishes. Returns
     /// the record serial for rollback and the token for `Turns::placed`.
     pub fn claim_stray(&mut self, id: DisplayId, target: WindowTarget) -> Option<(u64, u64)> {
-        let serial = self.claim_on(id, target, Origin::Placed, None)?;
+        let serial = self.claim_unproven_on(id, target, Origin::Placed)?;
         Some((serial, self.turns.placing(target.window_id)))
     }
 
@@ -51,7 +51,7 @@ impl<H> Displays<H> {
     /// The record keeps its origin, Disposition and home, so a Handover
     /// stays a Handover and still goes home. A window `from` never recorded
     /// becomes `to`'s as launched when `from`'s session started its app,
-    /// placed otherwise. Returns what `undo_move` needs if the move fails.
+    /// placed otherwise, with nothing to prove it (`Record::proven`). Returns what `undo_move` needs if the move fails.
     /// `on_from`: the window sits on `from`, so a Takeover there holds it.
     /// A stray `from` recorded sits on the user's screen instead. A window
     /// the user took back or made stays theirs either way.
@@ -101,6 +101,7 @@ impl<H> Displays<H> {
             home: None,
             left: false,
             pending_recovery: false,
+            proven: false,
         });
         let from_lifetime = self.get(from).map_or(0, |d| d.lifetime);
         let to_lifetime = self.get(to).map_or(0, |d| d.lifetime);

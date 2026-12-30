@@ -124,24 +124,26 @@ pub(super) fn check_front(pid: i32) -> Result<(), &'static str> {
     }
 }
 
+/// Asked before every write a loan makes. `loan` runs the veto it is given
+/// and looks after it, which may block, whether the loan still stands.
 pub(crate) struct Checks<L, V> {
     pub loan: L,
     pub veto: V,
 }
 
-impl<L: Fn() -> Result<(), &'static str>, V> Checks<L, V> {
+/// Why the target must not get the next event.
+pub(crate) type Veto<'a> = &'a dyn Fn() -> Option<&'static str>;
+
+impl<L: Fn(Veto<'_>) -> Result<(), &'static str>, V> Checks<L, V> {
     pub(super) fn loan_ok(&self) -> Result<(), &'static str> {
-        check_input((self.loan)())
+        check_input((self.loan)(&|| None))
     }
 
-    pub(super) fn target_ok<A>(&self, at: A) -> Result<(), &'static str>
+    pub(super) fn target_ok<A: Copy>(&self, at: A) -> Result<(), &'static str>
     where
         V: Fn(A) -> Option<&'static str>,
     {
-        check_input((self.loan)().and_then(|()| match (self.veto)(at) {
-            Some(why) => Err(why),
-            None => Ok(()),
-        }))
+        check_input((self.loan)(&|| (self.veto)(at)))
     }
 }
 
@@ -167,7 +169,7 @@ pub(crate) fn drag(
     flags: CGEventFlags,
     gate: crate::mac::armed_hold::LoanGate<'_>,
     guards: &Checks<
-        impl Fn() -> Result<(), &'static str>,
+        impl Fn(Veto<'_>) -> Result<(), &'static str>,
         impl Fn((f64, f64)) -> Option<&'static str>,
     >,
     can_escape: impl Fn() -> bool,
@@ -192,12 +194,7 @@ pub(crate) fn drag(
     // A click on an app in the background only brings it forward, and the
     // page never sees the press: the app comes to the front first. The
     // grant's end puts the user's app back.
-    if let Err(why) = come_forward(
-        target,
-        || guards.loan_ok(),
-        || allowed(from),
-        || gate.live(),
-    ) {
+    if let Err(why) = come_forward(target, || guards.loan_ok(), || allowed(from)) {
         return Outcome::Refused(why);
     }
     let forward = began.elapsed();
@@ -253,11 +250,9 @@ pub(crate) fn drag(
     // nothing. It goes to the target's process alone.
     if stopped.is_some() {
         super::press_escape(&poster, target.pid, &can_escape);
-        release.back_out(
-            find_safe_release,
-            |_| true,
-            || can_escape().then_some((target.pid, from)),
-        );
+        release.back_out(find_safe_release, || {
+            can_escape().then_some((target.pid, from))
+        });
     }
     let released = began.elapsed();
     let over_ms = over.map_or(0, |t| t.elapsed().as_millis());
@@ -307,7 +302,7 @@ pub(crate) fn click_at(
     flags: CGEventFlags,
     gate: crate::mac::armed_hold::LoanGate<'_>,
     guards: &Checks<
-        impl Fn() -> Result<(), &'static str>,
+        impl Fn(Veto<'_>) -> Result<(), &'static str>,
         impl Fn(Option<&[Listed]>) -> Option<&'static str>,
     >,
     still: impl Fn() -> bool,
@@ -326,12 +321,7 @@ pub(crate) fn click_at(
     // An app in the background takes a click as a click on its window to
     // bring it forward: the app comes to the front first. The grant's end
     // puts the user's app back.
-    if let Err(why) = come_forward(
-        target,
-        || guards.loan_ok(),
-        || allowed(None),
-        || gate.live(),
-    ) {
+    if let Err(why) = come_forward(target, || guards.loan_ok(), || allowed(None)) {
         return Outcome::Refused(why);
     }
     // Under AeroSpace the window takes a second to settle: a list could
@@ -354,11 +344,9 @@ pub(crate) fn click_at(
         allowed(before.as_deref()).and_then(|()| check_front(pid))
     };
     click_through(&poster, at, click, REST, ready, |held| {
-        held.back_out(
-            &find_safe_release,
-            |_| true,
-            || can_post_to_target().then_some((pid, at)),
-        );
+        held.back_out(&find_safe_release, || {
+            can_post_to_target().then_some((pid, at))
+        });
     })
 }
 
@@ -409,7 +397,6 @@ pub(super) fn click(
         let menus = (abort.close)();
         release.back_out(
             |held| (abort.find_safe_release)(held, &menus),
-            |_| true,
             || {
                 let off = point_off_menus((abort.area_now)()?, &menus)?;
                 (abort.can_post_to_target)().then_some((abort.pid, off))

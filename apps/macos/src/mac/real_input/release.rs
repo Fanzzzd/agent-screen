@@ -124,14 +124,13 @@ impl<'a> Release<'a> {
     }
 
     /// End a press that has to stop. The button goes up where `find` says
-    /// from the screen as it is now, and `safe` still does. The pointer goes
+    /// from the screen as it is now. The pointer goes
     /// there first, but only while the loan holds it: after that the button
     /// goes up where the pointer is. When it may go up nowhere, the app and
     /// place `to_app` gives alone get the release.
     pub(super) fn back_out(
         &mut self,
         find: impl Fn(Held) -> Option<Point>,
-        safe: impl Fn(Point) -> bool,
         to_app: impl FnOnce() -> Option<(i32, Point)>,
     ) {
         let gate = self.poster.gate;
@@ -147,7 +146,6 @@ impl<'a> Release<'a> {
             },
             cursor_location,
             find,
-            safe,
             |to| {
                 self.dragged(to)
                     .is_some_and(|event| post_in(&event, |send| gate.post_cancelled(send)))

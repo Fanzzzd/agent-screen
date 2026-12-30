@@ -6,7 +6,6 @@ use super::super::access::request::{ByMode, by_mode, request_window, same_lifeti
 use super::super::displays::lifetime::{
     ended_during_lifetime, ended_during_lifetime_in, input_display, still_live_in,
 };
-use super::super::displays::sync_user_made;
 use super::super::wire::{self, PlaceConsentParams, PlaceTargetParams};
 use super::hosted_panel::{
     can_fallback_after_no_such_window, collect_candidates, collect_own_display_windows,
@@ -276,7 +275,7 @@ impl Place<'_> {
             (Some(_), first) => first.copied(),
             (None, _) => self.core.update(cx, |c, _| {
                 for &(from, _) in &found {
-                    sync_user_made(c, from);
+                    c.sync_user_made(from);
                 }
                 c.displays.first_movable(id, &found)
             }),

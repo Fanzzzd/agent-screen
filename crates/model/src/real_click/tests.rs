@@ -16,7 +16,6 @@ fn an_activation_move_between_ax_writes_is_repaired_before_the_target_is_checked
                 Ok(())
             }
         },
-        live: &|| Ok(()),
     };
     let now = Duration::ZERO;
     assert_eq!(checks.activation_ok(), Ok(()));
@@ -49,7 +48,6 @@ fn a_move_between_bounds_read_and_target_check_retriggers_put_back() {
             moved.set(true);
             Err("no window was found at the click point")
         },
-        live: &|| Ok(()),
     };
     assert_eq!(
         checks.settle(|| moved.get().then_some(home), TOUCHING, SETTLED),
@@ -70,7 +68,6 @@ fn a_stopped_loan_never_puts_a_window_back() {
             aerospace: true,
             loan_ok: &|| Err(why),
             target_ok: &|| Err("the window geometry changed"),
-            live: &|| Ok(()),
         };
         assert_eq!(checks.activation_ok(), Err(why));
         assert_eq!(
@@ -85,34 +82,6 @@ fn a_stopped_loan_never_puts_a_window_back() {
 }
 
 #[test]
-fn a_loan_that_ends_during_a_check_writes_nothing() {
-    let home = Rect::new(10.0, 10.0, 40.0, 40.0);
-    let ended = std::cell::Cell::new(false);
-    let slow = || {
-        ended.set(true);
-        Ok(())
-    };
-    let gone = Err("the loan was cancelled");
-    for aerospace in [true, false] {
-        let checks = ForwardChecks {
-            aerospace,
-            loan_ok: &slow,
-            target_ok: &slow,
-            live: &|| if ended.get() { gone } else { Ok(()) },
-        };
-        ended.set(false);
-        assert_eq!(checks.activation_ok(), gone);
-        if aerospace {
-            ended.set(false);
-            assert_eq!(
-                checks.settle(|| Some(home), Duration::ZERO, Duration::ZERO),
-                Err("the loan was cancelled")
-            );
-        }
-    }
-}
-
-#[test]
 fn only_an_aerospace_move_can_defer_the_target_check_and_only_until_the_deadline() {
     let home = Rect::new(10.0, 10.0, 40.0, 40.0);
     let now = Duration::ZERO;
@@ -120,7 +89,6 @@ fn only_an_aerospace_move_can_defer_the_target_check_and_only_until_the_deadline
         aerospace: false,
         loan_ok: &|| Ok(()),
         target_ok: &|| Err("the window geometry changed"),
-        live: &|| Ok(()),
     };
     assert_eq!(checks.activation_ok(), Err("the window geometry changed"));
     assert_eq!(

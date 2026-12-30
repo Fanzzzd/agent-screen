@@ -8,11 +8,13 @@ use crate::input_queue::Seat;
 /// How a call comes to wait again for a request.
 type Again = fn(&mut InputQueue, &Owner, RequestId) -> Option<Seat>;
 
-/// With the lid closed no wait can help, so a call leaves at once, and its
-/// request runs only for a call that waits after a screen is back.
+/// Where the glow can't show no wait helps, so a call leaves at once, and
+/// its request runs only for a call that waits after it can.
 #[test]
-fn with_no_user_screen_a_call_leaves_at_once_and_its_request_never_runs_late() {
-    for mode in [Mode::Auto, Mode::Yolo] {
+fn where_the_glow_cant_show_a_call_leaves_at_once_and_its_request_never_runs_late() {
+    let modes = [Mode::Auto, Mode::Yolo];
+    let blockers = [Blocker::NoUserScreen, Blocker::GlowUnproven];
+    for (mode, blocker) in modes.into_iter().flat_map(|m| blockers.map(|b| (m, b))) {
         set_mode(mode);
         let (mut input, a) = one();
         let click = click_plan(1, None, 1, "left_click", "Editor");
@@ -23,12 +25,12 @@ fn with_no_user_screen_a_call_leaves_at_once_and_its_request_never_runs_late() {
         input.set_mode_wait(Some(ModeWait::Hands(Busy::Active)));
         assert!(input.wait_look(Some(id), true, &mut seat, false, false));
 
-        input.set_mode_wait(Some(ModeWait::Blocked(Blocker::NoUserScreen)));
+        input.set_mode_wait(Some(ModeWait::Blocked(blocker)));
         assert!(!input.wait_look(Some(id), true, &mut seat, false, false));
         let r = req_status(&input, &a, id);
         assert_eq!(r["state"], "queued");
         assert_eq!(r["waitingOn"], "detached");
-        assert_eq!(r["lastWaitingOn"], "noUserScreen");
+        assert_eq!(r["lastWaitingOn"], blocker.waiting_on());
         assert!(r["timing"]["allowedAt"].is_null());
 
         // A screen is back: nothing runs for the call that left.
@@ -42,6 +44,52 @@ fn with_no_user_screen_a_call_leaves_at_once_and_its_request_never_runs_late() {
         assert!(input.open_by_mode(mode));
         assert_eq!(start_id(&mut input), Some(id));
     }
+}
+
+/// The glow can show again before the call that waits looks: its request
+/// still never runs for it. A wait that can help keeps its request.
+#[test]
+fn a_wait_that_ended_never_runs_even_before_its_call_has_left() {
+    let ends = [Blocker::NoUserScreen, Blocker::GlowUnproven];
+    let helps = [
+        Blocker::Glow,
+        Blocker::ArmedHold,
+        Blocker::Observer,
+        Blocker::Busy,
+    ];
+    let ends = ends.map(|b| (ModeWait::Blocked(b), true)).into_iter();
+    let cases = ends
+        .chain(helps.map(|b| (ModeWait::Blocked(b), false)))
+        .chain([(ModeWait::Hands(Busy::Active), false)]);
+    for (wait, ended) in cases {
+        set_mode(Mode::Yolo);
+        let (mut input, a) = one();
+        let id = submit(&mut input, &a, "drag", "Drag", Some(plan(1.0)));
+        let mut seat = input.submitter_seat(id);
+        input.set_mode_wait(Some(wait));
+        input.set_mode_wait(None);
+        assert_eq!(input.mode_wanted(), !ended, "{wait:?}");
+        assert_eq!(input.open_by_mode(Mode::Yolo), !ended, "{wait:?}");
+        if ended {
+            assert!(input.start_loan().is_none(), "{wait:?}");
+            assert!(!input.wait_look(Some(id), true, &mut seat, false, false));
+            let mut seat = input.attach(id);
+            assert!(input.wait_look(Some(id), true, &mut seat, false, false));
+            assert!(input.open_by_mode(Mode::Yolo));
+        }
+        assert_eq!(start_id(&mut input), Some(id), "{wait:?}");
+    }
+}
+
+/// The user allowed it on its card, so the mode's glow is not its wait.
+#[test]
+fn a_mode_that_cant_glow_leaves_a_request_of_ask_alone() {
+    set_mode(Mode::Ask);
+    let (mut input, a) = one();
+    let id = submit(&mut input, &a, "drag", "Drag", Some(plan(1.0)));
+    let mut seat = input.submitter_seat(id);
+    input.set_mode_wait(Some(ModeWait::Blocked(Blocker::GlowUnproven)));
+    assert!(input.wait_look(Some(id), true, &mut seat, false, false));
 }
 
 /// What held a request back is its own: once its last call has left, neither

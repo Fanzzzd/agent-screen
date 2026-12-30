@@ -132,7 +132,7 @@ impl Shell {
         }
         // The lock drops the user's input, so it waits for the glow.
         if !crate::mac::native::glow_would_cover() {
-            self.mode_blocked(Blocker::Glow, cx);
+            self.mode_blocked(Blocker::GlowUnproven, cx);
             return;
         }
         let Ok((lock_id, grant_emg_seq)) = prepare_mode_grant_lock(mode, saved.pointer()) else {

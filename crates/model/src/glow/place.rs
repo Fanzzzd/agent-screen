@@ -7,6 +7,7 @@
 //! the glow then shows on all of them. A sleeping screen stays online and
 //! rules that out, since nobody can see the glow.
 
+use crate::autonomy::Blocker;
 use crate::model::{DisplayRole, Rect};
 use crate::open_menu::same_frame;
 #[cfg(not(test))]
@@ -111,6 +112,19 @@ pub enum Cover {
     Users,
     /// Every Agent Display, with no screen of the user's connected.
     Agents,
+}
+
+impl Cover {
+    /// Why a mode's grant ended here without the glow. `on_users` when a
+    /// screen of the user's is on: one that lacks its glow window gets one
+    /// again, and the next try waits for that.
+    pub fn blocker(self, on_users: bool) -> Blocker {
+        if self == Self::Missing && on_users {
+            Blocker::Glow
+        } else {
+            Blocker::GlowUnproven
+        }
+    }
 }
 
 impl Place {
@@ -338,6 +352,15 @@ mod tests {
             (&users, &Place::Nowhere, false, Cover::Missing),
         ] {
             assert_eq!(now.cover(began, everywhere), cover, "{began:?} -> {now:?}");
+        }
+    }
+
+    #[test]
+    fn only_a_users_screen_that_lacks_its_glow_is_worth_a_wait() {
+        assert_eq!(Cover::Missing.blocker(true), Blocker::Glow);
+        assert_eq!(Cover::Missing.blocker(false), Blocker::GlowUnproven);
+        for on_users in [true, false] {
+            assert_eq!(Cover::Moved.blocker(on_users), Blocker::GlowUnproven);
         }
     }
 
