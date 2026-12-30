@@ -37,8 +37,7 @@ fn last_focus() -> parking_lot::MutexGuard<'static, LastFocus> {
 /// Run `f` with its input to phone windows counted as the user's: their
 /// click or key in the phone's Viewer. The phone's app being in front on
 /// their screen is then no reason to refuse it, as the input is theirs and
-/// goes to the phone's own window. The user had iPhone Mirroring in front
-/// after opening it, and every Viewer button did nothing.
+/// goes to the phone's own window.
 pub(crate) fn as_user<T>(f: impl FnOnce() -> T) -> T {
     struct ResetUser(bool);
     impl Drop for ResetUser {

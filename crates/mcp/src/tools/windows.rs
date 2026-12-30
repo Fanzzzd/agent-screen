@@ -1,14 +1,16 @@
 use super::args::{parse_expect_seconds, parse_user_instruction};
+use super::feedback::forget_trees;
 use super::queue::add_app_note;
 use super::schema::apps::{LaunchAppParams, SetDispositionParams};
+use super::schema::displays::CreateDisplayParams;
 use super::schema::windows::{
     ListWindowsParams, PlaceWindowParams, WindowAccessActionParam, WindowAccessParams,
 };
-use super::{Answer, Output};
+use super::{Answer, Output, reply_image};
 use crate::control::{Control, ControlError, Object};
 use crate::protocol::{
-    ControlMethod, LaunchAppRequest, ListWindowsRequest, PlaceWindowRequest, SetDispositionRequest,
-    WindowAccessRequest,
+    ControlMethod, FollowUpRequest, LaunchAppRequest, ListWindowsRequest, PlaceWindowRequest,
+    SetDispositionRequest, WindowAccessRequest,
 };
 use crate::session::Session;
 use serde_json::{Value, json};
@@ -82,11 +84,19 @@ pub(super) async fn launch_app(
     control: &Control,
     cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
-    let display = p.display_id.0;
     let app = p.app.filter(|s| !s.is_empty());
+    if app.is_none() && p.display_id.is_none() {
+        return Err(ControlError::invalid("app is required"));
+    }
+    let (display, made) = if let Some(id) = p.display_id {
+        (id.0, None)
+    } else {
+        let made = own_display(session, control, cancel).await?;
+        (made.0, Some(made.1))
+    };
     // A phone opens a URL in its default app, so app is optional there.
-    let phone_url = u32::try_from(display).is_ok_and(agent_screen_model::phone::is_phone_handle)
-        && p.open.as_deref().is_some_and(|s| !s.is_empty());
+    let phone = u32::try_from(display).is_ok_and(agent_screen_model::phone::is_phone_handle);
+    let phone_url = phone && p.open.as_deref().is_some_and(|s| !s.is_empty());
     if app.is_none() && !phone_url {
         return Err(ControlError::invalid("app is required"));
     }
@@ -102,13 +112,88 @@ pub(super) async fn launch_app(
             },
             cancel,
         )
-        .await?;
+        .await
+        .map_err(|mut error| {
+            forget_trees(control, display, &error);
+            // An ended or taken-over display says itself what to do next.
+            if made.is_some() && !matches!(error.code.as_str(), "ended" | "takeover") {
+                write!(
+                    error.message,
+                    " Display {display} is open for this session: pass its display_id to try again, or call end_display."
+                ).ok();
+            }
+            error
+        })?;
     if let Some(pid) = reply.get("pid").and_then(Value::as_i64) {
         control.ledger().started_app(display.cast_unsigned(), pid);
     }
     let mut out = launch_output(&Value::Object(reply.clone()));
     add_app_note(&mut out, &reply, session, control);
-    Ok(Output::Object(out))
+    if let Some(made) = made {
+        out["display"] = made;
+    }
+    let shown = !phone && reply.get("window").is_some_and(Value::is_object);
+    let mut failed = String::new();
+    let shot = if shown {
+        let request = FollowUpRequest {
+            display_id: display,
+            settle: true,
+            news: false,
+        };
+        control
+            .call_cancellable(ControlMethod::Screenshot, &request, cancel)
+            .await
+            .unwrap_or_else(|error| {
+                forget_trees(control, display, &error);
+                failed = format!(
+                    "The app opened, but its screenshot failed: {}",
+                    error.message
+                );
+                Object::new()
+            })
+    } else {
+        Object::new()
+    };
+    let picture = reply_image(&shot);
+    // The app tells of a stray window or a pop-up once, with this screenshot.
+    let told = [
+        out["note"].as_str().unwrap_or_default(),
+        &failed,
+        strayed_note(&shot).trim(),
+        shot.get("popupNote")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    ]
+    .into_iter()
+    .filter(|note| !note.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ");
+    if !told.is_empty() {
+        out["note"] = json!(told);
+    }
+    Ok(match picture {
+        Some(image) => Output::ObjectWithImage(out, image),
+        None => Output::Object(out),
+    })
+}
+
+/// The session's display, made now if it has none, and what `create_display`
+/// says of it.
+async fn own_display(
+    session: &Session,
+    control: &Control,
+    cancel: &CancellationToken,
+) -> Result<(i64, Value), ControlError> {
+    let made =
+        super::displays::create_display(CreateDisplayParams::default(), session, control, cancel)
+            .await?;
+    let Output::Object(made) = made else {
+        return Err(ControlError::invalid("create_display gave no display"));
+    };
+    let id = made["display_id"]
+        .as_i64()
+        .ok_or_else(|| ControlError::invalid("create_display gave no display_id"))?;
+    Ok((id, made))
 }
 
 pub(super) async fn set_disposition(

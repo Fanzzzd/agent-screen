@@ -34,6 +34,9 @@ pub(crate) fn processes_of(bundle: &Path) -> Vec<i32> {
 /// Whether one known `pid` is still a running app instance of `bundle`,
 /// without scanning every process on the Mac.
 pub(crate) fn is_bundle_pid_running(pid: i32, bundle: &Path) -> bool {
+    if crate::mac::devtools::is_piped_agents(pid) {
+        return true;
+    }
     let Some(executable) = cached_main_executable(bundle) else {
         return false;
     };
@@ -131,6 +134,12 @@ impl ProcessWatch {
     /// Running app PIDs matching the bundle (and `only` if set), matching
     /// `running_pids(bundle)` without re-probing pre-existing unrelated PIDs.
     pub(crate) fn poll_running_pids(&mut self) -> Vec<i32> {
+        if let Some(only) = self
+            .only
+            .filter(|&pid| crate::mac::devtools::is_piped_agents(pid))
+        {
+            return vec![only];
+        }
         let mut buffer = [0u8; libc::PROC_PIDPATHINFO_MAXSIZE as usize];
         self.poll_with(
             process_ids,

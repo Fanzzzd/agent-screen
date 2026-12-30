@@ -29,7 +29,7 @@ use agent_screen_tests::{
     Control, Frame, McpClient, ToolResult, Value, answer_window_soon as answer_soon, capture,
     card_rect, check, debug_pid, e2e_eprintln, e2e_main, e2e_println, field_app, json,
     open_user_stage, out, probe, run, sh_lenient, sleep_ms, start_test_app, stop_test_app,
-    windows_of,
+    turns_in, windows_of,
 };
 use anyhow::{Context, Result};
 
@@ -91,23 +91,6 @@ fn same_frame(a: &Frame, b: &Frame) -> bool {
         && (a.y - b.y).abs() <= 2.0
         && (a.width - b.width).abs() <= 2.0
         && (a.height - b.height).abs() <= 2.0
-}
-
-/// The entry for `window` in an error text's `turns: [...]` line; `Null`
-/// when it has none.
-fn turn_entry(text: &str, window: u64) -> Value {
-    text.rfind("turns: [")
-        .and_then(|at| {
-            serde_json::Deserializer::from_str(&text[at + "turns: ".len()..])
-                .into_iter::<Value>()
-                .next()?
-                .ok()
-        })
-        .and_then(|v| v.as_array().cloned())
-        .unwrap_or_default()
-        .into_iter()
-        .find(|e| e["w"] == window)
-        .unwrap_or(Value::Null)
 }
 
 fn ids(v: &Value) -> Vec<u64> {
@@ -655,7 +638,9 @@ impl Steps<'_> {
         );
         let card_answered = no_card.join().expect("answer stage")?;
         let stage_err = stage_ask.err().map(|e| e.to_string()).unwrap_or_default();
-        let wait = turn_entry(&stage_err, window);
+        let wait = turns_in(&stage_err)
+            .and_then(|turns| turns.into_iter().find(|e| e["w"] == window))
+            .unwrap_or(Value::Null);
         check(
             "a second session's request opens no card and waits, naming the live holder",
             card_answered["answered"] == false

@@ -39,17 +39,17 @@ pub(in crate::control) use takeover::{
     answer_help_params, request_control_is_chat, request_control_params, request_help_params,
     reset_permissions_confirmed, wait_for_control_params,
 };
+#[cfg(test)]
+use window::LaunchFields;
 pub(in crate::control) use window::{
     ElementActionBody, LaunchProcessParams, LaunchTargetParams, PlaceConsentParams,
     PlaceTargetParams, SetDispositionParams, WaitForChangeParams, WindowAccessParams,
-    WindowStateParams, cancel_wait_params, copy_element_click_context, element_action_body,
-    element_operation, has_disposition, launch_fields, launch_process_params, launch_target_params,
-    list_windows_strays, own_windows, place_consent_params, place_target_params, read_scope,
-    reads_element, real_input_param, set_disposition_params, wait_for_change_params, wait_id_arg,
-    window_access_params, window_state_params,
+    WindowStateParams, cancel_wait_params, copy_element_click_context, disposition_arg,
+    element_action_body, element_operation, has_disposition, launch_fields, launch_process_params,
+    launch_target_params, list_windows_strays, own_windows, place_consent_params,
+    place_target_params, read_scope, reads_element, real_input_param, set_disposition_params,
+    wait_for_change_params, wait_id_arg, window_access_params, window_state_params,
 };
-#[cfg(test)]
-use window::{LaunchFields, disposition_arg};
 
 /// Sealed wrapper over ADR 0005 JSON request parameters.
 ///
@@ -109,6 +109,15 @@ pub(in crate::control) fn session_key_arg(p: &Args<'_>) -> Option<String> {
     p.string("sessionKey").filter(|k| !k.is_empty())
 }
 
+const SAW_SHOTS: &str = "sawShots";
+
+/// The `shotId`s of the pictures of the display the call was made with. None
+/// from a client that never names them.
+pub(in crate::control) fn saw_shots_arg(p: &Args<'_>) -> Option<Vec<u64>> {
+    let saw = p.raw().get(SAW_SHOTS)?.as_array()?;
+    Some(saw.iter().filter_map(Value::as_u64).collect())
+}
+
 pub(in crate::control) fn window_id_arg(p: &Args<'_>) -> Option<i64> {
     p.int("windowId")
 }
@@ -155,9 +164,11 @@ fn negotiation_secs(p: &Args<'_>, key: &str) -> Result<Option<u64>, ControlError
     match p.raw().get(key) {
         None | Some(Value::Null) => Ok(None),
         Some(raw) => {
-            let secs = raw.as_u64().ok_or_else(|| {
-                ControlError::invalid(format!("{key} must be a positive integer"))
-            })?;
+            let secs = int_gate::whole(raw)
+                .and_then(|secs| u64::try_from(secs).ok())
+                .ok_or_else(|| {
+                    ControlError::invalid(format!("{key} must be a positive integer"))
+                })?;
             window_turn::clean_expect_secs(secs)
                 .map(Some)
                 .ok_or_else(|| {

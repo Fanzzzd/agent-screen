@@ -360,6 +360,13 @@ async fn before_launch(
         std::sync::Arc::new(parking_lot::Mutex::new(app::ProcessWatch::new(path, only)));
     let instances_before = off(cx, pid_poller(&process_watch)).await;
     let was_running = !fresh && !instances_before.is_empty();
+    // Only the agents' switches start their browser on their own profile, and
+    // this launch has none: `open` would show the page in the user's.
+    if agents.is_some() && !was_running {
+        return Err(ControlError::failed(
+            "the agents' own browser quit as this launch began; call launch_app again",
+        ));
+    }
     // The process place_window would reopen quit meanwhile: starting the
     // app again would be a cold start nobody asked for.
     if start.reopen_pid.is_some() && !was_running {

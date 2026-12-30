@@ -44,86 +44,51 @@ fn is_prerelease_word(word: &str) -> bool {
     ) || matches!(word, "测试版" | "测试" | "预览版" | "预览")
 }
 
+/// The version that starts `text`, without trailing zero parts, and whether it
+/// is dotted. A bare integer must be all of `text`, which rejects build IDs
+/// like `"22C150"`.
+fn parse_version_head(text: &str) -> Option<(Vec<u32>, bool)> {
+    let end = text
+        .find(|c: char| !c.is_ascii_digit() && c != '.')
+        .unwrap_or(text.len());
+    let head = text[..end].trim_end_matches('.');
+    let dotted = head.contains('.');
+    if !dotted && end < text.len() {
+        return None;
+    }
+    let mut parts: Vec<u32> = head
+        .split('.')
+        .map(|p| p.parse().ok())
+        .collect::<Option<_>>()?;
+    while parts.len() > 1 && parts.last() == Some(&0) {
+        parts.pop();
+    }
+    Some((parts, dotted))
+}
+
 /// Returns `(normalized_parts, specificity_tier)` where:
 /// - tier 4: dotted version (`"18.2"`, `"iOS18.2"`, `"18.2.1"`)
 /// - tier 3: known OS-labeled major version (`"iOS18"`, `"iPadOS18"`, or `"18"` after `"iOS"`)
 /// - tier 2: non-prerelease compact localized major version (`"系统18"`) or standalone major integer
 /// - tier 1: prerelease-qualified integer (`"Beta 2"`, `"测试版2"`, `"RC 1"`)
 fn parse_version_token(raw: &str, prev: Option<&str>) -> Option<(Vec<u32>, u8)> {
-    if raw.is_empty() {
-        return None;
-    }
-    let bytes = raw.as_bytes();
-    // Case 1: token starts with digits (e.g. "18.2", "18.2.1", "18", "18.2b1",
-    // rejecting build IDs like "22C150" where digits without '.' hit a letter).
-    if bytes[0].is_ascii_digit() {
-        let mut i = 0;
-        while i < bytes.len() && (bytes[i].is_ascii_digit() || bytes[i] == b'.') {
-            i += 1;
-        }
-        let head = raw[..i].trim_end_matches('.');
-        let dotted = head.contains('.');
-        if !dotted && i < bytes.len() {
-            return None;
-        }
-        let parts: Option<Vec<u32>> = head.split('.').map(|p| p.parse::<u32>().ok()).collect();
-        let mut parts = parts?;
-        if parts.is_empty() {
-            return None;
-        }
-        while parts.len() > 1 && parts.last() == Some(&0) {
-            parts.pop();
-        }
-        let tier = if dotted {
-            4
-        } else if prev.is_some_and(is_os_word) {
-            3
-        } else if prev.is_some_and(is_prerelease_word) {
-            1
-        } else {
-            2
-        };
-        return Some((parts, tier));
-    }
-    // Case 2: non-digit prefix directly glued to a version (e.g. "iOS18.2",
-    // "系统18.2", or compact major-only "iOS18" / "iPadOS18" / "系统18"). Never
-    // match a bare integer glued to an arbitrary ASCII identifier like "C150"
-    // or "Beta2".
-    let digit_start = raw.find(|c: char| c.is_ascii_digit())?;
-    let prefix = &raw[..digit_start];
-    let tail = &raw[digit_start..];
-    let tb = tail.as_bytes();
-    let mut i = 0;
-    while i < tb.len() && (tb[i].is_ascii_digit() || tb[i] == b'.') {
-        i += 1;
-    }
-    let head = tail[..i].trim_end_matches('.');
-    let dotted = head.contains('.');
-    let mut known_os_prefix = false;
-    let mut prerelease_prefix = false;
-    if !dotted {
-        if i < tb.len() {
-            return None;
-        }
-        known_os_prefix = is_os_word(prefix);
-        prerelease_prefix = is_prerelease_word(prefix);
-        if !known_os_prefix && prefix.is_ascii() {
-            return None;
-        }
-    }
-    let parts: Option<Vec<u32>> = head.split('.').map(|p| p.parse::<u32>().ok()).collect();
-    let mut parts = parts?;
-    if parts.is_empty() {
-        return None;
-    }
-    while parts.len() > 1 && parts.last() == Some(&0) {
-        parts.pop();
-    }
+    let (prefix, version) = raw.split_at(raw.find(|c: char| c.is_ascii_digit())?);
+    let (parts, dotted) = parse_version_head(version)?;
+    // The word that labels the version: glued to it ("iOS18", "系统18") or the
+    // token before it.
+    let label = if prefix.is_empty() {
+        prev
+    } else {
+        Some(prefix)
+    };
     let tier = if dotted {
         4
-    } else if known_os_prefix {
+    } else if label.is_some_and(is_os_word) {
         3
-    } else if prerelease_prefix {
+    } else if !prefix.is_empty() && prefix.is_ascii() {
+        // A bare integer glued to an arbitrary ASCII identifier ("C150", "Beta2").
+        return None;
+    } else if label.is_some_and(is_prerelease_word) {
         1
     } else {
         2

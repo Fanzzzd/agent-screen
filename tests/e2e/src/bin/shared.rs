@@ -30,7 +30,7 @@ use std::process::{Command, ExitCode};
 
 use agent_screen_tests::{
     Control, McpClient, allow_on_your_screen, check, cut, in_test_app, instance, json, now_ms,
-    pid_of, quit_discarding, quoted, run, running, skip, sleep_ms, try_osa, wait_for_idle,
+    pid_of, quit_discarding, quoted, run, running, skip, sleep_ms, try_osa, wait_for_unlocked,
 };
 use anyhow::{Context, Result};
 
@@ -44,7 +44,7 @@ fn main() -> ExitCode {
     if running("TextEdit") {
         skip("TextEdit is the user's");
     }
-    if instance().is_some() && !wait_for_idle() {
+    if instance().is_some() && !wait_for_unlocked() {
         return ExitCode::FAILURE;
     }
     run(|| in_test_app(test))

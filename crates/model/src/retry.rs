@@ -3,9 +3,9 @@
 //! Re-parking a display and giving it its mode back run when the displays
 //! change. `WindowServer` ignores configurations while it is still
 //! reconfiguring, so a burst of changes, as when a dock is unplugged, can
-//! fail several tries in a row. A cap on tries left a display where macOS
-//! put it, maybe next to the user's screen, until another change happened
-//! to fix it (#286). A `Backoff` keeps trying, later each time, up to
+//! fail several tries in a row. A cap on tries would leave a display where
+//! macOS put it, maybe next to the user's screen, until another change
+//! happens to fix it (#286). A `Backoff` keeps trying, later each time, up to
 //! `MAX_DELAY_MS` apart. Each try moves displays, which every app on the
 //! Mac handles, so one that keeps failing tries only every few minutes.
 
@@ -92,7 +92,6 @@ mod tests {
         assert_eq!(delay_ms(u32::MAX), 300_000);
     }
 
-    /// Three failures in a row used to stop the retries for good.
     #[test]
     fn a_display_is_tried_again_after_any_number_of_failures() {
         let mut b = Backoff::default();

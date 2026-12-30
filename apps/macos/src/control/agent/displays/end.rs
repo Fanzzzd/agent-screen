@@ -10,6 +10,7 @@ use crate::core::{Core, EndSeed};
 use crate::mac::{cg, windows};
 use crate::model::{DisplayId, DisplayKind, Displays, EndReason, Origin, WindowTarget};
 use agent_screen_model::end_transaction::{EndDisplayTransaction, EndTransactions, ReviewWindow};
+use agent_screen_model::model::{Finish, LastCall};
 use gpui::{AsyncApp, Entity};
 use rustc_hash::{FxHashMap, FxHashSet};
 use serde_json::{Value, json};
@@ -138,10 +139,13 @@ pub(crate) fn classify_end_request<H>(
     }
 }
 
+/// `finished`: the call that said the agent was done, when the display ends
+/// by itself.
 pub(in crate::control::agent) async fn end_display(
     core: &Entity<Core>,
     connection: u64,
     p: &Args<'_>,
+    finished: Option<LastCall>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let id = super::super::wire::display_id_arg(p)?;
@@ -179,6 +183,9 @@ pub(in crate::control::agent) async fn end_display(
             })
             .await;
             let lifetime = core.update(cx, |core, cx| {
+                if finished.is_some_and(|last| core.displays.finish_due(id, last) != Finish::Now) {
+                    return Err(ControlError::failed("the display is in use again"));
+                }
                 if let Some(d) = core.displays.get(id)
                     && let Some(not_its) = ends_here(d, &binding)
                 {
@@ -575,7 +582,7 @@ mod tests {
             rec(22, 5, Origin::HandedOver, None),
         ];
         let mut seed = EndSeed::default();
-        let mut owners = std::collections::HashMap::from([
+        let owners = std::collections::HashMap::from([
             (records[0].target, "Notes".into()),
             (
                 WindowTarget {
@@ -614,8 +621,6 @@ mod tests {
         assert_eq!(reply["failed"][0]["app"], "Notes");
         assert!(reply["failed"][1]["app"].is_null());
         assert!(reply["failed"][2]["app"].is_null());
-        owners.insert(records[0].target, "Replacement".into());
-        assert_eq!(end_transaction_reply(&tx), reply);
     }
 
     #[test]

@@ -224,3 +224,23 @@ async fn a_slow_tree_is_cut_short_and_says_so() {
         assert!(reasons.contains(&json!("time_budget")), "{state:?}");
     }
 }
+
+#[tokio::test(flavor = "multi_thread", worker_threads = 1)]
+async fn a_silent_compositor_does_not_hold_up_the_runtime() {
+    for (method, params) in [
+        ("listWindows", json!({})),
+        ("placeWindow", json!({ "windowId": FIRST, "x": 10.0 })),
+    ] {
+        let desk = Desk::open().await;
+        let mut sway = desk.stall_sway(0);
+        let call = desk.start(method, params);
+        let began = Instant::now();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+        let took = began.elapsed();
+        assert!(took < Duration::from_secs(1), "{method}: {took:?}");
+        sway.asked.recv().await.unwrap();
+        assert!(!call.is_finished(), "{method}");
+        drop(sway);
+        call.await.unwrap().ok();
+    }
+}

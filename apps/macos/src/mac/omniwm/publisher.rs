@@ -626,7 +626,6 @@ impl Publisher {
         Ok(Some(WindowOwnerReservationGuard {
             publisher: Arc::clone(self),
             token,
-            armed: true,
         }))
     }
 
@@ -708,15 +707,11 @@ pub(crate) struct Reservation {
 pub(crate) struct WindowOwnerReservationGuard {
     publisher: Arc<Publisher>,
     token: String,
-    armed: bool,
 }
 
 impl Drop for WindowOwnerReservationGuard {
     fn drop(&mut self) {
-        if self.armed {
-            self.armed = false;
-            self.publisher.release_window_owner(&self.token);
-        }
+        self.publisher.release_window_owner(&self.token);
     }
 }
 

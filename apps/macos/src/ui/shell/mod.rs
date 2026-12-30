@@ -5,10 +5,12 @@
 mod aerospace;
 mod autonomy;
 mod bootstrap;
+mod card_placement;
 mod cards;
 mod cards_status;
 mod debug;
 mod dismissal;
+mod ending;
 mod events;
 mod glow;
 mod handover;
@@ -27,6 +29,7 @@ mod spaces;
 mod transit;
 mod update_card;
 mod viewer_ops;
+mod viewer_sidebar;
 mod window_menus;
 #[cfg(test)]
 include!("tests.rs");
@@ -67,8 +70,10 @@ use std::collections::{HashMap, HashSet};
 use std::time::Instant;
 
 pub(crate) use bootstrap::{DEBUG_TICK_OFF, start};
+pub(crate) use ending::Dismissal;
 use glow::GlowState;
 use peek_state::PeekState;
+pub(crate) use viewer_sidebar::Pick;
 
 /// Runs `/usr/bin/open` with `args`. A failure to start it is logged, since
 /// the user can open the page or file by hand.
@@ -225,7 +230,7 @@ pub(crate) struct Shell {
     reply_draft: Option<(DisplayId, RequestId, String)>,
     card_input: bool,
     /// Where the card's window goes, last time it was placed or fitted.
-    card_frame: Option<NSRect>,
+    card_placement: Option<card_placement::CardPlacement>,
     /// The Bug Report Card (ADR 0024), and the report it shows.
     report_card: Option<(WindowHandle<ReportCard>, Retained<NSWindow>)>,
     report_shown: Option<report::Shown>,
@@ -285,8 +290,8 @@ pub(crate) struct Shell {
     review_lifetimes: HashMap<DisplayId, u64>,
     viewer_open: bool,
     viewer_generation: u64,
-    /// Where the card rests, so it comes back where the user dragged it.
-    resting: Option<NSRect>,
+    /// Where the Viewer was, and what it shows next.
+    viewer_kept: viewer_sidebar::Kept,
 
     /// Virtual Agent Displays known to the shell (used for Peek, Viewer,
     /// `user_screens`, AeroSpace guard, and drag-out). Physical User Displays
@@ -427,19 +432,6 @@ fn intersects(a: NSRect, b: NSRect) -> bool {
         && b.origin.x < a.origin.x + a.size.width
         && a.origin.y < b.origin.y + b.size.height
         && b.origin.y < a.origin.y + a.size.height
-}
-
-/// `card` scaled down to fit inside `target`, centered on it: where a
-/// morph starts or ends.
-fn fit_into(card: NSRect, target: NSRect) -> NSRect {
-    let scale = (target.size.width / card.size.width).min(target.size.height / card.size.height);
-    let (w, h) = (card.size.width * scale, card.size.height * scale);
-    rect(
-        target.origin.x + (target.size.width - w) / 2.0,
-        target.origin.y + (target.size.height - h) / 2.0,
-        w,
-        h,
-    )
 }
 
 /// `card` moved into `screen` as far as it fits. A card taller than the

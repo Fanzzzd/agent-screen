@@ -433,11 +433,6 @@ pub(crate) fn release_once_off(window: u32, moved: bool) -> bool {
     returned
 }
 
-/// A window that stays where it is on one of the claimed displays.
-pub(crate) fn claim(window: u32, display: u32) -> bool {
-    claim_confirmed(window, display)
-}
-
 /// Claim a window that stays on a claimed display, and say whether the
 /// claim file now names it there. False when the display isn't claimed or
 /// the file couldn't be written.

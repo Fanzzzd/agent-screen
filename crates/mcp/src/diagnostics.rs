@@ -5,6 +5,7 @@ use agent_screen_model::diagnostics::{BuildEvidence, Comparison, compare};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::future::Future;
+use std::sync::OnceLock;
 use std::time::Duration;
 use tokio::io::{AsyncBufReadExt, AsyncReadExt, AsyncWriteExt, BufReader};
 
@@ -65,14 +66,24 @@ pub fn release_version(package_version: &str) -> String {
     }
 }
 
+static REVISION: OnceLock<(&str, &str)> = OnceLock::new();
+
+/// Tells the reports which commit the running app was built from, as
+/// `agent_screen_revision` names it. An app calls it first; until
+/// then, and in the development pipe, the commit is unknown.
+pub fn set_revision(revision: &'static str, dirty: &'static str) {
+    REVISION.set((revision, dirty)).ok();
+}
+
 pub fn build_identity(package_version: &str) -> BuildIdentity {
     fn known(s: &str) -> Option<String> {
         (s != "unknown").then(|| s.to_string())
     }
+    let (revision, dirty) = REVISION.get().copied().unwrap_or(("unknown", "unknown"));
     BuildIdentity {
         package_version: release_version(package_version),
-        git_revision: known(env!("AGENTSCREEN_REVISION")),
-        dirty: match env!("AGENTSCREEN_DIRTY") {
+        git_revision: known(revision),
+        dirty: match dirty {
             "true" => Some(true),
             "false" => Some(false),
             _ => None,
@@ -622,6 +633,17 @@ mod tests {
         assert_eq!(channel(json!("/Users/x/PRIVATE")), None);
         assert_eq!(channel(json!(3)), None);
         assert_eq!(update_channel(&json!({})), None);
+    }
+
+    #[test]
+    fn reports_name_the_commit_the_app_gives() {
+        let commit = "0123456789abcdef0123456789abcdef01234567";
+        set_revision(commit, "true");
+        let build = build_identity("0.2.0");
+        assert_eq!(build.git_revision.as_deref(), Some(commit));
+        assert_eq!(build.dirty, Some(true));
+        assert!(build.valid());
+        assert!(version("0.2.0").contains(commit));
     }
 
     #[test]

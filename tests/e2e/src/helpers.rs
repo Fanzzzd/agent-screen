@@ -3,9 +3,10 @@
 //! servers for browser tests.
 
 use crate::{
-    Control, Rect, Value, cut, fixture, instance, json, out, probe, sh, sh_lenient, sleep_ms,
-    windows_of,
+    Control, Rect, Value, cut, fixture, instance, json, osa, out, pid_of, probe, sh, sh_lenient,
+    sleep_ms, trunc_u64, windows_of,
 };
+use agent_screen_model::model::DisplayRole;
 use anyhow::{Context, Result, bail};
 use parking_lot::Mutex;
 use std::io::{BufRead, BufReader, Write};
@@ -56,6 +57,43 @@ pub fn exact_pid(name: &str) -> Option<i32> {
         .and_then(|l| l.trim().parse().ok())
 }
 
+/// The bundle id of the app in front, to bring it back with [`activate_bundle`].
+pub fn front_bundle_id() -> Option<String> {
+    let asn = sh_lenient("/usr/bin/lsappinfo", &["front"]);
+    let info = sh_lenient(
+        "/usr/bin/lsappinfo",
+        &["info", "-only", "bundleid", asn.trim()],
+    );
+    info.split('"').nth(3).map(String::from)
+}
+
+/// Bring the app with bundle id `bundle_id` to the front.
+pub fn activate_bundle(bundle_id: &str) {
+    osa(&format!("tell application id \"{bundle_id}\" to activate"));
+}
+
+/// `pid`'s main window ID, as Accessibility names it, or 0 for none.
+pub fn main_window(pid: i32) -> u64 {
+    probe(&["mainwindow", &pid.to_string()])
+        .ok()
+        .and_then(|s| s.trim().parse().ok())
+        .unwrap_or(0)
+}
+
+/// `pid`'s normal windows on screen, each with its frame.
+pub fn normal_windows(pid: i32) -> Vec<(u64, String)> {
+    probe(&["windows", &pid.to_string()])
+        .unwrap_or_default()
+        .lines()
+        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
+        .filter(|w| w["layer"] == 0)
+        .filter_map(|w| {
+            let frame = format!("{},{},{},{}", w["x"], w["y"], w["width"], w["height"]);
+            Some((w["id"].as_u64()?, frame))
+        })
+        .collect()
+}
+
 /// Focused window ID of `pid`, or 0 when unavailable.
 pub fn focused_window(pid: i32) -> u64 {
     probe(&["focused", &pid.to_string()])
@@ -86,7 +124,12 @@ pub fn window_on_display(pid: u32, window: u64, display: u64) -> bool {
 }
 
 /// Poll `test` until it returns true or `seconds` elapse.
-pub fn within(seconds: u64, mut test: impl FnMut() -> bool) -> bool {
+pub fn within(seconds: u64, test: impl FnMut() -> bool) -> bool {
+    within_every(100, seconds, test)
+}
+
+/// [`within`], with `pause_ms` between two tests.
+pub fn within_every(pause_ms: u64, seconds: u64, mut test: impl FnMut() -> bool) -> bool {
     let until = Instant::now() + Duration::from_secs(seconds);
     loop {
         if test() {
@@ -95,8 +138,47 @@ pub fn within(seconds: u64, mut test: impl FnMut() -> bool) -> bool {
         if Instant::now() >= until {
             return false;
         }
-        sleep_ms(100);
+        sleep_ms(pause_ms);
     }
+}
+
+/// Kill the processes whose arguments hold `tag`, then wait up to 3 s for
+/// each `<tag>-<name>` to be gone.
+pub fn kill_tagged(tag: &str, names: &[&str]) {
+    sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "--", tag]);
+    for name in names {
+        // pgrep reads a pattern that starts with "--" as an option.
+        let pattern = format!("{}-{name}", tag.trim_start_matches('-'));
+        for _ in 0..30 {
+            if pid_of(&pattern).is_none() {
+                break;
+            }
+            sleep_ms(100);
+        }
+    }
+}
+
+/// Whether display `holder` has `window` by turn, with no move under way:
+/// the move's record is written once the window has settled.
+pub fn turn_settled(window: u64, holder: u64) -> bool {
+    Control::connect()
+        .and_then(|c| c.call("debugTurn", json!({})))
+        .ok()
+        .and_then(|t| t["slots"].as_array().cloned())
+        .is_some_and(|slots| {
+            slots
+                .iter()
+                .any(|s| s["windowId"] == window && s["holder"] == holder && s["moving"] == false)
+        })
+}
+
+/// The entries of the `turns: [...]` line in a reply's or an error's text.
+pub fn turns_in(text: &str) -> Option<Vec<Value>> {
+    let at = text.rfind("turns: [")? + "turns: ".len();
+    serde_json::Deserializer::from_str(&text[at..])
+        .into_iter::<Vec<Value>>()
+        .next()?
+        .ok()
 }
 
 /// Answer `display`'s pending Window Request after 800 ms, as the card's button would.
@@ -128,6 +210,66 @@ print(d, b.origin.x, b.origin.y, b.width, b.height) }",
     Ok(lines)
 }
 
+/// An online display, in global points.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct OnlineDisplay {
+    pub id: u64,
+    pub role: DisplayRole,
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+impl OnlineDisplay {
+    pub fn max_x(&self) -> f64 {
+        self.x + self.width
+    }
+    pub fn max_y(&self) -> f64 {
+        self.y + self.height
+    }
+}
+
+/// Every online display, AeroSpace's closet left out.
+pub fn online_displays() -> Result<Vec<OnlineDisplay>> {
+    let out = sh(
+        "/usr/bin/swift",
+        &[
+            "-e",
+            "import CoreGraphics
+var ids = [CGDirectDisplayID](repeating: 0, count: 32); var n: UInt32 = 0
+CGGetOnlineDisplayList(32, &ids, &n)
+for d in ids.prefix(Int(n)) { let b = CGDisplayBounds(d)
+print(d, CGDisplayVendorNumber(d), CGDisplayModelNumber(d), b.origin.x, b.origin.y, b.width, b.height) }",
+        ],
+    )?;
+    Ok(out
+        .lines()
+        .filter_map(|l| {
+            let v: Vec<f64> = l
+                .split_whitespace()
+                .filter_map(|p| p.parse().ok())
+                .collect();
+            let [id, vendor, model, x, y, width, height] = v[..] else {
+                return None;
+            };
+            let role = DisplayRole::from_hardware(
+                u32::try_from(trunc_u64(vendor)).ok()?,
+                u32::try_from(trunc_u64(model)).ok()?,
+                false,
+            );
+            (role != DisplayRole::Closet).then_some(OnlineDisplay {
+                id: trunc_u64(id),
+                role,
+                x,
+                y,
+                width,
+                height,
+            })
+        })
+        .collect())
+}
+
 /// Create a default 1280x800 display whose title equals `key`.
 pub fn create_display_default(control: &Control, key: &str) -> Result<u64> {
     control.call(
@@ -136,6 +278,47 @@ pub fn create_display_default(control: &Control, key: &str) -> Result<u64> {
     )?["displayId"]
         .as_u64()
         .context("display id")
+}
+
+/// Chrome with a fresh `<key>-profile` under target/e2e, showing the web
+/// fixture `page` on a new 1100x700 display titled `title`: the display and
+/// the window.
+pub fn throwaway_chrome(
+    control: &Control,
+    key: &str,
+    title: &str,
+    page: &str,
+) -> Result<(u64, u64)> {
+    let profile = out().join(format!("{key}-profile"));
+    fs_err::remove_dir_all(&profile).ok();
+    let display = control.call(
+        "createDisplay",
+        json!({ "sessionKey": key, "title": title, "width": 1100, "height": 700 }),
+    )?;
+    let id = display["displayId"].as_u64().context("display id")?;
+    let page = format!("file://{}", fixture(page).display());
+    let launched = control.call(
+        "launchApp",
+        json!({ "sessionKey": key, "displayId": id, "app": "Google Chrome", "arguments": [
+            format!("--user-data-dir={}", profile.display()),
+            "--no-first-run", "--no-default-browser-check", page,
+        ] }),
+    )?;
+    let window = launched["window"]["windowId"]
+        .as_u64()
+        .context("no window")?;
+    Ok((id, window))
+}
+
+/// The title of `window` as `listWindows` gives it; empty when unlisted.
+pub fn window_title(control: &Control, key: &str, id: u64, window: u64) -> Result<String> {
+    let listed = control.call("listWindows", json!({ "sessionKey": key, "displayId": id }))?;
+    Ok(listed["windows"]
+        .as_array()
+        .and_then(|w| w.iter().find(|w| w["windowId"] == window))
+        .and_then(|w| w["title"].as_str())
+        .unwrap_or_default()
+        .to_string())
 }
 
 /// Quit this checkout's Electron harness processes and optionally pause `wait_ms`.
@@ -159,13 +342,17 @@ pub fn harness_window(control: &Control, id: &Value) -> Result<Option<Value>> {
     }))
 }
 
-/// Read the e2e instance's displays log file.
+/// The test instance's displays log file.
+pub fn display_log_path() -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(format!(
+        "Library/Logs/Agent Screen/displays-{}.log",
+        instance().unwrap_or_default()
+    ))
+}
+
+/// The test instance's displays log; empty when it can't be read.
 pub fn e2e_log_text() -> String {
-    fs_err::read_to_string(
-        PathBuf::from(std::env::var("HOME").unwrap_or_default())
-            .join("Library/Logs/Agent Screen/displays-e2e.log"),
-    )
-    .unwrap_or_default()
+    fs_err::read_to_string(display_log_path()).unwrap_or_default()
 }
 
 /// Center of the Dock icon named `name`, via Accessibility.
@@ -379,8 +566,30 @@ pub fn said_reply(reply: &Result<Value>) -> String {
     }
 }
 
-/// Locate `"label"` in a `windowState` tree dump and parse its `at (x, y)` coordinates.
+/// Posted: the answer names no accessibility route.
+pub fn posted(reply: &Result<Value>) -> bool {
+    reply
+        .as_ref()
+        .is_ok_and(|v| v.get("route").is_none_or(|r| r != "accessibility"))
+}
+
+/// A window state's tree, for the session `key`.
+pub fn window_tree(control: &Control, key: &str, id: &Value, window: u64) -> Result<String> {
+    let state = control.call(
+        "windowState",
+        json!({ "sessionKey": key, "displayId": id, "windowId": window }),
+    )?;
+    Ok(state["tree"].as_str().unwrap_or_default().to_string())
+}
+
+/// The center of the element labelled `label` in a `windowState` tree.
 pub fn element_center(tree: &str, label: &str) -> Result<(i64, i64)> {
+    Ok(element_line(tree, label)?.1)
+}
+
+/// The line of the element labelled `label` in a `windowState` tree, and
+/// its center.
+pub fn element_line(tree: &str, label: &str) -> Result<(String, (i64, i64))> {
     let line = tree
         .lines()
         .find(|l| l.contains(&format!("\"{label}\"")))
@@ -391,5 +600,5 @@ pub fn element_center(tree: &str, label: &str) -> Result<(i64, i64)> {
         .and_then(|rest| rest.split(')').next())
         .with_context(|| format!("no position in {line}"))?;
     let (x, y) = at.split_once(',').context("x,y")?;
-    Ok((x.trim().parse()?, y.trim().parse()?))
+    Ok((line.to_string(), (x.trim().parse()?, y.trim().parse()?)))
 }

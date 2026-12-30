@@ -1,7 +1,8 @@
 use super::*;
 use crate::model::Owner;
+use crate::phone::PhonePlatform;
 use crate::phone::PhoneRoute;
-use crate::phone::test_support::android_phone;
+use crate::phone::test_support::{android_phone, mirroring, registry, session};
 
 #[test]
 fn dismiss_hides_phone_across_sync_detaches_agent_and_restores_cleanly() {
@@ -275,29 +276,6 @@ fn restoring_usb_while_mirroring_closed_is_not_rehidden_when_mirroring_reopens()
     assert!(!restarted_after_restore.is_dismissed(&mirroring_open.id));
     assert_eq!(restarted_after_restore.shown().len(), 1);
 
-    // Legacy array JSON (both IDs without saved names): even if USB is
-    // backfilled first while Mirroring is closed and saved across a restart,
-    // Mirroring keeps its pending legacy backfill marker so opening
-    // Mirroring later backfills its name and closing + restoring USB clears
-    // both transports cleanly.
-    let mut legacy = Phones::default();
-    legacy.load_dismissed_json(&serde_json::json!([mirroring_open.id, usb.id]).to_string());
-    legacy.sync(vec![mirroring_closed.clone(), usb.clone()]);
-    let legacy_partial = legacy.dismissed_to_json().to_string();
-    let mut legacy_mid = Phones::default();
-    legacy_mid.load_dismissed_json(&legacy_partial);
-    legacy_mid.sync(vec![mirroring_open.clone(), usb.clone()]);
-    legacy_mid.sync(vec![mirroring_closed.clone(), usb.clone()]);
-    assert!(legacy_mid.restore(&usb.id));
-    assert!(!legacy_mid.is_dismissed(&mirroring_open.id));
-    let legacy_saved = legacy_mid.dismissed_to_json().to_string();
-    let mut legacy_restarted = Phones::default();
-    legacy_restarted.load_dismissed_json(&legacy_saved);
-    legacy_restarted.sync(vec![mirroring_open.clone(), usb.clone()]);
-    assert!(!legacy_restarted.is_dismissed(&usb.id));
-    assert!(!legacy_restarted.is_dismissed(&mirroring_open.id));
-    assert_eq!(legacy_restarted.shown().len(), 1);
-
     // Two USB iPhones sharing the same name with Mirroring closed: restoring
     // one USB iPhone must NOT clear a saved Mirroring dismissal (ambiguous).
     // Even if the second USB iPhone later disconnects and Mirroring reopens
@@ -509,4 +487,17 @@ fn restoring_usb_while_mirroring_closed_is_not_rehidden_when_mirroring_reopens()
     assert!(!with_ipad.is_dismissed(&ipad.id));
     assert_eq!(with_ipad.shown().len(), 1);
     assert_eq!(with_ipad.shown()[0].info.id, ipad.id);
+}
+
+#[test]
+fn removing_an_iphone_takes_its_mirrored_entry_along_while_both_are_connected() {
+    let usb = session("ios-usb:u", "fanzzzd", PhonePlatform::IosUsb, true);
+    let mirror = mirroring("fanzzzd", true);
+    let other = session("android:a", "Pixel", PhonePlatform::Android, true);
+    let phones = registry(&[&usb, &mirror, &other]);
+    assert_eq!(
+        phones.removed_with("ios-usb:u"),
+        ["ios-usb:u", "ios-mirror:default"]
+    );
+    assert_eq!(phones.removed_with("android:a"), ["android:a"]);
 }

@@ -102,9 +102,6 @@ pub(crate) fn release_fillers(old: &arrangement::OldSide) -> bool {
 /// WindowServer has only just added ignores the configuration, so callers
 /// try again.
 pub(crate) fn tuck_away(id: u32, virtual_ids: &[u32]) -> bool {
-    if knob("AGENTSCREEN_NO_PARK").is_some() {
-        return true;
-    }
     tuck_away_restoring(id, virtual_ids, &[], &[])
 }
 
@@ -382,9 +379,9 @@ fn parking_refused() -> bool {
 
 /// The displays `online`, as the arrangement sees them, with the user's at
 /// the origins in `restore` where it has one. With no user display online
-/// at all, as with the lid closed, a stand-in for the main display with
-/// the closet's bounds (`arrangement::with_stand_in`, #363). Parking only:
-/// the landing check and the snapshot of the user's displays take `listed`.
+/// at all, as with the lid closed, the main display takes their place
+/// (`arrangement::with_stand_in`, #363). Parking only: the landing check and
+/// the snapshot of the user's displays take `listed`.
 pub(super) fn screens(
     online: &[u32],
     virtual_ids: &[u32],
@@ -394,19 +391,29 @@ pub(super) fn screens(
     if screens.iter().any(|s| s.role == arrangement::Role::User) {
         return screens;
     }
-    // An empty list is a failed query: no closet, no stand-in.
-    let all = cg::online();
-    let users_online = all
-        .iter()
-        .any(|&d| !cg::is_closet(d) && !cg::is_agent_screen(d));
-    let closet = all
-        .iter()
-        .find(|&&d| cg::is_closet(d))
-        .map(|&d| cg::display_bounds(d));
-    arrangement::with_stand_in(&screens, users_online, closet)
+    let main = cg::main_display();
+    let users_online = users_online() != Some(false);
+    arrangement::with_stand_in(&screens, users_online, (main, cg::display_bounds(main)))
 }
 
-/// `screens` without the stand-in.
+/// Whether a display of the user's is online, awake or asleep. None when the
+/// list can't be read.
+pub(crate) fn users_online() -> Option<bool> {
+    cg::try_online().map(|all| {
+        all.into_iter()
+            .any(|d| !cg::is_closet(d) && !cg::is_agent_screen(d))
+    })
+}
+
+/// Whether parking can be checked now. With the user's displays asleep or the
+/// screen locked, no spot can be verified out of their way and reconfiguring
+/// displays can stall `CoreDisplay` (#286, #423). With none online, the main
+/// display is there to check against (`screens`).
+pub(crate) fn can_verify_parking() -> bool {
+    (cg::users_awake() || users_online() == Some(false)) && !cg::screen_locked()
+}
+
+/// `screens` with every display in its own role.
 pub(super) fn listed(
     online: &[u32],
     virtual_ids: &[u32],

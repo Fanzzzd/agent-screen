@@ -28,8 +28,8 @@ use agent_screen_tests::manifest::{Area, SCRIPTS, Script, Tier};
 use agent_screen_tests::plan::{self, Options, Outcome, Row};
 use agent_screen_tests::select::{self, Selection, Wanted};
 use agent_screen_tests::{
-    build_debug_bundle, command, e2e_eprintln, e2e_println, field_app, instance, out,
-    prebuild_tools, root, sh, sleep_ms,
+    ASKED_AT, ask_to_start, build_debug_bundle, close_sign, command, e2e_eprintln, e2e_println,
+    field_app, instance, now_ms, out, prebuild_tools, root, sh, sleep_ms,
 };
 use anyhow::{Context, Result, bail};
 
@@ -419,11 +419,17 @@ fn run_all(
         if script.hands_off && !warned {
             warned = true;
             let rest = &order[i..];
+            let secs = plan::estimate(rest, &took).0;
             e2e_println!(
-                "\nThe next {} scripts take your pointer, keyboard or focus. Keep your hands off the Mac until the suite ends, about {}.",
+                "\nThe next {} scripts take your pointer, keyboard or focus until the suite ends, about {}.",
                 rest.len(),
-                plan::span(plan::estimate(rest, &took).0)
+                plan::span(secs)
             );
+            let names: Vec<&str> = rest.iter().map(|s| s.name).collect();
+            if !ask_to_start(&names, Some(secs)) {
+                bail!("nobody could be asked to start; E2E_NOW=1 starts without asking");
+            }
+            close_sign();
         }
         e2e_println!("[{}/{}] {}", i + 1, order.len(), script.name);
         let row = run(script, executables, prebuilt_app, while_you_work)?;
@@ -508,6 +514,10 @@ fn run(
         cmd.env_remove("AGENTSCREEN_E2E_PREBUILT");
     }
     cmd.current_dir(root()).envs(script.env.iter().copied());
+    if script.hands_off {
+        // The suite asked for all of them.
+        cmd.env(ASKED_AT, now_ms().to_string());
+    }
     if while_you_work {
         cmd.env_remove("AGENTSCREEN_KEEP_CONNECT_POLICY");
     }

@@ -415,28 +415,38 @@ async fn a_bad_screenshot_argument_fails_before_the_click() {
 
 #[tokio::test]
 async fn a_wait_ends_with_a_screenshot_unless_turned_off() {
-    let (control, calls) = scripted(vec![("screenshot", Ok(shot()))]);
+    let (control, calls) = scripted(vec![
+        ("cursorPosition", Ok(json!({}))),
+        ("screenshot", Ok(shot())),
+        ("cursorPosition", Ok(json!({}))),
+    ]);
     let wait = json!({ "display_id": 7, "action": "wait", "duration": 0 });
     let Ok(Output::Content(content)) = call("computer", &object(wait), &control).await else {
         panic!("a wait answers with content");
     };
     assert_eq!(first_text(&content), "Waited 0 s.");
     assert_eq!(content.last().unwrap()["type"], "image");
-    assert_eq!(methods(&calls), ["screenshot"]);
+    assert_eq!(methods(&calls), ["cursorPosition", "screenshot"]);
     // Only a settled picture is refused while the user operates the display.
-    assert_eq!(calls.lock()[0].1["settle"], true);
+    assert_eq!(calls.lock()[1].1["settle"], true);
 
     let quiet = json!({ "display_id": 7, "action": "wait", "duration": 0, "screenshot": false });
     let Ok(Output::Content(content)) = call("computer", &object(quiet), &control).await else {
         panic!("a wait answers with content");
     };
     assert_eq!(content.len(), 1);
-    assert_eq!(methods(&calls), ["screenshot"]);
+    assert_eq!(
+        methods(&calls),
+        ["cursorPosition", "screenshot", "cursorPosition"]
+    );
 }
 
 #[tokio::test]
 async fn a_wait_on_a_display_it_cannot_picture_says_why() {
-    let (control, _) = scripted(vec![("screenshot", Err("takeover|the user took over"))]);
+    let (control, _) = scripted(vec![
+        ("cursorPosition", Ok(json!({}))),
+        ("screenshot", Err("takeover|the user took over")),
+    ]);
     let wait = object(json!({ "display_id": 7, "action": "wait", "duration": 0 }));
     let Ok(Output::Content(content)) = call("computer", &wait, &control).await else {
         panic!("a wait answers with content");

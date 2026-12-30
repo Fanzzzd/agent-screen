@@ -21,7 +21,8 @@
 //!    in place, else try a Spare or a new display. Refusal sends it home.
 //! 9. The display closes once its last window has left.
 //! 10. Turning the setting off sends every window home first.
-//! 11. A Transit Display with windows is busy.
+//! 11. A Transit Display with windows is busy, as any other display
+//!     (`arrangement::OldSide`).
 //! 12. A move onto it that failed but left the window there waits like one
 //!     that arrived, or goes home from there when the setting went off or
 //!     the display stopped being the Transit Display (#454).
@@ -173,17 +174,6 @@ pub fn after_send(on_display: bool, enabled: bool, still_transit: bool) -> After
     }
 }
 
-/// Where the Transit Display comes from for a return (rule 8).
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
-pub enum Source {
-    /// The one that exists.
-    Reuse(DisplayId),
-    /// A free Spare of the default size.
-    Spare,
-    /// A new display, which the display budget allows.
-    New,
-}
-
 /// One window on the Transit Display.
 #[derive(Clone, PartialEq, Debug, serde::Serialize, serde::Deserialize)]
 pub struct InTransit {
@@ -232,19 +222,6 @@ impl Transit {
         Self {
             enabled,
             ..Self::default()
-        }
-    }
-
-    /// Rule 8: the display a return goes to, or None for home.
-    pub fn source(&self, free_spare: bool, budget_allows: bool) -> Option<Source> {
-        if let Some(id) = self.display {
-            Some(Source::Reuse(id))
-        } else if free_spare {
-            Some(Source::Spare)
-        } else if budget_allows {
-            Some(Source::New)
-        } else {
-            None
         }
     }
 
@@ -335,11 +312,6 @@ impl Transit {
         } else {
             core::mem::take(&mut self.windows).into_values().collect()
         }
-    }
-
-    /// Rule 11: busy for ADR 0026's old-side freeze while it has windows.
-    pub fn busy(&self) -> bool {
-        self.display.is_some() && (!self.windows.is_empty() || self.arriving > 0)
     }
 }
 
@@ -519,18 +491,16 @@ mod tests {
     }
 
     #[test]
-    fn rule_8_one_display_spare_first_and_home_when_refused() {
+    fn rule_8_one_display_and_home_when_refused() {
         let mut transit = Transit::new(true);
-        assert_eq!(transit.source(true, true), Some(Source::Spare));
-        assert_eq!(transit.source(false, true), Some(Source::New));
-        assert_eq!(transit.source(false, false), None);
+        assert_eq!(transit.display, None);
         assert_eq!(
             dest(true, ReturnCause::SessionStopped, Some(&home(false)), false),
             Dest::Home
         );
         transit.arrive(9, window(40, 7));
-        // A second return reuses it, whatever the budget says.
-        assert_eq!(transit.source(false, false), Some(Source::Reuse(9)));
+        // A second return reuses it.
+        assert_eq!(transit.display, Some(9));
         transit.arrive(9, window(41, 8));
         assert_eq!(transit.display, Some(9));
         assert_eq!(transit.count(), 2);
@@ -569,16 +539,6 @@ mod tests {
         assert!(!transit.enabled);
         assert_eq!(transit.count(), 0);
         assert!(transit.closes());
-    }
-
-    #[test]
-    fn rule_11_a_transit_display_with_windows_is_busy() {
-        let mut transit = Transit::new(true);
-        assert!(!transit.busy());
-        transit.arrive(9, window(40, 7));
-        assert!(transit.busy());
-        transit.leave(7);
-        assert!(!transit.busy());
     }
 
     #[test]

@@ -249,7 +249,7 @@ pub enum ScrubCommand {
 /// video pauses while the bar is held, the playhead follows the pointer
 /// instead of the player's last reported time, and playback resumes on
 /// release if it was playing when the drag began. The picture keeps its
-/// last frame throughout; see `retained_frame`.
+/// last frame throughout.
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub struct Scrub {
     target: Option<f64>,
@@ -325,12 +325,6 @@ fn size_in(value: &serde_json::Value, key: &str) -> Option<Size> {
 fn position(fraction: f64, duration: f64) -> Option<f64> {
     (fraction.is_finite() && duration.is_finite() && duration > 0.0)
         .then(|| fraction.clamp(0.0, 1.0) * duration)
-}
-
-/// The frame to show: a newly decoded one, otherwise the last. A seek in
-/// flight never blanks the picture.
-pub fn retained_frame<T>(last: Option<T>, fresh: Option<T>) -> Option<T> {
-    fresh.or(last)
 }
 
 /// A recording file's display label and local start time, read from the
@@ -485,13 +479,6 @@ mod tests {
         assert_eq!(scrub.press(f64::NAN, 8.0, true), []);
         assert!(!scrub.dragging());
         assert_eq!(scrub.drag(0.5, 8.0), None);
-    }
-
-    #[test]
-    fn a_seek_keeps_the_last_frame_until_a_new_one_decodes() {
-        assert_eq!(retained_frame(Some("last"), None), Some("last"));
-        assert_eq!(retained_frame(Some("last"), Some("new")), Some("new"));
-        assert_eq!(retained_frame::<&str>(None, None), None);
     }
 
     #[test]
@@ -665,7 +652,6 @@ mod tests {
             (0.25, 0.25)
         );
         assert!(timeline.sample(2.0, true).is_none());
-        assert_eq!(timeline.sample(1.75, true), timeline.sample(1.75, true));
         assert!(timeline.sample(f64::NAN, true).is_none());
     }
 

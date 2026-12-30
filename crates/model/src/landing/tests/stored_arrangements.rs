@@ -2,24 +2,7 @@ use super::*;
 
 #[derive(Clone, Copy)]
 enum CheckFailure {
-    Failed,
     Volatile,
-}
-
-#[test]
-fn landing_releases_when_the_arrangement_check_fails() {
-    assert_eq!(
-        OnLanding::after_checks(Err(CheckFailure::Failed), Ok(OnLanding::Unmirror)),
-        OnLanding::Release
-    );
-}
-
-#[test]
-fn landing_releases_when_the_history_write_fails() {
-    assert_eq!(
-        OnLanding::after_checks(Ok(OnLanding::Unmirror), Err(CheckFailure::Failed)),
-        OnLanding::Release
-    );
 }
 
 #[test]

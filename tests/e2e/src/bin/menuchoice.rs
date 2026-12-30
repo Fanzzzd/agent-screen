@@ -321,6 +321,34 @@ for w in list {{
             }
             anyhow::bail!("no layer 101 menu on display {id}");
         };
+        // Click "Manually" in the open menu, if one is, and wait up to 1 s
+        // for `read` to give all of `wanted`.
+        let pick_manually = |read: &dyn Fn() -> Result<String>,
+                             shown: &mut String,
+                             wanted: [&str; 2]|
+         -> Result<()> {
+            let Ok((mx, my, mw, mh)) = menu_bounds() else {
+                return Ok(());
+            };
+            c.call(
+                "click",
+                json!({
+                    "sessionKey": KEY,
+                    "displayId": id,
+                    "x": (mx + mw * 0.5).round(),
+                    "y": (my + mh * 0.82).round()
+                }),
+            )
+            .ok();
+            for _ in 0..20 {
+                *shown = read()?;
+                if wanted.iter().all(|w| shown.contains(w)) {
+                    break;
+                }
+                sleep_ms(50);
+            }
+            Ok(())
+        };
 
         // #205 + #207: NSPopUpButton hosted by an out-of-process `.appex`
         // remote view (`MenuPane.appex`) behind an empty host window (`PaneHost`).
@@ -358,25 +386,11 @@ for w in list {{
             }
             sleep_ms(50);
         }
-        if let Ok((mx, my, mw, mh)) = menu_bounds() {
-            c.call(
-                "click",
-                json!({
-                    "sessionKey": KEY,
-                    "displayId": id,
-                    "x": (mx + mw * 0.5).round(),
-                    "y": (my + mh * 0.82).round()
-                }),
-            )
-            .ok();
-            for _ in 0..20 {
-                pane_shown = fs_err::read_to_string(&pane_state).unwrap_or_default();
-                if pane_shown.contains("pane=Manually") && pane_shown.contains("paneMenu=0") {
-                    break;
-                }
-                sleep_ms(50);
-            }
-        }
+        pick_manually(
+            &|| Ok(fs_err::read_to_string(&pane_state).unwrap_or_default()),
+            &mut pane_shown,
+            ["pane=Manually", "paneMenu=0"],
+        )?;
         check(
             "background click through a host window into an .appex NSMenu item picks Manually (#205, #207)",
             pane_shown.contains("pane=Manually") && pane_shown.contains("paneMenu=0"),
@@ -464,25 +478,7 @@ for w in list {{
             sleep_ms(50);
         }
         let mut shown = title()?;
-        if let Ok((mx, my, mw, mh)) = menu_bounds() {
-            c.call(
-                "click",
-                json!({
-                    "sessionKey": KEY,
-                    "displayId": id,
-                    "x": (mx + mw * 0.5).round(),
-                    "y": (my + mh * 0.82).round()
-                }),
-            )
-            .ok();
-            for _ in 0..20 {
-                shown = title()?;
-                if shown.contains("sheet=Manually ") && shown.contains("sheetMenu=0") {
-                    break;
-                }
-                sleep_ms(50);
-            }
-        }
+        pick_manually(&title, &mut shown, ["sheet=Manually ", "sheetMenu=0"])?;
         check(
             "background click on an open sheet NSMenu item picks Manually and closes the menu (#207)",
             shown.contains("sheet=Manually ") && shown.contains("sheetMenu=0"),

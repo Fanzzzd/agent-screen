@@ -7,7 +7,6 @@
 //! Also here: the e2e instance's override of the sample (`debugActivity`),
 //! and the lock, sleep and session observers that end a grant or a
 //! Keyboard Borrow. They leave the Autonomy Mode alone.
-// The crossings that read it arrive in the next commits.
 
 use agent_screen_model::user_activity::{Hands, SAMPLE_MS, Sample, Tracker, WAITING_SAMPLE_MS};
 use parking_lot::Mutex;
@@ -449,7 +448,7 @@ unsafe extern "C" {
 }
 
 /// A modifier key is held.
-fn modifier_held() -> bool {
+pub(super) fn modifier_held() -> bool {
     use agent_screen_model::autonomy::{FLAG_COMMAND, FLAG_CONTROL, FLAG_OPTION, FLAG_SHIFT};
     // kCGEventSourceStateHIDSystemState.
     // SAFETY: `CGEventSourceFlagsState` takes a state ID by value and returns the current modifier flags; it has no pointer arguments.
@@ -479,20 +478,25 @@ fn prompts() -> Vec<crate::model::Rect> {
         .collect()
 }
 
+/// The bounds of the displays a window shows on: the user's and the agents'.
+pub(super) fn displays_in_view() -> Vec<crate::model::Rect> {
+    use crate::model::DisplayRole::{Agent, User};
+    super::cg::active_displays()
+        .into_iter()
+        .filter(|&id| matches!(super::cg::window_display_role(id), User | Agent))
+        .map(super::cg::display_bounds)
+        .collect()
+}
+
 /// A macOS prompt shows on a display. A window manager parks the windows of
 /// a workspace out of view past a screen's edge, a pixel of each still on
 /// it, or in the closet: a prompt left there waits for nobody.
 fn prompt_shows() -> bool {
-    use crate::model::DisplayRole::{Agent, User};
     let prompts = prompts();
     if prompts.is_empty() {
         return false;
     }
-    let displays: Vec<_> = super::cg::active_displays()
-        .into_iter()
-        .filter(|&id| matches!(super::cg::window_display_role(id), User | Agent))
-        .map(super::cg::display_bounds)
-        .collect();
+    let displays = displays_in_view();
     prompts
         .iter()
         .any(|&frame| !agent_screen_model::regather::stranded(frame, &displays))
@@ -594,11 +598,9 @@ fn display_sleep_pids() -> BTreeSet<i32> {
 /// a Keyboard Borrow. The Autonomy Mode stays as it is. Runs whatever the
 /// mode, so a grant the user approved in Ask ends too.
 pub(crate) fn watch_session() {
-    use super::native::{Native, send};
+    use super::native::{Native, observe, send};
     use agent_screen_model::pointer_turn::Pause;
     use block2::RcBlock;
-    use objc2::rc::Retained;
-    use objc2::runtime::AnyObject;
     use objc2_foundation::{NSNotification, NSOperationQueue, NSString};
     use std::ptr::NonNull;
     let workspace = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
@@ -634,17 +636,15 @@ pub(crate) fn watch_session() {
                 send(Native::SessionPaused(why));
             }
         });
-        // SAFETY: the center copies the notification block, which captures only values with static lifetime.
-        let observer = unsafe {
-            workspace.addObserverForName_object_queue_usingBlock(
-                Some(name),
-                None,
+        // SAFETY: `block` runs on the main thread and captures only values with static lifetime.
+        unsafe {
+            observe(
+                &workspace,
+                name,
                 Some(&NSOperationQueue::mainQueue()),
                 &block,
-            )
+            );
         };
-        let observer: Retained<AnyObject> = observer.into();
-        super::native::keep(observer);
     }
     let distributed = objc2_foundation::NSDistributedNotificationCenter::defaultCenter();
     for (name, locked) in [
@@ -658,16 +658,14 @@ pub(crate) fn watch_session() {
                 send(Native::SessionPaused("the screen locked"));
             }
         });
-        // SAFETY: the center copies the notification block, which captures only a bool.
-        let observer = unsafe {
-            distributed.addObserverForName_object_queue_usingBlock(
-                Some(&name),
-                None,
+        // SAFETY: `block` runs on the main thread and captures only a bool.
+        unsafe {
+            observe(
+                &distributed,
+                &name,
                 Some(&NSOperationQueue::mainQueue()),
                 &block,
-            )
+            );
         };
-        let observer: Retained<AnyObject> = observer.into();
-        super::native::keep(observer);
     }
 }

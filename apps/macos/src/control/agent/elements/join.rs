@@ -72,7 +72,7 @@ impl Asked<'_> {
         Some(if binding.kind == DisplayKind::User {
             submitted_direct_input(core, connection, id, (&owner, request), cx).await
         } else {
-            submitted_click(core, connection, id, (&owner, request), None, p, cx).await
+            submitted_click(core, connection, id, (&owner, request), p, cx).await
         })
     }
 }

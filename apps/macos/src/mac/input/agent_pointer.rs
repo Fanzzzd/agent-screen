@@ -6,6 +6,7 @@ use super::{Admit, Button, Clicked, PRESS_DELAY_MS, PopupClosed, Sent, flags};
 use crate::keychord::Modifiers;
 use crate::mac::app_turn::Busy;
 use crate::model::WindowTarget;
+use agent_screen_model::open_menu::Framed;
 use agent_screen_model::scroll::wheel_chunks;
 use objc2_core_graphics::CGEventFlags;
 use std::thread;
@@ -46,9 +47,9 @@ impl Forwarder {
     /// of the user's then (`posts_to`), checked after the wait for another
     /// display's input, just before it goes out. Else nothing is sent and
     /// the hit is None. When `aim` names the pop-up the agent's screenshot
-    /// showed at `at`, each press goes out only if it hits that window
-    /// (`open_menu::press_reaches`): one that closed since gets nothing,
-    /// and neither does the window under it (#348). `admit` has the last
+    /// showed at `at`, each press goes out only if it hits that window where
+    /// it was (`open_menu::press_reaches`): one that closed or moved since
+    /// gets nothing, and neither does the window under it (#348). `admit` has the last
     /// word on the first press.
     #[expect(
         clippy::too_many_arguments,
@@ -62,7 +63,7 @@ impl Forwarder {
         m: Modifiers,
         own: Option<Vec<u32>>,
         check_front: bool,
-        aim: Option<u32>,
+        aim: Option<Framed>,
         admit: Option<Admit>,
     ) -> Clicked {
         let stopped = self.stopped.clone();
@@ -132,7 +133,7 @@ impl Forwarder {
         from: (f64, f64),
         to: (f64, f64),
         m: Modifiers,
-        aim: Option<u32>,
+        aim: Option<Framed>,
     ) -> Result<Sent, PopupClosed> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
@@ -243,7 +244,7 @@ impl Forwarder {
         at: (f64, f64),
         down: bool,
         m: Modifiers,
-        aim: Option<u32>,
+        aim: Option<Framed>,
     ) -> Result<(Option<WindowTarget>, Option<Busy>), PopupClosed> {
         let stopped = self.stopped.clone();
         let (hit, busy) = self

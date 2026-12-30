@@ -348,13 +348,13 @@ fn user_move_is_discarded(cx: &Ctx) -> Result<()> {
         // The drag runs level, so a pointer off its line took the move.
         let line = cursor().y;
         nudge(0.0, STRAY);
-        let mut strayed = 0.0_f64;
+        // macOS moves the pointer for a posted event the lock then discards,
+        // until the drag's next step. One that got through ends the drag.
         let nudged = std::time::Instant::now();
         while down() && nudged.elapsed() < std::time::Duration::from_secs(5) {
-            strayed = strayed.max((cursor().y - line).abs());
             std::thread::sleep(std::time::Duration::from_millis(1));
         }
-        (held, strayed)
+        (held, (cursor().y - line).abs())
     });
     sleep_ms(600);
     control.call(

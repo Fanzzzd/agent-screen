@@ -302,11 +302,12 @@ pub(in crate::control) fn popup_click_or_drag_point(
 }
 
 /// Canonical operation identity for a front-queueable `click`, `key`, or `type`
-/// call: strips Agent Screen's internal popup marker and structured negotiation
-/// metadata so retries rejoin the exact same queued request.
+/// call: strips Agent Screen's internal popup marker, the pictures the caller
+/// had, which a retry can name anew, and structured negotiation metadata so retries rejoin the exact same queued request.
 pub(in crate::control) fn front_queue_operation(method: ControlMethod, p: &Args<'_>) -> String {
     let mut sent = p.raw().clone();
     sent.remove(AIMED_POPUP);
+    sent.remove(super::SAW_SHOTS);
     sent.remove("purpose");
     sent.remove("expectSeconds");
     sent.remove("turn");

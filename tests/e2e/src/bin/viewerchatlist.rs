@@ -180,6 +180,9 @@ impl List {
                 log["closeRequests"]
             );
         }
+        // The strip below the menu bar and above the window is bare desktop.
+        ensure!(y > 60., "no bare desktop above the window at y={y}");
+        play(0., 45. - y, "sweeps")?;
         Ok(())
     }
 

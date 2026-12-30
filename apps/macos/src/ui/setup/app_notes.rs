@@ -169,7 +169,9 @@ fn mutate_notes<T>(
 ) {
     local(this, cx, move |setup, cx| {
         let store = crate::state::store();
-        store.update_app_notes(mutate);
+        if store.update_app_notes(mutate).is_err() {
+            tracing::warn!("app notes: the saved notes can't be read; nothing changed");
+        }
         setup.app_notes = store.app_notes();
         cx.notify();
     });

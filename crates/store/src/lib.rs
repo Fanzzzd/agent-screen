@@ -105,6 +105,12 @@ impl Health {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unreadable;
 
+impl From<Unreadable> for agent_screen_model::app_notes::NoteError {
+    fn from(_: Unreadable) -> Self {
+        Self::Unreadable
+    }
+}
+
 /// An update that couldn't be saved for the next launch.
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {

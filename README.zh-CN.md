@@ -76,7 +76,7 @@ brew install --cask agent-screen
 
 - **应用笔记。** agent 会按 bundle id 为每个 app 记录简短的操作笔记：哪些控件支持后台点击、常用快捷键和避坑做法。下一次会话首次查看该 app 窗口时会直接拿到笔记，省去盲点试错。内置笔记已覆盖微信与企业微信。你可以在“设置 > 应用笔记”中随时查看、删除或重置，笔记绝不保存聊天内容、个人数据或凭证。
 
-- **自主模式。** 设置提供三档模式：**询问（Ask）** 为默认模式。**自动（Auto）** 模式下，agent 取用窗口前要等窗口闲置满 2 分钟，借用键鼠前要等键鼠空闲满 5 秒，并在锁定输入前给出 400 ms 预警窗口（预警期间动鼠标或打字即可取消）。**YOLO** 会立即执行并在屏幕边缘亮起红光。在单次输入借用、弹窗保持或键盘借用锁定期间，误触的键鼠输入会被丢弃，按 `⌃⌥⌘.` 可立刻解锁停止并切回询问模式（最长 8 秒自动超时解锁）。若 macOS 拒绝锁定输入或分离物理鼠标与光标，Agent Screen 会跳过该次操作并告知 agent 原因。
+- **自主模式。** 设置提供三档模式：**询问（Ask）** 为默认模式。**自动（Auto）** 模式下，agent 取用窗口前要等窗口闲置满 2 分钟，借用键鼠前要等键鼠空闲满 5 秒，并在锁定输入前给出 400 ms 预警窗口（预警期间动鼠标或打字即可取消）。**YOLO** 会立即执行并在屏幕边缘亮起红光。在单次输入借用、弹窗保持或键盘借用锁定期间，误触的键鼠输入会被丢弃，按 `⌃⌥⌘.` 可立刻解锁停止并切回询问模式（最长 8 秒自动超时解锁）。若 macOS 拒绝锁定输入或分离物理鼠标与光标，Agent Screen 会跳过该次操作并告知 agent 原因。你的屏幕全部关闭时（例如合盖），红光无处显示，Agent Screen 不会借用鼠标，并立刻告知 agent。
 
 - **指针归位。** 若在 agent 使用你的鼠标期间拔掉原显示器，Agent Screen 会将指针及暂存的点击归位到剩余可用屏幕上最近的位置。
 
@@ -143,7 +143,7 @@ brew install --cask agent-screen
 
 - **拖拽与共享浏览器。** 跨窗口拖拽以及不受支持的网页拖拽会进入输入队列等待批准。如果你正在非 Chrome 浏览器里打字，冲突的后台点击和按键会延后到你切走后再发。
 
-- **调度中心、窗口管理器与异常修复。** 关闭“显示器具有单独的空间”后，切换桌面会把 agent 窗口带到当前空间。如果使用平铺窗口管理器，建议优先使用 [AeroSpace](docs/aerospace.md)，或等待 [OmniWM](docs/omniwm.md) 官方支持（yabai 尚未测试）。OmniWM 官方版尚不支持 External Claims。由于 OmniWM 维护者在 [OmniNull/OmniWM#1603](https://github.com/OmniNull/OmniWM/pull/1603#issuecomment-7935680097) 中指出该 PR 存在若干问题（包含一处“可能致命的崩溃”，原文“possibly critical crash”）并计划由其自行完成上游实现，我们已暂停推荐基于同一提交构建的临时 fork 预览版（`v0.9.6-agent-screen-preview.1`）。详情与回退到官方版的步骤见 [docs/omniwm.md](docs/omniwm.md)。显示器变动后若出现卡顿，可运行 `AgentScreen colorsync setup` 修复。更新后若遇权限报错，可运行 `AgentScreen permissions reset` 重置权限。
+- **调度中心、窗口管理器与异常修复。** 关闭“显示器具有单独的空间”后，切换桌面会把 agent 窗口带到当前空间。如果使用平铺窗口管理器，请使用 [AeroSpace](docs/aerospace.md)，或 0.9.7 及以上版本的 [OmniWM](docs/omniwm.md) 并打开 **External Claims**（yabai 尚未测试）。显示器变动后若出现卡顿，可运行 `AgentScreen colorsync setup` 修复。更新后若遇权限报错，可运行 `AgentScreen permissions reset` 重置权限。
 
 ## 隐私
 

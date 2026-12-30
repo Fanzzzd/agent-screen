@@ -119,8 +119,7 @@ fn a_window_that_stays_home_is_left_alone() {
     assert!(!r.runs(PASSES_MS.len()));
 }
 
-/// The run of #291 before the fix: the one move failed, and the
-/// window stayed off. Now it is tried `MAX_TRIES` times and checked
+/// #291: a window whose move fails is tried `MAX_TRIES` times and checked
 /// once more before it goes to the user's screen.
 #[test]
 fn a_put_back_that_fails_is_tried_again_each_pass() {
@@ -507,4 +506,16 @@ fn passes_stop_at_the_cap() {
     assert!(!r.runs(MAX_PASSES));
     assert_eq!(wait_before(0), PASSES_MS[0]);
     assert_eq!(wait_before(PASSES_MS.len()), EXTRA_PASS_MS);
+}
+
+#[test]
+fn a_window_the_user_may_have_dragged_as_the_displays_changed_stays_there() {
+    let mut r = Regather::new();
+    r.user_may_have_moved(7, D);
+    assert_eq!(r.step(7, D, Place::Users, false), Step::Stay);
+    assert_eq!(r.step(7, D, Place::Users, false), Step::Left);
+    // One that fell where no one sees it is put back all the same.
+    let mut r = Regather::new();
+    r.user_may_have_moved(7, D);
+    assert_eq!(r.step(7, D, Place::Off, false), Step::PutBack);
 }

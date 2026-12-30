@@ -25,7 +25,7 @@ fn without_turns(mut items: Vec<Item>, leaving: &[u32]) -> Vec<Item> {
 impl Shell {
     /// Close a display: ask on the Viewer what happens to its windows,
     /// unless there is nothing to ask.
-    pub(crate) fn dismiss(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_display(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         // Asked again while the question is up: keep the user's choices.
         let asking = self.viewer.as_ref().is_some_and(|(viewer, _)| {
             viewer
@@ -92,6 +92,10 @@ impl Shell {
     }
 
     pub(super) fn dismiss_now(&mut self, id: DisplayId, items: Vec<Item>, cx: &mut Context<Self>) {
+        // Ending a display moves it behind the live ones, so look first.
+        self.viewer_kept
+            .closing
+            .begin(id, &peek::ordered(self.core.read(cx)));
         self.core
             .update(cx, |core, cx| core.end(id, EndReason::ClosedByUser, cx));
         // The agent may have opened windows while the sheet was up: plan
@@ -158,6 +162,8 @@ impl Shell {
                         tracing::info!(
                             "display {id}: a window stayed open without asking; keeping the display"
                         );
+                        this.update(cx, |shell, _| shell.viewer_kept.closing.give_up(id))
+                            .ok();
                         return;
                     }
                 }
@@ -167,8 +173,11 @@ impl Shell {
                     "display {id}: {} window(s) couldn't leave; keeping the display",
                     stayed.len()
                 );
-                this.update(cx, |shell, cx| shell.open_viewer(id, By::App, cx))
-                    .ok();
+                this.update(cx, |shell, cx| {
+                    shell.viewer_kept.closing.give_up(id);
+                    shell.open_viewer(id, By::App, cx);
+                })
+                .ok();
                 return;
             }
             let Ok((mut probe_ids, scope)) = this.update(cx, |shell, cx| {

@@ -163,6 +163,9 @@ pub(crate) struct Core {
     remodes: Backoff<DisplayId>,
     /// A later `repark` or `hold_modes` is set for a retry that waits.
     retry_set: (bool, bool),
+    /// The next pass looks for windows their apps moved off as the displays
+    /// changed, however late it runs (`look_for_bounced`).
+    bounce_look_due: bool,
     /// Unified launch coordinator tracking active launch tickets, bundle
     /// serialization slots, document watches, and bounded settled history.
     launches: agent_screen_model::launch::LaunchCoordinator,
@@ -289,6 +292,7 @@ impl Core {
             reparks: Backoff::default(),
             remodes: Backoff::default(),
             retry_set: (false, false),
+            bounce_look_due: false,
             launches: agent_screen_model::launch::LaunchCoordinator::new(),
             launch_auths: FxHashMap::default(),
             dropped_launches: std::sync::Arc::default(),
@@ -523,14 +527,6 @@ impl Core {
     }
 
     /// Merge freshly discovered phones without dropping live session/Takeover state.
-    pub(crate) fn sync_phones(
-        &mut self,
-        discovered: Vec<PhoneInfo>,
-        cx: &mut Context<Self>,
-    ) -> Vec<PhoneId> {
-        self.sync_phones_with_grace(discovered, 1, cx)
-    }
-
     pub(crate) fn sync_phones_with_grace(
         &mut self,
         discovered: Vec<PhoneInfo>,
@@ -555,19 +551,7 @@ impl Core {
             crate::phone::disconnected(id);
             self.wake_phone_control(id, &serde_json::json!({ "event": "disconnected" }));
         }
-        // Fail any access waiters whose requests were removed when the phone disappeared.
-        let active_reqs: FxHashSet<u64> = self.phones.requests.iter().map(|r| r.id).collect();
-        let stale: Vec<u64> = self
-            .phone_access_waiters
-            .keys()
-            .copied()
-            .filter(|id| !active_reqs.contains(id))
-            .collect();
-        for req_id in stale {
-            if let Some(tx) = self.phone_access_waiters.remove(&req_id) {
-                tx.send(false).ok();
-            }
-        }
+        self.fail_stale_access_waiters();
         cx.notify();
         gone
     }
@@ -636,13 +620,19 @@ pub(crate) fn watch_alerts(core: Entity<Core>, cx: &mut App) {
             }
             while rx.try_recv().is_ok() {}
             cx.background_executor().timer(Duration::from_secs(1)).await;
-            let (ids, spares) = core.read_with(cx, |c, _| (c.virtual_ids(), c.spare_ids()));
+            let (ids, spares, open) = core.read_with(cx, |c, _| {
+                let open = !c.displays.parkable_ids().is_empty();
+                (c.virtual_ids(), c.spare_ids(), open)
+            });
             if ids.is_empty() {
                 continue;
             }
             let moved = cx
                 .background_executor()
                 .spawn(async move {
+                    if open {
+                        windows::note_at_rest();
+                    }
                     evacuate_spare_windows(&spares);
                     crate::mac::alerts::send_home(&ids)
                 })

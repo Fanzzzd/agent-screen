@@ -3,6 +3,7 @@ use super::windows::{alpha_of, list_raw, owner_of};
 use super::{active_displays, display_bounds, hit_window_at, window_display_role};
 use crate::model::Rect;
 use crate::num::own_pid;
+use agent_screen_model::pointer_geometry::clip_bounds;
 use objc2_core_graphics::CGWindowListOption;
 
 struct AboveScan<'a> {
@@ -18,14 +19,6 @@ struct AboveScan<'a> {
     /// `(window_id, bounds, is_dock)` for non-desktop, visible, user-screen
     /// windows strictly above `window`.
     above: Vec<(u32, Rect, bool)>,
-}
-
-fn rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
-    let x = a.x.max(b.x);
-    let y = a.y.max(b.y);
-    let max_x = a.max_x().min(b.max_x());
-    let max_y = a.max_y().min(b.max_y());
-    (max_x > x && max_y > y).then(|| Rect::new(x, y, max_x - x, max_y - y))
 }
 
 impl<'a> AboveScan<'a> {
@@ -157,7 +150,7 @@ impl WindowProbe {
             if is_dock {
                 continue;
             }
-            let Some(inter) = rect_intersection(b, bounds) else {
+            let Some(inter) = clip_bounds(b, bounds) else {
                 continue;
             };
             let samples = [

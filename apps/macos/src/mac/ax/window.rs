@@ -1,4 +1,4 @@
-use super::actions::{Action, element_at_in, perform};
+use super::actions::{Action, element_at, element_at_in, perform};
 use super::ffi::{
     BELONGS_NAMES, BELONGS_NAMES_ARRAY, application, attribute, element_attribute,
     elements_attribute, face_from, multiple_values_result, pid_of, set_attribute, set_attribute_if,
@@ -334,22 +334,7 @@ fn sheet_element(target: WindowTarget) -> Option<Element> {
         .into_iter()
         .find(|w| w.target == target)?
         .bounds;
-    let (x, y) = bounds.mid();
-    let mut raw: *const AXUIElement = std::ptr::null();
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
-    let error = unsafe {
-        application(target.pid).copy_element_at_position(
-            crate::num::to_f32(x),
-            crate::num::to_f32(y),
-            NonNull::from(&mut raw),
-        )
-    };
-    let raw = NonNull::new(raw.cast_mut())?;
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
-    let mut element = unsafe { CFRetained::from_raw(raw) };
-    if error != AXError::Success {
-        return None;
-    }
+    let mut element = element_at(target.pid, bounds.mid())?;
     for _ in 0..64 {
         match string_attribute(&element, "AXRole").as_deref() {
             Some("AXSheet" | "AXWindow") => return Some(element),

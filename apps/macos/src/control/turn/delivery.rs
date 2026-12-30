@@ -1,6 +1,6 @@
 use super::{
-    AsyncApp, ControlError, Core, DisplayId, Entity, Intent, Map, Value, json, off,
-    reconcile_ended_handovers, settle, window_turn, windows,
+    AsyncApp, ControlError, Core, DisplayId, Entity, Intent, Map, Value, json, off, settle,
+    window_turn, windows,
 };
 use crate::model::WindowTarget;
 use agent_screen_model::held::Held;
@@ -290,7 +290,7 @@ fn leave_line(
         if initial.is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt)) {
             let now = c.elapsed_ms();
             if c.displays.turns.leave_call_token(w, id, wait_token, now) {
-                reconcile_ended_handovers(c, cx);
+                c.return_deferred_end_handovers(cx);
                 cx.notify();
             }
         }
@@ -332,7 +332,7 @@ fn timeout_message<T>(
         format!(
             "the {app} window (window_id {w}) arrived after the timeout. To apply its frame, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height)"
         )
-    } else if displays.turns.arriving(w, id) {
+    } else if displays.turns.moving_to(w, id) {
         format!(
             "the {app} window (window_id {w}) is moving to your display. In about 3 s, call place_window again with window_id {w} and your other arguments (display_id, x, y, width, height), not the app name: it returns once the window is yours and applies any x, y, width and height, or puts you back in line if the move failed"
         )
@@ -401,7 +401,7 @@ pub(in crate::control) async fn user_move(
         {
             let now = c.elapsed_ms();
             if c.displays.turns.leave_call_token(w, id, wait_token, now) {
-                reconcile_ended_handovers(c, cx);
+                c.return_deferred_end_handovers(cx);
                 cx.notify();
             }
         }
@@ -468,7 +468,7 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
             settle(c);
             let now = c.elapsed_ms();
             c.displays.turns.prune(now);
-            reconcile_ended_handovers(c, cx);
+            c.return_deferred_end_handovers(cx);
             (c.displays.turn_due(now), c.displays.turns.active())
         });
         for (window, from, next) in due {
@@ -544,7 +544,7 @@ async fn mover(core: &Entity<Core>, cx: &mut AsyncApp) {
                     {
                         publish_failure(c, (window, to, lt, tok), failed);
                     }
-                    reconcile_ended_handovers(c, cx);
+                    c.return_deferred_end_handovers(cx);
                     cx.notify();
                 });
             }

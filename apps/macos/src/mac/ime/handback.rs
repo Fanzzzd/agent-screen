@@ -325,7 +325,7 @@ pub(super) fn give_back(
         || super::set_holding(0),
         || {
             if let Some((before, wanted_id)) = source {
-                let _ = restore_source_if_still(before, wanted_id);
+                restore_source_if_still(before, wanted_id);
             }
         },
         |_pid| hand.read_focus(),
@@ -363,7 +363,6 @@ impl HandBack<'_> {
         let Some(id) = self.hold_id else {
             return Some(Instant::now() + fallback);
         };
-        let _ = fallback;
         match crate::mac::armed_hold::hold_budget(id) {
             crate::mac::armed_hold::HoldBudget::Until(dl) => Some(
                 dl.checked_sub(Duration::from_millis(margin_ms))
@@ -619,16 +618,7 @@ pub(crate) fn return_front_unless(front: i32, stop: impl Fn() -> bool) {
     if stop() {
         return;
     }
-    crate::mac::catch::note_ours(front);
-    if ax::set_attribute_if(
-        &ax::application(front),
-        "AXFrontmost",
-        CFBoolean::new(true),
-        || !stop(),
-    )
-    .is_none()
-        && stop()
-    {
+    if app::ask_front_if(front, || !stop()).is_none() && stop() {
         return;
     }
     let asked = Instant::now();

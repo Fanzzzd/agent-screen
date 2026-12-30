@@ -42,7 +42,7 @@ use agent_screen_tests::{
     Control, Value, check, cut, e2e_eprintln, e2e_main, e2e_println, element_center as element,
     exact_pid, focused_window, front_pid, json, mark_log as mark, percent_decode as decode, probe,
     read_http_path, run, said_reply as said, serve_loopback, sign_step, skip, sleep_ms,
-    start_test_app, stop_test_app, write_http_ok,
+    start_test_app, stop_test_app, window_tree, write_http_ok,
 };
 use anyhow::{Result, bail};
 
@@ -287,11 +287,7 @@ fn close(pid: i32, window: u64) {
 // MARK: The checks
 
 fn tree(control: &Control, id: &Value, window: u64) -> Result<String> {
-    let state = control.call(
-        "windowState",
-        json!({ "sessionKey": KEY, "displayId": id, "windowId": window }),
-    )?;
-    Ok(state["tree"].as_str().unwrap_or_default().to_string())
+    window_tree(control, KEY, id, window)
 }
 
 /// Went through accessibility, and says it can't tell whether the press

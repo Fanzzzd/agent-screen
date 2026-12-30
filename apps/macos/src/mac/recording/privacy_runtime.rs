@@ -389,14 +389,6 @@ pub(super) fn discard_compromised_file(path: &std::path::Path, cb_handle: &Callb
     super::discard(path);
 }
 
-/// Arm delegate deletion and unlink compromised files BEFORE invoking native
-/// `stop_stream` teardown so a blocked `stop_stream` or crash never leaves
-/// sensitive media paths on disk.
-pub(super) fn fail_closed_order(unlink_files: impl FnOnce(), stop_streams: impl FnOnce()) {
-    unlink_files();
-    stop_streams();
-}
-
 #[cfg(test)]
 fn fail_closed_test_target(token: u64, reason: &str) {
     let target = TEST_PRIVACY_TARGETS.lock().get(&token).cloned();
@@ -433,23 +425,19 @@ pub(super) fn fail_closed_privacy(id: DisplayId, token: u64, reason: &str) {
     if let Some(sound) = &sound {
         sound.stop_polling();
     }
-    fail_closed_order(
-        || {
-            discard_compromised_file(&video.video, &video.cb_handle);
-            if let Some(sound) = &sound {
-                sound.discard_file();
-            } else {
-                super::discard(&sound_file);
-            }
-        },
-        || {
-            // Offload potentially blocking native `SCStream::stop_capture`
-            // teardown to the shared background worker so synchronous
-            // fail-closed paths (including `wait_for_blackout`) never block
-            // Takeover past the 2 s budget, even if spawning fails.
-            enqueue_fail_closed_stop(id, video.stream.clone(), sound.clone());
-        },
-    );
+    // Unlink before stopping, so a blocked `stop_stream` or a crash never leaves
+    // sensitive media paths on disk.
+    discard_compromised_file(&video.video, &video.cb_handle);
+    if let Some(sound) = &sound {
+        sound.discard_file();
+    } else {
+        super::discard(&sound_file);
+    }
+    // Offload potentially blocking native `SCStream::stop_capture`
+    // teardown to the shared background worker so synchronous
+    // fail-closed paths (including `wait_for_blackout`) never block
+    // Takeover past the 2 s budget, even if spawning fails.
+    enqueue_fail_closed_stop(id, video.stream, sound);
 }
 
 fn apply_privacy(id: DisplayId, token: u64, mode: PrivacyMode) -> ApplyOutcome {

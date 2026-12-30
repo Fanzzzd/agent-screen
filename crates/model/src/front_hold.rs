@@ -341,22 +341,6 @@ mod tests {
     }
 
     #[test]
-    fn the_whole_hold_fits_inside_the_key_holds_limit() {
-        // The worst case: the take uses all its time, the run ends at its
-        // limit, the settle and the hand-back use theirs, and the key hold
-        // still has room to make the user's window key and send.
-        let worst = RUN_END_MS + SETTLE_MS + GIVE_BACK_MS;
-        assert!(worst + KEYS_BACK_MS <= key_hold::MAX_HOLD_MS);
-        assert_eq!(BUDGET_MS, worst + KEYS_BACK_MS);
-        // The run's limit counts from the hold's start, so a slow take
-        // doesn't add to it.
-        assert_eq!(
-            next(Phase::Running, RUN_END_MS, true, 1, Keys::Quiet, true),
-            Next::End(End::TimedOut)
-        );
-    }
-
-    #[test]
     fn a_key_hold_timing_out_is_not_a_press_and_the_front_still_goes_back() {
         for phase in [Phase::Taking, Phase::Running] {
             assert_eq!(

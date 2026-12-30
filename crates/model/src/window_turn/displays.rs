@@ -85,14 +85,14 @@ impl<H> Displays<H> {
     /// Pick the next live in-flight waiter, honoring short-visit priority
     /// (`expect_seconds <= 30`) unless the earliest waiter has already waited
     /// past [`SHORT_VISIT_STARVATION_MS`] (#412).
-    fn pick_waiter(&self, slot: &Slot, now_ms: u64) -> Option<DisplayId> {
+    fn pick_waiter<'a>(&self, slot: &'a Slot, now_ms: u64) -> Option<&'a Waiter> {
         let live = |id: DisplayId| self.get(id).is_some_and(Display::is_live);
-        let eligible: Vec<&Waiter> = slot
+        let eligible: Vec<&'a Waiter> = slot
             .waiters
             .iter()
             .filter(|w| w.in_flight && w.display != slot.holder && live(w.display))
             .collect();
-        Self::select_waiter(&eligible, now_ms).map(|w| w.display)
+        Self::select_waiter(&eligible, now_ms)
     }
 
     fn select_waiter<'a>(eligible: &[&'a Waiter], now_ms: u64) -> Option<&'a Waiter> {
@@ -109,15 +109,10 @@ impl<H> Displays<H> {
     /// in-flight waiters (matching [`Self::pick_waiter`]) and falls back to
     /// queued live waiters when none is currently in flight.
     pub fn next_waiter<'a>(&self, slot: &'a Slot, now_ms: u64) -> Option<&'a Waiter> {
-        let live = |id: DisplayId| self.get(id).is_some_and(Display::is_live);
-        let in_flight: Vec<&'a Waiter> = slot
-            .waiters
-            .iter()
-            .filter(|w| w.in_flight && w.display != slot.holder && live(w.display))
-            .collect();
-        if let Some(chosen) = Self::select_waiter(&in_flight, now_ms) {
+        if let Some(chosen) = self.pick_waiter(slot, now_ms) {
             return Some(chosen);
         }
+        let live = |id: DisplayId| self.get(id).is_some_and(Display::is_live);
         let queued: Vec<&'a Waiter> = slot
             .waiters
             .iter()
@@ -130,7 +125,7 @@ impl<H> Displays<H> {
     /// the window goes back to.
     fn turn_parties(&self, slot: &Slot, now_ms: u64) -> (Option<DisplayId>, Option<DisplayId>) {
         let live = |id: DisplayId| self.get(id).is_some_and(Display::is_live);
-        let first = self.pick_waiter(slot, now_ms);
+        let first = self.pick_waiter(slot, now_ms).map(|w| w.display);
         let from = slot.away.as_ref().map(|a| a.from).filter(|&f| live(f));
         (first, from)
     }

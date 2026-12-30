@@ -90,6 +90,17 @@ CI's `rust` job restored its cache in about 30 seconds and spent about 35 second
 
 Node 20 warnings came from `actions/upload-artifact@v4` and `actions/download-artifact@v4`, in CI and Release.
 
+## December: waiting for a Mac
+
+Read the same way on 2026-12-26, over the last 400 CI runs (18 to 26 December). It counts the attempts of `macOS build and tests` that got a runner or were cancelled after 15 minutes without one.
+
+- 147 of 404 attempts (36%) got no runner, against 8% in November.
+- Runners come at three moments. Of the 257 attempts that got one, 114 started in the first minute, 73 at about 5 minutes and 57 at about 10. Four of those waiting past 10.5 minutes still started before GitHub's own limit, so cancelling earlier would lose real starts to save 4 minutes. The cancel call also ends the whole run and can race with a start. CI doesn't do it.
+- A rerun right after an unassigned attempt got a runner in 29 of 81 cases. The scheduled second retry came 28 minutes to 6 hours later, not the planned 20 to 30 minutes, and did no better. So reruns now start at once.
+- One concurrency group for `main` would have spared 4 of 60 runs and held 16 back by a median 13 minutes. Cancelling only an older run no Mac has taken holds nothing back.
+- No nightly ever restored CI's cache. CI sets `CARGO_BUILD_WARNINGS`, which rust-cache hashes into its key, and the nightly doesn't. Its median check took 10 minutes and its release build and notarization 10.5. It now saves its own cache.
+- 21 of the last 200 commits on `main` changed nothing the macOS and Windows jobs read. `ci-paths.sh` skipped 3 of them on a pull request, and a push to `main` skipped none.
+
 ## Changes in #238
 
 | Finding                                                     | Change                                                                                                                                                                                                                                                                                                                                            |

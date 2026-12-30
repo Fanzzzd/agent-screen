@@ -7,7 +7,7 @@ use super::{HEADER_IN, IMAGE, RADIUS, SCREEN_RADIUS, SHEET_IN, SHEET_OUT, TITLES
 use crate::i18n::t;
 use crate::mac::viewer_input;
 use crate::model::DisplayId;
-use crate::ui::kit::corner_mask;
+use crate::ui::kit::{Panel, corner_mask};
 use crate::ui::pointer;
 use crate::ui::shell::{Shell, tell};
 use crate::ui::status::{AccessLine, Kind, Status};
@@ -65,6 +65,7 @@ impl Viewer {
             && self.sheet.is_none()
             && crate::mac::permissions::last().screen;
         let status_line = self.status_line(&status, agent, &theme);
+        let [_, left, _, right] = Panel::Floating.margin();
         let header = header(
             HeaderParts {
                 id,
@@ -74,6 +75,8 @@ impl Viewer {
                 kind: status.kind,
                 waiting,
                 agent,
+                sidebar: &self.sidebar,
+                card_width: f64::from(window.viewport_size().width) - left - right,
             },
             &theme,
             &self.shell,
@@ -132,13 +135,13 @@ impl Viewer {
         let card = card.when(!self.morphing && !self.collapsing, |d| {
             d.child(super::resize::handles(
                 agent_screen_model::viewer_frame::ResizeLimits {
-                    minimum: (super::MIN_WIDTH + self.sidebar_width(), 360.),
+                    minimum: (super::MIN_WIDTH + self.sidebar_width(), super::MIN_HEIGHT),
                     aspect: size.0 / size.1,
                 },
             ))
         });
         // The card draws the one outline and the one shadow (`native::own_shadow`).
-        theme::shadowed(crate::ui::kit::Panel::Floating, RADIUS, card).into_any_element()
+        theme::shadowed(Panel::Floating, RADIUS, card).into_any_element()
     }
 
     /// The line under the display's name: a drop hint, a Help reason in
@@ -472,9 +475,6 @@ pub(super) fn ax_notice(shell: WeakEntity<Shell>, theme: &Theme) -> impl IntoEle
         ))
 }
 
-/// The display's front app menu bar, laid over the image's menu bar strip
-/// at the strip's own size. Clicks on it reach the shell through the native
-/// input monitor, which looks titles up with `title_at`.
 /// The strip where macOS draws the user's menu bar, left out of the
 /// picture. With an agent app in front it holds that app's menus; without,
 /// it stays clear and turns red under the pointer, since nothing there can

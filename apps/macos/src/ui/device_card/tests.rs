@@ -22,18 +22,3 @@ fn card_height_grows_with_rows_and_caps_at_max() {
         height(0, 0, MAX_MESH_SUGGESTIONS + 5, false, false)
     );
 }
-
-#[test]
-fn clamped_height_fits_compact_display_and_respects_floor() {
-    let tall = height(MAX_ROWS, MAX_ROWS, MAX_MESH_SUGGESTIONS, true, true);
-    assert!(tall > 800.0);
-    // 800 pt visible height with 16 pt margin -> 784 pt max.
-    assert_eq!(clamped_height(tall, 784.0), 784.0);
-    // Shorter cards keep their natural height.
-    let compact = height(0, 1, 0, false, false);
-    assert!(compact < 784.0);
-    assert_eq!(clamped_height(compact, 784.0), compact);
-    // Very tiny max_height floors the cap at MIN_HEIGHT.
-    assert_eq!(clamped_height(tall, 180.0), MIN_HEIGHT);
-    assert_eq!(clamped_height(260.0, 180.0), 260.0);
-}

@@ -1,13 +1,13 @@
 //! Decode native pointer samples and write routed movement in Agent Display points.
 
 use crate::num::round_i64;
-use agent_screen_model::viewer_portal::{DragTiming, Point, PortalEventKind, PortalMotion};
+use agent_screen_model::viewer_portal::{Point, PortalEventKind, PortalMotion};
 use core_foundation::{
     array::{CFArrayGetCount, CFArrayGetValueAtIndex, CFArrayRef},
     base::{CFRelease, CFTypeRef},
 };
 use objc2_core_foundation::CGPoint;
-use objc2_core_graphics::{CGEvent, CGEventField, CGEventFlags};
+use objc2_core_graphics::{CGEvent, CGEventField};
 
 const POINTER: u32 = 17;
 const ACCELERATED: u32 = 1 << 16;
@@ -29,12 +29,12 @@ unsafe extern "C" {
 }
 
 pub(super) fn entry_motion(cg: &CGEvent) -> PortalMotion {
-    pointer_motion(cg).unwrap_or(PortalMotion::Quartz((0., 0.)))
+    pointer_motion(cg).unwrap_or(PortalMotion::STILL)
 }
 
 pub(super) fn read_motion(kind: PortalEventKind, cg: &CGEvent, active: bool) -> PortalMotion {
     if !active || !kind.moves_pointer() {
-        return PortalMotion::Quartz((0., 0.));
+        return PortalMotion::STILL;
     }
     if let Some(motion) = pointer_motion(cg) {
         return motion;
@@ -44,23 +44,14 @@ pub(super) fn read_motion(kind: PortalEventKind, cg: &CGEvent, active: bool) -> 
         field(CGEventField::MouseEventDeltaX),
         field(CGEventField::MouseEventDeltaY),
     );
-    if kind == PortalEventKind::Drag(0) {
-        let timing = if CGEvent::flags(Some(cg)).contains(CGEventFlags::MaskNonCoalesced) {
-            DragTiming::Single
-        } else {
-            DragTiming::MayCoalesce
-        };
-        PortalMotion::quartz_drag(
-            delta,
-            (
-                field(CGEventField::EventUnacceleratedPointerMovementX),
-                field(CGEventField::EventUnacceleratedPointerMovementY),
-            ),
-            timing,
-        )
-    } else {
-        PortalMotion::Quartz(delta)
-    }
+    // MaskNonCoalesced follows the session, so it says nothing about this packet.
+    PortalMotion::quartz(
+        delta,
+        (
+            field(CGEventField::EventUnacceleratedPointerMovementX),
+            field(CGEventField::EventUnacceleratedPointerMovementY),
+        ),
+    )
 }
 
 fn pointer_motion(cg: &CGEvent) -> Option<PortalMotion> {

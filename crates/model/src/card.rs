@@ -53,16 +53,10 @@ pub fn select<H>(
     request.or(help).or_else(|| input.map(Card::Input))
 }
 
-/// Whether any display asks the user something: the menu bar icon turns
-/// orange for it. Every open request counts, put off or not, and a Help
-/// Request in a Takeover too, where the card steps aside: the user may
-/// have collapsed the Viewer.
-pub fn asking<H>(displays: &Displays<H>) -> bool {
-    asking_count(displays, 0) > 0
-}
-
 /// How many open display requests plus pending input approvals currently wait
-/// on the user (#206).
+/// on the user (#206): the menu bar icon turns orange for them. Every open
+/// request counts, put off or not, and a Help Request in a Takeover too,
+/// where the card steps aside: the user may have collapsed the Viewer.
 pub fn asking_count<H>(displays: &Displays<H>, input_pending: usize) -> usize {
     displays
         .list
@@ -110,15 +104,6 @@ mod tests {
     }
 
     #[test]
-    fn help_and_queue_on_one_display_show_the_help_card() {
-        let mut d = displays(&[1]);
-        help(&mut d, 1);
-        let card = select(&d, None, Some(1), false);
-        assert_eq!(card, Some(Card::Help(1)));
-        assert_ne!(card, Some(Card::Input(1)));
-    }
-
-    #[test]
     fn window_and_control_requests_outrank_help_and_queue() {
         let mut d = displays(&[1, 2, 3]);
         help(&mut d, 1);
@@ -145,21 +130,21 @@ mod tests {
     #[test]
     fn the_icon_asks_for_every_open_request() {
         let mut d = displays(&[1]);
-        assert!(!asking(&d));
+        assert_eq!(asking_count(&d, 0), 0);
         help(&mut d, 1);
         d.put_off_help(1);
         // Put off: no card, but the icon still asks.
         assert_eq!(select(&d, None, None, false), None);
-        assert!(asking(&d));
+        assert!(asking_count(&d, 0) > 0);
         // In a Takeover only the card steps aside.
         d.begin_takeover(1);
-        assert!(asking(&d));
+        assert!(asking_count(&d, 0) > 0);
         assert_eq!(select(&d, None, None, false), None);
         control(&mut d, 1);
-        assert!(asking(&d));
+        assert!(asking_count(&d, 0) > 0);
         assert_eq!(select(&d, None, None, false), Some(Card::Request(1)));
         d.end(1, crate::model::EndReason::Finished);
-        assert!(!asking(&d));
+        assert_eq!(asking_count(&d, 0), 0);
         assert_eq!(select(&d, None, None, false), None);
     }
 

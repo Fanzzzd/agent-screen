@@ -64,15 +64,7 @@ impl AckSync {
             else {
                 return Err(format!("timed out waiting for scrcpy clipboard ack {seq}"));
             };
-            let wait_res = self.cv.wait_for(&mut g, rem);
-            if wait_res.timed_out() && g.acked.is_none_or(|a| a < seq) {
-                if g.closed {
-                    return Err(
-                        "scrcpy control socket closed while waiting for clipboard ack".into(),
-                    );
-                }
-                return Err(format!("timed out waiting for scrcpy clipboard ack {seq}"));
-            }
+            self.cv.wait_for(&mut g, rem);
         }
     }
 }

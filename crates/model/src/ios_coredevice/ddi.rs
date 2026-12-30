@@ -152,17 +152,8 @@ impl BuildVersion {
         })
     }
 
-    pub const fn is_at_least_min_ddi(self) -> bool {
-        if self.major != MIN_DDI_BUILD.major {
-            return self.major > MIN_DDI_BUILD.major;
-        }
-        if self.train != MIN_DDI_BUILD.train {
-            return self.train > MIN_DDI_BUILD.train;
-        }
-        if self.minor != MIN_DDI_BUILD.minor {
-            return self.minor > MIN_DDI_BUILD.minor;
-        }
-        true
+    pub fn is_at_least_min_ddi(self) -> bool {
+        self >= MIN_DDI_BUILD
     }
 }
 

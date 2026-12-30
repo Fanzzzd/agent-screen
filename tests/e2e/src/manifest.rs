@@ -339,7 +339,11 @@ pub const SCRIPTS: &[Script] = &[
     script("menuclosed", &[Elements, Browser], Full, Agent, 1),
     script("menupress", &[Elements, InputQueue], Full, Real, 1).hands_off(),
     script("mirrorsafe", &[Displays], Full, Agent, 1),
+    script("monitorbounce", &[Displays, Windows], Full, Agent, 1)
+        .hands_off()
+        .manual("it attaches a monitor beside the main screen: run it in a VM"),
     script("nativeclick", &[ViewerInput], Full, Real, 1).hands_off(),
+    script("noscreen", &[InputQueue, Autonomy], Core, Hook, 1),
     script("oneclick", &[ViewerInput], Core, Real, 1).hands_off(),
     script("openpanel", &[AgentInput, Elements], Full, Agent, 1).hands_off(),
     script("parksafe", &[Displays], Full, Agent, 2),
@@ -427,13 +431,13 @@ pub const SCRIPTS: &[Script] = &[
     script("userscreens", &[Autonomy, Settings, Displays], Full, Hook, 0).hands_off(),
     script("viewerchatlist", &[ViewerInput], Core, Real, 1).hands_off(),
     script("viewerdrag", &[ViewerInput], Full, Real, 2).hands_off(),
-    script("viewerheader", &[Viewer, Takeover], Full, Hook, 1).hands_off(),
+    script("viewerheader", &[Viewer, Takeover], Full, Hook, 2).hands_off(),
     script("viewerime", &[InputMethod, ViewerInput], Core, Hook, 2).hands_off(),
     script("viewerkey", &[ViewerInput], Full, Hook, 2),
     script("viewerpicture", &[Viewer, Screenshots, Displays], Core, Hook, 3),
     script("viewerpopup", &[ViewerInput], Core, Real, 2).hands_off(),
-    script("viewerqt", &[ViewerInput], Core, Real, 2).hands_off(),
-    script("viewersidebar", &[Viewer], Full, Hook, 2),
+    script("viewerqt", &[ViewerInput], Core, Real, 1).hands_off(),
+    script("viewersidebar", &[Viewer], Full, Hook, 4),
     script("viewerwetype", &[InputMethod, ViewerInput], Core, Real, 1).hands_off(),
     script("waitchange", &[Elements], Full, Agent, 1),
     script("wallpapers", &[Settings, Displays], Full, Hook, 1),
@@ -586,7 +590,7 @@ mod tests {
     }
 
     /// The scripts' own doc comments say which need an instance or take the
-    /// pointer; these are the facts `run` used to keep in two lists.
+    /// pointer; `run` takes these facts from the manifest.
     #[test]
     fn the_sign_and_the_build_follow_the_manifest() {
         assert!(hands_off("oneclick"));

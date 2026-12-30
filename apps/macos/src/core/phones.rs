@@ -135,11 +135,8 @@ impl Core {
         had
     }
 
-    /// Remove `phone_id` (and its mirrored/USB twin if present) from Peek and
-    /// agent discovery, detaching any live session, failing pending access
-    /// waiters, releasing tunnels, and persisting the dismissal.
-    pub(crate) fn dismiss_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> Vec<PhoneId> {
-        let affected = self.phones.dismiss(phone_id);
+    /// Fail any access waiters whose requests were removed with their phone.
+    pub(super) fn fail_stale_access_waiters(&mut self) {
         let active_reqs: FxHashSet<u64> = self.phones.requests.iter().map(|r| r.id).collect();
         let stale: Vec<u64> = self
             .phone_access_waiters
@@ -152,6 +149,14 @@ impl Core {
                 tx.send(false).ok();
             }
         }
+    }
+
+    /// Remove `phone_id` (and its mirrored/USB twin if present) from Peek and
+    /// agent discovery, detaching any live session, failing pending access
+    /// waiters, releasing tunnels, and persisting the dismissal.
+    pub(crate) fn dismiss_phone(&mut self, phone_id: &str, cx: &mut Context<Self>) -> Vec<PhoneId> {
+        let affected = self.phones.dismiss(phone_id);
+        self.fail_stale_access_waiters();
         for id in &affected {
             crate::phone::disconnected(id);
             self.wake_phone_control(id, &serde_json::json!({ "event": "disconnectedByUser" }));

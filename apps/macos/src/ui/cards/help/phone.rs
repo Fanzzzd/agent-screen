@@ -22,16 +22,14 @@ impl HelpCard {
         phone: PhoneCard,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    ) -> Option<gpui::AnyElement> {
         let req_id = match phone {
             PhoneCard::Access(id) => id,
             PhoneCard::Control(id) => return self.render_phone_control(id, theme, cx),
             PhoneCard::Help(id) => return self.render_phone_help(id, theme, cx),
         };
         let core = self.core.read(cx);
-        let Some(req) = core.phones.requests.iter().find(|r| r.id == req_id) else {
-            return div().into_any_element();
-        };
+        let req = core.phones.requests.iter().find(|r| r.id == req_id)?;
         let agent = crate::ui::shell::shown_client(&req.owner.client);
         let phone_name = req.phone_name.clone();
         let platform_label = t(
@@ -60,7 +58,7 @@ impl HelpCard {
             body = format!("{body} {}", t("You kept this phone.", "你保留了这台手机。"));
         }
         let (allow_shell, decline_shell) = (self.shell.clone(), self.shell.clone());
-        card(title, body, Badge::Approval, theme)
+        let content = card(title, body, Badge::Approval, theme)
             .child(caption(format!("{platform_label} · {phone_name}"), theme))
             .child(
                 buttons()
@@ -83,7 +81,8 @@ impl HelpCard {
                             }),
                     ),
             )
-            .into_any_element()
+            .into_any_element();
+        Some(content)
     }
 
     /// A phone's Control Request during a Takeover, as a display's: the
@@ -93,19 +92,15 @@ impl HelpCard {
         id: PhoneId,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    ) -> Option<gpui::AnyElement> {
         let core = self.core.read(cx);
-        let Some(phone) = core.phones.get(&id) else {
-            return div().into_any_element();
-        };
-        let Some(reason) = phone.control_request.clone() else {
-            return div().into_any_element();
-        };
+        let phone = core.phones.get(&id)?;
+        let reason = phone.control_request.clone()?;
         let agent = crate::ui::shell::shown_client(phone.agent_name());
         let label = phone.label();
         let (give, keep) = (self.shell.clone(), self.shell.clone());
         let (give_id, keep_id) = (id.clone(), id);
-        card(
+        let content = card(
             tf!("{agent} asks to continue", "{agent} 想继续操作"),
             reason,
             Badge::Waiting,
@@ -143,7 +138,8 @@ impl HelpCard {
                     }),
                 ),
         )
-        .into_any_element()
+        .into_any_element();
+        Some(content)
     }
 
     /// A phone's Help Request, as a display's: its picture, which opens
@@ -153,14 +149,10 @@ impl HelpCard {
         id: PhoneId,
         theme: &Theme,
         cx: &mut Context<Self>,
-    ) -> gpui::AnyElement {
+    ) -> Option<gpui::AnyElement> {
         let core = self.core.read(cx);
-        let Some(phone) = core.phones.get(&id) else {
-            return div().into_any_element();
-        };
-        let Some(reason) = phone.help_reason.clone() else {
-            return div().into_any_element();
-        };
+        let phone = core.phones.get(&id)?;
+        let reason = phone.help_reason.clone()?;
         let agent = crate::ui::shell::shown_client(phone.agent_name());
         let label = phone.label();
         let fit = picture(phone.info.logical_size());
@@ -176,7 +168,7 @@ impl HelpCard {
             self.shell.clone(),
         );
         let (open_id, take_id, go_id, later_id) = (id.clone(), id.clone(), id.clone(), id);
-        card(
+        let content = card(
             tf!("{agent} needs your help", "{agent} 需要你的协助"),
             reason,
             Badge::Waiting,
@@ -255,6 +247,7 @@ impl HelpCard {
                         }),
                 ),
         )
-        .into_any_element()
+        .into_any_element();
+        Some(content)
     }
 }

@@ -11,8 +11,8 @@ use std::process::ExitCode;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, check, json, listening, online_display_bounds as online, run_e2e_only, skip, sleep_ms,
-    with_test_app,
+    Control, check, e2e_log_text as display_log, json, listening, online_display_bounds as online,
+    run_e2e_only, skip, sleep_ms, with_test_app,
 };
 use anyhow::Result;
 
@@ -23,18 +23,6 @@ fn main() -> ExitCode {
         }
         with_test_app(&[("AGENTSCREEN_TEST_LANDED_ON_USER", "1")], test)
     })
-}
-
-fn display_log() -> String {
-    std::env::var("HOME")
-        .ok()
-        .and_then(|home| {
-            fs_err::read_to_string(
-                std::path::PathBuf::from(home).join("Library/Logs/Agent Screen/displays-e2e.log"),
-            )
-            .ok()
-        })
-        .unwrap_or_default()
 }
 
 /// The display log's lines written since it was `from` bytes long.

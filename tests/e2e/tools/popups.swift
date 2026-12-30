@@ -29,7 +29,7 @@
 //                       in global points.
 //
 // SIGUSR1 closes the card and the menu (`closed=signal`), as when something
-// other than the agent closes them.
+// other than the agent closes them. SIGUSR2 moves the card up by a row.
 //
 // The title says "popups card=0|1 menu=0|1 results=0|1 query=<query>
 // got=<item or main> closed=<why>".
@@ -121,7 +121,7 @@ final class App: NSObject, NSApplicationDelegate {
   var query = ""
   var got = "none"
   var why = "none"
-  var signals: DispatchSourceSignal?
+  var signals: [DispatchSourceSignal] = []
 
   func applicationDidFinishLaunching(_ notification: Notification) {
     window = NSWindow(
@@ -215,11 +215,15 @@ final class App: NSObject, NSApplicationDelegate {
       self?.update()
     }
 
-    signal(SIGUSR1, SIG_IGN)
-    let source = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
-    source.setEventHandler { [weak self] in self?.closeAll(why: "signal") }
-    source.resume()
-    signals = source
+    for number in [SIGUSR1, SIGUSR2] {
+      signal(number, SIG_IGN)
+      let source = DispatchSource.makeSignalSource(signal: number, queue: .main)
+      source.setEventHandler { [weak self] in
+        if number == SIGUSR1 { self?.closeAll(why: "signal") } else { self?.moveCard() }
+      }
+      source.resume()
+      signals.append(source)
+    }
 
     update()
     window.orderFront(nil)
@@ -248,6 +252,11 @@ final class App: NSObject, NSApplicationDelegate {
     DispatchQueue.main.asyncAfter(deadline: .now() + 0.06) { [weak self] in
       if !frontmost() { self?.closeAll(why: "resign-active") }
     }
+  }
+
+  func moveCard() {
+    card.setFrameOrigin(NSPoint(x: card.frame.minX, y: card.frame.minY + 30))
+    note("move card why=signal")
   }
 
   func openCard() {

@@ -10,7 +10,7 @@ use super::super::wire::own_windows;
 use super::super::{Args, reply};
 use super::drag_route::modifier_bits;
 use super::keyboard::app_busy;
-use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, popup_closed};
+use super::popups::{Aimed, aimed_at, aimed_popup, popup_closed};
 use super::{
     Acted, RunStop, check_pointer_bounds, finished, foreign_point_error, going_out,
     guard_prompt_point, note_sent, outside_menu_bar, show_pointer, stopped_input,
@@ -23,10 +23,13 @@ use crate::core::Core;
 use crate::mac::input::{Admit, AgentClickRoute, Button};
 use crate::mac::{ax, cg};
 use crate::numbers::Sent;
+use agent_screen_model::open_menu::Framed;
 use agent_screen_model::real_click;
 use agent_screen_model::shared_app::{ClickEnd, Front, bound_click_reaches};
 use gpui::{AsyncApp, Entity};
 use serde_json::json;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub(in crate::control::agent) async fn click_action(
     core: &Entity<Core>,
@@ -150,7 +153,7 @@ pub(in crate::control::agent) async fn click_action(
         None => hit_window.map(|(t, _)| t),
     };
     if let Some(target) = front_target
-        && let Some(answer) = call.beside_user_window(target, cx).await?
+        && let Some(answer) = call.beside_user_window(target, aim, cx).await?
     {
         return Ok(answer);
     }
@@ -158,6 +161,16 @@ pub(in crate::control::agent) async fn click_action(
 }
 
 const UNQUEUED_CLICK_WINDOW_MOVED: &str = "the element's window is no longer at its center, as when it moved or another window covers it, so the queued click was not sent. Take a screenshot and get_window_state before you act again";
+
+/// Holds back an accessibility press at `at` once `popup` is no longer
+/// there, and says so in `gone`.
+fn admit_aim(popup: Framed, at: (f64, f64), gone: Arc<AtomicBool>) -> Admit {
+    Box::new(move || {
+        let there = crate::mac::input::aimed_press_reaches(Some(popup), at);
+        gone.store(!there, Ordering::Relaxed);
+        there
+    })
+}
 
 struct ClickCall<'a> {
     core: &'a Entity<Core>,
@@ -257,9 +270,17 @@ impl ClickCall<'_> {
     async fn beside_user_window(
         &self,
         target: crate::model::WindowTarget,
+        aim: Option<Aimed>,
         cx: &mut AsyncApp,
     ) -> Result<Option<Reply>, ControlError> {
         let (core, id, point, count) = (self.core, self.id, self.point, self.count);
+        // Finding who has focus and giving it can wait on another app, and so
+        // can accessibility as it looks up the element at the point.
+        let p = self.p;
+        let gone = Arc::new(AtomicBool::new(false));
+        let admit = self
+            .admit()
+            .or_else(|| Some(admit_aim(aim?.popup, point, gone.clone())));
         let plain = self.modifiers == crate::keychord::Modifiers::default();
         let left = self.button == Button::Left;
         let forwarder = self.forwarder()?;
@@ -277,6 +298,7 @@ impl ClickCall<'_> {
                 let _ = show_pointer(core, id, point, true, cx);
                 forwarder.focus(target).await;
                 self.still_acting(cx)?;
+                aimed_at(id, p, aim, point, cx).await?;
                 let beside = Beside::users_window(target, focused);
                 let clicked = shared_app::click(
                     core,
@@ -288,11 +310,14 @@ impl ClickCall<'_> {
                     count,
                     !plain,
                     forwarder,
-                    self.admit(),
+                    admit,
                     cx,
                 )
                 .await;
                 self.admitted()?;
+                if gone.load(Ordering::Relaxed) {
+                    return Err(popup_closed(id, p));
+                }
                 self.landed_in(target, &clicked, cx);
                 Ok(Some(clicked.and_then(reply)))
             }
@@ -301,6 +326,7 @@ impl ClickCall<'_> {
             _ if shared => {
                 self.still_acting(cx)?;
                 let _ = show_pointer(core, id, point, true, cx);
+                aimed_at(id, p, aim, point, cx).await?;
                 let clicked = shared_app::click_unverified(
                     core,
                     id,
@@ -311,11 +337,14 @@ impl ClickCall<'_> {
                     count,
                     !plain,
                     forwarder,
-                    self.admit(),
+                    admit,
                     cx,
                 )
                 .await;
                 self.admitted()?;
+                if gone.load(Ordering::Relaxed) {
+                    return Err(popup_closed(id, p));
+                }
                 self.landed_in(target, &clicked, cx);
                 Ok(Some(clicked.and_then(reply)))
             }
@@ -355,7 +384,7 @@ impl ClickCall<'_> {
                 self.modifiers,
                 own,
                 check_front,
-                aim.map(|aim| aim.window),
+                aim.map(|aim| aim.popup),
                 self.admit(),
             )
             .await;
@@ -384,7 +413,6 @@ impl ClickCall<'_> {
         // under it. After a first press landed on it, a double click's second
         // has nowhere to go, as on a Close button.
         if clicked.closed && hit.is_none() && !stopped {
-            forget_shown(id);
             return Err(popup_closed(id, p));
         }
         if !stopped {
@@ -400,7 +428,7 @@ impl ClickCall<'_> {
                 // Cut after its first press: final, never queued again.
                 ClickEnd::Partial => {
                     if let Some(window) = hit {
-                        shared_app::note_click(id, window, point);
+                        shared_app::note_click(id, window, point, None);
                     }
                     return Err(shared_app::partial_click(count));
                 }
@@ -413,7 +441,7 @@ impl ClickCall<'_> {
             }
         }
         if let Some(window) = hit {
-            shared_app::note_click(id, window, point);
+            shared_app::note_click(id, window, point, None);
         }
         if stopped {
             return Err(stopped_input(id, "the click", hit.is_some()));

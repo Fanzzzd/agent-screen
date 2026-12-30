@@ -296,19 +296,17 @@ pub(super) fn one_reason(item: &Item) -> String {
     }
 }
 
+fn agent_name(core: &Core, id: Option<DisplayId>) -> String {
+    id.and_then(|id| core.displays.get(id))
+        .map_or_else(|| "Agent".to_string(), |d| d.agent_name().to_string())
+}
+
 /// The queue as the card shows it. `display` is the card's display, whose
 /// agent speaks when no request names one; None takes the one the card
 /// would show.
 pub(crate) fn queue_view(core: &Core, display: Option<DisplayId>) -> QueueView {
     let input = &core.input_queue;
-    let agent_of = |id: DisplayId| {
-        core.displays
-            .get(id)
-            .map_or_else(|| "Agent".to_string(), |d| d.agent_name().to_string())
-    };
-    let fallback = display
-        .or_else(|| input.card_display(&core.displays))
-        .map_or_else(|| "Agent".to_string(), agent_of);
+    let fallback = agent_name(core, display.or_else(|| input.card_display(&core.displays)));
     let asking_beside_mode = input.queue.mode_grant().is_some() && input.approval_count() > 0;
     if input.queue.grant().is_none() || asking_beside_mode {
         RUN_PREVIEW.with(|p| p.set(false));
@@ -332,7 +330,7 @@ pub(crate) fn queue_view(core: &Core, display: Option<DisplayId>) -> QueueView {
             });
         }
         if !asking_beside_mode {
-            items.extend(previewed(input, agent_of));
+            items.extend(previewed(input, |id| agent_name(core, Some(id))));
         }
         let (agent, agents) = one_agent(&items, fallback);
         return QueueView {
@@ -349,22 +347,17 @@ pub(crate) fn queue_view(core: &Core, display: Option<DisplayId>) -> QueueView {
 /// while the card asks about a Protected App request beside a mode grant.
 pub(crate) fn running_view(core: &Core, display: Option<DisplayId>) -> QueueView {
     let input = &core.input_queue;
-    let agent_of = |id: DisplayId| {
-        core.displays
-            .get(id)
-            .map_or_else(|| "Agent".to_string(), |d| d.agent_name().to_string())
-    };
-    let fallback = display
+    let shown = display
         .or_else(|| input.grant_display(&core.displays))
-        .or_else(|| input.card_display(&core.displays))
-        .map_or_else(|| "Agent".to_string(), agent_of);
+        .or_else(|| input.card_display(&core.displays));
+    let fallback = agent_name(core, shown);
     let active = input.queue.active().map(|r| r.id);
     let mut items: Vec<Item> = input
         .ran()
         .iter()
         .map(|(id, shown, plan)| Item {
             display: *shown,
-            agent: agent_of(*shown),
+            agent: agent_name(core, Some(*shown)),
             text: plan_text(plan),
             plan: Some(plan.clone()),
             step: if Some(*id) == active {
@@ -388,7 +381,7 @@ pub(crate) fn running_view(core: &Core, display: Option<DisplayId>) -> QueueView
             .filter_map(|r| {
                 Some(Item {
                     display: r.owner.display,
-                    agent: agent_of(r.owner.display),
+                    agent: agent_name(core, Some(r.owner.display)),
                     text: request_text(input, r),
                     plan: Some(input.plan(r.id)?.clone()),
                     step: Step::Pending,
@@ -398,7 +391,7 @@ pub(crate) fn running_view(core: &Core, display: Option<DisplayId>) -> QueueView
     );
     // A request runs or waits to run; otherwise the grant idles toward
     // its end.
-    items.extend(previewed(input, agent_of));
+    items.extend(previewed(input, |id| agent_name(core, Some(id))));
     let mut running = active.is_some() || input.idle_seconds().is_none();
     if RUN_PREVIEW.with(Cell::get) && active.is_none() && !items.is_empty() {
         let now = 1.min(items.len() - 1);

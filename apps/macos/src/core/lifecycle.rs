@@ -259,7 +259,7 @@ impl Core {
             .or_else(|| shown.and_then(|id| displays.get(id)?.session().map(String::from)))
             .or_else(|| sessions.get(&connection).cloned());
         if let Some(ref k) = key {
-            displays.sessions.note_call_start(k, now_ms);
+            displays.note_call_start(k, shown, now_ms);
         }
         (key, rebound)
     }
@@ -295,6 +295,7 @@ impl Core {
         }
         let id = displays.for_session(key)?.id;
         Self::rebind_session_in(displays, input_queue, closed, key, connection, now_ms);
+        displays.note_call_on(id);
         Some(id)
     }
 
@@ -402,8 +403,8 @@ impl Core {
                 cx.spawn(async move |_, cx| super::hooks::kick_turn(&core, cx))
                     .detach();
             }
-            self.return_handovers(id, &moving, cx);
-            super::hooks::reconcile_ended_handovers(self, cx);
+            self.return_handovers(id, &moving, Vec::new(), cx);
+            self.return_deferred_end_handovers(cx);
         }
         cx.notify();
         schedule_sweep(cx);

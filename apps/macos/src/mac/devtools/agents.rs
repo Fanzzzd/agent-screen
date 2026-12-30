@@ -66,6 +66,7 @@ fn quitting<T>(force: bool, quit: impl FnOnce() -> T) -> Option<T> {
 pub(crate) fn mark_agents(pid: i32, profile_argument: &str) {
     static WATCH: std::sync::Once = std::sync::Once::new();
     agents().insert(pid, (Instant::now(), profile_argument.to_string()));
+    channel::note_agents(pid, profile_argument);
     std::thread::spawn(move || {
         if let Some(c) = channel(pid, Duration::from_secs(15)) {
             c.discover();
@@ -88,10 +89,6 @@ pub(crate) fn mark_agents(pid: i32, profile_argument: &str) {
 /// Whether `pid` is an agents' browser instance Agent Screen started.
 pub(crate) fn is_agents(pid: i32) -> bool {
     agents().contains_key(&pid)
-}
-
-pub(super) fn profile_of(pid: i32) -> Option<String> {
-    agents().get(&pid).map(|(_, argument)| argument.clone())
 }
 
 /// Whether any agents' browser instance Agent Screen started may run.
@@ -125,7 +122,7 @@ pub(crate) fn close_agents_window(target: WindowTarget) -> bool {
 
 /// Quit the agents' browser instance `pid`: hidden first, through its pipe,
 /// then, if it still runs after 1 s, with SIGTERM, and after 2 s more with
-/// SIGKILL. It is Agent Screen's own child, on the agents' profile, checked
+/// SIGKILL. It is on the agents' profile, checked
 /// by its command line before any signal.
 /// Skipped while a launch holds the agents' instances, which may be
 /// opening a window in this one.

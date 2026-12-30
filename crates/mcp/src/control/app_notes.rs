@@ -5,7 +5,7 @@ use super::Object;
 use crate::protocol::{
     AppNotesDeleteRequest, AppNotesGetRequest, AppNotesSetRequest, ControlMethod, parse,
 };
-use agent_screen_model::app_notes::{self, AppNote, MAX_APPS, NOTE_MAX_BYTES};
+use agent_screen_model::app_notes::{self, AppNote, MAX_APPS, NOTE_MAX_BYTES, NoteError};
 use agent_screen_store::Store;
 use serde_json::{Value, json};
 
@@ -52,7 +52,9 @@ pub fn answer_app_notes(
         ControlMethod::AppNotesDelete => {
             let request: AppNotesDeleteRequest = parse(params)?;
             let id = bundle_id(&request.bundle_id)?;
-            let (removed, now) = store.remove_app_note(&id, request.reset_defaults);
+            let (removed, now) = store
+                .remove_app_note(&id, request.reset_defaults)
+                .map_err(|e| NoteError::from(e).to_string())?;
             let mut reply = json!({ "bundleId": id, "removed": removed });
             if let Some(note) = now {
                 reply["now"] = note.to_json();

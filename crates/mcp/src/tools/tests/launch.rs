@@ -2,7 +2,7 @@
 //! outcomes, structured metadata propagation, and legacy wire compatibility.
 
 use super::super::windows::launch_output;
-use super::{args, methods, scripted};
+use super::{args, call, methods, scripted};
 use crate::session::Session;
 use crate::tools::{Output, run};
 use serde_json::json;
@@ -214,4 +214,120 @@ async fn launch_app_tool_round_trip_preserves_wire_fields_and_typed_outcome() {
     assert_eq!(out["reason"], "user_intervened");
     assert_eq!(out["wasRunning"], false);
     assert!(out["window"].is_null());
+}
+
+#[tokio::test]
+async fn launch_app_without_a_display_makes_one_and_shows_the_window() {
+    let (control, called) = scripted(vec![
+        (
+            "createDisplay",
+            Ok(
+                json!({ "displayId": 7, "width": 1280, "height": 800, "scale": 1, "reused": false }),
+            ),
+        ),
+        (
+            "launchApp",
+            Ok(json!({ "window": { "windowId": 5 }, "wasRunning": false, "outcome": "launched" })),
+        ),
+        (
+            "screenshot",
+            Ok(json!({
+                "data": "AAAA", "mimeType": "image/jpeg", "popupNote": "A pop-up is open.",
+                "strayed": [{ "app": "Notes", "windowId": 6 }],
+            })),
+        ),
+    ]);
+    let session = Session {
+        key: "k".into(),
+        client: "test".into(),
+        folder: "proj".into(),
+    };
+    let result = run(
+        "launch_app",
+        &args(json!({ "app": "Notes" })),
+        &session,
+        &control,
+        CancellationToken::new(),
+    )
+    .await
+    .unwrap();
+    let Output::ObjectWithImage(out, image) = result else {
+        panic!("a launch that shows a window returns its picture");
+    };
+    assert_eq!(
+        methods(&called),
+        ["createDisplay", "launchApp", "screenshot"]
+    );
+    assert_eq!(out["display"]["display_id"], 7);
+    assert_eq!(out["window"]["windowId"], 5);
+    assert_eq!(image["data"], "AAAA");
+    let note = out["note"].as_str().unwrap();
+    assert!(
+        note.contains("A new Notes window, 6, opened on the user's screen")
+            && note.ends_with("A pop-up is open."),
+        "{note}"
+    );
+}
+
+#[tokio::test]
+async fn a_failed_launch_names_the_display_it_opened() {
+    let (control, called) = scripted(vec![
+        (
+            "createDisplay",
+            Ok(
+                json!({ "displayId": 7, "width": 1280, "height": 800, "scale": 1, "reused": false }),
+            ),
+        ),
+        ("launchApp", Err("not_found|no app named Nots")),
+    ]);
+    let Err(error) = call("launch_app", &args(json!({ "app": "Nots" })), &control).await else {
+        panic!("the app does not exist");
+    };
+    assert_eq!(methods(&called), ["createDisplay", "launchApp"]);
+    assert_eq!(error.code, "not_found");
+    assert!(
+        error.message.contains("no app named Nots") && error.message.contains("Display 7 is open"),
+        "{}",
+        error.message
+    );
+}
+
+#[tokio::test]
+async fn a_launch_says_when_the_user_takes_the_display_before_its_picture() {
+    let (control, _) = scripted(vec![
+        (
+            "launchApp",
+            Ok(json!({ "window": { "windowId": 5 }, "wasRunning": false, "outcome": "launched" })),
+        ),
+        ("screenshot", Err("takeover|the user has the display")),
+    ]);
+    let launch = args(json!({ "display_id": 7, "app": "Notes" }));
+    let Output::Object(out) = call("launch_app", &launch, &control).await.unwrap() else {
+        panic!("there is no picture");
+    };
+    assert_eq!(out["window"]["windowId"], 5);
+    assert_eq!(
+        out["note"],
+        "The app opened, but its screenshot failed: the user has the display"
+    );
+}
+
+#[tokio::test]
+async fn a_launch_on_a_display_the_user_closed_does_not_say_to_try_it_again() {
+    let (control, _) = scripted(vec![
+        (
+            "createDisplay",
+            Ok(
+                json!({ "displayId": 7, "width": 1280, "height": 800, "scale": 1, "reused": false }),
+            ),
+        ),
+        ("launchApp", Err("ended|the user closed display 7")),
+    ]);
+    let trees = control.tree_epoch();
+    let Err(error) = call("launch_app", &args(json!({ "app": "Notes" })), &control).await else {
+        panic!("the display ended");
+    };
+    assert_eq!(error.code, "ended");
+    assert!(control.tree_epoch() > trees, "its trees are dropped");
+    assert!(!error.message.contains("try again"), "{}", error.message);
 }
