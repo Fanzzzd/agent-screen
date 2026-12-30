@@ -44,7 +44,8 @@ pub(super) fn open(
     let sink_cancel = ctx.sink.clone();
     let session = scrcpy::Session::start(
         &info.serial,
-        move || sink_cancel.is_halted(),
+        ctx.sink.id(),
+        std::sync::Arc::new(move || sink_cancel.is_halted()),
         move |pb| {
             sink_cb.publish(pb);
         },

@@ -139,10 +139,13 @@ impl LatestPhoneFrame {
     }
 }
 
+static NEXT_SINK_ID: AtomicU64 = AtomicU64::new(1);
+
 /// Per-transport frame publishing handle enforcing epoch + halt barriers and
 /// coalesced GPUI wake notifications.
 #[derive(Clone)]
 pub(crate) struct FrameSink {
+    id: u64,
     latest: Arc<LatestPhoneFrame>,
     expected_epoch: u64,
     halted: Arc<AtomicBool>,
@@ -159,6 +162,7 @@ impl FrameSink {
         phone_id: PhoneId,
     ) -> Self {
         Self {
+            id: NEXT_SINK_ID.fetch_add(1, Ordering::Relaxed),
             latest,
             expected_epoch,
             halted: Arc::new(AtomicBool::new(false)),
@@ -166,6 +170,10 @@ impl FrameSink {
             wake_tx,
             phone_id,
         }
+    }
+
+    pub(crate) fn id(&self) -> u64 {
+        self.id
     }
 
     pub(crate) fn published_count(&self) -> u64 {

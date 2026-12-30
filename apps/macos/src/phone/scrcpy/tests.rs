@@ -96,21 +96,17 @@ fn start(serial: &str, size: (u32, u32), frames: &Arc<Frames>) -> Session {
     let started = Instant::now();
     let session = {
         let frames = frames.clone();
-        Session::start(
-            serial,
-            || false,
-            move |pb| {
-                // SAFETY: `pb` is a live pixel buffer for the whole callback.
-                let surface = unsafe { CVPixelBufferGetIOSurface(&raw const *pb) };
-                let ok = CVPixelBufferGetPixelFormatType(&pb)
-                    == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                    && !surface.is_null();
-                if !ok {
-                    frames.bad.fetch_add(1, Ordering::Relaxed);
-                }
-                frames.arrivals.lock().push(Instant::now());
-            },
-        )
+        Session::start(serial, 0, Arc::new(|| false), move |pb| {
+            // SAFETY: `pb` is a live pixel buffer for the whole callback.
+            let surface = unsafe { CVPixelBufferGetIOSurface(&raw const *pb) };
+            let ok = CVPixelBufferGetPixelFormatType(&pb)
+                == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                && !surface.is_null();
+            if !ok {
+                frames.bad.fetch_add(1, Ordering::Relaxed);
+            }
+            frames.arrivals.lock().push(Instant::now());
+        })
         .expect("scrcpy session")
     };
     let connect = started.elapsed();

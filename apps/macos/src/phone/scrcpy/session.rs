@@ -1,6 +1,6 @@
 //! Starting a scrcpy server on the phone, tunnelling its sockets, and tearing it down.
 
-use super::control::{Control, registry, session_ended, spawn_control_drain, unregister};
+use super::control::{Control, register, session_ended, spawn_control_drain, unregister};
 use super::video::read_video;
 use super::{BIT_RATE, CONNECT_DEADLINE, CONTROL_WRITE_TIMEOUT, DEVICE_JAR, MAX_SIZE, server_path};
 use crate::phone::android;
@@ -41,7 +41,8 @@ impl Session {
     /// second while `app_process` boots): call off the main thread.
     pub(crate) fn start(
         serial: &str,
-        cancelled: impl Fn() -> bool,
+        owner_id: u64,
+        cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
         on_frame: impl Fn(CFRetained<CVPixelBuffer>) + Send + 'static,
     ) -> Result<Self, String> {
         let check_cancelled = || {
@@ -77,7 +78,7 @@ impl Session {
         half.child = Some(spawn_server(serial, scid)?);
 
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let mut video = connect_video(addr, &mut half, &cancelled)?;
+        let mut video = connect_video(addr, &mut half, cancelled.as_ref())?;
         check_cancelled()?;
         let control_socket = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
             .map_err(|e| format!("scrcpy control socket: {e}"))?;
@@ -137,6 +138,8 @@ impl Session {
             serial.to_string(),
             control_socket,
             (width, height),
+            owner_id,
+            cancelled.clone(),
         ));
         // The control socket carries device messages (clipboard, ACK_CLIPBOARD);
         // parse them so clipboard pastes synchronize per chunk and EOF ends the session.
@@ -178,10 +181,9 @@ impl Session {
             child,
             reader: Some(reader),
         };
-        check_cancelled()?;
-        registry()
-            .lock()
-            .insert(serial.to_string(), Arc::downgrade(&session.control));
+        if !register(&session.control) {
+            return Err("scrcpy startup cancelled".to_string());
+        }
         tracing::info!("scrcpy stream of {serial} started at {width}x{height}");
         Ok(session)
     }
@@ -423,7 +425,7 @@ fn spawn_server(serial: &str, scid: u32) -> Result<Child, String> {
 fn connect_video(
     addr: SocketAddr,
     half: &mut Starting,
-    cancelled: &impl Fn() -> bool,
+    cancelled: &(dyn Fn() -> bool + Send + Sync),
 ) -> Result<TcpStream, String> {
     connect_video_with(addr, Instant::now() + CONNECT_DEADLINE, || {
         if cancelled() {
