@@ -172,6 +172,27 @@ async fn a_row_drops_between_two_others() {
 }
 
 #[tokio::test]
+async fn a_hover_goes_to_the_elements_center() {
+    let mut script = opening();
+    script.extend([
+        ("elementAction", Ok(json!({ "at": [300, 360, 100, 40] }))),
+        ("move", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        ("listWindows", Ok(windows(&[5]))),
+        ("windowState", Ok(state(5, FORM))),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let (control, calls) = scripted(script);
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let steps = args(json!({ "steps": [{ "do": "hover", "element": 3 }] }));
+    call("operate", &steps, &control).await.unwrap();
+    let calls = calls.lock();
+    let (_, moved) = calls.iter().find(|(method, _)| method == "move").unwrap();
+    assert_eq!([&moved["x"], &moved["y"]], [300.0, 360.0]);
+}
+
+#[tokio::test]
 async fn an_ended_display_asks_for_the_app_again() {
     let mut script = opening();
     script.push(("listWindows", Err("ended|display 3 has ended")));

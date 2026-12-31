@@ -193,6 +193,35 @@ impl Worker {
         self.hover = Some(hover);
     }
 
+    /// Take a resting pointer along to `to` in `window`, where the agent acted
+    /// without a click: a real pointer is on what it pressed, not on what it
+    /// left. The rest ends when that is another window, or one covers it.
+    pub(super) fn take_rest_to(
+        &mut self,
+        to: (f64, f64),
+        window: WindowTarget,
+        allowed: impl Fn() -> bool,
+    ) {
+        if self.posted.is_some() {
+            return;
+        }
+        let Some(mut hover) = self.hover.take() else {
+            return;
+        };
+        // The press may just have opened a sheet or menu over it.
+        let over = self.hit(to, true).map(|h| h.target);
+        if hover.window != window || over != Some(window) || !self.post_move(&hover, to, &allowed) {
+            self.leave(&hover);
+            return;
+        }
+        self.no_tooltip(hover.window, &allowed);
+        let now = Instant::now();
+        hover.at = to;
+        hover.next = now + SETTLED;
+        hover.until = now + HELD;
+        self.hover = Some(hover);
+    }
+
     /// End a rest in any window but `next`.
     pub(super) fn leave_for(&mut self, next: Option<WindowTarget>) {
         if let Some(hover) = self.hover.take_if(|h| Some(h.window) != next) {

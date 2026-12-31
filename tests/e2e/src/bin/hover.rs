@@ -1,6 +1,7 @@
 //! An agent hovers in a native window without the user's pointer. A button
 //! that shows only under the pointer stays while the agent's pointer rests
-//! there and takes a click, and the hover ends when the agent moves away. No
+//! there and takes a click, and the hover ends when the agent moves away or
+//! presses an element elsewhere. No
 //! native tooltip opens: it would show beside the user's pointer. That
 //! pointer and the user's front app stay.
 //!
@@ -11,11 +12,11 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, cursor, find_window_titled, hover_app, json, kill_ours,
-    normal_windows, our_binary, pid_of, probe, run_e2e, sh, sleep_ms, start_test_app,
-    stop_test_app,
+    Control, allow_on_your_screen, check, cursor, element_line, find_window_titled, hover_app,
+    json, kill_ours, normal_windows, our_binary, pid_of, probe, run_e2e, sh, sleep_ms,
+    start_test_app, stop_test_app,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 const KEY: &str = "hover";
@@ -103,6 +104,47 @@ fn test(app: &str) -> Result<()> {
     let (ok, title) = title_with(&control, id, "pressed=1", 1000)?;
     check("a click presses it", ok, title);
 
+    // As operate and act_on_element press it, without a click.
+    control.call("move", at(80.0, 140.0))?;
+    ensure!(
+        title_with(&control, id, "shown=1", 1000)?.0,
+        "setup: no hover"
+    );
+    let on = |more: Value| {
+        let mut asked =
+            json!({ "sessionKey": KEY, "displayId": id, "windowId": shown["windowId"] });
+        if let (Some(asked), Some(more)) = (asked.as_object_mut(), more.as_object()) {
+            asked.extend(more.clone());
+        }
+        asked
+    };
+    let read = control.call("windowState", on(json!({})))?;
+    let tree = read["tree"].as_str().unwrap_or_default();
+    let (line, _) = element_line(tree, "Export")?;
+    let element: u64 = line
+        .trim_start()
+        .trim_start_matches('[')
+        .split(']')
+        .next()
+        .unwrap_or_default()
+        .parse()?;
+    control.call(
+        "elementAction",
+        on(json!({ "element": element, "action": "press" })),
+    )?;
+    let (pressed, _) = title_with(&control, id, "pressed=2", 1000)?;
+    let (hidden, title) = title_with(&control, id, "shown=0", 1500)?;
+    check(
+        "pressed by its number, the button takes the pointer along",
+        pressed && hidden,
+        title,
+    );
+
+    control.call("move", at(80.0, 140.0))?;
+    ensure!(
+        title_with(&control, id, "shown=1", 1000)?.0,
+        "setup: no hover"
+    );
     control.call("move", at(240.0, 140.0))?;
     let (ok, title) = title_with(&control, id, "shown=0", 1000)?;
     check("moving away hides the button", ok, title);

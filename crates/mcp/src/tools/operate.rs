@@ -373,6 +373,9 @@ impl Run<'_> {
             (Do::Set, Some(_)) => Some(E::SetValue),
             (Do::Type, Some(_)) => Some(E::InsertText),
             (Do::Set, None) => return Err(ControlError::invalid("set needs element")),
+            (Do::Hover, None) if step.at.is_none() => {
+                return Err(ControlError::invalid("hover needs element or at"));
+            }
             _ => None,
         };
         if let (Some(action), Some(element)) = (action, step.element) {
@@ -390,6 +393,7 @@ impl Run<'_> {
                 Do::Click => A::LeftClick,
                 Do::DoubleClick => A::DoubleClick,
                 Do::RightClick => A::RightClick,
+                Do::Hover => A::MouseMove,
                 Do::Type | Do::Set => A::Type,
                 Do::Key => A::Key,
                 Do::Scroll => A::Scroll,
