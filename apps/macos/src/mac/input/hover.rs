@@ -193,6 +193,29 @@ impl Worker {
         self.hover = Some(hover);
     }
 
+    /// Take a resting pointer along to `to`, where the agent acts next
+    /// without a click: a real pointer is on what it presses, not on what it
+    /// left.
+    pub(super) fn take_rest_to(&mut self, to: (f64, f64), source: PointerSource<'_>) {
+        if self.posted.is_some() {
+            return;
+        }
+        let Some(mut hover) = self.hover.take() else {
+            return;
+        };
+        let over = self.hit(to, false).map(|h| h.target);
+        if over != Some(hover.window) || !self.post_move(&hover, to, || source.allowed()) {
+            self.leave(&hover);
+            return;
+        }
+        self.no_tooltip(hover.window, || source.allowed());
+        let now = Instant::now();
+        hover.at = to;
+        hover.next = now + SETTLED;
+        hover.until = now + HELD;
+        self.hover = Some(hover);
+    }
+
     /// End a rest in any window but `next`.
     pub(super) fn leave_for(&mut self, next: Option<WindowTarget>) {
         if let Some(hover) = self.hover.take_if(|h| Some(h.window) != next) {

@@ -358,6 +358,13 @@ impl Forwarder {
         .unwrap_or(Ok(Moved::Nowhere))
     }
 
+    /// The agent acts on the element at `to` through accessibility.
+    pub(crate) async fn take_hover_to(&self, to: (f64, f64)) {
+        let stopped = self.stopped.clone();
+        self.run(move |w| w.take_rest_to(to, PointerSource(&stopped)))
+            .await;
+    }
+
     /// The agent's pointer went to a page that takes it another way.
     pub(crate) async fn end_hover(&self) {
         self.run(|w| w.leave_for(None)).await;

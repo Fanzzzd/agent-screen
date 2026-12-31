@@ -258,6 +258,7 @@ impl Act<'_> {
         }
         if let Some(c) = self.center {
             show_pointer(self.core, self.id, c, true, cx);
+            self.forwarder.take_hover_to(c).await;
         }
         let gate = self.gate.clone();
         let pid = self.window.pid;
