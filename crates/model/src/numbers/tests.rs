@@ -641,3 +641,35 @@ fn a_tree_label_is_trimmed_and_an_empty_one_is_none() {
         assert_eq!(label(empty), None, "{empty:?}");
     }
 }
+
+#[test]
+fn finding_one_element_by_name_vouches_for_no_other() {
+    let button = |label| face("AXButton", label);
+    let mut numbers = Numbers::default();
+    numbers.renumber(vec!["row", "send"]);
+    let at = numbers.epoch();
+    let shown = [(0, button("Bob"), None), (1, button("Send"), None)];
+    numbers.saw(&shown, Some("Chat"), at);
+
+    // The app shows Ann in Bob's element by now, and a new button.
+    let at = numbers.epoch();
+    let new = numbers.found("undo", (button("Undo"), None), Some("Chat"), at);
+    assert_eq!(new, 2);
+    assert_eq!(numbers.check(2, &button("Undo"), Some("Chat")), Ok(()));
+    let ann = button("Ann");
+    assert_eq!(numbers.check(0, &ann, Some("Chat")), Err(Stale::Face));
+
+    // Ann by name is Ann, while the number the agent has for Bob isn't.
+    let named = numbers.found("row", (ann.clone(), None), Some("Chat"), at);
+    assert_eq!(named, 3);
+    assert_eq!(numbers.get(named), Some(&"row"));
+    assert_eq!(numbers.check(named, &ann, Some("Chat")), Ok(()));
+    assert_eq!(numbers.check(0, &ann, Some("Chat")), Err(Stale::Face));
+
+    // What still is as the agent saw it keeps its number.
+    let send = numbers.found("send", (button("Send"), None), Some("Chat"), at);
+    assert_eq!(send, 1);
+    // The next whole read goes back to one number each.
+    assert_eq!(numbers.renumber(vec!["row", "send", "undo"]), [0, 1, 2]);
+    assert_eq!(numbers.get(named), None);
+}

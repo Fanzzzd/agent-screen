@@ -9,6 +9,7 @@ use super::window::{frame, frame_from, window_element};
 use super::{Element, belongs, window_or_sheet};
 use crate::model::{Rect, WindowTarget};
 use crate::numbers::Face;
+use agent_screen_model::tree::name::Entry;
 use agent_screen_model::tree::{Completeness, TruncationReasons};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFBoolean, CFNumber, CFRetained, CFString, CFType};
@@ -149,6 +150,8 @@ pub(crate) struct Snapshot {
     pub elements: Vec<Element>,
     /// Each element's face and global frame.
     pub faces: Vec<(Face, Option<Rect>)>,
+    /// Each element's depth in the tree, and its text where it has no label.
+    pub texts: Vec<(usize, Option<String>)>,
     /// The window's title as the walk began.
     pub title: Option<String>,
     pub completeness: Completeness,
@@ -166,6 +169,19 @@ impl Snapshot {
             .iter()
             .zip(&self.faces)
             .map(|(n, (face, frame))| (*n, face.clone(), *frame))
+            .collect()
+    }
+
+    /// The elements as a name is looked up among them.
+    pub(crate) fn entries(&self) -> Vec<Entry<'_>> {
+        self.faces
+            .iter()
+            .zip(&self.texts)
+            .map(|((face, _), (depth, text))| Entry {
+                role: &face.role,
+                words: face.label.as_deref().or(text.as_deref()),
+                depth: *depth,
+            })
             .collect()
     }
 }
@@ -202,6 +218,7 @@ pub(crate) fn snapshot(
         lines: Vec::new(),
         elements: Vec::new(),
         faces: Vec::new(),
+        texts: Vec::new(),
         partial_read: false,
     };
     let scoped = root.is_some();
@@ -271,6 +288,7 @@ pub(crate) fn snapshot(
         ));
         walker.elements.push(item);
         walker.faces.push((face, None));
+        walker.texts.push((0, None));
     }
     let mut truncation = read.truncation;
     if walker.partial_read {
@@ -280,6 +298,7 @@ pub(crate) fn snapshot(
         tree: walker.lines.join("\n"),
         elements: walker.elements,
         faces: walker.faces,
+        texts: walker.texts,
         title,
         completeness: Completeness::from_reasons(truncation),
         depth_limited: read.depth_limited,
@@ -331,6 +350,7 @@ struct TreeWalker {
     lines: Vec<String>,
     elements: Vec<Element>,
     faces: Vec<(Face, Option<Rect>)>,
+    texts: Vec<(usize, Option<String>)>,
     partial_read: bool,
 }
 
@@ -440,6 +460,11 @@ impl TreeWalker {
             self.elements
                 // SAFETY: `element` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
                 .push(unsafe { CFRetained::retain(NonNull::from(element)) });
+            let text = values[4]
+                .downcast_ref::<CFString>()
+                .filter(|_| label.is_none())
+                .map(ToString::to_string);
+            self.texts.push((depth, text));
             self.faces.push((face, frame));
         }
         Some(agent_screen_model::tree::Branch { named, children })
@@ -509,6 +534,7 @@ mod tests {
             lines: Vec::new(),
             elements: Vec::new(),
             faces: Vec::new(),
+            texts: Vec::new(),
             partial_read: false,
         };
         let mut values: Vec<_> = face.into_iter().cloned().collect();
@@ -519,6 +545,7 @@ mod tests {
             tree: walker.lines.join("\n"),
             elements: walker.elements,
             faces: walker.faces,
+            texts: walker.texts,
             title: Some("Untitled".into()),
             completeness: Completeness::from_reasons(if walker.partial_read {
                 TruncationReasons::PARTIAL_READ

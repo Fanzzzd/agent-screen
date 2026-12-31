@@ -10,7 +10,7 @@
 //! agent saw there ([`Numbers::saw`]), and [`Numbers::check`] refuses it
 //! once the element, its window or the input since says the view may differ.
 
-mod title;
+pub(crate) mod title;
 
 use crate::model::Rect;
 #[cfg(not(test))]
@@ -462,6 +462,34 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
                 },
             );
         }
+    }
+
+    /// The number for an element the agent asked for by name, from a walk as
+    /// in [`Self::saw`]. The agent saw nothing else of that walk, so every
+    /// other number keeps naming what it did, and so does the element's own
+    /// one: where that may name another view by now, the element gets a
+    /// second number.
+    pub fn found(
+        &mut self,
+        element: E,
+        (face, frame): (Face, Option<Rect>),
+        title: Option<&str>,
+        at: Epoch,
+    ) -> usize {
+        let known = self.known.get(&element).copied();
+        if let Some(n) = known
+            && self.check(n, &face, title).is_ok()
+        {
+            return n;
+        }
+        let n = self.fresh();
+        if known.is_some() {
+            self.elements.insert(n, element);
+        } else {
+            self.add(n, element);
+        }
+        self.saw(&[(n, face, frame)], title, at);
+        n
     }
 
     /// What the agent saw under number `n`, for an action to keep.

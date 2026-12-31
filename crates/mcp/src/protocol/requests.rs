@@ -353,6 +353,27 @@ pub struct WindowStateRequest {
     pub image: Option<bool>,
 }
 
+/// Request for `windowState` that asks for one element's number instead of
+/// the tree. A host that can't look names up refuses it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindElementRequest {
+    pub display_id: i64,
+    pub window_id: i64,
+    /// The element's whole name.
+    pub find: String,
+    /// The number of the row it is in, where it is in one.
+    pub row: bool,
+}
+
+impl FindElementRequest {
+    pub const UNSUPPORTED: &str = "names don't work on this display. Use element";
+
+    pub fn is(args: &serde_json::Map<String, serde_json::Value>) -> bool {
+        args.contains_key("find")
+    }
+}
+
 /// Request for `elementAction`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

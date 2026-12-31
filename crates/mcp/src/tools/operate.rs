@@ -12,10 +12,9 @@ use super::schema::parameters::{Coordinate, DisplayIdParam, WindowIdParam, tree_
 use super::{Output, computer, displays, text, windows};
 use crate::control::{Control, ControlError, Object, Operating};
 use crate::protocol::{
-    ControlMethod, DisplayOnlyRequest, ElementActionRequest, WindowStateRequest,
+    ControlMethod, DisplayOnlyRequest, ElementActionRequest, FindElementRequest,
 };
 use crate::session::Session;
-use agent_screen_model::tree;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -442,45 +441,18 @@ impl Run<'_> {
     /// The one element `name` names in the window as it is now, or the row
     /// it is in for a drag.
     async fn named(&self, window: i64, name: &str, drag: bool) -> Result<i64, ControlError> {
-        let request = WindowStateRequest {
+        let request = FindElementRequest {
             display_id: self.display,
             window_id: window,
-            root: None,
-            max_depth: None,
-            image: Some(false),
+            find: name.into(),
+            row: drag,
         };
-        let state = self
-            .control
+        self.control
             .call_cancellable(ControlMethod::WindowState, &request, self.cancel)
-            .await?;
-        if state.get("truncated").and_then(Value::as_bool) == Some(true) {
-            return Err(ControlError::invalid(
-                "the window has more elements than its view lists, so a name may not be the only one. Use element",
-            ));
-        }
-        let tree = state
-            .get("tree")
-            .and_then(Value::as_str)
-            .unwrap_or_default();
-        let found = match tree::named(tree, name)[..] {
-            [one] => one,
-            [] => {
-                return Err(ControlError::not_found(format!(
-                    "nothing in the window is named {name:?} now"
-                )));
-            }
-            ref several => {
-                return Err(ControlError::invalid(format!(
-                    "{} elements are named {name:?}. Use element",
-                    several.len()
-                )));
-            }
-        };
-        let found = drag
-            .then(|| tree::row_of(tree, found))
-            .flatten()
-            .unwrap_or(found);
-        i64::try_from(found).map_err(|_| ControlError::invalid("element number out of range"))
+            .await?
+            .get("element")
+            .and_then(Value::as_i64)
+            .ok_or_else(|| ControlError::invalid(FindElementRequest::UNSUPPORTED))
     }
 
     /// Where in an element, as its app says now, or the point given: steps

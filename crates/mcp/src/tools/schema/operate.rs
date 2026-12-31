@@ -41,14 +41,14 @@ pub(crate) struct Step {
     /// The element's bracketed number in the latest view.
     #[serde(default, deserialize_with = "opt_whole_i64")]
     pub(crate) element: Option<i64>,
-    /// Instead of element: its name as the view would show it, exactly. For what an earlier step of this call brings up or renumbers, so you need no view in between. The step fails when several have it.
+    /// Instead of element: its whole name, exactly as the view would show it. For what an earlier step of this call brings up or moves, so you need no view in between. A control goes before text of the same name. The step fails with nothing done when several have it, or when the window is too large to read whole.
     pub(crate) name: Option<String>,
     /// Instead of element, for what has no number.
     pub(crate) at: Option<Coordinate>,
     /// drag: the element to drop on.
     #[serde(default, deserialize_with = "opt_whole_i64")]
     pub(crate) to_element: Option<i64>,
-    /// drag: the name of what to drop on, instead of to_element.
+    /// drag: the name of what to drop on, instead of to_element. In a drag, a name inside a table or list row means that row.
     pub(crate) to_name: Option<String>,
     /// drag: where at to_element. before or after a row reorders a list; default on.
     pub(crate) place: Option<Place>,

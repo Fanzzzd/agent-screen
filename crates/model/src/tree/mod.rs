@@ -3,6 +3,7 @@
 //! app's menu titles last. A tree of a mail app ran to 200 elements, over
 //! 6,000 tokens, and every element action sent it again (#30).
 
+pub mod name;
 mod snapshot;
 #[cfg(test)]
 mod tests;
@@ -191,58 +192,6 @@ pub fn preview(text: &str) -> Option<String> {
 pub(super) fn number(line: &str) -> Option<usize> {
     let rest = line.trim_start().strip_prefix('[')?;
     rest.split_once(']')?.0.parse().ok()
-}
-
-/// The numbers of the elements a tree names `name`: by their label, or by
-/// their value where they have none. A control goes before text of the same
-/// name, which is its caption or its own words.
-pub fn named(tree: &str, name: &str) -> Vec<usize> {
-    let Some(name) = preview(name) else {
-        return Vec::new();
-    };
-    let label = format!("\"{name}\"");
-    let value = format!("value={label}");
-    let (mut texts, mut controls) = (Vec::new(), Vec::new());
-    for line in tree.lines() {
-        let Some((role, said)) = role_and_rest(line) else {
-            continue;
-        };
-        let whole = |rest: &str| rest.is_empty() || rest.starts_with(' ');
-        let has = |what: &str| said.strip_prefix(what).is_some_and(whole);
-        if let Some(number) = number(line).filter(|_| has(&label) || has(&value)) {
-            if role == "statictext" {
-                texts.push(number);
-            } else if !role.starts_with("window") {
-                controls.push(number);
-            }
-        }
-    }
-    if controls.is_empty() { texts } else { controls }
-}
-
-/// The table or list row an element is in, or is, by the tree's indents.
-pub fn row_of(tree: &str, element: usize) -> Option<usize> {
-    let indent = |line: &str| line.len() - line.trim_start().len();
-    let lines: Vec<&str> = tree.lines().collect();
-    let at = lines.iter().position(|l| number(l) == Some(element))?;
-    let mut depth = usize::MAX;
-    for line in lines[..=at].iter().rev() {
-        if indent(line) >= depth {
-            continue;
-        }
-        depth = indent(line);
-        let (role, _) = role_and_rest(line)?;
-        if role == "row" || role.starts_with("row(") {
-            return number(line);
-        }
-    }
-    None
-}
-
-/// A line's role, with its subrole, and what the tree says after it.
-fn role_and_rest(line: &str) -> Option<(&str, &str)> {
-    let (_, line) = line.trim_start().strip_prefix('[')?.split_once("] ")?;
-    Some(line.split_once(' ').unwrap_or((line, "")))
 }
 
 /// What changed from one complete tree of a window to the next, by element

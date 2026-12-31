@@ -84,7 +84,7 @@ fn status(word: &str) -> bool {
 /// Direction marks, zero-width spaces and variation selectors, which apps
 /// wrap names in. The joiners U+200C and U+200D are part of a name's
 /// spelling, as in an emoji made of several.
-pub(super) fn invisible(c: char) -> bool {
+pub(crate) fn invisible(c: char) -> bool {
     matches!(
         c,
         '\u{200B}' | '\u{200E}' | '\u{200F}'

@@ -42,7 +42,7 @@ pub(in crate::control) use takeover::{
 #[cfg(test)]
 use window::LaunchFields;
 pub(in crate::control) use window::{
-    ElementActionBody, LaunchProcessParams, LaunchTargetParams, PlaceConsentParams,
+    ElementActionBody, FindParams, LaunchProcessParams, LaunchTargetParams, PlaceConsentParams,
     PlaceTargetParams, SetDispositionParams, WaitForChangeParams, WindowAccessParams,
     WindowStateParams, cancel_wait_params, copy_element_click_context, disposition_arg,
     element_action_body, element_operation, has_disposition, launch_fields, launch_process_params,

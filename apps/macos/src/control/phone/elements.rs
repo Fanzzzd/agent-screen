@@ -7,6 +7,7 @@ use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::model::{DisplayId, EndReason};
 use crate::phone::{self, PhoneAction};
+use agent_screen_mcp::protocol::FindElementRequest;
 use agent_screen_model::phone::{ElementError, PhoneInfo};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
@@ -50,7 +51,11 @@ pub(super) async fn window_state(
         scope,
         want_image,
         window_id,
+        find,
     } = wire::window_state_params(p)?;
+    if find.is_some() {
+        return Err(ControlError::invalid(FindElementRequest::UNSUPPORTED));
+    }
     screen_window(window_id)?;
     let read = core
         .update(cx, |c, _| c.phones.begin_tree_read(&info.id))
