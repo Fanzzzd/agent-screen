@@ -335,8 +335,10 @@ pub(crate) fn says(element: &Element, target: WindowTarget, name: &str) -> bool 
     let row = string_attribute(element, "AXRole").as_deref() == Some("AXRow");
     let depth = (!row).then_some(0);
     snapshot(target, (0.0, 0.0), 1.0, Some(element.clone()), depth).is_ok_and(|now| {
-        now.entries()
-            .is_some_and(|entries| agent_screen_model::tree::name::says(&entries, name))
+        now.completeness.is_complete()
+            && now
+                .entries()
+                .is_some_and(|entries| agent_screen_model::tree::name::says(&entries, name))
     })
 }
 

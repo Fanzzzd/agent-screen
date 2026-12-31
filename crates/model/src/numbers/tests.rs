@@ -693,3 +693,16 @@ fn a_name_the_face_leaves_out_goes_with_a_number_of_its_own() {
     };
     assert_eq!(stamp.edited(&live).said(), None);
 }
+
+#[test]
+fn a_title_read_for_a_name_nothing_has_still_ends_the_view() {
+    let send = face("AXButton", "Send");
+    let mut numbers = Numbers::default();
+    numbers.renumber(vec!["send"]);
+    let at = numbers.epoch();
+    numbers.saw(&[(0, send.clone(), None)], Some("Alice"), at);
+    numbers.retitle(Some("Alice"));
+    assert_eq!(numbers.check(0, &send, Some("Alice")), Ok(()));
+    numbers.retitle(Some("Bob"));
+    assert_eq!(numbers.check(0, &send, Some("Alice")), Err(Stale::View));
+}

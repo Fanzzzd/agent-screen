@@ -68,7 +68,6 @@ pub(super) async fn numbered_element(
     };
     let (found, says) = off(cx, look).await;
     let live = match found {
-        ax::Belongs::Here(_) if !says => return Err(stale(number, Stale::Face)),
         ax::Belongs::Here(live) => live,
         found => {
             return Err(named
@@ -81,6 +80,7 @@ pub(super) async fn numbered_element(
         c.numbers(id, target.window_id)
             .check(number, &live.face, live.title.as_deref())
     })
+    .and_then(|()| says.then_some(()).ok_or(Stale::Face))
     .map_err(|why| stale(number, why))?;
     Ok(named)
 }

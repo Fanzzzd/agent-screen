@@ -582,8 +582,9 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
         }
     }
 
-    /// A title that changes back still showed another view in between.
-    fn retitle(&mut self, title: Option<&str>) {
+    /// The window has this title now. One that changes back still showed
+    /// another view in between.
+    pub fn retitle(&mut self, title: Option<&str>) {
         if let Some(title) = title.filter(|now| !self.title.names(now)) {
             self.clock.view.fetch_add(1, SeqCst);
             self.title = Title::of(title);

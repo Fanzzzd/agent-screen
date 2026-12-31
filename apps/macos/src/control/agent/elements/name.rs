@@ -22,6 +22,11 @@ pub(super) async fn number(
         ax::snapshot(target, (0.0, 0.0), 1.0, None, None)
     })
     .await?;
+    // Before any refusal: a title that changes back still showed another view.
+    core.update(cx, |c, _| {
+        c.numbers(id, target.window_id)
+            .retitle(snapshot.title.as_deref());
+    });
     let entries = snapshot
         .entries()
         .filter(|_| snapshot.completeness.is_complete())
