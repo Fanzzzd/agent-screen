@@ -11,7 +11,7 @@
 use super::focus::WakeOutcome;
 use super::mouse::PointerSource;
 use super::routing::Hit;
-use super::stamping::{deliver_guarded, key_event, post_now, stamp_time};
+use super::stamping::{deliver_guarded, key_event, post_now_if, stamp_time};
 use super::worker::Worker;
 use super::{Button, SSEventSetIntegerField, SSPostEventToPid};
 use crate::mac::app::process_start;
@@ -36,8 +36,9 @@ const REGION_FIELD: u32 = 61;
 /// The most reports one hover sends, about 0.2 s of posting: the blocks of
 /// ten processes.
 const MOST: u64 = 10_000;
-/// The most readings kept, one per launch and hover.
-const READINGS: usize = 256;
+/// The most readings kept, one per launch and hover: weeks of them, as an app
+/// can be hovered only while one from before its start is kept.
+const READINGS: usize = 4096;
 
 /// When a view changes under a hover, `AppKit` looks for the real pointer and
 /// ends the hover about 12 ms later. The move is sent again after that, then
@@ -129,12 +130,15 @@ impl Worker {
         CGEvent::set_type(Some(&event), ENTERED);
         stamp_time(&event);
         for region in regions {
+            if !source.allowed() {
+                return false;
+            }
             // SAFETY: `event` is a live CGEvent owned here; the field and value are plain integers, and the native side checks SkyLight's symbols.
             let sent = unsafe {
                 SSEventSetIntegerField(&event, REGION_FIELD, region.cast_signed());
                 SSPostEventToPid(window.pid, &event, false)
             };
-            if !sent || !source.allowed() {
+            if !sent {
                 return false;
             }
         }
@@ -163,10 +167,10 @@ impl Worker {
     /// Stop the tooltip the last move into `window` may open. `AppKit` would
     /// show it beside the user's pointer, on the user's screen. A key's
     /// release ends its wait until the pointer enters another area.
-    pub(super) fn no_tooltip(&self, window: WindowTarget) {
+    pub(super) fn no_tooltip(&self, window: WindowTarget, allowed: impl FnOnce() -> bool) {
         let flags = CGEventFlags::empty();
         if let Some(event) = key_event(self.source.as_deref(), NO_KEY, false, flags, false) {
-            post_now(&event, window.pid, false);
+            post_now_if(&event, window.pid, false, allowed);
         }
     }
 
@@ -183,7 +187,7 @@ impl Worker {
         }
         // A button held down moves with its own events.
         if self.posted.is_none() && self.post_move(&hover, hover.at, || !hover.source.is_set()) {
-            self.no_tooltip(hover.window);
+            self.no_tooltip(hover.window, || !hover.source.is_set());
         }
         hover.next = now + AGAIN;
         self.hover = Some(hover);

@@ -260,6 +260,10 @@ impl Worker {
         }
         if activate {
             let shown = on_users_screens(pid);
+            if stopped() {
+                self.active = None;
+                return WakeOutcome::Stopped;
+            }
             // SAFETY: plain integers in; the native side checks SkyLight's symbols and the front process before posting.
             unsafe { SSFocusWithoutRaiseForHost(pid, host.pid, target.window_id) };
             let answered = settles(|| counts_itself_active(pid) == Some(true), stopped);

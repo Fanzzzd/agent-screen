@@ -553,19 +553,18 @@ impl Worker {
         sent
     }
 
+    /// The window that got the move.
     pub(super) fn mouse_moved(
         &mut self,
         to: (f64, f64),
         flags: CGEventFlags,
         source: PointerSource<'_>,
-    ) -> bool {
+    ) -> Option<WindowTarget> {
         if self.posted.is_some() {
-            return false;
+            return None;
         }
-        let Some(hit) = self.hit(to, false) else {
-            return false;
-        };
-        let Some(event) = self.mouse_event(
+        let hit = self.hit(to, false)?;
+        let event = self.mouse_event(
             CGEventType::MouseMoved,
             to,
             hit.target,
@@ -573,10 +572,8 @@ impl Worker {
             0,
             0,
             flags,
-        ) else {
-            return false;
-        };
-        deliver_if(&event, hit.target.pid, false, || source.allowed())
+        )?;
+        deliver_if(&event, hit.target.pid, false, || source.allowed()).then_some(hit.target)
     }
 
     pub(super) fn scroll(

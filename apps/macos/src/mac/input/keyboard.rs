@@ -200,9 +200,8 @@ impl Worker {
     }
 
     /// Click the strip along a window's top edge, above its controls. A
-    /// window that no focus record makes key, such as a file panel or the
-    /// first window of an app just started in the background, becomes key
-    /// on a click, and drops that click.
+    /// window that no focus record makes key, such as a file panel, becomes
+    /// key on a click, and drops that click.
     pub(super) fn wake_checked(
         &mut self,
         target: WindowTarget,

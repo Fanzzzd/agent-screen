@@ -334,8 +334,11 @@ impl Forwarder {
             } else {
                 let hit = w.hit(to, false);
                 w.leave_for(hit.map(|h| h.target));
-                hovered = hit.filter(|h| w.enter_window(*h, source));
-                w.mouse_moved(to, flags(m), source)
+                let entered = hit.filter(|h| w.enter_window(*h, source));
+                let moved = w.mouse_moved(to, flags(m), source);
+                // Another window can have come under the pointer meanwhile.
+                hovered = entered.map(|h| h.target).filter(|w| moved == Some(*w));
+                moved.is_some()
             };
             if !source.allowed() {
                 return Err(Interrupted { sent });
@@ -343,9 +346,9 @@ impl Forwarder {
             Ok(match (sent, hovered) {
                 (false, _) => Moved::Nowhere,
                 (true, None) => Moved::Sent,
-                (true, Some(hit)) => {
-                    w.no_tooltip(hit.target);
-                    w.rest_at(hit.target, to, flags(m), source);
+                (true, Some(window)) => {
+                    w.no_tooltip(window, || source.allowed());
+                    w.rest_at(window, to, flags(m), source);
                     Moved::Hovering
                 }
             })
