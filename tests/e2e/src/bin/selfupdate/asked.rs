@@ -1,7 +1,7 @@
 //! The cases of an update the user asks for: the Update card shows each step
 //! until the user closes it.
 
-use super::{Bench, Debug, Frozen, OWNER, Server, wait_state};
+use super::{BUNDLE_ID, Bench, Debug, Frozen, OWNER, Server, wait_state};
 use agent_screen_model::update::Channel;
 use agent_screen_tests::{Value, allow_on_your_screen, check, json, sleep_ms};
 use anyhow::Result;
@@ -117,7 +117,7 @@ pub(super) fn held(bench: &Bench) -> Result<()> {
     let _server = bench.serve()?;
     let app = Debug::start(bench, "held", Channel::Stable, &["0.0.2", "0.0.3"])?;
     app.publish("0.0.3")?;
-    let frozen = Frozen::stop()?;
+    let frozen = Frozen::stop(&app.app, BUNDLE_ID)?;
     app.control.call("debugCheckForUpdates", json!({}))?;
     let state = wait_state(&app.control, |s| s["phase"] == "disarming");
     check(

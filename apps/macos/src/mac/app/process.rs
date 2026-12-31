@@ -434,7 +434,8 @@ pub(crate) fn peer_pid_version(fd: std::os::fd::RawFd) -> Option<u32> {
     (read == 0 && usize::try_from(size) == Ok(token_size)).then_some(token[7])
 }
 
-/// A process's arguments, its own path first.
+/// A process's arguments, its own path first. None when macOS doesn't give
+/// all of them.
 pub(crate) fn arguments(pid: i32) -> Option<Vec<String>> {
     let mut mib = [libc::CTL_KERN, libc::KERN_PROCARGS2, pid];
     let mut size: libc::size_t = 0;
@@ -469,19 +470,25 @@ pub(crate) fn arguments(pid: i32) -> Option<Vec<String>> {
         return None;
     }
     buffer.truncate(size);
-    // argc, the executable's path, padding, then argc strings.
+    arguments_in(&buffer)
+}
+
+/// The arguments in what `KERN_PROCARGS2` gives: argc, the executable's
+/// path, padding, then argc strings that each end with a NUL. None when some
+/// are missing or cut off.
+pub(super) fn arguments_in(buffer: &[u8]) -> Option<Vec<String>> {
     let argc = usize::try_from(i32::from_ne_bytes(buffer.get(..4)?.try_into().ok()?)).ok()?;
     let rest = &buffer[4..];
     let path_end = rest.iter().position(|&b| b == 0)?;
     let rest = &rest[path_end..];
     let start = rest.iter().position(|&b| b != 0)?;
-    Some(
-        rest[start..]
-            .split(|&b| b == 0)
-            .take(argc)
-            .map(|a| String::from_utf8_lossy(a).into_owned())
-            .collect(),
-    )
+    let arguments: Vec<String> = rest[start..]
+        .split_inclusive(|&b| b == 0)
+        .take(argc)
+        .filter_map(|a| a.strip_suffix(&[0]))
+        .map(|a| String::from_utf8_lossy(a).into_owned())
+        .collect();
+    (arguments.len() == argc).then_some(arguments)
 }
 
 /// Whether the app started less than `span` ago.

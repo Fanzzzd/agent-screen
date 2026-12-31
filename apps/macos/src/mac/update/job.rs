@@ -3,7 +3,7 @@
 //! launchd's jobs can. launchd drops this kind of job, which runs only once,
 //! as soon as its process exits or can't start.
 //!
-//! The job is only looked at, never removed. Sparkle 2.10.1 labels it
+//! The job is only looked at, never removed. Sparkle 2.11.2 labels it
 //! `<bundle id>-sparkle-updater` (`SUInstallerLauncher.m`), which every copy
 //! of this app shares, and launchd removes by label: a copy that updates
 //! itself meanwhile would lose its job.

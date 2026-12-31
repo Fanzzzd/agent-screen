@@ -135,13 +135,31 @@ fn seen(name: &str, executable: io::Result<PathBuf>, start: io::Result<u64>) -> 
 
 const BUNDLE_ID: &str = "app.agentscreen.test";
 
-/// An `Autoupdate` for `bundle_id` whose program was deleted.
-fn deleted(bundle_id: &str) -> Seen {
-    let arguments = ["/a/Autoupdate", bundle_id, "/Users/a", "a"];
+/// An `Autoupdate` whose program was deleted.
+fn deleted(arguments: &[&str]) -> Seen {
     Seen {
-        arguments: Some(arguments.map(String::from).into()),
+        arguments: Some(arguments.iter().copied().map(String::from).collect()),
         ..seen("Autoupdate", error(libc::ENOENT), Ok(1))
     }
+}
+
+/// The same for `bundle_id`, as Sparkle 2.11.2 starts it.
+fn deleted_for(bundle_id: &str) -> Seen {
+    let app = "/Applications/Some.app";
+    deleted(&[
+        "/a/Autoupdate",
+        app,
+        bundle_id,
+        "application",
+        "/Users/a",
+        "a",
+        "0",
+    ])
+}
+
+/// The same as Sparkle 2.10.1 starts it.
+fn deleted_before_for(bundle_id: &str) -> Seen {
+    deleted(&["/a/Autoupdate", bundle_id, "/Users/a", "a"])
 }
 
 const BUNDLE: &str = "/Applications/Agent Screen.app";
@@ -194,7 +212,8 @@ fn processes_that_are_not_this_apps_installer_leave_it_absent() {
         },
         // No path, and a name that says enough.
         || seen("helper", error(libc::ENOENT), Ok(1)),
-        || deleted("com.example.other"),
+        || deleted_for("com.example.other"),
+        || deleted_before_for("com.example.other"),
         // Exited during the scan, at each step of it.
         || seen("Autoupdate", Ok(autoupdate(BUNDLE)), error(libc::ESRCH)),
         || seen("Autoupdate", error(libc::ESRCH), Ok(1)),
@@ -221,7 +240,7 @@ fn processes_that_are_not_this_apps_installer_leave_it_absent() {
 fn a_process_that_may_be_this_apps_installer_is_not_absent() {
     let launchd = || seen("launchd", Ok("/sbin/launchd".into()), error(libc::EPERM));
     let ours = || seen("Autoupdate", Ok(autoupdate(BUNDLE)), Ok(5));
-    let unclear: [fn() -> Seen; 5] = [
+    let unclear: [fn() -> Seen; 7] = [
         // One that runs as root.
         || seen("Autoupdate", Ok(autoupdate(BUNDLE)), error(libc::EPERM)),
         || seen("Autoupdate", error(libc::EPERM), error(libc::EPERM)),
@@ -233,7 +252,9 @@ fn a_process_that_may_be_this_apps_installer_is_not_absent() {
             arguments: None,
         },
         // Any copy of this app has the bundle id.
-        || deleted(BUNDLE_ID),
+        || deleted_for(BUNDLE_ID),
+        || deleted_before_for(BUNDLE_ID),
+        || deleted(&["/a/Autoupdate"]),
     ];
     for (at, unclear) in unclear.iter().enumerate() {
         let see = |pid| if pid == 1 { launchd() } else { unclear() };

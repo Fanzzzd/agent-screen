@@ -1,7 +1,7 @@
 //! Sparkle's `Autoupdate`, the process that holds a staged update and
 //! installs it once this app is gone. Its exit is the only proof that it
 //! won't: Sparkle answers `SPUCancelInstallation` with nothing, and its own
-//! probe takes an installer that doesn't reply for gone (2.10.1).
+//! probe takes an installer that doesn't reply for gone (2.11.2).
 //!
 //! Sparkle runs the copy in its own framework, inside the app it updates.
 //! That path is what makes an installer this app's: another copy of Agent
@@ -40,7 +40,10 @@ pub(super) struct Seen {
     pub(super) start: io::Result<u64>,
     pub(super) executable: io::Result<PathBuf>,
     pub(super) name: io::Result<String>,
-    /// `<its own path> <bundle id> <home> <user>` for an `Autoupdate`.
+    /// `<its own path> <app> <bundle id> <type> <home> <user> <restricted>`
+    /// for an `Autoupdate` of Sparkle 2.11.2. One of 2.10.1, which can still
+    /// run when the version it installed starts, has `<its own path>
+    /// <bundle id> <home> <user>`.
     pub(super) arguments: Option<Vec<String>>,
 }
 
@@ -87,12 +90,12 @@ impl Installer {
             .then_some(Self { bundle, bundle_id })
     }
 
-    /// Whether `arguments` are those of another app's installer. The same
-    /// bundle id proves nothing: every copy of this app has it.
+    /// Whether `arguments` are those of another app's installer: they don't
+    /// have this app's bundle id, whose place differs between Sparkle's
+    /// versions. Having it proves nothing: every copy of this app does.
     fn for_another_app(&self, arguments: Option<&[String]>) -> bool {
         arguments
-            .and_then(|arguments| arguments.get(1))
-            .is_some_and(|bundle_id| *bundle_id != self.bundle_id)
+            .is_some_and(|arguments| arguments.len() > 1 && !arguments.contains(&self.bundle_id))
     }
 
     fn judge(&self, seen: &Seen) -> Verdict {

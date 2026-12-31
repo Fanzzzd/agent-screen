@@ -180,7 +180,7 @@ pub fn channel_allows(channel: Channel, version: &str) -> bool {
 /// everything from a `-` on, so `0.1.50-nightly.20261204.1` ranks equal to
 /// `0.1.50` and to every other nightly of it, and no nightly would ever
 /// update to the next. With dots it ranks as rule 8 wants, as checked
-/// against Sparkle 2.10.1 (`apps/macos/scripts/check-sparkle-order.sh`):
+/// against Sparkle 2.11.2 (`apps/macos/scripts/check-sparkle-order.sh`):
 ///
 /// `0.1.49 < 0.1.50.nightly.20261204.1 < 0.1.50.nightly.20261204.2
 ///  < 0.1.50.nightly.20261205.1 < 0.1.50`
