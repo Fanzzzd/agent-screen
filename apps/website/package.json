@@ -7,6 +7,6 @@
     "deploy": "node scripts/version-media.mjs --check && node scripts/blog.mjs --check && wrangler deploy"
   },
   "devDependencies": {
-    "wrangler": "^4.54.0"
+    "wrangler": "^4.177.0"
   }
 }

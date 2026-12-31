@@ -14,6 +14,9 @@ on:
       - "apps/website/**"
       - "skills/agent-screen/SKILL.md"
       - ".github/workflows/website.yml"
+      - "package.json"
+      - "pnpm-lock.yaml"
+      - "pnpm-workspace.yaml"
   push:
     branches: [main]
     paths:
