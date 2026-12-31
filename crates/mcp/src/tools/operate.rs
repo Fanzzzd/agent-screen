@@ -372,10 +372,15 @@ impl Run<'_> {
         if !drag && step.to_name.is_some() {
             return Err(ControlError::invalid("only drag takes to_name"));
         }
-        if step.r#do == Do::Key && step.name.is_some() {
-            return Err(ControlError::invalid(
+        let unnamed = match step.r#do {
+            Do::Key => Some(
                 "key goes to the field that has focus, so it takes no name. Click the field in a step before it",
-            ));
+            ),
+            Do::Wait => Some("wait only lets seconds pass, so it takes no name"),
+            _ => None,
+        };
+        if let Some(why) = unnamed.filter(|_| step.name.is_some()) {
+            return Err(ControlError::invalid(why));
         }
         if let Some(name) = step.name.take() {
             if step.element.is_some() || step.at.is_some() {
