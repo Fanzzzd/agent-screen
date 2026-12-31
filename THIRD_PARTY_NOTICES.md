@@ -24,7 +24,7 @@ The background input recipe in `apps/macos/native/SkyLight.m` and `apps/macos/sr
 > OUT OF OR IN CONNECTION WITH THE SOFTWARE OR THE USE OR OTHER DEALINGS IN THE
 > SOFTWARE.
 
-The app bundles `scrcpy-server` v5.0.1 from [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy) unmodified, as `Contents/Resources/scrcpy-server` alongside the full Apache 2.0 license text (`Contents/Resources/scrcpy-LICENSE.txt`), and pushes it to connected Android phones to stream their screens and take their input. `crates/model/src/scrcpy.rs` follows its client's wire protocol. scrcpy is used under the Apache License, Version 2.0:
+The app bundles `scrcpy-server` v5.2 from [Genymobile/scrcpy](https://github.com/Genymobile/scrcpy) unmodified, as `Contents/Resources/scrcpy-server` alongside the full Apache 2.0 license text (`Contents/Resources/scrcpy-LICENSE.txt`), and pushes it to connected Android phones to stream their screens and take their input. `crates/model/src/scrcpy/` follows its client's wire protocol. scrcpy is used under the Apache License, Version 2.0:
 
 > Copyright (C) 2018 Genymobile
 > Copyright (C) 2018-2026 Romain Vimont
@@ -41,7 +41,7 @@ The app bundles `scrcpy-server` v5.0.1 from [Genymobile/scrcpy](https://github.c
 > See the License for the specific language governing permissions and
 > limitations under the License.
 
-The app bundles `adb` from Android SDK Platform-Tools r37.0.0 (`Contents/MacOS/adb`) alongside its full third-party notice file (`Contents/Resources/adb-NOTICE.txt`), so Android devices work over USB and wireless ADB without installing `android-platform-tools` separately. AOSP `adb` is licensed under the Apache License, Version 2.0 (with bundled third-party library notices in `adb-NOTICE.txt`).
+The app bundles `adb` from Android SDK Platform-Tools r37.0.3 (`Contents/MacOS/adb`) alongside its full third-party notice file (`Contents/Resources/adb-NOTICE.txt`), so Android devices work over USB and wireless ADB without installing `android-platform-tools` separately. AOSP `adb` is licensed under the Apache License, Version 2.0 (with bundled third-party library notices in `adb-NOTICE.txt`).
 
 TLS trust anchors from webpki-roots 1.0.12 use CDLA-Permissive-2.0. The app includes the agreement in `Contents/Resources/webpki-roots-LICENSE.txt`.
 

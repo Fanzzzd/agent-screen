@@ -2,7 +2,8 @@
 
 use super::warn_throttle;
 use agent_screen_model::phone::{
-    AdbSource, adb_resolution_warning, is_app_bundle_exe_path, select_adb_candidate,
+    AdbSource, BUNDLED_ADB_VERSION, adb_resolution_warning, is_app_bundle_exe_path,
+    select_adb_candidate,
 };
 use parking_lot::Mutex;
 use std::ffi::OsStr;
@@ -105,10 +106,8 @@ pub(super) fn adb_resolved() -> Option<(AdbSource, PathBuf)> {
         BundledAdbProbe::NotInBundle => None,
     };
     let dev_bin = {
-        let p = PathBuf::from(concat!(
-            env!("CARGO_MANIFEST_DIR"),
-            "/../../target/adb-r37.0.0/adb"
-        ));
+        let p = PathBuf::from(env!("CARGO_MANIFEST_DIR"))
+            .join(format!("../../target/adb-r{BUNDLED_ADB_VERSION}/adb"));
         is_executable_file(&p).then_some(p)
     };
 

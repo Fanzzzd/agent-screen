@@ -1,4 +1,4 @@
-//! Live Android streams through scrcpy-server v5.0.1, as the official client
+//! Live Android streams through scrcpy-server, as the official client
 //! runs it (`app/src/server.c`): the server, pushed to the phone, streams
 //! H.264 over an `adb forward` tunnel and takes touches, keys, scrolls and
 //! text on a second socket. VideoToolbox decodes the stream on the GPU into
@@ -96,9 +96,9 @@ fn server_path() -> Option<PathBuf> {
             );
         }
     }
-    let dev = PathBuf::from(concat!(
-        env!("CARGO_MANIFEST_DIR"),
-        "/../../target/scrcpy-v5.0.1/scrcpy-server"
+    let dev = PathBuf::from(env!("CARGO_MANIFEST_DIR")).join(format!(
+        "../../target/scrcpy-v{}/scrcpy-server",
+        proto::SERVER_VERSION
     ));
     dev.is_file().then_some(dev)
 }

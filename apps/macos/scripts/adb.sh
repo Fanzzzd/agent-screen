@@ -7,8 +7,12 @@
 # Usage: scripts/adb.sh
 set -euo pipefail
 
-version=37.0.0
-sha256=094a1395683c509fd4d48667da0d8b5ef4d42b2abfcd29f2e8149e2f989357c7
+# Take versions from the stable channel (channel-0) of
+# https://dl.google.com/android/repository/repository2-3.xml only.
+# BUNDLED_ADB_VERSION in crates/model/src/phone/adb.rs names the same version;
+# a test there fails when they differ.
+version=37.0.3
+sha256=df21339b9371fef9b19264404338dc686f59a88a1dce634b963da344909001d6
 
 cd "$(dirname "$0")/.."
 dir="$(cd ../.. && pwd)/target/adb-r$version"
