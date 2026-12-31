@@ -318,6 +318,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/ui/window_picker.rs", &[Viewer, Windows]),
     ("apps/macos/src/web/**", &[Viewer, Screenshots, Displays]),
     ("apps/macos/native/SkyLight.m", &[AgentInput, ViewerInput]),
+    ("apps/macos/native/Hover.m", &[AgentInput]),
     ("apps/macos/native/Playback.m", &[Recording]),
     ("apps/macos/native/PhoneTrust.m", &[Phones]),
     ("apps/macos/native/VideoDecoder.m", &[Phones]),

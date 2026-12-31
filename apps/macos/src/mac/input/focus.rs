@@ -105,8 +105,6 @@ pub(super) fn stream_keys_with<S, E>(
 pub(super) enum WakeKind {
     /// Tell the app in the background it has focus, then click.
     Record,
-    /// Click only: the app in the background names a key window.
-    Click,
     /// Click only, in an app a Keyboard Borrow has brought to the front,
     /// which the user allowed (ADR 0008).
     Borrowed,
@@ -140,7 +138,6 @@ pub(super) fn run_background_wake_with<S, Click>(
     find_point: impl FnOnce() -> Option<(f64, f64)>,
     on_before_send: impl FnOnce(&mut S),
     send_focus: impl FnOnce(&mut S) -> WakeOutcome,
-    mark_focused: impl FnOnce(&mut S),
     prepare_click: impl FnOnce(&mut S, (f64, f64)) -> Option<Click>,
     deliver_click: impl FnOnce(&mut S, Click) -> WakeOutcome,
 ) -> WakeOutcome {
@@ -170,8 +167,6 @@ pub(super) fn run_background_wake_with<S, Click>(
             WakeOutcome::Done => {}
             other => return other,
         }
-    } else {
-        mark_focused(state);
     }
     if stopped() {
         return WakeOutcome::Stopped;
@@ -615,19 +610,6 @@ pub(super) fn display_of(id: u32) -> Option<Rect> {
         .into_iter()
         .map(crate::mac::cg::display_bounds)
         .find(|area| area.contains(window.bounds.mid()))
-}
-
-/// For a document window that draws its own title bar, a point 10 pt
-/// outside its top-left corner. AppKit routes a click posted there to the
-/// window by number and makes it key, but no view is there, and it is
-/// beyond the 4 pt ring where a press resizes. Without it, AppKit drops the
-/// next press as the window's first mouse, and every drag event after it
-/// (custom-title-bar-first-press.md). Not for panels, lists and pop-ups:
-/// they may close on a press outside them.
-pub(super) fn beside(target: WindowTarget, bounds: Rect) -> Option<(f64, f64)> {
-    let document = crate::mac::windows::find(target.window_id).is_some_and(|w| w.layer == 0);
-    (document && crate::mac::ax::is_standard_window(target))
-        .then_some((bounds.x - 10.0, bounds.y - 10.0))
 }
 
 /// A point on the strip along a window's top edge with nothing to press

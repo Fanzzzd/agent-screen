@@ -360,12 +360,6 @@ async fn place_found(
     if a.windowless || a.agents.is_some() {
         raise_agents_window(placed.target, cx).await;
     }
-    // An app started in the background drops the first click on its
-    // window, which only makes the window key: spend it here.
-    if !a.was_running {
-        core.update(cx, |c, _| c.forwarder(id))
-            .wake(placed.target, placed.bounds);
-    }
     // The window is caught and placed: the page's load needs no
     // turn.
     drop(pending.launch_turn.take());

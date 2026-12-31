@@ -532,34 +532,14 @@ pub fn user_window_to_remember(focused: Option<u32>, on_agent_display: bool) -> 
     focused.filter(|_| !on_agent_display)
 }
 
-/// Whether a focus record may go to a window of an app in the background
-/// whose key window, as Accessibility names it, is `key`.
-///
-/// The record is `AppKit`'s "application activated" event. `AppKit` in the
-/// app takes it for its app becoming active, posts that to the app, and
-/// Electron apps report it as `did-become-active`, though `WindowServer`
-/// keeps the user's app in front (#273). When another window of the app
-/// is key, it moves nothing: a click or accessibility moves key status.
-/// When the target is key already, keys reach it without the record, and
-/// after the front app changed the wake click makes its page take clicks
-/// again (electronfront and nativeclick, measured with and without it).
-/// So it goes out only where the app `answered` and named no key window,
-/// as for a new window. Never where the read failed, as when a busy app
-/// let it time out: the app may have a key window of its own, and a
-/// record on each of an agent's actions made it the active app over the
-/// user's front window again and again (the 10-agent benchmark, Finder
-/// under load). The worker reads again before the next input.
-pub fn focus_record_needed(key: Option<u32>, answered: bool) -> bool {
-    answered && key.is_none()
-}
-
 /// What to do with a remembered user window once the agent's input is
 /// done, by the app's focused window now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandBack {
     /// The user's window still has focus: keep it for a later hand-back.
     Keep,
-    /// The app didn't say: try again on the next hand-back.
+    /// The app named neither a focused window nor the agent's as main: try
+    /// again on the next hand-back.
     Retry,
     /// Another window of the user's has focus, as one they picked since.
     Leave,
@@ -569,8 +549,9 @@ pub enum HandBack {
 
 /// `agent_main`: the agent's window, on its Agent Display, says it is the
 /// app's main window. Chromium apps such as Dia keep naming the user's
-/// window as focused after a click made the agent's window key, so that
-/// counts as the agent's window having focus.
+/// window as focused after a click made the agent's window key, and an
+/// Electron app can name none for a moment, so either counts as the agent's
+/// window having focus.
 pub fn hand_back(
     user: u32,
     focused: Option<u32>,
@@ -580,6 +561,7 @@ pub fn hand_back(
     match focused {
         Some(id) if id == user && agent_main => HandBack::Restore,
         Some(id) if id == user => HandBack::Keep,
+        None if agent_main => HandBack::Restore,
         None => HandBack::Retry,
         Some(_) if focused_on_agent_display => HandBack::Restore,
         Some(_) => HandBack::Leave,

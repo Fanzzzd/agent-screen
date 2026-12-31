@@ -21,6 +21,7 @@ use crate::control::off;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::devtools::Route;
+use crate::mac::input::Moved;
 use crate::mac::windows::Grab;
 use crate::mac::{cg, devtools};
 use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowId, WindowTarget, shot_scale};
@@ -523,6 +524,8 @@ async fn background_move(
         Some(Route::Pipe(page)) => {
             let bits = modifier_bits(modifiers);
             show_pointer(core, id, point, false, cx);
+            forwarder.end_hover().await;
+            ensure_still_acting(core, id, generation, "before the pointer move", cx)?;
             off(cx, move || page.hover(point, bits))
                 .await
                 .map_err(|e| {
@@ -538,7 +541,7 @@ async fn background_move(
                 .to_string(),
         ),
         Some(Route::Posted) => Some(
-            "Sent a background move only. AppKit tracking areas and tooltips may follow the system pointer."
+            "Sent a background move only, so hover may follow the system pointer. Apps that started before Agent Screen need a restart to hover in the background."
                 .to_string(),
         ),
         None => None,
@@ -552,9 +555,10 @@ async fn background_move(
         return Err(busy);
     }
     let result = match (sent, note) {
-        (false, _) => json!({ "note": "No window received a move event at that point." }),
-        (true, Some(note)) => json!({ "route": "posted", "note": note }),
-        (true, None) => json!({}),
+        (Moved::Nowhere, _) => json!({ "note": "No window received a move event at that point." }),
+        (Moved::Hovering, _) => json!({ "route": "posted" }),
+        (Moved::Sent, Some(note)) => json!({ "route": "posted", "note": note }),
+        (Moved::Sent, None) => json!({}),
     };
     Ok(finished(id, Ok(result)))
 }

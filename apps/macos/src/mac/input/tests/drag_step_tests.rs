@@ -1,7 +1,7 @@
 use super::super::Button;
-use super::super::PrepareError;
 use super::super::mouse::PointerSource;
 use super::super::worker::{PostedDown, Press, Worker};
+use super::super::{Moved, PrepareError};
 use crate::keychord::Modifiers;
 use crate::mac::app_turn;
 use crate::model::WindowTarget;
@@ -182,7 +182,7 @@ fn real_input_and_shared_app_clicks_end_a_timed_out_drag_before_routing() {
             assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
             assert!(matches!(
                 forwarder.move_to((-1e9, -1e9), Modifiers::default()).await,
-                Ok(false)
+                Ok(Moved::Nowhere)
             ));
             // Hover hit-tests the point. A drag would reuse the old target.
             assert_eq!(forwarder.run(|w| w.cache.is_some()).await, Some(true));
@@ -227,7 +227,7 @@ fn takeover_timeout_cannot_resume_a_drag_after_handback() {
         );
         assert!(matches!(
             forwarder.move_to((-1e9, -1e9), Modifiers::default()).await,
-            Ok(false)
+            Ok(Moved::Nowhere)
         ));
         assert_eq!(
             forwarder
@@ -404,4 +404,21 @@ fn takeover_as_the_drop_goes_out_lets_go_short_of_the_target() {
         .drop_at(PREVIOUS, to, CGEventFlags::empty(), &|| false)
         .unwrap();
     assert!((x - 217.0).abs() < 1e-6 && (y - 222.0).abs() < 1e-6);
+}
+
+#[test]
+fn an_app_stays_active_until_the_button_goes_up() {
+    let mut worker = dragging(i32::MAX - 7, true);
+    let window = worker.posted.as_ref().unwrap().target;
+    worker.active = Some(super::super::activation::Lease::over(window));
+    worker.end_idle_lease();
+    assert!(worker.active.as_ref().unwrap().until > std::time::Instant::now());
+    // Its time counts from the last input, such as the release.
+    worker.active.as_mut().unwrap().until = std::time::Instant::now();
+    worker.keep_active(window.pid);
+    let left = worker.active.as_ref().unwrap().until - std::time::Instant::now();
+    assert!(left > std::time::Duration::from_secs(50), "{left:?}");
+    worker.posted = None;
+    worker.end_idle_lease();
+    assert!(worker.active.is_none());
 }

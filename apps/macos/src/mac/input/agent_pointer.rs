@@ -19,6 +19,17 @@ pub(crate) struct Interrupted {
     pub(crate) sent: bool,
 }
 
+/// What an agent's pointer move did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Moved {
+    /// No window is at the point.
+    Nowhere,
+    Sent,
+    /// The app also heard that the pointer entered its window, so its
+    /// tracking areas follow the move.
+    Hovering,
+}
+
 /// The background route can finish with a shared app's accessibility press.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum AgentClickRoute {
@@ -306,13 +317,14 @@ impl Forwarder {
     }
 
     /// The agent moves the pointer: a drag while it holds the button down.
-    pub(crate) async fn move_to(&self, to: (f64, f64), m: Modifiers) -> Result<bool, Interrupted> {
+    pub(crate) async fn move_to(&self, to: (f64, f64), m: Modifiers) -> Result<Moved, Interrupted> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             let source = PointerSource(&stopped);
             if !source.allowed() {
                 return Err(Interrupted { sent: false });
             }
+            let mut hovered = None;
             let sent = if w
                 .posted
                 .as_ref()
@@ -320,15 +332,35 @@ impl Forwarder {
             {
                 w.mouse_dragged_while(to, Button::Left, CGEventFlags::empty(), || source.allowed())
             } else {
-                w.mouse_moved(to, flags(m), source)
+                let hit = w.hit(to, false);
+                w.leave_for(hit.map(|h| h.target));
+                let entered = hit.filter(|h| w.enter_window(*h, source));
+                let moved = w.mouse_moved(to, flags(m), source);
+                // Another window can have come under the pointer meanwhile.
+                w.leave_for(moved);
+                hovered = entered.map(|h| h.target).filter(|w| moved == Some(*w));
+                moved.is_some()
             };
             if !source.allowed() {
                 return Err(Interrupted { sent });
             }
-            Ok(sent)
+            Ok(match (sent, hovered) {
+                (false, _) => Moved::Nowhere,
+                (true, None) => Moved::Sent,
+                (true, Some(window)) => {
+                    w.no_tooltip(window, || source.allowed());
+                    w.rest_at(window, to, flags(m), source);
+                    Moved::Hovering
+                }
+            })
         })
         .await
-        .unwrap_or(Ok(false))
+        .unwrap_or(Ok(Moved::Nowhere))
+    }
+
+    /// The agent's pointer went to a page that takes it another way.
+    pub(crate) async fn end_hover(&self) {
+        self.run(|w| w.leave_for(None)).await;
     }
 
     /// Wheel clicks as a wheel sends them: a few lines per event, a frame

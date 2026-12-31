@@ -1,7 +1,7 @@
 use super::focus::{
-    KeyPrep, LiveReach, Stops, WakeKind, WakeOutcome, beside, deliver_wake_click_with,
-    display_id_of, gate_blocks, key_window_now_checked, prepare_wake_and_focus_with,
-    run_background_wake_with, title_bar_point,
+    KeyPrep, LiveReach, Stops, WakeKind, WakeOutcome, deliver_wake_click_with, display_id_of,
+    gate_blocks, key_window_now_checked, prepare_wake_and_focus_with, run_background_wake_with,
+    title_bar_point,
 };
 use super::hand_back::TakenBy;
 #[cfg(test)]
@@ -12,8 +12,8 @@ use super::routing::{Hit, hits};
 use super::stamping::{character_events, deliver, deliver_guarded, key_event, post_now};
 use super::worker::Worker;
 use super::{
-    Button, FrontState, Refused, SSFocusWithoutRaiseForHost, activations, app_or_host_front_cached,
-    app_or_host_front_live, app_or_host_front_state, on_agent_display, on_agent_display_at,
+    Button, Refused, SSFocusWithoutRaiseForHost, app_or_host_front_cached, app_or_host_front_live,
+    app_or_host_front_state, on_agent_display_at,
 };
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
@@ -21,158 +21,18 @@ use agent_screen_model::app_turn::What;
 use agent_screen_model::key_window::{
     AppWindow, Focus, KeyTarget, KeyWindow, Loss, Lost, PostGate, remote_stream_front_safe,
 };
-use agent_screen_model::shared_app;
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventType};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// Test builds in the e2e instance with `AGENTSCREEN_TEST_FOCUS_READ=fail`
-/// take every key-window read before input for one that timed out, as on a
-/// busy app (`shared_app::focus_record_needed`).
-fn focus_read_fails_test() -> bool {
-    cfg!(debug_assertions)
-        && std::env::var("AGENTSCREEN_TEST_FOCUS_READ").as_deref() == Ok("fail")
-        && std::env::var("AGENTSCREEN_INSTANCE").as_deref() == Ok("e2e")
-}
-
 impl Worker {
     /// Make `target` the window the user's keys go to, without raising it.
-    ///
-    /// Focused before, it is focused again once the system's front app has
-    /// changed since: the change, even a moment's while another app starts,
-    /// takes key status from it, and Chrome then ignores clicks in its page.
-    ///
-    /// The app's key window may have moved to another of its windows
-    /// since, as when the user clicked theirs or the agent's keys handed
-    /// focus back: then focus the target again, and remember the window to
-    /// hand focus back to once these keys are done.
     pub(super) fn focus(&mut self, target: WindowTarget) {
-        let _ =
-            self.focus_waking_checked(target, target, true, TakenBy::User, Stops::flag(&|| false));
-    }
-
-    pub(super) fn focus_waking_checked(
-        &mut self,
-        target: WindowTarget,
-        host: WindowTarget,
-        wake: bool,
-        by: TakenBy,
-        stops: Stops<'_>,
-    ) -> WakeOutcome {
-        let stopped = stops.full;
-        if stopped() {
-            return WakeOutcome::Stopped;
-        }
-        let initial_front = app_or_host_front_state(target, host);
-        if initial_front == FrontState::Unknown {
-            return WakeOutcome::Regate;
-        }
-        let was_front = initial_front == FrontState::Front;
-        self.select_target(target, host);
-        let read = crate::mac::ax::read_focused_window_id(target.pid);
-        let answered = read.is_ok() && !focus_read_fails_test();
-        let before = read.ok().flatten().filter(|_| answered);
-        if stopped() {
-            return WakeOutcome::Stopped;
-        }
-        let after_read = app_or_host_front_state(target, host);
-        if after_read == FrontState::Unknown || (!was_front && after_read.blocks_background()) {
-            return WakeOutcome::Regate;
-        }
-        if let Some(other) = before.filter(|&id| id != target.window_id) {
-            let other = WindowTarget {
-                pid: target.pid,
-                window_id: other,
-            };
-            tracing::debug!(
-                "input: keys in {target:?}'s app were in window {}",
-                other.window_id
-            );
-            if !on_agent_display(other.window_id) {
-                self.remember(other, by);
-            }
-            // A focus record doesn't make another window of an app in the
-            // background key again; a click does.
-            self.woken = None;
-        }
-        if target == host && !was_front && self.hold_active(target, stopped) {
-            self.woken = Some((target.window_id, activations()));
-            self.focused_at = Some(activations());
-            return WakeOutcome::Done;
-        }
-        if before.is_none_or(|id| id == target.window_id) && self.focused_at == Some(activations())
-        {
-            return WakeOutcome::Done;
-        }
-        // Nor while the app names any window key, the target included:
-        // AppKit in the app would take it for its app's activation (#273).
-        // Nor where the read failed: the app may have a key window.
-        let record = shared_app::focus_record_needed(before, answered);
-        // A window of an app in the background becomes key on a click and
-        // drops that click: a new window, or any once the front app has
-        // changed. Spend one where nothing is pressed, unless it had one
-        // since. Never in the user's front app, where it would take keys.
-        if wake
-            && self.woken != Some((target.window_id, activations()))
-            && app_or_host_front_state(target, host).is_background()
-        {
-            let outcome = self.wake_with_point_checked(
-                target,
-                host,
-                if record {
-                    WakeKind::Record
-                } else {
-                    WakeKind::Click
-                },
-                stops,
-                || {
-                    let bounds = cg::window_bounds(target.window_id)
-                        .filter(|_| on_agent_display(target.window_id));
-                    let at = bounds.and_then(|bounds| {
-                        title_bar_point(target, bounds).or_else(|| beside(target, bounds))
-                    });
-                    if let Some(at) = at {
-                        tracing::debug!(
-                            "input: waking {target:?} at {at:?}, key window {before:?}, focus record {record}"
-                        );
-                    } else {
-                        tracing::debug!("input: no empty title bar to wake {target:?}");
-                    }
-                    at
-                },
-                |_| {},
-            );
-            if outcome == WakeOutcome::Done && !record && answered {
-                self.focused_at = Some(activations());
-            }
-            return outcome;
-        }
-        if stopped() {
-            return WakeOutcome::Stopped;
-        }
-        let before_record = app_or_host_front_state(target, host);
-        if before_record == FrontState::Unknown {
-            return WakeOutcome::Regate;
-        }
-        if record && before_record.is_background() {
-            return self.send_focus_checked(target, host, stopped);
-        }
-        if !was_front && before_record.blocks_background() {
-            return WakeOutcome::Regate;
-        }
-        if answered {
-            self.focused_at = Some(activations());
-        } else {
-            // Not marked: the next input reads the key window again.
-            tracing::debug!(
-                "input: {target:?}'s app didn't name its key window in time; no focus record"
-            );
-        }
-        WakeOutcome::Done
+        let stops = Stops::flag(&|| false);
+        let _ = self.reach(target, target, false, TakenBy::User, stops);
     }
 
     pub(super) fn send_focus_checked(
-        &mut self,
         target: WindowTarget,
         host: WindowTarget,
         stopped: &dyn Fn() -> bool,
@@ -208,7 +68,6 @@ impl Worker {
         } else if app_or_host_front_state(target, host).blocks_background() {
             return WakeOutcome::Regate;
         }
-        self.focused_at = Some(activations());
         if stopped() {
             WakeOutcome::Stopped
         } else {
@@ -239,7 +98,6 @@ impl Worker {
             app,
             title,
         });
-        self.focused_at = None;
     }
 
     /// A key the user types in the Viewer. The app may have moved its key
@@ -333,23 +191,17 @@ impl Worker {
         if stopped() {
             return WakeOutcome::Stopped;
         }
-        let id = panel.target.window_id;
         if !panel.needs_wake(&self.pressed_panels) {
             return WakeOutcome::Done;
         }
         tracing::debug!("input: waking file panel {:?}", panel.target);
         let stops = Stops::flag(stopped);
-        let outcome = self.wake_checked(panel.target, panel.host, panel.bounds, stops);
-        if outcome == WakeOutcome::Done {
-            self.pressed_panels.push(id);
-        }
-        outcome
+        self.wake_checked(panel.target, panel.host, panel.bounds, stops)
     }
 
     /// Click the strip along a window's top edge, above its controls. A
-    /// window that no focus record makes key, such as a file panel or the
-    /// first window of an app just started in the background, becomes key
-    /// on a click, and drops that click.
+    /// window that no focus record makes key, such as a file panel, becomes
+    /// key on a click, and drops that click.
     pub(super) fn wake_checked(
         &mut self,
         target: WindowTarget,
@@ -400,8 +252,7 @@ impl Worker {
             &front_state,
             find_point,
             on_before_send,
-            |worker| worker.send_focus_checked(target, host, stopped),
-            |worker| worker.focused_at = Some(activations()),
+            |_| Self::send_focus_checked(target, host, stopped),
             |worker, at| {
                 let group = worker.next_group();
                 let none = CGEventFlags::empty();
@@ -435,7 +286,7 @@ impl Worker {
                     |_, wait_allowed, post_allowed| {
                         deliver_guarded(&down, target.pid, false, wait_allowed, post_allowed)
                     },
-                    |worker| worker.woken = Some((target.window_id, activations())),
+                    |worker| worker.pressed_panels.push(target.window_id),
                     |_| {
                         // Once mouse-down has been posted, always pair it with
                         // mouse-up so the button is never left stuck down:
@@ -525,13 +376,8 @@ impl Worker {
             },
             |worker| worker.wake_panel_checked(target, stopped),
             |worker| {
-                worker.focus_waking_checked(
-                    target.target,
-                    target.host,
-                    wake,
-                    by,
-                    Stops::flag(stopped),
-                )
+                let stops = Stops::flag(stopped);
+                worker.reach(target.target, target.host, false, by, stops)
             },
             |worker| worker.keys_reach_checked(target.target, target.host, stopped),
         )

@@ -41,7 +41,6 @@ fn host_becoming_frontmost_during_remote_panel_ax_lookup_suppresses_focus_and_cl
                     log.0.push("focus");
                     WakeOutcome::Done
                 },
-                |_| {},
                 |log, _| {
                     log.0.push("prepare_click");
                     Some(FakeClick)
@@ -87,7 +86,7 @@ fn host_becoming_frontmost_during_sibling_focus_wake_without_title_bar_suppresse
                 &|| false,
                 &|| host_front.get(),
                 || {
-                    // Host activates during title_bar_point/beside fallback lookup.
+                    // Host activates during the title_bar_point lookup.
                     host_front.set(FrontState::Front);
                     None
                 },
@@ -96,7 +95,6 @@ fn host_becoming_frontmost_during_sibling_focus_wake_without_title_bar_suppresse
                     log.0.push("focus");
                     WakeOutcome::Done
                 },
-                |_| {},
                 |_, _| Some(FakeClick),
                 |log, _| {
                     log.0.push("deliver_click");
@@ -130,7 +128,6 @@ fn host_becoming_frontmost_during_click_routing_suppresses_wake_click() {
             log.0.push("focus");
             WakeOutcome::Done
         },
-        |_| {},
         |_, _| {
             host_front.set(FrontState::Front);
             Some(FakeClick)
@@ -172,7 +169,6 @@ fn host_becoming_frontmost_during_wake_click_delivery_gate_rejects_down_and_skip
                     log.0.push("focus");
                     WakeOutcome::Done
                 },
-                |_| {},
                 |log, _| {
                     log.0.push("prepare_click");
                     Some(FakeClick)
@@ -368,7 +364,6 @@ fn background_host_completes_wake_and_front_stream_regates_on_off_display_window
                     log.0.push("focus");
                     WakeOutcome::Done
                 },
-                |_| {},
                 |log, _| {
                     log.0.push("prepare_click");
                     Some(FakeClick)
@@ -487,7 +482,6 @@ fn only_a_borrowed_wake_clicks_in_the_front_app_and_none_while_it_is_unknown() {
                 log.0.push("record");
                 WakeOutcome::Done
             },
-            |_| {},
             |_, _| Some(FakeClick),
             |log, _| {
                 log.0.push("click");
@@ -496,17 +490,15 @@ fn only_a_borrowed_wake_clicks_in_the_front_app_and_none_while_it_is_unknown() {
         );
         (outcome, log.0)
     };
-    for kind in [WakeKind::Record, WakeKind::Click] {
-        assert_eq!(
-            click(kind, FrontState::Front),
-            (WakeOutcome::Regate, vec![])
-        );
-    }
+    assert_eq!(
+        click(WakeKind::Record, FrontState::Front),
+        (WakeOutcome::Regate, vec![])
+    );
     assert_eq!(
         click(WakeKind::Borrowed, FrontState::Front),
         (WakeOutcome::Done, vec!["click"])
     );
-    for kind in [WakeKind::Record, WakeKind::Click, WakeKind::Borrowed] {
+    for kind in [WakeKind::Record, WakeKind::Borrowed] {
         assert_eq!(
             click(kind, FrontState::Unknown),
             (WakeOutcome::Regate, vec![])

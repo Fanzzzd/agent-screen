@@ -6,7 +6,7 @@ use super::hand_back::TakenBy;
 use super::routing::{Hit, hits, menu_pids_for, topmost_hit_in};
 use super::stamping::{deliver_if, post_now, post_now_if, scroll_event, stamp_routing};
 use super::worker::{PostedDown, Press, Worker};
-use super::{Button, SSEventSetWindowLocation, activations, is_front};
+use super::{Button, SSEventSetWindowLocation, is_front};
 use crate::mac::ax::{MenuPress, press_menu_item_at};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
@@ -171,13 +171,9 @@ impl Worker {
             return None;
         }
         let stopped = || !source.allowed();
-        let _ = self.focus_waking_checked(
-            target,
-            hit.host,
-            true,
-            TakenBy::Agent,
-            Stops::flag(&stopped),
-        );
+        let stops = Stops::flag(&stopped);
+        let wakes = hit.needs_wake(&self.pressed_panels);
+        let _ = self.reach(target, hit.host, wakes, TakenBy::Agent, stops);
         if !source.allowed() || !self.send_press(hit, at, button, clicks, flags, source) {
             return None;
         }
@@ -192,7 +188,6 @@ impl Worker {
             self.known = Some(on.map(|h| h.host.window_id).collect());
             self.named = None;
         }
-        self.woken = Some((target.window_id, activations()));
         Some(target)
     }
 
@@ -222,6 +217,10 @@ impl Worker {
         }
         if let Some(moved) = moved {
             post_now(&moved, target.pid, false);
+            self.leave_for(Some(target));
+            if let Some(hover) = &mut self.hover {
+                hover.at = at;
+            }
         }
         // Noting the press can wait on WindowServer.
         let goes = || self.still_there(at) && source.allowed();
@@ -323,6 +322,7 @@ impl Worker {
     /// Only a Takeover hands recovery of the agent's release to the Viewer.
     pub(super) fn release_for_takeover(&mut self) {
         self.drop_agents_hand_backs();
+        self.leave_for(None);
         self.release_agent_button();
         if let Some(g) = self.posted.as_mut().filter(|g| g.press.split()) {
             g.press = Press::TakeoverRelease;
@@ -489,6 +489,10 @@ impl Worker {
             g.at = at;
             g.moved = true;
         }
+        if let Some(hover) = &mut self.hover {
+            hover.at = at;
+        }
+        self.keep_active(target.pid);
         true
     }
 
@@ -529,6 +533,7 @@ impl Worker {
         allowed: &dyn Fn() -> bool,
     ) -> bool {
         let Some(g) = &self.posted else { return false };
+        let pid = g.target.pid;
         let event = self.mouse_event(button.up(), at, g.target, button, clicks, g.group, flags);
         let retryable = g.press.split();
         let held_back = std::cell::Cell::new(false);
@@ -542,6 +547,9 @@ impl Worker {
         if !sent && held_back.get() {
             return false;
         }
+        if sent {
+            self.keep_active(pid);
+        }
         if !retryable {
             self.posted = None;
         } else if let Some(press) = &mut self.posted
@@ -553,19 +561,18 @@ impl Worker {
         sent
     }
 
+    /// The window that got the move.
     pub(super) fn mouse_moved(
         &mut self,
         to: (f64, f64),
         flags: CGEventFlags,
         source: PointerSource<'_>,
-    ) -> bool {
+    ) -> Option<WindowTarget> {
         if self.posted.is_some() {
-            return false;
+            return None;
         }
-        let Some(hit) = self.hit(to, false) else {
-            return false;
-        };
-        let Some(event) = self.mouse_event(
+        let hit = self.hit(to, false)?;
+        let event = self.mouse_event(
             CGEventType::MouseMoved,
             to,
             hit.target,
@@ -573,10 +580,12 @@ impl Worker {
             0,
             0,
             flags,
-        ) else {
-            return false;
-        };
-        deliver_if(&event, hit.target.pid, false, || source.allowed())
+        )?;
+        if !deliver_if(&event, hit.target.pid, false, || source.allowed()) {
+            return None;
+        }
+        self.keep_active(hit.target.pid);
+        Some(hit.target)
     }
 
     pub(super) fn scroll(
@@ -603,7 +612,10 @@ impl Worker {
             }
             let stopped = || !source.allowed();
             let stops = Stops::flag(&stopped);
-            let _ = self.focus_waking_checked(hit.target, hit.host, true, TakenBy::Agent, stops);
+            let wakes = hit.needs_wake(&self.pressed_panels);
+            let _ = self.reach(hit.target, hit.host, wakes, TakenBy::Agent, stops);
+        } else {
+            self.keep_active(hit.target.pid);
         }
         let Some(event) = scroll_event(
             self.source.as_deref(),

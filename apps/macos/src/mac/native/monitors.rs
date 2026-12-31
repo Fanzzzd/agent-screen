@@ -294,6 +294,25 @@ pub(crate) fn set_reopen_pid_activated_hook(hook: fn(i32)) {
     REOPEN_PID_ACTIVATED.get_or_init(|| hook);
 }
 
+/// Note the tracking regions given out so far, now and as each app starts, so
+/// an agent can hover in apps that start from here on.
+pub(crate) fn watch_launches() {
+    // WindowServer answers the reading, which may take a while.
+    let note = || drop(std::thread::spawn(crate::mac::input::note_regions));
+    note();
+    let center = objc2_app_kit::NSWorkspace::sharedWorkspace().notificationCenter();
+    let block = RcBlock::new(move |_: NonNull<objc2_foundation::NSNotification>| note());
+    // SAFETY: `block` captures nothing, so it may run on any thread.
+    unsafe {
+        observe(
+            &center,
+            objc2_app_kit::NSWorkspaceDidLaunchApplicationNotification,
+            None,
+            &block,
+        );
+    };
+}
+
 /// Count the system's front app changing, even for a moment, as when an
 /// app starts: each change takes key status from the windows Agent Screen
 /// focused in background apps, so input forwarders focus them again.

@@ -1,9 +1,10 @@
-use super::activation::Active;
+use super::activation::Lease;
 use super::drag_keys::KeptKeys;
 use super::drag_session::{Before, Carried};
 use super::forwarder::AgentStop;
 use super::hand_back::Restore;
 use super::held_chord::HeldKey;
+use super::hover::Hover;
 use super::routing::{Hit, hits, topmost_hit_in};
 use super::stamping::stamp_routing;
 use super::{Admit, Button, Refused, SSEventSetIntegerField};
@@ -14,7 +15,6 @@ use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
 };
-use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -55,10 +55,6 @@ pub(super) struct Worker {
     pub(super) source: Option<CFRetained<CGEventSource>>,
     pub(super) focused: Focus,
     pub(super) lost: Option<Lost>,
-    /// `ACTIVATIONS` when `focused` was focused.
-    pub(super) focused_at: Option<u64>,
-    /// The window that last had a click, and `ACTIVATIONS` then.
-    pub(super) woken: Option<(u32, u64)>,
     /// The user's windows whose key focus keys here took, one per app;
     /// handed back when the keys are done.
     pub(super) restore: Vec<Restore>,
@@ -73,9 +69,7 @@ pub(super) struct Worker {
     /// closes, they go to no other.
     pub(super) named: Option<WindowTarget>,
     /// The app told that it is active.
-    pub(super) active: Option<Active>,
-    /// Apps that get no activation.
-    pub(super) never_active: BTreeSet<i32>,
+    pub(super) active: Option<Lease>,
     /// File panels clicked since they opened: those take keys.
     pub(super) pressed_panels: Vec<u32>,
     /// Set when keys were refused, as their app's focused window was off
@@ -83,6 +77,8 @@ pub(super) struct Worker {
     pub(super) refused: Option<Refused>,
 
     pub(super) posted: Option<PostedDown>,
+    /// Where an agent left its pointer.
+    pub(super) hover: Option<Hover>,
     /// Chords an agent holds down, each owed its release.
     pub(super) held_keys: Vec<HeldKey>,
     /// The id the last held chord got.
@@ -126,18 +122,16 @@ impl Worker {
             source: CGEventSource::new(CGEventSourceStateID::HIDSystemState),
             focused: Focus::Never,
             lost: None,
-            focused_at: None,
-            woken: None,
             restore: Vec::new(),
             retry: None,
             known: None,
             named: None,
             active: None,
-            never_active: BTreeSet::new(),
             pressed_panels: Vec::new(),
             refused: None,
 
             posted: None,
+            hover: None,
             held_keys: Vec::new(),
             last_held: 0,
             cache: None,

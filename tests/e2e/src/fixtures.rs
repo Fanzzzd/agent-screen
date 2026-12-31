@@ -73,6 +73,18 @@ pub fn login_app() -> Result<PathBuf> {
     swift_app("login", "Login")
 }
 
+/// tools/hover.swift as an app: a button that shows while the pointer is over
+/// an area, and a native tooltip.
+pub fn hover_app() -> Result<PathBuf> {
+    swift_app("hover", "Hover")
+}
+
+/// tools/twowindows.swift as an app: two windows that count their clicks and
+/// hold the text they took.
+pub fn two_windows_app() -> Result<PathBuf> {
+    swift_app("twowindows", "TwoWindows")
+}
+
 /// tools/filepanel.swift as an app: a window whose app opens a file panel
 /// on a signal.
 pub fn file_panel_app() -> Result<PathBuf> {
