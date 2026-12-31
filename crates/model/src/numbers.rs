@@ -267,7 +267,7 @@ pub struct Stamp {
     view: u64,
     at: u64,
     kept: Option<Kept>,
-    /// The name the agent asked for it by, where its face doesn't hold it.
+    /// The name the agent asked for it by.
     said: Option<String>,
     /// Deliveries that are the action's own.
     own: u64,
@@ -287,8 +287,8 @@ impl Stamp {
         &self.face
     }
 
-    /// A name the element or, for a row, something in it must still have. A
-    /// face leaves it out where it is a text's words or a row's content.
+    /// The name the element or, for a row, something in it must still have.
+    /// The face leaves out a text's words and what a row holds.
     pub fn said(&self) -> Option<&str> {
         self.said.as_deref()
     }
@@ -475,36 +475,24 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
         }
     }
 
-    /// The number for an element the agent asked for by name, from a walk as
-    /// in [`Self::saw`]. The agent saw nothing else of that walk, so every
-    /// other number keeps naming what it did, and so does the element's own
-    /// one: where that may name another view by now, or doesn't hold the
-    /// name `said` ([`Stamp::said`]), the element gets a second number.
+    /// A number of its own for an element the agent asked for by its name,
+    /// `said`, from a walk as in [`Self::saw`]. The agent saw nothing else of
+    /// that walk, so every other number keeps naming what it did, also the
+    /// element's own. No read of the window hands this one out or renews what
+    /// it stands for, and a whole one ends it.
     pub fn found(
         &mut self,
         element: E,
         (face, frame): (Face, Option<Rect>),
-        said: Option<String>,
+        said: String,
         title: Option<&str>,
         at: Epoch,
     ) -> usize {
-        let known = self.known.get(&element).copied();
-        if let Some(n) = known
-            && said.is_none()
-            && self.stamp(n).is_some_and(|seen| seen.said.is_none())
-            && self.check(n, &face, title).is_ok()
-        {
-            return n;
-        }
         let n = self.fresh();
-        if known.is_some() {
-            self.elements.insert(n, element);
-        } else {
-            self.add(n, element);
-        }
+        self.elements.insert(n, element);
         self.saw(&[(n, face, frame)], title, at);
         if let Some(seen) = self.seen.get_mut(&n) {
-            seen.said = said;
+            seen.said = Some(said);
         }
         n
     }

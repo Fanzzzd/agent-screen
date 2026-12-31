@@ -49,11 +49,8 @@ pub(super) async fn number(
         .unwrap_or(found);
     let element = snapshot.elements[place].clone();
     let face = snapshot.faces[place].clone();
-    // The words of a text and what a row holds change under the same face.
-    let held = place == found && face.0.label.is_some() && face.0.role != "AXStaticText";
-    let said = (!held).then_some(name);
     Ok(core.update(cx, |c, _| {
         c.numbers(id, target.window_id)
-            .found(element, face, said, snapshot.title.as_deref(), epoch)
+            .found(element, face, name, snapshot.title.as_deref(), epoch)
     }))
 }

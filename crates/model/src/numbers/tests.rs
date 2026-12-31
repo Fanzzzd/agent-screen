@@ -646,50 +646,38 @@ fn a_tree_label_is_trimmed_and_an_empty_one_is_none() {
 fn finding_one_element_by_name_vouches_for_no_other() {
     let button = |label| face("AXButton", label);
     let mut numbers = Numbers::default();
-    numbers.renumber(vec!["row", "send"]);
+    numbers.renumber(vec!["row"]);
     let at = numbers.epoch();
-    let shown = [(0, button("Bob"), None), (1, button("Send"), None)];
-    numbers.saw(&shown, Some("Chat"), at);
+    numbers.saw(&[(0, button("Bob"), None)], Some("Chat"), at);
 
-    // The app shows Ann in Bob's element by now, and a new button.
-    let at = numbers.epoch();
-    let new = numbers.found("undo", (button("Undo"), None), None, Some("Chat"), at);
-    assert_eq!(new, 2);
-    assert_eq!(numbers.check(2, &button("Undo"), Some("Chat")), Ok(()));
+    // The app shows Ann in Bob's element by now. Ann by name is Ann, while
+    // the number the agent has for Bob isn't.
     let ann = button("Ann");
-    assert_eq!(numbers.check(0, &ann, Some("Chat")), Err(Stale::Face));
-
-    // Ann by name is Ann, while the number the agent has for Bob isn't.
-    let named = numbers.found("row", (ann.clone(), None), None, Some("Chat"), at);
-    assert_eq!(named, 3);
+    let named = numbers.found("row", (ann.clone(), None), "Ann".into(), Some("Chat"), at);
+    assert_eq!(named, 1);
     assert_eq!(numbers.get(named), Some(&"row"));
+    assert_eq!(numbers.stamp(named).and_then(Stamp::said), Some("Ann"));
     assert_eq!(numbers.check(named, &ann, Some("Chat")), Ok(()));
     assert_eq!(numbers.check(0, &ann, Some("Chat")), Err(Stale::Face));
-
-    // What still is as the agent saw it keeps its number.
-    let send = numbers.found("send", (button("Send"), None), None, Some("Chat"), at);
-    assert_eq!(send, 1);
-    // The next whole read goes back to one number each.
-    assert_eq!(numbers.renumber(vec!["row", "send", "undo"]), [0, 1, 2]);
-    assert_eq!(numbers.get(named), None);
 }
 
 #[test]
-fn a_name_the_face_leaves_out_goes_with_a_number_of_its_own() {
+fn no_read_renews_the_number_a_name_got() {
     let row = face("AXRow", "");
     let mut numbers = Numbers::default();
-    numbers.renumber(vec!["row"]);
     let at = numbers.epoch();
-    numbers.saw(&[(0, row.clone(), None)], Some("Tasks"), at);
-    let lunch = Some("Lunch".to_string());
-    let named = numbers.found("row", (row.clone(), None), lunch, Some("Tasks"), at);
-    assert_eq!(named, 1);
-    let stamp = numbers.stamp(named).expect("just found").clone();
+    let lunch = numbers.found("row", (row.clone(), None), "Lunch".into(), None, at);
+    // Another call reads the row, which holds something else by now.
+    let read = numbers.extend(vec!["row"])[0];
+    assert_ne!(read, lunch);
+    numbers.saw(&[(read, row.clone(), None)], None, at);
+    let stamp = numbers.stamp(lunch).expect("just found").clone();
     assert_eq!(stamp.said(), Some("Lunch"));
-    assert_eq!(numbers.stamp(0).and_then(Stamp::said), None);
+    assert_eq!(numbers.renumber(vec!["row"]), [read]);
+    assert_eq!(numbers.get(lunch), None);
     let live = Live {
         face: row,
-        title: Some("Tasks".into()),
+        title: None,
     };
     assert_eq!(stamp.edited(&live).said(), None);
 }
