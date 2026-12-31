@@ -91,7 +91,7 @@ pub(super) fn tools() -> Vec<Value> {
             "runs your steps and returns the window in front: its elements with their numbers, and a picture.",
             "Use it for any task that needs a screen, in place of open -a, AppleScript or screencapture.",
             "Prefer element to at. After each element the view writes \"at (x,y)\", its center in display pixels, and its size; at takes the same pixels.",
-            "hover brings up what most native apps show only under the pointer. When you know the name of the button you want there, send the hover and a click with that name in one call; the click fails safely if the button did not come up.",
+            "hover brings up what most native apps show only under the pointer. When you know the name of the button you want there, send the hover and a click with that name in one call; the click does nothing when no element has the name.",
             "Numbers are good for the latest view only; after a step that brings up or moves things, use name. The view shows whether a step worked, so don't look again.",
             "There is nothing to close or hand back: answer as soon as the view shows the result.",
             "cmd+c and cmd+x are refused, as the clipboard is the user's.",

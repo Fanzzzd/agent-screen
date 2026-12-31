@@ -267,6 +267,8 @@ pub struct Stamp {
     view: u64,
     at: u64,
     kept: Option<Kept>,
+    /// The name the agent asked for it by, where its face doesn't hold it.
+    said: Option<String>,
     /// Deliveries that are the action's own.
     own: u64,
     clock: Arc<Clock>,
@@ -285,6 +287,12 @@ impl Stamp {
         &self.face
     }
 
+    /// A name the element or, for a row, something in it must still have. A
+    /// face leaves it out where it is a text's words or a row's content.
+    pub fn said(&self) -> Option<&str> {
+        self.said.as_deref()
+    }
+
     /// For an action that runs within a [`Delivery`] of its own.
     #[must_use]
     pub fn delivering(self) -> Self {
@@ -301,6 +309,8 @@ impl Stamp {
             .filter(|now_titled| self.face.matches(&now.face) && !self.title.names(now_titled));
         Self {
             title: own.map_or(self.title, Title::of),
+            // The edit may have been of the very text that named it.
+            said: None,
             ..self
         }
     }
@@ -457,6 +467,7 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
                     view,
                     at: kept.map_or(at, |kept| kept.at),
                     kept,
+                    said: None,
                     own: 0,
                     clock: self.clock.clone(),
                 },
@@ -467,17 +478,20 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
     /// The number for an element the agent asked for by name, from a walk as
     /// in [`Self::saw`]. The agent saw nothing else of that walk, so every
     /// other number keeps naming what it did, and so does the element's own
-    /// one: where that may name another view by now, the element gets a
-    /// second number.
+    /// one: where that may name another view by now, or doesn't hold the
+    /// name `said` ([`Stamp::said`]), the element gets a second number.
     pub fn found(
         &mut self,
         element: E,
         (face, frame): (Face, Option<Rect>),
+        said: Option<String>,
         title: Option<&str>,
         at: Epoch,
     ) -> usize {
         let known = self.known.get(&element).copied();
         if let Some(n) = known
+            && said.is_none()
+            && self.stamp(n).is_some_and(|seen| seen.said.is_none())
             && self.check(n, &face, title).is_ok()
         {
             return n;
@@ -489,6 +503,9 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
             self.add(n, element);
         }
         self.saw(&[(n, face, frame)], title, at);
+        if let Some(seen) = self.seen.get_mut(&n) {
+            seen.said = said;
+        }
         n
     }
 

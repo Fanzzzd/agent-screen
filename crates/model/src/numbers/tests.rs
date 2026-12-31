@@ -653,23 +653,43 @@ fn finding_one_element_by_name_vouches_for_no_other() {
 
     // The app shows Ann in Bob's element by now, and a new button.
     let at = numbers.epoch();
-    let new = numbers.found("undo", (button("Undo"), None), Some("Chat"), at);
+    let new = numbers.found("undo", (button("Undo"), None), None, Some("Chat"), at);
     assert_eq!(new, 2);
     assert_eq!(numbers.check(2, &button("Undo"), Some("Chat")), Ok(()));
     let ann = button("Ann");
     assert_eq!(numbers.check(0, &ann, Some("Chat")), Err(Stale::Face));
 
     // Ann by name is Ann, while the number the agent has for Bob isn't.
-    let named = numbers.found("row", (ann.clone(), None), Some("Chat"), at);
+    let named = numbers.found("row", (ann.clone(), None), None, Some("Chat"), at);
     assert_eq!(named, 3);
     assert_eq!(numbers.get(named), Some(&"row"));
     assert_eq!(numbers.check(named, &ann, Some("Chat")), Ok(()));
     assert_eq!(numbers.check(0, &ann, Some("Chat")), Err(Stale::Face));
 
     // What still is as the agent saw it keeps its number.
-    let send = numbers.found("send", (button("Send"), None), Some("Chat"), at);
+    let send = numbers.found("send", (button("Send"), None), None, Some("Chat"), at);
     assert_eq!(send, 1);
     // The next whole read goes back to one number each.
     assert_eq!(numbers.renumber(vec!["row", "send", "undo"]), [0, 1, 2]);
     assert_eq!(numbers.get(named), None);
+}
+
+#[test]
+fn a_name_the_face_leaves_out_goes_with_a_number_of_its_own() {
+    let row = face("AXRow", "");
+    let mut numbers = Numbers::default();
+    numbers.renumber(vec!["row"]);
+    let at = numbers.epoch();
+    numbers.saw(&[(0, row.clone(), None)], Some("Tasks"), at);
+    let lunch = Some("Lunch".to_string());
+    let named = numbers.found("row", (row.clone(), None), lunch, Some("Tasks"), at);
+    assert_eq!(named, 1);
+    let stamp = numbers.stamp(named).expect("just found").clone();
+    assert_eq!(stamp.said(), Some("Lunch"));
+    assert_eq!(numbers.stamp(0).and_then(Stamp::said), None);
+    let live = Live {
+        face: row,
+        title: Some("Tasks".into()),
+    };
+    assert_eq!(stamp.edited(&live).said(), None);
 }

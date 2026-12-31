@@ -47,6 +47,14 @@ pub fn find(entries: &[Entry<'_>], name: &str) -> Result<usize, Miss> {
     }
 }
 
+/// Whether any of `entries` has the whole name `name`.
+pub fn says(entries: &[Entry<'_>], name: &str) -> bool {
+    let name = plain(name);
+    entries
+        .iter()
+        .any(|entry| entry.words.is_some_and(|words| plain(words) == name))
+}
+
 /// The table or list row the element at `place` is in, or is.
 pub fn row_of(entries: &[Entry<'_>], place: usize) -> Option<usize> {
     let mut depth = usize::MAX;
@@ -138,6 +146,8 @@ mod tests {
             entry("AXRow", "", 1),
             entry("AXButton", "Done", 1),
         ];
+        assert!(says(&table[1..4], " Lunch"));
+        assert!(!says(&table[4..], "Lunch"));
         assert_eq!(row_of(&table, 3), Some(1));
         assert_eq!(row_of(&table, 4), Some(4));
         assert_eq!(row_of(&table, 5), None);

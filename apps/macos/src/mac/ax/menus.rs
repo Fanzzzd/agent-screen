@@ -285,7 +285,7 @@ pub(crate) fn menu_items(item: &AXUIElement, first: usize) -> Option<Snapshot> {
     Some(Snapshot {
         tree: listed.lines.join("\n"),
         elements: listed.elements,
-        texts: vec![(0, None); listed.faces.len()],
+        texts: vec![(0, Ok(None)); listed.faces.len()],
         faces: listed.faces,
         title: None,
         completeness: Completeness::from_reasons(truncation),

@@ -59,11 +59,11 @@ pub(super) async fn window_state_action(
         verify_user_display_window_read(core, &binding, target, cx).await?;
     }
     if let Some(find) = find {
-        let number = name::number(core, id, target, find, cx).await?;
+        let number = name::number(core, id, target, find, cx).await;
         if binding.kind == crate::model::DisplayKind::User {
             verify_user_display_window_read(core, &binding, target, cx).await?;
         }
-        return Ok(json!({ "element": number }));
+        return Ok(json!({ "element": number? }));
     }
     let area = cg::display_bounds(id);
     let origin = (area.x, area.y);

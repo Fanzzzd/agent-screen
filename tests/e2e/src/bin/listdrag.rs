@@ -127,6 +127,8 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
         said_reply(&place),
     );
 
+    let first = named_first(c, id, list, row(0))?;
+
     let (cx, cy) = row(1);
     let clicked = c.call(
         "click",
@@ -135,8 +137,7 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
     report("a click selects a row", "sel=B", &clicked);
 
     // The gap under the last row, and the gap above the first.
-    let end = (x + 60, y + ROW * 4 - 3);
-    let moved = drag(row(0), end);
+    let moved = drag(row(0), (x + 60, y + ROW * 4 - 3));
     report(
         "a drag moves the first row to the end",
         "order=BCDA",
@@ -154,10 +155,10 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
         is_at(&place, row(3)),
         said_reply(&place),
     );
+    named_moved(c, id, list, first, row(3))?;
     let undone = key("cmd+z");
     report("cmd+z undoes the move", "order=ABCD", &undone);
-    let start = (x + 60, y + 3);
-    let moved = drag(row(3), start);
+    let moved = drag(row(3), (x + 60, y + 3));
     report(
         "a drag moves the last row to the start",
         "order=DABC",
@@ -182,6 +183,54 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
     );
     undisturbed(pointer, front, pid);
     Ok(())
+}
+
+/// A row's face says nothing of what it holds, only a name in it does.
+fn named_first(c: &Control, id: u64, list: u64, at: (i64, i64)) -> Result<u64> {
+    let first = named(&find(c, id, list, "A")?)?;
+    let place = locate(c, id, list, first);
+    check(
+        "a name in a row gives the row's place",
+        is_at(&place, at),
+        said_reply(&place),
+    );
+    let none = find(c, id, list, "Z");
+    check(
+        "a name nothing has is refused",
+        none.as_ref()
+            .is_err_and(|e| format!("{e:#}").contains("nothing in the window is named")),
+        said_reply(&none),
+    );
+    Ok(first)
+}
+
+fn named_moved(c: &Control, id: u64, list: u64, before: u64, at: (i64, i64)) -> Result<()> {
+    let place = locate(c, id, list, before);
+    check(
+        "the number a name got before never gives another row's place",
+        place.is_err() || is_at(&place, at),
+        said_reply(&place),
+    );
+    let place = locate(c, id, list, named(&find(c, id, list, "A")?)?);
+    check(
+        "the name gives the row's new place",
+        is_at(&place, at),
+        said_reply(&place),
+    );
+    Ok(())
+}
+
+/// Asks for the row that `name` is in, as `operate` does for a drag.
+fn find(c: &Control, id: u64, window: u64, name: &str) -> Result<Value> {
+    c.call(
+        "windowState",
+        json!({ "sessionKey": KEY, "displayId": id, "windowId": window,
+                "find": name, "row": true }),
+    )
+}
+
+fn named(found: &Value) -> Result<u64> {
+    found["element"].as_u64().context("no number")
 }
 
 fn undisturbed(pointer: Point, front: Option<i32>, pid: i64) {

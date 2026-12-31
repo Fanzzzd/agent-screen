@@ -58,11 +58,16 @@ pub(super) async fn numbered_element(
     };
     let named = ax::Named::new(number, element, target, stamp);
     let asked = named.clone();
-    let look = move || match ax::belongs(asked.element(), target, true) {
-        ax::Belongs::Here(_) if ax::left_page(asked.element(), target) => ax::Belongs::Gone,
-        found => found,
+    let look = move || {
+        let found = match ax::belongs(asked.element(), target, true) {
+            ax::Belongs::Here(_) if ax::left_page(asked.element(), target) => ax::Belongs::Gone,
+            found => found,
+        };
+        (found, asked.says())
     };
-    let live = match off(cx, look).await {
+    let (found, says) = off(cx, look).await;
+    let live = match found {
+        ax::Belongs::Here(_) if !says => return Err(stale(number, Stale::Face)),
         ax::Belongs::Here(live) => live,
         found => {
             return Err(named
