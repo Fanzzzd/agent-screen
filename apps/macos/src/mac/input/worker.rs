@@ -116,6 +116,8 @@ pub(super) struct Worker {
     /// saw its text: the next type call's first key waits
     /// `typing::KEY_SPACING_MS` after it.
     pub(super) last_key: Option<Instant>,
+    /// When this display's last typed space went out (`stamping::space_flags`).
+    pub(super) last_space: Option<Instant>,
 }
 
 impl Worker {
@@ -148,6 +150,7 @@ impl Worker {
             moved: false,
             seed: u64::from(std::process::id()) ^ 0x9e37_79b9_7f4a_7c15,
             last_key: None,
+            last_space: None,
         }
     }
 

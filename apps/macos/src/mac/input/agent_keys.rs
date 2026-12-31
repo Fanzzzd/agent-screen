@@ -6,7 +6,7 @@ use super::hand_back::TakenBy;
 use super::held_chord::HeldChord;
 use super::readback::{ReadbackOutcome, wait_readback_with};
 use super::routing::{focused_hit, hits};
-use super::stamping::{character_events, deliver_guarded, key_event, post_now};
+use super::stamping::{character_events, deliver_guarded, key_event, post_now, space_flags};
 use super::worker::Worker;
 use super::{
     Refused, Sent, app_or_host_front_cached, app_or_host_front_live, flags, on_agent_display,
@@ -14,8 +14,10 @@ use super::{
 };
 use crate::keychord::KeyChord;
 use crate::mac::app_turn;
+use crate::mac::devtools::engine;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
+use agent_screen_model::devtools::Engine;
 use agent_screen_model::key_window::PostGate;
 use objc2_core_graphics::CGEvent;
 use std::thread;
@@ -51,7 +53,8 @@ impl Forwarder {
     /// character per event: many apps read only the first character of a
     /// key event, so batching drops text. Newlines and tabs are the Return
     /// and Tab keys, so they submit and move between fields. The events
-    /// carry no modifiers, whatever the user holds down meanwhile. False
+    /// carry no modifiers, whatever the user holds down meanwhile, but for
+    /// Option on some spaces in Chromium (`stamping::space_flags`). False
     /// when no window on the display can take the text.
     pub(crate) async fn type_text(&self, text: String, within: Rect, gate: PostGate) -> Sent {
         let stopped = self.stopped.clone();
@@ -89,24 +92,48 @@ impl Forwarder {
             }
             // A field that says what it holds is read back after, unless
             // Return or Tab moves on from it.
-            let field = (!text.contains(['\n', '\r', '\t']))
+            let navigates = |c| matches!(c, '\n' | '\r' | '\t');
+            let stays = !text.contains(navigates);
+            let spaced = text
+                .split(navigates)
+                .next()
+                .is_some_and(|s| s.contains(' '));
+            let focused = (stays || spaced)
                 .then(|| crate::mac::ax::focused_text(target))
-                .flatten()
-                .and_then(|f| {
-                    let before = crate::mac::ax::string_attribute(&f, "AXValue")?;
-                    Some((f, before))
-                });
+                .flatten();
+            // Until Return or Tab, which may move to another field.
+            let mut spaces_pair = spaced
+                && focused
+                    .as_ref()
+                    .is_some_and(|f| !crate::mac::ax::may_be_web_terminal(f))
+                && engine(target.pid) == Some(Engine::Chromium);
+            let field = focused.filter(|_| stays).and_then(|f| {
+                let before = crate::mac::ax::string_attribute(&f, "AXValue")?;
+                Some((f, before))
+            });
             let (typed, end) = stream_keys_with(
                 w,
                 &text,
                 &is_stopped,
-                |w, character| character_events(w.source.as_deref(), character),
-                |w, _, (down, up)| {
+                |w, character| {
+                    let (down, up) = character_events(w.source.as_deref(), character)?;
+                    let space = character == ' ';
+                    spaces_pair &= !navigates(character);
+                    if space && spaces_pair {
+                        let since = w.last_space.map(|at| at.elapsed());
+                        CGEvent::set_flags(Some(&down), space_flags(since));
+                    }
+                    Some((down, up, space))
+                },
+                |w, _, (down, up, space)| {
                     let press =
                         deliver_agent_key(w, target, host, gate, &is_stopped, &down, |worker| {
                             // The press took the turn.
                             post_now(&up, target.pid, true);
                             worker.last_key = Some(Instant::now());
+                            if space {
+                                worker.last_space = worker.last_key;
+                            }
                         });
                     if press == KeyDelivery::Sent {
                         thread::sleep(Duration::from_millis(4));

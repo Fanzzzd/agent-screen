@@ -13,6 +13,7 @@
 </head>
 <body>
 <p><label for="slow">Street (busy page)</label><br><input id="slow" aria-label="Street busy" autocomplete="off"></p>
+<p><label for="term">Terminal</label><br><textarea id="term" class="xterm-helper-textarea" aria-label="Terminal keys" rows="1"></textarea></p>
 <p><label for="ctl">Street (controlled)</label><br><input id="ctl" aria-label="Street controlled" autocomplete="off"></p>
 <p><label for="lossy">Street (drops fast keys)</label><br><input id="lossy" aria-label="Street lossy" autocomplete="off"></p>
 <ul id="list"></ul>
@@ -21,6 +22,8 @@
   const busy = (ms) => { const end = performance.now() + ms; while (performance.now() < end) {} };
   const suggest = (q) => { list.innerHTML = q ? [1,2,3].map(i => `<li>${q} ${i} Main St</li>`).join('') : ''; };
   // A page that works hard on every keystroke: 40 ms of script per input.
+  const term = document.getElementById('term');
+  term.addEventListener('keydown', (e) => { if (e.altKey) { e.preventDefault(); term.value += '^['; } });
   const slow = document.getElementById('slow');
   slow.addEventListener('input', () => { busy(40); suggest(slow.value); });
   // A controlled field, as React renders one: the page keeps the value and
