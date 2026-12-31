@@ -47,12 +47,14 @@ pub fn find(entries: &[Entry<'_>], name: &str) -> Result<usize, Miss> {
     }
 }
 
-/// Whether any of `entries` has the whole name `name`.
+/// Whether the first of `entries`, read from it down, has the whole name
+/// `name`, or is the row of something in it that has.
 pub fn says(entries: &[Entry<'_>], name: &str) -> bool {
     let name = plain(name);
-    entries
-        .iter()
-        .any(|entry| entry.words.is_some_and(|words| plain(words) == name))
+    entries.iter().enumerate().any(|(i, entry)| {
+        entry.words.is_some_and(|words| plain(words) == name)
+            && (i == 0 || row_of(entries, i) == Some(0))
+    })
 }
 
 /// The table or list row the element at `place` is in, or is.
@@ -146,11 +148,23 @@ mod tests {
             entry("AXRow", "", 1),
             entry("AXButton", "Done", 1),
         ];
-        assert!(says(&table[1..4], " Lunch"));
-        assert!(!says(&table[4..], "Lunch"));
         assert_eq!(row_of(&table, 3), Some(1));
         assert_eq!(row_of(&table, 4), Some(4));
         assert_eq!(row_of(&table, 5), None);
         assert_eq!(row_of(&table, 9), None);
+    }
+
+    #[test]
+    fn a_row_says_what_it_holds_itself_and_not_what_a_row_in_it_holds() {
+        let lunch = entry("AXStaticText", "Lunch", 3);
+        let row = [entry("AXRow", "", 1), entry("AXCell", "", 2), lunch];
+        assert!(says(&row, " Lunch"));
+        assert!(!says(&row, "Dinner"));
+        let outer = [entry("AXRow", "", 1), entry("AXRow", "", 2), lunch];
+        assert!(!says(&outer, "Lunch"));
+        assert!(says(&outer[1..], "Lunch"));
+        assert!(says(&[lunch], "Lunch"));
+        assert!(!says(&[entry("AXGroup", "", 0), lunch], "Lunch"));
+        assert!(!says(&[], "Lunch"));
     }
 }

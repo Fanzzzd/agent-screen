@@ -329,7 +329,7 @@ pub(crate) fn left_page(element: &AXUIElement, target: WindowTarget) -> bool {
         .is_ok_and(|now| now.completeness.is_complete() && !listed(&now.elements))
 }
 
-/// Whether the element, or for a row anything in it, has the whole name
+/// Whether the element, or for a row something it holds, has the whole name
 /// `name` now.
 pub(crate) fn says(element: &Element, target: WindowTarget, name: &str) -> bool {
     let row = string_attribute(element, "AXRole").as_deref() == Some("AXRow");

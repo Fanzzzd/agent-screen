@@ -99,12 +99,11 @@ impl Named {
             self.judge(belongs(self.element(), self.window, true))?;
             return Err(Unfit::Moved);
         }
+        // The name first: the window's title, read last, then vouches for the
+        // view the name was read in.
+        let says = self.says();
         let live = self.judge(belongs(self.element(), self.window, true))?;
-        if self.says() {
-            Ok(live)
-        } else {
-            Err(Unfit::Stale(Stale::Face))
-        }
+        says.then_some(live).ok_or(Unfit::Stale(Stale::Face))
     }
 
     /// Whether it still has the name it was asked for by. Asks the app.
