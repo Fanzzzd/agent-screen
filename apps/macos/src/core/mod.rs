@@ -580,6 +580,42 @@ pub(crate) fn watch_colorsync(core: Entity<Core>, cx: &mut App) {
     .detach();
 }
 
+/// Remove the desktop pictures no display has used for weeks, a minute after
+/// launch and then once a day. The installed app does it for every instance,
+/// as they share the folder; a test or development instance never does.
+pub(crate) fn watch_pictures(cx: &mut App) {
+    use crate::mac::app;
+    if agent_screen_mcp::endpoint::instance().is_some() {
+        return;
+    }
+    cx.spawn(async move |cx: &mut AsyncApp| {
+        let mut wait = Duration::from_mins(1);
+        loop {
+            cx.background_executor().timer(wait).await;
+            wait = Duration::from_hours(24);
+            let unused = cx
+                .background_executor()
+                .spawn(async { app::unused_pictures() })
+                .await;
+            let Some(unused) = unused else { continue };
+            let online = cx.update(|_| app::Screens::online(objc2::MainThreadMarker::new()?));
+            let Some(screens) = online else {
+                tracing::info!("kept unused desktop pictures: the displays aren't settled");
+                continue;
+            };
+            // The screens come back to be dropped on the main thread.
+            let _screens = cx
+                .background_executor()
+                .spawn(async move {
+                    screens.remove_unneeded(&unused);
+                    screens
+                })
+                .await;
+        }
+    })
+    .detach();
+}
+
 /// Once a second while this app has displays, move the system's alerts and
 /// prompts that landed on one to the user's main display.
 pub(crate) fn watch_alerts(core: Entity<Core>, cx: &mut App) {
@@ -693,6 +729,7 @@ fn label_soon(id: DisplayId, cx: &mut Context<Core>) {
                     let (look, wears) = cx
                         .background_executor()
                         .spawn(async move {
+                            look.mark_used();
                             let wears = look.wears();
                             (look, wears)
                         })

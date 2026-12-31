@@ -78,6 +78,7 @@ objc2-core-video = { version = "0.3", default-features = false, features = ["CVB
 objc2-application-services = "0.3"
 libc.workspace = true
 rustc-demangle = "0.1"
+rustix.workspace = true
 dispatch2 = "0.3"
 objc2-user-notifications = "0.3"
 objc2-quartz-core = "0.3"
