@@ -432,11 +432,12 @@ jobs:
         # vendored renderer and GPUI, whose debug-only styles a view could
         # call, and reuses what clippy checked of the rest. Dependencies,
         # build scripts and native code also see the profile, so only a pull
-        # request that changes nothing but our Rust code and docs takes it.
+        # request that changes nothing but our Rust code, docs and the
+        # e2e tools, which the scripts compile themselves, takes it.
         run: |
           set -euo pipefail
           changed="$(git diff --name-only --no-renames HEAD^1 HEAD)"
-          others="$(awk '/(^|\/)build\.rs$/ || !/^(apps|crates|tests)\/.*\.rs$|\.md$|^\.github\//' <<<"$changed")"
+          others="$(awk '/(^|\/)build\.rs$/ || !/^(apps|crates|tests)\/.*\.rs$|^tests\/e2e\/tools\/.*\.swift$|\.md$|^\.github\//' <<<"$changed")"
           if [[ -n "$others" ]]; then
             printf 'Full release check, for:\n%s\n' "$others"
             cargo check --release --locked -p agent-screen
