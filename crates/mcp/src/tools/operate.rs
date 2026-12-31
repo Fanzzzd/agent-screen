@@ -369,6 +369,9 @@ impl Run<'_> {
         use ComputerActionParam as A;
         use ElementActionParam as E;
         let drag = step.r#do == Do::Drag;
+        if !drag && step.to_name.is_some() {
+            return Err(ControlError::invalid("only drag takes to_name"));
+        }
         if step.r#do == Do::Key && step.name.is_some() {
             return Err(ControlError::invalid(
                 "key goes to the field that has focus, so it takes no name. Click the field in a step before it",

@@ -474,11 +474,16 @@ async fn a_name_the_host_does_not_find_stops_before_the_step() {
 
 #[tokio::test]
 async fn a_key_takes_no_name() {
-    let (control, calls) = scripted(operated(vec![]));
-    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
-    call("operate", &open, &control).await.unwrap();
-    let steps = args(json!({ "steps": [{ "do": "key", "name": "Search", "text": "Return" }] }));
-    let said = said(&call("operate", &steps, &control).await.unwrap());
-    assert!(said.contains("takes no name"), "{said}");
-    assert!(!methods(&calls).contains(&"key".to_string()));
+    for (field, why) in [
+        ("name", "takes no name"),
+        ("to_name", "only drag takes to_name"),
+    ] {
+        let (control, calls) = scripted(operated(vec![]));
+        let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+        call("operate", &open, &control).await.unwrap();
+        let steps = args(json!({ "steps": [{ "do": "key", field: "Search", "text": "Return" }] }));
+        let said = said(&call("operate", &steps, &control).await.unwrap());
+        assert!(said.contains(why), "{said}");
+        assert!(!methods(&calls).contains(&"key".to_string()));
+    }
 }
