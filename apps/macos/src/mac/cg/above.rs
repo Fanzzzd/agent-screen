@@ -3,6 +3,7 @@ use super::windows::{alpha_of, list_raw, owner_of};
 use super::{active_displays, display_bounds, hit_window_at, window_display_role};
 use crate::model::Rect;
 use crate::num::own_pid;
+use agent_screen_model::pointer_geometry::clip_bounds;
 use objc2_core_graphics::CGWindowListOption;
 
 struct AboveScan<'a> {
@@ -18,14 +19,6 @@ struct AboveScan<'a> {
     /// `(window_id, bounds, is_dock)` for non-desktop, visible, user-screen
     /// windows strictly above `window`.
     above: Vec<(u32, Rect, bool)>,
-}
-
-fn rect_intersection(a: Rect, b: Rect) -> Option<Rect> {
-    let x = a.x.max(b.x);
-    let y = a.y.max(b.y);
-    let max_x = a.max_x().min(b.max_x());
-    let max_y = a.max_y().min(b.max_y());
-    (max_x > x && max_y > y).then(|| Rect::new(x, y, max_x - x, max_y - y))
 }
 
 impl<'a> AboveScan<'a> {
@@ -153,11 +146,11 @@ impl WindowProbe {
     fn sample(self, mut hit_at: impl FnMut((f64, f64)) -> Option<u32>) -> Vec<Rect> {
         let bounds = self.bounds;
         let mut occluders = Vec::new();
-        for (id, b, is_dock) in self.above {
+        for &(id, b, is_dock) in &self.above {
             if is_dock {
                 continue;
             }
-            let Some(inter) = rect_intersection(b, bounds) else {
+            let Some(inter) = clip_bounds(b, bounds) else {
                 continue;
             };
             let samples = [
@@ -169,7 +162,14 @@ impl WindowProbe {
             ];
             let clickable = match hit_at(samples[0]) {
                 None => true,
-                Some(hit) => hit == id || samples[1..].iter().any(|&p| hit_at(p) == Some(id)),
+                Some(hit) if hit == id => true,
+                // macOS shows banners in a full-screen click-through window.
+                // Its rect says nothing about where it takes a press, so the
+                // live hit check decides at the pointer.
+                Some(hit) => {
+                    self.above.iter().any(|&(above, _, _)| above == hit)
+                        && samples[1..].iter().any(|&p| hit_at(p) == Some(id))
+                }
             };
             if clickable {
                 occluders.push(b);
@@ -231,6 +231,14 @@ mod above_tests {
         let probe = probe_under(OVER, |_| Some(BAR), 9);
         assert!(probe.covered && !probe.menu);
         assert_eq!(probe.sample(|_| Some(9)), [OVER]);
+    }
+
+    #[test]
+    fn a_notification_banner_blocks_only_itself() {
+        let banner = Rect::new(400., 100., 200., 80.);
+        let probe = probe_under(Rect::new(0., 0., 1280., 800.), |_| Some(BAR), 77);
+        let hit = |at| Some(if banner.contains(at) { 9 } else { 999 });
+        assert!(!probe.covered && probe.sample(hit).is_empty());
     }
 
     #[test]

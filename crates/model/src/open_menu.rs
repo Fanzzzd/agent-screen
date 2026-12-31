@@ -216,6 +216,16 @@ pub struct Aim {
     pub window: u32,
     /// As the screenshot showed it.
     pub alpha: f64,
+    /// Where the screenshot or the click reply put it, in global points.
+    pub bounds: Rect,
+}
+
+/// Whether two frames of a window are the same. A frame that went through
+/// screenshot pixels is off by less than a point.
+pub fn same_frame(a: &Rect, b: &Rect) -> bool {
+    [a.x - b.x, a.y - b.y, a.width - b.width, a.height - b.height]
+        .iter()
+        .all(|d| d.abs() < 1.0)
 }
 
 /// A pop-up named in a click reply, in the screenshot pixels the agent received.
@@ -225,28 +235,43 @@ pub struct ReportedPopup {
     pub frame: Rect,
 }
 
-/// The screenshot and the click reply name different pop-ups at the point.
+/// The screenshot and the click reply name different pop-ups at the point, or
+/// put the same one at different places.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct ConflictingPopups;
 
 impl ReportedPopup {
-    /// The reply can name a panel that closed before the screenshot.
-    /// Never substitute that panel for a different pop-up shown over it.
+    /// What a real click is aimed at, given what a screenshot showed at its
+    /// point (`shown`). For a pop-up that no screenshot settled since the
+    /// reply: one that shows it elsewhere can be a zoom of another part of the
+    /// display, so the agent may only know the place in the reply.
+    ///
+    /// `area` is the display, in global points, and `scale` its screenshot
+    /// pixels per point.
     pub fn real_click_aim(
         self,
         pixel: (f64, f64),
         shown: Option<Aim>,
+        area: Rect,
+        scale: f64,
     ) -> Result<Option<Aim>, ConflictingPopups> {
-        if !self.frame.contains(pixel) {
-            return Ok(shown);
-        }
+        let bounds = Rect::new(
+            area.x + self.frame.x / scale,
+            area.y + self.frame.y / scale,
+            self.frame.width / scale,
+            self.frame.height / scale,
+        );
         match shown {
-            Some(aim) if aim.window != self.window => Err(ConflictingPopups),
-            Some(_) => Ok(shown),
+            Some(aim) if aim.window == self.window => same_frame(&aim.bounds, &bounds)
+                .then_some(shown)
+                .ok_or(ConflictingPopups),
+            _ if !self.frame.contains(pixel) => Ok(shown),
+            Some(_) => Err(ConflictingPopups),
             // Without a screenshot of this panel only visibility is known.
             None => Ok(Some(Aim {
                 window: self.window,
                 alpha: 0.0,
+                bounds,
             })),
         }
     }
@@ -273,19 +298,24 @@ pub fn aimed_popup(shown: &[Listed], at: (f64, f64)) -> Option<Aim> {
     Some(Aim {
         window: popup.window,
         alpha: popup.alpha,
+        bounds: popup.bounds,
     })
 }
 
 /// Whether a click at `at` still reaches the pop-up it is aimed at, in
 /// the windows a press can reach now (`now`, front to back): the front-most
 /// visible window at the point is that pop-up, no fainter than it was
-/// shown. Told by the window alone, not by its shape again: a pop-up whose
-/// larger window moved or shrank is still the pop-up. Otherwise it closed,
-/// moved off the point, as a panel the app reuses for the next card, is
-/// fading out, or another window covers it.
+/// shown and with the same frame. Told by the window alone, not by its shape
+/// again: a pop-up whose larger window moved or shrank is still the pop-up.
+/// Otherwise it closed, is fading out, another window covers it, or it moved
+/// or changed size, as a panel the app reuses for the next card: another
+/// item is then at the point.
 pub fn aim_holds(aim: &Aim, at: (f64, f64), now: &[Listed]) -> bool {
-    front_at(now, at)
-        .is_some_and(|(front, _)| front.window == aim.window && front.alpha >= aim.alpha * 0.99)
+    front_at(now, at).is_some_and(|(front, _)| {
+        front.window == aim.window
+            && front.alpha >= aim.alpha * 0.99
+            && same_frame(&front.bounds, &aim.bounds)
+    })
 }
 
 /// Whether a click at `at`, global points, may go out: it is not aimed at a
@@ -297,13 +327,19 @@ fn click_may_go(shown: &[Listed], at: (f64, f64), now: &[Listed]) -> bool {
     aimed_popup(shown, at).is_none_or(|aim| aim_holds(&aim, at, now))
 }
 
+/// A window and its frame, in global points.
+pub type Framed = (u32, Rect);
+
 /// Whether a press aimed at pop-up `aim` may go out, as it is about to:
-/// the window it hits (`hit`, the window that takes the press and the
-/// app's window hosting it) is that pop-up. Checked after every wait
-/// before the press, so one that closed meanwhile gets nothing, and
-/// neither does the window under it.
-pub fn press_reaches(aim: u32, hit: Option<(u32, u32)>) -> bool {
-    hit.is_some_and(|(target, host)| target == aim || host == aim)
+/// one of the windows it hits (`hit`, the app's window and the one that
+/// takes the press, which can be a view another process draws in it) is
+/// that pop-up, with the frame the agent saw. Checked after every wait
+/// before the press, so one that closed, moved or changed size meanwhile
+/// gets nothing, and neither does the window under it.
+pub fn press_reaches(aim: Framed, hit: Option<[Framed; 2]>) -> bool {
+    hit.into_iter()
+        .flatten()
+        .any(|(window, frame)| window == aim.0 && same_frame(&frame, &aim.1))
 }
 
 /// Why a loan with the user's pointer pressed nothing: its click or drag
@@ -321,6 +357,9 @@ pub fn typed_into_menu(seen: &[u32], after: &[u32]) -> bool {
 }
 
 #[cfg(test)]
+mod frame_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
 
@@ -332,6 +371,9 @@ mod tests {
             bounds: Rect::new(2900.0, 300.0, 200.0, 300.0),
         }
     }
+
+    /// A display whose screenshot pixels are its global points.
+    const PLAIN: Rect = Rect::new(0.0, 0.0, 1280.0, 800.0);
 
     const DISPLAY: Rect = Rect::new(2000.0, 0.0, 1280.0, 800.0);
 
@@ -479,8 +521,6 @@ mod tests {
         ));
         let aim = aimed_popup(&shown, at).unwrap();
         assert!(aim_holds(&aim, at, &shown));
-        assert!(press_reaches(aim.window, Some((5, 5))));
-        assert!(!press_reaches(aim.window, Some((1, 1))));
     }
 
     #[test]
@@ -492,7 +532,7 @@ mod tests {
         let at = (2400.0, 200.0);
         let shown = aimed_popup(&[main()], at);
         let aim = popup
-            .real_click_aim((400.0, 200.0), shown)
+            .real_click_aim((400.0, 200.0), shown, DISPLAY, 1.0)
             .unwrap()
             .expect("reported panel");
         assert!(!aim_holds(&aim, at, &[main()]));
@@ -503,7 +543,10 @@ mod tests {
         };
         assert!(!aim_holds(&aim, at, &[hidden, main()]));
         assert!(aim_holds(&aim, at, &[card(2), main()]));
-        assert_eq!(popup.real_click_aim((540.0, 200.0), shown), Ok(None));
+        assert_eq!(
+            popup.real_click_aim((540.0, 200.0), shown, PLAIN, 1.0),
+            Ok(None)
+        );
     }
 
     #[test]
@@ -519,7 +562,10 @@ mod tests {
         assert_eq!(shown.map(|a| a.window), Some(above.window));
         let now = [panel, main()];
         assert!(!aim_holds(&shown.unwrap(), at, &now));
-        assert_eq!(popup.real_click_aim(at, shown), Err(ConflictingPopups));
+        assert_eq!(
+            popup.real_click_aim(at, shown, PLAIN, 1.0),
+            Err(ConflictingPopups)
+        );
     }
 
     #[test]
@@ -530,8 +576,11 @@ mod tests {
         };
         let at = (2400.0, 200.0);
         let shown = aimed_popup(&[card(2), main()], at);
-        assert_eq!(popup.real_click_aim(at, shown), Ok(shown));
-        assert_eq!(popup.real_click_aim((100.0, 100.0), shown), Ok(shown));
+        assert_eq!(popup.real_click_aim(at, shown, PLAIN, 1.0), Ok(shown));
+        assert_eq!(
+            popup.real_click_aim((100.0, 100.0), shown, PLAIN, 1.0),
+            Ok(shown)
+        );
     }
 
     #[test]
@@ -543,7 +592,8 @@ mod tests {
             aimed_popup(&seen, inside),
             Some(Aim {
                 window: 2,
-                alpha: 1.0
+                alpha: 1.0,
+                bounds: card(2).bounds,
             })
         );
         // Still open: the click goes out.
@@ -644,13 +694,25 @@ mod tests {
 
     #[test]
     fn a_press_goes_out_only_onto_the_pop_up_it_is_aimed_at() {
-        // The pop-up takes the press itself.
-        assert!(press_reaches(2, Some((2, 2))));
-        // A view another process draws in it.
-        assert!(press_reaches(2, Some((30, 2))));
+        let popup = (2, card(2).bounds);
+        let view = (30, popup.1.inset(12.0, 12.0));
+        // The pop-up takes the press itself, or a view another process
+        // draws in it does.
+        for hit in [[popup, popup], [popup, view]] {
+            assert!(press_reaches(popup, Some(hit)));
+        }
+        // Screenshot pixels put the frame less than a point off.
+        assert!(press_reaches(
+            (2, popup.1.offset(0.9, -0.9)),
+            Some([popup; 2])
+        ));
+        // It moved or changed size.
+        for frame in [popup.1.offset(0.0, -15.0), popup.1.inset(0.0, -10.0)] {
+            assert!(!press_reaches(popup, Some([(2, frame), view])));
+        }
         // It closed: the window under it is there, or nothing.
-        assert!(!press_reaches(2, Some((1, 1))));
-        assert!(!press_reaches(2, None));
+        assert!(!press_reaches(popup, Some([(1, main().bounds); 2])));
+        assert!(!press_reaches(popup, None));
     }
 
     #[test]

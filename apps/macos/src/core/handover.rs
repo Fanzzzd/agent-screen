@@ -135,17 +135,8 @@ impl Core {
         }
     }
 
-    pub(crate) fn return_handovers(
-        &mut self,
-        id: DisplayId,
-        moving: &[u32],
-        cx: &mut Context<Self>,
-    ) {
-        self.return_handovers_with(id, moving, Vec::new(), cx);
-    }
-
-    /// `return_handovers`, with the panels an earlier look `found`.
-    fn return_handovers_with(
+    /// `found`: the panels an earlier look found.
+    pub(super) fn return_handovers(
         &mut self,
         id: DisplayId,
         moving: &[u32],
@@ -534,9 +525,7 @@ impl Core {
                     let req_seq = self.window_request_seq.get(&display).copied();
                     if super::hooks::ui_ready() {
                         cx.defer(move |cx| {
-                            super::hooks::hand_over_with_seq(
-                                target, None, display, false, req_seq, cx,
-                            );
+                            super::hooks::hand_over_with_seq(target, display, req_seq, cx);
                         });
                     }
                 }
@@ -621,8 +610,12 @@ async fn run_one_handover_return(
     // Read again for each window: the user may turn the setting off while an
     // earlier one moves (rule 10).
     let enabled = core.read_with(cx, |c, _| c.displays.transit.enabled);
-    if let Some(to) = ctx.transit_for(target)
+    let when = if let Some(to) = ctx.transit_for(target)
         && dest(enabled, ReturnCause::SessionStopped, home.as_ref(), true) == Dest::Transit
+        && !cx
+            .background_executor()
+            .spawn(async move { crate::dismissal::ordered_out(target) })
+            .await
     {
         match crate::transit::send(core, to, target, home, &ctx.from_label, cx).await {
             crate::transit::Sent::Waits => {
@@ -670,14 +663,14 @@ async fn run_one_handover_return(
                 );
                 return TargetStep::Done;
             }
-            crate::transit::Sent::Failed => {}
+            crate::transit::Sent::Failed => LeftWhen::AfterTransit,
         }
-    }
-    let rollback = given.clone();
-    let when = match ctx.panel(target) {
-        Some(_) => LeftWhen::OnAnother,
-        None => LeftWhen::OffDisplay,
+    } else if ctx.panel(target).is_some() {
+        LeftWhen::OnAnother
+    } else {
+        LeftWhen::OffDisplay
     };
+    let rollback = given.clone();
     let Some(task) = super::hooks::send_home_if_there(target, id, Some(given), when, cx) else {
         moving.settled();
         this.update(cx, |core, _| {

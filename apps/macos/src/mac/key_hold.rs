@@ -664,6 +664,7 @@ unsafe extern "C-unwind" fn seen(
                 .exec_async(|| super::native::send(super::native::Native::StopChord));
             std::ptr::null_mut()
         }
+        State::Holding { yielding: true, .. } if !ours && viewer_takes(kind) => event.as_ptr(),
         State::Holding {
             id,
             hold,
@@ -724,6 +725,15 @@ unsafe extern "C-unwind" fn seen(
             std::ptr::null_mut()
         }
     }
+}
+
+/// Whether the user's mouse event goes to an agent's app through the Viewer,
+/// not to the front app whose input a menu's hold keeps.
+fn viewer_takes(kind: CGEventType) -> bool {
+    !matches!(
+        kind,
+        CGEventType::KeyDown | CGEventType::KeyUp | CGEventType::FlagsChanged
+    ) && super::viewer_input::portal::is_active()
 }
 
 /// What the hold sees of a tapped event: its kind, and its key code or

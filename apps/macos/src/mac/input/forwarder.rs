@@ -114,15 +114,23 @@ impl Forwarder {
                 }
                 let mut worker = Worker::new();
                 loop {
-                    // A hand-back that failed runs again on its own, unless
-                    // other input comes first.
-                    let job = match worker.retry.clone() {
-                        Some((at, stopped)) => {
+                    // A hand-back that failed runs again on its own, and an
+                    // activation ends on its own, unless other input comes
+                    // first.
+                    let retry = worker.retry.clone();
+                    let idle = worker.active.as_ref().map(|active| active.until);
+                    let job = match retry.iter().map(|(at, _)| *at).chain(idle).min() {
+                        Some(at) => {
                             match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                                 Ok(job) => job,
                                 Err(mpsc::RecvTimeoutError::Timeout) => {
-                                    worker.retry_hand_backs(&stopped);
-                                    crate::mac::app_turn::job_done();
+                                    if let Some((_, stopped)) = retry.filter(|(due, _)| *due == at)
+                                    {
+                                        worker.retry_hand_backs(&stopped);
+                                        crate::mac::app_turn::job_done();
+                                    } else {
+                                        worker.active = None;
+                                    }
                                     continue;
                                 }
                                 Err(mpsc::RecvTimeoutError::Disconnected) => break,

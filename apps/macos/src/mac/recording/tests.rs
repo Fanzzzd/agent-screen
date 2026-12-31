@@ -208,45 +208,6 @@ fn stop_failure_keeps_privacy_attached_and_marks_compromised() {
 }
 
 #[test]
-fn fail_closed_arms_and_unlinks_both_files_before_stop_stream() {
-    use super::privacy_runtime::{discard_compromised_file, fail_closed_order};
-
-    let dir = tempfile::tempdir().unwrap();
-    let video = dir.path().join("order.mp4");
-    let sound = dir.path().join(".order.sound.mov");
-    fs_err::write(&video, b"video").unwrap();
-    fs_err::write(&sound, b"sound").unwrap();
-    let (_vs, video_cb, _vrx) = CallbackHandle::new();
-    let (_ss, sound_cb, _srx) = CallbackHandle::new();
-
-    let events = std::cell::RefCell::new(Vec::new());
-    fail_closed_order(
-        || {
-            discard_compromised_file(&video, &video_cb);
-            events.borrow_mut().push("unlink_video");
-            discard_compromised_file(&sound, &sound_cb);
-            events.borrow_mut().push("unlink_sound");
-        },
-        || {
-            assert!(
-                !video.exists(),
-                "video file must already be unlinked BEFORE stop_stream runs"
-            );
-            assert!(
-                !sound.exists(),
-                "sound file must already be unlinked BEFORE stop_stream runs"
-            );
-            events.borrow_mut().push("stop_video");
-            events.borrow_mut().push("stop_sound");
-        },
-    );
-    assert_eq!(
-        *events.borrow(),
-        vec!["unlink_video", "unlink_sound", "stop_video", "stop_sound"]
-    );
-}
-
-#[test]
 fn mark_compromised_does_not_wake_wait_for_blackout_until_unlink_finishes() {
     use super::privacy::{PrivacyTracker, WorkerDispatch};
     use super::privacy_runtime::discard_compromised_file;

@@ -5,6 +5,7 @@ use super::forwarder::Forwarder;
 use super::hand_back::TakenBy;
 use super::held_chord::HeldChord;
 use super::readback::{ReadbackOutcome, wait_readback_with};
+use super::routing::{focused_hit, hits};
 use super::stamping::{character_events, deliver_guarded, key_event, post_now};
 use super::worker::Worker;
 use super::{
@@ -191,7 +192,6 @@ impl Forwarder {
         self.run(move |w| w.remember(window, TakenBy::Agent)).await;
     }
 
-    /// Send keys to `target` from now on, as a click on it would.
     /// Make the first window of an app just started in the background
     /// take clicks: see `Worker::wake`.
     /// Spend the click a new window drops, without waiting for it: finding
@@ -236,6 +236,38 @@ impl Forwarder {
                 };
                 let _ = w.wake_strip_checked(target, target, bounds, WakeKind::Borrowed, stops);
             }
+        })
+        .await;
+    }
+
+    /// Send the next keys to `target`. The keys wake it themselves: a wake
+    /// is a click, which orders the window above the user's.
+    pub(crate) async fn aim(&self, target: WindowTarget) {
+        let stopped = self.stopped.clone();
+        self.run(move |w| {
+            if !stopped.is_set() {
+                w.select_target(target, target);
+                w.known = None;
+            }
+        })
+        .await;
+    }
+
+    /// Send the next keys to `target`, unless a click in it already picked
+    /// where they go: in a file panel, the window of the process drawing it.
+    pub(crate) async fn aim_at_window(&self, target: WindowTarget) {
+        let stopped = self.stopped.clone();
+        self.run(move |w| {
+            if stopped.is_set() {
+                return;
+            }
+            let there = focused_hit(&hits(), w.focused.target())
+                .is_some_and(|h| [h.target, h.host].contains(&target));
+            if !there {
+                w.select_target(target, target);
+            }
+            w.known = None;
+            w.named = w.focused.target();
         })
         .await;
     }
@@ -343,7 +375,11 @@ impl Forwarder {
     /// shared app, if the agent's keys took it.
     pub(crate) async fn keys_done(&self) {
         let taken_over = self.taken_over().until_takeover();
-        self.run(move |w| w.restore_focus(&taken_over)).await;
+        self.run(move |w| {
+            w.named = None;
+            w.restore_focus(&taken_over);
+        })
+        .await;
     }
 
     /// Mark the keyboard target lost (`Lost(Left)`) if it is `target`, as when

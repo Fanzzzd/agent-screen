@@ -179,7 +179,7 @@ pub(super) async fn launch_now(
     // here on, and the exact-window claim still gates moving any window. Only
     // an explicit OmniWM refusal aborts the launch; transient unavailability
     // logs and falls through so provider disappearance does not break launches.
-    let _window_owner = match reservation_decision(
+    let window_owner = match reservation_decision(
         reserve_launch_windows(pid, windowless, cx).await,
         name,
         hide,
@@ -238,6 +238,7 @@ pub(super) async fn launch_now(
                     display: s.catcher.id,
                     before: s.before.clone(),
                     only_windows: None,
+                    reserved: window_owner.is_some(),
                     tabs: s.catcher.tabs.clone(),
                     attempts: super::first_window::PLACEMENT_ATTEMPTS,
                     budget: super::first_window::PLACEMENT_BUDGET,
@@ -285,7 +286,6 @@ pub(super) async fn launch_now(
             requested_at,
             user_window,
             windowless,
-            process_origin,
             single_instance_risk,
             pid,
             launched_at,
@@ -360,6 +360,13 @@ async fn before_launch(
         std::sync::Arc::new(parking_lot::Mutex::new(app::ProcessWatch::new(path, only)));
     let instances_before = off(cx, pid_poller(&process_watch)).await;
     let was_running = !fresh && !instances_before.is_empty();
+    // Only the agents' switches start their browser on their own profile, and
+    // this launch has none: `open` would show the page in the user's.
+    if agents.is_some() && !was_running {
+        return Err(ControlError::failed(
+            "the agents' own browser quit as this launch began; call launch_app again",
+        ));
+    }
     // The process place_window would reopen quit meanwhile: starting the
     // app again would be a cold start nobody asked for.
     if start.reopen_pid.is_some() && !was_running {

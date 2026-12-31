@@ -1,7 +1,7 @@
 //! A `PhoneAction` as `adb shell` commands, one process per input event.
 
-use super::adb_exec::{run_adb, run_adb_checked, shell_arg};
-use super::devices::probe_size;
+use super::adb_exec::{run_adb_transport, run_adb_transport_checked, shell_arg};
+use super::devices::parse_wm_size;
 use super::{ADB_ASCII_CHUNK_LEN, CMD_TIMEOUT};
 use crate::phone::PhoneAction;
 use agent_screen_model::phone::{
@@ -11,20 +11,40 @@ use agent_screen_model::phone_caps::android_keycode;
 use base64::Engine;
 use std::time::Duration;
 
+fn check_generation(phone_id: &str, expected_gen: u64) -> Result<(), String> {
+    if crate::phone::hub::route_generation(phone_id) != expected_gen {
+        return Err("the phone is no longer available".into());
+    }
+    Ok(())
+}
+
+fn adb_checked(
+    info: &PhoneInfo,
+    expected_gen: u64,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let (transport, adb_epoch) =
+        crate::phone::hub::verified_transport_at_generation(&info.id, expected_gen)?;
+    run_adb_transport_checked(&transport, adb_epoch, args, timeout)
+}
+
 /// `action` through `adb shell` commands, one process per input event.
 pub(super) fn perform_adb(
     info: &PhoneInfo,
     action: &PhoneAction,
+    expected_gen: u64,
     note: &mut Option<String>,
     apps: &mut Option<Vec<String>>,
 ) -> Result<(), String> {
-    let serial = &info.serial;
+    check_generation(&info.id, expected_gen)?;
     let px = |(x, y): (f64, f64)| (x.round().to_string(), y.round().to_string());
     let swipe = |from, to, dur: u64| {
         let ((x1, y1), (x2, y2)) = (px(from), px(to));
         let dur = dur.to_string();
-        run_adb_checked(
-            serial,
+        adb_checked(
+            info,
+            expected_gen,
             &["shell", "input", "swipe", &x1, &y1, &x2, &y2, &dur],
             CMD_TIMEOUT,
         )
@@ -33,13 +53,28 @@ pub(super) fn perform_adb(
     match action {
         PhoneAction::Tap(at) => {
             let (xs, ys) = px(*at);
-            run_adb_checked(serial, &["shell", "input", "tap", &xs, &ys], CMD_TIMEOUT)?;
+            adb_checked(
+                info,
+                expected_gen,
+                &["shell", "input", "tap", &xs, &ys],
+                CMD_TIMEOUT,
+            )?;
         }
         PhoneAction::DoubleTap(at) => {
             let (xs, ys) = px(*at);
-            run_adb_checked(serial, &["shell", "input", "tap", &xs, &ys], CMD_TIMEOUT)?;
+            adb_checked(
+                info,
+                expected_gen,
+                &["shell", "input", "tap", &xs, &ys],
+                CMD_TIMEOUT,
+            )?;
             std::thread::sleep(Duration::from_millis(60));
-            run_adb_checked(serial, &["shell", "input", "tap", &xs, &ys], CMD_TIMEOUT)?;
+            adb_checked(
+                info,
+                expected_gen,
+                &["shell", "input", "tap", &xs, &ys],
+                CMD_TIMEOUT,
+            )?;
         }
         PhoneAction::LongPress { at, duration_ms } => {
             swipe(*at, *at, duration_ms.unwrap_or(700).clamp(300, 5000))?;
@@ -50,31 +85,28 @@ pub(super) fn perform_adb(
             duration_ms,
         } => swipe(*from, *to, duration_ms.unwrap_or(300).clamp(50, 5000))?,
         PhoneAction::Scroll(scroll) => {
-            let screen = if info.screen_size.0 > 0 && info.screen_size.1 > 0 {
-                info.screen_size
-            } else if let Some(size) = probe_size(serial) {
-                size
-            } else {
-                tracing::warn!(
-                    "android {serial}: screen size unknown and wm size probe failed; falling back to 1080x2400 for scroll"
-                );
-                (1080, 2400)
-            };
+            let screen = scroll_screen_size(info, expected_gen)?;
             let (from, to, dur) = scroll.to_swipe(5, screen);
             swipe(from, to, dur)?;
         }
-        PhoneAction::Type(text) => *note = type_text(serial, text)?,
+        PhoneAction::Type(text) => *note = type_text(info, expected_gen, text)?,
         PhoneAction::Key(key) => {
             let code = android_keycode(*key)
                 .ok_or_else(|| format!("key {} has no Android keycode", key.as_str()))?
                 .to_string();
-            run_adb_checked(serial, &["shell", "input", "keyevent", &code], CMD_TIMEOUT)?;
+            adb_checked(
+                info,
+                expected_gen,
+                &["shell", "input", "keyevent", &code],
+                CMD_TIMEOUT,
+            )?;
         }
-        PhoneAction::LaunchApp(app) => launch_app(serial, app)?,
+        PhoneAction::LaunchApp(app) => launch_app(info, expected_gen, app)?,
         PhoneAction::OpenUrl(url) => {
             let quoted = shell_arg(url)?;
-            run_adb_checked(
-                serial,
+            adb_checked(
+                info,
+                expected_gen,
                 &[
                     "shell",
                     "am",
@@ -88,8 +120,9 @@ pub(super) fn perform_adb(
             )?;
         }
         PhoneAction::ListApps => {
-            let out = run_adb_checked(
-                serial,
+            let out = adb_checked(
+                info,
+                expected_gen,
                 &["shell", "pm", "list", "packages", "-3"],
                 CMD_TIMEOUT,
             )?;
@@ -104,23 +137,54 @@ pub(super) fn perform_adb(
     Ok(())
 }
 
+/// Resolve the phone's screen size for scroll-to-swipe conversion, probing
+/// `wm size` once if discovery has not cached dimensions yet.
+fn scroll_screen_size(info: &PhoneInfo, expected_gen: u64) -> Result<(u32, u32), String> {
+    if info.screen_size.0 > 0 && info.screen_size.1 > 0 {
+        return Ok(info.screen_size);
+    }
+    let serial = &info.serial;
+    match adb_checked(
+        info,
+        expected_gen,
+        &["shell", "wm", "size"],
+        Duration::from_secs(3),
+    ) {
+        Ok(bytes) => Ok(parse_wm_size(&bytes).unwrap_or_else(|| {
+            tracing::warn!(
+                "android {serial}: could not parse wm size; falling back to 1080x2400 for scroll"
+            );
+            (1080, 2400)
+        })),
+        Err(err) => {
+            check_generation(&info.id, expected_gen)?;
+            tracing::warn!(
+                "android {serial}: screen size unknown and wm size probe failed ({err}); falling back to 1080x2400 for scroll"
+            );
+            Ok((1080, 2400))
+        }
+    }
+}
+
 /// Start `app` (a package or `package/activity` component) on the phone.
-fn launch_app(serial: &str, app: &str) -> Result<(), String> {
+fn launch_app(info: &PhoneInfo, expected_gen: u64, app: &str) -> Result<(), String> {
     // `adb shell` hands its joined arguments to the phone's `sh`, so the
     // target is validated and quoted before it gets there.
     match android_launch_target(app)? {
         AndroidLaunch::Component(component) => {
             let quoted = shell_arg(&component)?;
-            run_adb_checked(
-                serial,
+            adb_checked(
+                info,
+                expected_gen,
                 &["shell", "am", "start", "-n", &quoted],
                 CMD_TIMEOUT,
             )?;
         }
         AndroidLaunch::Package(package) => {
             let quoted = shell_arg(&package)?;
-            run_adb_checked(
-                serial,
+            adb_checked(
+                info,
+                expected_gen,
                 &[
                     "shell",
                     "monkey",
@@ -163,7 +227,8 @@ fn clipboard_set_succeeded(success: bool, stdout: &[u8], stderr: &[u8]) -> bool 
     true
 }
 
-fn type_text(serial: &str, text: &str) -> Result<Option<String>, String> {
+fn type_text(info: &PhoneInfo, expected_gen: u64, text: &str) -> Result<Option<String>, String> {
+    let serial = &info.serial;
     if let Some(chunks) = adb_ascii_chunks(text, ADB_ASCII_CHUNK_LEN) {
         // Send bounded bursts to avoid character drops on long `adb shell input text`
         // calls (midscene #2056).
@@ -171,15 +236,21 @@ fn type_text(serial: &str, text: &str) -> Result<Option<String>, String> {
             if i > 0 {
                 std::thread::sleep(Duration::from_millis(30));
             }
-            run_adb_checked(serial, &["shell", "input", "text", chunk], CMD_TIMEOUT)?;
+            adb_checked(
+                info,
+                expected_gen,
+                &["shell", "input", "text", chunk],
+                CMD_TIMEOUT,
+            )?;
         }
         return Ok(None);
     }
     // Non-ASCII (e.g. Chinese), `%`, or multiline: check if ADBKeyboard is ALREADY
     // the active IME before broadcasting (never switch the user's IME, avoiding
     // Open-AutoGLM #429 where an interrupted session leaves the phone without a keyboard).
-    match run_adb_checked(
-        serial,
+    match adb_checked(
+        info,
+        expected_gen,
         &["shell", "settings", "get", "secure", "default_input_method"],
         Duration::from_secs(2),
     ) {
@@ -189,8 +260,9 @@ fn type_text(serial: &str, text: &str) -> Result<Option<String>, String> {
                 .contains("adbkeyboard") =>
         {
             let encoded = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
-            match run_adb_checked(
-                serial,
+            match adb_checked(
+                info,
+                expected_gen,
                 &[
                     "shell",
                     "am",
@@ -214,6 +286,7 @@ fn type_text(serial: &str, text: &str) -> Result<Option<String>, String> {
                     );
                 }
                 Err(err) => {
+                    check_generation(&info.id, expected_gen)?;
                     tracing::warn!(
                         "android {serial}: ADBKeyboard broadcast failed ({err}); falling back to cmd clipboard"
                     );
@@ -222,6 +295,7 @@ fn type_text(serial: &str, text: &str) -> Result<Option<String>, String> {
         }
         Ok(_) => {}
         Err(err) => {
+            check_generation(&info.id, expected_gen)?;
             tracing::warn!(
                 "android {serial}: failed to query active IME before non-ASCII type ({err}); falling back to cmd clipboard"
             );
@@ -237,13 +311,20 @@ fn type_text(serial: &str, text: &str) -> Result<Option<String>, String> {
     {
         return Err("text has control characters the phone's shell cannot take".into());
     }
+    let (transport, adb_epoch) =
+        crate::phone::hub::verified_transport_at_generation(&info.id, expected_gen)?;
     let cmd = format!("cmd clipboard set '{}'", text.replace('\'', "'\\''"));
-    match run_adb(&["-s", serial, "shell", &cmd], CMD_TIMEOUT) {
+    match run_adb_transport(&transport, adb_epoch, &["shell", &cmd], CMD_TIMEOUT) {
         Ok(out) if clipboard_set_succeeded(out.status.success(), &out.stdout, &out.stderr) => {
             tracing::warn!(
                 "android {serial}: scrcpy unavailable for non-ASCII text; pasting via Android cmd clipboard"
             );
-            run_adb_checked(serial, &["shell", "input", "keyevent", "279"], CMD_TIMEOUT)?;
+            adb_checked(
+                info,
+                expected_gen,
+                &["shell", "input", "keyevent", "279"],
+                CMD_TIMEOUT,
+            )?;
             Ok(Some("Typed text via Android clipboard paste.".to_string()))
         }
         Ok(out) => {

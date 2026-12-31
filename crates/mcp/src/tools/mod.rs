@@ -5,6 +5,7 @@ mod computer;
 mod displays;
 mod elements;
 mod feedback;
+mod operate;
 mod queue;
 mod schema;
 mod takeover;
@@ -132,6 +133,7 @@ pub(crate) fn log_label(name: &str) -> &'static str {
         "list_windows" => "list_windows",
         "app_notes" => "app_notes",
         "set_disposition" => "set_disposition",
+        "operate" => "operate",
         "launch_app" => "launch_app",
         "input_queue" => "input_queue",
         _ => "unknown",
@@ -162,7 +164,8 @@ pub(crate) async fn run(
                 let turn = ValidatedTurn::parse(p.turn, p.purpose.take(), p.in_seconds, p.at_step_end)?;
                 let d = p.display_id.0;
                 let purpose = turn.purpose.clone();
-                with_turn(
+                let finish = p.finish.take();
+                let mut output = with_turn(
                     name,
                     (d, None),
                     turn,
@@ -170,7 +173,11 @@ pub(crate) async fn run(
                     &cancel,
                     computer::computer(p, purpose, control, &cancel),
                 )
-                .await
+                .await?;
+                if let Some(disposition) = finish {
+                    displays::finish(d, disposition, &mut output, control, &cancel).await;
+                }
+                Ok(output)
             }
             "place_window" => {
                 let mut p: PlaceWindowParams = decode(args)?;
@@ -243,6 +250,7 @@ pub(crate) async fn run(
             "list_windows" => windows::list_windows(decode(args)?, control, &cancel).await,
             "app_notes" => queue::app_notes(decode(args)?, session, control, &cancel).await,
             "set_disposition" => windows::set_disposition(decode(args)?, control, &cancel).await,
+            "operate" => operate::operate(decode(args)?, session, control, &cancel).await,
             "launch_app" => windows::launch_app(decode(args)?, session, control, &cancel).await,
             "input_queue" => queue::input_queue(decode(args)?, control, &cancel).await,
             other => Err(ControlError::invalid(format!("unknown tool {other}"))),
@@ -324,4 +332,4 @@ mod log_label_tests {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

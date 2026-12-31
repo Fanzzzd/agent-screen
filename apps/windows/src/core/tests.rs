@@ -510,6 +510,7 @@ fn typed_mcp_place_click_type_key_and_end_display() {
         "type",
         &to_params(&TypeRequest {
             display_id,
+            window_id: None,
             text: "hello".into(),
             via_input_method: false,
             input_source: None,
@@ -523,6 +524,7 @@ fn typed_mcp_place_click_type_key_and_end_display() {
         "key",
         &to_params(&KeyRequest {
             display_id,
+            window_id: None,
             keys: "ctrl+shift+Delete".into(),
             via_input_method: false,
             input_source: None,

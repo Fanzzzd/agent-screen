@@ -2,7 +2,7 @@
 
 use super::{StreamCtx, StreamFault, StreamHealth, StreamTransport};
 use crate::phone::stream::slot::FrameSink;
-use crate::phone::{enqueue_viewer_job, scrcpy};
+use crate::phone::{enqueue_viewer_teardown, scrcpy};
 use agent_screen_model::phone::{PhoneId, PhoneInfo};
 use std::time::{Duration, Instant};
 
@@ -40,10 +40,27 @@ pub(super) fn open(
     info: &PhoneInfo,
     ctx: StreamCtx,
 ) -> Result<Box<dyn StreamTransport>, StreamFault> {
+    let route_gen = crate::phone::hub::route_generation(&info.id);
+    if ctx.sink.is_halted() {
+        return Err(StreamFault::plain("stream invalidated"));
+    }
+    let (transport, adb_epoch) =
+        crate::phone::hub::verified_transport_at_generation(&info.id, route_gen)
+            .map_err(StreamFault::plain)?;
     let sink_cb = ctx.sink.clone();
-    let session = scrcpy::Session::start(&info.serial, move |pb| {
-        sink_cb.publish(pb);
-    })
+    let sink_start = ctx.sink.clone();
+    let sink_ctrl = ctx.sink.clone();
+    let session = scrcpy::Session::start_on_transport(
+        &info.serial,
+        &transport,
+        adb_epoch,
+        ctx.sink.id(),
+        move || sink_start.is_halted(),
+        std::sync::Arc::new(move || sink_ctrl.is_control_revoked()),
+        move |pb| {
+            sink_cb.publish(pb);
+        },
+    )
     .map_err(|err| {
         tracing::warn!(
             "scrcpy stream of {} unavailable, polling screencap: {err}",
@@ -65,6 +82,9 @@ pub(super) fn open(
 
 impl StreamTransport for ScrcpyTransport {
     fn health(&mut self) -> StreamHealth {
+        if self.sink.is_halted() {
+            return StreamHealth::Ended(StreamFault::plain("stream invalidated"));
+        }
         if self.session.as_ref().is_none_or(scrcpy::Session::ended) {
             if self.ever_live {
                 tracing::warn!(
@@ -93,8 +113,8 @@ impl StreamTransport for ScrcpyTransport {
             }
             ScrcpyWaitAction::SendReset => {
                 self.sent_reset = true;
-                if let Some(ctrl) = scrcpy::control(&self.serial)
-                    && let Err(e) = ctrl.reset_video()
+                if let Some(session) = self.session.as_ref()
+                    && let Err(e) = session.control().reset_video()
                 {
                     tracing::warn!("scrcpy reset_video nudge for {} failed: {e}", self.serial);
                 }
@@ -113,7 +133,7 @@ impl Drop for ScrcpyTransport {
             // so any already-queued Viewer PointerUp writes to scrcpy before
             // the session closes.
             let phone_id = self.phone_id.clone();
-            enqueue_viewer_job(&phone_id, move || {
+            enqueue_viewer_teardown(&phone_id, move || {
                 std::thread::spawn(move || drop(session));
             });
         }

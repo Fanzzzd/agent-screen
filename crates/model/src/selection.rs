@@ -147,27 +147,24 @@ pub fn popup_kind(
 }
 
 /// Why no key goes to a closed pop-up.
-#[derive(Clone, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum Refusal {
     /// Not an `AppKit` app's pop-up button.
     Kind,
-    /// A space can press the button and open its menu, so it is never
-    /// typed, and an `AppKit` pop-up lists no items while closed to tell
-    /// whether `keys`, the part before the space, alone reaches the title.
-    Space { keys: String },
+    /// A space can press a page's select and open its menu.
+    Space,
 }
 
 /// The keys to type into a closed pop-up of `kind` so it shows `title`,
-/// or why none may go. The keys never hold a space.
+/// or why none may go. The keys never hold a space: an `AppKit` title with
+/// one is typed up to it, which reaches the first item that starts so.
 pub fn keys_for(title: &str, kind: PopupKind) -> Result<String, Refusal> {
-    if kind == PopupKind::Other {
-        return Err(Refusal::Kind);
-    }
     let keys: String = title.chars().take_while(|c| !c.is_whitespace()).collect();
-    if keys != title {
-        return Err(Refusal::Space { keys });
+    match kind {
+        PopupKind::Other => Err(Refusal::Kind),
+        PopupKind::ChromiumSelect if keys != title => Err(Refusal::Space),
+        PopupKind::AppKit | PopupKind::ChromiumSelect => Ok(keys),
     }
-    Ok(keys)
 }
 
 /// Why typing `title` into a closed pop-up left it showing `shown`, not
@@ -373,28 +370,19 @@ mod tests {
     }
 
     #[test]
-    fn a_chromium_select_never_gets_a_space() {
+    fn a_space_is_never_typed() {
+        assert_eq!(keys_for("Banana", PopupKind::AppKit), Ok("Banana".into()));
+        assert_eq!(keys_for("11", PopupKind::AppKit), Ok("11".into()));
         assert_eq!(
             keys_for("Preview", PopupKind::ChromiumSelect),
             Ok("Preview".into())
         );
-        for title in ["Dragon fruit", "United States", "A\u{a0}B"] {
-            assert!(matches!(
+        for (title, keys) in [("Dragon fruit", "Dragon"), ("A\u{a0}B", "A")] {
+            assert_eq!(keys_for(title, PopupKind::AppKit), Ok(keys.into()));
+            assert_eq!(
                 keys_for(title, PopupKind::ChromiumSelect),
-                Err(Refusal::Space { .. })
-            ));
-        }
-    }
-
-    #[test]
-    fn a_space_is_never_typed() {
-        assert_eq!(keys_for("Banana", PopupKind::AppKit), Ok("Banana".into()));
-        assert_eq!(keys_for("11", PopupKind::AppKit), Ok("11".into()));
-        for title in ["Dragon fruit", "United States", "A\u{a0}B"] {
-            assert!(matches!(
-                keys_for(title, PopupKind::AppKit),
-                Err(Refusal::Space { .. })
-            ));
+                Err(Refusal::Space)
+            );
         }
     }
 }

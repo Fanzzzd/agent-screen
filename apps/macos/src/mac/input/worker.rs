@@ -1,3 +1,6 @@
+use super::activation::Active;
+use super::drag_keys::KeptKeys;
+use super::drag_session::{Before, Carried};
 use super::forwarder::AgentStop;
 use super::hand_back::Restore;
 use super::held_chord::HeldKey;
@@ -6,10 +9,12 @@ use super::stamping::stamp_routing;
 use super::{Admit, Button, Refused, SSEventSetIntegerField};
 use crate::model::WindowTarget;
 use agent_screen_model::key_window::{Focus, Lost};
+use agent_screen_model::open_menu::Framed;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
 };
+use std::collections::BTreeSet;
 use std::time::{Duration, Instant};
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -37,6 +42,13 @@ pub(super) struct PostedDown {
     pub(super) at: (f64, f64),
     /// Whether the button moved since the press.
     pub(super) moved: bool,
+    /// Where the whole drag ends, when known at the press.
+    pub(super) drop: Option<(f64, f64)>,
+    /// Set once a system drag session took the gesture over and ended.
+    pub(super) carried: Option<Carried>,
+    /// From its first move on.
+    pub(super) before: Option<Before>,
+    pub(super) keys: Option<KeptKeys>,
 }
 
 pub(super) struct Worker {
@@ -54,8 +66,16 @@ pub(super) struct Worker {
     /// agent's: a Takeover since the first try, too.
     pub(super) retry: Option<(Instant, AgentStop)>,
     /// The display's windows when keys last went out, to tell one a
-    /// shortcut opened since.
-    pub(super) known: Vec<u32>,
+    /// shortcut opened since. None before the first keys to a window that
+    /// was picked by itself: then no other counts as opened since.
+    pub(super) known: Option<Vec<u32>>,
+    /// The window a call named for its keys, until `keys_done`: once it
+    /// closes, they go to no other.
+    pub(super) named: Option<WindowTarget>,
+    /// The app told that it is active.
+    pub(super) active: Option<Active>,
+    /// Apps that get no activation.
+    pub(super) never_active: BTreeSet<i32>,
     /// File panels clicked since they opened: those take keys.
     pub(super) pressed_panels: Vec<u32>,
     /// Set when keys were refused, as their app's focused window was off
@@ -81,13 +101,13 @@ pub(super) struct Worker {
     /// The window whose app's user window took focus as a click checked for
     /// it was about to go out, so nothing was sent.
     pub(super) front_took: Option<WindowTarget>,
-    /// Set when a bound click's press was held back because the element's
-    /// window was no longer at the point.
+    /// Set when a click's press was held back because the element's window
+    /// was no longer at the point, or the pop-up there moved.
     pub(super) moved: bool,
     /// For an agent's press aimed at a pop-up its screenshot showed: that
-    /// pop-up's window. A press that would hit another window goes nowhere
-    /// (`open_menu::press_reaches`).
-    pub(super) aim: Option<u32>,
+    /// pop-up. A press that would hit another window, or this one elsewhere,
+    /// goes nowhere (`open_menu::press_reaches`).
+    pub(super) aim: Option<Framed>,
     /// Set when a press was held back because the pop-up it was aimed at
     /// was no longer at the point.
     pub(super) closed: bool,
@@ -108,7 +128,10 @@ impl Worker {
             woken: None,
             restore: Vec::new(),
             retry: None,
-            known: Vec::new(),
+            known: None,
+            named: None,
+            active: None,
+            never_active: BTreeSet::new(),
             pressed_panels: Vec::new(),
             refused: None,
 

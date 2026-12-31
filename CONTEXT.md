@@ -15,11 +15,15 @@ An Agent Session's handle to one of the user's physical screens, attached with `
 _Avoid_: host screen, real monitor, primary display
 
 **Phone Screen** (手机屏幕):
-A phone connected to this Mac (Android, iPhone over USB, iPhone Mirroring or an iOS Simulator), attached with `use_display` and `phone`. Input to it never moves the Mac's pointer or focus.
+A phone the user adds to Agent Screen on this Mac (Android, iPhone over USB, iPhone Mirroring or an iOS Simulator), attached with `use_display` and `phone`. Input to it never moves the Mac's pointer or focus.
 _Avoid_: mobile display, mirrored window, device bay
 
 **Phone Route** (连接方式):
-The driver used for a Phone Screen. USB control requires iOS 27 or later and uses CoreDevice. Earlier versions can use iPhone Mirroring on compatible devices. The route stays fixed until the device disconnects.
+The selected connection to a Phone Screen. An Android device can have several routes through USB, LAN, Tailscale or EraMesh. The user can link an iPhone Mirroring window to its USB phone. Switching ends the current attachment. USB control requires iOS 27 or later and uses CoreDevice. Earlier versions can use iPhone Mirroring on compatible devices. The route stays fixed until the device disconnects.
+
+**Display Holder**:
+The process of Agent Screen's that owns every virtual display. It ends with the app, except while an update restarts it: then it keeps the displays for the new version.
+_Avoid_: display server, daemon, helper
 
 **Spare**:
 An Agent Display that closed while empty and stays connected, out of sight, for the next display of its size to reuse.
@@ -93,6 +97,10 @@ _Avoid_: capture, screencast
 The user operating an Agent Display or Phone Screen while its session's input is refused. It begins with the user's first press or scroll in the Viewer, or Take Over (接手操作). It ends when the user hands control back, or, on an Agent Display, when the session ends it after a Done Signal.
 _Avoid_: pause, lock, manual mode
 
+**Dismissal**:
+The user ending what an Agent Session may be using: closing an Agent Display, detaching a User Display, removing a Phone Screen or disconnecting its agent, or quitting or reopening the app. It asks first while a session would lose access. A Takeover, which the user hands back, is not one, nor is turning a permission off, which applies at once.
+_Avoid_: close (for all of them), kill, revoke
+
 **Done Signal**:
 During a Takeover of an Agent Display, a sign the user may be done. The session may end the Takeover only when it sees its step done. Phone Screens have none.
 _Avoid_: auto hand-back, timeout
@@ -110,7 +118,7 @@ The user's own words for an Agent Session, typed on the Help Card and relayed ex
 _Avoid_: message, chat
 
 **Phone Access Request** (手机控制请求):
-An Agent Session asking on the Help Card to connect to a Phone Screen. The user answers Allow (允许) or Decline (拒绝); a declined phone stays Kept until the user allows it.
+An Agent Session asking on the Help Card to connect to a Phone Screen. For a new device, Add & Allow (添加并允许) remembers it and allows the requesting session. Decline (拒绝) leaves it unlisted. For an added phone, the user answers Allow (允许) or Decline. A declined added phone stays Kept until the user allows it.
 _Avoid_: device pairing, phone permission
 
 ### Cards

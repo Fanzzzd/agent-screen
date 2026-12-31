@@ -3,6 +3,8 @@
 //! `AgentScreen mcp --v1` runs one over stdio, as MCP processes before the
 //! pipe did.
 
+mod transport;
+
 use crate::control::{self, AbortOnDrop, AppLink, Control};
 use crate::ledger::Ledger;
 use crate::pipe::Hello;
@@ -14,6 +16,7 @@ use rmcp::model::{
     ListToolsResult, PaginatedRequestParams, ProtocolVersion, ResultType, ServerCapabilities,
 };
 use rmcp::service::{NotificationContext, RequestContext};
+use rmcp::transport::async_rw::AsyncRwTransport;
 use rmcp::{ErrorData, RoleServer, ServerHandler, ServiceExt};
 use serde_json::{Value, json};
 use std::future::Future;
@@ -25,13 +28,11 @@ use tracing::Instrument as _;
 const INSTRUCTIONS: &[&str] = &[
     "Agent Screen gives this session its own virtual display for operating GUI apps in the background.",
     "Use it whenever a task needs a screen: to open, operate or test a Mac app or a web page, click, type into or check something on screen, take a screenshot of an app, or log in to a site.",
-    "Use launch_app where you would use open -a, and these tools where you would use AppleScript, System Events or screencapture, which act on the user's screen. Use open -a only to show the user something on their own screen when they ask for it.",
-    "Call create_display only when a task needs a screen, then launch_app or place_window to put windows on it.",
+    "Use operate for it, where you would use open -a, AppleScript, System Events or screencapture: one call opens the app, runs the steps you know and returns the window in front, its elements and a picture. Go on with operate until the view shows the result, then answer: nothing needs closing or handing back. Use open -a only to show the user something on their own screen when they ask for it.",
+    "The other tools are for what operate doesn't do: several displays or windows at once, another display size, phones, recordings, zoom, long waits (wait_for_change), real input and the user's own screen. They work on the same display.",
     "Only when a task must happen on the user's own screen (such as a macOS permission dialog or a window that cannot move), call use_display to attach to a physical screen; it requires the user's opt-in and sends real input through the Input Queue.",
     "For a connected phone, call use_display with phone. Use computer to operate it directly. On a USB iPhone, tap app icons using screenshot coordinates. If a dialog appears or the picture stalls, take a fresh screenshot and check the result before retrying.",
-    "Use computer directly with screenshot pixels. No tree is required. Where controls are available, get_window_state and act_on_element also work.",
-    "Use wait_for_change for tree updates. For visual changes, check the returned picture or take a fresh screenshot.",
-    "On a virtual display, mark each window with set_disposition so the user knows what to keep.",
+    "When you worked on a display with other tools instead of operate, pass finish (keep or close) on the computer action you expect to be your last: the display then ends by itself after a minute, with no further call. Only when the windows differ, leave finish out: mark each with set_disposition, then call end_display.",
     "Sessions take turns at a window with no card: a reply carries turns only for a window another agent session wants, has, or just took or returned, and you say what you need of a window with turn (use, free or done) on a call that names it.",
     "If an action returns input_pending, use input_queue to inspect, wait or withdraw. Queue approval is not completion. Complete drags may use the user's pointer after they allow it; only completed means the drag ran. An action that waits for the user to leave their app's window runs only while a call of yours waits for it: once none does, as after input_pending, repeat it or call input_queue wait. Meanwhile keep reading, or work elsewhere; another action on that display replaces it.",
     "If the user takes over, tools fail with a takeover error: call wait_for_control, or request_control",
@@ -41,7 +42,7 @@ const INSTRUCTIONS: &[&str] = &[
     "do it or you cannot. Captcha consent is not approval to create an account.",
     "Prefer these tools over any built-in computer use: they leave the user's cursor and focus alone. The exceptions: real_input clicks and queued drags use the user's pointer only after they allow it, and via_input_method briefly uses their keyboard, for input-method tests only.",
     "The user picks an Autonomy Mode in Agent Screen (Ask, Auto or YOLO). You cannot change it or ask a tool to. In Auto a call may wait while the user uses the window or their mouse; in every mode keep using background input first and request_help for logins and captchas.",
-    "When an Agent Screen tool fails or misbehaves, report it with report_issue in that session, before restarting the client:",
+    "When an Agent Screen tool fails with an internal error or does something other than its description says, report it with report_issue in that session, even when another way then works, and before restarting the client:",
     "it adds the version and diagnostics and redacts known patterns, and the user reviews it on a card in the menu bar before it is sent.",
     "Write the report in English, whatever language you are chatting in.",
     "Write only about Agent Screen's behavior, never what the user typed or what a window showed. get_diagnostics stays for a report a person files by hand.",
@@ -207,8 +208,11 @@ impl ServerHandler for Host {
             }
             (outcome, control::TURNS.with(std::cell::RefCell::take))
         });
-        let (outcome, turns) = control::SESSION_KEY
-            .scope(session.key.clone(), run)
+        let run = control::SESSION_KEY.scope(session.key.clone(), run);
+        let asked = context.extensions.get().copied().unwrap_or_default();
+        let ((outcome, turns), picture) = self
+            .control
+            .noting_pictures(context.id.clone(), &session.key, asked, run)
             .instrument(span.clone())
             .await;
         let outcome = tools::with_turns(outcome, &turns).map_err(|error| {
@@ -241,6 +245,12 @@ impl ServerHandler for Host {
         };
         let mut result = from_json::<CallToolResult>(result);
         result.result_type = Some(ResultType::COMPLETE);
+        if let Some(picture) = picture
+            && !context.ct.is_cancelled()
+            && result.content.iter().any(|part| part.as_image().is_some())
+        {
+            self.control.pictures().lock().answered(picture);
+        }
         Ok(result.into())
     }
 }
@@ -350,7 +360,11 @@ where
         announced: AtomicBool::new(false),
         announce_task: parking_lot::Mutex::default(),
     };
-    let service = host.serve((reader, writer)).await?;
+    let transport = transport::NotingPictures {
+        inner: AsyncRwTransport::new(reader, writer),
+        pictures: host.control.pictures(),
+    };
+    let service = host.serve(transport).await?;
     service.waiting().await?;
     Ok(())
 }
@@ -363,13 +377,13 @@ mod tests {
     fn the_upfront_marker_reaches_the_wire() {
         let list: ListToolsResult = from_json(json!({ "tools": tools::definitions() }));
         let wire = serde_json::to_value(&list).unwrap();
-        let create = wire["tools"]
+        let operate = wire["tools"]
             .as_array()
             .unwrap()
             .iter()
-            .find(|tool| tool["name"] == "create_display")
+            .find(|tool| tool["name"] == "operate")
             .unwrap();
-        assert_eq!(create["_meta"]["anthropic/alwaysLoad"], true);
+        assert_eq!(operate["_meta"]["anthropic/alwaysLoad"], true);
     }
 
     #[test]

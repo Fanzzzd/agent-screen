@@ -15,6 +15,7 @@ use std::time::Duration;
 
 impl Shell {
     pub(crate) fn debug_phones(&self, cx: &App) -> serde_json::Value {
+        let catalog = &self.core.read(cx).catalog;
         let tile = self
             .peek
             .handle()
@@ -88,15 +89,12 @@ impl Shell {
             "peekTile": tile,
             "peekPhoneTiles": phone_tiles,
             "deviceCardShown": self.device_card_shown,
-            "dismissedPhones": self
-                .core
-                .read(cx)
-                .phones
-                .dismissed
-                .iter()
-                .cloned()
-                .collect::<Vec<_>>(),
+            "addedPhones": catalog.added().map(|(id, _)| id).collect::<Vec<_>>(),
         });
+        // Phones the user hasn't added stay out of the user's own instances.
+        if agent_screen_mcp::endpoint::instance().as_deref() == Some("e2e") {
+            out["foundPhones"] = serde_json::json!(catalog.found.keys().collect::<Vec<_>>());
+        }
         if let (Some(dst), Some(src)) = (out.as_object_mut(), phone_debug.as_object()) {
             for (k, v) in src {
                 dst.insert(k.clone(), v.clone());
@@ -187,13 +185,7 @@ impl Shell {
         let Some((viewer, window)) = self.viewer.clone() else {
             return;
         };
-        let info = {
-            let core = self.core.read(cx);
-            (!core.phones.is_dismissed(&id))
-                .then(|| core.phones.get(&id).map(|p| p.info.clone()))
-                .flatten()
-        };
-        let Some(info) = info else {
+        let Some(info) = self.core.read(cx).phones.get(&id).map(|p| p.info.clone()) else {
             return;
         };
         if self.viewer_open && self.viewer_phone.as_deref() == Some(id.as_str()) {
@@ -247,19 +239,41 @@ impl Shell {
             .update(cx, |s, cx| s.subscribe(info, PhoneSurface::Viewer, cx));
     }
 
+    fn phone_scan(&self, cx: &Context<Self>) -> phone::hub::Scan {
+        let catalog = &self.core.read(cx).catalog;
+        let open = self.device_card_wanted;
+        catalog.scan(open, open && catalog.network)
+    }
+
     pub(crate) fn refresh_phones(&mut self, cx: &mut Context<Self>) {
+        let scan = self.phone_scan(cx);
+        let catalog = &self.core.read(cx).catalog;
+        if !scan.local && !catalog.tracking() {
+            return;
+        }
+        let generation = catalog.generation;
         if self.phone_discovering {
             self.phone_refresh_pending = true;
             return;
         }
+        let scope = (scan.local, scan.network);
         self.phone_discovering = true;
         cx.spawn(async move |this, cx| {
             let discovered = cx
                 .background_executor()
-                .spawn(async { phone::discover_all() })
+                .spawn(async move { phone::hub::discover(scan) })
                 .await;
             this.update(cx, |shell, cx| {
                 shell.phone_discovering = false;
+                let current = shell.phone_scan(cx);
+                if generation != shell.core.read(cx).catalog.generation
+                    || scope != (current.local, current.network)
+                    || shell.core.read(cx).catalog.outdated(&discovered)
+                {
+                    shell.phone_refresh_pending = false;
+                    shell.refresh_phones(cx);
+                    return;
+                }
                 // Peek's phone tiles: which phones, and their sizes. One
                 // phone seen two ways swaps tiles with no change in count.
                 let tiles = |shell: &Self, cx: &Context<Self>| -> Vec<(PhoneId, (u32, u32))> {
@@ -273,35 +287,22 @@ impl Shell {
                         .collect()
                 };
                 let before = tiles(shell, cx);
-                let gone = shell.core.update(cx, |core, cx| {
-                    core.sync_phones_with_grace(discovered, 3, cx)
+                shell.core.update(cx, |core, cx| {
+                    core.sync_phones_with_grace(discovered, 3, cx);
                 });
-                let infos: Vec<agent_screen_model::phone::PhoneInfo> = shell
-                    .core
-                    .read(cx)
-                    .phones
-                    .devices
-                    .values()
-                    .map(|p| p.info.clone())
-                    .collect();
                 if shell.viewer_open
                     && let Some(vid) = shell.viewer_phone.clone()
-                    && !shell.core.read(cx).phones.is_absent(&vid)
-                    && let Some(info) = infos.iter().find(|i| i.id == vid && !i.available).cloned()
+                    && let Some(info) = {
+                        let core = shell.core.read(cx);
+                        core.phones
+                            .get(&vid)
+                            .filter(|p| !core.phones.is_absent(&vid) && !p.info.available)
+                            .map(|p| p.info.clone())
+                    }
                 {
                     let changed = Self::make_phone_changed_cb(cx);
                     phone::on_surface_opened(&info, changed);
                 }
-                shell.phone_streams.update(cx, |s, cx| {
-                    for id in &gone {
-                        s.drop_phone(id);
-                    }
-                    // A phone set up while Peek or the Viewer shows it
-                    // starts its picture.
-                    for info in &infos {
-                        s.update_info(info, cx);
-                    }
-                });
                 if shell.peek.shown() && tiles(shell, cx) != before {
                     shell.show_peek(cx);
                 }
@@ -324,6 +325,13 @@ impl Shell {
             .ok();
         })
         .detach();
+    }
+
+    pub(crate) fn next_phone_candidate(&mut self, req: u64, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |c, cx| c.next_phone_candidate(req, cx));
+        self.card_phone = None;
+        self.sync_card(cx);
     }
 
     pub(crate) fn answer_phone_access(&mut self, req_id: u64, allow: bool, cx: &mut Context<Self>) {
@@ -402,108 +410,48 @@ impl Shell {
         self.sync_card(cx);
     }
 
-    pub(crate) fn phone_disconnect(&mut self, id: &str, cx: &mut Context<Self>) {
-        self.core
-            .update(cx, |core, cx| core.disconnect_phone(id, true, cx));
+    pub(crate) fn forget_endpoint(&mut self, id: &str, cx: &mut Context<Self>) {
+        if let Some(ep) = phone::endpoints::remove_endpoint_returning(id) {
+            cx.background_executor()
+                .spawn(async move {
+                    phone::endpoints::disconnect_remote(&ep);
+                })
+                .detach();
+            self.refresh_phones(cx);
+        }
     }
 
-    /// Remove a phone/device from Peek and Agent Screen until the user adds it
-    /// back from Add Device. Closes its Viewer if open, detaches any live
-    /// agent, stops streaming, and persists the removal.
     pub(crate) fn remove_phone(&mut self, id: &str, cx: &mut Context<Self>) {
-        if let Some(ep) = phone::endpoints::remove_endpoint_returning(id) {
-            if self.viewer_open && self.viewer_phone.as_deref() == Some(id) {
-                self.close_viewer(By::User, cx);
-            }
-            self.phone_streams.update(cx, |s, _| {
-                s.drop_phone(id);
-            });
-            // Detach any live agent session, cancel pending access waiters,
-            // wake control waiters, and evict from `core.phones` immediately
-            // without persisting to `dismissed-phones`.
-            self.core.update(cx, |core, cx| {
-                let pending_reqs: Vec<u64> = core
-                    .phones
-                    .requests
-                    .iter()
-                    .filter(|r| r.phone_id == id)
-                    .map(|r| r.id)
-                    .collect();
-                for req_id in pending_reqs {
-                    core.cancel_phone_access(req_id, cx);
-                }
-                core.disconnect_phone(id, true, cx);
-                core.wake_phone_control(id, &serde_json::json!({ "event": "disconnectedByUser" }));
-                core.phones.devices.remove(id);
-                core.phones.kept.remove(id);
-                phone::disconnected(id);
-                cx.notify();
-            });
-            if let Some((card, _)) = &self.device_card {
-                card.update(cx, |_, _, cx| cx.notify()).ok();
-            }
-            if self.peek.shown() {
-                self.show_peek(cx);
-            }
-            self.sync_card(cx);
-            cx.spawn(async move |this, cx| {
+        let affected = self.core.update(cx, |core, cx| core.remove_device(id, cx));
+        for key in &affected {
+            if let Some(ep) = phone::endpoints::remove_endpoint_returning(key) {
                 cx.background_executor()
                     .spawn(async move {
                         phone::endpoints::disconnect_remote(&ep);
                     })
-                    .await;
-                this.update(cx, |shell, cx| {
-                    shell.refresh_phones(cx);
-                })
-                .ok();
-            })
-            .detach();
-            return;
-        }
-        let affected = self.core.update(cx, |core, cx| core.dismiss_phone(id, cx));
-        if self.viewer_open
-            && self
-                .viewer_phone
-                .as_ref()
-                .is_some_and(|vp| affected.contains(vp))
-        {
-            self.close_viewer(By::User, cx);
-        }
-        self.phone_streams.update(cx, |s, _| {
-            for pid in &affected {
-                s.drop_phone(pid);
+                    .detach();
             }
-        });
+        }
+        self.routes_changed(cx);
+    }
+
+    pub(crate) fn change_phone(&mut self, id: &str, old: Option<&str>, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.choose_route(id, old, cx));
+        self.routes_changed(cx);
+    }
+
+    pub(crate) fn pair_mirror(&mut self, mir: &str, usb: Option<&str>, cx: &mut Context<Self>) {
+        self.core
+            .update(cx, |core, cx| core.link_mirror(mir, usb, cx));
+        self.routes_changed(cx);
+    }
+
+    fn routes_changed(&mut self, cx: &mut Context<Self>) {
         if self.peek.shown() {
             self.show_peek(cx);
         }
         self.sync_card(cx);
-    }
-
-    /// Re-add a previously removed phone/device and refresh Peek/DeviceCard.
-    pub(crate) fn restore_phone(&mut self, id: &str, cx: &mut Context<Self>) {
-        let restored = self.core.update(cx, |core, cx| core.restore_phone(id, cx));
-        if restored {
-            if self.peek.shown() {
-                self.show_peek(cx);
-            }
-            self.sync_card(cx);
-            self.refresh_phones(cx);
-        }
-    }
-
-    /// Re-add currently offline removed phones/devices without touching
-    /// connected devices the user chose to keep removed.
-    pub(crate) fn restore_offline_phones(&mut self, cx: &mut Context<Self>) {
-        let count = self
-            .core
-            .update(cx, crate::core::Core::restore_offline_phones);
-        if count > 0 {
-            if self.peek.shown() {
-                self.show_peek(cx);
-            }
-            self.sync_card(cx);
-            self.refresh_phones(cx);
-        }
+        self.refresh_phones(cx);
     }
 }

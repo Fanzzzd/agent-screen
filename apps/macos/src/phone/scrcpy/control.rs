@@ -64,15 +64,7 @@ impl AckSync {
             else {
                 return Err(format!("timed out waiting for scrcpy clipboard ack {seq}"));
             };
-            let wait_res = self.cv.wait_for(&mut g, rem);
-            if wait_res.timed_out() && g.acked.is_none_or(|a| a < seq) {
-                if g.closed {
-                    return Err(
-                        "scrcpy control socket closed while waiting for clipboard ack".into(),
-                    );
-                }
-                return Err(format!("timed out waiting for scrcpy clipboard ack {seq}"));
-            }
+            self.cv.wait_for(&mut g, rem);
         }
     }
 }
@@ -80,6 +72,8 @@ impl AckSync {
 /// The input half of a live session: messages go straight to the server.
 pub(crate) struct Control {
     pub(super) serial: String,
+    owner_id: u64,
+    cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
     socket: Mutex<TcpStream>,
     video_size: Mutex<(u32, u32)>,
     alive: AtomicBool,
@@ -88,9 +82,17 @@ pub(crate) struct Control {
 }
 
 impl Control {
-    pub(super) fn new(serial: String, socket: TcpStream, video_size: (u32, u32)) -> Self {
+    pub(super) fn new(
+        serial: String,
+        socket: TcpStream,
+        video_size: (u32, u32),
+        owner_id: u64,
+        cancelled: Arc<dyn Fn() -> bool + Send + Sync>,
+    ) -> Self {
         Self {
             serial,
+            owner_id,
+            cancelled,
             socket: Mutex::new(socket),
             video_size: Mutex::new(video_size),
             alive: AtomicBool::new(true),
@@ -104,7 +106,11 @@ impl Control {
     }
 
     pub(crate) fn is_alive(&self) -> bool {
-        self.alive.load(Ordering::Acquire)
+        self.alive.load(Ordering::Acquire) && !self.is_revoked()
+    }
+
+    pub(super) fn is_revoked(&self) -> bool {
+        (self.cancelled)()
     }
 
     pub(super) fn mark_dead(&self) {
@@ -308,23 +314,110 @@ pub(super) fn touch_message(pointer_id: u64, action: TouchAction, position: Posi
 
 type Registry = Mutex<HashMap<String, Weak<Control>>>;
 
-pub(super) fn registry() -> &'static Registry {
+fn registry() -> &'static Registry {
     static REGISTRY: OnceLock<Registry> = OnceLock::new();
     REGISTRY.get_or_init(Registry::default)
 }
 
+/// Publish `control` as the active session for its serial unless startup was
+/// cancelled, the control was already revoked, or a newer live session owns
+/// the serial.
+pub(super) fn register(control: &Arc<Control>, allow: impl FnOnce() -> bool) -> bool {
+    let mut map = registry().lock();
+    if !allow() || !control.is_alive() {
+        return false;
+    }
+    if let Some(existing) = map.get(&control.serial).and_then(Weak::upgrade)
+        && existing.is_alive()
+        && existing.owner_id > control.owner_id
+    {
+        return false;
+    }
+    map.insert(control.serial.clone(), Arc::downgrade(control));
+    true
+}
+
+pub(super) enum ControlLookup {
+    Live(Arc<Control>),
+    Revoked,
+    None,
+}
+
+/// Inspect the registered session for `serial`, distinguishing an active
+/// session from one explicitly revoked (e.g. failed Android identity check).
+pub(super) fn lookup(serial: &str) -> ControlLookup {
+    let Some(c) = registry().lock().get(serial).and_then(Weak::upgrade) else {
+        return ControlLookup::None;
+    };
+    let alive = c.alive.load(Ordering::Acquire);
+    if c.is_revoked() {
+        ControlLookup::Revoked
+    } else if alive {
+        ControlLookup::Live(c)
+    } else {
+        ControlLookup::None
+    }
+}
+
 /// The live session's input for phone `serial`, while one runs.
-pub(crate) fn control(serial: &str) -> Option<Arc<Control>> {
-    registry()
-        .lock()
-        .get(serial)
-        .and_then(Weak::upgrade)
-        .filter(|c| c.is_alive())
+pub(super) fn control(serial: &str) -> Option<Arc<Control>> {
+    match lookup(serial) {
+        ControlLookup::Live(c) => Some(c),
+        ControlLookup::Revoked | ControlLookup::None => None,
+    }
 }
 
 /// Whether input to phone `serial` can go through a live scrcpy session.
 pub(crate) fn is_live(serial: &str) -> bool {
     control(serial).is_some()
+}
+
+type DirectTouches = Mutex<HashMap<String, (Weak<Control>, u64)>>;
+
+fn direct_touches() -> &'static DirectTouches {
+    static TOUCHES: OnceLock<DirectTouches> = OnceLock::new();
+    TOUCHES.get_or_init(DirectTouches::default)
+}
+
+pub(super) fn set_direct_touch(
+    serial: &str,
+    phone_id: &str,
+    control: &Arc<Control>,
+    route_gen: u64,
+) {
+    let mut map = direct_touches().lock();
+    if crate::phone::hub::route_generation(phone_id) != route_gen || !control.is_alive() {
+        return;
+    }
+    if map
+        .get(serial)
+        .is_some_and(|(_, existing_gen)| *existing_gen > route_gen)
+    {
+        return;
+    }
+    map.insert(serial.to_string(), (Arc::downgrade(control), route_gen));
+}
+
+pub(super) fn current_direct_touch(serial: &str, expected_gen: u64) -> Option<Arc<Control>> {
+    direct_touches()
+        .lock()
+        .get(serial)
+        .filter(|(_, route_gen)| *route_gen == expected_gen)
+        .and_then(|(w, _)| w.upgrade())
+        .filter(|c| c.is_alive())
+}
+
+pub(super) fn take_direct_touch(serial: &str, expected_gen: u64) -> Option<Arc<Control>> {
+    let mut map = direct_touches().lock();
+    let matches = map
+        .get(serial)
+        .is_some_and(|(_, route_gen)| *route_gen == expected_gen);
+    if !matches {
+        return None;
+    }
+    map.remove(serial)
+        .and_then(|(w, _)| w.upgrade())
+        .filter(|c| c.is_alive())
 }
 
 pub(super) fn unregister(control: &Arc<Control>) {
@@ -408,7 +501,13 @@ mod tests {
         let (mut peer, _) = listener.accept().expect("accept loopback");
         peer.set_read_timeout(Some(Duration::from_secs(2))).unwrap();
 
-        let control = Control::new("test-serial".into(), client, (1080, 2400));
+        let control = Control::new(
+            "test-serial".into(),
+            client,
+            (1080, 2400),
+            0,
+            Arc::new(|| false),
+        );
         let video_ended = AtomicBool::new(false);
         assert!(!session_ended(&video_ended, &control));
 
@@ -484,7 +583,13 @@ mod tests {
         peer.set_read_timeout(Some(Duration::from_secs(3))).unwrap();
 
         let incoming = client.try_clone().unwrap();
-        let control = Arc::new(Control::new("test-serial".into(), client, SCREEN));
+        let control = Arc::new(Control::new(
+            "test-serial".into(),
+            client,
+            SCREEN,
+            0,
+            Arc::new(|| false),
+        ));
         spawn_control_drain(incoming, control.clone()).unwrap();
 
         // 36,000 UTF-8 bytes splits into two <= 32 KiB chunks.
@@ -561,7 +666,13 @@ mod tests {
         let (peer, _) = listener.accept().unwrap();
 
         let incoming = client.try_clone().unwrap();
-        let control = Arc::new(Control::new("test-serial".into(), client, SCREEN));
+        let control = Arc::new(Control::new(
+            "test-serial".into(),
+            client,
+            SCREEN,
+            0,
+            Arc::new(|| false),
+        ));
         spawn_control_drain(incoming, control.clone()).unwrap();
 
         let video_ended = AtomicBool::new(false);
@@ -580,5 +691,102 @@ mod tests {
         let started = Instant::now();
         assert!(control.ack_sync.wait(1, Duration::from_secs(2)).is_err());
         assert!(started.elapsed() < Duration::from_millis(200));
+    }
+
+    #[test]
+    fn registry_rejects_stale_owner_and_hides_cancelled_control() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c1 = TcpStream::connect(addr).unwrap();
+        let (_p1, _) = listener.accept().unwrap();
+        let c2 = TcpStream::connect(addr).unwrap();
+        let (_p2, _) = listener.accept().unwrap();
+
+        let serial = "test-registry-owner-order";
+        let newer_cancelled = Arc::new(AtomicBool::new(false));
+        let newer_flag = newer_cancelled.clone();
+        let newer = Arc::new(Control::new(
+            serial.into(),
+            c1,
+            SCREEN,
+            2,
+            Arc::new(move || newer_flag.load(Ordering::Acquire)),
+        ));
+        let older = Arc::new(Control::new(
+            serial.into(),
+            c2,
+            SCREEN,
+            1,
+            Arc::new(|| false),
+        ));
+
+        assert!(!register(&newer, || false));
+        assert!(register(&newer, || true));
+        assert!(!register(&older, || true));
+        assert!(Arc::ptr_eq(&control(serial).unwrap(), &newer));
+
+        newer_cancelled.store(true, Ordering::Release);
+        assert!(matches!(lookup(serial), ControlLookup::Revoked));
+        assert!(control(serial).is_none());
+        assert!(!is_live(serial));
+        assert!(newer.reset_video().is_err());
+
+        unregister(&newer);
+    }
+
+    #[test]
+    fn direct_touch_owner_stays_bound_across_session_replacement() {
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let c1 = TcpStream::connect(addr).unwrap();
+        let (_p1, _) = listener.accept().unwrap();
+        let c2 = TcpStream::connect(addr).unwrap();
+        let (_p2, _) = listener.accept().unwrap();
+
+        let serial = "test-direct-touch-owner";
+        let first = Arc::new(Control::new(
+            serial.into(),
+            c1,
+            SCREEN,
+            1,
+            Arc::new(|| false),
+        ));
+        let second = Arc::new(Control::new(
+            serial.into(),
+            c2,
+            SCREEN,
+            2,
+            Arc::new(|| false),
+        ));
+
+        let phone_id = format!("android:{serial}");
+        let gen0 = crate::phone::hub::route_generation(&phone_id);
+        assert!(register(&first, || true));
+        set_direct_touch(serial, &phone_id, &first, gen0);
+        assert!(register(&second, || true));
+        assert!(Arc::ptr_eq(&control(serial).unwrap(), &second));
+        assert!(current_direct_touch(serial, gen0.wrapping_add(1)).is_none());
+        assert!(take_direct_touch(serial, gen0.wrapping_add(1)).is_none());
+        assert!(Arc::ptr_eq(
+            &current_direct_touch(serial, gen0).unwrap(),
+            &first
+        ));
+        assert!(Arc::ptr_eq(
+            &take_direct_touch(serial, gen0).unwrap(),
+            &first
+        ));
+        assert!(take_direct_touch(serial, gen0).is_none());
+
+        // A stale PointerDown cannot overwrite a newer generation's touch entry.
+        crate::phone::hub::revoke_route_generation(&phone_id);
+        let gen1 = crate::phone::hub::route_generation(&phone_id);
+        set_direct_touch(serial, &phone_id, &second, gen1);
+        set_direct_touch(serial, &phone_id, &first, gen0);
+        assert!(Arc::ptr_eq(
+            &take_direct_touch(serial, gen1).unwrap(),
+            &second
+        ));
+
+        unregister(&second);
     }
 }

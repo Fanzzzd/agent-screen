@@ -16,7 +16,9 @@ mod scroll_queue;
 #[cfg(test)]
 mod tests;
 
-pub(crate) use queue::{enqueue_viewer_drag, enqueue_viewer_job, enqueue_viewer_type};
+pub(crate) use queue::{
+    enqueue_viewer_drag, enqueue_viewer_job, enqueue_viewer_teardown, enqueue_viewer_type,
+};
 pub(crate) use scroll::enqueue_viewer_scroll;
 
 use super::hub;
@@ -38,6 +40,16 @@ pub(crate) fn release_for_phone(phone_id: &str) {
     }
 }
 
+/// Drop queued Viewer pointer, typing, and scroll input for `phone_id` while
+/// leaving queued transport teardown jobs intact.
+pub(crate) fn cancel_pending_input(phone_id: &str) {
+    scroll::release(phone_id);
+    let existing_worker = queue::viewer_queues().get(phone_id).cloned();
+    if let Some(worker) = existing_worker {
+        worker.queue().cancel_pending_input();
+    }
+}
+
 /// Tear down and reap both Viewer worker threads (pointer FIFO and scroll) for
 /// a disconnected or removed phone so worker threads never leak across
 /// plug/unplug cycles.
@@ -48,7 +60,8 @@ pub(crate) fn stop_for_phone(phone_id: &str) {
         let pid = phone_id.to_string();
         {
             let mut guard = worker.queue();
-            guard.push_job(Box::new(move || hub::lift_held_press(&pid)));
+            guard.cancel_pending_input();
+            guard.push_teardown(Box::new(move || hub::lift_held_press(&pid)));
             guard.shutdown = true;
         }
         worker.ready.notify_all();

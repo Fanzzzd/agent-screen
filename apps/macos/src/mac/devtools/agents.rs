@@ -66,6 +66,7 @@ fn quitting<T>(force: bool, quit: impl FnOnce() -> T) -> Option<T> {
 pub(crate) fn mark_agents(pid: i32, profile_argument: &str) {
     static WATCH: std::sync::Once = std::sync::Once::new();
     agents().insert(pid, (Instant::now(), profile_argument.to_string()));
+    channel::note_agents(pid, profile_argument);
     std::thread::spawn(move || {
         if let Some(c) = channel(pid, Duration::from_secs(15)) {
             c.discover();
@@ -121,7 +122,7 @@ pub(crate) fn close_agents_window(target: WindowTarget) -> bool {
 
 /// Quit the agents' browser instance `pid`: hidden first, through its pipe,
 /// then, if it still runs after 1 s, with SIGTERM, and after 2 s more with
-/// SIGKILL. It is Agent Screen's own child, on the agents' profile, checked
+/// SIGKILL. It is on the agents' profile, checked
 /// by its command line before any signal.
 /// Skipped while a launch holds the agents' instances, which may be
 /// opening a window in this one.
@@ -132,6 +133,15 @@ pub(crate) fn quit_agents(pid: i32) -> bool {
 fn kill_failed(pid: i32, signal: libc::c_int) -> bool {
     // SAFETY: `kill` takes a pid and a signal number by value and touches no memory of ours.
     unsafe { libc::kill(pid, signal) != 0 }
+}
+
+/// End the agents' browser instance `pid` at once: it answers nothing, and
+/// left running it would hold the agents' profile.
+pub(super) fn kill(pid: i32) {
+    if still_agents(pid) {
+        kill_failed(pid, libc::SIGKILL);
+        agents().remove(&pid);
+    }
 }
 
 fn quit_now(pid: i32) -> bool {

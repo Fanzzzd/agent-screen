@@ -60,11 +60,6 @@ impl EndTransactions {
         self.active.get(&key).or_else(|| self.settled.get(&key))
     }
 
-    pub fn contains(&self, display: DisplayId, lifetime: u64) -> bool {
-        let key = (display, lifetime);
-        self.active.contains_key(&key) || self.settled.contains_key(&key)
-    }
-
     pub fn is_returning(&self, display: DisplayId, lifetime: u64) -> bool {
         self.active.contains_key(&(display, lifetime))
     }
@@ -101,20 +96,12 @@ impl EndTransactions {
         Some(tx)
     }
 
-    pub fn len(&self) -> usize {
-        self.active.len() + self.settled.len()
-    }
-
     pub fn active_len(&self) -> usize {
         self.active.len()
     }
 
     pub fn settled_len(&self) -> usize {
         self.settled.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.active.is_empty() && self.settled.is_empty()
     }
 
     /// Change one transaction, and keep it among the active or the settled ones by its state.

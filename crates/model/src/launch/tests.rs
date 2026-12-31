@@ -94,7 +94,7 @@ fn mac() -> Mac {
 }
 
 fn find(app: &str) -> Option<PathBuf> {
-    find_app(app, "/Users/me", &mac())
+    resolve_app(app, "/Users/me", &mac()).ok()
 }
 
 #[test]
@@ -130,11 +130,6 @@ fn the_users_apps_come_before_system_agents() {
         find("Dock"),
         Some(PathBuf::from("/Users/me/Applications/Dock.app"))
     );
-}
-
-#[test]
-fn launch_services_finds_an_app_outside_the_folders() {
-    assert_eq!(find("Odd"), Some(PathBuf::from("/Volumes/Work/Odd.app")));
 }
 
 #[test]

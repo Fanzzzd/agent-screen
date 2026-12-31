@@ -21,6 +21,18 @@ fn a_transit_sweep_needs_confirmed_empty_membership_when_bounds_are_missing() {
 }
 
 #[test]
+fn an_ordered_out_handover_needs_positive_evidence_before_the_move() {
+    let yes = || true;
+    assert!(ordered_out_before_return(|| 0, yes, yes));
+    assert!(!ordered_out_before_return(|| 1, yes, yes));
+    assert!(!ordered_out_before_return(|| -1, yes, yes));
+    assert!(!ordered_out_before_return(|| 0, || false, yes));
+    assert!(!ordered_out_before_return(|| 0, yes, || false));
+    let spaces = core::cell::Cell::new(0);
+    assert!(!ordered_out_before_return(|| spaces.replace(1), yes, yes));
+}
+
+#[test]
 fn a_window_ordered_out_during_a_failed_move_is_not_gone() {
     // It lost its bounds and its Spaces, and its app still has it.
     assert!(!window_gone(None, || Some(vec![]), || Some(true)));

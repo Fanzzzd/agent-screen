@@ -91,6 +91,18 @@ pub(super) fn handle_write_result_with<T, E>(
     }
 }
 
+/// A write's last check, run once the App Turn is held: calls `before_write`
+/// unless `stopped`, and lets the write go only if still not stopped after.
+fn gate(stopped: &dyn Fn() -> bool, before_write: impl FnOnce()) -> impl FnOnce() -> bool {
+    move || {
+        if stopped() {
+            return false;
+        }
+        before_write();
+        !stopped()
+    }
+}
+
 /// Put `wanted` in the field and read it back: an app may take the value
 /// late, as Chromium does, or change it. `typed` is what must show in it.
 /// Calls `check_focus` immediately after `AXValue` accepts or returns an
@@ -108,13 +120,12 @@ fn set_value<E>(
     if stopped() {
         return Ok(Err(WriteError::Stopped));
     }
-    let result = ax::set_attribute_result_if(field, "AXValue", &CFString::from_str(wanted), || {
-        if stopped() {
-            return false;
-        }
-        before_write();
-        !stopped()
-    });
+    let result = ax::set_attribute_result_if(
+        field,
+        "AXValue",
+        &CFString::from_str(wanted),
+        gate(stopped, before_write),
+    );
     handle_write_result_with(
         result,
         stopped,
@@ -170,9 +181,7 @@ pub(super) fn finish_insert_with<E>(
     if stopped() {
         return Ok(Err(WriteError::Stopped));
     }
-    if set_caret().is_none() && stopped() {
-        return Ok(Err(WriteError::Stopped));
-    }
+    set_caret();
     if stopped() {
         return Ok(Err(WriteError::Stopped));
     }
@@ -224,15 +233,7 @@ pub(crate) fn insert<E>(
     // So the app's own caret follows, where it lets a client move it.
     finish_insert_with(
         stopped,
-        || {
-            ax::set_selected_range_if(field, (caret, 0), || {
-                if stopped() {
-                    return false;
-                }
-                before_write();
-                !stopped()
-            })
-        },
+        || ax::set_selected_range_if(field, (caret, 0), gate(stopped, &mut before_write)),
         || ax::string_attribute(field, "AXValue").unwrap_or(wanted),
         check_focus,
         caret,
@@ -271,16 +272,7 @@ pub(crate) fn delete_backward<E>(
         if stopped() {
             return Ok(Err(WriteError::Stopped));
         }
-        let caret_res = ax::set_selected_range_if(field, (caret, 0), || {
-            if stopped() {
-                return false;
-            }
-            before_write();
-            !stopped()
-        });
-        if caret_res.is_none() && stopped() {
-            return Ok(Err(WriteError::Stopped));
-        }
+        ax::set_selected_range_if(field, (caret, 0), gate(stopped, &mut before_write));
         if stopped() {
             return Ok(Err(WriteError::Stopped));
         }
@@ -308,13 +300,7 @@ pub(crate) fn select_all(
         return Err(WriteError::Stopped);
     }
     let length = value.encode_utf16().count();
-    let res = ax::set_selected_range_if(field, (0, length), || {
-        if stopped() {
-            return false;
-        }
-        before_write();
-        !stopped()
-    });
+    let res = ax::set_selected_range_if(field, (0, length), gate(stopped, before_write));
     if res.is_none() && stopped() {
         return Err(WriteError::Stopped);
     }
@@ -349,13 +335,7 @@ pub(crate) fn confirm(
         if stopped() {
             return Err(WriteError::Stopped);
         }
-        match ax::action_result_if(element, name, || {
-            if stopped() {
-                return false;
-            }
-            before_write();
-            !stopped()
-        }) {
+        match ax::action_result_if(element, name, gate(stopped, &mut before_write)) {
             None if stopped() => return Err(WriteError::Stopped),
             None | Some(ax::Action::NotTaken) => {}
             Some(answer) => return Ok((name, answer)),
@@ -477,13 +457,12 @@ pub(crate) fn tab<E>(
     };
     let element = stops[next].clone();
     let name = label(&element);
-    let result = ax::set_attribute_result_if(&element, "AXFocused", CFBoolean::new(true), || {
-        if stopped() {
-            return false;
-        }
-        before_write();
-        !stopped()
-    });
+    let result = ax::set_attribute_result_if(
+        &element,
+        "AXFocused",
+        CFBoolean::new(true),
+        gate(stopped, before_write),
+    );
     let verified = handle_write_result_with(
         result,
         stopped,
@@ -532,13 +511,7 @@ pub(crate) fn cancel<E>(
         return Ok(Err(WriteError::Stopped));
     }
     let result = if ax::actions(element).iter().any(|a| a == "AXCancel") {
-        ax::action_result_if(element, "AXCancel", || {
-            if stopped() {
-                return false;
-            }
-            before_write();
-            !stopped()
-        })
+        ax::action_result_if(element, "AXCancel", gate(stopped, before_write))
     } else {
         Some(ax::Action::NotTaken)
     };

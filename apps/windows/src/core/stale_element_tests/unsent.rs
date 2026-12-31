@@ -96,7 +96,7 @@ fn input_stops_when_another_app_gets_the_window_number_on_its_way() {
     {
         // The control under the point still belongs to the app of the window before.
         let mut state = desk.backend.state.lock();
-        state.recipient = Some(4200);
+        state.recipient = Some(state.windows[0].pid);
         state.windows[0].pid = 4300;
     }
     go.send(()).unwrap();

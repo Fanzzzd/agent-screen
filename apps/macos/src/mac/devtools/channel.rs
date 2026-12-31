@@ -7,8 +7,9 @@ use serde_json::{Value, json};
 use std::collections::{HashMap, VecDeque};
 use std::fs::File;
 use std::io::{Read, Write};
+use std::os::fd::OwnedFd;
 use std::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
-use std::sync::{Arc, mpsc};
+use std::sync::{Arc, OnceLock, mpsc};
 use std::time::{Duration, Instant};
 
 /// How long a starting app has to answer on its pipe before it counts as
@@ -28,7 +29,11 @@ type Answer = Result<Value, String>;
 
 pub(crate) struct Channel {
     pid: i32,
+    /// The `--user-data-dir=` switch of an agents' browser instance.
+    agents: OnceLock<String>,
     writer: Mutex<File>,
+    /// The other end of the reader thread's pipe, for `KeptPipe`.
+    reader: File,
     next_id: AtomicU64,
     pending: Mutex<HashMap<u64, mpsc::Sender<Answer>>>,
     /// Recent events, for `Input.dragIntercepted`.
@@ -62,6 +67,30 @@ pub(crate) fn has_pipe(pid: i32) -> bool {
     channels()
         .get(&pid)
         .is_some_and(|c| *c.state.lock() != State::Dead)
+}
+
+pub(super) fn note_agents(pid: i32, profile_argument: &str) {
+    if let Some(c) = channels().get(&pid) {
+        c.agents.get_or_init(|| profile_argument.to_string());
+    }
+}
+
+/// Whether `pid` is an agents' browser instance whose pipe is open. The pipe
+/// closes as the process ends, so this needs no look at the process table.
+pub(crate) fn is_piped_agents(pid: i32) -> bool {
+    channels()
+        .get(&pid)
+        .is_some_and(|c| c.agents.get().is_some() && *c.state.lock() != State::Dead)
+}
+
+/// The agents' browser instance on `profile` whose pipe is open, with the
+/// switch that names its profile.
+pub(crate) fn piped_agents(profile: &std::path::Path) -> Option<(i32, Vec<String>)> {
+    channels()
+        .values()
+        .filter(|c| *c.state.lock() != State::Dead)
+        .filter_map(|c| Some((c.pid, vec![c.agents.get()?.clone()])))
+        .find(|(_, argv)| agent_screen_model::agent_browser::is_agents(argv, profile))
 }
 
 /// The app's pipe, once it answers on it; waits up to `wait` for a pipe
@@ -582,11 +611,92 @@ impl Channel {
     }
 }
 
-pub(super) fn attach(pid: i32, writer: File, reader: File) -> std::io::Result<()> {
+/// A live pipe for the app's next run: an app whose pipe closes quits.
+#[derive(serde::Serialize, serde::Deserialize)]
+pub(crate) struct KeptPipe {
+    pid: i32,
+    /// The `--user-data-dir=` argument of an agents' browser instance.
+    agents: Option<String>,
+    /// Past every id this run has sent or still sends, so a late reply to
+    /// one of them answers no request of the next run.
+    next_id: u64,
+}
+
+/// More requests than one run sends between `hand_over` and its end.
+const IDS_LEFT: u64 = 100_000;
+
+/// The two ends of each pipe, in the order `resume` takes them. None for
+/// one with a write stuck for all of `wait`: its app reads no more, and half
+/// a message is in it. They wait side by side, so one holds up no other.
+pub(super) fn ends(pipes: &[(&Mutex<File>, &File)], wait: Duration) -> Vec<Option<[OwnedFd; 2]>> {
+    let ends = |writer: &Mutex<File>, reader: &File| {
+        let writer = writer.try_lock_for(wait)?.try_clone().ok()?;
+        Some([writer.into(), reader.try_clone().ok()?.into()])
+    };
+    std::thread::scope(|scope| {
+        #[expect(
+            clippy::needless_collect,
+            reason = "each thread starts before the first is waited for"
+        )]
+        let waits: Vec<_> = pipes
+            .iter()
+            .map(|&(writer, reader)| scope.spawn(move || ends(writer, reader)))
+            .collect();
+        waits.into_iter().map(|w| w.join().ok().flatten()).collect()
+    })
+}
+
+/// Every live pipe, with its ends, for the next run. An agents' browser
+/// whose pipe is stuck ends here. Blocking, for about `wait` at most.
+pub(crate) fn hand_over(wait: Duration) -> Vec<(KeptPipe, [OwnedFd; 2])> {
+    let live: Vec<_> = channels()
+        .values()
+        .filter(|c| *c.state.lock() != State::Dead)
+        .cloned()
+        .collect();
+    let pipes: Vec<_> = live.iter().map(|c| (&c.writer, &c.reader)).collect();
+    live.iter()
+        .zip(ends(&pipes, wait))
+        .filter_map(|(c, ends)| {
+            let Some(ends) = ends else {
+                tracing::warn!("devtools: pid {}'s pipe is stuck and stays behind", c.pid);
+                super::agents::kill(c.pid);
+                return None;
+            };
+            let pipe = KeptPipe {
+                pid: c.pid,
+                agents: c.agents.get().cloned(),
+                next_id: c.next_id.load(Ordering::SeqCst) + IDS_LEFT,
+            };
+            Some((pipe, ends))
+        })
+        .collect()
+}
+
+/// Take over the last run's pipes, with the ends of all in `ends`.
+pub(crate) fn resume(pipes: Vec<KeptPipe>, ends: Vec<OwnedFd>) {
+    let mut ends = ends.into_iter().map(File::from);
+    for pipe in pipes {
+        let (Some(writer), Some(reader)) = (ends.next(), ends.next()) else {
+            return;
+        };
+        if let Err(error) = attach(pipe.pid, writer, reader, pipe.next_id) {
+            tracing::warn!("devtools: pid {}'s pipe didn't go on: {error}", pipe.pid);
+        } else if let Some(argument) = pipe.agents {
+            super::mark_agents(pipe.pid, &argument);
+        }
+    }
+}
+
+/// `next_id`: the first request id, past every one the last run used on a
+/// pipe it handed over.
+pub(super) fn attach(pid: i32, writer: File, reader: File, next_id: u64) -> std::io::Result<()> {
     let channel = Arc::new(Channel {
         pid,
+        agents: OnceLock::new(),
         writer: Mutex::new(writer),
-        next_id: AtomicU64::new(1),
+        reader: reader.try_clone()?,
+        next_id: AtomicU64::new(next_id),
         pending: Mutex::new(HashMap::new()),
         events: Mutex::new(VecDeque::new()),
         state: Mutex::new(State::Starting),
@@ -606,16 +716,6 @@ pub(super) fn attach(pid: i32, writer: File, reader: File) -> std::io::Result<()
             .name("agent-screen-devtools".into())
             .spawn(move || channel.read(reader))?;
     }
-    // Reap the app when it quits; its pipe goes with it.
-    std::thread::Builder::new()
-        .name("agent-screen-reap".into())
-        .spawn(move || {
-            let mut status = 0;
-            // SAFETY: `status` is a valid out-pointer; `pid` is the child this module spawned, and nothing else reaps it.
-            unsafe { libc::waitpid(pid, &raw mut status, 0) };
-            tracing::debug!("devtools: pid {pid} exited");
-            channels().remove(&pid);
-        })?;
     // Chromium answers once its browser process is up, in about a second;
     // one that ignores the switch never does.
     std::thread::Builder::new()

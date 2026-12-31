@@ -13,7 +13,8 @@
 //! - the same session's next display takes Field again with the user's
 //!   words;
 //! - `place_window` for Login, which waits on the ended display, says the
-//!   display waits for the user's review and blames no other session.
+//!   display waits for the user's review and blames no other session;
+//! - when Field orders its window out, the second return succeeds (#745).
 //!
 //!     `AGENTSCREEN_INSTANCE=e2e` cargo e2e endhandover
 //!
@@ -23,9 +24,9 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, McpClient, check, e2e_main, field_app, json, kill_ours, login_app, open_user_stage,
-    our_binary, out, run, sh_lenient, sleep_ms, start_test_app, stop_test_app,
-    window_on_display as on, windows_of,
+    Control, McpClient, Value, app_window_ids, check, claim_path, debug_pid, e2e_main, field_app,
+    json, kill_ours, login_app, open_user_stage, our_binary, out, run, sh, sh_lenient, sleep_ms,
+    start_test_app, stop_test_app, window_on_display as on, windows_of, within,
 };
 use anyhow::{Context, Result};
 
@@ -71,7 +72,7 @@ fn test(tag: &str, login: &str) -> Result<()> {
         json!({
             "displayId": stage_id, "app": out().join("Field.app"),
             "arguments": [format!("{tag}-user")],
-            "environment": { "FIELD_DISPLAY": stage_id.to_string() }
+            "environment": { "FIELD_DISPLAY": stage_id.to_string(), "FIELD_HUP": "orderOut" }
         }),
     )?;
     let pid = u32::try_from(field["pid"].as_u64().context("Field's pid")?)?;
@@ -158,13 +159,44 @@ fn test(tag: &str, login: &str) -> Result<()> {
         review.text(),
     );
 
+    end_ordered_out(&client, second, pid, window)?;
     end_fixtures(tag);
-    client
-        .call("end_display", json!({ "display_id": second }))
-        .ok();
     client.close();
     stage
         .call("endDisplay", json!({ "displayId": stage_id }))
         .ok();
+    Ok(())
+}
+
+fn end_ordered_out(client: &McpClient, second: u64, pid: u32, window: u64) -> Result<()> {
+    let path = claim_path(debug_pid().context("no test app")?);
+    let claimed = || -> Result<bool> {
+        let file: Value = serde_json::from_slice(&fs_err::read(&path)?)?;
+        Ok(file["windows"]
+            .as_array()
+            .context("no window claims")?
+            .contains(&json!(window)))
+    };
+    anyhow::ensure!(claimed()?, "Field is not claimed before ordering out");
+    sh("/bin/kill", &["-HUP", &pid.to_string()])?;
+    anyhow::ensure!(
+        within(5, || app_window_ids(pid)
+            .is_ok_and(|ids| !ids.contains(&window))),
+        "Field's window is still on screen or in AXWindows"
+    );
+    let ended = client.call("end_display", json!({ "display_id": second }))?;
+    let reply = &ended.structured_content;
+    check(
+        "Field's ordered-out window counts as returned while its app is running",
+        reply["returned"] == json!([window])
+            && reply["failed"] == json!([])
+            && app_window_ids(pid).is_ok_and(|ids| !ids.contains(&window)),
+        reply.to_string(),
+    );
+    check(
+        "ending the display releases Field's claim",
+        !claimed()?,
+        path.display().to_string(),
+    );
     Ok(())
 }

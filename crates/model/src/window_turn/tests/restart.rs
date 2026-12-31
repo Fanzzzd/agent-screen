@@ -207,3 +207,79 @@ fn rule_22_no_turn_outlives_its_display() {
     assert!(transfer(&mut d, 8, 7, wecom(), "WeCom", IDLE).is_err());
     assert!(d.turns.slot(123).is_none());
 }
+
+/// The next run of the app, with the displays kept through an update, all
+/// but `gone`.
+fn updated(d: &Displays<()>, gone: Option<DisplayId>) -> Displays<()> {
+    let text = serde_json::to_string(&d.kept()).unwrap();
+    let mut next = Displays::default();
+    next.restore(
+        serde_json::from_str(&text).unwrap(),
+        |id| (Some(id) != gone).then_some(()),
+        1_000,
+    );
+    next
+}
+
+// A display that stayed through an update keeps its turns, whoever started
+// the window's app.
+#[test]
+fn a_kept_display_keeps_the_turn_of_an_app_the_user_started() {
+    let mut d = sessions();
+    d.turns.set_turn(9, 456, 31, "Notes", Turn::Free);
+    let next = updated(&d, None);
+    let slot = next.turns.slot(456).unwrap();
+    assert_eq!((slot.holder, slot.turn), (9, Turn::Free));
+}
+
+#[test]
+fn after_an_update_a_visit_goes_back_to_the_display_it_came_from_as_it_was() {
+    let mut d = sessions();
+    d.turns.set_turn(7, 123, 30, "WeCom", Turn::Free);
+    let record = d.get(7).unwrap().records[&123].clone();
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    mv(&mut d, 8, Why::Free, 0);
+    let away = d.turns.slots.get_mut(&123).unwrap().away.as_mut().unwrap();
+    away.purpose = Some("Watch".into());
+    away.short_visit = true;
+    away.record = Some(record.clone());
+    // The lender's session opened a later display meanwhile.
+    d.add(
+        10,
+        "d10".into(),
+        (800.0, 600.0),
+        Some(owner("holder", "Claude Code", "Second", 1)),
+        (),
+    );
+
+    let mut next = updated(&d, None);
+    assert_eq!(
+        next.turns.slot(123).unwrap().away,
+        Some(Away {
+            from: 7,
+            since_ms: 1_000,
+            turn: Turn::Free,
+            purpose: Some("Watch".into()),
+            short_visit: true,
+            record: Some(record),
+        })
+    );
+    // A long task waits, and the short visit still goes back first.
+    next.turn_join(123, 8, 30, "WeCom", 9, 1_000);
+    let after = 1_000 + IDLE;
+    assert_eq!(next.turn_next(123, after), Next::Back(7, Why::Idle));
+    mv(&mut next, 7, Why::Idle, after);
+    let slot = next.turns.slot(123).unwrap();
+    assert_eq!((slot.holder, slot.turn), (7, Turn::Free));
+    assert_eq!(slot.purpose.as_deref(), Some("Watch"));
+}
+
+#[test]
+fn a_visit_stays_when_the_display_it_came_from_is_gone() {
+    let mut d = sessions();
+    d.turn_join(123, 7, 30, "WeCom", 8, 0);
+    mv(&mut d, 8, Why::Idle, IDLE);
+    let slot = updated(&d, Some(7)).turns.slot(123).cloned().unwrap();
+    assert_eq!((slot.holder, slot.away), (8, None));
+    assert!(updated(&d, Some(8)).turns.slot(123).is_none());
+}

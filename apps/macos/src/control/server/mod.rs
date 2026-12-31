@@ -18,7 +18,7 @@ use agent_screen_mcp::ledger::{Kept, Ledger};
 use agent_screen_mcp::pipe::FirstLine;
 use agent_screen_mcp::{AppLink, serve};
 use futures::channel::{mpsc, oneshot};
-use parking_lot::Mutex;
+use parking_lot::{Condvar, Mutex};
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::os::fd::AsRawFd;
@@ -26,6 +26,7 @@ use std::os::unix::fs::PermissionsExt;
 use std::path::PathBuf;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::time::Duration;
 use tokio::io::{AsyncWriteExt, BufReader};
 use tokio::net::UnixListener;
 use tokio::task::JoinSet;
@@ -270,6 +271,85 @@ impl Shared {
     }
 }
 
+/// The pid of the MCP process each session's connection is for.
+static CLIENTS: Mutex<std::collections::BTreeMap<u64, i32>> =
+    Mutex::new(std::collections::BTreeMap::new());
+
+fn behind(connection: u64, client: Option<i32>) {
+    if let Some(pid) = client {
+        CLIENTS.lock().insert(connection, pid);
+    }
+}
+
+/// The MCP process that `connection` is for, for the app's next run.
+pub(crate) fn client_of(connection: u64) -> Option<crate::core::kept::Client> {
+    let pid = CLIENTS.lock().get(&connection).copied()?;
+    crate::core::kept::Client::of(pid)
+}
+
+/// The requests the app works on, and whether it takes more.
+#[derive(Default)]
+struct Intake {
+    state: Mutex<IntakeState>,
+    idle: Condvar,
+}
+
+#[derive(Default)]
+struct IntakeState {
+    running: usize,
+    closed: bool,
+}
+
+static INTAKE: Intake = Intake {
+    state: Mutex::new(IntakeState {
+        running: 0,
+        closed: false,
+    }),
+    idle: Condvar::new(),
+};
+
+/// One request, until its reply.
+struct Running<'a>(&'a Intake);
+
+impl Intake {
+    fn begin(&self) -> Option<Running<'_>> {
+        let mut state = self.state.lock();
+        (!state.closed).then(|| {
+            state.running += 1;
+            Running(self)
+        })
+    }
+
+    /// True when every request is done.
+    fn close(&self, wait: Duration) -> bool {
+        let mut state = self.state.lock();
+        state.closed = true;
+        !self
+            .idle
+            .wait_while_for(&mut state, |s| s.running > 0, wait)
+            .timed_out()
+    }
+}
+
+impl Drop for Running<'_> {
+    fn drop(&mut self) {
+        let mut state = self.0.state.lock();
+        state.running -= 1;
+        if state.running == 0 {
+            self.0.idle.notify_all();
+        }
+    }
+}
+
+/// Take no request from here on, as the app is about to restart, and give
+/// those under way `wait` to finish. One that comes now gets no answer: its
+/// MCP process sees the connection close, and says so.
+pub(crate) fn close_intake(wait: Duration) {
+    if !INTAKE.close(wait) {
+        tracing::info!("control: the restart cuts off calls under way");
+    }
+}
+
 /// The app's display ledger, which the MCP hosts read, with the live
 /// displays it was last told of.
 static LEDGER: std::sync::OnceLock<(Arc<Ledger>, Mutex<Vec<agent_screen_mcp::ledger::Live>>)> =
@@ -285,6 +365,17 @@ pub(crate) fn keep_ledger<H>(displays: &crate::model::Displays<H>) -> Kept {
         .get()
         .map(|(ledger, seen)| keep(ledger, seen, displays))
         .unwrap_or_default()
+}
+
+/// At launch: the sessions of displays kept through a restart have them
+/// still, so nothing of theirs is left over to adopt.
+pub(crate) fn resume_ledger<H>(displays: &crate::model::Displays<H>) {
+    keep_ledger(displays);
+    if let Some((ledger, _)) = LEDGER.get() {
+        for (_, _, session, _) in displays.live_ledger_entries() {
+            ledger.adopted(&session);
+        }
+    }
 }
 
 fn keep<H>(
@@ -326,10 +417,10 @@ fn keep<H>(
 }
 
 /// The wait after a failed accept.
-const ACCEPT_ERROR_BACKOFF: std::time::Duration = std::time::Duration::from_millis(100);
+const ACCEPT_ERROR_BACKOFF: Duration = Duration::from_millis(100);
 
 /// How often the app looks for orphaned MCP processes.
-const SWEEP_EVERY: std::time::Duration = std::time::Duration::from_secs(30);
+const SWEEP_EVERY: Duration = Duration::from_secs(30);
 
 /// Start listening. Events arrive on the returned receiver.
 pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
@@ -485,7 +576,7 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
             }
             let ledger = shared.ledger.clone();
             serve::serve_pipe(reader, writer, hello, ledger, |closed| {
-                in_process(shared.clone(), closed)
+                in_process(shared.clone(), closed, peer.map(|p| p.pid))
             })
             .await;
             crate::autonomy::client_closed(connection);
@@ -496,6 +587,7 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
         }
         FirstLine::V1 => {
             identified(&shared, connection, peer);
+            behind(connection, peer.map(|p| p.pid));
             let requests = Requests {
                 shared: shared.clone(),
                 connection,
@@ -511,13 +603,14 @@ async fn accept(stream: tokio::net::UnixStream, connection: u64, shared: Arc<Sha
 /// The MCP host's way into the app: each call opens a v1 connection to this
 /// handler over in-process streams, which closes when the host lets it go
 /// or when `closed` is cancelled.
-fn in_process(shared: Arc<Shared>, closed: CancellationToken) -> AppLink {
+fn in_process(shared: Arc<Shared>, closed: CancellationToken, client: Option<i32>) -> AppLink {
     let current = AtomicU64::new(0);
     AppLink::Session(Arc::new(move |input_wait| {
         let session = input_wait.is_none();
         let connection = if session {
             let connection = shared.connection();
             current.store(connection, Ordering::Release);
+            behind(connection, client);
             connection
         } else {
             current.load(Ordering::Acquire)
@@ -576,6 +669,7 @@ impl serve::App for Requests {
             method = agent_screen_mcp::protocol::ControlMethod::log_label(&method)
         );
         let (reply, answer) = oneshot::channel();
+        let running = INTAKE.begin();
         let request = Event::Request {
             connection,
             method,
@@ -583,8 +677,13 @@ impl serve::App for Requests {
             reply,
             input_wait: input_wait.clone(),
         };
-        self.shared.events.unbounded_send(request).ok()?;
+        if running.is_some() {
+            self.shared.events.unbounded_send(request).ok()?;
+        }
         let answer = async move {
+            let Some(_running) = running else {
+                return std::future::pending().await;
+            };
             answer
                 .await
                 .unwrap_or_else(|_| Err(ControlError::failed("the app dropped the request")))
@@ -597,6 +696,7 @@ impl serve::App for Requests {
         if self.session {
             let connection = self.connection;
             lock_peers(&self.shared).remove(&connection);
+            CLIENTS.lock().remove(&connection);
             // The app side is gone at shutdown.
             self.shared
                 .events

@@ -234,9 +234,15 @@ async fn finish_late_undescribed(
     }
     let bounds = cg::display_bounds(id);
     let (live_process, activity, document_matches) = off(cx, move || {
+        use crate::mac::catch::{others_may_have_made, probe_activity};
+        let mut activity = probe_activity(id, pid, bounds, Some(found), asked_at);
+        // What a document's window shows says whose it is.
+        if document.is_none() {
+            activity.1 = others_may_have_made(id, pid, Some(found));
+        }
         (
             app::process_identity(pid),
-            crate::mac::catch::probe_activity(id, pid, bounds, Some(found), asked_at),
+            activity,
             document.map(|doc| shows_document(target, &doc)),
         )
     })

@@ -283,16 +283,11 @@ fn timed_out_user_intervened_and_failed_outcomes_are_explicit_and_immutable() {
         )
         .unwrap();
     assert_eq!(
-        coord.finish_failed(id6, FailureKind::OpenFailed, "   ", 6_100),
+        coord.finish_failed(id6, FailureKind::Other, "   ", 6_100),
         Err(LaunchTransitionError::EmptyFailureReason)
     );
     coord
-        .finish_failed(
-            id6,
-            FailureKind::OpenFailed,
-            "open returned exit code 1",
-            6_100,
-        )
+        .finish_failed(id6, FailureKind::Other, "open returned exit code 1", 6_100)
         .unwrap();
     assert_eq!(
         coord.get(id6).unwrap().outcome_kind(),

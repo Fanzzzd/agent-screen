@@ -16,6 +16,14 @@ pub struct DisplayOnlyRequest {
     pub display_id: i64,
 }
 
+/// Request for `finishDisplay`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinishDisplayRequest {
+    pub display_id: i64,
+    pub disposition: String,
+}
+
 /// Request for `agentReady` greeting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -109,7 +117,8 @@ pub struct ZoomScreenshotRequest {
     pub region: [f64; 4],
 }
 
-/// Request for follow-up `screenshot` or `settle` after a `computer` step.
+/// Request for a `screenshot` or `settle` that waits for the display first:
+/// with `news` after an action, without it after a launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowUpRequest {
@@ -232,6 +241,9 @@ pub struct HoldKeyRequest {
 #[serde(rename_all = "camelCase")]
 pub struct TypeRequest {
     pub display_id: i64,
+    /// The window the keys are for; without it, the one clicked last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<i64>,
     pub text: String,
     #[serde(default)]
     pub via_input_method: bool,
@@ -247,6 +259,9 @@ pub struct TypeRequest {
 #[serde(rename_all = "camelCase")]
 pub struct KeyRequest {
     pub display_id: i64,
+    /// The window the keys are for; without it, the one clicked last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<i64>,
     pub keys: String,
     #[serde(default)]
     pub via_input_method: bool,

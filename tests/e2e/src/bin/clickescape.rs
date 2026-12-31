@@ -16,13 +16,21 @@ use std::path::PathBuf;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, cursor, e2e_log_text, e2e_main, hid, hidclick_app,
-    json, locked, out, probe, run, skip, sleep_ms, start_test_app, window_on_display, windows_of,
-    within,
+    Control, Value, allow_on_your_screen, check, cursor, e2e_main, hid, hidclick_app, json, locked,
+    out, probe, run, skip, sleep_ms, start_test_app, window_on_display, windows_of, within,
 };
 use anyhow::{Context, Result};
 
 const KEY: &str = "clickescape";
+
+/// The test app's own log: its warnings aren't in `displays-e2e.log`.
+fn app_log() -> PathBuf {
+    out().join("clickescape-app.log")
+}
+
+fn app_log_text() -> String {
+    fs_err::read_to_string(app_log()).unwrap_or_default()
+}
 
 /// Longer than the watch after a click.
 const WATCH_MS: u64 = 3500;
@@ -32,8 +40,12 @@ fn main() -> ExitCode {
         if locked() {
             skip("the screen is locked, and this test moves the real pointer");
         }
+        // SAFETY: set before any thread starts.
+        unsafe { std::env::set_var("E2E_LOG", app_log()) };
         run(|| {
-            start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
+            // Settings no other script uses, so a test app already running
+            // without this log restarts.
+            start_test_app(&[("AGENTSCREEN_LANG", "en"), ("AGENTSCREEN_LOG_ALL", "1")])?;
             let control = Control::connect()?;
             let made = control.call(
                 "createDisplay",
@@ -133,7 +145,7 @@ impl<'a> Fixture<'a> {
             pid,
             window,
             middle,
-            log_from: e2e_log_text().len(),
+            log_from: app_log_text().len(),
             counts_file,
         })
     }
@@ -185,7 +197,7 @@ impl<'a> Fixture<'a> {
 
     fn lines(&self) -> Vec<String> {
         let window = format!(" window={} ", self.window);
-        e2e_log_text()
+        app_log_text()
             .get(self.log_from..)
             .unwrap_or_default()
             .lines()

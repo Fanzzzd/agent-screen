@@ -256,8 +256,10 @@ pub struct Watch {
     /// that does not fire a condition so `disappears` works within the wait.
     baseline: Option<Read>,
     /// Reporting baseline for `changes()`; preserves pre-promotion visited
-    /// lines via [`TreeSnapshot::overlay_prior`] so observable edits made
-    /// before or during promotion are never erased on timeout.
+    /// lines via [`TreeSnapshot::merge_partial`] so observable edits made
+    /// before or during promotion are never erased on timeout, and the
+    /// complete read's lines for elements not seen before, so recovery never
+    /// invents `+` additions.
     report_baseline: Option<Read>,
     last: Option<Read>,
     quiet: u32,
@@ -293,7 +295,7 @@ impl Watch {
             Some(before) => {
                 let fired = check_snapshots(&self.conditions, before, &read);
                 if fired.is_empty() && before.is_truncated() {
-                    let expanded = read.overlay_prior(before);
+                    let expanded = read.merge_partial(before);
                     if read.is_complete() {
                         self.report_baseline = Some(expanded);
                         self.baseline = Some(read.clone());

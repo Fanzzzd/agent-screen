@@ -695,3 +695,29 @@ mod end_display_transaction_tests {
         assert_eq!(final_reply["returning"], json!([]));
     }
 }
+
+#[cfg(test)]
+mod settle_tests {
+    use super::super::displays::changes::SettleFor::{NextInput, Result};
+    use std::time::Duration;
+
+    #[test]
+    fn a_result_waits_for_a_late_repaint_and_the_next_input_only_for_a_reaction() {
+        let ms = Duration::from_millis;
+        for (purpose, changed, still, acted, over) in [
+            (Result, true, 120, 380, false),
+            (Result, true, 120, 500, true),
+            (Result, false, 400, 400, false),
+            (NextInput, true, 120, 140, true),
+            (NextInput, true, 100, 400, false),
+            (NextInput, false, 200, 200, false),
+            (NextInput, false, 250, 250, true),
+        ] {
+            assert_eq!(
+                purpose.is_over(changed, ms(still), ms(acted)),
+                over,
+                "{purpose:?}, changed {changed}, still {still} ms, acted {acted} ms ago"
+            );
+        }
+    }
+}

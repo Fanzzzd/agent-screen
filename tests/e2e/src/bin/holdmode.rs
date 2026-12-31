@@ -10,7 +10,7 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, e2e_println, instance, json, run_e2e_en, sh, sh_lenient, sleep_ms, tool,
+    Control, check, e2e_log_text, e2e_println, json, run_e2e_en, sh, sh_lenient, sleep_ms, tool,
 };
 use anyhow::{Context, Result};
 
@@ -20,6 +20,33 @@ fn main() -> ExitCode {
 
 fn mode(id: u64) -> Result<String> {
     Ok(sh(tool("mode")?, &[&id.to_string()])?.trim().to_string())
+}
+
+/// Wait up to 3 s for display `id`, now in mode `now`, to be back in mode
+/// `wanted`, with a line past byte `from` of the display log that says so:
+/// the last mode seen and that line. Agent Screen may switch it back before
+/// the first look, and notes it in the log once done.
+fn wait_restored(
+    id: u64,
+    wanted: &str,
+    from: usize,
+    mut now: String,
+) -> Result<(String, Option<String>)> {
+    let mut note = None;
+    for _ in 0..30 {
+        sleep_ms(100);
+        now = mode(id)?;
+        note = e2e_log_text()
+            .get(from..)
+            .unwrap_or_default()
+            .lines()
+            .find(|l| l.contains(&format!("mode display={id} ")) && l.contains("ran at 800x600"))
+            .map(str::to_string);
+        if now == wanted && note.is_some() {
+            break;
+        }
+    }
+    Ok((now, note))
 }
 
 fn test() -> Result<()> {
@@ -37,35 +64,11 @@ fn test() -> Result<()> {
         before == wanted,
         &before,
     );
-    let log = std::path::PathBuf::from(std::env::var("HOME")?).join(format!(
-        "Library/Logs/Agent Screen/displays-{}.log",
-        instance().unwrap_or_default()
-    ));
-    let logged = || fs_err::read_to_string(&log).unwrap_or_default();
-    let before_log = logged().len();
+    let before_log = e2e_log_text().len();
     let switched = sh_lenient(tool("mode")?, &[&id.to_string(), "800", "600"]);
     let dropped = mode(id)?;
     e2e_println!("  switched to 800×600: {} (now {dropped})", switched.trim());
-    // Agent Screen may switch it back before the first look above, and
-    // notes it in the display log once done.
-    let noted = || {
-        logged()
-            .get(before_log..)
-            .unwrap_or_default()
-            .lines()
-            .find(|l| l.contains(&format!("mode display={id} ")) && l.contains("ran at 800x600"))
-            .map(str::to_string)
-    };
-    let mut now = dropped.clone();
-    let mut note = None;
-    for _ in 0..30 {
-        sleep_ms(100);
-        now = mode(id)?;
-        note = noted();
-        if now == wanted && note.is_some() {
-            break;
-        }
-    }
+    let (now, note) = wait_restored(id, wanted, before_log, dropped.clone())?;
     check(
         "after WindowServer drops its mode, the display is back at 1600×1000 at 2x",
         switched.trim() == "0" && now == wanted && note.is_some(),
@@ -76,23 +79,9 @@ fn test() -> Result<()> {
         json!({ "sessionKey": "holdmode", "displayId": id }),
     )?;
     sleep_ms(300);
-    let before_spare_log = logged().len();
+    let before_spare_log = e2e_log_text().len();
     let switched_spare = sh_lenient(tool("mode")?, &[&id.to_string(), "800", "600"]);
-    let mut spare_now = mode(id)?;
-    let mut spare_note = None;
-    for _ in 0..30 {
-        sleep_ms(100);
-        spare_now = mode(id)?;
-        spare_note = logged()
-            .get(before_spare_log..)
-            .unwrap_or_default()
-            .lines()
-            .find(|l| l.contains(&format!("mode display={id} ")) && l.contains("ran at 800x600"))
-            .map(str::to_string);
-        if spare_now == wanted && spare_note.is_some() {
-            break;
-        }
-    }
+    let (spare_now, spare_note) = wait_restored(id, wanted, before_spare_log, mode(id)?)?;
     check(
         "an idle spare display dropped to 800×600 also restores 1600×1000 at 2x",
         switched_spare.trim() == "0" && spare_now == wanted && spare_note.is_some(),

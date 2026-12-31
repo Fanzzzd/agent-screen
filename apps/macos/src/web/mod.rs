@@ -10,7 +10,7 @@ mod tests;
 use self::feed::Registry;
 use crate::mac::capture::Latest;
 use crate::model::DisplayId;
-use agent_screen_model::web_preview::TOKEN_BYTES;
+use agent_screen_model::web_preview::{PreviewToken, TOKEN_BYTES};
 use futures::channel::mpsc;
 use parking_lot::Mutex;
 use serde::{Deserialize, Serialize};
@@ -121,10 +121,17 @@ pub(crate) fn delete_state() {
     }
 }
 
-/// Start listening on `127.0.0.1:0`, write the per-instance state file, and
-/// return the stream subscription events for the main thread.
-pub(crate) fn start() -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
-    let std_listener = std::net::TcpListener::bind(("127.0.0.1", 0))?;
+/// The port it listens on, for `start` in the app's next run.
+pub(crate) fn port() -> Option<u16> {
+    SERVER.get().map(|state| state.port)
+}
+
+/// Start listening on `127.0.0.1`, at the last run's `port` when it is
+/// still free, write the per-instance state file, and return the stream
+/// subscription events for the main thread.
+pub(crate) fn start(port: Option<u16>) -> anyhow::Result<mpsc::UnboundedReceiver<Event>> {
+    let bind = |port| std::net::TcpListener::bind(("127.0.0.1", port));
+    let std_listener = port.map_or_else(|| bind(0), |port| bind(port).or_else(|_| bind(0)))?;
     std_listener.set_nonblocking(true)?;
     let port = std_listener.local_addr()?.port();
     write_state_file(port)?;
@@ -199,12 +206,13 @@ fn doubled(points: f64) -> u32 {
     crate::num::trunc_u32(points * 2.0)
 }
 
-/// Issue a fresh 128-bit token for `display` (`points` in display points) and
-/// return its loopback URL.
+/// Issue a 128-bit token for `display` (`points` in display points), a fresh
+/// one unless it has `token` from the last run, and return its loopback URL.
 pub(crate) fn register_display(
     display: DisplayId,
     label: impl Into<String>,
     points: (f64, f64),
+    token: Option<&str>,
 ) -> Option<String> {
     let state = SERVER.get()?;
     let pixels = (doubled(points.0), doubled(points.1));
@@ -216,9 +224,10 @@ pub(crate) fn register_display(
             .unbounded_send(Event::Unsubscribe { display })
             .ok();
     }
-    let token = reg
-        .tokens
-        .issue(display, random_token_bytes(), label, pixels);
+    let bytes = token
+        .and_then(PreviewToken::parse)
+        .map_or_else(random_token_bytes, PreviewToken::bytes);
+    let token = reg.tokens.issue(display, bytes, label, pixels);
     Some(format!("http://127.0.0.1:{}/d/{token}", state.port))
 }
 
@@ -239,6 +248,13 @@ fn expire_preview(state: &ServerState, display: DisplayId) {
             .unbounded_send(Event::Unsubscribe { display })
             .ok();
     }
+}
+
+/// The token `display`'s link has, for `register_display` in the app's
+/// next run.
+pub(crate) fn token(display: DisplayId) -> Option<String> {
+    let reg = SERVER.get()?.registry.lock();
+    reg.tokens.token_of(display).map(PreviewToken::to_hex)
 }
 
 pub(crate) fn preview_url(display: DisplayId) -> Option<String> {

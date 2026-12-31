@@ -246,7 +246,10 @@ impl<'a> Harness<'a> {
     fn settle(&self) -> Result<()> {
         for _ in 0..50 {
             if self.status()?["grantActive"] == false
-                && self.menu("Go")?.contains(r#""Background only""#)
+                && self
+                    .menu("Go")
+                    // The app can swap its menus between the read and the press.
+                    .is_ok_and(|menu| menu.contains(r#""Background only""#))
             {
                 return Ok(());
             }
@@ -268,6 +271,11 @@ fn rebuild_cases(harness: &Harness<'_>, log: &std::path::Path, ms: &str) -> Resu
     };
     let closed = || -> Result<bool> { Ok(probe(&["openmenus", &harness.app])?.trim().is_empty()) };
 
+    // The launch leaves the window focused, and with it the front menus:
+    // the end of a loan takes the focus. The menus may swap before the
+    // click, which is then refused.
+    let primed = harness.answered("input-queue-allow", PREVIOUS, Some(true))?;
+    e2e_println!("primed: {primed:?}");
     let (reply, got) = real("Previous view")?;
     check(
         &format!(

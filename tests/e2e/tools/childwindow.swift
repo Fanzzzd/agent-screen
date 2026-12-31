@@ -2,7 +2,8 @@
 // chat app's image viewer does (#342): "Main clicks=N" fills with one
 // button-like view; a press on it opens "Child N" CHILD_DELAY_MS (default
 // 0) later, in the middle of the main screen, the user's, where an app
-// that centers a new window puts it. It never activates itself.
+// that centers a new window puts it. CHILD_OUT names a file for the time it
+// opened, in ms since 1970. It never activates itself.
 import AppKit
 
 final class Opener: NSView {
@@ -28,6 +29,10 @@ final class Opener: NSView {
       child.setFrame(frame, display: false)
       child.orderFrontRegardless()
       self.opened.append(child)
+      if let out = ProcessInfo.processInfo.environment["CHILD_OUT"] {
+        let ms = Int(Date().timeIntervalSince1970 * 1000)
+        try? "\(ms)".write(toFile: out, atomically: true, encoding: .utf8)
+      }
     }
   }
 

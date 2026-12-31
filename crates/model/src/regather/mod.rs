@@ -6,14 +6,7 @@
 //! regather looks at each window recorded on a live Agent Display a few
 //! times while the displays settle and puts back each one that is off.
 //!
-//! It used to look twice and believe the move's answer. A window whose move
-//! failed once stayed off its display. One that landed on a spare or a
-//! unit twin counted as on an Agent Display and stayed there: no session
-//! shows a spare, and its recorded owner (ADR 0018) kept the window listed
-//! on its own display all the same. A window that vanished left no log
-//! line.
-//!
-//! Now each pass reads where the window really is. Home is only the display
+//! Each pass reads where the window really is. Home is only the display
 //! the window is recorded on: a move between displays that the agent asks
 //! for moves the record too (ADR 0018), so a window on any other display
 //! was dropped there. Each window gets `MAX_TRIES` put backs of its own,
@@ -26,9 +19,8 @@
 //! A regather puts back only what the display change moved. The passes go
 //! on for 12 s and more, and in that time an app moves its own window: UTM
 //! puts a VM window back on the user's screen, and `placeheld`'s Field does
-//! the same (#47). The regather took that for a fall and moved the window
-//! onto the display again, up to `MAX_TRIES` times, against its app. Two
-//! rules tell the two apart:
+//! the same (#47). That is no fall, and putting it back would work against
+//! its app. Two rules tell the two apart:
 //!
 //! - A window seen home since the change, at a pass or right after a put
 //!   back, that is on a user's screen at a later look was moved there by
@@ -61,6 +53,7 @@
 
 use crate::host::Instant;
 use crate::model::{DisplayId, Rect, WindowId};
+use crate::pointer_geometry::clip_bounds;
 #[cfg(not(test))]
 use crate::prelude::*;
 use alloc::collections::BTreeMap;
@@ -166,7 +159,7 @@ pub const MIN_VISIBLE_SHARE: f64 = 0.1;
 pub fn stranded(frame: Rect, displays: &[Rect]) -> bool {
     let pieces: Vec<Rect> = displays
         .iter()
-        .filter_map(|d| intersection(frame, *d))
+        .filter_map(|d| clip_bounds(frame, *d))
         .collect();
     let Some(first) = pieces.first() else {
         return true;
@@ -176,13 +169,6 @@ pub fn stranded(frame: Rect, displays: &[Rect]) -> bool {
     span.width < MIN_VISIBLE_WIDTH
         || span.height < MIN_VISIBLE_HEIGHT
         || area <= frame.width * frame.height * MIN_VISIBLE_SHARE
-}
-
-/// The part of `a` inside `b`, if any.
-fn intersection(a: Rect, b: Rect) -> Option<Rect> {
-    let (x, y) = (a.x.max(b.x), a.y.max(b.y));
-    let (max_x, max_y) = (a.max_x().min(b.max_x()), a.max_y().min(b.max_y()));
-    (max_x > x && max_y > y).then(|| Rect::new(x, y, max_x - x, max_y - y))
 }
 
 /// What a pass does with one window.
@@ -326,6 +312,12 @@ impl Regather {
         if place == Place::Home {
             self.home.insert(window);
         }
+    }
+
+    /// The user may have moved `window` off `display`, where it was as the
+    /// displays began to change: on a user's screen it is there on its own.
+    pub fn user_may_have_moved(&mut self, window: WindowId, display: DisplayId) {
+        self.home.insert((window, display));
     }
 
     /// `window`'s return to the user's screen ended, `returned` when the

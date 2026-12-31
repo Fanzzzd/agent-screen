@@ -169,10 +169,10 @@ impl Acknowledgement {
             .map(|s| s.reason.as_str())
     }
 
-    pub fn window_skip(&self, id: u32, owner_pid: i32) -> Option<&str> {
+    pub fn window_skip(&self, id: u32) -> Option<&str> {
         self.skipped
             .iter()
-            .find(|s| s.kind == "window" && s.id == Some(id) && s.owner_pid == Some(owner_pid))
+            .find(|s| s.kind == "window" && s.id == Some(id))
             .map(|s| s.reason.as_str())
     }
 

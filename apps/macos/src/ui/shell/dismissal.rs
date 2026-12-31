@@ -25,7 +25,7 @@ fn without_turns(mut items: Vec<Item>, leaving: &[u32]) -> Vec<Item> {
 impl Shell {
     /// Close a display: ask on the Viewer what happens to its windows,
     /// unless there is nothing to ask.
-    pub(crate) fn dismiss(&mut self, id: DisplayId, cx: &mut Context<Self>) {
+    pub(super) fn dismiss_display(&mut self, id: DisplayId, cx: &mut Context<Self>) {
         // Asked again while the question is up: keep the user's choices.
         let asking = self.viewer.as_ref().is_some_and(|(viewer, _)| {
             viewer
@@ -92,6 +92,10 @@ impl Shell {
     }
 
     pub(super) fn dismiss_now(&mut self, id: DisplayId, items: Vec<Item>, cx: &mut Context<Self>) {
+        // Ending a display moves it behind the live ones, so look first.
+        self.viewer_kept
+            .closing
+            .begin(id, &peek::ordered(self.core.read(cx)));
         self.core
             .update(cx, |core, cx| core.end(id, EndReason::ClosedByUser, cx));
         // The agent may have opened windows while the sheet was up: plan
@@ -158,6 +162,8 @@ impl Shell {
                         tracing::info!(
                             "display {id}: a window stayed open without asking; keeping the display"
                         );
+                        this.update(cx, |shell, _| shell.viewer_kept.closing.give_up(id))
+                            .ok();
                         return;
                     }
                 }
@@ -167,8 +173,11 @@ impl Shell {
                     "display {id}: {} window(s) couldn't leave; keeping the display",
                     stayed.len()
                 );
-                this.update(cx, |shell, cx| shell.open_viewer(id, By::App, cx))
-                    .ok();
+                this.update(cx, |shell, cx| {
+                    shell.viewer_kept.closing.give_up(id);
+                    shell.open_viewer(id, By::App, cx);
+                })
+                .ok();
                 return;
             }
             let Ok((mut probe_ids, scope)) = this.update(cx, |shell, cx| {
@@ -419,9 +428,15 @@ impl Shell {
                         return (true, screen);
                     }
                     let left = windows::return_home(target.window_id, || {
-                        dismissal::give_back(target, home.as_ref(), main_name.as_deref())
+                        if only_from_display.is_some() {
+                            windows::keep_user_window_above(target);
+                        }
+                        return_or_release(
+                            only_from_display,
+                            || dismissal::release_ordered_out(id, target),
+                            || dismissal::give_back(target, home.as_ref(), main_name.as_deref()),
+                        )
                     });
-                    // A live window on a hidden Space may have no bounds.
                     let left = left || dismissal::window_gone(target);
                     (left, screen)
                 })
@@ -472,4 +487,45 @@ impl Shell {
             left
         })
     }
+}
+
+fn return_or_release(
+    when: Option<LeftWhen>,
+    release_closed: impl FnOnce() -> Option<bool>,
+    give_back: impl FnOnce() -> bool,
+) -> bool {
+    if when == Some(LeftWhen::OffDisplay)
+        && let Some(released) = release_closed()
+    {
+        return released;
+    }
+    give_back()
+}
+
+#[test]
+fn a_failed_transit_move_cannot_turn_a_live_window_into_a_closed_one() {
+    let released = || Some(true);
+    let stayed = || false;
+    assert!(return_or_release(
+        Some(LeftWhen::OffDisplay),
+        released,
+        stayed
+    ));
+    for when in [
+        Some(LeftWhen::AfterTransit),
+        Some(LeftWhen::OnAnother),
+        None,
+    ] {
+        assert!(!return_or_release(when, released, stayed));
+    }
+    assert!(return_or_release(
+        Some(LeftWhen::OffDisplay),
+        || None,
+        || true
+    ));
+    assert!(!return_or_release(
+        Some(LeftWhen::OffDisplay),
+        || Some(false),
+        || true
+    ));
 }

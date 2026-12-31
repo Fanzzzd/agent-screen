@@ -3,6 +3,7 @@
 pub(super) mod act;
 mod insert_text;
 mod join;
+mod place;
 pub(super) mod stale;
 mod values_adapter;
 pub(super) mod watch;
@@ -237,6 +238,9 @@ pub(super) async fn element_action(
         )
         .await);
     }
+    if action == "locate" {
+        return Ok(place::locate(core, id, window.target, element, cx).await);
+    }
     // A menu bar title lists its items rather than opening a menu
     // on the user's own menu bar.
     if matches!(action.as_str(), "press" | "click" | "show_menu")
@@ -406,7 +410,7 @@ impl MenuAsk<'_> {
         // Typing after focusing a field, or pressing in a window, goes
         // to that window, as it would after a click there.
         if matches!(action, "focus" | "set_value" | "press") && !gate.taken() {
-            forwarder.focus(target).await;
+            forwarder.aim(target).await;
         }
         drop(menu_turn);
         if forwarder.agent_stopped() {

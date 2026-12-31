@@ -70,15 +70,6 @@ pub enum HandoverReturnState {
 }
 
 impl HandoverReturnState {
-    pub const fn as_str(&self) -> &'static str {
-        match self {
-            Self::Returning { .. } => "returning",
-            Self::Returned => "returned",
-            Self::Transit { .. } => "transit",
-            Self::Failed { .. } => "failed",
-        }
-    }
-
     pub const fn is_returning(&self) -> bool {
         matches!(self, Self::Returning { .. })
     }

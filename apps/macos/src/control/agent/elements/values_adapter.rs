@@ -199,6 +199,13 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
             if !ax::settable(item.get(), "AXValue") {
                 return Set::NotSettable;
             }
+            if !ax::focus_webkit_field(item.get(), || gate.focuses()) {
+                return if gate.taken() {
+                    Set::Stopped
+                } else {
+                    Set::Refused
+                };
+            }
             match ax::set_attribute_result_if(
                 item.get(),
                 "AXValue",

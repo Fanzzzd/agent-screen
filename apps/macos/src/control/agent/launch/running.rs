@@ -3,7 +3,7 @@
 use super::coordinator::{check_launch_gate, record_pid_start_failure};
 use super::plan::{PageWindow, new_window_in};
 use super::watch::{ASKED_WINDOW_WAIT, LATE_WINDOW_WAIT};
-use super::{AgentsInstance, Start};
+use super::{AgentsInstance, LaunchAttempt, Start};
 use super::{Launched, already_running, hold_launch_for_tests, open_url_in_background, shows_url};
 use crate::control::off;
 use crate::control::server::ControlError;
@@ -101,12 +101,35 @@ pub(in crate::control::agent) async fn unclaim_and_already_running(
     instances_before: &[i32],
     cx: &mut AsyncApp,
 ) -> Result<Launched, ControlError> {
+    unclaim(core, id, pid, cx);
+    already_running(core, id, name, instances_before, cx).await
+}
+
+fn unclaim(core: &Entity<Core>, id: DisplayId, pid: i32, cx: &mut AsyncApp) {
     core.update(cx, |c, _| {
         if let Some(d) = c.displays.get_mut(id) {
             d.started.remove(&pid);
         }
     });
-    already_running(core, id, name, instances_before, cx).await
+}
+
+/// The answer for an app that Agent Screen started and that has quit since.
+pub(super) async fn answer_if_quit(
+    a: &LaunchAttempt<'_>,
+    cx: &mut AsyncApp,
+) -> Option<Result<Launched, ControlError>> {
+    let pid = a.pid;
+    if a.was_running || off(cx, move || app::process_identity(pid).is_some()).await {
+        return None;
+    }
+    unclaim(a.core, a.id, pid, cx);
+    if a.single_instance_risk {
+        return Some(already_running(a.core, a.id, a.name, &a.instances_before, cx).await);
+    }
+    Some(Err(ControlError::failed(format!(
+        "{} quit as it started",
+        a.name
+    ))))
 }
 
 /// Start a Chromium or Electron app with a private DevTools pipe (ADR 0010,

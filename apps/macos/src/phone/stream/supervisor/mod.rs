@@ -103,6 +103,11 @@ impl Supervisor {
                 Flow::Restart => continue,
                 Flow::Next => {}
             }
+            match self.stale_flow(&snap, cx) {
+                Some(Flow::Exit) => break,
+                Some(Flow::Restart) => continue,
+                Some(Flow::Next) | None => {}
+            }
             if !self.publish(self.run.status(), cx) {
                 break;
             }
@@ -189,6 +194,9 @@ impl Supervisor {
             if let Some(slot) = slot {
                 let tier_name = slot.tier_name;
                 let health = poll_health(slot, cx).await;
+                if let Some(flow) = self.stale_flow(snap, cx) {
+                    return Err(flow);
+                }
                 self.log_ended(role, tier_name, &health, "ended");
                 pending = self.run.polled(role, &health, self.now());
             }
@@ -210,45 +218,51 @@ impl Supervisor {
         self.mode = snap.mode;
         let mut pending = TierAction::None;
 
-        if let Some(slot) = self.run.active.as_mut()
-            && !apply_set_mode(slot, self.mode, cx).await
-        {
-            // The transport asked to reopen for the new mode.
+        if let Some(slot) = self.run.active.as_mut() {
             let (tier_idx, generation) = (slot.tier_idx, slot.generation);
-            self.run.drop_active();
-            if let Some(tier) = route_tiers.get(tier_idx).copied() {
-                match self.open(tier, snap, cx).await {
-                    Ok(sink_and_transport) => {
-                        let slot = sink_and_transport.into_slot(tier_idx, tier.name, generation);
-                        match self.validity(snap, cx) {
-                            ValidCheck::Valid => self.run.reopened(slot),
-                            ValidCheck::Changed => {
-                                slot.drop_background();
-                                return Err(Flow::Restart);
-                            }
-                            ValidCheck::Gone => {
-                                slot.drop_background();
-                                return Err(Flow::Exit);
-                            }
+            let ok = apply_set_mode(slot, self.mode, cx).await;
+            if let Some(flow) = self.stale_flow(snap, cx) {
+                return Err(flow);
+            }
+            if !ok {
+                // The transport asked to reopen for the new mode.
+                self.run.drop_active();
+                if let Some(tier) = route_tiers.get(tier_idx).copied() {
+                    let opened = self.open(tier, snap, cx).await;
+                    if let Some(flow) = self.stale_flow(snap, cx) {
+                        if let Ok(opened) = opened {
+                            opened.discard();
                         }
+                        return Err(flow);
                     }
-                    Err(fault) => {
-                        tracing::debug!(
-                            "phone stream {}: tier {} reopen fault: {}",
-                            self.id,
-                            tier.name,
-                            fault.detail
-                        );
-                        pending = self.run.fault(generation, self.now());
+                    match opened {
+                        Ok(sink_and_transport) => {
+                            let slot =
+                                sink_and_transport.into_slot(tier_idx, tier.name, generation);
+                            self.run.reopened(slot);
+                        }
+                        Err(fault) => {
+                            tracing::debug!(
+                                "phone stream {}: tier {} reopen fault: {}",
+                                self.id,
+                                tier.name,
+                                fault.detail
+                            );
+                            pending = self.run.fault(generation, self.now());
+                        }
                     }
                 }
             }
         }
 
-        if let Some(slot) = self.run.probe.as_mut()
-            && !apply_set_mode(slot, self.mode, cx).await
-        {
-            pending = self.run.probe_refused_mode(pending, self.now());
+        if let Some(slot) = self.run.probe.as_mut() {
+            let ok = apply_set_mode(slot, self.mode, cx).await;
+            if let Some(flow) = self.stale_flow(snap, cx) {
+                return Err(flow);
+            }
+            if !ok {
+                pending = self.run.probe_refused_mode(pending, self.now());
+            }
         }
         Ok(pending)
     }
@@ -269,13 +283,11 @@ impl Supervisor {
             let Some(tier) = route_tiers.get(req.tier).copied() else {
                 break;
             };
+            if let Some(flow) = self.stale_flow(snap, cx) {
+                return flow;
+            }
             let opened = self.open(tier, snap, cx).await;
-            let stale = match self.validity(snap, cx) {
-                ValidCheck::Valid => None,
-                ValidCheck::Changed => Some(Flow::Restart),
-                ValidCheck::Gone => Some(Flow::Exit),
-            };
-            if let Some(flow) = stale {
+            if let Some(flow) = self.stale_flow(snap, cx) {
                 if let Ok(opened) = opened {
                     opened.discard();
                 }
@@ -333,7 +345,12 @@ impl Supervisor {
         let open_fn = tier.open;
         let res = cx
             .background_executor()
-            .spawn(async move { (open_fn)(&info, StreamCtx { sink, mode }) })
+            .spawn(async move {
+                if sink.is_halted() {
+                    return Err(StreamFault::plain("stream invalidated before open"));
+                }
+                (open_fn)(&info, StreamCtx { sink, mode })
+            })
             .await;
         match res {
             Ok(transport) => Ok(Opened {
@@ -344,6 +361,14 @@ impl Supervisor {
                 sink_handle.halt();
                 Err(fault)
             }
+        }
+    }
+
+    fn stale_flow(&self, snap: &Snapshot, cx: &mut AsyncApp) -> Option<Flow> {
+        match self.validity(snap, cx) {
+            ValidCheck::Valid => None,
+            ValidCheck::Changed => Some(Flow::Restart),
+            ValidCheck::Gone => Some(Flow::Exit),
         }
     }
 

@@ -28,10 +28,8 @@ from ratchet_lib import emit_error  # noqa: E402
 TEST_ONLY = {
     "ASK",
     "allow_input_queue",
-    "allows_sweep",
     "any_down",
     "authorize_window",
-    "connection_disconnected",
     "input_queue_approval",
     "is_degraded",
     "is_portal",
@@ -40,7 +38,6 @@ TEST_ONLY = {
     "record_tree",
     "return_point",
     "server_process_id",
-    "start_moving_to",
     "with_var",
 }
 

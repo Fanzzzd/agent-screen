@@ -8,7 +8,7 @@ use super::super::user_display::{
 use super::super::{Args, reply};
 use super::drag_route::{modifier_bits, pipe_drag, unmapped, web_route};
 use super::keyboard::{app_busy, busy_error, forwarder_stopped};
-use super::popups::{Aimed, aimed_at, aimed_popup, forget_shown, pointer_point, popup_closed};
+use super::popups::{Aimed, aimed_at, aimed_popup, pointer_point, popup_closed};
 use super::{
     Acted, GRAB, HOLDS, check_pointer_bounds, drag_to, ensure_still_acting, finished, global_in,
     going_out, guard_agent_point, live_generation, note_sent, outside_menu_bar, show_pointer,
@@ -18,7 +18,7 @@ use crate::control::server::{ControlError, Reply};
 use crate::control::{off, shared_app};
 use crate::core::Core;
 use crate::mac::devtools::Route;
-use crate::mac::input::{Button, PrepareError, Sent};
+use crate::mac::input::{Button, Carried, Dragged, PrepareError};
 use crate::mac::{ax, cg, devtools, windows};
 use crate::numbers;
 use gpui::{AsyncApp, Entity};
@@ -205,17 +205,27 @@ impl DragCall<'_> {
                 json!({ "movedWindow": true, "route": "placement" }),
             )));
         }
-        // A drag from one window to another needs a system drag
-        // session, which follows only the real pointer: posted, it
-        // only selects what it grabbed (#166, ADR 0013, "Drags
-        // between windows").
         let ends = off(cx, move || {
             let at = |p| crate::mac::input::window_at(p).map(|(w, _)| w);
             (at(from), at(to))
         })
         .await;
         if agent_screen_model::real_drag::between_windows(ends.0, ends.1) {
-            let why = agent_screen_model::real_drag::BETWEEN_WINDOWS;
+            let why = if !agent_screen_model::real_drag::within_app(ends.0, ends.1)
+                || !matches!(web_route(from, cx).await, Route::Posted)
+            {
+                agent_screen_model::real_drag::BETWEEN_APPS
+            } else {
+                match self.sent(aim, cx).await? {
+                    Dragged::Carried(Carried::Taken) => {
+                        return Ok(Some(finished(id, Ok(json!({ "route": "posted" })))));
+                    }
+                    Dragged::Carried(Carried::Unseen) => {
+                        return Err(ControlError::failed(agent_screen_model::real_drag::UNSEEN));
+                    }
+                    _ => agent_screen_model::real_drag::BETWEEN_WINDOWS,
+                }
+            };
             return Ok(Some(self.queue(why, aim, cx).await));
         }
         // A web page takes a drag through the app's DevTools pipe, or
@@ -225,7 +235,7 @@ impl DragCall<'_> {
                 aimed_at(id, p, aim, from, cx).await?;
                 let navigates = Some(numbers::Sent::Navigate);
                 let _going = going_out(core, id, navigates, cx);
-                let dragged = pipe_drag(core, id, page, from, to, modifiers, cx).await;
+                let dragged = pipe_drag(core, id, page, (from, to), modifiers, (aim, p), cx).await;
                 note_sent(core, id, &dragged, Some(numbers::Sent::Navigate), None, cx);
                 return Ok(Some(dragged));
             }
@@ -243,6 +253,7 @@ impl DragCall<'_> {
                 ax::drag_slider(target, from, to, || {
                     !guard.agent_stopped()
                         && windows::on_display(id).iter().any(|w| w.target == target)
+                        && crate::mac::input::aimed_press_reaches(aim.map(|aim| aim.popup), from)
                 })
             })
             .await;
@@ -268,6 +279,20 @@ impl DragCall<'_> {
     }
 
     async fn post(&self, aim: Option<Aimed>, cx: &mut AsyncApp) -> Acted {
+        match self.sent(aim, cx).await? {
+            Dragged::Carried(Carried::Refused) => {
+                Err(ControlError::failed(agent_screen_model::real_drag::REFUSED))
+            }
+            Dragged::Carried(Carried::Unseen) => {
+                Err(ControlError::failed(agent_screen_model::real_drag::UNSEEN))
+            }
+            _ => Ok(finished(self.id, Ok(json!({ "route": "posted" })))),
+        }
+    }
+
+    /// Send the drag in the background: how it ended, when it reached a
+    /// window and nothing stopped it.
+    async fn sent(&self, aim: Option<Aimed>, cx: &mut AsyncApp) -> Result<Dragged, ControlError> {
         let (core, id, p, from, to, modifiers) = (
             self.core,
             self.id,
@@ -280,34 +305,37 @@ impl DragCall<'_> {
         let forwarder = show_pointer(core, id, from, true, cx);
         let _going = going_out(core, id, Some(numbers::Sent::Navigate), cx);
         let Ok(dragged) = forwarder
-            .drag(from, to, modifiers, aim.map(|aim| aim.window))
+            .drag(from, to, modifiers, aim.map(|aim| aim.popup))
             .await
         else {
-            forget_shown(id);
             return Err(popup_closed(id, p));
         };
-        if dragged != Sent::Nowhere {
+        if dragged != Dragged::Nowhere {
             note_sent(core, id, &Ok(()), Some(numbers::Sent::Navigate), None, cx);
         }
-        if dragged == Sent::Nowhere && forwarder.agent_stopped() {
+        if dragged == Dragged::Nowhere && forwarder.agent_stopped() {
             return Err(stopped_input(id, "the drag", false));
         }
         let released = match dragged {
-            Sent::Stopped(at) => at,
+            Dragged::Stopped(at) => at,
+            Dragged::Carried(Carried::Unkept) => from,
             _ => to,
         };
         show_pointer(core, id, released, false, cx);
-        if matches!(dragged, Sent::Stopped(_)) {
+        if matches!(dragged, Dragged::Stopped(_)) {
             return Err(ControlError::takeover(format!(
                 "the user took over display {id} during the drag, which let go short of its target; near the start, the release may have acted on what it grabbed. Call wait_for_control to wait until they hand it back."
             )));
         }
-        if dragged == Sent::Nowhere
+        if dragged == Dragged::Carried(Carried::Unkept) {
+            return Err(ControlError::failed(agent_screen_model::real_drag::UNKEPT));
+        }
+        if dragged == Dragged::Nowhere
             && let Some(busy) = app_busy(core, &forwarder, cx).await
         {
             return Err(busy);
         }
-        if dragged == Sent::Nowhere {
+        if dragged == Dragged::Nowhere {
             let (fx, fy) = super::super::wire::drag_origin_hint(p);
             return Err(ControlError::not_found(format!(
                 "nothing at ({}, {}) to drag",
@@ -315,7 +343,7 @@ impl DragCall<'_> {
                 crate::num::round_i64(fy)
             )));
         }
-        Ok(finished(id, Ok(json!({ "route": "posted" }))))
+        Ok(dragged)
     }
 }
 
@@ -409,10 +437,9 @@ pub(in crate::control::agent) async fn mouse_button_action(
     let what = Some(numbers::Sent::Click(point));
     let _going = going_out(core, id, what, cx);
     let Ok((hit, busy)) = forwarder
-        .button(point, down, modifiers, aim.map(|aim| aim.window))
+        .button(point, down, modifiers, aim.map(|aim| aim.popup))
         .await
     else {
-        forget_shown(id);
         return Err(popup_closed(id, p));
     };
     if let Some(window) = hit {
@@ -489,6 +516,7 @@ impl PipePress<'_> {
                 // Keys go to the window pressed, as after a click.
                 let window = page.window();
                 show_pointer(core, id, point, true, cx).focus(window).await;
+                aimed_at(id, p, aim, point, cx).await?;
                 ensure_still_acting(core, id, generation, "before the press was sent", cx)?;
                 let window = window.window_id;
                 let bits = modifier_bits(modifiers);

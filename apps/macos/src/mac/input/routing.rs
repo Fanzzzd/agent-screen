@@ -2,7 +2,7 @@ use super::drag::{PanelKey, foreign_recorded_top_window_in};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::key_window::{Focus, Lost, keys_fallback};
-use agent_screen_model::open_menu::press_reaches;
+use agent_screen_model::open_menu::{Framed, press_reaches};
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 use std::time::{Duration, Instant};
 
@@ -40,6 +40,15 @@ impl Hit {
             },
             _ => self,
         }
+    }
+
+    /// The app's window and the one that takes the press, for
+    /// `open_menu::press_reaches`.
+    pub(super) fn windows(self) -> [Framed; 2] {
+        [
+            (self.host.window_id, self.bounds),
+            (self.target.window_id, self.content.unwrap_or(self.bounds)),
+        ]
     }
 
     /// Whether keys need a click on this window first: a file panel drawn
@@ -153,24 +162,23 @@ pub(super) fn resolve_menu_pids(
     pids
 }
 
-/// What a press at `at` hits now: the window that takes it and the app's
-/// window hosting it, for `open_menu::press_reaches`. The look every route
-/// of a press aimed at a pop-up takes just before it presses, by the hit
-/// test of the posted press itself (`Worker::still_goes`).
-pub(crate) fn press_hit_at(at: (f64, f64)) -> Option<(u32, u32)> {
-    topmost_hit_in(&hits(), at).map(|h| (h.target.window_id, h.host.window_id))
+/// What a press at `at` hits now, for `open_menu::press_reaches`. The look
+/// every route of a press aimed at a pop-up takes just before it presses, by
+/// the hit test of the posted press itself (`Worker::still_goes`).
+pub(crate) fn press_hit_at(at: (f64, f64)) -> Option<[Framed; 2]> {
+    topmost_hit_in(&hits(), at).map(Hit::windows)
 }
 
 /// Whether a press at `at` may go out: it is aimed at no pop-up, or at
 /// pop-up `aim`, which it still hits (`press_hit_at`).
-pub(crate) fn aimed_press_reaches(aim: Option<u32>, at: (f64, f64)) -> bool {
+pub(crate) fn aimed_press_reaches(aim: Option<Framed>, at: (f64, f64)) -> bool {
     aim.is_none_or(|aim| press_reaches(aim, press_hit_at(at)))
 }
 
 /// The windows a press can reach, front to back, as
 /// `agent_screen_model::open_menu` reads them: what a screenshot shows at a
 /// point, and what is there now (`aimed_popup`, `aim_holds`).
-pub(crate) fn reachable_listed() -> Vec<agent_screen_model::open_menu::Listed> {
+pub(crate) fn reachable_listed() -> Option<Vec<agent_screen_model::open_menu::Listed>> {
     let menu = i64::from(CGWindowLevelForKey(
         CGWindowLevelKey::MainMenuWindowLevelKey,
     ));
@@ -444,7 +452,7 @@ pub(super) fn keys_on_display(
     list: &[Hit],
     within: Rect,
     focused: &Focus,
-    known: &[u32],
+    known: Option<&[u32]>,
 ) -> Result<Option<Hit>, Lost> {
     choose_for_keys(list, within, focused, known, |host| {
         crate::mac::windows::recorded_owner(host.window_id)
@@ -457,7 +465,7 @@ pub(super) fn choose_for_keys(
     list: &[Hit],
     within: Rect,
     focused: &Focus,
-    known: &[u32],
+    known: Option<&[u32]>,
     off_display: impl FnOnce(WindowTarget) -> bool,
 ) -> Result<Option<Hit>, Lost> {
     let on = list
@@ -468,8 +476,10 @@ pub(super) fn choose_for_keys(
         .filter(|h| matches!(focused, Focus::Window(w) if h.host.pid == w.host.pid));
     let current = cached.filter(|h| within.intersects(&h.bounds));
     let opened = current.and_then(|c| {
-        on.clone()
-            .find(|h| h.host.pid == c.host.pid && !known.contains(&h.host.window_id))
+        on.clone().find(|h| {
+            h.host.pid == c.host.pid
+                && known.is_some_and(|known| !known.contains(&h.host.window_id))
+        })
     });
     let elsewhere = current.is_none()
         && (cached.is_some() || matches!(focused, Focus::Window(w) if off_display(w.host)));

@@ -122,10 +122,29 @@ pub(super) async fn act_on_element(
     control: &Control,
     cancel: &CancellationToken,
 ) -> Result<Answer, ControlError> {
+    let reply = send(&mut p, purpose, control, cancel).await?;
+    if p.action == ElementActionParam::ReadText {
+        return Ok((format_read_text_reply(&reply), None));
+    }
+    if let Some(menu) = format_menu_reply(&reply) {
+        return Ok((menu, None));
+    }
     let display = p.display_id.0;
-    let window = p.window_id.0;
+    Feedback::Element { request: &p, reply }
+        .read(control, display, cancel)
+        .await
+}
+
+/// Sends one action and returns the app's reply to it.
+pub(super) async fn send(
+    p: &mut ActOnElementParams,
+    purpose: Option<String>,
+    control: &Control,
+    cancel: &CancellationToken,
+) -> Result<Object, ControlError> {
+    let (display, window) = (p.display_id.0, p.window_id.0);
     let scope = tree_scope(p.root, p.max_depth);
-    if p.real_input.is_some()
+    if p.real_input == Some(true)
         && !matches!(
             p.action,
             ElementActionParam::Press | ElementActionParam::RightClick
@@ -135,8 +154,8 @@ pub(super) async fn act_on_element(
             "real_input applies to right_click or press on a menu item of an Electron app's menu bar",
         ));
     }
-    let expect_seconds = parse_expect_seconds(p.expect_seconds.map(|v| v.0))?;
-    let reply = control
+    let expect_seconds = parse_expect_seconds(p.expect_seconds.as_ref().map(|v| v.0))?;
+    control
         .call_cancellable_wait(
             ControlMethod::ElementAction,
             &ElementActionRequest {
@@ -154,21 +173,14 @@ pub(super) async fn act_on_element(
             cancel,
         )
         .await
-        .inspect_err(window_error(control, display, window))?;
-    if p.action == ElementActionParam::ReadText {
-        return Ok((format_read_text_reply(&reply), None));
-    }
-    if let Some(menu) = format_menu_reply(&reply) {
-        return Ok((menu, None));
-    }
-    Feedback::Element { request: &p, reply }
-        .read(control, display, cancel)
-        .await
+        .inspect_err(window_error(control, display, window))
 }
 
 #[derive(Clone, Copy)]
 pub(super) enum ReadResult<'a> {
     Inspect(&'a Session),
+    /// For `operate`, whose description says how to read a tree.
+    Operate(&'a Session),
     After(Option<ElementResultParam>),
 }
 
@@ -184,7 +196,7 @@ fn format_read_text_reply(reply: &Object) -> Output {
     Output::Content(vec![text(out.trim_end().to_string())])
 }
 
-fn format_menu_reply(reply: &Object) -> Option<Output> {
+pub(super) fn format_menu_reply(reply: &Object) -> Option<Output> {
     let menu = reply.get("menu").and_then(Value::as_str)?;
     let completeness = Completeness::from_wire_json(
         reply.get("truncated").and_then(Value::as_bool),
@@ -276,7 +288,9 @@ pub(super) async fn window_state(
         ]
     } else {
         if image.is_some() {
-            strayed.push_str(" The image shows just this window.");
+            if !matches!(read, ReadResult::Operate(_)) {
+                strayed.push_str(" The image shows just this window.");
+            }
         } else if want_image {
             strayed.push_str(" Window screenshot unavailable.");
         }
@@ -308,6 +322,7 @@ pub(super) async fn window_state(
             ReadResult::After(Some(ElementResultParam::Changes)) => {
                 (Delivery::Changes, WindowState::changes)
             }
+            ReadResult::Operate(_) => (Delivery::State, WindowState::brief),
             _ => (Delivery::State, WindowState::content),
         };
         let seen = SeenTree {
@@ -320,9 +335,14 @@ pub(super) async fn window_state(
             window,
             root: scope.root,
             depth_limited: state.get("depthLimited") == Some(&Value::Bool(true)),
-            header: format!(
-                "Window {window}: {window_label} {elements} elements{truncated}.{root_note}"
-            ),
+            header: if matches!(read, ReadResult::Operate(_)) {
+                let (title, app) = (&window_label["title"], &window_label["app"]);
+                format!("Window {window} {title} of {app}{truncated}.")
+            } else {
+                format!(
+                    "Window {window}: {window_label} {elements} elements{truncated}.{root_note}"
+                )
+            },
             strayed,
             before: None,
             snapshot,
@@ -334,7 +354,7 @@ pub(super) async fn window_state(
         });
         Vec::new()
     };
-    if let ReadResult::Inspect(session) = read
+    if let ReadResult::Inspect(session) | ReadResult::Operate(session) = read
         && let Some(note) = unseen_note(state.get("appNote"), session, control)
     {
         put_first(&mut content, &mut pending, note_text(&note));

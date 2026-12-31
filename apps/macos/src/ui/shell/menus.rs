@@ -1,9 +1,9 @@
-use super::{AutonomyItems, Shell, open_with, shown_client};
+use super::{AutonomyItems, Dismissal, Shell, open_with, shown_client};
 use crate::i18n::t;
 use crate::mac::aerospace;
 use crate::mac::native::{self, MenuAction};
 use crate::mac::{menubar, update};
-use crate::model::{EndReason, WindowTarget};
+use crate::model::WindowTarget;
 use crate::ui::peek;
 use gpui::{App, AppContext, Context};
 use objc2_app_kit::NSEventModifierFlags;
@@ -116,7 +116,7 @@ impl Shell {
                 let sub = native::Menu::new(&label);
                 sub.action(
                     t("Detach", "断开连接"),
-                    MenuAction::DetachUserDisplay {
+                    MenuAction::DismissDisplay {
                         display: display.id,
                     },
                 );
@@ -211,11 +211,6 @@ impl Shell {
                 let on = !crate::autonomy::unrestricted();
                 self.choose_unrestricted(on, crate::autonomy::Source::Menu, cx);
             }
-            MenuAction::DetachUserDisplay { display } => {
-                self.core.update(cx, |core, cx| {
-                    core.end(display, EndReason::ClosedByUser, cx);
-                });
-            }
             MenuAction::CheckForUpdates => self.check_for_updates(cx),
             MenuAction::InstallUpdate => self.install_update(cx),
             MenuAction::OpenAeroSpaceConfig => {
@@ -250,14 +245,16 @@ impl Shell {
                 }
             }
             MenuAction::ChooseWallpaper => self.choose_wallpaper(cx),
-            MenuAction::Quit => self.quit(cx),
+            MenuAction::Quit => self.dismiss(Dismissal::App, cx),
             MenuAction::OpenDisplay { display } => self.select(display, cx),
             MenuAction::CopyWebLink { display } => {
                 if let Some(url) = crate::web::preview_url(display) {
                     native::copy(&url);
                 }
             }
-            MenuAction::DismissDisplay { display } => self.dismiss(display, cx),
+            MenuAction::DismissDisplay { display } => {
+                self.dismiss(Dismissal::Display(display), cx);
+            }
             MenuAction::TakeBack {
                 display,
                 pid,
@@ -430,7 +427,11 @@ impl Shell {
             .iter()
             .filter(|d| Some(d.id) != stage)
             .map(|d| agent_screen_model::update::DisplayUse {
-                agent: d.is_live().then_some(Agent::Display(d.lifetime)),
+                agent: d.is_live().then_some(if d.is_virtual() {
+                    Agent::Display(d.lifetime)
+                } else {
+                    Agent::Screen(d.lifetime)
+                }),
                 user_made: d.owner.is_none() && !d.is_ended(),
                 viewed: viewing == Some(d.id),
                 review: d.is_ended(),

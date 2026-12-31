@@ -119,17 +119,11 @@ impl LaunchOutcomeKind {
                 "user_intervened"
                 | "display_takeover"
                 | "user_acted_in_app"
-                | "user_activated_app"
                 | "window_taken_back"
                 | "display_closed_by_user",
             ) => Self::UserIntervened,
             Some("failed") => Self::Failed,
-            Some(
-                "still_starting" | "still_opening" | "just_started" | "app_busy"
-                | "undescribed_window",
-            )
-            | None => Self::RequestedPending,
-            Some(_) => Self::RequestedPending,
+            _ => Self::RequestedPending,
         }
     }
 }
@@ -273,8 +267,6 @@ pub enum UserIntervention {
     DisplayTakeover,
     /// User clicked or typed in the launching app during settlement.
     UserActedInApp,
-    /// User activated or claimed the app themselves.
-    UserActivatedApp,
     /// User took back a window of the app from the display.
     WindowTakenBack,
     /// User closed the Agent Display during launch or late-window watch.
@@ -286,7 +278,6 @@ impl UserIntervention {
         match self {
             Self::DisplayTakeover => "display_takeover",
             Self::UserActedInApp => "user_acted_in_app",
-            Self::UserActivatedApp => "user_activated_app",
             Self::WindowTakenBack => "window_taken_back",
             Self::DisplayClosedByUser => "display_closed_by_user",
         }
@@ -296,7 +287,6 @@ impl UserIntervention {
         match tag {
             "display_takeover" => Some(Self::DisplayTakeover),
             "user_acted_in_app" => Some(Self::UserActedInApp),
-            "user_activated_app" => Some(Self::UserActivatedApp),
             "window_taken_back" => Some(Self::WindowTakenBack),
             "display_closed_by_user" => Some(Self::DisplayClosedByUser),
             _ => None,
@@ -309,7 +299,6 @@ impl UserIntervention {
 pub enum FailureKind {
     AppNotFound,
     AmbiguousApp,
-    OpenFailed,
     ReservationRefused,
     ScreenLocked,
     DisplayEnded,
@@ -324,7 +313,6 @@ impl FailureKind {
         match self {
             Self::AppNotFound => "app_not_found",
             Self::AmbiguousApp => "ambiguous_app",
-            Self::OpenFailed => "open_failed",
             Self::ReservationRefused => "reservation_refused",
             Self::ScreenLocked => "screen_locked",
             Self::DisplayEnded => "display_ended",
@@ -455,7 +443,6 @@ pub struct LaunchSpec {
 pub enum LateWindowRevocation {
     UserIntervened(UserIntervention),
     DisplayEnded,
-    ProcessExited,
 }
 
 /// Live OS process identity captured when a launch binds to a PID and
@@ -493,17 +480,19 @@ impl ProcessIdentity {
         {
             return false;
         }
-        if let Some(expected) = &self.bundle_id
-            && live.bundle_id.as_deref() != Some(expected.as_str())
-        {
-            return false;
+        match (&self.bundle_id, &live.bundle_id) {
+            (Some(expected), Some(live)) => expected == live,
+            // macOS now and then finds no app for a running process. Only the
+            // version, matched above, tells one that ran another program since.
+            (Some(_), None) => self.pid_version.is_some(),
+            (None, _) => true,
         }
-        true
     }
 
     /// True only when `self` and `other` describe the exact same process
-    /// incarnation (matching PID, kernel discriminators, and bundle ID in both
-    /// directions, with at least one kernel discriminator present).
+    /// incarnation: each matches the other as a live read of it
+    /// (`matches_live`), so both carry the same PID and kernel
+    /// discriminators, at least one of them.
     pub fn same_incarnation(&self, other: &Self) -> bool {
         self.matches_live(other) && other.matches_live(self)
     }

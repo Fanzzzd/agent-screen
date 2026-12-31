@@ -2,6 +2,7 @@
 //! The file is published before a display or window move; an acknowledgement
 //! for the exact generation gates the operation.
 
+mod desired;
 mod fs;
 #[cfg(test)]
 mod fs_tests;
@@ -13,16 +14,18 @@ mod tests;
 pub(crate) use provider::PROVIDER;
 pub(crate) use publisher::{Reservation, WindowOwnerReservationGuard};
 
+use self::desired::{Desired, Part};
 use self::fs::{
     CapabilityFile, ProducerLiveness, read_capability, read_capability_raw, sweep_dead_in,
 };
-use self::publisher::{Desired, Part, Publisher};
+use self::publisher::Publisher;
 use crate::mac::claims::OwnerReservationError;
 use agent_screen_model::claims::Claims;
 use agent_screen_model::omniwm_claims::{
     DisplayClaim, StartTime, WindowClaim, capability_is_current,
 };
-use std::collections::BTreeSet;
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -124,23 +127,46 @@ fn omniwm_running() -> Vec<Option<StartTime>> {
     use objc2_app_kit::NSRunningApplication;
     use objc2_foundation::NSString;
 
-    let mut starts = Vec::new();
+    static SEEN: Mutex<BTreeMap<i32, StartTime>> = Mutex::new(BTreeMap::new());
+    let mut found = Vec::new();
     for bundle in ["com.barut.OmniWM", "com.barut.OmniWM.dev"] {
         for app in &NSRunningApplication::runningApplicationsWithBundleIdentifier(
             &NSString::from_str(bundle),
         ) {
-            let start = process_start(app.processIdentifier()).or_else(|| {
-                let date = app.launchDate()?;
+            let launched = app.launchDate().and_then(|date| {
                 let time = Duration::try_from_secs_f64(date.timeIntervalSince1970()).ok()?;
                 Some(StartTime {
                     seconds: time.as_secs(),
                     microseconds: u64::from(time.subsec_micros()),
                 })
             });
-            starts.push(start);
+            found.push((app.processIdentifier(), launched));
         }
     }
-    starts
+    still_running(&mut SEEN.lock(), found, process_start)
+}
+
+/// The start times of the instances `found` now or `seen` before that still
+/// run. `NSRunningApplication` now and then finds no instance of an app that
+/// runs, mostly while another app starts or quits.
+fn still_running(
+    seen: &mut BTreeMap<i32, StartTime>,
+    found: Vec<(i32, Option<StartTime>)>,
+    start_of: impl Fn(i32) -> Option<StartTime>,
+) -> Vec<Option<StartTime>> {
+    seen.retain(|&pid, start| start_of(pid) == Some(*start));
+    let mut unread = Vec::new();
+    for (pid, launched) in found {
+        if seen.contains_key(&pid) {
+            continue;
+        }
+        if let Some(start) = start_of(pid) {
+            seen.insert(pid, start);
+        } else {
+            unread.push(launched);
+        }
+    }
+    seen.values().copied().map(Some).chain(unread).collect()
 }
 
 fn provider_available_with(
@@ -174,8 +200,7 @@ pub(crate) fn status() -> Option<Status> {
 /// (killed or crashed past the panic hook). At start.
 pub(crate) fn sweep_dead() {
     let own = PUBLISHER.get().map_or_else(Vec::new, |publisher| {
-        let client = publisher.state.lock();
-        vec![client.displays.id.clone(), client.windows.id.clone()]
+        publisher.state.lock().producer_ids().to_vec()
     });
     let _ = sweep_dead_in(&root(), &own, producer_liveness);
 }
@@ -188,8 +213,11 @@ pub(crate) fn start() {
         .name("omniwm-claims".into())
         .spawn(|| {
             while !publisher().is_closed() {
-                watch_tick(&root(), publisher(), || {
-                    crate::mac::claims::with_desired(sync_from_claims)
+                // This thread has no run loop to drain what AppKit autoreleases.
+                objc2::rc::autoreleasepool(|_| {
+                    watch_tick(&root(), publisher(), || {
+                        crate::mac::claims::with_desired(sync_from_claims)
+                    });
                 });
                 std::thread::sleep(WATCH);
             }
@@ -211,7 +239,7 @@ pub(crate) fn sync_from_claims(claims: &Claims) -> Result<(), String> {
     sync_from_claims_with(
         publisher(),
         claims,
-        super::cg::window_owners,
+        super::cg::recent_window_owners,
         super::cg::display_uuid,
     )
 }
@@ -278,6 +306,8 @@ fn sync_with_inventory_and_uuids(
     }
 
     let claimed: BTreeSet<u32> = claims.windows().map(|(id, _)| id).collect();
+    client.aside.retain(|id| claimed.contains(id));
+    client.refused.retain(|id| claimed.contains(id));
     let mut windows = Vec::new();
     for id in &claimed {
         let Some(&owner_pid) = owners.get(id) else {

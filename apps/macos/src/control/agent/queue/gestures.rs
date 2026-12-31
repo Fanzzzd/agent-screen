@@ -3,7 +3,7 @@
 use super::super::displays::lifetime::still_live_in;
 use super::super::elements::stale::{stale, stale_loan};
 use super::super::input::drag_route::modifier_bits;
-use super::super::input::popups::{Aimed, aimed_at, forget_shown, popup_closed};
+use super::super::input::popups::{Aimed, aimed_at, popup_closed};
 use super::super::input::show_pointer;
 use super::super::{Args, reply};
 use super::{
@@ -28,7 +28,7 @@ use crate::mac::{app, ax, cg, windows};
 use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowTarget, shot_scale};
 use agent_screen_model::input_queue::{Owner, Plan, RequestId};
 use agent_screen_model::menu_press::MenuPath;
-use agent_screen_model::open_menu::{AIM_GONE, AIM_GONE_AFTER_PRESS};
+use agent_screen_model::open_menu::AIM_GONE;
 use agent_screen_model::real_click;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
@@ -92,7 +92,7 @@ pub(in crate::control::agent) async fn queued_drag(
         from,
         to,
         flags: crate::mac::input::flags(modifiers).0,
-        aim: aim.map(|aim| aim.window),
+        aim: aim.map(|aim| aim.popup),
     });
     let operation = format!(
         "drag:{}:{from:?}:{to:?}:{}",
@@ -105,7 +105,6 @@ pub(in crate::control::agent) async fn queued_drag(
     // The pop-up at its start closed while the drag waited: nothing
     // was pressed.
     if r["state"] == "stopped" && r["failure"].as_str() == Some(AIM_GONE) {
-        forget_shown(id);
         return Err(popup_closed(id, p));
     }
     let finished = ran(&state, "The drag", "No drag or press was sent.", |_| {
@@ -128,9 +127,6 @@ pub(in crate::control::agent) async fn queued_drag(
             "timing": r["timing"],
             "note": "The drag ran with the user's pointer, which stays on this display until the approval ends. Call input_queue done when you need no more drags with it: the pointer and the user's front app then come back at once, instead of 30 s after your last drag.",
         }));
-    }
-    if r["failure"].as_str() == Some(AIM_GONE_AFTER_PRESS) {
-        forget_shown(id);
     }
     Err(ControlError::failed(format!(
         "The drag with the user's pointer stopped partway ({}); the button was let go. Take a screenshot before retrying.{} Input queue status: {state}",
@@ -229,7 +225,7 @@ pub(in crate::control::agent) async fn queued_click(
         let ask = (operation, reason, Some(Plan::Click(plan)));
         submit(c, id, connection, ask, intent, cx)
     })?;
-    submitted_click(core, connection, id, (&owner, request), aim, p, cx).await
+    submitted_click(core, connection, id, (&owner, request), p, cx).await
 }
 
 /// Waits for click `request` and says what came of it: of a new one, or of
@@ -239,7 +235,6 @@ pub(in crate::control::agent) async fn submitted_click(
     connection: u64,
     id: DisplayId,
     (owner, request): (&Owner, RequestId),
-    aim: Option<Aimed>,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Reply {
@@ -292,13 +287,7 @@ pub(in crate::control::agent) async fn submitted_click(
         )));
     }
     match r["failure"].as_str() {
-        Some(AIM_GONE) => {
-            if let Some(aim) = aim {
-                aim.forget_if_shown(id);
-            }
-            return Err(popup_closed(id, p));
-        }
-        Some(AIM_GONE_AFTER_PRESS) => forget_shown(id),
+        Some(AIM_GONE) => return Err(popup_closed(id, p)),
         Some(why @ crate::loan::STALE_ELEMENT) => return Err(stale_loan(why)),
         _ => {}
     }
@@ -413,7 +402,7 @@ async fn click_plan(
         element: element.map(Box::new),
         named: None,
         asked_ms: 0,
-        aim: aim.map(|aim| aim.window),
+        aim: aim.map(|aim| aim.popup),
     })
 }
 

@@ -17,13 +17,7 @@ use anyhow::{Context, Result};
 fn main() -> ExitCode {
     run_e2e(|| {
         // No spares made meanwhile: every "+" makes a display.
-        with_test_app(
-            &[
-                ("AGENTSCREEN_LANG", "en"),
-                ("AGENTSCREEN_IDLE_SECS", "1000000"),
-            ],
-            test,
-        )
+        with_test_app(&[("AGENTSCREEN_LANG", "en")], test)
     })
 }
 

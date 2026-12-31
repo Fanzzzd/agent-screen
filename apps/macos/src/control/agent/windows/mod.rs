@@ -29,6 +29,10 @@ use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
 
+/// Why a window an agent placed isn't on its display. A retry meets the same
+/// window manager, so it names the setting that ends it.
+const MOVED_OFF: &str = "it didn't stay on the display: its app or a window manager moved it off or hid it. OmniWM does that until the user turns on External Claims in its Advanced settings, which 0.9.7 and later have";
+
 /// Apply only an explicit frame request. The callback is the real AX writer
 /// in `frame_window` and an offline capture in the geometry regression tests.
 pub(super) fn apply_frame_request(

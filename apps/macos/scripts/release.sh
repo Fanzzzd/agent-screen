@@ -103,8 +103,6 @@ AGENTSCREEN_SIGN_IDENTITY="$identity" \
 scripts/bundle.sh release
 app="$target/Agent Screen.app"
 plist="$app/Contents/Info.plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleShortVersionString $version" "$plist"
-/usr/libexec/PlistBuddy -c "Set :CFBundleVersion $bundle_version" "$plist"
 plutil -lint "$plist"
 # Ensure production release bundles always ship with Sparkle intact.
 if [[ ! -d "$app/Contents/Frameworks/Sparkle.framework" ]]; then

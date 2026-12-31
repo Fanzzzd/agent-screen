@@ -116,43 +116,12 @@ main > .install, main > .limits, main > .roadmap, main > .guides, main > .faq, m
 .motion svg { width: 14px; height: 14px; fill: currentColor; }
 .motion .i-play, .motion.paused .i-pause { display: none; }
 .motion.paused .i-play { display: block; }
-.films-paused .ping { animation: none; }
 .sr-only { position: absolute; width: 1px; height: 1px; padding: 0; margin: -1px; overflow: hidden; clip: rect(0 0 0 0); white-space: nowrap; border: 0; }
 
-/* Header popover in the header, after apps/macos/src/ui/peek.rs */
+/* Live display tiles, after apps/macos/src/ui/peek.rs */
 
-.peek-wrap { position: relative; display: flex; }
-.peek-btn {
-  position: relative; display: flex; align-items: center; gap: 7px;
-  height: 32px; padding: 0 12px 0 9px; border: 0; border-radius: 9px; cursor: pointer;
-  background: rgba(255, 255, 255, 0.08); color: var(--label); font: 500 15px var(--sans);
-}
-.peek-btn:hover, .open .peek-btn { background: rgba(255, 255, 255, 0.16); }
-.peek-btn svg { width: 22px; height: 20px; fill: currentColor; }
-.ping { position: absolute; right: -2px; top: -2px; width: 7px; height: 7px; border-radius: 50%; background: var(--accent); }
-.open .ping { display: none; }
-@media (prefers-reduced-motion: no-preference) {
-  .ping { animation: ping 1.8s ease-out infinite; }
-  @keyframes ping { 0% { box-shadow: 0 0 0 0 rgba(10, 132, 255, 0.7); } 100% { box-shadow: 0 0 0 9px rgba(10, 132, 255, 0); } }
-}
-.peek {
-  position: absolute; right: -8px; top: calc(100% + 12px);
-  width: min(882px, calc(100vw - 24px));
-  padding: 10px; border-radius: 18px;
-  background: #1e1e21;
-  border: 1px solid rgba(255, 255, 255, 0.15);
-  box-shadow: 0 30px 80px rgba(0, 0, 0, 0.6);
-  opacity: 0; visibility: hidden; transform: translateY(-8px) scale(0.98); transform-origin: calc(100% - 28px) 0;
-  transition: opacity 0.18s ease, transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1), visibility 0s 0.22s;
-}
-.peek::before { content: ""; position: absolute; left: 0; right: 0; top: -14px; height: 14px; }
-.open .peek { opacity: 1; visibility: visible; transform: none; transition: opacity 0.18s ease, transform 0.22s cubic-bezier(0.2, 0.8, 0.2, 1); }
 .tiles { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; }
-@media (max-width: 1020px) {
-  .peek { position: fixed; left: 12px; right: 12px; top: 64px; width: auto; transform-origin: 90% 0; }
-}
 @media (max-width: 760px) { .tiles { grid-template-columns: 1fr 1fr; } }
-.peek:focus { outline: none; }
 .tiles figure { margin: 0; }
 .tiles video, .tiles img { display: block; width: 100%; height: auto; aspect-ratio: 208 / 130; object-fit: cover; border-radius: 9px; background: #000; }
 .tiles figcaption { display: flex; flex-direction: column; align-items: center; padding: 6px 0 2px; line-height: 1.3; }
@@ -160,7 +129,6 @@ main > .install, main > .limits, main > .roadmap, main > .guides, main > .faq, m
 .tiles span { font-size: 11.5px; color: var(--secondary); }
 .tiles .asks img { box-shadow: 0 0 0 2px var(--orange); }
 .tiles .asks span { color: var(--orange); }
-.peek-note { margin: 8px 4px 2px; font-size: 12px; color: var(--secondary); text-align: center; }
 
 /* Hero */
 
@@ -198,21 +166,6 @@ main > .hero { max-width: 1360px; padding-top: 56px; text-align: center; }
   background: rgba(255, 255, 255, 0.04); border: 1px solid rgba(255, 255, 255, 0.1);
 }
 .dl-next strong { color: var(--label); font-weight: 600; }
-/* What's new in this release: a pill, then links to the new rows and the release notes. */
-.new-strip {
-  display: flex; flex-wrap: wrap; align-items: center; justify-content: center; gap: 6px 16px;
-  font-size: 14px; line-height: 1.4; margin: 16px 0 0; color: var(--secondary);
-}
-.new-strip a { color: var(--body); text-decoration: none; white-space: nowrap; }
-.new-strip a:hover { color: var(--label); text-decoration: underline; }
-/* The strip wraps in the hero column, where a dot would end a line; the gap separates the links instead. */
-.new-strip .sep { display: none; }
-.new-pill {
-  font-size: 11.5px; font-weight: 600; letter-spacing: 0.04em; text-transform: uppercase;
-  padding: 3px 9px; border-radius: 99px;
-  background: rgba(10, 132, 255, 0.2); color: #7cc0ff;
-  box-shadow: inset 0 0 0 1px rgba(10, 132, 255, 0.35);
-}
 /* Phones can't run the app: GitHub is the main action there, and this line says why. */
 .on-mac { display: none; color: var(--body); font-size: 15px; margin: 14px 0 0; text-wrap: balance; }
 
@@ -255,7 +208,6 @@ main > .hero { max-width: 1360px; padding-top: 56px; text-align: center; }
   .lede { font-size: 19px; margin: 20px 0 26px; }
   main > .hero .hero-code { margin: 0 0 22px; }
   .hero .actions { justify-content: flex-start; }
-  .new-strip { justify-content: flex-start; }
   .backscreen { left: -2.5%; }
   .film { margin: 0; }
 }
@@ -263,76 +215,6 @@ main > .hero { max-width: 1360px; padding-top: 56px; text-align: center; }
 /* Comparison */
 
 .compare h2 { max-width: 900px; }
-.compare-wrap {
-  margin-top: 32px;
-  border: 1px solid var(--line);
-  border-radius: 18px;
-  background: var(--raise);
-  overflow-x: auto;
-  -webkit-overflow-scrolling: touch;
-}
-.compare-table {
-  width: 100%;
-  min-width: 720px;
-  border-collapse: collapse;
-  font-size: 14.5px;
-  text-align: left;
-}
-.compare-table th, .compare-table td {
-  padding: 13px 16px;
-  border-bottom: 1px solid var(--line);
-  vertical-align: middle;
-}
-.compare-table tr:last-child td { border-bottom: 0; }
-.compare-table thead th {
-  font-size: 13.5px;
-  font-weight: 600;
-  color: var(--secondary);
-  background: rgba(255, 255, 255, 0.025);
-  line-height: 1.3;
-}
-.compare-table thead th span:not(.ours-head) {
-  display: block;
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--secondary);
-  opacity: 0.85;
-  margin-top: 2px;
-}
-.compare-table th.ours, .compare-table td.ours {
-  background: rgba(10, 132, 255, 0.09);
-  border-left: 1px solid rgba(10, 132, 255, 0.3);
-  border-right: 1px solid rgba(10, 132, 255, 0.3);
-}
-.compare-table thead th.ours {
-  color: var(--label);
-  background: rgba(10, 132, 255, 0.16);
-}
-.compare-table thead th.ours .ours-head {
-  display: inline-flex;
-  align-items: center;
-  gap: 8px;
-  font-size: 14px;
-  font-weight: 600;
-  color: var(--label);
-}
-.compare-table td:first-child {
-  color: var(--label);
-  font-weight: 500;
-  white-space: nowrap;
-}
-.compare-table td { color: var(--body); line-height: 1.4; }
-.compare-table td.yes { color: var(--label); font-weight: 600; }
-.compare-table td.no { color: #8e8e93; }
-.compare-table td small {
-  display: block;
-  font-size: 12px;
-  font-weight: 400;
-  color: var(--secondary);
-  margin-top: 1px;
-}
-.how { color: var(--body); font-size: 16.5px; max-width: 860px; margin: 24px 0 0; }
-.how strong { color: var(--label); font-weight: 600; }
 
 /* Platforms and roadmap */
 
@@ -351,36 +233,9 @@ main > .hero { max-width: 1360px; padding-top: 56px; text-align: center; }
 
 /* Features */
 
-.features { display: grid; gap: 140px; }
-.feature { display: grid; grid-template-columns: minmax(0, 5fr) minmax(0, 7fr); gap: 56px; align-items: center; }
-.feature.flip { grid-template-columns: minmax(0, 7fr) minmax(0, 5fr); }
-.feature.flip .f-text { order: 2; }
-.f-text h2 { font-size: clamp(30px, 3.4vw, 44px); margin-bottom: 18px; text-wrap: balance; }
-.f-text p { color: var(--body); font-size: 18px; }
-.tag { display: inline-block; font-size: 14px !important; font-weight: 600; color: var(--label) !important; padding: 5px 12px; border-radius: 99px; background: rgba(255, 255, 255, 0.08); margin-bottom: 18px !important; }
-.tag.help { background: rgba(255, 159, 10, 0.16); color: var(--orange) !important; }
-.tag.you { background: rgba(10, 132, 255, 0.18); color: var(--link) !important; }
-.tag.new {
-  background: rgba(10, 132, 255, 0.2); color: #7cc0ff !important;
-  box-shadow: inset 0 0 0 1px rgba(10, 132, 255, 0.4), 0 0 24px rgba(10, 132, 255, 0.22);
-}
-/* The hero's What's new links land below the sticky header. */
+/* Links to these rows land below the sticky header. */
 #phones, #autonomy { scroll-margin-top: 84px; }
-.f-video {
-  display: block; width: 100%; height: auto; aspect-ratio: 16 / 9;
-  border-radius: 16px; background: #000;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 30px 90px rgba(0, 0, 0, 0.6);
-}
 
-/* Fleet */
-
-.fleet-head { display: grid; grid-template-columns: minmax(0, 6fr) minmax(0, 5fr); gap: 64px; align-items: end; }
-.fleet-head p { color: var(--body); font-size: 18px; margin: 0; }
-.world {
-  display: block; width: 100%; aspect-ratio: 16 / 9; margin-top: 48px;
-  border-radius: 18px; background: #000;
-  box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.1), 0 30px 90px rgba(0, 0, 0, 0.6);
-}
 .also { list-style: none; margin: 72px 0 0; padding: 0; display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 40px 56px; }
 .also li { border-top: 1px solid var(--line); padding-top: 20px; }
 .also h3 { margin-bottom: 8px; }
@@ -453,8 +308,6 @@ footer { border-top: 1px solid var(--line); }
 
 @media (max-width: 960px) {
   :root { --section: 120px; --section-tight: 72px; }
-  .feature, .feature.flip, .fleet-head { grid-template-columns: 1fr; gap: 28px; }
-  .feature.flip .f-text { order: 0; }
   .also { grid-template-columns: 1fr; gap: 24px; }
   main > .limits { grid-template-columns: 1fr; gap: 40px; }
   .roadmap-grid { grid-template-columns: 1fr; }
@@ -466,7 +319,7 @@ footer { border-top: 1px solid var(--line); }
   main > .hero { padding-top: 48px; display: flex; flex-direction: column; }
   /* Phones: the film right under the buttons, the install lines after it. */
   .hero-copy { display: contents; }
-  .hero h1 { order: 1; } .lede { order: 2; } .hero .actions { order: 3; } .hero .trust, .hero .on-mac, .hero .fine, .hero .new-strip { order: 4; }
+  .hero h1 { order: 1; } .lede { order: 2; } .hero .actions { order: 3; } .hero .trust, .hero .on-mac, .hero .fine { order: 4; }
   .actions .dmg { display: none; }
   .on-mac { display: block; }
   .button.gh-button { background: var(--label); color: #000; box-shadow: none; }
@@ -482,19 +335,10 @@ footer { border-top: 1px solid var(--line); }
   border: 1px solid rgba(255, 255, 255, 0.08); z-index: -1;
 }
 .film video { aspect-ratio: 4 / 3; border-radius: 12px; }
-  .compare-wrap { margin-top: 24px; border-radius: 14px; }
-  .compare-table { font-size: 13.5px; }
-  .compare-table th, .compare-table td { padding: 10px 12px; }
-  .features { gap: 96px; }
-  .f-text p, .sub, .fleet-head p { font-size: 17px; }
-  .f-video { border-radius: 12px; }
-  .f-video.cut, .world { aspect-ratio: 4 / 3; }
   .backscreen { display: none; }
-  .world { border-radius: 12px; }
   .steps > li { padding-left: 46px; }
   .code pre { font-size: 12.5px; white-space: pre-wrap; overflow-wrap: break-word; }
   p code { overflow-wrap: break-word; }
-  p code.nw { white-space: nowrap; }
   .foot { flex-direction: column; align-items: flex-start; }
 }
 
@@ -502,12 +346,9 @@ footer { border-top: 1px solid var(--line); }
   html { scroll-behavior: auto; }
 }
 
-/* Narrow headers. Home, MCP and Guides stay on every width; on the home page the brand is Home.
-   The home page also carries Header popover and the film button, so it tightens first. */
+/* Narrow headers. Home, MCP and Guides stay on every width; on the home page the brand is Home. */
 @media (max-width: 900px) {
   .top nav:has(.motion) { gap: 4px; }
-  .top nav:has(.peek-wrap) { gap: 2px; }
-  .top nav:has(.peek-wrap) > .nav-home[aria-current="page"],
   .top nav > .gh span { display: none; }
 }
 @media (max-width: 640px) {
@@ -519,14 +360,12 @@ footer { border-top: 1px solid var(--line); }
   .nav-guides { position: static; }
   .nav-menu { right: 12px; top: calc(100% - 6px); }
 }
-/* Phones: the home page row is brand, MCP, Guides, Header popover, GitHub and the film button. */
+/* Phones: the home page row is brand, MCP, Guides, GitHub and the film button. */
 @media (max-width: 420px) {
   .top-in { padding-right: 12px; }
   .brand { gap: 8px; font-size: 16px; }
   .top nav { font-size: 14px; }
   .top nav a, .nav-guides > summary { padding: 0 6px; }
-  .top nav:has(.peek-wrap) .peek-label { display: none; }
-  .top nav:has(.peek-wrap) .peek-btn { padding: 0 8px; margin: 0 2px; }
   .top nav:has(.motion) a, .top nav:has(.motion) .nav-guides > summary { padding: 0 5px; }
   .top nav .motion { width: 28px; }
 }
@@ -678,16 +517,6 @@ footer { border-top: 1px solid var(--line); }
 .callout p { margin: 0; font-size: 15.5px; }
 .callout p + p { margin-top: 10px; }
 
-.client-grid { display: grid; gap: 20px; margin-top: 24px; }
-.client-card {
-  background: var(--raise); border: 1px solid var(--line); border-radius: 16px;
-  padding: 22px 24px;
-}
-.client-card h3 { margin: 0 0 8px; font-size: 19px; }
-.client-card p { font-size: 15.5px; margin-bottom: 12px; }
-.client-card p:last-child { margin-bottom: 0; }
-.client-card .code { margin: 12px 0 0; }
-
 /* MCP setup page: quick connect, client tabs, tool groups, folded details. */
 .doc-body .mcp-sub { color: var(--secondary); margin: -6px 0 20px; }
 .doc-body .mcp-fine { color: var(--secondary); font-size: 15px; line-height: 1.6; margin: 0; }
@@ -829,7 +658,6 @@ footer { border-top: 1px solid var(--line); }
   .doc-body > .doc-figure.lead { margin: -12px 0 32px; }
   .doc-figure video, .doc-figure img { border-radius: 12px; box-shadow: 0 14px 40px rgba(0, 0, 0, 0.5); }
   .doc-cta { padding: 24px 20px; }
-  .client-card { padding: 18px; }
   .qs-opt { grid-template-columns: 1fr; gap: 8px; }
   .ai-bar { gap: 8px; margin-bottom: 26px; }
   .ai-bar .ai-copy { flex: 1 1 100%; }
@@ -868,36 +696,9 @@ footer { border-top: 1px solid var(--line); }
 .boundary a { white-space: nowrap; text-decoration: none; font-weight: 500; }
 .boundary a:hover { text-decoration: underline; }
 
-/* Lead feature: a film across the full width */
-.feature-world .fleet-head { align-items: end; }
-.feature-world .fleet-head .tag { margin-bottom: 18px !important; }
-.feature-world .fleet-head h2 { font-size: clamp(32px, 4vw, 52px); }
-.feature-world .world { margin-top: 44px; }
 .features > .also { margin-top: -40px; }
-.f-text p a, .duo-card p a { white-space: nowrap; }
-
-/* Two half-width cards */
-.duo { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 20px; }
-.duo-card {
-  display: flex; flex-direction: column; margin: 0;
-  padding: 12px 12px 28px; border-radius: 24px;
-  background: var(--raise); border: 1px solid var(--line);
-  box-shadow: inset 0 1px 0 rgba(255, 255, 255, 0.04);
-}
-.duo-card .f-video { border-radius: 14px; box-shadow: 0 0 0 1px rgba(255, 255, 255, 0.08), 0 18px 50px rgba(0, 0, 0, 0.45); }
-.duo-text { padding: 24px 14px 0; }
-.duo-text .tag { margin-bottom: 14px !important; }
-.duo-text h3 { font-size: clamp(23px, 2.3vw, 30px); line-height: 1.12; font-weight: 700; letter-spacing: -0.03em; margin-bottom: 12px; text-wrap: balance; }
-.duo-text p { color: var(--body); font-size: 16.5px; margin: 0; text-wrap: pretty; }
 @media (max-width: 960px) {
-  .duo { grid-template-columns: 1fr; }
   .features > .also { margin-top: -24px; }
-}
-@media (max-width: 600px) {
-  .duo-card { padding: 8px 8px 22px; border-radius: 18px; }
-  .duo-card .f-video { border-radius: 11px; }
-  .duo-text { padding: 20px 10px 0; }
-  .feature-world .world { margin-top: 28px; }
 }
 
 /* ===== Option C: hero trigger and live modal ===== */

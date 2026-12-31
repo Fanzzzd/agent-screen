@@ -1,6 +1,6 @@
 use super::WindowsCore;
 use super::handover::Transfer;
-use super::semantic_mock::SemanticMockBackend;
+use super::semantic_mock::{SAMPLE_PID, SemanticMockBackend};
 use super::tests::{create_default_display, to_params};
 use crate::win::ccd::ScreenRect;
 use agent_screen_mcp::protocol::{
@@ -49,6 +49,43 @@ fn a_window_without_uia_can_still_return_its_picture() {
         .dispatch(1, "windowState", &to_params(&request))
         .unwrap_err();
     assert_eq!(error.code, "tree_unavailable");
+}
+
+#[test]
+fn a_drag_learns_where_its_element_shows() {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
+    let display_id = create_default_display(&core, 1, "uia-place")["displayId"]
+        .as_i64()
+        .unwrap();
+    let read = WindowStateRequest {
+        display_id,
+        window_id: 9001,
+        root: None,
+        max_depth: None,
+        image: Some(false),
+    };
+    let state = core.dispatch(1, "windowState", &to_params(&read)).unwrap();
+    let tree = state["tree"].as_str().unwrap();
+    assert!(tree.contains("at (250,240) 300×40"), "{tree}");
+    let locate = |list: ScreenRect| {
+        backend.state.lock().uia_around = vec![list];
+        let request = element_action_req(display_id, 3, "locate");
+        core.dispatch(1, "elementAction", &to_params(&request))
+    };
+
+    let whole = serde_json::json!([250.0, 240.0, 300.0, 40.0]);
+    let place = locate(ScreenRect::new(2660, -900, 300, 200)).unwrap();
+    assert_eq!([&place["at"], &place["shown"]], [&whole, &whole]);
+    let half = locate(ScreenRect::new(2660, -840, 300, 200)).unwrap();
+    assert_eq!(half["at"], whole);
+    assert_eq!(
+        half["shown"],
+        serde_json::json!([250.0, 250.0, 300.0, 20.0])
+    );
+    let hidden = locate(ScreenRect::new(2660, -500, 300, 200)).unwrap_err();
+    assert!(hidden.message.contains("out of view"));
+    assert!(backend.state.lock().post_clicks.is_empty());
 }
 
 #[test]
@@ -339,11 +376,10 @@ fn protected_app_blocks_semantic_uia_even_with_real_input_and_rejects_split_send
         }),
     )
     .unwrap();
-    backend
-        .state
-        .lock()
-        .process_names
-        .insert(4200, r"C:\Program Files\1Password\1Password.exe".into());
+    backend.state.lock().process_names.insert(
+        SAMPLE_PID,
+        r"C:\Program Files\1Password\1Password.exe".into(),
+    );
 
     // 1. Semantic UIA `press` with `real_input: true` MUST still be forbidden (no UIA bypass).
     let mut press_real = element_action_req(display_id, 1, "press");
@@ -367,7 +403,7 @@ fn protected_app_blocks_semantic_uia_even_with_real_input_and_rejects_split_send
         .state
         .lock()
         .process_names
-        .insert(4200, r"C:\Program Files\Sample\sample.exe".into());
+        .insert(SAMPLE_PID, r"C:\Program Files\Sample\sample.exe".into());
     let split_err = core
         .dispatch(
             6,
@@ -420,6 +456,7 @@ fn stale_reuse(change_title: bool) {
             "key",
             &to_params(&KeyRequest {
                 display_id,
+                window_id: None,
                 keys: "Return".into(),
                 via_input_method: false,
                 input_source: None,

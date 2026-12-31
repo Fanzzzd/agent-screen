@@ -14,6 +14,7 @@ pub enum ControlMethod {
     CreateDisplay,
     UseDisplay,
     EndDisplay,
+    FinishDisplay,
     RecordStart,
     RecordStop,
     Settle,
@@ -199,6 +200,7 @@ impl ControlMethod {
         !matches!(
             self,
             Self::EndDisplay
+                | Self::FinishDisplay
                 | Self::RequestHelp
                 | Self::RequestControl
                 | Self::WithdrawControlRequest
@@ -263,7 +265,10 @@ impl ControlMethod {
     /// True when the call waits for a recently closed menu to finish fading out
     /// before sending input.
     pub const fn waits_for_menu_close(self) -> bool {
-        matches!(self, Self::Click | Self::MouseDown | Self::Key | Self::Type)
+        matches!(
+            self,
+            Self::Click | Self::MouseDown | Self::Key | Self::HoldKey | Self::Type
+        )
     }
 
     /// True when the press point is checked against previously seen transient
@@ -285,7 +290,7 @@ impl ControlMethod {
     pub const fn menu_closed_action(self) -> &'static str {
         match self {
             Self::Type => "typing",
-            Self::Key => "key",
+            Self::Key | Self::HoldKey => "key",
             _ => "click",
         }
     }

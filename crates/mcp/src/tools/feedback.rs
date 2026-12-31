@@ -10,7 +10,9 @@ use std::fmt::Write as _;
 use tokio_util::sync::CancellationToken;
 
 pub(super) enum Feedback<'a> {
-    Screenshot,
+    Screenshot {
+        settle: bool,
+    },
     Input {
         reply: Object,
         image: bool,
@@ -36,10 +38,8 @@ impl Feedback<'_> {
             return Err(ControlError::cancelled());
         }
         if let Err(error) = result {
-            if matches!(error.code.as_str(), "ended" | "takeover") {
-                control.invalidate_display_trees(display);
-            }
-            if matches!(self, Self::Screenshot) {
+            forget_trees(control, display, &error);
+            if matches!(self, Self::Screenshot { .. }) {
                 return Err(error);
             }
             let mut header = format!(
@@ -57,6 +57,35 @@ impl Feedback<'_> {
         Ok((Output::Content(content), pending))
     }
 
+    /// What there is to say of an action more follow in the same call. A
+    /// failed follow-up, as when the user takes over, stops them.
+    pub(super) async fn before_more(
+        self,
+        control: &Control,
+        display: i64,
+        cancel: &CancellationToken,
+    ) -> Result<Option<String>, ControlError> {
+        let mut content = Vec::new();
+        let result = self
+            .collect(control, display, cancel, &mut content, &mut None)
+            .await;
+        if let Err(mut error) = result {
+            forget_trees(control, display, &error);
+            let mut details = String::new();
+            self.add_details(&mut details);
+            if !details.is_empty() {
+                error.message = format!("{}\n{}", error.message, details.trim());
+            }
+            return Err(error);
+        }
+        let said = content.iter().find_map(|part| part["text"].as_str());
+        Ok(said
+            .and_then(|said| said.strip_prefix(&done_without_picture(display)))
+            .map(str::trim)
+            .filter(|said| !said.is_empty())
+            .map(String::from))
+    }
+
     async fn collect(
         &self,
         control: &Control,
@@ -66,7 +95,7 @@ impl Feedback<'_> {
         pending: &mut Option<Pending>,
     ) -> Result<(), ControlError> {
         let (image, settle) = match self {
-            Self::Screenshot => (true, false),
+            Self::Screenshot { settle } => (true, *settle),
             Self::Input { image, .. } => (*image, true),
             Self::Element { request: p, .. } if p.result == Some(ElementResultParam::None) => {
                 (p.image.unwrap_or(false), true)
@@ -168,7 +197,7 @@ impl Feedback<'_> {
             .call_cancellable(method, &request, cancel)
             .await
             .map_err(|mut error| {
-                if !matches!(self, Self::Screenshot) {
+                if !matches!(self, Self::Screenshot { .. }) {
                     error.message = format!(
                         "the follow-up {} failed: {}",
                         method.as_ref(),
@@ -179,7 +208,7 @@ impl Feedback<'_> {
             })?;
         let picture = image.then(|| reply_image(&shot)).flatten();
         let mut header = match (self, image) {
-            (Self::Screenshot, _) if picture.is_none() => {
+            (Self::Screenshot { .. }, _) if picture.is_none() => {
                 return Err(ControlError::new(
                     "failed",
                     "the display screenshot was unavailable",
@@ -190,7 +219,7 @@ impl Feedback<'_> {
             }
             (Self::Element { .. }, false) => "Done.".to_owned(),
             (Self::Element { .. }, true) => format!("Screenshot of display {display}."),
-            (_, false) => format!("Done on display {display}, without a screenshot."),
+            (_, false) => done_without_picture(display),
             (_, true) => {
                 let width = shot.get("width").unwrap_or(&Value::Null);
                 let height = shot.get("height").unwrap_or(&Value::Null);
@@ -221,6 +250,16 @@ impl Feedback<'_> {
         }
         add_note(header, reply.get("note"));
     }
+}
+
+pub(super) fn forget_trees(control: &Control, display: i64, error: &ControlError) {
+    if matches!(error.code.as_str(), "ended" | "takeover") {
+        control.invalidate_display_trees(display);
+    }
+}
+
+fn done_without_picture(display: i64) -> String {
+    format!("Done on display {display}, without a screenshot.")
 }
 
 fn add_note(header: &mut String, note: Option<&Value>) {

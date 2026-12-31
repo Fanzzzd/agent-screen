@@ -99,17 +99,6 @@ fn writes_through_a_symlink() {
     assert_eq!(fs_err::read_to_string(&real).unwrap(), "new");
 }
 
-/// Reads the AeroSpace running on this Mac; changes nothing.
-#[test]
-#[ignore = "reads the AeroSpace running on this Mac, which CI does not have"]
-#[expect(
-    clippy::print_stdout,
-    reason = "a manual diagnostic whose output is the point; run with --nocapture"
-)]
-fn reads_the_running_aerospace() {
-    println!("ignoring: {:?}, config: {:?}", ignoring(), config_path());
-}
-
 #[test]
 fn adds_agent_displays_to_a_config() {
     let fresh =

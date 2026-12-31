@@ -186,7 +186,7 @@ fn a_move_that_fails_during_a_lookup_keeps_the_turn_for_its_rollback() {
 fn a_move_that_starts_and_ends_during_a_lookup_keeps_the_turn() {
     let mut d = waiting();
     let look = d.turns.look_start(123).unwrap();
-    let tok = d.turns.start_moving_to(123, 8).unwrap();
+    let tok = d.turns.start_moving_to_with_origin(123, 8, None).unwrap();
     d.turns.stop_moving(123, tok);
     assert!(!d.turns.forget_unseen(123, look));
     assert!(d.turns.slot(123).is_some());

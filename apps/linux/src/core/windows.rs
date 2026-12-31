@@ -100,7 +100,7 @@ async fn spawn_linux_launch(
     arguments: Option<Vec<String>>,
     environment: Option<BTreeMap<String, String>>,
 ) -> Result<(u32, launcher::ResolvedLaunch)> {
-    let env = display.display_env().clone();
+    let env = display.env.clone();
     let profiles = display.profile_dir.clone();
     let disp_for_spawn = display.clone();
     let app_for_spawn = app.to_string();
@@ -400,7 +400,7 @@ async fn window_state_for_window(
 
     let epoch = display.elements.numbers(window_id, |nums| nums.epoch());
     let snap = atspi::snapshot_window(
-        &display.display_env().atspi_address,
+        &display.env.atspi_address,
         window,
         root_ref.as_ref(),
         max_depth,
@@ -448,7 +448,7 @@ async fn window_state_for_window(
 mod element;
 #[cfg(test)]
 pub(crate) use element::Gate;
-pub(crate) use element::{StaleElement, element_action};
+pub(crate) use element::{NoAnswer, StaleElement, element_action};
 
 /// Poll `window`'s AT-SPI2 tree until `conditions` fire, the window/display ends,
 /// timeout expires, or `cancel` triggers.

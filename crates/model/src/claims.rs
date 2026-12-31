@@ -15,6 +15,9 @@ use crate::stranding::{Sighting, Strandings, usable_frame};
 use alloc::collections::{BTreeMap, BTreeSet};
 use core::time::Duration;
 
+mod closed;
+pub use closed::AfterRelease;
+
 pub(crate) const STRANDED_GRACE: Duration = Duration::from_secs(3);
 
 /// A reservation alone never claims a user's window. Once claimed, a

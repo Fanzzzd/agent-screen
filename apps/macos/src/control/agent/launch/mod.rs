@@ -25,7 +25,7 @@ use self::plan::{
     start_for,
 };
 use self::reply::build_launch_reply;
-use self::running::{OpenOutcome, ProcessOrigin};
+use self::running::OpenOutcome;
 use self::shared_retry::SharedRetry;
 use super::Args;
 use super::displays::lifetime::input_display;
@@ -111,7 +111,6 @@ struct LaunchAttempt<'a> {
     requested_at: Instant,
     user_window: Option<WindowTarget>,
     windowless: bool,
-    process_origin: ProcessOrigin,
     single_instance_risk: bool,
     pid: i32,
     launched_at: Instant,

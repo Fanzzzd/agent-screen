@@ -3,11 +3,9 @@
 //! "nihao" and space into 你好, where plain typing gives the letters, and a
 //! key through it starts a composition. The
 //! user's front app, input source and AeroSpace workspace are the same
-//! after. The Red Glow is Live while the keys go in and off after. It
-//! waits for the user to leave the keyboard and pointer alone for 3 s,
-//! since the call borrows their keyboard, and skips after 60 s, or when a
-//! password field on the user's screen has the keyboard. The Input Bar's
-//! Stop ends a longer borrow early.
+//! after. The Red Glow is Live while the keys go in and off after. It skips
+//! when a password field on the user's screen has the keyboard. The Input
+//! Bar's Stop ends a longer borrow early.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e ime
 
@@ -24,14 +22,6 @@ const PINYIN: &str = "com.apple.inputmethod.SCIM.ITABC";
 
 fn main() -> ExitCode {
     run_e2e(|| {
-        let mut waited = 0;
-        while idle() < 3.0 {
-            if waited > 60 {
-                skip("the user kept using the keyboard or pointer");
-            }
-            sleep_ms(1000);
-            waited += 1;
-        }
         let field = field_app()?;
         start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
         let result = test(&field);
@@ -39,13 +29,6 @@ fn main() -> ExitCode {
         stop_test_app();
         result
     })
-}
-
-fn idle() -> f64 {
-    probe(&["idle"])
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0.0)
 }
 
 #[expect(clippy::too_many_lines, reason = "one linear scenario")]

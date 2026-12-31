@@ -58,6 +58,7 @@ pub const METHODS: &[(&str, Reach)] = &[
     ("debugUpdateReady", Reach::Test),
     // The user's consent, input or windows.
     ("debugActivated", Reach::Consent),
+    ("debugAlert", Reach::Consent),
     ("debugAnswerHelp", Reach::Consent),
     ("debugAnswerPhone", Reach::Consent),
     ("debugAnswerWindow", Reach::Consent),
@@ -105,6 +106,11 @@ pub const METHODS: &[(&str, Reach)] = &[
 const PREVIEW_SURFACES: &[&str] = &[
     "access",
     "add-device",
+    "add-device-mirror",
+    "add-device-network",
+    "add-device-remove",
+    "add-device-routes",
+    "add-device-switch",
     "assist-hide",
     "assist-preview",
     "assist-preview-duplicate",
@@ -232,6 +238,7 @@ const CONSENT_SURFACES: &[&str] = &[
     "primary",
     // Quits the app: never the user's own.
     "quit",
+    "reopen",
     "resumed-ok",
     "resumed-take-over",
     "stage",
@@ -370,6 +377,19 @@ mod tests {
     ];
 
     #[test]
+    fn only_the_e2e_instance_adds_or_removes_phones() {
+        for surface in ["add-device-add", "add-device-drop"] {
+            for (instance, answers) in [(None, false), (Some("dev"), false), (Some("e2e"), true)] {
+                assert_eq!(
+                    allowed("debugShow", Some(surface), true, true, instance),
+                    answers,
+                    "{surface} on {instance:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn every_method_is_listed_once() {
         let mut names: Vec<&str> = METHODS.iter().map(|(n, _)| *n).collect();
         let len = names.len();
@@ -419,6 +439,7 @@ mod tests {
             "debugAnswerWindow",
             "debugHandOver",
             "debugUserWindow",
+            "debugAlert",
             "debugAnswerPhone",
             "debugPhoneViewerClick",
             "debugTakeover",
@@ -523,6 +544,7 @@ mod tests {
             "phone-control-keep",
             "card-reply",
             "quit",
+            "reopen",
         ] {
             assert_eq!(reach("debugShow", Some(surface)), Some(Reach::Consent));
             assert!(!show(surface, None), "{surface}");
@@ -603,6 +625,7 @@ mod tests {
         // reach Test, so the user's own debug app never runs them.
         for surface in [
             "quit",
+            "reopen",
             "setup-pane-future-mutator",
             "setup-pane-autonomy-future",
             "displays-future",

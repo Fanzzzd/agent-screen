@@ -404,7 +404,7 @@ async fn window_methods(
                 return Some(Err(ControlError::failed("no UI")));
             };
             let agent = match shell
-                .read_with(cx, |shell, _| shell.last_agent_ready())
+                .read_with(cx, |shell, _| shell.agents_ready())
                 .map_err(|e| ControlError::failed(e.to_string()))
             {
                 Ok(agent) => agent,
@@ -468,7 +468,7 @@ async fn window_methods(
                 "target": target,
                 "pending": crate::mac::update::pending(),
                 // What Sparkle's delegate reads before a relaunch.
-                "agentDisplays": crate::mac::update::agents_using().len(),
+                "agentsLose": crate::mac::update::agents_lose().len(),
                 "installs": crate::mac::update::debug_installs(),
                 "card": card,
                 // Settings' channel and the feed Sparkle's next check reads.
@@ -608,6 +608,9 @@ async fn app_methods(
                 .map_err(ControlError::invalid)
         }
         "debugInputObserver" => debug_input_observer(p, cx).await,
+        // The alert asking the user to go ahead, pressed when `answer` is given.
+        #[cfg(debug_assertions)]
+        "debugAlert" => Ok(json!(crate::mac::native::debug_alert(p.bool("answer")))),
         // The Help Card's width and its buttons' bounds at the last paint.
         "debugCard" => Ok(debug_card(cx)),
         // Which picture the menu bar icon shows: idle, working, asking or setup.

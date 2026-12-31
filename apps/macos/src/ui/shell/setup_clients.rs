@@ -247,12 +247,8 @@ impl Shell {
         setup::Prompt::Hidden
     }
 
-    pub(crate) fn last_agent_ready(&self) -> Option<String> {
-        self.agents_ready()
-    }
-
     /// The agents that loaded the tools since Agent Screen started, by name.
-    pub(super) fn agents_ready(&self) -> Option<String> {
+    pub(crate) fn agents_ready(&self) -> Option<String> {
         let names: Vec<String> = self.agent_ready.iter().map(|c| shown_client(c)).collect();
         match names.as_slice() {
             [] => None,

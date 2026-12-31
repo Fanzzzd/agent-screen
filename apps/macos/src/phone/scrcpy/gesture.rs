@@ -1,6 +1,9 @@
 //! Agent actions and Viewer input as control messages on a `Wire`, and how far an action got.
 
-use super::control::{Wire, control, touch_message};
+use super::control::{
+    ControlLookup, Wire, control, current_direct_touch, lookup, set_direct_touch,
+    take_direct_touch, touch_message,
+};
 use super::{POINTER_ID_AGENT_FINGER, POINTER_ID_DIRECT_FINGER};
 use crate::phone::{DirectInput, PhoneAction};
 use agent_screen_model::phone::PhoneInfo;
@@ -81,10 +84,65 @@ fn orient_source(source: (u32, u32), video: (u32, u32)) -> (u32, u32) {
     (sw, sh)
 }
 
-/// A Viewer pointer or scroll event through the live session of `info`.
-pub(crate) fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), String> {
-    let control = control(&info.serial).ok_or("no live scrcpy session for this phone")?;
-    dispatch_direct_on(control.as_ref(), info.screen_size, input)
+/// A Viewer pointer or scroll event through the live session of `info`,
+/// validated against `expected_gen` before and after resolving the session so
+/// a paused worker never delivers stale input to a replacement device at the
+/// same serial. A touch press stays bound to the session and generation that
+/// received `PointerDown` so a queued `PointerUp` lifts on that session rather
+/// than a newly opened one.
+pub(crate) fn dispatch_direct(
+    info: &PhoneInfo,
+    input: DirectInput,
+    expected_gen: u64,
+) -> Result<(), String> {
+    let stale = || crate::phone::hub::route_generation(&info.id) != expected_gen;
+    match input {
+        DirectInput::PointerDown { .. } => {
+            if stale() {
+                return Err("the phone is no longer available".into());
+            }
+            let ctrl = control(&info.serial).ok_or("no live scrcpy session for this phone")?;
+            if stale() {
+                return Err("the phone is no longer available".into());
+            }
+            dispatch_direct_on(ctrl.as_ref(), info.screen_size, input)?;
+            set_direct_touch(&info.serial, &info.id, &ctrl, expected_gen);
+            Ok(())
+        }
+        DirectInput::PointerDrag { .. } => {
+            if stale() {
+                return Err("the phone is no longer available".into());
+            }
+            let ctrl = current_direct_touch(&info.serial, expected_gen)
+                .ok_or("no active scrcpy touch session for this phone")?;
+            if stale() {
+                return Err("the phone is no longer available".into());
+            }
+            dispatch_direct_on(ctrl.as_ref(), info.screen_size, input)
+        }
+        DirectInput::PointerUp { .. } => {
+            if stale() {
+                return Ok(());
+            }
+            let Some(ctrl) = take_direct_touch(&info.serial, expected_gen) else {
+                return Ok(());
+            };
+            if stale() {
+                return Ok(());
+            }
+            dispatch_direct_on(ctrl.as_ref(), info.screen_size, input)
+        }
+        DirectInput::Scroll { .. } => {
+            if stale() {
+                return Err("the phone is no longer available".into());
+            }
+            let ctrl = control(&info.serial).ok_or("no live scrcpy session for this phone")?;
+            if stale() {
+                return Err("the phone is no longer available".into());
+            }
+            dispatch_direct_on(ctrl.as_ref(), info.screen_size, input)
+        }
+    }
 }
 
 fn dispatch_direct_on(
@@ -144,11 +202,37 @@ pub(crate) enum PerformOutcome {
     Invalid(String),
 }
 
-/// Run `req` through the live session of `info`.
-pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> PerformOutcome {
-    match control(&info.serial) {
-        Some(control) => perform_on(control.as_ref(), info.screen_size, action),
-        None => PerformOutcome::Unavailable,
+/// Run `action` through the live session of `info` while `info.id` remains at
+/// `expected_gen`.
+pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction, expected_gen: u64) -> PerformOutcome {
+    let stale = || crate::phone::hub::route_generation(&info.id) != expected_gen;
+    if stale() {
+        return PerformOutcome::Invalid("the phone is no longer available".into());
+    }
+    match lookup(&info.serial) {
+        ControlLookup::Live(control) => {
+            if stale() {
+                return PerformOutcome::Invalid("the phone is no longer available".into());
+            }
+            let outcome = perform_on(control.as_ref(), info.screen_size, action);
+            if matches!(outcome, PerformOutcome::FailedBeforeSend(_))
+                && (control.is_revoked() || stale())
+            {
+                PerformOutcome::Invalid("the phone is no longer available".into())
+            } else {
+                outcome
+            }
+        }
+        ControlLookup::Revoked => {
+            PerformOutcome::Invalid("the phone is no longer available".into())
+        }
+        ControlLookup::None => {
+            if stale() {
+                PerformOutcome::Invalid("the phone is no longer available".into())
+            } else {
+                PerformOutcome::Unavailable
+            }
+        }
     }
 }
 
@@ -601,5 +685,83 @@ mod tests {
         assert_ne!(POINTER_ID_DIRECT_FINGER, POINTER_ID_AGENT_FINGER);
         assert_ne!(POINTER_ID_DIRECT_FINGER, proto::POINTER_ID_MOUSE);
         assert_ne!(POINTER_ID_AGENT_FINGER, proto::POINTER_ID_MOUSE);
+    }
+
+    #[test]
+    fn revoked_generation_blocks_direct_and_perform_on_replacement_session() {
+        use super::super::control::{Control, register, unregister};
+        use crate::phone::ScrollPhase;
+        use agent_screen_model::phone::{PhonePlatform, PhoneRoute};
+        use std::io::Read;
+        use std::net::{TcpListener, TcpStream};
+        use std::sync::Arc;
+
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let client = TcpStream::connect(addr).unwrap();
+        let (mut peer, _) = listener.accept().unwrap();
+        peer.set_nonblocking(true).unwrap();
+
+        let serial = "test-revoked-gen-replacement";
+        let info = PhoneInfo {
+            id: format!("android:{serial}"),
+            serial: serial.into(),
+            platform: PhonePlatform::Android,
+            route: PhoneRoute::Adb,
+            name: "Pixel".into(),
+            os_version: None,
+            screen_size: SCREEN,
+            available: true,
+            status_note: None,
+            is_physical: true,
+        };
+        let gen0 = crate::phone::hub::route_generation(&info.id);
+        crate::phone::hub::revoke_route_generation(&info.id);
+
+        let replacement = Arc::new(Control::new(
+            serial.into(),
+            client,
+            SCREEN,
+            1,
+            Arc::new(|| false),
+        ));
+        assert!(register(&replacement, || true));
+
+        assert!(
+            dispatch_direct(
+                &info,
+                DirectInput::PointerDown {
+                    x: 200.0,
+                    y: 400.0,
+                    click_count: 1,
+                },
+                gen0,
+            )
+            .is_err()
+        );
+        assert!(
+            dispatch_direct(
+                &info,
+                DirectInput::Scroll {
+                    x: 200.0,
+                    y: 400.0,
+                    dx: 0.0,
+                    dy: 48.0,
+                    phase: ScrollPhase::Changed,
+                },
+                gen0,
+            )
+            .is_err()
+        );
+        assert!(matches!(
+            perform(&info, &PhoneAction::Tap((200.0, 400.0)), gen0),
+            PerformOutcome::Invalid(_)
+        ));
+
+        let mut buf = [0u8; 16];
+        let err = peer.read(&mut buf).unwrap_err();
+        assert_eq!(err.kind(), std::io::ErrorKind::WouldBlock);
+
+        unregister(&replacement);
     }
 }

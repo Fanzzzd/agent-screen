@@ -145,11 +145,8 @@ pub(crate) fn chord_to_evdev(chord: KeyChord) -> anyhow::Result<(u32, u32)> {
 
 /// Standard US ANSI XKB keymap covering every evdev key used by `KeyChord`.
 pub(crate) fn standard_us_keymap() -> String {
-    // Explicit minimal self-contained XKB keymap that compiles cleanly with libxkbcommon
-    // inside Sway/wlroots without relying on external xkeyboard-config include files
-    // beyond standard evdev/us rules. Wait: wlroots compiles this string via
-    // `xkb_keymap_new_from_string`, which resolves system `include` directives from
-    // `/usr/share/X11/xkb` (installed with sway/xkb-data).
+    // wlroots compiles this with `xkb_keymap_new_from_string`, which resolves the
+    // `include` directives from `/usr/share/X11/xkb` (installed with sway/xkb-data).
     r#"xkb_keymap {
     xkb_keycodes  { include "evdev+aliases(qwerty)" };
     xkb_types     { include "complete" };

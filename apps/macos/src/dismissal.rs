@@ -118,10 +118,14 @@ pub(crate) struct ExecuteOutcome {
 ///
 /// `main_name` is the main screen's name, read on the main thread.
 pub(crate) fn execute(items: &[Item], main_name: Option<&str>) -> ExecuteOutcome {
-    let closing: Vec<WindowTarget> = items
+    let shut: Vec<WindowTarget> = items
         .iter()
         .filter(|i| i.fate == Fate::Close)
         .map(|i| i.target)
+        .collect();
+    let closing: Vec<WindowTarget> = shut
+        .iter()
+        .copied()
         .filter(|&target| {
             // The agents' browser instance closes its pages through its
             // pipe: Dia's close button takes no accessibility press.
@@ -139,11 +143,6 @@ pub(crate) fn execute(items: &[Item], main_name: Option<&str>) -> ExecuteOutcome
     // windows Chromium gives no frame: the instance quits when it has no
     // window beyond these, since a window left on a display that goes lands
     // on the user's screen.
-    let shut: Vec<WindowTarget> = items
-        .iter()
-        .filter(|i| i.fate == Fate::Close)
-        .map(|i| i.target)
-        .collect();
     let mut quit = Vec::new();
     for t in &shut {
         if crate::mac::devtools::is_agents(t.pid)
@@ -239,7 +238,7 @@ pub(crate) fn give_back(
             windows::unheld_lifetime,
         )
     {
-        claims::claim(target.window_id, display_id);
+        claims::claim_confirmed(target.window_id, display_id);
         if ax::set_frame(target, frame).is_ok()
             && windows::physically_on_display(display_id, target)
         {
@@ -311,7 +310,7 @@ pub(crate) fn give_back(
                 return true;
             }
             if let Some(display) = previous {
-                claims::claim(window, display);
+                claims::claim_confirmed(window, display);
             }
             tracing::info!(
                 "window {window} didn't leave its Agent Display for workspace {workspace} (moved: {moved}); moving it directly"
@@ -387,6 +386,41 @@ fn user_desktops() -> Vec<u64> {
         .filter_map(cg::display_uuid)
         .collect();
     agent_screen_model::spaces::user_desktops(&all, &active)
+}
+
+/// Before attempting a move, an app can have closed a window but retained
+/// its old frame. A failed move itself can temporarily hide a live window.
+pub(crate) fn ordered_out(target: WindowTarget) -> bool {
+    agent_screen_model::stranding::ordered_out_before_return(
+        || cg::space_count(target.window_id),
+        || ax::omits_window(target) && !crate::mac::app::is_hidden(target.pid),
+        || cg::retained_off_screen(target),
+    )
+}
+
+/// Reconcile a window its app may have shown during claim publication.
+/// Only the same owner can resume a move, and never from another screen.
+pub(crate) fn release_ordered_out(display: u32, target: WindowTarget) -> Option<bool> {
+    use agent_screen_model::claims::AfterRelease;
+    claims::release_if_closed(
+        display,
+        target.window_id,
+        || ordered_out(target),
+        || {
+            if ordered_out(target)
+                || window_gone(target)
+                || windows::already_left(display, target, windows::LeftWhen::OffDisplay)
+            {
+                AfterRelease::GoneOrElsewhere
+            } else if cg::window_owners().and_then(|m| m.get(&target.window_id).copied())
+                == Some(target.pid)
+            {
+                AfterRelease::SameWindow
+            } else {
+                AfterRelease::UnknownOwner
+            }
+        },
+    )
 }
 
 /// Whether the window closed: a window on a hidden Space can have no listed

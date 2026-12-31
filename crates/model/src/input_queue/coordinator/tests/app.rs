@@ -112,9 +112,9 @@ fn in_ask_a_request_asks_and_no_mode_opens_a_grant() {
     assert_eq!(req_status(&input, &owner, id)["waitingOn"], "approval");
     // A look left from Auto or YOLO doesn't outlive the switch to
     // Ask: the request asks for approval.
-    input.waiting_on = Some(crate::autonomy::ModeWait::Hands(
+    input.set_mode_wait(Some(crate::autonomy::ModeWait::Hands(
         crate::autonomy::Busy::Active,
-    ));
+    )));
     assert_eq!(req_status(&input, &owner, id)["waitingOn"], "approval");
     approve(&mut input);
     assert_eq!(input.queue.mode_grant(), None);
@@ -365,11 +365,11 @@ fn converting_a_mode_grant_stops_a_right_click_behind_the_running_loan() {
 fn switching_to_ask_before_a_grant_stops_only_the_waiting_right_click() {
     set_mode(Mode::Auto);
     let (mut input, a, b) = two();
-    input.waiting_on = Some(crate::autonomy::ModeWait::Hands(
-        crate::autonomy::Busy::Active,
-    ));
     let open = submit(&mut input, &a, "open", "Menu", Some(right_click()));
     let ordinary = submit(&mut input, &b, "drag", "Drag", Some(drag(1.0)));
+    input.set_mode_wait(Some(crate::autonomy::ModeWait::Hands(
+        crate::autonomy::Busy::Active,
+    )));
     assert_eq!(req_status(&input, &a, open)["waitingOn"], "userActive");
     assert!(input.queue.grant().is_none());
 

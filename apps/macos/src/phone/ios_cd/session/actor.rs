@@ -450,11 +450,7 @@ impl CdSessionActor {
             .unwrap_or_default();
 
         if !missing.is_empty() {
-            let fail = CdFailure::NoServices {
-                ios_build: "iOS 27+".into(),
-                ddi_build,
-                missing,
-            };
+            let fail = no_services(ddi_build, missing);
             let msg = fail.summary_en();
             self.telemetry.set_state(SessionState::Failed(fail));
             return Err(msg);
@@ -684,5 +680,24 @@ impl CdSessionActor {
                 msg
             }
         }
+    }
+}
+
+fn no_services(ddi_build: String, missing: Vec<String>) -> CdFailure {
+    CdFailure::NoServices {
+        ios_build: "27+".into(),
+        ddi_build,
+        missing,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::no_services;
+
+    #[test]
+    fn missing_services_name_ios_once() {
+        let said = no_services("27A1".into(), vec!["dt.display".into()]).summary_en();
+        assert_eq!(said.matches("iOS").count(), 1, "{said}");
     }
 }

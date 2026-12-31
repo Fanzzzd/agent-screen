@@ -6,10 +6,13 @@
 //! Each display has one worker thread. The focus handshake needs short
 //! sleeps, and window list lookups stay off the main thread.
 
+mod activation;
 mod agent_keys;
 mod agent_pointer;
 mod click_target;
 mod drag;
+mod drag_keys;
+mod drag_session;
 mod focus;
 mod forwarder;
 mod hand_back;
@@ -27,6 +30,7 @@ pub(crate) use click_target::{
     host_at, real_click_at, real_click_hit_pid, real_drag_window_at, remote_panel_pid_at, window_at,
 };
 pub(crate) use drag::DragSight;
+pub(crate) use drag_session::{Carried, Dragged};
 pub(crate) use forwarder::{Forwarder, RunStop};
 pub(crate) use probe::lookup_ms;
 pub(crate) use routing::{
@@ -50,6 +54,8 @@ unsafe extern "C" {
     fn SSEventSetWindowLocation(event: &CGEvent, point: CGPoint) -> bool;
     fn SSEventSetIntegerField(event: &CGEvent, field: u32, value: i64) -> bool;
     fn SSFocusWithoutRaiseForHost(pid: i32, host_pid: i32, window: u32) -> bool;
+    fn SSKeyForHost(pid: i32, host_pid: i32, window: u32) -> bool;
+    fn SSUnfocusForHost(pid: i32, host_pid: i32, window: u32) -> bool;
     fn SSIsFrontForHost(pid: i32, host_pid: i32, window: u32) -> i32;
     fn SSFrontPid() -> i32;
     fn SSMakeSelfFront(window: u32) -> bool;
@@ -127,14 +133,11 @@ pub(crate) fn flags(m: Modifiers) -> CGEventFlags {
     flags
 }
 
-/// How much of an agent's drag or text went out.
+/// How much of an agent's text went out.
 #[derive(Clone, Debug, PartialEq)]
 pub(crate) enum Sent {
     All,
-    /// The user took the display over partway through a drag, which let
-    /// go here.
-    Stopped((f64, f64)),
-    /// The same, partway through text: how many characters went in.
+    /// The user took the display over partway: how many characters went in.
     Typed(usize),
     /// All the text went out, but the field shows this, without some of it.
     Dropped(String),
@@ -178,11 +181,11 @@ pub(crate) struct Clicked {
     /// window of the app of this window, the one hosting the point, had
     /// focus as it was about to go out.
     pub front_took: Option<WindowTarget>,
-    /// A press of a click bound to an element's window was held back: the
-    /// window there was no longer the element's, or `Admit` said no.
+    /// A press was held back: the window there was no longer the element's
+    /// the click is bound to, `Admit` said no, or the pop-up moved.
     pub moved: bool,
     /// A press of a click aimed at a pop-up was held back: the pop-up was
-    /// no longer at the point (`open_menu::press_reaches`).
+    /// no longer where it was (`open_menu::press_reaches`).
     pub closed: bool,
 }
 

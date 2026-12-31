@@ -1,4 +1,4 @@
-use super::{Shell, offset, open_with, rect};
+use super::{Shell, open_with, rect};
 use crate::i18n::t;
 use crate::mac::native;
 use crate::ui::cards;
@@ -78,31 +78,12 @@ impl Shell {
         if !self.previews.crash {
             crate::crash::mark_shown();
         }
-        self.drop_status_card(window, screen, f64::from(cards::crash::height()));
-    }
-
-    pub(super) fn drop_status_card(
-        &self,
-        window: objc2::rc::Retained<objc2_app_kit::NSWindow>,
-        screen: objc2_foundation::NSRect,
-        h: f64,
-    ) {
-        let w = f64::from(cards::help::WIDTH);
-        let anchor = self.anchor();
-        let (mid, top) = (
-            anchor.origin.x + anchor.size.width / 2.0,
-            anchor.origin.y - 6.0,
+        self.drop_card(
+            window,
+            screen,
+            f64::from(cards::help::WIDTH),
+            f64::from(cards::crash::height()),
         );
-        let x = (mid - w / 2.0)
-            .min(screen.origin.x + screen.size.width - w - 8.0)
-            .max(screen.origin.x + 8.0);
-        let frame = rect(x.round(), (top - h).round(), w, h);
-        native::later(move || {
-            native::set_alpha(&window, 0.0);
-            native::set_frame(&window, offset(frame, 10.0));
-            native::order_front(&window);
-            native::animate(&window, frame, 1.0, 0.24);
-        });
     }
 
     /// Report… on the crash card: the crash goes, and its report, redacted
@@ -308,7 +289,9 @@ impl Shell {
             }
             // Another report in the same card: its content changed, not its place.
             Some(_) => {}
-            None => self.drop_status_card(window, screen, h),
+            None => {
+                self.drop_card(window, screen, w, h);
+            }
         }
     }
 

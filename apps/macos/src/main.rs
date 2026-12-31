@@ -73,7 +73,6 @@ fn register_layer_hooks() {
         catch_again: control::agent::catch_again,
         display_ended_turn: control::turn::display_ended,
         kick_turn: control::turn::kick,
-        reconcile_ended_handovers: control::turn::reconcile_ended_handovers,
         forget_reopened: control::agent::forget_reopened,
         reopened_token: control::agent::reopened_token,
         reopened_can_return: control::agent::reopened_can_return,
@@ -101,10 +100,10 @@ fn register_layer_hooks() {
                 tracing::debug!("put_back_stranded skipped: {error}");
             }
         },
-        hand_over_with_seq: |target, frame, display, gave, req_seq, cx| {
+        hand_over_with_seq: |target, display, req_seq, cx| {
             if let Some(shell) = ui::shell::current()
                 && let Err(error) = shell.update(cx, |_, cx| {
-                    ui::shell::Shell::hand_over_with_seq(target, frame, display, gave, req_seq, cx);
+                    ui::shell::Shell::hand_over_with_seq(target, None, display, false, req_seq, cx);
                 })
             {
                 tracing::debug!("hand_over_with_seq skipped: {error}");
@@ -211,7 +210,9 @@ fn app_menu(cx: &mut App) {
         ));
     });
     cx.on_action(|_: &HideApp, cx| cx.hide());
-    cx.on_action(|_: &QuitApp, _| mac::native::quit());
+    cx.on_action(|_: &QuitApp, _| {
+        mac::native::send(mac::native::Native::Menu(mac::native::MenuAction::Quit));
+    });
     cx.set_menus(vec![Menu {
         name: "Agent Screen".into(),
         items: vec![
@@ -349,8 +350,14 @@ fn start_app(cx: &mut App, reopen_setup: bool) {
         if let Err(error) = ui::shell::start(&core, reopen_setup, cx).await {
             tracing::error!("Agent Screen: UI failed: {error}");
         }
+        // Before the update check and the agents: neither finds it half done.
+        let kept = core::kept::take(cx).await;
+        let port = kept.as_ref().and_then(|k| k.note.preview_port);
+        cx.update(|cx| start_web_preview(port, cx));
+        if let Some(kept) = kept {
+            core::kept::restore(&core, kept, cx).await;
+        }
         cx.update(|cx| {
-            start_web_preview(cx);
             mac::update::start();
             app_menu(cx);
             start_control_socket(core, cx);
@@ -359,8 +366,8 @@ fn start_app(cx: &mut App, reopen_setup: bool) {
     .detach();
 }
 
-fn start_web_preview(cx: &mut App) {
-    match web::start() {
+fn start_web_preview(port: Option<u16>, cx: &mut App) {
+    match web::start(port) {
         Ok(mut web_events) => {
             cx.spawn(async move |cx: &mut AsyncApp| {
                 while let Some(event) = web_events.next().await {
@@ -401,6 +408,9 @@ fn start_web_preview(cx: &mut App) {
 fn start_control_socket(core: gpui::Entity<core::Core>, cx: &mut App) {
     match server::start() {
         Ok(mut events) => {
+            // Displays kept through a restart are this run's before any
+            // session asks for what the last run left.
+            server::resume_ledger(&core.read(cx).displays);
             cx.spawn(async move |cx: &mut AsyncApp| {
                 while let Some(event) = events.next().await {
                     match event {

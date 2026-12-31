@@ -1,18 +1,19 @@
 //! The display Viewer's header and its buttons.
 
 use super::display::recording_badge;
+use super::sidebar::Sidebar;
 use super::{LET_CONTINUE, MENU_BUTTONS};
 use crate::i18n::t;
 use crate::model::DisplayId;
-use crate::ui::shell::{Shell, tell};
+use crate::ui::shell::{Dismissal, Shell, tell};
 use crate::ui::status::{Kind, Wait};
 use crate::ui::theme::Theme;
 use agent_screen_ui::transfer::Direction;
 use agent_screen_ui::viewer::{self, Action, Mode};
 pub(super) use agent_screen_ui::viewer::{button, icon_button};
 use gpui::{
-    Bounds, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels,
-    StatefulInteractiveElement, Styled, WeakEntity, canvas, prelude::FluentBuilder,
+    App, Bounds, InteractiveElement, IntoElement, MouseButton, ParentElement, Pixels, SharedString,
+    StatefulInteractiveElement, Styled, WeakEntity, canvas, div, prelude::FluentBuilder, px,
 };
 use std::cell::Cell;
 
@@ -25,7 +26,13 @@ pub(super) struct HeaderParts<'a> {
     pub(super) kind: Kind,
     pub(super) waiting: Wait,
     pub(super) agent: &'a str,
+    pub(super) sidebar: &'a Sidebar,
+    pub(super) card_width: f64,
 }
+
+/// A card narrower than this has no room for the buttons of a wait at their
+/// full length beside the header's others.
+const ROOMY: f64 = 840.;
 
 /// The buttons that answer what the agent waits for: the user leaving an
 /// app, a window they use, or their hands.
@@ -33,9 +40,12 @@ fn wait_buttons(
     header: gpui::Stateful<gpui::Div>,
     id: DisplayId,
     waiting: Wait,
+    tight: bool,
     theme: &Theme,
     shell: &WeakEntity<Shell>,
 ) -> gpui::Stateful<gpui::Div> {
+    let full = t("Let the agent continue", "让 Agent 继续");
+    let let_continue = if tight { t("Continue", "继续") } else { full };
     header
         // The agent waits for the user to leave an app: they may let it
     // continue now instead (`control::front_hold`).
@@ -92,24 +102,26 @@ fn wait_buttons(
         let allow = shell.clone();
         d.child(button(
             "hands-continue",
-            t("Let the agent continue", "让 Agent 继续").to_string(),
+            let_continue.to_string(),
             Some("icons/play.svg"),
             Some(theme.accent),
             theme,
             move |cx| tell(&allow, cx, move |shell, cx| shell.allow_hands(id, cx)),
-        ))
+        )
+        .aria_label(full))
     })
     .when(waiting == Wait::Front, |d| {
         let shell = shell.clone();
         d.child(
             button(
                 "let-continue",
-                t("Let the agent continue", "让 Agent 继续").to_string(),
+                let_continue.to_string(),
                 Some("icons/play.svg"),
                 Some(theme.accent),
                 theme,
                 |_| {},
             )
+            .aria_label(full)
             .on_click(move |_, window, cx| {
                 crate::ui::shell::let_continue(&shell, id, window, cx);
             })
@@ -140,7 +152,10 @@ pub(super) fn header(
         kind,
         waiting,
         agent,
+        sidebar,
+        card_width,
     } = parts;
+    let tight = waiting != Wait::None && card_width < ROOMY;
     let mode = match kind {
         Kind::Manual => Mode::Manual,
         Kind::Agent => Mode::Agent,
@@ -186,20 +201,119 @@ pub(super) fn header(
                 header.on_mouse_down(MouseButton::Left, |_, window, _| window.start_window_move()),
                 id,
                 waiting,
+                tight,
                 theme,
                 shell,
             )
         },
-        Some(menus.into_any_element()),
+        Some(
+            div()
+                .flex_none()
+                .flex()
+                .gap(px(8.))
+                .child(menus)
+                .when(!sidebar.shows(), |d| {
+                    d.child(close_button(id, label, tight, theme, shell))
+                })
+                .when(sidebar.switches(), |d| {
+                    d.child(sidebar_button(sidebar.shows(), theme, shell))
+                })
+                .into_any_element(),
+        ),
         move |action, _, cx| {
             tell(&target, cx, move |shell, cx| match action {
-                Action::Close | Action::Review => shell.dismiss(id, cx),
+                Action::Close | Action::Review => shell.dismiss(Dismissal::Display(id), cx),
                 Action::Collapse => shell.close_viewer(crate::ui::shell::By::User, cx),
                 Action::TakeOver | Action::Resume => shell.primary(id, cx),
                 Action::Pause => {}
             });
         },
     )
+}
+
+/// Close for the display in the picture, while no tile offers it. Without
+/// room for its title it shows the icon alone.
+fn close_button(
+    id: DisplayId,
+    label: &str,
+    tight: bool,
+    theme: &Theme,
+    shell: &WeakEntity<Shell>,
+) -> impl IntoElement + use<> {
+    let shell = shell.clone();
+    let name = crate::ui::peek::close_label(label);
+    let hint = name.clone();
+    let close = move |cx: &mut App| {
+        tell(&shell, cx, move |shell, cx| {
+            shell.dismiss(Dismissal::Display(id), cx);
+        });
+    };
+    let icon = "icons/close.svg";
+    let button = if tight {
+        let hint = t("Close Display…", "关闭显示器…");
+        viewer::circle("close-display", icon, hint, theme).on_click(move |_, _, cx| close(cx))
+    } else {
+        let title = t("Close", "关闭").to_string();
+        button("close-display", title, Some(icon), None, theme, close)
+            .tooltip(move |_, cx| crate::ui::kit::hint(hint.clone(), cx))
+            .tooltip_show_delay(crate::ui::kit::HINT_DELAY)
+    };
+    button
+        .relative()
+        .aria_label(SharedString::from(name))
+        .child(HeaderButton::Close.measure())
+}
+
+fn sidebar_button(
+    shown: bool,
+    theme: &Theme,
+    shell: &WeakEntity<Shell>,
+) -> impl IntoElement + use<> {
+    let shell = shell.clone();
+    let (icon, hint) = if shown {
+        ("icons/sidebar-shown.svg", t("Hide Sidebar", "收起侧栏"))
+    } else {
+        ("icons/sidebar.svg", t("Show Sidebar", "展开侧栏"))
+    };
+    viewer::circle("toggle-sidebar", icon, hint, theme)
+        .relative()
+        .on_click(move |_, _, cx| tell(&shell, cx, Shell::toggle_sidebar))
+        .child(HeaderButton::Sidebar.measure())
+}
+
+thread_local! {
+    static HEADER_BUTTONS: Cell<[Option<Bounds<Pixels>>; 2]> = const { Cell::new([None; 2]) };
+}
+
+/// The header's buttons for the display in the picture and the sidebar.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum HeaderButton {
+    Close,
+    Sidebar,
+}
+
+impl HeaderButton {
+    fn measure(self) -> impl IntoElement {
+        canvas(
+            move |bounds, _, _| {
+                HEADER_BUTTONS.with(|b| {
+                    let mut all = b.get();
+                    all[self as usize] = Some(bounds);
+                    b.set(all);
+                });
+            },
+            |_, (), _, _| {},
+        )
+        .absolute()
+        .top_0()
+        .left_0()
+        .size_full()
+    }
+
+    /// Where it was at the last paint that drew it.
+    pub(crate) fn bounds(self) -> Option<Bounds<Pixels>> {
+        HEADER_BUTTONS.with(Cell::get)[self as usize]
+    }
 }
 
 /// Where the header's "Let the agent continue" button was at the last

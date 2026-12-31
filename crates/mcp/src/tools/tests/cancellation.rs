@@ -18,14 +18,15 @@ fn session() -> Session {
     }
 }
 
-struct GatedApp {
-    control: Control,
-    requests: Arc<Mutex<Vec<(String, Value)>>>,
-    arrived_rx: mpsc::UnboundedReceiver<String>,
-    release: Arc<Notify>,
+pub(super) struct GatedApp {
+    pub(super) link: AppLink,
+    pub(super) control: Control,
+    pub(super) requests: Arc<Mutex<Vec<(String, Value)>>>,
+    pub(super) arrived_rx: mpsc::UnboundedReceiver<String>,
+    pub(super) release: Arc<Notify>,
 }
 
-fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedApp {
+pub(super) fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedApp {
     let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let (arrived_tx, arrived_rx) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
@@ -53,6 +54,7 @@ fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedApp {
             });
             let mut lines = BufReader::new(app_reads).lines();
             let mut held_once = false;
+            let mut shot_ids = 44..;
             while let Ok(Some(line)) = lines.next_line().await {
                 let req: Value = serde_json::from_str(&line).unwrap();
                 let method = req["method"].as_str().unwrap().to_string();
@@ -73,6 +75,10 @@ fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedApp {
                     let result = match method.as_str() {
                         "windowState" => json!({"tree":"[1] button Save"}),
                         "elementAction" => json!({"route":"real_input"}),
+                        "click" => json!({"outdatesShots":true}),
+                        "screenshot" => {
+                            json!({"data":"AAAA","mimeType":"image/png","shotId":shot_ids.next()})
+                        }
                         _ => json!({}),
                     };
                     let reply = json!({ "id": req["id"], "result": result });
@@ -86,7 +92,8 @@ fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedApp {
         )
     }));
     GatedApp {
-        control: Control::new(link, Arc::default()),
+        control: Control::new(link.clone(), Arc::default()),
+        link,
         requests,
         arrived_rx,
         release,
@@ -186,7 +193,7 @@ async fn cancelling_wait_for_control_sends_cancel_with_matching_wait_id() {
 }
 
 #[tokio::test]
-async fn cancelling_computer_wait_returns_promptly_without_control_calls() {
+async fn cancelling_computer_wait_returns_promptly_and_sends_no_input() {
     let app = gated_app("never", json!({}));
     let cancel = CancellationToken::new();
     let sess = session();
@@ -204,7 +211,11 @@ async fn cancelling_computer_wait_returns_promptly_without_control_calls() {
         .expect("cancelled wait must error");
     assert!(err.message.contains("cancelled"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(app.requests.lock().is_empty());
+    let sent = app.requests.lock().clone();
+    assert!(
+        sent.iter().all(|(method, _)| method == "cursorPosition"),
+        "{sent:?}"
+    );
 }
 
 async fn cancel_at(tool: &str, request: Value, expected: &[&'static str], reply: Value) {

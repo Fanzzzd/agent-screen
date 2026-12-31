@@ -583,6 +583,8 @@ mod tests {
             let end = drag_waypoints(100, 100, to.0, to.1, 8).pop();
             assert_eq!(end, Some(to));
         }
+        let back = drag_waypoints(90, 100, 13, 21, 8);
+        assert_eq!(back.last(), Some(&(13, 21)), "up and left too");
 
         // Emoji requires a UTF-16 surrogate pair.
         assert_eq!(encode_unicode_units("A😀").len(), 3);

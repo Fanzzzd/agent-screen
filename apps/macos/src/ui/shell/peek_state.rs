@@ -225,8 +225,7 @@ impl PeekState {
     }
 
     pub(super) fn track(&mut self, pointer: Pointer) {
-        self.intent
-            .pointer(pointer, self.now(), intent::Timing::default());
+        self.intent.pointer(pointer, self.now());
     }
 
     pub(super) fn activate(&mut self, event: &Native, pointer: Pointer) -> Effect {

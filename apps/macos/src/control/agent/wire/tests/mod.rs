@@ -181,10 +181,7 @@ fn click_and_move_requests_decode_real_input_and_modifiers() {
         Some("open context menu")
     );
     assert_eq!(expect_seconds_arg(&Args(&click)).unwrap(), Some(10));
-    assert!(
-        crate::control::front_queue::operation(ControlMethod::Click, &Args(&click))
-            .starts_with("click ")
-    );
+    assert!(front_queue_operation(ControlMethod::Click, &Args(&click)).starts_with("click "));
 
     let moved = wire(&MoveRequest {
         display_id: 7,
@@ -275,6 +272,7 @@ fn drag_button_and_scroll_requests_decode_real_input_and_modifiers() {
 fn keyboard_requests_decode_ime_and_hold_through_production_parsers() {
     let typed = wire(&TypeRequest {
         display_id: 7,
+        window_id: Some(12),
         text: "nihao".into(),
         via_input_method: true,
         input_source: Some("com.apple.keylayout.ABC".into()),
@@ -297,6 +295,7 @@ fn keyboard_requests_decode_ime_and_hold_through_production_parsers() {
 
     let key = wire(&KeyRequest {
         display_id: 7,
+        window_id: Some(12),
         keys: "cmd+l".into(),
         via_input_method: true,
         input_source: Some("com.apple.keylayout.ABC".into()),

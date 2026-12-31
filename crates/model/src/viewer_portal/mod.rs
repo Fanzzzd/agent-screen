@@ -13,11 +13,13 @@ use crate::pointer_turn::visible;
 use alloc::vec::Vec;
 use core::time::Duration;
 
-mod history;
+mod delivery;
 mod motion;
+mod trail;
 mod window;
 
-pub use history::{DeviceDirection, PointerDelivery};
+pub use delivery::PointerDelivery;
+pub use trail::DeviceDirection;
 pub use window::{WindowHit, WindowPress};
 
 pub type Point = (f64, f64);
@@ -47,6 +49,10 @@ pub struct PortalGeometry {
     pub picture: Rect,
     /// Active portal region: `picture` with the scaled menu bar strip trimmed off the top.
     pub entry: Rect,
+    /// Bounds of the display(s) currently showing `window` when macOS assigns
+    /// separate Spaces per display, clipping any part of `entry` that overhangs
+    /// onto another display whose Space does not hold `window`.
+    pub visible_clip: Option<Rect>,
     pub display_bounds: Rect,
     pub eligible: bool,
 }
@@ -87,8 +93,27 @@ impl PortalGeometry {
             display,
             picture,
             entry: Self::entry_rect(picture, display_bounds, menubar_display_height),
+            visible_clip: None,
             display_bounds,
             eligible,
+        }
+    }
+
+    /// Restrict the active portal region to `clip` (e.g. the display showing
+    /// `window`'s Space) without distorting `picture` projection.
+    #[must_use]
+    pub fn with_visible_clip(self, clip: Option<Rect>) -> Self {
+        Self {
+            visible_clip: clip,
+            ..self
+        }
+    }
+
+    /// Portion of `entry` that is actually visible on screen.
+    pub fn active_entry(&self) -> Rect {
+        match self.visible_clip {
+            Some(clip) => intersect_rect(self.entry, clip),
+            None => self.entry,
         }
     }
 
@@ -109,10 +134,10 @@ impl PortalGeometry {
         }
     }
 
-    /// True when `picture`, `entry`, and `display_bounds` are finite and at least 1 pt in each axis.
+    /// True when `picture`, `active_entry()`, and `display_bounds` are finite and at least 1 pt in each axis.
     pub fn is_valid(&self) -> bool {
         is_valid_rect(self.picture)
-            && is_valid_rect(self.entry)
+            && is_valid_rect(self.active_entry())
             && is_valid_rect(self.display_bounds)
     }
 
@@ -168,47 +193,37 @@ pub struct PortalInput {
     pub any_button_down: bool,
 }
 
-/// Whether the location can reflect motion merged after the event was stamped.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum DragTiming {
-    Single,
-    MayCoalesce,
-}
-
 /// Absolute devices own the location. Accelerated relative samples exclude
 /// cursor warps. Quartz deltas alone do not identify the device.
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum PortalMotion {
     Absolute,
     Relative(Point),
-    Quartz(Point),
-    /// A drag with a separate unaccelerated direction signal.
-    QuartzDrag {
+    Quartz {
         delta: Point,
-        direction: DeviceDirection,
-        timing: DragTiming,
+        /// Where the device's own counts point, when it reports any.
+        direction: Option<DeviceDirection>,
     },
 }
 
 impl PortalMotion {
+    /// No motion of its own, as for a click.
+    pub const STILL: Self = Self::Quartz {
+        delta: (0., 0.),
+        direction: None,
+    };
+
     /// Only the direction of unaccelerated device counts is meaningful in screen space.
-    pub fn quartz_drag(delta: Point, counts: Point, timing: DragTiming) -> Self {
-        DeviceDirection::from_counts(counts).map_or(Self::Quartz(delta), |direction| {
-            Self::QuartzDrag {
-                delta,
-                direction,
-                timing,
-            }
-        })
+    pub fn quartz(delta: Point, counts: Point) -> Self {
+        Self::Quartz {
+            delta,
+            direction: DeviceDirection::from_counts(counts),
+        }
     }
 
     fn delta(self) -> Point {
         match self {
-            Self::Relative(d) | Self::Quartz(d) | Self::QuartzDrag { delta: d, .. }
-                if is_finite_point(d) =>
-            {
-                d
-            }
+            Self::Relative(delta) | Self::Quartz { delta, .. } if is_finite_point(delta) => delta,
             _ => (0., 0.),
         }
     }
@@ -257,7 +272,7 @@ enum Primary {
 struct ActivePortal {
     geometry: PortalGeometry,
     virtual_pos: Point,
-    history: history::MotionHistory,
+    trail: trail::PointerTrail,
     motion_mode: MotionMode,
     last_target: Point,
     projection_dirty: bool,
@@ -266,6 +281,9 @@ struct ActivePortal {
     window_drag: Option<window::WindowDrag>,
     occluders: Vec<Rect>,
     origin_screen: Option<Rect>,
+    /// No part of the picture shows any more; the visit lasts until the
+    /// buttons are up, projecting as it last did.
+    hidden: bool,
 }
 
 impl ActivePortal {
@@ -278,7 +296,7 @@ impl ActivePortal {
             Primary::Pressed(start) => start,
             _ => self.virtual_pos,
         };
-        clamp_to_entry(at, self.geometry.entry)
+        clamp_to_entry(at, self.geometry.active_entry())
     }
 
     fn is_occluded(&self, at: Point) -> bool {
@@ -335,7 +353,7 @@ impl ViewerPortal {
     /// `WindowServer` can omit HID metadata from a whole drag after entry.
     pub fn note_entry_warp(&mut self, completed: Stamp, motion: PortalMotion) {
         if let Some(active) = &mut self.active {
-            active.history.entry_completed(completed);
+            active.trail.entry_completed(completed);
             if motion == PortalMotion::Absolute {
                 active.motion_mode = MotionMode::Absolute;
             }
@@ -366,7 +384,7 @@ impl ViewerPortal {
             || self.geometry != Some(geometry)
             || !geometry.can_enter()
             || !is_finite_point(at)
-            || !geometry.entry.contains(at)
+            || !geometry.active_entry().contains(at)
         {
             return None;
         }
@@ -388,7 +406,7 @@ impl ViewerPortal {
         self.active = Some(ActivePortal {
             geometry,
             virtual_pos: at,
-            history: history::MotionHistory::new(target, timestamp),
+            trail: trail::PointerTrail::new(target, timestamp),
             motion_mode: MotionMode::Unknown,
             last_target: target,
             projection_dirty: false,
@@ -397,6 +415,7 @@ impl ViewerPortal {
             window_drag: None,
             occluders,
             origin_screen,
+            hidden: false,
         });
         Some(target)
     }
@@ -431,17 +450,25 @@ impl ViewerPortal {
 
     /// Update live Viewer geometry. Force-exits to `visible(surrogate, users)`
     /// if the Portal becomes ineligible, changes display or window, or has no
-    /// held buttons while `virtual_pos` falls outside `next.entry`.
+    /// held buttons while `virtual_pos` falls outside `next.active_entry()`.
+    /// A visit with a button held outlasts a clip that hides the whole picture,
+    /// so the Agent Display still gets the release.
     pub fn set_geometry(&mut self, next: Option<PortalGeometry>, users: &[Rect]) -> Option<Point> {
         self.geometry = next;
         let active = self.active.as_mut()?;
         let Some(g) = next.filter(|g| {
-            g.can_enter()
+            g.with_visible_clip(None).can_enter()
                 && g.display == active.geometry.display
                 && g.window == active.geometry.window
-                && (active.held() || g.entry.contains(active.virtual_pos))
+                && (active.held() || g.active_entry().contains(active.virtual_pos))
         }) else {
             return self.force_exit(users);
+        };
+        active.hidden = !g.is_valid();
+        let g = if active.hidden {
+            active.geometry.with_display_bounds(g.display_bounds)
+        } else {
+            g
         };
         if active.geometry != g {
             active.projection_dirty = true;
@@ -454,7 +481,7 @@ impl ViewerPortal {
             && active.held()
             && !matches!(active.primary, Primary::Pressed(_))
         {
-            active.virtual_pos = clamp_to_entry(active.virtual_pos, g.entry);
+            active.virtual_pos = clamp_to_entry(active.virtual_pos, g.active_entry());
         }
         active.user_screen(users);
         None
@@ -494,7 +521,7 @@ impl ViewerPortal {
         let Some(geometry) = self.geometry else {
             return PortalStep::PassThrough;
         };
-        if !geometry.can_enter() || !geometry.entry.contains(input.raw) {
+        if !geometry.can_enter() || !geometry.active_entry().contains(input.raw) {
             return PortalStep::PassThrough;
         }
         match input.kind {
@@ -518,7 +545,7 @@ impl ActivePortal {
             return PortalStep::Exit { to, rewrite: true };
         }
         let relative = matches!(input.motion, PortalMotion::Relative(_));
-        let in_grace = self.history.in_entry_grace(input.timestamp);
+        let in_grace = self.trail.in_entry_grace(input.timestamp);
         if input.kind == PortalEventKind::Move && !input.any_button_down {
             self.primary = Primary::Idle;
             self.other_buttons = 0;
@@ -542,7 +569,7 @@ impl ActivePortal {
             || on_display
             || self.crossed_seam(input.raw, input.motion.delta())
             || (captured && self.motion_mode == MotionMode::Relative);
-        let queued = in_grace && (geometry.entry.contains(input.raw) || self.held());
+        let queued = in_grace && (geometry.active_entry().contains(input.raw) || self.held());
         if !on_agent && !captured && !queued {
             let on_user = users.iter().any(|r| r.contains(input.raw));
             let to = if on_user {
@@ -615,7 +642,7 @@ impl ActivePortal {
                     at = self.constrain_drag(input.kind, at, absolute);
                 }
                 if !absolute && self.held() {
-                    at = clamp_to_entry(at, self.geometry.entry);
+                    at = clamp_to_entry(at, self.geometry.active_entry());
                 }
                 self.last_target =
                     viewer_to_agent(at, self.geometry.picture, self.geometry.display_bounds);
@@ -627,7 +654,7 @@ impl ActivePortal {
                 && self.motion_mode == MotionMode::Absolute
                 && self.primary == Primary::Dragging
                 && self.other_buttons == 0
-                && (!self.geometry.entry.contains(drag.unconstrained)
+                && (!self.geometry.active_entry().contains(drag.unconstrained)
                     || self.is_occluded(drag.unconstrained))
             {
                 at = drag.unconstrained;
@@ -652,12 +679,13 @@ impl ActivePortal {
     }
 
     fn boundary(&self, at: &mut Point, users: &[Rect]) -> Option<Point> {
-        if self.is_occluded(*at) {
+        if self.hidden || self.is_occluded(*at) {
             return Some(visible_or_fallback(*at, users, self.origin_screen));
         }
-        if !self.geometry.entry.contains(*at) {
+        let active_entry = self.geometry.active_entry();
+        if !active_entry.contains(*at) {
             let visible = visible_or_fallback(*at, users, self.origin_screen);
-            if !self.geometry.entry.contains(visible) || self.is_occluded(visible) {
+            if !active_entry.contains(visible) || self.is_occluded(visible) {
                 return Some(visible);
             }
             *at = visible;
@@ -666,23 +694,29 @@ impl ActivePortal {
     }
 }
 
-fn is_valid_rect(r: Rect) -> bool {
-    positive_rect(r) && r.width >= 1. && r.height >= 1.
+fn intersect_rect(a: Rect, b: Rect) -> Rect {
+    if !a.has_finite_area() || !b.has_finite_area() {
+        return Rect::default();
+    }
+    let x = a.x.max(b.x);
+    let y = a.y.max(b.y);
+    let max_x = a.max_x().min(b.max_x());
+    let max_y = a.max_y().min(b.max_y());
+    if max_x > x && max_y > y {
+        Rect::new(x, y, max_x - x, max_y - y)
+    } else {
+        Rect::default()
+    }
 }
 
-fn positive_rect(r: Rect) -> bool {
-    r.x.is_finite()
-        && r.y.is_finite()
-        && r.width.is_finite()
-        && r.height.is_finite()
-        && r.width > 0.0
-        && r.height > 0.0
+fn is_valid_rect(r: Rect) -> bool {
+    r.has_finite_area() && r.width >= 1. && r.height >= 1.
 }
 
 fn filter_occluders(occluders: Vec<Rect>) -> Vec<Rect> {
     occluders
         .into_iter()
-        .filter(|r| positive_rect(*r))
+        .filter(Rect::has_finite_area)
         .collect()
 }
 

@@ -12,6 +12,7 @@ use super::{Acted, finished, going_out, note_sent, stopped_input};
 use crate::control::server::ControlError;
 use crate::control::server::cast;
 use crate::core::Core;
+use crate::keychord::{CLIPBOARD_IS_THE_USERS, writes_clipboard};
 use crate::mac::cg;
 use gpui::{AsyncApp, Entity};
 use serde_json::json;
@@ -57,6 +58,9 @@ pub(in crate::control::agent) async fn hold_key(
             cx,
         )
         .await);
+    }
+    if writes_clipboard(chord) {
+        return Err(ControlError::invalid(CLIPBOARD_IS_THE_USERS));
     }
     let held = Duration::from_secs_f64(seconds.clamp(0.05, 10.0));
     let forwarder = core.update(cx, |c, _| c.forwarder(id));

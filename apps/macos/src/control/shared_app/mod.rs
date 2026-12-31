@@ -211,16 +211,21 @@ thread_local! {
     static PICKED: RefCell<HashMap<DisplayId, Picked>> = RefCell::new(HashMap::new());
 }
 
-/// A click posted at `point` in `window`: what keys beside the user's
+/// A click or an element picked at `point` in `window`: what keys beside the user's
 /// window would go to later.
-pub(crate) fn note_click(id: DisplayId, window: WindowTarget, point: (f64, f64)) {
+pub(crate) fn note_click(
+    id: DisplayId,
+    window: WindowTarget,
+    point: (f64, f64),
+    element: Option<ax::Element>,
+) {
     PICKED.with(|p| {
         p.borrow_mut().insert(
             id,
             Picked {
                 window,
                 point,
-                element: None,
+                element,
                 selection: None,
             },
         )
@@ -414,7 +419,8 @@ pub(crate) async fn menu_bar_refusal(
 /// `act_on_element`'s `action` on `element` in `target`'s window, when the
 /// user may be working in another window of its app (#110): `show_menu` is
 /// refused, as the menu opens in the user's front app and takes their
-/// keyboard, and so is a press or click on a control that opens a menu.
+/// keyboard, and so is a press or click on a control that opens a menu, or
+/// text for a web field that takes it only with focus.
 /// None where the action may go ahead.
 pub(crate) async fn element_refusal(
     target: WindowTarget,
@@ -422,10 +428,21 @@ pub(crate) async fn element_refusal(
     element: &ax::Sendable,
     cx: &AsyncApp,
 ) -> Option<ControlError> {
-    if !matches!(action, "press" | "click" | "show_menu") {
+    let writes = matches!(action, "set_value" | "insert_text");
+    if !writes && !matches!(action, "press" | "click" | "show_menu") {
         return None;
     }
     let Shared { lead, app, .. } = shared(target, cx).await?;
+    if writes {
+        let e = ax::Sendable(element.get().clone());
+        return off(cx, move || ax::needs_webkit_focus(e.get()))
+            .await
+            .then(|| {
+                ControlError::failed(format!(
+                    "{lead}, so {action} was not sent: this field takes text only once it has focus, and focusing it could take the user's keyboard. Nothing was written. Wait until the user switches to another app."
+                ))
+            });
+    }
     if action == "show_menu" {
         return Some(ControlError::failed(format!(
             "{lead}, so show_menu was not sent: the menu it opens shows in {app}, the user's front app, and an open menu takes the user's keyboard. Nothing was opened. Use press or set_value on the element, or wait until the user switches to another app."
@@ -498,12 +515,12 @@ pub(crate) fn took_focus(target: WindowTarget) -> ControlError {
 }
 
 /// A click of `count` presses that went out in part: a press after the
-/// first was held back, as the user's window of the app took focus or the
-/// element's window left the point. Final, so it is never sent again and
+/// first was held back, as the user's window of the app took focus, the
+/// element's window left the point or the pop-up there moved. Final, so it is never sent again and
 /// never pressed more times than asked.
 pub(crate) fn partial_click(count: i64) -> ControlError {
     ControlError::failed(format!(
-        "only part of the {count}-press click went in: after the first press, the user's window of the app took focus or the element's window left the point, so the rest was held back. It will not be sent again. Take a screenshot to see what the first press did before you act again"
+        "only part of the {count}-press click went in: after the first press, the user's window of the app took focus, or the window at the point moved, changed size or left it, so the rest was held back. It will not be sent again. Take a screenshot to see what the first press did before you act again"
     ))
     .with_sent(true)
 }

@@ -5,6 +5,14 @@ fn no_window(id: i64, sighting: &WindowSighting) -> String {
 }
 
 #[test]
+fn the_users_window_goes_above_one_sent_home_over_it() {
+    assert!(user_window_below(&[2, 1], 2, 1));
+    assert!(!user_window_below(&[1, 2], 2, 1));
+    assert!(!user_window_below(&[2], 2, 1));
+    assert!(!user_window_below(&[1], 2, 1));
+}
+
+#[test]
 fn the_system_window_note_names_the_window_and_request_help() {
     let note = system_window_note(5, "Problem Reporter");
     assert!(note.contains("request_help") && note.contains("Window 5"));
@@ -332,27 +340,6 @@ fn no_off_screen_answer_asks_the_user_to_bring_a_window_up() {
 }
 
 #[test]
-fn skips_hosted_panel_when_document_window_exists() {
-    let candidates = [
-        CandidateWindow {
-            window_id: 47463,
-            kind: WindowKind::HostedPanel,
-        },
-        CandidateWindow {
-            window_id: 34803,
-            kind: WindowKind::Document,
-        },
-    ];
-    assert_eq!(
-        select_candidates(None, &candidates),
-        CandidatePlan::Movable {
-            indices: vec![1],
-            skipped_panels: vec![47463],
-        }
-    );
-}
-
-#[test]
 fn reports_stranded_hosted_panel_when_no_document_window_exists() {
     let candidates = [CandidateWindow {
         window_id: 47463,
@@ -486,4 +473,18 @@ fn held_window_filtering_skips_orphan_hosted_panel_on_review_display() {
             assert!(!win_msg.contains("WeChat"), "{win_msg}");
         }
     }
+}
+
+#[test]
+fn a_placement_waits_long_only_when_something_may_move_the_window_again() {
+    let total = |manager, changed, left| {
+        let watch = watch_placed(manager, changed, left);
+        assert!(watch.looks >= STAYED);
+        watch.every * watch.looks
+    };
+    assert_eq!(total(true, true, false).as_millis(), 1500);
+    assert_eq!(total(true, false, false).as_millis(), 500);
+    assert_eq!(total(false, true, false).as_millis(), 100);
+    assert_eq!(total(false, false, false).as_millis(), 100);
+    assert_eq!(total(false, false, true).as_millis(), 1500);
 }

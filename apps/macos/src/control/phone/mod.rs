@@ -11,6 +11,7 @@
 mod actions;
 mod elements;
 mod first_shot;
+mod lookup;
 mod takeover;
 #[cfg(test)]
 mod tests;
@@ -172,9 +173,7 @@ pub(super) fn phones_json(core: &Entity<Core>, cx: &mut AsyncApp) -> Value {
                 let phone = c.phones.get(id)?;
                 let mut item = phone.to_json();
                 item["displayId"] = json!(handle);
-                if let Some(other) = c.phones.same_phone(id)
-                    && !c.phones.is_dismissed(other)
-                {
+                if let Some(other) = c.phones.same_phone(id) {
                     item["samePhoneAs"] = json!(other);
                 }
                 Some(item)
@@ -214,7 +213,7 @@ async fn await_phone_approval(
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
     let queued = core.update(cx, |c, cx| {
-        if c.phones.is_dismissed(&target.id) {
+        if !c.catalog.allows(&target.id) {
             return None;
         }
         Some(c.enqueue_phone_access(
@@ -239,7 +238,7 @@ async fn await_phone_approval(
         .background_executor()
         .timer(Duration::from_secs_f64(params.timeout_secs));
     let allowed = futures::select! {
-        ans = rx.fuse() => ans.unwrap_or(false),
+        ans = rx.fuse() => ans.ok().flatten().is_some(),
         () = deadline.fuse() => {
             core.update(cx, |c, cx| c.cancel_phone_access(req_id, cx));
             return Err(ControlError::failed(format!(
@@ -258,8 +257,17 @@ async fn await_phone_approval(
 }
 
 struct Attachment {
+    /// The phone as the latest scan found it, which can be at another
+    /// address than when the agent asked.
+    info: PhoneInfo,
     handle: DisplayId,
     attempt: AttachAttempt,
+}
+
+/// Whether an agent can start on `info` now. A USB iPhone gets ready during
+/// the first screenshot.
+fn ready(info: &PhoneInfo, absent: bool) -> bool {
+    info.available || (phone::caps(info).prepares_on_capture && !absent)
 }
 
 async fn attach_phone(
@@ -268,9 +276,12 @@ async fn attach_phone(
     target: &PhoneInfo,
     owner: &Owner,
     params: &UsePhoneParams,
+    approved: bool,
     cx: &mut AsyncApp,
 ) -> Result<Attachment, ControlError> {
     let caller_key = &owner.session_key;
+    let (generation, asked) =
+        core.read_with(cx, |c, _| (c.catalog.generation, c.catalog.asked(target)));
     loop {
         let (already_mine, kept, held_by_other) = core.read_with(cx, |c, _| {
             let current = c.phones.get(&target.id);
@@ -282,9 +293,9 @@ async fn attach_phone(
             (mine, c.phones.kept.contains(&target.id), other)
         });
 
-        let mut user_approved = false;
+        let mut user_approved = approved;
         let had_other = held_by_other.is_some();
-        if !already_mine {
+        if !already_mine && !approved {
             let mode = crate::autonomy::mode();
             let at_rest = off(cx, || crate::mac::activity::hands().at_rest().is_ok()).await;
             let decision = decide_access(
@@ -304,6 +315,9 @@ async fn attach_phone(
             }
             if let AccessDecision::AskUser { kept_note, held_by } = decision {
                 await_phone_approval(core, target, owner, held_by, kept_note, params, cx).await?;
+                if target.platform == PhonePlatform::Android {
+                    lookup::rescan(core, owner, cx).await?;
+                }
                 user_approved = true;
             }
         }
@@ -315,8 +329,23 @@ async fn attach_phone(
             if c.closed.contains(&connection) {
                 return Ok(Err("the connection closed".to_string()));
             }
-            if c.phones.is_dismissed(&target.id) {
+            if !c.catalog.allows(&target.id) {
                 return Ok(Err("phone has been removed".to_string()));
+            }
+            if c.catalog.generation != generation
+                || (approved && c.phones.get(&target.id).is_some_and(PhoneSession::is_live))
+            {
+                return Ok(Err("Phone selection changed. Request access again.".into()));
+            }
+            let answers = !user_approved
+                || c.phones
+                    .get(&target.id)
+                    .is_some_and(|p| ready(&p.info, c.phones.is_absent(&target.id)));
+            if !(answers && c.catalog.recognized(&target.id) && c.catalog.still(&asked)) {
+                return Ok(Err(format!(
+                    "{} is not answering. Request access again.",
+                    target.name
+                )));
             }
             if !user_approved {
                 let current = c.phones.get(&target.id);
@@ -335,7 +364,9 @@ async fn attach_phone(
                     .set_intent(&target.id, params.purpose.clone(), params.expect_secs);
             }
             cx.notify();
+            let info = c.phones.get(&target.id).map(|p| p.info.clone());
             Ok(r.map(|attempt| Attachment {
+                info: info.unwrap_or_else(|| target.clone()),
                 handle: c.phones.handle(&target.id),
                 attempt,
             }))
@@ -409,28 +440,17 @@ pub(super) async fn use_phone(
         });
     }
 
-    // Discovery runs each time, so a phone plugged in or booted a moment
-    // ago is there.
-    let discovered = off(cx, phone::discover_all).await;
-    core.update(cx, |c, cx| {
-        c.sync_phones_with_grace(discovered, 3, cx);
-    });
-    let phones = phones_json(core, cx);
-
-    let target: PhoneInfo = core
-        .read_with(cx, |c, _| {
-            let ordered = c.phones.ordered();
-            agent_screen_model::phone::choose(&ordered, &params.selector, |p| {
-                p.held_by(&caller_key, connection)
-            })
-            .map(|p| p.info.clone())
-        })
-        .map_err(|message| with_phones(ControlError::not_found(message), &phones))?;
-
-    if !target.available
-        && (!phone::caps(&target).prepares_on_capture
-            || core.read_with(cx, |c, _| c.phones.is_absent(&target.id)))
-    {
+    let owner = Owner {
+        session_key: caller_key,
+        client: params.client.clone(),
+        title: params.title.clone(),
+        connection,
+    };
+    let (target, approved) = lookup::resolve(core, &owner, &params, cx).await?;
+    if !ready(
+        &target,
+        core.read_with(cx, |c, _| c.phones.is_absent(&target.id)),
+    ) {
         return Err(ControlError::failed(
             target
                 .status_note
@@ -439,14 +459,8 @@ pub(super) async fn use_phone(
         ));
     }
 
-    let owner = Owner {
-        session_key: caller_key,
-        client: params.client.clone(),
-        title: params.title.clone(),
-        connection,
-    };
-
-    let attachment = attach_phone(core, connection, &target, &owner, &params, cx).await?;
+    let attachment = attach_phone(core, connection, &target, &owner, &params, approved, cx).await?;
+    let target = attachment.info.clone();
 
     let shot = first_shot::capture(core, &target, attachment.attempt, cx).await;
     // Re-verify the phone is still on the exact same attachment generation
@@ -511,14 +525,15 @@ async fn perform(
     action: PhoneAction,
     cx: &mut AsyncApp,
 ) -> Result<(ActionOutput, PhoneInput), ControlError> {
-    let mut input = core
+    let (mut input, route_gen) = core
         .update(cx, |c, cx| {
             let input = c.phones.begin_input(&info.id)?;
+            let route_gen = phone::route_generation(&info.id);
             if let Some((x, y)) = action.pointer_target() {
                 c.phones.note_pointer(&info.id, x, y, true);
                 cx.notify();
             }
-            Some(input)
+            Some((input, route_gen))
         })
         .ok_or_else(|| ControlError::failed("phone input is no longer available"))?;
     let info = info.clone();
@@ -526,7 +541,10 @@ async fn perform(
     let (done, sent) = futures::channel::oneshot::channel();
     let core = core.clone();
     cx.spawn(async move |cx| {
-        let result = off(cx, move || phone::perform(&info, &action)).await;
+        let result = off(cx, move || {
+            phone::perform_at_generation(&info, &action, route_gen)
+        })
+        .await;
         core.update(cx, |c, _| c.phones.finish_input(&mut input));
         done.send((result, input)).ok();
     })
@@ -560,8 +578,9 @@ async fn capture_screenshot(
     cx: &mut AsyncApp,
 ) -> Result<Result<Value, String>, ControlError> {
     let target = info.clone();
+    let route_gen = phone::route_generation(&target.id);
     let captured = off(cx, move || {
-        phone::capture(&target).map(first_shot::Screenshot::from)
+        phone::capture_at_generation(&target, route_gen).map(first_shot::Screenshot::from)
     })
     .await;
     let (_, now_att) = owned_phone(core, connection, p, handle, &info.id, false, cx)?;

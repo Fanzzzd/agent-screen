@@ -109,14 +109,6 @@ impl LaunchCoordinator {
         self.settled.len()
     }
 
-    pub fn len(&self) -> usize {
-        self.active.len() + self.settled.len()
-    }
-
-    pub fn is_empty(&self) -> bool {
-        self.active.is_empty() && self.settled.is_empty()
-    }
-
     /// True while at least one launch RPC execution currently holds a launch
     /// ticket (including an interrupted launch still unwinding before dropping).
     pub fn has_in_flight(&self) -> bool {

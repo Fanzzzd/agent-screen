@@ -1,6 +1,6 @@
 //! Starting a scrcpy server on the phone, tunnelling its sockets, and tearing it down.
 
-use super::control::{Control, registry, session_ended, spawn_control_drain, unregister};
+use super::control::{Control, register, session_ended, spawn_control_drain, unregister};
 use super::video::read_video;
 use super::{BIT_RATE, CONNECT_DEADLINE, CONTROL_WRITE_TIMEOUT, DEVICE_JAR, MAX_SIZE, server_path};
 use crate::phone::android;
@@ -18,9 +18,48 @@ use std::time::{Duration, Instant};
 
 // MARK: Session
 
+#[derive(Clone)]
+enum AdbTarget {
+    Transport {
+        id: String,
+        adb_epoch: u64,
+    },
+    #[cfg(test)]
+    Serial(String),
+}
+
+impl AdbTarget {
+    fn daemon_lease(&self) -> Result<Option<android::AdbDaemonLease>, String> {
+        match self {
+            Self::Transport { adb_epoch, .. } => android::adb_daemon_lease(*adb_epoch).map(Some),
+            #[cfg(test)]
+            Self::Serial(_) => Ok(None),
+        }
+    }
+
+    fn flag_and_value(&self) -> (&'static str, &str) {
+        match self {
+            Self::Transport { id, .. } => ("-t", id.as_str()),
+            #[cfg(test)]
+            Self::Serial(serial) => ("-s", serial.as_str()),
+        }
+    }
+
+    fn run(&self, args: &[&str], timeout: Duration) -> Result<Vec<u8>, String> {
+        match self {
+            Self::Transport { id, adb_epoch } => {
+                android::adb_transport(id, *adb_epoch, args, timeout)
+            }
+            #[cfg(test)]
+            Self::Serial(serial) => android::adb(serial, args, timeout),
+        }
+    }
+}
+
 /// One running scrcpy server for a phone, from start to teardown.
 pub(crate) struct Session {
     serial: String,
+    target: AdbTarget,
     port: u16,
     forwarded: bool,
     control: Arc<Control>,
@@ -32,98 +71,115 @@ pub(crate) struct Session {
     ended: Arc<AtomicBool>,
     frames: Arc<AtomicU64>,
     child: Option<Child>,
+    _daemon_lease: Option<android::AdbDaemonLease>,
     reader: Option<JoinHandle<()>>,
 }
 
 impl Session {
-    /// Push the server, start it, connect, and stream
-    /// decoded frames to `on_frame` from a reader thread. Blocking (about a
-    /// second while `app_process` boots): call off the main thread.
-    pub(crate) fn start(
+    /// Push the server, start it on the verified ADB `transport_id`, connect,
+    /// and stream decoded frames to `on_frame` from a reader thread. Blocking
+    /// (about a second while `app_process` boots): call off the main thread.
+    pub(crate) fn start_on_transport(
         serial: &str,
+        transport_id: &str,
+        adb_epoch: u64,
+        owner_id: u64,
+        startup_cancelled: impl Fn() -> bool,
+        control_revoked: Arc<dyn Fn() -> bool + Send + Sync>,
         on_frame: impl Fn(CFRetained<CVPixelBuffer>) + Send + 'static,
     ) -> Result<Self, String> {
+        Self::start_with_target(
+            serial,
+            &AdbTarget::Transport {
+                id: transport_id.to_owned(),
+                adb_epoch,
+            },
+            owner_id,
+            startup_cancelled,
+            control_revoked,
+            on_frame,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn start(
+        serial: &str,
+        owner_id: u64,
+        startup_cancelled: impl Fn() -> bool,
+        control_revoked: Arc<dyn Fn() -> bool + Send + Sync>,
+        on_frame: impl Fn(CFRetained<CVPixelBuffer>) + Send + 'static,
+    ) -> Result<Self, String> {
+        Self::start_with_target(
+            serial,
+            &AdbTarget::Serial(serial.to_owned()),
+            owner_id,
+            startup_cancelled,
+            control_revoked,
+            on_frame,
+        )
+    }
+
+    fn start_with_target(
+        serial: &str,
+        target: &AdbTarget,
+        owner_id: u64,
+        startup_cancelled: impl Fn() -> bool,
+        control_revoked: Arc<dyn Fn() -> bool + Send + Sync>,
+        on_frame: impl Fn(CFRetained<CVPixelBuffer>) + Send + 'static,
+    ) -> Result<Self, String> {
+        let check_cancelled = || {
+            if startup_cancelled() {
+                Err("scrcpy startup cancelled".to_string())
+            } else {
+                Ok(())
+            }
+        };
+        check_cancelled()?;
         let jar = server_path().ok_or(
             "scrcpy-server is missing; run apps/macos/scripts/scrcpy.sh or set AGENTSCREEN_SCRCPY_SERVER",
         )?;
-        push_server(serial, &jar)?;
+        push_server(target, serial, &jar)?;
+        check_cancelled()?;
 
         let scid = random_scid();
         let socket = proto::socket_name(scid);
-        let forward_out = android::adb(
-            serial,
+        let forward_out = target.run(
             &["forward", "tcp:0", &format!("localabstract:{socket}")],
             Duration::from_secs(5),
         )?;
         let port = parse_tcp0_forward_port(&forward_out)?;
         let mut half = Starting {
             serial: serial.to_string(),
+            target: target.clone(),
             scid,
             port,
             forwarded: true,
             child: None,
+            _daemon_lease: None,
         };
-        half.child = Some(spawn_server(serial, scid)?);
+        check_cancelled()?;
+        let (child, daemon_lease) = spawn_server(target, serial, scid)?;
+        half.child = Some(child);
+        half._daemon_lease = daemon_lease;
 
         let addr = SocketAddr::from(([127, 0, 0, 1], port));
-        let mut video = connect_video(addr, &mut half)?;
-        let control_socket = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
-            .map_err(|e| format!("scrcpy control socket: {e}"))?;
-        if let Err(e) = control_socket.set_nodelay(true) {
-            tracing::warn!(
-                "scrcpy: failed to enable TCP_NODELAY on control socket for {serial}: {e}"
-            );
-        }
-        control_socket
-            .set_write_timeout(Some(CONTROL_WRITE_TIMEOUT))
-            .map_err(|e| format!("scrcpy control socket write timeout: {e}"))?;
-        let control_shutdown = control_socket
-            .try_clone()
-            .map_err(|e| format!("scrcpy control socket clone: {e}"))?;
-        let control_incoming = control_socket
-            .try_clone()
-            .map_err(|e| format!("scrcpy control socket clone: {e}"))?;
+        let mut video = connect_video(addr, &mut half, &startup_cancelled)?;
+        check_cancelled()?;
+        let (control_socket, control_shutdown, control_incoming) =
+            connect_control_sockets(addr, serial)?;
         // Connected: the tunnel has done its job, as the official client does.
         // If removal fails, `half.forwarded` remains `true` so `Session::drop` retries it.
         half.remove_forward();
 
-        video
-            .set_read_timeout(Some(Duration::from_secs(5)))
-            .map_err(|e| e.to_string())?;
-        let mut name = [0u8; DEVICE_NAME_LEN];
-        video
-            .read_exact(&mut name)
-            .map_err(|e| format!("scrcpy device name: {e}"))?;
-        let mut codec = [0u8; 4];
-        video
-            .read_exact(&mut codec)
-            .map_err(|e| format!("scrcpy codec: {e}"))?;
-        match u32::from_be_bytes(codec) {
-            CODEC_H264 => {}
-            0 => return Err("the phone disabled the scrcpy video stream".into()),
-            1 => return Err("scrcpy could not configure the phone's video encoder".into()),
-            other => return Err(format!("scrcpy sent unexpected codec {other:#010x}")),
-        }
-        let mut header = [0u8; HEADER_LEN];
-        video
-            .read_exact(&mut header)
-            .map_err(|e| format!("scrcpy session header: {e}"))?;
-        let Header::Session { width, height, .. } = proto::parse_header(&header) else {
-            return Err("scrcpy did not open with a session header".into());
-        };
-        if width == 0 || height == 0 {
-            return Err(format!(
-                "scrcpy sent an invalid video size {width}x{height}"
-            ));
-        }
-        video
-            .set_read_timeout(None)
-            .map_err(|e| format!("scrcpy video socket clear read timeout: {e}"))?;
+        let (device_name, width, height) = read_video_handshake(&mut video)?;
+        check_cancelled()?;
 
         let control = Arc::new(Control::new(
             serial.to_string(),
             control_socket,
             (width, height),
+            owner_id,
+            control_revoked,
         ));
         // The control socket carries device messages (clipboard, ACK_CLIPBOARD);
         // parse them so clipboard pastes synchronize per chunk and EOF ends the session.
@@ -136,13 +192,15 @@ impl Session {
             let video = video.try_clone().map_err(|e| e.to_string())?;
             let control = control.clone();
             let (stop, ended, frames) = (stop.clone(), ended.clone(), frames.clone());
-            let name = proto::parse_device_name(&name);
             std::thread::Builder::new()
                 .name(format!("scrcpy-video-{serial}"))
                 .spawn(move || {
                     let why = read_video(video, &control, &stop, &frames, &on_frame);
                     if !stop.load(Ordering::Relaxed) {
-                        tracing::warn!("scrcpy stream of {name} ({}) ended: {why}", control.serial);
+                        tracing::warn!(
+                            "scrcpy stream of {device_name} ({}) ended: {why}",
+                            control.serial
+                        );
                     }
                     control.mark_dead();
                     ended.store(true, Ordering::Release);
@@ -150,14 +208,12 @@ impl Session {
                 .map_err(|e| e.to_string())?
         };
 
-        registry()
-            .lock()
-            .insert(serial.to_string(), Arc::downgrade(&control));
-        tracing::info!("scrcpy stream of {serial} started at {width}x{height}");
         let forwarded = std::mem::take(&mut half.forwarded);
         let child = half.child.take();
-        Ok(Self {
+        let daemon_lease = half._daemon_lease.take();
+        let session = Self {
             serial: half.serial.clone(),
+            target: half.target.clone(),
             port,
             forwarded,
             control,
@@ -167,8 +223,14 @@ impl Session {
             ended,
             frames,
             child,
+            _daemon_lease: daemon_lease,
             reader: Some(reader),
-        })
+        };
+        if !register(&session.control, || !startup_cancelled()) {
+            return Err("scrcpy startup cancelled".to_string());
+        }
+        tracing::info!("scrcpy stream of {serial} started at {width}x{height}");
+        Ok(session)
     }
 
     /// Whether the stream stopped by itself (the phone went away, the server
@@ -177,7 +239,6 @@ impl Session {
         session_ended(&self.ended, &self.control)
     }
 
-    #[cfg(test)]
     pub(crate) fn control(&self) -> &Arc<Control> {
         &self.control
     }
@@ -219,7 +280,7 @@ impl Drop for Session {
         if let Some(child) = self.child.take() {
             reap(child, Duration::from_millis(1500));
         }
-        if self.forwarded && !remove_forward(&self.serial, self.port) {
+        if self.forwarded && !remove_forward(&self.target, &self.serial, self.port) {
             tracing::warn!(
                 "scrcpy: leftover adb forward tcp:{} on {} could not be removed",
                 self.port,
@@ -238,15 +299,17 @@ impl Drop for Session {
 /// stops the server and removes the tunnel.
 struct Starting {
     serial: String,
+    target: AdbTarget,
     scid: u32,
     port: u16,
     forwarded: bool,
     child: Option<Child>,
+    _daemon_lease: Option<android::AdbDaemonLease>,
 }
 
 impl Starting {
     fn remove_forward(&mut self) {
-        if self.forwarded && remove_forward(&self.serial, self.port) {
+        if self.forwarded && remove_forward(&self.target, &self.serial, self.port) {
             self.forwarded = false;
         }
     }
@@ -259,19 +322,15 @@ impl Drop for Starting {
             // Killing local `adb shell` without a PTY does not deliver SIGHUP
             // to `app_process` blocked in `accept()` on the phone; clean up
             // any orphaned server for this exact `scid` on best effort.
-            kill_remote_server(&self.serial, self.scid);
+            kill_remote_server(&self.target, &self.serial, self.scid);
         }
         self.remove_forward();
     }
 }
 
-fn kill_remote_server(serial: &str, scid: u32) {
+fn kill_remote_server(target: &AdbTarget, serial: &str, scid: u32) {
     let pattern = format!("scid={scid:08x}");
-    if let Err(err) = android::adb(
-        serial,
-        &["shell", "pkill", "-f", &pattern],
-        Duration::from_secs(2),
-    ) {
+    if let Err(err) = target.run(&["shell", "pkill", "-f", &pattern], Duration::from_secs(2)) {
         // `pkill` exits with status 1 when the remote server already stopped.
         if err.contains("exit status: 1") {
             tracing::debug!("scrcpy: remote cleanup pkill {pattern} on {serial}: {err}");
@@ -281,9 +340,8 @@ fn kill_remote_server(serial: &str, scid: u32) {
     }
 }
 
-fn remove_forward(serial: &str, port: u16) -> bool {
-    match android::adb(
-        serial,
+fn remove_forward(target: &AdbTarget, serial: &str, port: u16) -> bool {
+    match target.run(
         &["forward", "--remove", &format!("tcp:{port}")],
         Duration::from_secs(3),
     ) {
@@ -316,6 +374,67 @@ fn parse_tcp0_forward_port(stdout: &[u8]) -> Result<u16, String> {
     Err("adb forward tcp:0 returned no port".into())
 }
 
+/// Open scrcpy's control socket and return its write, shutdown, and incoming
+/// clones.
+fn connect_control_sockets(
+    addr: SocketAddr,
+    serial: &str,
+) -> Result<(TcpStream, TcpStream, TcpStream), String> {
+    let control_socket = TcpStream::connect_timeout(&addr, Duration::from_secs(2))
+        .map_err(|e| format!("scrcpy control socket: {e}"))?;
+    if let Err(e) = control_socket.set_nodelay(true) {
+        tracing::warn!("scrcpy: failed to enable TCP_NODELAY on control socket for {serial}: {e}");
+    }
+    control_socket
+        .set_write_timeout(Some(CONTROL_WRITE_TIMEOUT))
+        .map_err(|e| format!("scrcpy control socket write timeout: {e}"))?;
+    let control_shutdown = control_socket
+        .try_clone()
+        .map_err(|e| format!("scrcpy control socket clone: {e}"))?;
+    let control_incoming = control_socket
+        .try_clone()
+        .map_err(|e| format!("scrcpy control socket clone: {e}"))?;
+    Ok((control_socket, control_shutdown, control_incoming))
+}
+
+/// Read scrcpy's initial device name, codec ID, and session dimensions, then
+/// clear the handshake read timeout before streaming frames.
+fn read_video_handshake(video: &mut TcpStream) -> Result<(String, u32, u32), String> {
+    video
+        .set_read_timeout(Some(Duration::from_secs(5)))
+        .map_err(|e| e.to_string())?;
+    let mut name = [0u8; DEVICE_NAME_LEN];
+    video
+        .read_exact(&mut name)
+        .map_err(|e| format!("scrcpy device name: {e}"))?;
+    let mut codec = [0u8; 4];
+    video
+        .read_exact(&mut codec)
+        .map_err(|e| format!("scrcpy codec: {e}"))?;
+    match u32::from_be_bytes(codec) {
+        CODEC_H264 => {}
+        0 => return Err("the phone disabled the scrcpy video stream".into()),
+        1 => return Err("scrcpy could not configure the phone's video encoder".into()),
+        other => return Err(format!("scrcpy sent unexpected codec {other:#010x}")),
+    }
+    let mut header = [0u8; HEADER_LEN];
+    video
+        .read_exact(&mut header)
+        .map_err(|e| format!("scrcpy session header: {e}"))?;
+    let Header::Session { width, height, .. } = proto::parse_header(&header) else {
+        return Err("scrcpy did not open with a session header".into());
+    };
+    if width == 0 || height == 0 {
+        return Err(format!(
+            "scrcpy sent an invalid video size {width}x{height}"
+        ));
+    }
+    video
+        .set_read_timeout(None)
+        .map_err(|e| format!("scrcpy video socket clear read timeout: {e}"))?;
+    Ok((proto::parse_device_name(&name), width, height))
+}
+
 /// Wait up to `grace` for the server's `adb shell` to exit, then kill it.
 fn reap(mut child: Child, grace: Duration) {
     let started = Instant::now();
@@ -343,17 +462,30 @@ fn reap(mut child: Child, grace: Duration) {
 /// Push the server for this session. It unlinks its own file once it starts
 /// (its `cleanup`), so a size check would always miss: pushing the 734 KB
 /// file takes 20 to 30 ms, less than the `stat` round trip that would check.
-fn push_server(serial: &str, jar: &std::path::Path) -> Result<(), String> {
+fn push_server(target: &AdbTarget, serial: &str, jar: &std::path::Path) -> Result<(), String> {
     let jar = jar.to_string_lossy();
-    android::adb(serial, &["push", &jar, DEVICE_JAR], Duration::from_secs(30))
+    target
+        .run(&["push", &jar, DEVICE_JAR], Duration::from_secs(30))
         .map(|_| ())
         .map_err(|e| format!("could not push scrcpy-server to {serial}: {e}"))
 }
 
-fn spawn_server(serial: &str, scid: u32) -> Result<Child, String> {
+fn spawn_server(
+    target: &AdbTarget,
+    serial: &str,
+    scid: u32,
+) -> Result<(Child, Option<android::AdbDaemonLease>), String> {
+    let lease = target.daemon_lease()?;
     let adb = android::adb_path().ok_or("adb not found")?;
-    let mut child = Command::new(adb)
-        .args(["-s", serial, "shell"])
+    let (flag, target_val) = target.flag_and_value();
+    let mut cmd = Command::new(adb);
+    if let Some(ref lease) = lease {
+        for (key, val) in lease.env_vars() {
+            cmd.env(key, val);
+        }
+    }
+    let mut child = cmd
+        .args([flag, target_val, "shell"])
         .arg(format!("CLASSPATH={DEVICE_JAR}"))
         .args(["app_process", "/", "com.genymobile.scrcpy.Server"])
         .args(proto::server_args(scid, MAX_SIZE, BIT_RATE))
@@ -362,6 +494,10 @@ fn spawn_server(serial: &str, scid: u32) -> Result<Child, String> {
         .stderr(Stdio::piped())
         .spawn()
         .map_err(|e| format!("could not start scrcpy-server: {e}"))?;
+    if lease.as_ref().is_some_and(|l| !l.is_valid()) {
+        reap(child, Duration::ZERO);
+        return Err("ADB daemon restarted; rediscover the phone before continuing".into());
+    }
     // The server logs warnings and errors; keep them in the app's log.
     for pipe in [
         child
@@ -400,13 +536,20 @@ fn spawn_server(serial: &str, scid: u32) -> Result<Child, String> {
             return Err(format!("could not spawn scrcpy-server log reader: {err}"));
         }
     }
-    Ok(child)
+    Ok((child, lease))
 }
 
 /// Connect the video socket. The tunnel accepts before the server listens,
 /// so a connection counts once the server's dummy byte arrives.
-fn connect_video(addr: SocketAddr, half: &mut Starting) -> Result<TcpStream, String> {
+fn connect_video(
+    addr: SocketAddr,
+    half: &mut Starting,
+    cancelled: &impl Fn() -> bool,
+) -> Result<TcpStream, String> {
     connect_video_with(addr, Instant::now() + CONNECT_DEADLINE, || {
+        if cancelled() {
+            return Err("scrcpy startup cancelled".to_string());
+        }
         if let Some(child) = half.child.as_mut() {
             match child.try_wait() {
                 Ok(Some(status)) => {

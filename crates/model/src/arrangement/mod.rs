@@ -32,17 +32,17 @@ use crate::model::Rect;
 #[cfg(not(test))]
 use crate::prelude::*;
 
+mod before_change;
 mod grid;
 mod repark;
 mod window_owner;
 
+pub use before_change::{BeforeChange, Bounced, MAX_PUT_BACKS, Seen};
 pub use grid::{
     STAND_IN, attached, connected, out_of_the_way, parked_safely, plan, put_back, with_stand_in,
 };
 pub use repark::{DisplayMove, MAX_PENDING_SHIFT_FAILURES, ReparkState, WindowShift, same_frame};
-pub use window_owner::{
-    display_holding, effective_agent_display, resolve_display_owner, window_belongs_to_area,
-};
+pub use window_owner::{display_holding, effective_agent_display, window_belongs_to_area};
 
 #[derive(Clone, Copy, PartialEq, Debug)]
 pub enum Role {

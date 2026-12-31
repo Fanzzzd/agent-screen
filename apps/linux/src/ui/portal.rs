@@ -159,19 +159,7 @@ pub(crate) fn translate_key(input: KeyInput<'_>) -> Option<PortalKeyAction> {
 fn normalize_gpui_key_name(key: &str) -> &str {
     match key {
         "enter" => "return",
-        "escape" => "escape",
-        "backspace" => "backspace",
-        "tab" => "tab",
-        "delete" => "delete",
         "space" | " " => "space",
-        "up" => "up",
-        "down" => "down",
-        "left" => "left",
-        "right" => "right",
-        "home" => "home",
-        "end" => "end",
-        "pageup" => "pageup",
-        "pagedown" => "pagedown",
         other => other,
     }
 }

@@ -1,15 +1,35 @@
 //! Reading an Android screen (`screencap`) and its UI tree (`uiautomator`).
 
-use super::adb_exec::run_adb_checked;
+use super::adb_exec::run_adb_transport_checked;
 use super::{CAPTURE_TIMEOUT, CMD_TIMEOUT, warn_throttle};
 use crate::phone::{PhoneShot, frame};
-use agent_screen_model::phone::is_adb_transport_error;
+use agent_screen_model::phone::{PhoneInfo, is_adb_transport_error};
 use agent_screen_model::phone_tree::{PhoneTree, parse_android_xml};
 use std::time::Duration;
 
-/// Capture a PNG screenshot directly from the device (`exec-out screencap -p`).
-pub(super) fn capture(serial: &str) -> Result<PhoneShot, String> {
-    let png = run_adb_checked(serial, &["exec-out", "screencap", "-p"], CAPTURE_TIMEOUT)?;
+fn adb_checked(
+    info: &PhoneInfo,
+    expected_gen: u64,
+    args: &[&str],
+    timeout: Duration,
+) -> Result<Vec<u8>, String> {
+    let (transport, adb_epoch) =
+        crate::phone::hub::verified_transport_at_generation(&info.id, expected_gen)?;
+    run_adb_transport_checked(&transport, adb_epoch, args, timeout)
+}
+
+/// Capture a PNG screenshot directly from the verified device transport
+/// (`exec-out screencap -p`).
+pub(super) fn capture_at_generation(
+    info: &PhoneInfo,
+    expected_gen: u64,
+) -> Result<PhoneShot, String> {
+    let png = adb_checked(
+        info,
+        expected_gen,
+        &["exec-out", "screencap", "-p"],
+        CAPTURE_TIMEOUT,
+    )?;
     let (width, height) = frame::png_dimensions(&png)
         .ok_or_else(|| "android screencap did not return a valid PNG".to_string())?;
     Ok(PhoneShot { png, width, height })
@@ -19,7 +39,8 @@ pub(super) fn capture(serial: &str) -> Result<PhoneShot, String> {
 /// for 555 KB PNG vs ~525 ms for 10.4 MB raw RGBA on 1080x2400 screens), falling
 /// back to raw uncompressed `screencap` if PNG encoding fails on older ROMs.
 pub(crate) fn capture_pixel_buffer(
-    serial: &str,
+    info: &PhoneInfo,
+    expected_gen: u64,
     max_dim: Option<usize>,
 ) -> Result<
     (
@@ -29,8 +50,9 @@ pub(crate) fn capture_pixel_buffer(
     ),
     String,
 > {
+    let serial = &info.serial;
     let fallback_key = format!("screencap-fallback:{serial}");
-    let png_err = match capture(serial) {
+    let png_err = match capture_at_generation(info, expected_gen) {
         Ok(shot) => match frame::decode_to_pixel_buffer(&shot.png, max_dim) {
             Ok(decoded) => {
                 warn_throttle().clear(&fallback_key);
@@ -39,7 +61,9 @@ pub(crate) fn capture_pixel_buffer(
             Err(err) => format!("PNG decode failed: {err}"),
         },
         Err(err) => {
-            if is_adb_transport_error(&err) {
+            if is_adb_transport_error(&err)
+                || crate::phone::hub::route_generation(&info.id) != expected_gen
+            {
                 return Err(err);
             }
             err
@@ -51,16 +75,27 @@ pub(crate) fn capture_pixel_buffer(
             "android {serial}: screencap -p failed ({png_err}); falling back to raw screencap"
         ),
     );
-    let raw = run_adb_checked(serial, &["exec-out", "screencap"], CAPTURE_TIMEOUT).map_err(
-        |raw_err| format!("screencap -p failed ({png_err}); raw screencap failed ({raw_err})"),
-    )?;
+    let raw = adb_checked(
+        info,
+        expected_gen,
+        &["exec-out", "screencap"],
+        CAPTURE_TIMEOUT,
+    )
+    .map_err(|raw_err| {
+        format!("screencap -p failed ({png_err}); raw screencap failed ({raw_err})")
+    })?;
     frame::decode_android_raw_screencap(&raw, max_dim).map_err(|raw_err| {
         format!("screencap -p failed ({png_err}); raw screencap decode failed ({raw_err})")
     })
 }
 
-/// Dump and parse the live Android UI accessibility hierarchy.
-pub(super) fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
+/// Dump and parse the live Android UI accessibility hierarchy from the
+/// verified device transport.
+pub(super) fn ui_tree_at_generation(
+    info: &PhoneInfo,
+    expected_gen: u64,
+) -> Result<PhoneTree, String> {
+    let serial = &info.serial;
     let mut idle_state_hit = false;
     let mut last_fast_err: Option<String> = None;
 
@@ -77,7 +112,7 @@ pub(super) fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
             "/dev/tty",
         ][..],
     ] {
-        match run_adb_checked(serial, args, CMD_TIMEOUT) {
+        match adb_checked(info, expected_gen, args, CMD_TIMEOUT) {
             Ok(bytes) => {
                 let text = String::from_utf8_lossy(&bytes);
                 if text.contains("<hierarchy") {
@@ -94,7 +129,9 @@ pub(super) fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
                 });
             }
             Err(e) => {
-                if is_adb_transport_error(&e) {
+                if is_adb_transport_error(&e)
+                    || crate::phone::hub::route_generation(&info.id) != expected_gen
+                {
                     return Err(e);
                 }
                 if e.to_ascii_lowercase().contains("idle state") {
@@ -111,14 +148,17 @@ pub(super) fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
         "android {serial}: uiautomator /dev/tty dump failed ({}); falling back to {remote}",
         last_fast_err.as_deref().unwrap_or("unknown error")
     );
-    let dump_res = match run_adb_checked(
-        serial,
+    let dump_res = match adb_checked(
+        info,
+        expected_gen,
         &["shell", "uiautomator", "dump", "--compressed", remote],
         CMD_TIMEOUT,
     ) {
         Ok(out) => Ok(out),
         Err(e) => {
-            if is_adb_transport_error(&e) {
+            if is_adb_transport_error(&e)
+                || crate::phone::hub::route_generation(&info.id) != expected_gen
+            {
                 Err(e)
             } else {
                 if e.to_ascii_lowercase().contains("idle state") {
@@ -127,8 +167,9 @@ pub(super) fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
                 tracing::warn!(
                     "android {serial}: uiautomator --compressed dump to {remote} failed ({e}); retrying uncompressed"
                 );
-                run_adb_checked(
-                    serial,
+                adb_checked(
+                    info,
+                    expected_gen,
                     &["shell", "uiautomator", "dump", remote],
                     CMD_TIMEOUT,
                 )
@@ -136,11 +177,14 @@ pub(super) fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
         }
     };
     if let Err(e) = dump_res {
-        if let Err(rm_err) = run_adb_checked(
-            serial,
-            &["shell", "rm", "-f", remote],
-            Duration::from_secs(2),
-        ) {
+        if crate::phone::hub::route_generation(&info.id) == expected_gen
+            && let Err(rm_err) = adb_checked(
+                info,
+                expected_gen,
+                &["shell", "rm", "-f", remote],
+                Duration::from_secs(2),
+            )
+        {
             tracing::debug!(
                 "android {serial}: cleanup rm -f {remote} after dump failure: {rm_err}"
             );
@@ -152,12 +196,20 @@ pub(super) fn ui_tree(serial: &str) -> Result<PhoneTree, String> {
         }
         return Err(e);
     }
-    let bytes = run_adb_checked(serial, &["exec-out", "cat", remote], CMD_TIMEOUT);
-    if let Err(rm_err) = run_adb_checked(
-        serial,
-        &["shell", "rm", "-f", remote],
-        Duration::from_secs(2),
-    ) {
+    let bytes = adb_checked(
+        info,
+        expected_gen,
+        &["exec-out", "cat", remote],
+        CMD_TIMEOUT,
+    );
+    if crate::phone::hub::route_generation(&info.id) == expected_gen
+        && let Err(rm_err) = adb_checked(
+            info,
+            expected_gen,
+            &["shell", "rm", "-f", remote],
+            Duration::from_secs(2),
+        )
+    {
         tracing::warn!("android {serial}: failed to remove temporary UI dump {remote}: {rm_err}");
     }
     let text = String::from_utf8_lossy(&bytes?).into_owned();

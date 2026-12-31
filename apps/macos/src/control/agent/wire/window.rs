@@ -299,7 +299,7 @@ pub(in crate::control) fn real_input_param(
         Some(Value::Bool(value)) => Some(*value),
         Some(_) => return Err(ControlError::invalid("realInput must be true or false")),
     };
-    if real_input.is_some() && !matches!(action, "press" | "right_click") {
+    if real_input == Some(true) && !matches!(action, "press" | "right_click") {
         return Err(ControlError::invalid(
             "real_input applies to right_click or press on a menu item of an Electron app's menu bar",
         ));
@@ -333,10 +333,10 @@ pub(in crate::control) fn element_operation(p: &Args<'_>) -> String {
     format!("elementAction {call}")
 }
 
-/// Copy session and negotiation metadata from an `elementAction` request into
+/// Copy the session, the pictures it has and negotiation metadata from an `elementAction` request into
 /// the synthesized `click` parameters queued on its behalf.
 pub(in crate::control) fn copy_element_click_context(p: &Args<'_>, params: &mut Params) {
-    for key in ["sessionKey", "purpose", "expectSeconds"] {
+    for key in ["sessionKey", super::SAW_SHOTS, "purpose", "expectSeconds"] {
         if let Some(value) = p.raw().get(key) {
             params.insert(key.into(), value.clone());
         }

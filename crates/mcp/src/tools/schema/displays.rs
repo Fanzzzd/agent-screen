@@ -2,12 +2,12 @@
 
 use super::super::args::opt_whole_i64;
 use super::parameters::{DisplayIdParam, ExpectSecondsParam, PurposeParam};
-use super::{Hints, PLAIN, always_load, tool};
+use super::{Hints, PLAIN, tool};
 use schemars::JsonSchema;
 use serde::Deserialize;
 use serde_json::Value;
 
-#[derive(Deserialize, JsonSchema)]
+#[derive(Default, Deserialize, JsonSchema)]
 pub(crate) struct CreateDisplayParams {
     /// Short task title shown to the user, e.g. "Book flights". Give each of the session's displays its own.
     pub(crate) title: Option<String>,
@@ -66,7 +66,7 @@ pub(crate) struct RecordDisplayParams {
 
 pub(super) fn tools() -> Vec<Value> {
     vec![
-        always_load(tool::<CreateDisplayParams>(
+        tool::<CreateDisplayParams>(
             "create_display",
             "Create Agent Display",
             &[
@@ -77,10 +77,14 @@ pub(super) fn tools() -> Vec<Value> {
                 "Every tool takes the returned display_id, valid until end_display or until this session ends.",
                 "The result includes preview_url, a local read-only link to watch the display: give preview_url to the user.",
                 "width and height are in points; scale is screenshot pixels per point. Every other tool uses screenshot pixels.",
+                "To open an app at the default size, skip this call: launch_app without display_id makes the display and returns a screenshot.",
                 "Put windows on it with launch_app or place_window, then operate it with computer.",
+                "When a result takes time, call wait_for_change instead of a fixed wait.",
+                "When one of these tools fails with an internal error, call report_issue, even when another way then works.",
+                "Pass finish on the computer action you expect to be the last. If your last step was something else, call set_disposition with keep or close for each window you opened, then end_display, before your last message.",
             ],
             PLAIN,
-        )),
+        ),
         tool::<UseDisplayParams>(
             "use_display",
             "Attach to the user's screen or a phone",
@@ -95,7 +99,7 @@ pub(super) fn tools() -> Vec<Value> {
                 "Prefer create_display for isolated background GUI work; call end_display to detach without closing or moving any window.",
                 "With phone, attach instead to a phone connected to this Mac: an Android device or emulator (ADB), an iPhone over USB",
                 "(iOS 27 or later), iPhone Mirroring or a booted iOS Simulator. The reply has display_kind phone, a screenshot, and phones,",
-                "every connected phone. Use computer with screenshot coordinates on iOS. computer, request_help, request_control,",
+                "every phone the user added. Asking for one they haven't added shows them a card to add it. Use computer with screenshot coordinates on iOS. computer, request_help, request_control,",
                 "wait_for_control and end_display work on it. Ask the user to operate a phone first, or quote their words in",
                 "user_instruction. Pass \"any\" when one phone is connected; otherwise pick a phone_id or platform.",
             ],

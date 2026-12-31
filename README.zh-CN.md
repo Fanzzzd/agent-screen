@@ -66,17 +66,21 @@ brew install --cask agent-screen
 
 - **Viewer 中的点击与拖拽。** 光标移入 Viewer 画面后，系统指针只切入 Agent 显示器一次，同时在 Viewer 内同步绘制当前系统光标样式，让点击、拖拽、滑块、弹出菜单和悬停状态都能按原生方式响应。在后台文本框或链接上停留时，Viewer 可根据控件的辅助功能角色显示对应光标，无需激活应用。在同一个输入框或链接内微移时，光标保持原有形状。按住左键移动不足 3 点时，按钮会在按下的位置收到松手事件。左键点击画面中的空白壁纸不会触发系统的显示桌面功能。移出画面、遇到遮挡窗口，或按下 `Cmd+Tab` / `⌃⌥⌘.` 时，指针会自动回到你屏幕上的对应位置。
 
-- **辅助功能控件直控。** agent 可以直接按按钮、选菜单、调节滑块，还能按名称选择受支持的折叠下拉菜单或网页选择框。遇到不支持的控件或跨窗口拖拽，会自动回退到后台点击或经用户批准的输入队列。
+- **辅助功能控件直控。** agent 可以直接按按钮、选菜单、调节滑块，还能按名称选择受支持的折叠下拉菜单或网页选择框。遇到不支持的控件或跨应用拖拽，会自动回退到后台点击或经用户批准的输入队列。
 
 - **窗口移交与轮用。** 你可以直接把窗口拖进 Agent 显示器，或给会话授予可随时撤销的窗口授权。你移交出去的窗口会在显示器结束时自动还回原处。如果原显示器已断开，窗口会回到你其他可用的屏幕上。你在 Peek 中自行创建的 Agent 显示器上的窗口仍算作你的窗口。Agent 会通过卡片请求或按你的自主模式取用。只有原显示器仍开着且没有会话占用，窗口才会回到那里。多个会话共享同一 app 或窗口时，会通过轮用（Window Turn）和轮流输入（App Turn）自动排队协调。如果 agent 等待松开鼠标键超时，可以重试 `left_mouse_up`。接手或新的按下操作也会在 app 最后收到的位置重试松开。
 
-- **连接手机屏幕。** agent 可通过 `use_display` 操控 Android 真机与模拟器、USB 连接的 iPhone、iPhone 镜像以及已启动的 iOS 模拟器。USB 控制需要 iOS 27 或更高版本，使用 CoreDevice，无需安装 Xcode。较早版本的 iPhone 可在支持时使用“iPhone 镜像”。agent 通过截图和坐标操作 iOS，Android 还提供带编号的元素树。agent 可以直接按截图坐标点击。元素编号过期时，重新读取元素树后再按编号操作。CoreDevice 会话期间 USB 断开后，三分钟内重新接入同一台 iPhone 即可恢复。断开期间无法输入或截图。应用内置 ADB 和 scrcpy。Android 和 CoreDevice 串流最高可达 60 fps，Peek 与 Viewer 均支持直接触控与实体按键。
+- **按需添加手机。** 在 Peek 点击“添加设备”查找手机或模拟器。未添加设备时，打开 Peek 不扫描手机。Agent 也可以通过 `use_display` 发起一次查找。点击“添加并允许”会记住所选设备，并允许本次控制。后续请求按自主模式处理。升级后，曾自动发现的本地设备需要手动添加一次。
+
+- **连接方式。** 使用网络连接 Android 时，展开“局域网 · Tailscale · EraMesh”，连接地址后再添加设备。硬件序列号相同的 Android 连接归到同一台设备下。使用“iPhone 镜像”时，确认对应的 USB 手机或单独添加镜像窗口。窗口关闭后关联失效。在“管理”中可以切换连接或移除整台设备。切换会结束当前控制，掉线时不会自动改用其他连接。
+
+- **支持的手机屏幕。** agent 可通过 `use_display` 操控 Android 真机与模拟器、USB 连接的 iPhone、iPhone 镜像以及已启动的 iOS 模拟器。USB 控制需要 iOS 27 或更高版本，使用 CoreDevice，无需安装 Xcode。较早版本的 iPhone 可在支持时使用“iPhone 镜像”。agent 通过截图和坐标操作 iOS，Android 还提供带编号的元素树。agent 可以直接按截图坐标点击。元素编号过期时，重新读取元素树后再按编号操作。CoreDevice 会话期间 USB 断开后，三分钟内重新接入同一台 iPhone 即可恢复。断开期间无法输入或截图。应用内置 ADB 和 scrcpy。Android 和 CoreDevice 串流最高可达 60 fps，Peek 与 Viewer 均支持直接触控与实体按键。
 
 - **手机连接设置。** 在菜单栏点开手机卡片，按 Viewer 提示操作。点“复制给 agent”可复制一段英文排查说明，包含应用构建版本、连接方式、可识别的系统版本和当前阶段，不含设备名称、序列号、网络地址或原始报错。需要原始报错时，点“查看详情”再点“复制详情”。其中可能包含网络地址，分享前请检查内容。
 
 - **应用笔记。** agent 会按 bundle id 为每个 app 记录简短的操作笔记：哪些控件支持后台点击、常用快捷键和避坑做法。下一次会话首次查看该 app 窗口时会直接拿到笔记，省去盲点试错。内置笔记已覆盖微信与企业微信。你可以在“设置 > 应用笔记”中随时查看、删除或重置，笔记绝不保存聊天内容、个人数据或凭证。
 
-- **自主模式。** 设置提供三档模式：**询问（Ask）** 为默认模式。**自动（Auto）** 模式下，agent 取用窗口前要等窗口闲置满 2 分钟，借用键鼠前要等键鼠空闲满 5 秒，并在锁定输入前给出 400 ms 预警窗口（预警期间动鼠标或打字即可取消）。**YOLO** 会立即执行并在屏幕边缘亮起红光。在单次输入借用、弹窗保持或键盘借用锁定期间，误触的键鼠输入会被丢弃，按 `⌃⌥⌘.` 可立刻解锁停止并切回询问模式（最长 8 秒自动超时解锁）。若 macOS 拒绝锁定输入或分离物理鼠标与光标，Agent Screen 会跳过该次操作并告知 agent 原因。
+- **自主模式。** 设置提供三档模式：**询问（Ask）** 为默认模式。**自动（Auto）** 模式下，agent 取用窗口前要等窗口闲置满 2 分钟，借用键鼠前要等键鼠空闲满 5 秒，并在锁定输入前给出 400 ms 预警窗口（预警期间动鼠标或打字即可取消）。**YOLO** 会立即执行并在屏幕边缘亮起红光。在单次输入借用、弹窗保持或键盘借用锁定期间，误触的键鼠输入会被丢弃，按 `⌃⌥⌘.` 可立刻解锁停止并切回询问模式（最长 8 秒自动超时解锁）。若 macOS 拒绝锁定输入或分离物理鼠标与光标，Agent Screen 会跳过该次操作并告知 agent 原因。你的屏幕全部关闭时（例如合盖），红光无处显示，Agent Screen 不会借用鼠标，并立刻告知 agent。
 
 - **指针归位。** 若在 agent 使用你的鼠标期间拔掉原显示器，Agent Screen 会将指针及暂存的点击归位到剩余可用屏幕上最近的位置。
 
@@ -84,7 +88,7 @@ brew install --cask agent-screen
 
 ## 安装
 
-1. **安装应用。** 需要 macOS 15 或更高版本。使用开头的 Homebrew 命令安装（`brew trust` 用于信任第三方 tap），或[下载经公证的 DMG](https://agentscreen.app/download)，打开后将 Agent Screen 拖入 `/Applications`。应用空闲时会通过 Sparkle 自动更新，直接升级到最新版本。如果在“设置（更新）”中切换到 **Nightly**，应用会在 `main` 变更后几小时内获取最新构建（正式版即由这些构建晋升）；切回 **Stable** 则会在下个正式版发布时回到稳定通道。
+1. **安装应用。** 需要 macOS 15 或更高版本。使用开头的 Homebrew 命令安装（`brew trust` 用于信任第三方 tap），或[下载经公证的 DMG](https://agentscreen.app/download)，打开后将 Agent Screen 拖入 `/Applications`。应用空闲时会通过 Sparkle 自动更新，直接升级到最新版本。也可以随时点“重启以更新”：Agent 显示器和其中的窗口都会保留，agent 接着用。如果在“设置（更新）”中切换到 **Nightly**，应用会在 `main` 变更后几小时内获取最新构建（正式版即由这些构建晋升）；切回 **Stable** 则会在下个正式版发布时回到稳定通道。
 
 2. **授予权限。** 打开 Agent Screen，允许 **辅助功能（Accessibility）** 与 **录屏与系统录音（Screen & System Audio Recording）** 权限。
 
@@ -106,6 +110,7 @@ brew install --cask agent-screen
 | --- | --- | --- |
 | 显示器 | `create_display`、`use_display`、`end_display` | 创建最多 4 块显示器（返回 `preview_url`）、挂载物理屏或手机、结束显示器 |
 | 窗口 | `launch_app`、`place_window`、`list_windows`、`set_disposition`、`window_access` | 启动 app、放置或调整窗口、声明轮用让出、窗口授权 |
+| 一次完成 | `operate` | 打开应用、执行步骤、返回最前面的窗口，agent 默认先用它 |
 | 画面与界面 | `computer`、`get_window_state`、`act_on_element`、`wait_for_change` | 显示器操作、带编号的辅助功能控件树、控件动作、等待变化 |
 | 控制协作 | `request_help`、`wait_for_control`、`request_control`、`input_queue` | 发起求助、协调接手归还、查看待批准的输入队列 |
 | 录制与诊断 | `record_display`、`get_diagnostics`、`report_issue` | 录制带音频的 MP4、读取构建诊断信息、生成脱敏问题报告草稿 |
@@ -127,7 +132,7 @@ brew install --cask agent-screen
 
 - **非安全沙盒。** agent 以你的 macOS 用户身份直接操作本机真实 app 和登录态。如果需要操作系统级隔离，请改用 UTM 或 Tart 等虚拟机。
 
-- **复制、粘贴与撤销。** macOS 上没有键盘焦点的窗口不会响应 `⌘C`、`⌘V` 和 `⌘Z`，因此它们在 Agent 显示器里无效；`⌘A` 仍可全选。后台没有撤销快捷键，支持控件读写的输入框会由 agent 通过 `act_on_element`（`read_text`、`insert_text`）完成读写。
+- **复制、粘贴与撤销。** `⌘Z` 在 Agent 显示器上的原生 Mac app 里有效。网页和 Electron app 的窗口没有键盘焦点，`⌘V` 和 `⌘Z` 在其中无效；`⌘A` 在两者中都能全选。agent 不能按 `⌘C` 和 `⌘X`，因为它们会替换你的剪贴板内容。输入框支持时，agent 通过 `act_on_element`（`read_text`、`insert_text`）读取和插入文字。
 
 - **输入与窗口。** 对非活跃窗口的第一次点击只会激活该窗口。会过滤定向进程事件的纯画布 app 和游戏可能忽略后台输入。已在运行的 app 新弹出的窗口会在你的屏幕上闪现约 30 ms 后被移走（测试中最长约 140 ms）。锁屏期间输入与截屏均会被系统拦截。
 
@@ -141,9 +146,9 @@ brew install --cask agent-screen
 
 - **指针操作被拦截。** Agent Screen 拦截点击、拖拽或菜单选择时，会告诉 agent 哪项检查未通过。如果弹窗在截屏前已关闭，Agent Screen 仍会拒绝瞄准该弹窗的真实点击，以免点到下方的窗口。如果同一 app 的另一个窗口挡住了点击位置，Agent Screen 会提醒 agent 先关掉弹窗，查看新截图后再试。
 
-- **拖拽与共享浏览器。** 跨窗口拖拽以及不受支持的网页拖拽会进入输入队列等待批准。如果你正在非 Chrome 浏览器里打字，冲突的后台点击和按键会延后到你切走后再发。
+- **拖拽与共享浏览器。** 同一个原生 app 内的拖拽在后台完成，从它的一个窗口拖到另一个窗口也一样。跨应用拖拽以及不受支持的网页拖拽会进入输入队列等待批准。如果你正在非 Chrome 浏览器里打字，冲突的后台点击和按键会延后到你切走后再发。
 
-- **调度中心、窗口管理器与异常修复。** 关闭“显示器具有单独的空间”后，切换桌面会把 agent 窗口带到当前空间。如果使用平铺窗口管理器，建议优先使用 [AeroSpace](docs/aerospace.md)，或等待 [OmniWM](docs/omniwm.md) 官方支持（yabai 尚未测试）。OmniWM 官方版尚不支持 External Claims。由于 OmniWM 维护者在 [OmniNull/OmniWM#1603](https://github.com/OmniNull/OmniWM/pull/1603#issuecomment-7935680097) 中指出该 PR 存在若干问题（包含一处“可能致命的崩溃”，原文“possibly critical crash”）并计划由其自行完成上游实现，我们已暂停推荐基于同一提交构建的临时 fork 预览版（`v0.9.6-agent-screen-preview.1`）。详情与回退到官方版的步骤见 [docs/omniwm.md](docs/omniwm.md)。显示器变动后若出现卡顿，可运行 `AgentScreen colorsync setup` 修复。更新后若遇权限报错，可运行 `AgentScreen permissions reset` 重置权限。
+- **调度中心、窗口管理器与异常修复。** 关闭“显示器具有单独的空间”后，切换桌面会把 agent 窗口带到当前空间。如果使用平铺窗口管理器，请使用 [AeroSpace](docs/aerospace.md)，或 0.9.7 及以上版本的 [OmniWM](docs/omniwm.md) 并打开 **External Claims**（yabai 尚未测试）。显示器变动后若出现卡顿，可运行 `AgentScreen colorsync setup` 修复。更新后若遇权限报错，可运行 `AgentScreen permissions reset` 重置权限。
 
 ## 隐私
 

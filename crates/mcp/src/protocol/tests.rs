@@ -27,6 +27,7 @@ fn control_method_catalog_snapshot_matches() {
       "createDisplay | acting=false rejoin=false replace=false move_replace=false notes=false",
       "useDisplay | acting=false rejoin=false replace=false move_replace=false notes=false",
       "endDisplay | acting=false rejoin=false replace=false move_replace=false notes=false",
+      "finishDisplay | acting=false rejoin=false replace=false move_replace=false notes=false",
       "recordStart | acting=false rejoin=false replace=false move_replace=false notes=false",
       "recordStop | acting=false rejoin=false replace=false move_replace=false notes=false",
       "settle | acting=false rejoin=false replace=false move_replace=false notes=false",
@@ -96,7 +97,6 @@ fn control_method_app_predicates_match_expected_sets() {
     assert!(!ControlMethod::ResetPermissions.needs_permissions());
     assert!(!ControlMethod::CancelWaitForControl.needs_permissions());
     assert!(ControlMethod::CreateDisplay.needs_permissions());
-    assert!(ControlMethod::Click.waits_for_menu_close());
     assert!(ControlMethod::Drag.checks_aimed_popup());
     assert!(!ControlMethod::Type.checks_aimed_popup());
     assert!(ControlMethod::Click.clears_shown_popups_on_ok());
@@ -107,12 +107,27 @@ fn control_method_app_predicates_match_expected_sets() {
     assert_eq!(ControlMethod::Click.front_queue_verb(), "Click");
     assert_eq!(ControlMethod::Key.front_queue_verb(), "Keys");
     assert_eq!(ControlMethod::Type.front_queue_verb(), "Typing");
-    assert_eq!(ControlMethod::Type.menu_closed_action(), "typing");
-    assert_eq!(ControlMethod::Key.menu_closed_action(), "key");
-    assert_eq!(ControlMethod::Click.menu_closed_action(), "click");
     assert!(ControlMethod::EndDisplay.allowed_on_ended_display());
     assert!(ControlMethod::WaitForControl.allowed_on_ended_display());
     assert!(!ControlMethod::Click.allowed_on_ended_display());
+}
+
+#[test]
+fn every_press_and_key_checks_for_a_closed_menu() {
+    let checked: Vec<_> = ControlMethod::iter()
+        .filter(|method| method.waits_for_menu_close())
+        .map(|method| (method.into(), method.menu_closed_action()))
+        .collect::<Vec<(&str, _)>>();
+    assert_eq!(
+        checked,
+        [
+            ("click", "click"),
+            ("mouseDown", "click"),
+            ("type", "typing"),
+            ("key", "key"),
+            ("holdKey", "key"),
+        ]
+    );
 }
 
 #[test]
@@ -340,6 +355,7 @@ fn keyboard_and_element_requests_serialize_to_expected_wire_json() {
         },
         "key": KeyRequest {
             display_id: 7,
+            window_id: None,
             keys: "cmd+l".into(),
             via_input_method: false,
             input_source: None,
@@ -348,6 +364,7 @@ fn keyboard_and_element_requests_serialize_to_expected_wire_json() {
         },
         "type": TypeRequest {
             display_id: 7,
+            window_id: None,
             text: "hello".into(),
             via_input_method: false,
             input_source: None,
@@ -459,6 +476,7 @@ fn window_requests_serialize_to_expected_wire_json() {
             width: Some(800.0),
             height: Some(600.0),
         },
+        "finishDisplay": FinishDisplayRequest { display_id: 7, disposition: "close".into() },
         "setDisposition": SetDispositionRequest {
             display_id: 7,
             window_id: Some(12),
@@ -480,6 +498,10 @@ fn window_requests_serialize_to_expected_wire_json() {
     insta::with_settings!({ sort_maps => true }, {
         insta::assert_json_snapshot!(sample, @r###"
         {
+          "finishDisplay": {
+            "displayId": 7,
+            "disposition": "close"
+          },
           "launchApp": {
             "app": "Safari",
             "arguments": null,

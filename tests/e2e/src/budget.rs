@@ -38,8 +38,6 @@ pub fn stamp(line: &str) -> Option<i64> {
     Some(days * 86_400 + hour * 3600 + minute * 60 + second)
 }
 
-/// When the log says a display was made new: its `created display=` lines.
-/// A reused spare adds no display and isn't one.
 /// The displays a script that makes `displays` adds to WindowServer's
 /// count: each of its own, and the spare the app makes once one is taken.
 /// The log shows them in pairs about 0.6 s apart.
@@ -47,6 +45,8 @@ pub fn need(displays: usize) -> usize {
     if displays == 0 { 0 } else { displays + 1 }
 }
 
+/// When the log says a display was made new: its `created display=` lines.
+/// A reused spare adds no display and isn't one.
 pub fn created(log: &str) -> Vec<i64> {
     log.lines()
         .filter(|line| line.contains(" created display="))

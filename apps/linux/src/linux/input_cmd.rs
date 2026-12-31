@@ -5,6 +5,7 @@ use agent_screen_model::keychord::{KeyChord, Keymap, Modifiers, navigates_on};
 use agent_screen_model::numbers::Sent;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::mpsc::{RecvTimeoutError, SyncSender};
 use std::time::{Duration, Instant};
 
 /// Linux evdev mouse button codes (`<linux/input-event-codes.h>`).
@@ -35,14 +36,17 @@ pub(crate) struct TaskCancel<'a> {
 
 impl TaskCancel<'_> {
     pub(crate) fn is_cancelled(&self) -> bool {
+        self.task.load(Ordering::Acquire) || self.control_ended()
+    }
+
+    /// Whether all input was cancelled, not this command alone.
+    pub(crate) fn control_ended(&self) -> bool {
         let paused = self.paused.load(Ordering::Acquire);
         let control_mismatch = match self.origin {
             InputOrigin::Agent => paused,
             InputOrigin::UserPortal => !paused,
         };
-        self.task.load(Ordering::Acquire)
-            || control_mismatch
-            || self.generation.load(Ordering::Acquire) != self.expected_gen
+        control_mismatch || self.generation.load(Ordering::Acquire) != self.expected_gen
     }
 
     pub(crate) fn check(&self) -> anyhow::Result<()> {
@@ -161,9 +165,68 @@ pub(crate) trait Device {
     /// key, a button, a held modifier or the wheel.
     fn sent_any(&self) -> bool;
 
-    /// Release any key, mouse button, or modifier left held after
-    /// `MouseDown`, Takeover cancellation, or a partial flush failure.
+    /// Release what the last command pressed and still holds, and nothing
+    /// that an earlier one left held.
+    fn roll_back(&mut self);
+
+    /// Release every key, mouse button and modifier, whoever pressed it.
     fn release_held_state(&mut self);
+}
+
+/// What a display's pointer and keyboard hold down, as sent: a compositor that
+/// stalls still gets it. Like the compositor, it counts each button's presses,
+/// so a click during a hold does not end the hold.
+#[derive(Debug, Default)]
+pub(crate) struct Held {
+    buttons: [u8; MouseButton::ALL.len()],
+    pub(super) mods: u32,
+    /// What of it earlier commands left held.
+    kept_buttons: [u8; MouseButton::ALL.len()],
+    pub(super) kept_mods: u32,
+}
+
+impl Held {
+    /// The next command begins: what is held now is not its own.
+    pub(crate) fn begin(&mut self) {
+        self.kept_buttons = self.buttons;
+        self.kept_mods = self.mods;
+    }
+
+    /// Nothing is to stay held.
+    pub(crate) fn keep_nothing(&mut self) {
+        self.kept_buttons = Default::default();
+        self.kept_mods = 0;
+    }
+
+    pub(crate) fn button(&mut self, button: MouseButton, pressed: bool) {
+        let held = &mut self.buttons[button as usize];
+        *held = if pressed {
+            held.saturating_add(1)
+        } else {
+            held.saturating_sub(1)
+        };
+        let kept = &mut self.kept_buttons[button as usize];
+        *kept = (*kept).min(*held);
+    }
+
+    /// The modifiers to put back, if the command changed them.
+    pub(super) fn mods_to_restore(&self) -> Option<u32> {
+        (self.mods != self.kept_mods).then_some(self.kept_mods)
+    }
+
+    /// The command's own presses that are still held, one entry for each.
+    pub(crate) fn own(&self) -> Vec<MouseButton> {
+        let presses = |button: MouseButton| {
+            let count = self.buttons[button as usize] - self.kept_buttons[button as usize];
+            std::iter::repeat_n(button, count.into())
+        };
+        MouseButton::ALL.into_iter().flat_map(presses).collect()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn is_down(&self, button: MouseButton) -> bool {
+        self.buttons[button as usize] > 0
+    }
 }
 
 /// Send one command. While it goes out, no element number vouches for the
@@ -203,9 +266,11 @@ pub(super) fn deliver(
         (cmd, out)
     };
     let result = device.execute(cmd, cancel);
-    if cancel.is_cancelled() {
-        // The app also sees an earlier command's button or key come up.
+    if cancel.control_ended() {
+        // The app also sees an earlier command's button come up.
         device.release_held_state();
+    } else if result.is_err() || cancel.is_cancelled() {
+        device.roll_back();
     }
     if result.is_err()
         && !device.sent_any()
@@ -216,6 +281,44 @@ pub(super) fn deliver(
     result
 }
 
+/// A command's result, and what its caller takes it with. A caller that is
+/// gone by then drops it instead.
+pub(super) type Reply = (anyhow::Result<()>, SyncSender<()>);
+
+/// Give a command its result. A press belongs to its caller only once they
+/// took the result; until then no other command runs, so that one nobody took
+/// can be undone alone.
+pub(super) fn hand_over(
+    device: &mut impl Device,
+    result: anyhow::Result<()>,
+    leaves_held: bool,
+    reply: tokio::sync::oneshot::Sender<Reply>,
+    cancel: &TaskCancel<'_>,
+    elements: &Elements,
+) {
+    let pressed = leaves_held && result.is_ok();
+    let (take, taken) = std::sync::mpsc::sync_channel(1);
+    // One that cannot be sent is dropped, and with it `take`.
+    reply.send((result, take)).ok();
+    if !pressed {
+        return;
+    }
+    loop {
+        match taken.recv_timeout(CANCEL_SLICE) {
+            Ok(()) => return,
+            Err(RecvTimeoutError::Disconnected) => {
+                // The app sees the button come up.
+                let _out = elements.outgoing(Sent::Navigate, None);
+                device.roll_back();
+                return;
+            }
+            // Whoever ended control also has everything released.
+            Err(RecvTimeoutError::Timeout) if cancel.control_ended() => return,
+            Err(RecvTimeoutError::Timeout) => {}
+        }
+    }
+}
+
 pub(super) enum InputMessage {
     Task(InputTask),
     ReleaseAll,
@@ -223,7 +326,7 @@ pub(super) enum InputMessage {
 
 pub(super) struct InputTask {
     pub(super) cmd: InputCommand,
-    pub(super) reply: tokio::sync::oneshot::Sender<anyhow::Result<()>>,
+    pub(super) reply: tokio::sync::oneshot::Sender<Reply>,
     pub(super) cancelled: Arc<AtomicBool>,
     pub(super) expected_gen: u64,
     pub(super) origin: InputOrigin,
@@ -291,6 +394,14 @@ pub(crate) enum InputCommand {
 }
 
 impl InputCommand {
+    /// Whether it leaves a button held for the commands after it.
+    pub(super) fn leaves_held(&self) -> bool {
+        matches!(
+            self,
+            Self::MouseDown { .. } | Self::PortalButton { pressed: true, .. }
+        )
+    }
+
     /// What the display's element numbers hear of this input, with the
     /// pointer at `pointer`.
     pub(super) fn effect(&self, pointer: Option<(f64, f64)>) -> Option<Sent> {
@@ -347,14 +458,6 @@ pub(crate) enum MouseButton {
 
 impl MouseButton {
     pub(crate) const ALL: [Self; 3] = [Self::Left, Self::Right, Self::Middle];
-
-    pub(crate) fn bit(self) -> u8 {
-        match self {
-            Self::Left => 1 << 0,
-            Self::Right => 1 << 1,
-            Self::Middle => 1 << 2,
-        }
-    }
 
     pub(crate) fn parse(name: &str) -> Self {
         match name {

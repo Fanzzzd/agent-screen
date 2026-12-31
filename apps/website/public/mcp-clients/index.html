@@ -31,7 +31,7 @@
 <link rel="icon" href="/favicon.ico" sizes="32x32">
 <link rel="icon" href="/favicon-64.png" type="image/png" sizes="64x64">
 <link rel="apple-touch-icon" href="/apple-touch-icon.png">
-<link rel="stylesheet" href="/styles.css?v=c81edadd8d">
+<link rel="stylesheet" href="/styles.css?v=2d40b94e27">
 <noscript><style>.mcp-tabs { display: none; } .mcp-panel[hidden] { display: block; margin-top: 16px; }</style></noscript>
 <script defer src="/analytics.js?v=c770b54da0"></script>
 <script type="application/ld+json">
@@ -48,7 +48,7 @@
     {
       "@type": "TechArticle",
       "headline": "MCP computer use on macOS in the background: setup for 16 clients",
-      "description": "Configuration reference for connecting 16 MCP clients (Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, Goose, Kiro, and LM Studio) to Agent Screen's local stdio MCP server, with session rules, protocol versions, and all 20 tools.",
+      "description": "Configuration reference for connecting 16 MCP clients (Claude Code, Codex, Cursor, Claude Desktop, Antigravity, Gemini CLI, OpenCode, VS Code and Copilot CLI, Windsurf, Devin, Zed, Cline, Roo Code, Goose, Kiro, and LM Studio) to Agent Screen's local stdio MCP server, with session rules, protocol versions, and all 21 tools.",
       "url": "https://agentscreen.app/mcp-clients/",
       "mainEntityOfPage": "https://agentscreen.app/mcp-clients/",
       "image": "https://agentscreen.app/og.png?v=84fb39608e",
@@ -139,7 +139,7 @@
         <span>Local stdio</span>
         <span>No API keys</span>
         <span>Command: <code>AgentScreen mcp</code></span>
-        <span>20 tools</span>
+        <span>21 tools</span>
         <span>By <a href="https://github.com/Fanzzzd">Fanzzzd</a> &middot; Updated <time datetime="2026-12-21">Dec 21, 2026</time></span>
       </div>
     </header>
@@ -583,7 +583,7 @@ startup_timeout_sec = 30</code></pre>
       </section>
 
       <section id="tools">
-        <h2>20 tools</h2>
+        <h2>21 tools</h2>
         <p class="mcp-sub">Every tool runs locally over stdio. Each session can only see and drive its own displays.</p>
         <div class="tools-grid">
           <div class="tool-card">
@@ -596,15 +596,16 @@ startup_timeout_sec = 30</code></pre>
             <p>Create up to four virtual displays per session, or attach to a connected phone (<a href="/phone-screens/">phone guide</a>) or your own screen.</p>
           </div>
           <div class="tool-card">
-            <h3>Input &amp; UI <span class="tool-count">5</span></h3>
+            <h3>Input &amp; UI <span class="tool-count">6</span></h3>
             <ul class="tool-names">
+              <li><code>operate</code></li>
               <li><code>computer</code></li>
               <li><code>get_window_state</code></li>
               <li><code>act_on_element</code></li>
               <li><code>wait_for_change</code></li>
               <li><code>input_queue</code></li>
             </ul>
-            <p>Click, type, drag, read accessibility trees, act by element number, wait without polling, or queue real-pointer input.</p>
+            <p>Open an app, run steps and see the result in one call with <code>operate</code>. Or click, type, drag, read accessibility trees, act by element number, wait without polling, or queue real-pointer input.</p>
           </div>
           <div class="tool-card">
             <h3>Windows, notes &amp; recording <span class="tool-count">7</span></h3>

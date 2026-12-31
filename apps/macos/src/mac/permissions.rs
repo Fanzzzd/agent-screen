@@ -230,13 +230,6 @@ pub(crate) fn open_settings_url(url_str: &str) {
     }
 }
 
-/// Start a fresh copy of the app once this one has quit, then quit.
-pub(crate) fn relaunch() {
-    if let Some(bundle) = super::relocate::bundle() {
-        relaunch_bundle(&bundle);
-    }
-}
-
 /// Open `bundle` at Settings once this process has exited: the caller
 /// quits next.
 pub(crate) fn relaunch_bundle(bundle: &std::path::Path) {

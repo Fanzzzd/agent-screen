@@ -7,6 +7,7 @@
 
 mod app;
 mod commands;
+mod dia;
 mod display_budget;
 mod fixtures;
 mod helpers;
@@ -34,6 +35,7 @@ pub mod visual;
 pub use app::*;
 pub use commands::*;
 pub use control::Control;
+pub use dia::*;
 pub use display_budget::*;
 pub use fixtures::*;
 pub use helpers::*;

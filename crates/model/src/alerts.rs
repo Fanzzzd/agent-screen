@@ -127,11 +127,12 @@ pub fn is_prompt_owner(owner: &str) -> bool {
 }
 
 /// Whether the watcher moves a prompt to the user's main display: always
-/// from an Agent Display; from `AeroSpace`'s closet once per window, as
-/// `AeroSpace` parks a window of a workspace the user left there, and may
-/// do so again with that prompt, which is then the user's choice.
-pub fn sends_home(on_closet: bool, moved_from_closet_before: bool) -> bool {
-    !on_closet || !moved_from_closet_before
+/// from an Agent Display; from `AeroSpace`'s closet or past a screen's edge
+/// once per window, as a window manager parks a window of a workspace the
+/// user left there, and may do so again with that prompt, which is then the
+/// user's choice.
+pub fn sends_home(parked: bool, unparked_before: bool) -> bool {
+    !parked || !unparked_before
 }
 
 #[cfg(test)]

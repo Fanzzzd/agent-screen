@@ -1,4 +1,5 @@
 use super::{SSEventSetIntegerField, SSEventSetWindowLocation, SSPostEventToPid};
+use crate::keychord::KeyChord;
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::app_turn::What;
@@ -7,7 +8,10 @@ use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventField, CGEventFlags, CGEventSource, CGEventType, CGScrollEventUnit,
 };
-use std::time::Duration;
+use parking_lot::Mutex;
+use std::collections::HashMap;
+use std::sync::LazyLock;
+use std::time::{Duration, Instant};
 
 /// Fields WindowServer and Chromium use to route an event to a window that
 /// is neither key nor under the real cursor.
@@ -148,8 +152,23 @@ fn prepare_post(event: &CGEvent, pid: i32) {
     }
 }
 
+/// When the last key went to each process.
+static KEYS_SENT: LazyLock<Mutex<HashMap<i32, Instant>>> = LazyLock::new(Mutex::default);
+
+/// When Agent Screen last sent `pid` a key, if within `window`.
+pub(super) fn key_sent_within(pid: i32, window: Duration) -> Option<Instant> {
+    let sent = KEYS_SENT.lock().get(&pid).copied()?;
+    (sent.elapsed() < window).then_some(sent)
+}
+
 fn send_event(event: &CGEvent, pid: i32, authenticate: bool) {
     stamp_time(event);
+    if CGEvent::r#type(Some(event)) == CGEventType::KeyDown {
+        let now = Instant::now();
+        let mut sent = KEYS_SENT.lock();
+        sent.retain(|_, at| now.duration_since(*at) < Duration::from_secs(60));
+        sent.insert(pid, now);
+    }
     // SAFETY: `event` is a live CGEvent borrowed for the call; the pid and flag are
     // plain values, and the native side checks SkyLight's symbols and the process.
     if !unsafe { SSPostEventToPid(pid, event, authenticate) } {
@@ -238,16 +257,38 @@ pub(super) fn key_event(
     Some(event)
 }
 
+/// Build paired `(down, up)` keyboard events for `character`, no modifiers.
+/// `AppKit`'s type-ahead reads the key code, other views the text.
+pub(super) fn letter_key_events(
+    source: Option<&CGEventSource>,
+    character: char,
+) -> Option<(CFRetained<CGEvent>, CFRetained<CGEvent>)> {
+    let code = character
+        .is_ascii_alphanumeric()
+        .then(|| KeyChord::parse(&character.to_string()).ok())
+        .flatten()
+        .map_or(0, |chord| chord.code);
+    text_key_events(source, character, code)
+}
+
 /// Build paired `(down, up)` Unicode keyboard events with keycode 0 and no
 /// modifiers.
 pub(super) fn unicode_key_events(
     source: Option<&CGEventSource>,
     character: char,
 ) -> Option<(CFRetained<CGEvent>, CFRetained<CGEvent>)> {
+    text_key_events(source, character, 0)
+}
+
+fn text_key_events(
+    source: Option<&CGEventSource>,
+    character: char,
+    code: u16,
+) -> Option<(CFRetained<CGEvent>, CFRetained<CGEvent>)> {
     let mut units = [0u16; 2];
     let units = character.encode_utf16(&mut units);
     let build = |down| {
-        let event = CGEvent::new_keyboard_event(source, 0, down)?;
+        let event = CGEvent::new_keyboard_event(source, code, down)?;
         CGEvent::set_flags(Some(&event), CGEventFlags::empty());
         // SAFETY: `units` is a live buffer of exactly `units.len()` UTF-16 code
         // units, which CoreGraphics copies into the event before returning.

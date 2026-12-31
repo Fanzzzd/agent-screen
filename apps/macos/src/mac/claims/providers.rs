@@ -61,6 +61,16 @@ pub(crate) trait ClaimProvider: Send + Sync {
     /// the next `publish` writes them again.
     fn withdraw_all(&self) {}
 
+    /// Claim the same again as process `holder`, which stays while the app
+    /// restarts: window managers drop the claims of a process that is gone.
+    /// Names what `take_back` then removes.
+    fn hand_over(&self, _claims: &Claims, _holder: u32) -> Vec<String> {
+        Vec::new()
+    }
+
+    /// Remove what the last run handed over, once this one published its own.
+    fn take_back(&self, _handed: &[String]) {}
+
     /// Remove the claim files as the app quits, for good: a write under way
     /// must not put one back (`Gate`). Never waits on a lock past `deadline`.
     fn close(&self, _deadline: Instant) {}
@@ -118,6 +128,20 @@ static PROVIDERS: [&dyn ClaimProvider; 2] = [
     &crate::mac::aerospace::claims::PROVIDER,
     &crate::mac::omniwm::PROVIDER,
 ];
+
+/// What each provider handed over, in the order of `PROVIDERS`.
+pub(super) fn hand_over(claims: &Claims, holder: u32) -> Vec<Vec<String>> {
+    PROVIDERS
+        .iter()
+        .map(|p| p.hand_over(claims, holder))
+        .collect()
+}
+
+pub(super) fn take_back(handed: &[Vec<String>]) {
+    for (provider, handed) in PROVIDERS.iter().zip(handed) {
+        provider.take_back(handed);
+    }
+}
 
 pub(super) fn publish(claims: &Claims) -> Result<(), String> {
     let mut first_error = None;

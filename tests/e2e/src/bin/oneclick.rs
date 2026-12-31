@@ -18,12 +18,12 @@ use std::path::Path;
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, e2e_eprintln, e2e_main, fixture, json, kill_ours,
-    our_binary, out, probe, require_electron, run, sh_lenient, sign_step, sleep_ms, start_test_app,
-    stop_test_app,
+    Control, activate_bundle, allow_on_your_screen, check, e2e_eprintln, e2e_main, fixture,
+    front_bundle_id, json, kill_ours, login_title as title, login_window as login, our_binary, out,
+    plain_keyboard, press_key_in, probe, require_electron, restore_input_source, run, sign_step,
+    sleep_ms, start_test_app, stop_test_app, wait_login_window,
 };
 use anyhow::{Context, Result};
-use serde_json::Value;
 
 fn main() -> ExitCode {
     e2e_main(|| {
@@ -33,7 +33,7 @@ fn main() -> ExitCode {
             e2e_eprintln!("no Field.app; run `cargo e2e ime` once to make it");
             return ExitCode::FAILURE;
         }
-        let front = front_app();
+        let front = front_bundle_id();
         run(|| {
             allow_on_your_screen(
                 "Electron",
@@ -47,63 +47,18 @@ fn main() -> ExitCode {
                 ("AGENTSCREEN_LANG", "en"),
                 ("AGENTSCREEN_NO_CLAIMS", &unclaimed),
             ])?;
+            let source = plain_keyboard();
             let result = test(&electron, &field);
+            restore_input_source(source);
             kill_ours(fixture("login"));
             kill_ours(our_binary("Field"));
             stop_test_app();
             if let Some(front) = &front {
-                let _ = sh_lenient(
-                    "/usr/bin/osascript",
-                    &[
-                        "-e",
-                        &format!("tell application id \"{front}\" to activate"),
-                    ],
-                );
+                activate_bundle(front);
             }
             result
         })
     })
-}
-
-/// The bundle id of the app in front, to bring it back afterwards.
-fn front_app() -> Option<String> {
-    let asn = sh_lenient("/usr/bin/lsappinfo", &["front"]);
-    let info = sh_lenient(
-        "/usr/bin/lsappinfo",
-        &["info", "-only", "bundleid", asn.trim()],
-    );
-    info.split('"').nth(3).map(String::from)
-}
-
-/// The login window, whose title says which field has focus and what
-/// each holds: "login focus=user|password|none text=USER|PASSWORD".
-fn login(control: &Control, id: u64) -> Result<Option<Value>> {
-    let listed = control.call("listWindows", json!({ "displayId": id }))?;
-    Ok(listed["windows"].as_array().and_then(|w| {
-        w.iter()
-            .find(|w| w["title"].as_str().is_some_and(|t| t.starts_with("login")))
-            .cloned()
-    }))
-}
-
-fn title(control: &Control, id: u64) -> String {
-    login(control, id)
-        .ok()
-        .flatten()
-        .and_then(|w| w["title"].as_str().map(String::from))
-        .unwrap_or_default()
-}
-
-fn wait_login_window(control: &Control, id: u64) -> Result<Value> {
-    let mut window = None;
-    for _ in 0..50 {
-        window = login(control, id)?.filter(|w| w["title"] != "login");
-        if window.is_some() {
-            break;
-        }
-        sleep_ms(100);
-    }
-    window.context("no login window")
 }
 
 fn click_password_field(
@@ -123,22 +78,18 @@ fn click_password_field(
     Ok(())
 }
 
-fn check_key_lands(control: &Control, id: u64) -> Result<()> {
-    // "a", through the Viewer's own handler. With an input method selected
-    // and the page answering no focus lookup yet, the key waits for one up
-    // to `HOLD_MS` (400 ms), then goes as the key: the title has until
-    // then and a second more.
-    let routed = control.call("debugViewerInput", json!({ "kind": "key", "code": 0 }))?;
+fn check_key_lands(control: &Control, id: u64, pid: i64) -> Result<()> {
+    press_key_in(pid, 0)?; // "a"
     let typed_at = std::time::Instant::now();
     let mut typed = title(control, id);
-    while !typed.contains("text=|a ") && typed_at.elapsed().as_millis() < 1400 {
+    while !typed.contains("text=|a ") && typed_at.elapsed().as_millis() < 1000 {
         sleep_ms(100);
         typed = title(control, id);
     }
     check(
         "the key typed next lands in the password field",
         typed.contains("text=|a "),
-        format!("{typed}, the key went {routed}"),
+        typed,
     );
     Ok(())
 }
@@ -160,7 +111,7 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
     // window, and a click makes the test app active, so keys typed
     // meanwhile would go to them: the sign `run` counted down first.
     sign_step("1/3 Opening the login window", "1/3 打开登录窗口");
-    control.call(
+    let launched = control.call(
         "launchApp",
         json!({
             "sessionKey": key,
@@ -170,6 +121,7 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
             "environment": { "LOGIN_ACTIVATE": "1" },
         }),
     )?;
+    let login_pid = launched["pid"].as_i64().context("the login app's pid")?;
     let window = wait_login_window(&control, id)?;
     // The app made itself the active app: AeroSpace, holding a window it
     // doesn't know for a second, must leave this one as it is. Laid out,
@@ -231,7 +183,7 @@ fn test(electron: &Path, field: &Path) -> Result<()> {
         (wx + 180.0, wy + (wh - 200.0) + 122.0),
         (dw, dh),
     )?;
-    check_key_lands(&control, id)?;
+    check_key_lands(&control, id, login_pid)?;
     control.call("endDisplay", json!({ "sessionKey": key, "displayId": id }))?;
     Ok(())
 }

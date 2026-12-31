@@ -4,9 +4,10 @@
 //! restarts and nothing reaches /Applications.
 //!
 //! With an agent's display up, the Update card shows once per version and
-//! the icon's tooltip names it; Restart to Update, on the card or in the
-//! menu, warns in one line and installs nothing; the same version again
-//! shows no card, and the install waits. Once the agent ends its display,
+//! the icon's tooltip names it; the same version again shows no card, and
+//! the install waits. Restart to Update, on the card or in the menu,
+//! installs without a warning, as the display outlives the restart. Once
+//! the agent ends its display,
 //! leaving Calculator on it for review, the Review Display still holds the
 //! install; once Calculator quits and the display closes, the update
 //! installs by itself.
@@ -160,16 +161,6 @@ fn test() -> Result<()> {
         icon.to_string(),
     );
 
-    control.call("debugShow", json!({ "surface": "update-card-restart" }))?;
-    let s = state(&control)?;
-    check(
-        "Restart to Update with an agent's display up warns and installs nothing",
-        s["card"]["warned"] == true
-            && s["card"]["shown"] == true
-            && installs(&s) == before
-            && s["pending"] == version.as_str(),
-        s.to_string(),
-    );
     control.call("debugShow", json!({ "surface": "update-card-later" }))?;
     let s = wait(&control, 2000, |s| s["card"]["shown"] == false)?;
     check(
@@ -177,24 +168,36 @@ fn test() -> Result<()> {
         s["card"]["shown"] == false && s["pending"] == version.as_str(),
         s.to_string(),
     );
-    control.call("debugShow", json!({ "surface": "update-menu-restart" }))?;
-    let s = wait(&control, 2000, |s| s["card"]["shown"] == true)?;
-    check(
-        "Restart to Update in the menu shows the card's warning instead of restarting",
-        s["card"]["shown"] == true && s["card"]["warned"] == true && installs(&s) == before,
-        s.to_string(),
-    );
-    control.call("debugShow", json!({ "surface": "update-card-later" }))?;
-
     control.call("debugUpdateReady", json!({ "version": version }))?;
     // Three checks of the install watch, a second apart.
     sleep_ms(3500);
     let s = state(&control)?;
     check(
         "the same version again shows no card, and the agent's display holds the install",
-        s["card"]["shown"] == false && installs(&s) == before && s["agentDisplays"] == 1,
+        s["card"]["shown"] == false && installs(&s) == before,
         s.to_string(),
     );
+
+    control.call("debugShow", json!({ "surface": "update-menu-restart" }))?;
+    let s = wait(&control, 2000, |s| installs(s) > before)?;
+    check(
+        "Restart to Update in the menu restarts at once: the agent's display outlives it",
+        installs(&s) == before + 1 && s["card"]["warned"] == false && s["card"]["shown"] == false,
+        s.to_string(),
+    );
+    let next = format!("9.{secs}.1");
+    control.call("debugUpdateReady", json!({ "version": next }))?;
+    wait(&control, 3000, |s| s["card"]["shown"] == true)?;
+    control.call("debugShow", json!({ "surface": "update-card-restart" }))?;
+    let s = wait(&control, 2000, |s| installs(s) > before + 1)?;
+    check(
+        "and so does Restart to Update on the card",
+        installs(&s) == before + 2 && s["card"]["warned"] == false && s["card"]["shown"] == false,
+        s.to_string(),
+    );
+    let before = installs(&s);
+    let version = next;
+    control.call("debugUpdateReady", json!({ "version": version }))?;
 
     client.call(
         "launch_app",
@@ -211,7 +214,7 @@ fn test() -> Result<()> {
     sleep_ms(3500);
     let s = state(&control)?;
     check(
-        "a Review Display holds the install: its windows would close mid-work",
+        "a Review Display holds the install: its windows are mid-work",
         installs(&s) == before && !s["pending"].is_null(),
         s.to_string(),
     );

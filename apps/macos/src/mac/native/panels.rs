@@ -468,11 +468,16 @@ pub(crate) fn quit() {
 /// Let a held quit go ahead, or call it off. Callable from any thread: the reply goes
 /// through the main run loop, which the waiting quit keeps running.
 pub(crate) fn reply_terminate(goes: bool) {
-    main_runloop(move || {
-        if let Some(mtm) = MainThreadMarker::new() {
-            NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(goes);
-        }
-    });
+    main_runloop(move || reply_terminate_now(goes));
+}
+
+/// `reply_terminate` from a turn of the main run loop, which it ends: no
+/// other work runs on the main thread before the app exits. Call it outside
+/// a GPUI update.
+pub(crate) fn reply_terminate_now(goes: bool) {
+    if let Some(mtm) = MainThreadMarker::new() {
+        NSApplication::sharedApplication(mtm).replyToApplicationShouldTerminate(goes);
+    }
 }
 
 pub(crate) const LEVEL_FLOATING: isize = 3;
@@ -618,11 +623,7 @@ pub(crate) fn animate_frame(window: &NSWindow, frame: NSRect, seconds: f64, curv
     let m = margin(window);
     if has_margin(m) && window.isVisible() {
         let at = NSEvent::mouseLocation();
-        let over_target = at.x >= frame.origin.x
-            && at.x <= frame.origin.x + frame.size.width
-            && at.y >= frame.origin.y
-            && at.y <= frame.origin.y + frame.size.height;
-        if over_target && window.ignoresMouseEvents() {
+        if contains(frame, at) && window.ignoresMouseEvents() {
             window.setIgnoresMouseEvents(false);
         }
     }

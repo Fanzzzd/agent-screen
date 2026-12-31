@@ -1,4 +1,4 @@
-use super::actions::{Action, element_at_in, perform};
+use super::actions::{Action, element_at, element_at_in, perform};
 use super::ffi::{
     BELONGS_NAMES, BELONGS_NAMES_ARRAY, application, attribute, element_attribute,
     elements_attribute, face_from, multiple_values_result, pid_of, set_attribute, set_attribute_if,
@@ -10,6 +10,7 @@ use super::{Element, SnapshotError, file_url_path};
 use crate::model::{Rect, WindowTarget};
 use crate::numbers::{Face, Live};
 use agent_screen_model::hosted_panel::Sheet;
+use agent_screen_model::model::Placed;
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFBoolean, CFRetained, CFType, CGPoint, CGSize};
 use std::ffi::c_void;
@@ -121,6 +122,34 @@ pub(crate) fn frame(element: &AXUIElement) -> Option<Rect> {
     let position = attribute(element, "AXPosition")?;
     let size = attribute(element, "AXSize")?;
     frame_from(&position, &size)
+}
+
+/// The element's place, inside every scroll area around it and the window,
+/// sheet, popover or menu it is in, which may reach past the next one out.
+pub(crate) fn placed(element: &AXUIElement) -> Option<Placed> {
+    const DEEP: usize = 64;
+    let mut placed = Placed::new(frame(element)?)?;
+    let mut next = element_attribute(element, "AXParent");
+    for _ in 0..DEEP {
+        let Some(around) = next.filter(|_| placed.shown().is_some()) else {
+            break;
+        };
+        let role = string_attribute(&around, "AXRole").unwrap_or_default();
+        let own = matches!(
+            role.as_str(),
+            "AXWindow" | "AXSheet" | "AXDrawer" | "AXPopover" | "AXMenu"
+        );
+        if (own || role == "AXScrollArea")
+            && let Some(clip) = frame(&around)
+        {
+            placed = placed.inside(clip);
+        }
+        if own {
+            break;
+        }
+        next = element_attribute(&around, "AXParent");
+    }
+    Some(placed)
 }
 
 /// The frame, None when the app says the element has none, the error when
@@ -298,6 +327,24 @@ pub(crate) fn windows_quick(pid: i32) -> Option<Vec<QuickWindow>> {
     windows_quick_status(pid).map(|status| status.windows)
 }
 
+/// Only a complete `AXWindows` reply can establish that the app omitted a window.
+pub(crate) fn omits_window(target: WindowTarget) -> bool {
+    let app = application(target.pid);
+    input_timeout(&app);
+    let Ok(Some(value)) = try_attribute(&app, "AXWindows") else {
+        return false;
+    };
+    let Some(array) = value.downcast_ref::<objc2_core_foundation::CFArray>() else {
+        return false;
+    };
+    let windows = super::ffi::elements(&value);
+    windows.len() == array.len()
+        && windows.iter().all(|window| {
+            input_timeout(window);
+            window_id(window).is_some_and(|id| id != 0 && id != target.window_id)
+        })
+}
+
 pub(crate) fn window_element(target: WindowTarget) -> Option<Element> {
     elements_attribute(&application(target.pid), "AXWindows")
         .into_iter()
@@ -316,22 +363,7 @@ fn sheet_element(target: WindowTarget) -> Option<Element> {
         .into_iter()
         .find(|w| w.target == target)?
         .bounds;
-    let (x, y) = bounds.mid();
-    let mut raw: *const AXUIElement = std::ptr::null();
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
-    let error = unsafe {
-        application(target.pid).copy_element_at_position(
-            crate::num::to_f32(x),
-            crate::num::to_f32(y),
-            NonNull::from(&mut raw),
-        )
-    };
-    let raw = NonNull::new(raw.cast_mut())?;
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
-    let mut element = unsafe { CFRetained::from_raw(raw) };
-    if error != AXError::Success {
-        return None;
-    }
+    let mut element = element_at(target.pid, bounds.mid())?;
     for _ in 0..64 {
         match string_attribute(&element, "AXRole").as_deref() {
             Some("AXSheet" | "AXWindow") => return Some(element),

@@ -26,6 +26,19 @@ pub(super) async fn wait(
     Ok(with_shot(out, shot))
 }
 
+async fn withdraw(
+    method: ControlMethod,
+    display_id: i64,
+    control: &Control,
+    cancel: &CancellationToken,
+) -> Result<Output, ControlError> {
+    let reply = control
+        .call_cancellable(method, &DisplayOnlyRequest { display_id }, cancel)
+        .await?;
+    let withdrawn = reply.get("withdrawn") == Some(&Value::Bool(true));
+    Ok(Output::Object(json!({ "withdrawn": withdrawn })))
+}
+
 pub(super) async fn request_help(
     p: RequestHelpParams,
     control: &Control,
@@ -51,17 +64,7 @@ pub(super) async fn request_help(
         })));
     }
     if p.withdraw.unwrap_or(false) {
-        let reply = control
-            .call_cancellable(
-                ControlMethod::WithdrawHelp,
-                &DisplayOnlyRequest {
-                    display_id: display,
-                },
-                cancel,
-            )
-            .await?;
-        let withdrawn = reply.get("withdrawn") == Some(&Value::Bool(true));
-        return Ok(Output::Object(json!({ "withdrawn": withdrawn })));
+        return withdraw(ControlMethod::WithdrawHelp, display, control, cancel).await;
     }
     let reason = p
         .reason
@@ -136,17 +139,13 @@ pub(super) async fn request_control(
         ));
     }
     if p.withdraw.unwrap_or(false) {
-        let reply = control
-            .call_cancellable(
-                ControlMethod::WithdrawControlRequest,
-                &DisplayOnlyRequest {
-                    display_id: display,
-                },
-                cancel,
-            )
-            .await?;
-        let withdrawn = reply.get("withdrawn") == Some(&Value::Bool(true));
-        return Ok(Output::Object(json!({ "withdrawn": withdrawn })));
+        return withdraw(
+            ControlMethod::WithdrawControlRequest,
+            display,
+            control,
+            cancel,
+        )
+        .await;
     }
     let resume = p.resume.filter(|r| !r.trim().is_empty());
     let reason = match (&resume, p.reason) {

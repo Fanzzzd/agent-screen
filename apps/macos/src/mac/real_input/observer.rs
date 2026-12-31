@@ -603,16 +603,6 @@ pub(crate) fn note_user_touch(kind: CGEventType) {
     }
 }
 
-/// Observe HID events before AppKit manufactures pointer moves when a
-/// window opens under the cursor. `ListenOnly` neither suppresses nor
-/// changes an event. Runs on its own run loop thread so user mouse moves
-/// never wake the main UI thread and main-thread stalls never time out the
-/// tap. Waits until registration finishes so taps installed later still
-/// run ahead of this one. Failure to create the tap leaves execution disabled.
-/// The one installer of the input observer, at launch and when a later try
-/// recovers it: only once Accessibility is on, so macOS doesn't ask for
-/// Input Monitoring, and one install at a time, so two observers never run.
-/// Waits until the tap is registered or refused.
 /// Process one non-disable event seen by the HID observer tap. Ignores all
 /// Agent Screen tags (synthetic posts and key/armed-hold replays) so delayed
 /// replays never count as fresh user input.
@@ -669,6 +659,16 @@ unsafe extern "C-unwind" fn seen(
     event.as_ptr()
 }
 
+/// Observe HID events before AppKit manufactures pointer moves when a
+/// window opens under the cursor. `ListenOnly` neither suppresses nor
+/// changes an event. Runs on its own run loop thread so user mouse moves
+/// never wake the main UI thread and main-thread stalls never time out the
+/// tap. Waits until registration finishes so taps installed later still
+/// run ahead of this one. Failure to create the tap leaves execution disabled.
+/// The one installer of the input observer, at launch and when a later try
+/// recovers it: only once Accessibility is on, so macOS doesn't ask for
+/// Input Monitoring, and one install at a time, so two observers never run.
+/// Waits until the tap is registered or refused.
 pub(crate) fn watch() {
     if !crate::mac::ax::is_trusted() {
         return;

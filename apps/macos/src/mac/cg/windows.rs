@@ -1,3 +1,6 @@
+mod owners;
+
+pub(crate) use self::owners::{recent_window_owners, window_ids_of, window_owners};
 use super::{cf, rect};
 use crate::model::{Rect, WindowTarget};
 use crate::num::{buffer_len_u32, nonneg, own_pid};
@@ -6,17 +9,6 @@ use objc2_core_graphics::{
     CGWindowLevelForKey, CGWindowLevelKey, CGWindowListCopyWindowInfo, CGWindowListCreate,
     CGWindowListOption,
 };
-
-pub(crate) fn window_ids_of(pid: i32) -> Vec<u32> {
-    let mut ids = Vec::new();
-    list_raw(CGWindowListOption::OptionAll, 0, |owner, id, _, _, _| {
-        if owner == pid {
-            ids.push(id);
-        }
-    });
-    ids.sort_unstable();
-    ids
-}
 
 /// Ids of every window, hidden, minimized and on other Spaces included,
 /// so one that only comes back into view isn't taken for new.
@@ -98,6 +90,11 @@ pub(crate) fn on_screen_ids_where(keep: impl Fn(i32, i64, Rect) -> bool) -> Vec<
 /// level, alpha and bounds, desktop elements left out: what
 /// `agent_screen_model::open_menu` and `popup_hold` tell pop-ups from.
 pub(crate) fn on_screen_listed() -> Vec<agent_screen_model::open_menu::Listed> {
+    try_on_screen_listed().unwrap_or_default()
+}
+
+/// `on_screen_listed`, or None when `WindowServer` gave no list.
+pub(crate) fn try_on_screen_listed() -> Option<Vec<agent_screen_model::open_menu::Listed>> {
     let me = own_pid();
     listed_where(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
@@ -107,15 +104,15 @@ pub(crate) fn on_screen_listed() -> Vec<agent_screen_model::open_menu::Listed> {
 
 /// A targeted CG lookup can omit hidden windows. Read the whole app in one pass.
 pub(crate) fn listed_for_pid(owner: i32) -> Vec<agent_screen_model::open_menu::Listed> {
-    listed_where(ALL_BUT_DESKTOP, |pid| pid == owner)
+    listed_where(ALL_BUT_DESKTOP, |pid| pid == owner).unwrap_or_default()
 }
 
 fn listed_where(
     options: CGWindowListOption,
     keep: impl Fn(i32) -> bool,
-) -> Vec<agent_screen_model::open_menu::Listed> {
+) -> Option<Vec<agent_screen_model::open_menu::Listed>> {
     let mut out = Vec::new();
-    list_raw(options, 0, |pid, window, layer, bounds, info| {
+    let read = list_raw(options, 0, |pid, window, layer, bounds, info| {
         if keep(pid) {
             let alpha = alpha_of(info);
             out.push(agent_screen_model::open_menu::Listed {
@@ -127,7 +124,7 @@ fn listed_where(
             });
         }
     });
-    out
+    read.then_some(out)
 }
 
 /// Ids of the windows `on_screen_listed` reads, front to back, and those of
@@ -161,22 +158,47 @@ pub(crate) fn listed(window: u32) -> Option<agent_screen_model::open_menu::Liste
     out
 }
 
-/// The app that owns each window in the entire window list. Unlike the
-/// targeted lookup, this includes an app whose window the window manager hid.
-pub(crate) fn window_owners() -> Option<std::collections::HashMap<u32, i32>> {
-    let mut owners = std::collections::HashMap::new();
-    if !list_raw(ALL_BUT_DESKTOP, 0, |pid, id, _, _, _| {
-        owners.insert(id, pid);
-    }) {
-        return None;
+/// Confirm both the owner of a retained window and its absence on screen.
+pub(crate) fn retained_off_screen(target: WindowTarget) -> bool {
+    if window_owners().and_then(|owners| owners.get(&target.window_id).copied()) != Some(target.pid)
+    {
+        return false;
     }
-    Some(owners)
+    let mut shown = false;
+    list_raw(
+        CGWindowListOption::OptionOnScreenOnly,
+        0,
+        |_, id, _, _, _| {
+            shown |= id == target.window_id;
+        },
+    ) && !shown
+}
+
+/// Capture owner names from the same window entries as their IDs and PIDs,
+/// including windows that have been ordered out.
+pub(crate) fn owner_names(
+    targets: &std::collections::HashSet<WindowTarget>,
+) -> std::collections::HashMap<WindowTarget, String> {
+    let mut names = std::collections::HashMap::new();
+    if !targets.is_empty() {
+        list_raw(ALL_BUT_DESKTOP, 0, |pid, window_id, _, _, info| {
+            let target = WindowTarget { pid, window_id };
+            if targets.contains(&target) {
+                let name = owner_of(info);
+                if !name.is_empty() {
+                    names.insert(target, name);
+                }
+            }
+        });
+    }
+    names
 }
 
 /// On-screen windows input can reach, front to back, without reading window
 /// titles. Filters by layer, alpha and owner before allocating anything.
 pub(crate) fn on_screen_hit_candidates(menu: i64, status: i64) -> Vec<(WindowTarget, i64, Rect)> {
     on_screen_hit_listed(menu, status)
+        .unwrap_or_default()
         .into_iter()
         .map(|w| {
             let target = WindowTarget {
@@ -190,14 +212,15 @@ pub(crate) fn on_screen_hit_candidates(menu: i64, status: i64) -> Vec<(WindowTar
 
 /// The same windows, the ones a press can reach, front to back, with their
 /// alpha: what a screenshot shows at a point, for
-/// `agent_screen_model::open_menu::aimed_popup`.
+/// `agent_screen_model::open_menu::aimed_popup`. None when `WindowServer`
+/// gave no list.
 pub(crate) fn on_screen_hit_listed(
     menu: i64,
     status: i64,
-) -> Vec<agent_screen_model::open_menu::Listed> {
+) -> Option<Vec<agent_screen_model::open_menu::Listed>> {
     let me = own_pid();
     let mut out = Vec::new();
-    list_raw(
+    let read = list_raw(
         CGWindowListOption::OptionOnScreenOnly | CGWindowListOption::ExcludeDesktopElements,
         0,
         |pid, window, layer, bounds, info| {
@@ -221,7 +244,7 @@ pub(crate) fn on_screen_hit_listed(
             });
         },
     );
-    out
+    read.then_some(out)
 }
 
 /// Result of hit-testing a point on a physical User Display, including
@@ -339,12 +362,23 @@ pub(crate) fn windows_of(pid: i32) -> Vec<WindowInfo> {
     window_list_where(CGWindowListOption::OptionAll, 0, |p, _, _| p == pid)
 }
 
-/// Whether `pid` currently has any normal layer-0 window larger than 40×40 points
-/// in WindowServer (hidden or on screen).
-pub(crate) fn has_normal_window(pid: i32) -> bool {
+/// The ID, layer and frame of every window of `pid`, hidden or on screen.
+pub(crate) fn frames_of(pid: i32) -> Vec<(u32, i64, Rect)> {
     windows_of(pid)
         .into_iter()
-        .any(|w| w.layer == 0 && w.bounds.width > 40.0 && w.bounds.height > 40.0)
+        .map(|w| (w.target.window_id, w.layer, w.bounds))
+        .collect()
+}
+
+/// Whether `windows` holds a normal layer-0 window larger than 40×40 points,
+/// apart from the hidden 500×500 one `AppKit` keeps for every app in the
+/// bottom left corner of the main display.
+pub(crate) fn any_normal_window(windows: &[(u32, i64, Rect)]) -> bool {
+    let main = super::display_bounds(super::main_display());
+    let placeholder = Rect::new(main.x, main.y + main.height - 500.0, 500.0, 500.0);
+    windows.iter().any(|&(_, layer, frame)| {
+        layer == 0 && frame.width > 40.0 && frame.height > 40.0 && frame != placeholder
+    })
 }
 
 /// Pure check that every moved Accessibility window id appears in WindowServer

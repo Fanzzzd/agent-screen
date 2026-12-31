@@ -84,7 +84,7 @@ impl PointerIo for SystemPointer {
     }
 
     fn warp(&self, at: Point) -> Option<Stamp> {
-        let _turn = real_input::lock_turn_for_portal();
+        let _turn = real_input::lock_turn();
         real_input::warp_cursor_raw(at).then(crate::mac::clock::now)
     }
 }
@@ -144,7 +144,12 @@ impl<'a> PointerEvent<'a> {
     fn step(self, rt: &mut PortalRuntime, discarded: bool, io: &impl PointerIo) -> PortalStep {
         let Self { cg, kind, raw, .. } = self;
         let active = rt.model.is_active();
-        if !active && !rt.model.geometry().is_some_and(|g| g.entry.contains(raw)) {
+        if !active
+            && !rt
+                .model
+                .geometry()
+                .is_some_and(|g| g.active_entry().contains(raw))
+        {
             return PortalStep::PassThrough;
         }
         let was_held = rt.model.has_buttons_held();
@@ -243,7 +248,10 @@ fn route_event(
         rt = PORTAL.lock();
     }
     if (matches!(kind, PortalEventKind::Down(_))
-        || (kind == PortalEventKind::Scroll && rt.last_occluder_refresh.is_none()))
+        || (kind == PortalEventKind::Scroll
+            && rt
+                .last_occluder_refresh
+                .is_none_or(|t| t.elapsed() >= OCCLUDER_REFRESH)))
         && !rt.model.has_buttons_held()
         && let (Some(window), Some(at)) = (rt.model.active_window(), rt.model.surrogate())
     {
@@ -255,6 +263,9 @@ fn route_event(
         rt = PORTAL.lock();
         if rt.visit != visit || rt.model.surrogate() != Some(at) {
             return Some(true);
+        }
+        if kind == PortalEventKind::Scroll && rt.last_occluder_refresh.take().is_some() {
+            spawn_occluder_refresh(visit, window, at, None);
         }
     }
     if let Some((exited, swallow)) = recover_retry_on_hid_locked(&mut rt, cg, event.raw) {
@@ -294,7 +305,7 @@ fn route_event(
             Some(swallow_if_preempted(visit, cg, PortalEventKind::Move))
         }
         PortalStep::Exit { to, rewrite } => {
-            let mut turn = real_input::lock_turn_for_portal();
+            let mut turn = real_input::lock_turn();
             let cause = if rewrite { Return::Exit } else { Return::Home };
             let (final_to, retry) = complete_exit_locked(&mut rt, &mut turn, to, cause, "boundary");
             if rewrite {
@@ -306,8 +317,7 @@ fn route_event(
             Some(false)
         }
         PortalStep::DeliverThenExit { exit_to, .. } => {
-            rt.pointer
-                .defer(&mut real_input::lock_turn_for_portal(), exit_to);
+            rt.pointer.defer(&mut real_input::lock_turn(), exit_to);
             publish_panic_home(true, exit_to);
             let visit = rt.visit;
             if !discarded && let Some(g) = rt.model.geometry() {
@@ -334,7 +344,7 @@ fn recover_retry_on_hid_locked(
     let on_user = users.iter().any(|r| r.contains(raw));
     let desired = if on_user { raw } else { retry.target };
     let target = agent_screen_model::pointer_turn::visible(desired, &users).unwrap_or(desired);
-    let mut turn = real_input::lock_turn_for_portal();
+    let mut turn = real_input::lock_turn();
     let cause = if on_user { Return::Home } else { Return::Input };
     if rt
         .pointer
@@ -372,7 +382,7 @@ fn revalidate_occlusion(
             return None;
         }
         if let Some(to) = rt.model.force_exit(users) {
-            let mut turn = real_input::lock_turn_for_portal();
+            let mut turn = real_input::lock_turn();
             let (final_to, retry) =
                 complete_exit_locked(&mut rt, &mut turn, to, Return::Exit, "input_occluded");
             CGEvent::set_location(Some(cg), CGPoint::new(final_to.0, final_to.1));
@@ -509,7 +519,7 @@ fn try_enter_and_route(
         return None;
     }
     let live_geom = live_geom.with_display_bounds(cg::display_bounds(live_geom.display));
-    if !live_geom.can_enter() || !live_geom.entry.contains(at) {
+    if !live_geom.can_enter() || !live_geom.active_entry().contains(at) {
         return None;
     }
     let (visit, target) =
@@ -547,7 +557,7 @@ fn activate_portal_locked(
     {
         return None;
     }
-    let mut turn = real_input::lock_turn_for_portal();
+    let mut turn = real_input::lock_turn();
     let (serial, target) = with_pointer_layout(|layout| {
         if generation != layout.generation || layout.users.is_empty() {
             return None;
@@ -655,7 +665,7 @@ fn spawn_occluder_refresh(
                 }
             };
             if let Some(to) = exit_to {
-                let mut turn = real_input::lock_turn_for_portal();
+                let mut turn = real_input::lock_turn();
                 Some(complete_exit_locked(
                     &mut rt,
                     &mut turn,

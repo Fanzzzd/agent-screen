@@ -171,10 +171,12 @@ pub struct InputQueue {
     /// How long a front request waits before its display's card says so:
     /// `WAITING_LINE_MS`, shorter in scripts (`debugFrontWait`).
     line_ms: u64,
-    /// In Auto or YOLO, what the last look found for the requests that
-    /// wait for the mode (`autonomy::mode_waiting_on`); none before the
-    /// first look.
-    pub waiting_on: Option<crate::autonomy::ModeWait>,
+    /// In Auto or YOLO, what the last look found (`set_mode_wait`).
+    waiting_on: Option<crate::autonomy::ModeWait>,
+    /// What the last look made while a call waited for each request found
+    /// (`autonomy::mode_waiting_on`); none before the first since its
+    /// latest call came to wait.
+    waits: BTreeMap<RequestId, crate::autonomy::ModeWait>,
     /// Displays `debugShow hands-wait` shows the hands line on.
     pub hands_preview: BTreeSet<DisplayId>,
 }
@@ -349,7 +351,7 @@ pub struct Drag {
     /// The pop-up the agent's screenshot showed at `from`, when the drag
     /// is aimed at one: the loan presses only while it is still there
     /// (`open_menu::press_reaches`, #348).
-    pub aim: Option<u32>,
+    pub aim: Option<crate::open_menu::Framed>,
 }
 
 /// An item of an Electron app's menu bar, chosen with a real click on the
@@ -398,7 +400,7 @@ pub struct Click {
     /// The pop-up the agent's screenshot showed at `at`, when the click is
     /// aimed at one: the loan presses only while it is still there
     /// (`open_menu::press_reaches`, #348).
-    pub aim: Option<u32>,
+    pub aim: Option<crate::open_menu::Framed>,
 }
 
 impl Plan {
@@ -531,6 +533,7 @@ impl InputQueue {
             hold: None,
             line_ms: WAITING_LINE_MS,
             waiting_on: None,
+            waits: BTreeMap::new(),
             hands_preview: BTreeSet::new(),
         }
     }

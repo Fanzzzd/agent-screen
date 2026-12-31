@@ -96,6 +96,7 @@ impl Shell {
             Native::Activated { pid, previous, at } => self.activated(pid, previous, at, cx),
             Native::UserClicked { x, y } => self.user_clicked((x, y), cx).detach(),
             Native::UpdateReady { followed } => self.update_ready(followed, cx),
+            Native::DisplaysLost => self.core.update(cx, Core::displays_lost),
             Native::UpdateChanged => self.update_changed(cx),
             Native::ViewerResized => self.viewer_resized(cx),
             Native::MenuBarClick { display, x } => self.menu_bar(display, x, cx),
@@ -109,6 +110,7 @@ impl Shell {
             Native::SpaceChanged => {
                 self.space_epoch
                     .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
+                crate::mac::viewer_input::refresh_spaces();
                 self.gather_stray_spaces(cx);
             }
             Native::ColorsChanged => {
@@ -169,6 +171,7 @@ impl Shell {
 
     fn screens_changed(&mut self, cx: &mut Context<Self>) {
         crate::mac::viewer_input::finish_resize();
+        crate::mac::viewer_input::refresh_spaces();
         self.refit_viewer(cx);
         self.space_epoch
             .fetch_add(1, std::sync::atomic::Ordering::SeqCst);
@@ -182,7 +185,7 @@ impl Shell {
             self.revoke_input(cx);
         }
         self.core.update(cx, |core, cx| {
-            core.repark(cx);
+            core.displays_changed(cx);
             core.hold_modes(cx);
             core.relabel();
             core.read_uc(cx);
@@ -230,9 +233,10 @@ impl Shell {
             self.icon.set_working(working);
         }
         let viewer_phone_gone = self.viewer_open
-            && self.viewer_phone.as_ref().is_some_and(|pid| {
-                !core.phones.devices.contains_key(pid) || core.phones.is_dismissed(pid)
-            });
+            && self
+                .viewer_phone
+                .as_ref()
+                .is_some_and(|pid| !core.phones.devices.contains_key(pid));
         // Red while YOLO is on (ADR 0025); Settings follows the mode.
         let yolo = core.autonomy.mode() == agent_screen_model::autonomy::Mode::Yolo;
         if self.glow.icon_yolo_changed(yolo) {
@@ -280,11 +284,15 @@ impl Shell {
         {
             // The Viewer moves on to the next display, or collapses.
             self.viewer_display = None;
-            let next = peek::ordered(self.core.read(cx)).first().copied();
+            let left = peek::ordered(self.core.read(cx));
+            let next = self.viewer_kept.closing.next(id, &left);
             match next {
                 Some(next) if self.viewer_open => self.open_viewer(next, By::App, cx),
                 _ => self.close_viewer(By::App, cx),
             }
+        }
+        for id in &gone {
+            self.viewer_kept.closing.give_up(*id);
         }
         if viewer_phone_gone {
             self.close_viewer(By::App, cx);
@@ -350,7 +358,7 @@ impl Shell {
         // whenever the user clicks it: keep it current, not only while an
         // update waits (ADR 0012).
         let uses = self.display_uses(cx);
-        update::set_agents_using(agent_screen_model::update::agents_using(&uses));
+        update::set_agents_lose(agent_screen_model::update::agents_lose(&uses));
     }
 
     fn notify_displays(&self, core: &Core, cx: &Context<Self>) -> HashMap<DisplayId, u64> {

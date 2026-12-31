@@ -3,7 +3,7 @@ use super::recovery::Recovered;
 use super::{all, confirmed_on_user_display, place_if, recover_if, space_eligible_owner};
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use agent_screen_model::placement::{RaiseStep, raise_step};
+use agent_screen_model::placement::{RaiseStep, raise_step, user_window_below};
 use agent_screen_model::stranding::{Placement, Return};
 /// What Agent Screen knows of windows the user took back, and a lane per
 /// window for the OS calls that move it. A move for the agent, a frame
@@ -122,7 +122,7 @@ impl Lanes {
         f: impl FnOnce() -> Result<T, String>,
     ) -> Result<T, String> {
         self.in_lane(window, || {
-            if self.state().count.get(&window).copied().unwrap_or(0) != seen {
+            if self.times_returned(window) != seen {
                 return Err("the user took the window back meanwhile".into());
             }
             let result = f()?;
@@ -236,7 +236,7 @@ pub(crate) fn put_back_unless_returned(
     bounds: Rect,
     seen: u64,
 ) -> Result<(), String> {
-    put_back_unless_returned_if(target, bounds, seen, || true)
+    put_back_unless_returned_if(target, bounds, None, seen, || true)
 }
 
 /// `put_back_unless_returned`, aborting inside the move lane before any AX
@@ -245,6 +245,7 @@ pub(crate) fn put_back_unless_returned(
 pub(crate) fn put_back_unless_returned_if(
     target: WindowTarget,
     bounds: Rect,
+    frame: Option<Rect>,
     seen: u64,
     still_valid: impl Fn() -> bool,
 ) -> Result<(), String> {
@@ -252,15 +253,16 @@ pub(crate) fn put_back_unless_returned_if(
         if !still_valid() {
             return Err("cancelled".into());
         }
+        if let Some(frame) = frame
+            && ax::set_frame_repark_if(target, frame, 0.25, &still_valid).is_ok()
+            && cg::routing_window_bounds(target).is_some_and(|b| bounds.contains(b.mid()))
+        {
+            return Ok(());
+        }
         ax::move_into_if(target, bounds, &still_valid).map_err(|e| format!("{e:?}"))
     })
 }
 
-/// If a partially-placed reopened window landed on `from_display` before
-/// `AXSize` cancelled, move it back to the user's main display inside the
-/// per-window move lane while `still_ours()` holds (so a newer Hand Over is
-/// never disturbed). Returns `true` when `still_ours()` holds and the window
-/// is confirmed off `from_display` (#413). Blocking.
 /// Run `f` serialized on `window`'s per-window move lane so background frame
 /// writes (such as repark shifts) never race Take Back or `keep_reopened_with_user`
 /// commits (#413). Blocking.
@@ -446,9 +448,7 @@ pub(crate) fn recover_own_if(
 ) -> Result<Recovered, String> {
     let window = target.window_id;
     LANES.in_lane(window, || {
-        if LANES.state().count.get(&window).copied().unwrap_or(0) != seen
-            || LANES.taken_back(window)
-        {
+        if LANES.times_returned(window) != seen || LANES.taken_back(window) {
             return Err("the user took the window back meanwhile".into());
         }
         if crate::autonomy::is_kept_now(window) {
@@ -498,14 +498,7 @@ pub(crate) fn place_handed_over_if(
     still_valid: impl Fn() -> bool,
 ) -> Result<Recovered, String> {
     LANES.in_lane(target.window_id, || {
-        if LANES
-            .state()
-            .count
-            .get(&target.window_id)
-            .copied()
-            .unwrap_or(0)
-            != seen
-        {
+        if LANES.times_returned(target.window_id) != seen {
             return Err("the user took the window back meanwhile".into());
         }
         if !still_valid() {
@@ -577,6 +570,32 @@ pub(crate) fn raise_on_display_if(
             Ok(raise_in_lane_if(target, display, &still_valid))
         })
         .unwrap_or(RaiseStep::Returned)
+}
+
+/// Put the user's focused window back above `target` before the agent's
+/// display sends `target` home, so it doesn't land on what the user works
+/// in. Raises only the front app's focused window. Blocking.
+pub(crate) fn keep_user_window_above(target: WindowTarget) {
+    let Some(pid) = crate::mac::app::frontmost_pid().filter(|&pid| pid != target.pid) else {
+        return;
+    };
+    let Some(window_id) = ax::focused_window_id(pid) else {
+        return;
+    };
+    let order: Vec<u32> = cg::on_screen_listed()
+        .iter()
+        .filter(|w| w.layer == 0)
+        .map(|w| w.window)
+        .collect();
+    if user_window_below(&order, target.window_id, window_id)
+        && let Some(element) = ax::window_element(WindowTarget { pid, window_id })
+    {
+        let still = || {
+            crate::mac::app::frontmost_pid() == Some(pid)
+                && ax::focused_window_id(pid) == Some(window_id)
+        };
+        let _ = ax::perform_if(&element, "AXRaise", still);
+    }
 }
 
 fn raise_in_lane_if(

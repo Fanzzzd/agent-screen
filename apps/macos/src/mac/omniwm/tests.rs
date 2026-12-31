@@ -442,33 +442,6 @@ fn a_skipped_reservation_refuses_the_display_and_cleans_up() {
 }
 
 #[test]
-fn a_skipped_window_ack_refuses_the_wait() {
-    let temp = root();
-    let publisher = Arc::new(Publisher::with_running(
-        temp.path().to_path_buf(),
-        Arc::new(|| vec![None]),
-    ));
-    let id = publisher.state.lock().windows.id.clone();
-    publisher.state.lock().desired.windows.push(window(7, 99));
-    publisher.publish(Part::Windows).unwrap();
-    let document = claim_file(temp.path(), &publisher);
-    write_ack(
-        temp.path(),
-        &id,
-        &document,
-        vec![SkippedResource {
-            kind: "window".into(),
-            id: Some(7),
-            owner_pid: Some(99),
-            token: None,
-            reason: "windowNotPresent".into(),
-        }],
-    );
-    let error = publisher.wait_window(7, || {}).unwrap_err();
-    assert!(error.contains("windowNotPresent"), "{error}");
-}
-
-#[test]
 fn a_skipped_main_display_refuses_the_display_wait() {
     let temp = root();
     let publisher = Arc::new(Publisher::with_running(

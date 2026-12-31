@@ -155,14 +155,6 @@ const MIN_READ_BUDGET: Duration = crate::mac::ax::MIN_READ_TIMEOUT;
 /// interrupts promptly without restarting a slower-than-100 ms AX call.
 pub(super) const READ_SLICE: Duration = Duration::from_millis(100);
 
-/// Whether text inserted through `AXSelectedText` shows in `AXValue`. An
-/// app may show it a moment after the write returns, so poll strictly within
-/// `INSERT_BUDGET`: pass the full remaining budget to `read` (keeping one AX
-/// read in flight while checking Takeover every `READ_SLICE`), never start a
-/// read with less than `MIN_READ_BUDGET` left, and check Takeover before and
-/// after every read. Only a confirmed `StringRead::NoValue` (never
-/// `Unavailable` / timeout, and never after a readable value was seen) counts
-/// as an unreadable element succeeding.
 /// Splice `insert` into `before` over the UTF-16 `(start, len)` selection range.
 fn replace_utf16_range(before: &str, start: usize, len: usize, insert: &str) -> Option<String> {
     let units: Vec<u16> = before.encode_utf16().collect();
@@ -247,6 +239,14 @@ impl<'a> Expected<'a> {
     }
 }
 
+/// Whether text inserted through `AXSelectedText` shows in `AXValue`. An
+/// app may show it a moment after the write returns, so poll strictly within
+/// `INSERT_BUDGET`: pass the full remaining budget to `read` (keeping one AX
+/// read in flight while checking Takeover every `READ_SLICE`), never start a
+/// read with less than `MIN_READ_BUDGET` left, and check Takeover before and
+/// after every read. Only a confirmed `StringRead::NoValue` (never
+/// `Unavailable` / timeout, and never after a readable value was seen) counts
+/// as an unreadable element succeeding.
 #[expect(
     clippy::too_many_arguments,
     reason = "value-insertion verifier threads before/after snapshots, selection, and timing inputs"
@@ -384,38 +384,6 @@ pub(super) fn inserted_read(
         }
         pause(INSERT_POLL);
     }
-}
-
-#[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test helper mirrors inserted_read parameters without AX handles"
-)]
-pub(super) fn inserted(
-    before: Option<&str>,
-    value: &str,
-    secure: bool,
-    write_confirmed: bool,
-    read: impl FnMut(Duration) -> StringRead,
-    pause: impl FnMut(Duration),
-    elapsed: impl Fn() -> Duration,
-    stopped: impl Fn() -> bool,
-) -> InsertOutcome {
-    let baseline = match before {
-        Some(s) => StringRead::Text(s.to_string()),
-        None => StringRead::NoValue,
-    };
-    inserted_read(
-        &baseline,
-        None,
-        value,
-        secure,
-        write_confirmed,
-        read,
-        pause,
-        elapsed,
-        stopped,
-    )
 }
 
 fn check(access: &impl ValueAccess, display: u32) -> Result<(), ControlError> {

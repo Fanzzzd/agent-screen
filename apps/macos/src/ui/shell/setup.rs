@@ -55,7 +55,7 @@ impl Shell {
     /// Anyway. A preview never installs.
     pub(crate) fn settings_restart(&mut self, anyway: bool, cx: &mut Context<Self>) {
         use agent_screen_model::settings::Confirm;
-        let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
+        let agents = agent_screen_model::update::agents_lose(&self.display_uses(cx));
         if !anyway && (!agents.is_empty() || self.previews.update) {
             self.open_confirm(Confirm::Restart, cx);
             return;
@@ -291,7 +291,7 @@ impl Shell {
                 update::pending()
             },
             stage: update::follow::stage(),
-            agents_using: agent_screen_model::update::agents_using(&self.display_uses(cx)).len(),
+            agents_lose: agent_screen_model::update::agents_lose(&self.display_uses(cx)).len(),
         };
         if update_state.pending.is_none()
             && self.confirm == Some(agent_screen_model::settings::Confirm::Restart)

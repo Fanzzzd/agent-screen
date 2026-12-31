@@ -279,7 +279,7 @@ fn end_transaction_builder_tracks_handovers_turns_and_ineligible_reconciliation(
         build_end_transaction(&displays, 7, &[101], &[], Some(seed)).unwrap();
     assert!(seeded_concurrent.is_empty());
     assert_eq!(tx.state(), EndDisplayState::Returning);
-    assert!(!tx.allows_sweep());
+    assert!(tx.has_returning());
     assert_eq!(tx.returning_ids(), vec![100, 101]);
     assert_eq!(tx.handovers[&100].app.as_deref(), Some("Notes"));
     assert_eq!(tx.handovers[&101].app.as_deref(), Some("Mail"));
@@ -315,7 +315,7 @@ fn end_transaction_builder_tracks_handovers_turns_and_ineligible_reconciliation(
     // All handovers settled; non-handover window 102 keeps display 7 in Review.
     let settled = reg.get(7, lt).unwrap();
     assert_eq!(settled.state(), EndDisplayState::Review);
-    assert!(settled.allows_sweep());
+    assert!(!settled.has_returning());
     assert_eq!(settled.returned_ids(), vec![100]);
     assert!(settled.handed_off.contains(&101));
 }
@@ -432,7 +432,7 @@ fn in_flight_take_back_stays_returning_until_success_callback() {
     // Only Handover 300 (not Launched 301) seeds into the transaction as `Returning`.
     let (tx7, seeded7) = build_end_transaction(&displays, 7, &[], &[300, 301], None).unwrap();
     assert_eq!(tx7.state(), EndDisplayState::Returning);
-    assert!(!tx7.allows_sweep());
+    assert!(tx7.has_returning());
     assert_eq!(tx7.returning_ids(), vec![300]);
     assert_eq!(seeded7, vec![300]);
 
@@ -445,7 +445,7 @@ fn in_flight_take_back_stays_returning_until_success_callback() {
     reg.update(7, lt7, |tx| tx.confirm_returned(300)).unwrap();
     let done = reg.get(7, lt7).unwrap();
     assert_eq!(done.state(), EndDisplayState::Returned);
-    assert!(done.allows_sweep());
+    assert!(!done.has_returning());
     assert_eq!(done.returned_ids(), vec![300]);
 }
 
@@ -475,7 +475,7 @@ fn in_flight_take_back_fails_when_give_back_restores_record() {
 
     let (tx8, seeded8) = build_end_transaction(&displays, 8, &[], &[302], None).unwrap();
     assert_eq!(tx8.state(), EndDisplayState::Returning);
-    assert!(!tx8.allows_sweep());
+    assert!(tx8.has_returning());
     assert_eq!(seeded8, vec![302]);
 
     let mut reg = EndTransactions::new();
@@ -491,7 +491,7 @@ fn in_flight_take_back_fails_when_give_back_restores_record() {
     .unwrap();
     let done = reg.get(8, lt8).unwrap();
     assert_eq!(done.state(), EndDisplayState::Failed);
-    assert!(done.allows_sweep());
+    assert!(!done.has_returning());
     assert!(done.returned_ids().is_empty());
     assert_eq!(done.failed_handovers().len(), 1);
 }
@@ -548,7 +548,7 @@ fn in_flight_first_window_turn_transfer_defers_source_transaction_until_rollback
     let moving7 = displays.turn_leaving(7);
     let (tx7, _) = build_end_transaction(&displays, 7, &moving7, &[], None).unwrap();
     assert_eq!(tx7.state(), EndDisplayState::Returning);
-    assert!(!tx7.allows_sweep());
+    assert!(tx7.has_returning());
     assert_eq!(tx7.returning_ids(), vec![400]);
     assert_eq!(
         tx7.handovers[&400].state,
@@ -611,7 +611,7 @@ fn in_flight_first_window_turn_transfer_defers_source_transaction_until_commit()
     let moving9 = displays.turn_leaving(9);
     let (tx9, _) = build_end_transaction(&displays, 9, &moving9, &[], None).unwrap();
     assert_eq!(tx9.state(), EndDisplayState::Returning);
-    assert!(!tx9.allows_sweep());
+    assert!(tx9.has_returning());
     assert_eq!(tx9.returning_ids(), vec![402]);
 
     let mut reg = EndTransactions::new();

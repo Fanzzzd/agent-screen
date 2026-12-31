@@ -334,18 +334,6 @@ pub fn effect(before: Watch, after: Watch) -> Effect {
     }
 }
 
-/// Whether a click beside the user's window goes in as a press on the
-/// element under it: only when the element lists `AXPress`. An element
-/// found only by its role (`press_anyway`) may ignore the press: Dia lists
-/// no `AXPress` on a page's elements and ignored every press, 0 of 14
-/// (#219). Pressing it anyway left the agent unable to tell whether it
-/// acted, and a retry could submit twice. Such a click waits in the
-/// Input Queue for the app to leave the front instead, and then goes in
-/// as a posted click.
-pub fn press_goes_in(listed: bool) -> bool {
-    listed
-}
-
 /// How `act_on_element`'s press reaches an element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElementPress {
@@ -412,8 +400,8 @@ pub fn press_still_bound(aimed: (u32, u32), now: Option<(u32, u32)>, own: &[u32]
 /// How a click checked as it goes out ended, from whether any press of it
 /// went out (`delivered`), whether one was held back because the user's
 /// window of the app took focus (`front_took`), and whether one was held
-/// back because the element's window was no longer at the point
-/// (`moved`).
+/// back because the element's window was no longer at the point or the
+/// pop-up there moved (`moved`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClickEnd {
     /// Every press went out.

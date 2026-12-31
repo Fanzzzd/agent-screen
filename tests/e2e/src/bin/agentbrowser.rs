@@ -27,10 +27,10 @@
 use std::process::ExitCode;
 use std::sync::Arc;
 
-use agent_screen_tests::agentbrowser_cases::{Log, agents_profile, browser, pids, serve, test};
+use agent_screen_tests::agentbrowser_cases::{Log, browser, pids, serve, test};
 use agent_screen_tests::{
-    e2e_eprintln, e2e_main, json, out, quit_profile, run, running_headed, skip, start_test_app,
-    stop_test_app,
+    agents_profile_dir, e2e_eprintln, e2e_main, json, out, quit_profile, run, running_headed, skip,
+    start_test_app, stop_test_app,
 };
 
 fn main() -> ExitCode {
@@ -62,7 +62,7 @@ fn main() -> ExitCode {
                 return ExitCode::FAILURE;
             }
         };
-        let profile = agents_profile(b.bundle_id);
+        let profile = agents_profile_dir(b.bundle_id);
         let user_profile = out().join("agentbrowser-user-profile");
         run(|| {
             // Beside your Dia, a refusal fails the test and records nothing,

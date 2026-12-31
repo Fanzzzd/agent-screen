@@ -19,6 +19,11 @@ use std::time::Duration;
 mod tree;
 pub(crate) use tree::sample_uia_tree;
 
+/// The sample window's process. `transfer_candidates` skips windows of its own
+/// process, and Windows hands out small multiples of 4, so a plausible id is
+/// sometimes the test's own. This one is odd and above Linux's and macOS's limits.
+pub(crate) const SAMPLE_PID: u32 = 4_200_001;
+
 pub(crate) type SendClickCall = (u64, u64, i32, i32, MouseButton, u8, Vec<u16>);
 pub(crate) type SendDragCall = (u64, u64, DragPath, Vec<u16>);
 pub(crate) type SendScrollCall = (u64, u64, i32, i32, f64, f64, Vec<u16>);
@@ -104,6 +109,8 @@ pub(crate) struct SemanticState {
     pub(crate) inspect_hook: Option<Arc<dyn Fn() + Send + Sync>>,
     /// Runs between the first change of an element action and its last.
     pub(crate) uia_step_hook: Option<Arc<dyn Fn() + Send + Sync>>,
+    /// The lists around an element that `locate` finds.
+    pub(crate) uia_around: Vec<ScreenRect>,
     pub(crate) fail_send_input: bool,
     pub(crate) fail_delivery: Option<Failure>,
     pub(crate) fail_ping: bool,
@@ -137,7 +144,7 @@ impl SemanticMockBackend {
         });
         st.windows.push(WindowInfo {
             hwnd: 9001,
-            pid: 4200,
+            pid: SAMPLE_PID,
             title: "Sample App".into(),
             class_name: "SampleClass".into(),
             bounds: ScreenRect::new(2600, -1000, 1000, 700),
@@ -146,7 +153,7 @@ impl SemanticMockBackend {
             cloaked: false,
         });
         st.process_names
-            .insert(4200, r"C:\Program Files\Sample\sample.exe".into());
+            .insert(SAMPLE_PID, r"C:\Program Files\Sample\sample.exe".into());
         st.uia_trees.insert(9001, sample_uia_tree());
         Arc::new(Self {
             state: Mutex::new(st),
@@ -671,6 +678,10 @@ impl HostBackend for SemanticMockBackend {
                     Err(UiaError::UnsupportedAction("no Invoke pattern".into()))
                 }
             }
+            UiaAction::Locate => Ok(UiaActionOutcome::Located {
+                bounds: node.bounds,
+                around: st.uia_around.clone(),
+            }),
             UiaAction::ReadText => Ok(UiaActionOutcome::ReadText {
                 text: node.value,
                 selected: Some("notes".into()),

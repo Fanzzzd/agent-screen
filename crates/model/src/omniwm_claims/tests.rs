@@ -80,8 +80,8 @@ fn an_ack_requires_every_part_of_the_generation_identity() {
         "4E2BD994-4F81-47B0-A31A-C1E17A58B392",
         11
     ));
-    assert_eq!(ack.window_skip(9001, 8123), Some("windowNotPresent"));
-    assert_eq!(ack.window_skip(9001, 1), None);
+    assert_eq!(ack.window_skip(9001), Some("windowNotPresent"));
+    assert_eq!(ack.window_skip(9002), None);
 }
 
 #[test]

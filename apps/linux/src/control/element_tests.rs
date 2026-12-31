@@ -3,9 +3,12 @@
 
 mod app;
 mod delivery;
+mod identity;
+mod session;
+mod silence;
 mod takeover;
 
-use self::app::{APP, BUTTON, ENTRY, FRAME, LINK, Node, PANEL, World};
+use self::app::{APP, BUTTON, ENTRY, FRAME, LINK, LIST, Node, PANEL, World};
 use crate::control::{Reply, dispatch::handle_request};
 use crate::core::Core;
 use crate::core::display::{LaunchRegistry, LinuxDisplay, TakeoverState, click_lands};
@@ -14,7 +17,7 @@ use crate::linux::capture::CaptureHandle;
 use crate::linux::compositor::HeadlessCompositor;
 use crate::linux::dbus::PrivateBus;
 use crate::linux::elements::Elements;
-use crate::linux::input::{Device, InputCommand, InputHandle, TaskCancel};
+use crate::linux::input::{Device, Held, InputCommand, InputHandle, MouseButton, TaskCancel};
 use crate::linux::sway_ipc::{encode_frame, read_frame};
 use agent_screen_mcp::ledger::Ledger;
 use parking_lot::Mutex;
@@ -45,7 +48,7 @@ struct Recorder {
     fail: Arc<Mutex<Option<Failure>>>,
     releases: Arc<Semaphore>,
     sent_any: bool,
-    button_down: bool,
+    held: Arc<Mutex<Held>>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -57,6 +60,7 @@ enum Failure {
 impl Device for Recorder {
     fn execute(&mut self, cmd: InputCommand, cancel: &TaskCancel<'_>) -> anyhow::Result<()> {
         self.sent_any = false;
+        self.held.lock().begin();
         let hold = self.hold.lock().take();
         if let Some(until) = hold {
             self.began.send(())?;
@@ -70,8 +74,8 @@ impl Device for Recorder {
         }
         match cmd {
             InputCommand::Click { x, y, .. } => self.clicks.lock().push((x, y)),
-            InputCommand::MouseDown { .. } => self.button_down = true,
-            InputCommand::MouseUp { .. } => self.button_down = false,
+            InputCommand::MouseDown { .. } => self.held.lock().button(MouseButton::Left, true),
+            InputCommand::MouseUp { .. } => self.held.lock().button(MouseButton::Left, false),
             _ => {}
         }
         Ok(())
@@ -81,8 +85,17 @@ impl Device for Recorder {
         self.sent_any
     }
 
+    fn roll_back(&mut self) {
+        let mut held = self.held.lock();
+        for button in held.own() {
+            held.button(button, false);
+            self.sent_any = true;
+        }
+    }
+
     fn release_held_state(&mut self) {
-        self.sent_any |= std::mem::take(&mut self.button_down);
+        self.held.lock().keep_nothing();
+        self.roll_back();
         self.releases.add_permits(1);
     }
 }
@@ -191,9 +204,10 @@ struct Desk {
     began: tokio::sync::Mutex<UnboundedReceiver<()>>,
     hold: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     fail: Arc<Mutex<Option<Failure>>>,
-    /// Each time the device was told to let go of what it holds.
+    /// Each time the device was told to let go of all it holds.
     releases: Arc<Semaphore>,
-    _app: zbus::Connection,
+    held: Arc<Mutex<Held>>,
+    app: zbus::Connection,
 }
 
 impl Desk {
@@ -224,6 +238,7 @@ impl Desk {
         let hold = Arc::<Mutex<_>>::default();
         let fail = Arc::<Mutex<_>>::default();
         let releases = Arc::new(Semaphore::new(0));
+        let held = Arc::<Mutex<_>>::default();
         let (began_tx, began) = unbounded_channel();
         let recorder = Recorder {
             clicks: clicks.clone(),
@@ -232,7 +247,7 @@ impl Desk {
             fail: fail.clone(),
             releases: releases.clone(),
             sent_any: false,
-            button_down: false,
+            held: held.clone(),
         };
         let elements = Elements::default();
         let in_takeover = Arc::new(AtomicBool::new(false));
@@ -289,7 +304,8 @@ impl Desk {
             hold,
             fail,
             releases,
-            _app: app,
+            held,
+            app,
         })
     }
 
@@ -355,6 +371,11 @@ impl Desk {
         let (go, until) = mpsc::channel();
         *self.hold.lock() = Some(until);
         go
+    }
+
+    /// Whether the left button is down.
+    fn button_down(&self) -> bool {
+        self.held.lock().is_down(MouseButton::Left)
     }
 
     async fn input_began(&self) {
@@ -488,6 +509,35 @@ async fn a_click_goes_to_where_its_element_is_by_then() {
     before.await.unwrap().unwrap();
     press.await.unwrap().unwrap();
     assert_eq!(*desk.clicks.lock(), [(340.0, 210.0)]);
+}
+
+#[tokio::test(flavor = "multi_thread")]
+async fn a_drag_learns_where_its_element_is_by_then() {
+    let desk = Desk::open().await;
+    let tile = desk.number(SECOND, "Tile").await;
+    desk.world
+        .change("/second/tile", |n| n.extents = (220, 100, 40, 20));
+    let place = desk.act(SECOND, tile, "locate").await.unwrap();
+    assert_eq!(place["at"], json!([340.0, 210.0, 40.0, 20.0]));
+    assert_eq!(place["shown"], place["at"]);
+
+    // Scrolled halfway out of its list, then all the way.
+    desk.world.change("/first/box", |n| {
+        n.role = LIST;
+        n.extents = (0, 0, 400, 170);
+    });
+    let field = desk.number(FIRST, "Message").await;
+    let place = desk.act(FIRST, field, "locate").await.unwrap();
+    assert_eq!(place["at"], json!([250.0, 170.0, 200.0, 40.0]));
+    assert_eq!(place["shown"], json!([250.0, 160.0, 200.0, 20.0]));
+    // The list starts at the row's end, an odd height down.
+    desk.world
+        .change("/first/field", |n| n.extents = (150, 145, 200, 25));
+    desk.world
+        .change("/first/box", |n| n.extents = (0, 170, 400, 100));
+    let hidden = desk.act(FIRST, field, "locate").await.unwrap_err();
+    assert!(hidden.message.contains("out of view"), "{hidden}");
+    assert!(desk.clicks.lock().is_empty());
 }
 
 #[tokio::test(flavor = "multi_thread")]

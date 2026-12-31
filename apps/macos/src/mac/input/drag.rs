@@ -2,15 +2,11 @@ use super::routing::{Hit, hits_fresh, topmost_hit_in};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
-/// Reads the live on-screen window and remote-panel state under a drag
-/// before each event, via [`hits_fresh`].
-#[derive(Default)]
-pub(crate) struct DragSight;
 
 pub(super) type PanelKey = (WindowTarget, i64, Rect);
 
 /// The windows under a drag at one moment, from `DragSight::look`.
-pub(crate) struct DragScene {
+pub(crate) struct DragSight {
     pub(super) hits: Vec<Hit>,
     pub(super) source: WindowTarget,
     pub(super) drop: WindowTarget,
@@ -22,21 +18,15 @@ impl DragSight {
     /// and `drop` are the windows the drag starts and ends in on `area`.
     /// Always reads `cg::remote_panels()` live so a hosted view swapped behind
     /// an unmoved host window can never bypass live Protected App checks.
-    #[expect(
-        clippy::unused_self,
-        reason = "callers hold a DragSight to read scenes through; the reads keep no state"
-    )]
-    pub(crate) fn look(&self, source: WindowTarget, drop: WindowTarget, area: Rect) -> DragScene {
-        DragScene {
+    pub(crate) fn look(source: WindowTarget, drop: WindowTarget, area: Rect) -> Self {
+        Self {
             hits: hits_fresh(),
             source,
             drop,
             area,
         }
     }
-}
 
-impl DragScene {
     /// A window's frame, None when it isn't on screen as a window a press
     /// can reach.
     pub(crate) fn frame(&self, window_id: u32) -> Option<Rect> {

@@ -1,14 +1,17 @@
 use super::{
     ACTION_TIMEOUT, Start, UiaAction, UiaActionOutcome, UiaError, UiaNode, UiaPatterns,
-    UiaRuntimeId, UiaTreeRead, UiaWalkStep, classify_uia_hresult, extended,
+    UiaRuntimeId, UiaTreeRead, UiaWalkStep, classify_uia_hresult, extended, hides_overflow,
 };
 use crate::win::background::{self, Began, Step};
 use crate::win::ccd::ScreenRect;
-use crate::win::windows::WindowError;
 use agent_screen_model::tree::{MAX_DEPTH, MAX_VISITS, TruncationReasons};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use windows::Win32::Foundation::{HWND, POINT, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+
+#[path = "uia_win/classic.rs"]
+mod classic;
+use classic::{click_element, raises_its_window, text_box, write_text};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -20,10 +23,11 @@ use windows::Win32::UI::Accessibility::{
     CUIAutomation, ExpandCollapseState_Expanded, ExpandCollapseState_PartiallyExpanded,
     IUIAutomation, IUIAutomationElement, IUIAutomationExpandCollapsePattern,
     IUIAutomationInvokePattern, IUIAutomationRangeValuePattern, IUIAutomationScrollItemPattern,
-    IUIAutomationSelectionItemPattern, IUIAutomationTextPattern, IUIAutomationTogglePattern,
-    IUIAutomationTreeWalker, IUIAutomationValuePattern, UIA_ExpandCollapsePatternId,
-    UIA_InvokePatternId, UIA_RangeValuePatternId, UIA_ScrollItemPatternId,
-    UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId, UIA_ValuePatternId,
+    IUIAutomationScrollPattern, IUIAutomationSelectionItemPattern, IUIAutomationTextPattern,
+    IUIAutomationTogglePattern, IUIAutomationTreeWalker, IUIAutomationValuePattern,
+    UIA_ExpandCollapsePatternId, UIA_InvokePatternId, UIA_RangeValuePatternId,
+    UIA_ScrollItemPatternId, UIA_ScrollPatternId, UIA_SelectionItemPatternId, UIA_TextPatternId,
+    UIA_TogglePatternId, UIA_ValuePatternId,
 };
 use windows::core::{BOOL, BSTR};
 
@@ -231,11 +235,7 @@ fn read_node_recursive(
         let name = elem
             .CurrentName()
             .map_or_else(|_| String::new(), |b| b.to_string());
-        let bounds = elem.CurrentBoundingRectangle().ok().and_then(|r| {
-            let w = u32::try_from(r.right.saturating_sub(r.left)).ok()?;
-            let h = u32::try_from(r.bottom.saturating_sub(r.top)).ok()?;
-            (w > 0 && h > 0).then(|| ScreenRect::new(r.left, r.top, w, h))
-        });
+        let bounds = bounds_of(elem);
         let enabled = elem.CurrentIsEnabled().is_ok_and(BOOL::as_bool);
         let focused = elem.CurrentHasKeyboardFocus().is_ok_and(BOOL::as_bool);
         // Fail closed: if UIA cannot report `IsPassword`, treat the control as a password field.
@@ -374,7 +374,7 @@ pub(super) fn perform_uia_action(
     };
     leaves_passwords()?;
 
-    let front = (!matches!(action, UiaAction::ReadText))
+    let front = (!matches!(action, UiaAction::ReadText | UiaAction::Locate))
         .then(|| background::UserFront::guard(hwnd, Some(ACTION_TIMEOUT)))
         .transpose()
         .map_err(|refused| UiaError::Platform(refused.to_string()))?;
@@ -426,134 +426,6 @@ pub(super) fn perform_uia_action(
         execute_pattern(hwnd, &walker, &elem, how, start, began)
     };
     done.map_err(|why| refused.take().unwrap_or(why))
-}
-
-/// Windows presses and focuses classic controls on their behalf, and brings their window
-/// to the user's front to do it.
-fn raises_its_window(elem: &IUIAutomationElement) -> bool {
-    // SAFETY: reads a property of a valid element.
-    let framework =
-        unsafe { elem.CurrentFrameworkId() }.map_or_else(|_| String::new(), |f| f.to_string());
-    matches!(framework.as_str(), "Win32" | "WinForm")
-}
-
-/// The window an element is, unless another one draws it.
-fn own_window(elem: &IUIAutomationElement) -> Option<u64> {
-    // SAFETY: reads a property of a valid element.
-    let window = unsafe { elem.CurrentNativeWindowHandle() }.ok()?;
-    (!window.is_invalid()).then_some(window.0 as usize as u64)
-}
-
-/// `elem` and the elements around it, from the inside out.
-fn around(
-    walker: &IUIAutomationTreeWalker,
-    elem: &IUIAutomationElement,
-) -> impl Iterator<Item = IUIAutomationElement> {
-    std::iter::successors(Some(elem.clone()), |at| {
-        // SAFETY: reads the parent of a valid element.
-        unsafe { walker.GetParentElement(at) }.ok()
-    })
-    .take(16)
-}
-
-/// Whether `control` shows `elem`, or a part of it, at a point.
-fn shows(
-    uia: &IUIAutomation,
-    walker: &IUIAutomationTreeWalker,
-    (elem, control): (&IUIAutomationElement, u64),
-    (x, y): (i32, i32),
-) -> bool {
-    // SAFETY: hit-tests a screen point.
-    let Ok(top) = (unsafe { uia.ElementFromPoint(POINT { x, y }) }) else {
-        return false;
-    };
-    let same = |a: &IUIAutomationElement| {
-        // SAFETY: compares two valid elements.
-        unsafe { uia.CompareElements(a, elem) }.is_ok_and(BOOL::as_bool)
-    };
-    around(walker, &top).find_map(|a| own_window(&a)) == Some(control)
-        && around(walker, &top).any(|a| same(&a))
-}
-
-/// Press a classic control by clicking it in the background, where nothing covers it.
-fn click_element(
-    hwnd: u64,
-    walker: &IUIAutomationTreeWalker,
-    elem: &IUIAutomationElement,
-    start: impl Fn(Step) -> Result<(), UiaError>,
-    began: &Began,
-) -> Result<UiaActionOutcome, UiaError> {
-    // SAFETY: reads properties of a valid element.
-    let (offscreen, bounds) =
-        unsafe { (elem.CurrentIsOffscreen(), elem.CurrentBoundingRectangle()) };
-    let bounds = bounds.map_err(|e| UiaError::Platform(format!("BoundingRectangle: {e}")))?;
-    if offscreen.is_ok_and(BOOL::as_bool) {
-        return Err(UiaError::InvalidArgument(
-            "the element is scrolled out of view; scroll to it first".into(),
-        ));
-    }
-    let own = own_window(elem);
-    let control = around(walker, elem)
-        .find_map(|e| own_window(&e))
-        .ok_or(UiaError::WindowUnavailable(hwnd))?;
-    let uia = create_automation()?;
-    let (width, height) = (bounds.right - bounds.left, bounds.bottom - bounds.top);
-    let mut result = Err(WindowError::Covered(hwnd));
-    for (across, down) in [(2, 2), (1, 2), (3, 2), (2, 1), (2, 3)] {
-        let at = (
-            bounds.left + width * across / 4,
-            bounds.top + height * down / 4,
-        );
-        let shown = || own.is_some() || shows(&uia, walker, (elem, control), at);
-        if !shown() {
-            continue;
-        }
-        let target = (control, own.is_none());
-        // The control may show something else there by the time the press goes out.
-        let moved = Cell::new(false);
-        let start = |step| {
-            if step == Step::LetGo {
-                return start(step).is_ok();
-            }
-            if step != Step::Check && !shown() {
-                moved.set(true);
-            }
-            !moved.get() && start(step).is_ok()
-        };
-        result = background::click_control(hwnd, target, at, &start, began);
-        if moved.get() {
-            result = Err(WindowError::Covered(hwnd));
-        }
-        if !matches!(result, Err(WindowError::Covered(_))) {
-            break;
-        }
-    }
-    result.map_err(|e| UiaError::Platform(e.to_string()))?;
-    Ok(UiaActionOutcome::Done)
-}
-
-/// The classic text box that `elem` is or contains, as an editable combo box does.
-fn text_box(
-    elem: &IUIAutomationElement,
-    unrestricted: bool,
-) -> Result<Option<background::TextBox>, UiaError> {
-    own_window(elem).map_or(Ok(None), |control| {
-        background::text_box_in(control, unrestricted)
-            .map_err(|e| UiaError::Platform(e.to_string()))
-    })
-}
-
-/// Write into a classic text box, which keeps its undo history and tells its app.
-fn write_text(
-    hwnd: u64,
-    control: background::TextBox,
-    text: &str,
-    replace: bool,
-    start: impl Fn(Step) -> Result<(), UiaError>,
-) -> Result<UiaActionOutcome, UiaError> {
-    background::write_text(hwnd, control, text, replace, &|step| start(step).is_ok())
-        .map_err(|e| UiaError::Platform(e.to_string()))?;
-    Ok(UiaActionOutcome::Done)
 }
 
 unsafe fn execute_press(
@@ -612,6 +484,43 @@ unsafe fn execute_press(
     Err(UiaError::UnsupportedAction(
         "element exposes no Invoke, Toggle, SelectionItem, or ExpandCollapse pattern".into(),
     ))
+}
+
+/// The element's place on the screen, if it has any.
+unsafe fn bounds_of(elem: &IUIAutomationElement) -> Option<ScreenRect> {
+    // SAFETY: a property read on a valid COM `IUIAutomationElement`.
+    let r = unsafe { elem.CurrentBoundingRectangle() }.ok()?;
+    let w = u32::try_from(r.right.saturating_sub(r.left)).ok()?;
+    let h = u32::try_from(r.bottom.saturating_sub(r.top)).ok()?;
+    (w > 0 && h > 0).then(|| ScreenRect::new(r.left, r.top, w, h))
+}
+
+/// The bounds of every ancestor that shows its children only inside them.
+fn bounds_around(elem: &IUIAutomationElement) -> Result<Vec<ScreenRect>, UiaError> {
+    let uia = create_automation()?;
+    // SAFETY: walking the control view up from a valid element.
+    unsafe {
+        let walker = uia
+            .ControlViewWalker()
+            .map_err(|e| UiaError::Platform(format!("ControlViewWalker: {e}")))?;
+        let mut around = Vec::new();
+        let mut next = walker.GetParentElement(elem).ok();
+        for _ in 0..MAX_DEPTH {
+            let Some(parent) = next else { break };
+            let scrolls = parent
+                .GetCurrentPatternAs::<IUIAutomationScrollPattern>(UIA_ScrollPatternId)
+                .is_ok();
+            if scrolls
+                || parent
+                    .CurrentControlType()
+                    .is_ok_and(|t| hides_overflow(t.0))
+            {
+                around.extend(bounds_of(&parent));
+            }
+            next = walker.GetParentElement(&parent).ok();
+        }
+        Ok(around)
+    }
 }
 
 unsafe fn execute_read_text(elem: &IUIAutomationElement) -> UiaActionOutcome {
@@ -734,6 +643,13 @@ unsafe fn execute_pattern(
                     .map_err(|e| UiaError::Platform(format!("SetValue(insert): {e}")))?;
                 Ok(UiaActionOutcome::Done)
             }
+            UiaAction::Locate => {
+                start(Step::Check)?;
+                Ok(UiaActionOutcome::Located {
+                    bounds: bounds_of(elem),
+                    around: bounds_around(elem)?,
+                })
+            }
             UiaAction::ReadText => {
                 start(Step::Check)?;
                 Ok(execute_read_text(elem))
@@ -749,32 +665,42 @@ unsafe fn execute_pattern(
                     .map_err(|e| UiaError::Platform(format!("ScrollIntoView: {e}")))?;
                 Ok(UiaActionOutcome::Done)
             }
-            UiaAction::Increment | UiaAction::Decrement => {
-                let pat = elem
-                    .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
-                    .map_err(|_| {
-                        UiaError::UnsupportedAction("element exposes no RangeValuePattern".into())
-                    })?;
-                let cur = pat
-                    .CurrentValue()
-                    .map_err(|e| UiaError::Platform(format!("RangeValue.CurrentValue: {e}")))?;
-                let step = pat
-                    .CurrentSmallChange()
-                    .unwrap_or(1.0)
-                    .abs()
-                    .max(f64::EPSILON);
-                let min = pat.CurrentMinimum().unwrap_or(f64::MIN);
-                let max = pat.CurrentMaximum().unwrap_or(f64::MAX);
-                let next = if matches!(action, UiaAction::Increment) {
-                    (cur + step).min(max)
-                } else {
-                    (cur - step).max(min)
-                };
-                start(Step::Act)?;
-                pat.SetValue(next)
-                    .map_err(|e| UiaError::Platform(format!("RangeValue.SetValue: {e}")))?;
-                Ok(UiaActionOutcome::Done)
-            }
+            UiaAction::Increment => execute_range_step(elem, true, start),
+            UiaAction::Decrement => execute_range_step(elem, false, start),
         }
+    }
+}
+
+unsafe fn execute_range_step(
+    elem: &IUIAutomationElement,
+    increment: bool,
+    start: impl Fn(Step) -> Result<(), UiaError>,
+) -> Result<UiaActionOutcome, UiaError> {
+    // SAFETY: querying and updating COM RangeValuePattern on the caller's validated element.
+    unsafe {
+        let pat = elem
+            .GetCurrentPatternAs::<IUIAutomationRangeValuePattern>(UIA_RangeValuePatternId)
+            .map_err(|_| {
+                UiaError::UnsupportedAction("element exposes no RangeValuePattern".into())
+            })?;
+        let cur = pat
+            .CurrentValue()
+            .map_err(|e| UiaError::Platform(format!("RangeValue.CurrentValue: {e}")))?;
+        let step = pat
+            .CurrentSmallChange()
+            .unwrap_or(1.0)
+            .abs()
+            .max(f64::EPSILON);
+        let min = pat.CurrentMinimum().unwrap_or(f64::MIN);
+        let max = pat.CurrentMaximum().unwrap_or(f64::MAX);
+        let next = if increment {
+            (cur + step).min(max)
+        } else {
+            (cur - step).max(min)
+        };
+        start(Step::Act)?;
+        pat.SetValue(next)
+            .map_err(|e| UiaError::Platform(format!("RangeValue.SetValue: {e}")))?;
+        Ok(UiaActionOutcome::Done)
     }
 }

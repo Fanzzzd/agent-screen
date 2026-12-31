@@ -1,5 +1,90 @@
 # Changelog
 
+## 0.1.64 (2026-12-29)
+
+### Features
+
+- Agents finish work on screen sooner. `launch_app` now makes the agent's display when it has none and returns a screenshot, where agents used to make three calls before they saw the app. `computer` takes a list of next actions in `then`, so an agent can fill in a form in one call. An action without a screenshot no longer waits half a second: Agent Screen goes on as soon as the app has reacted and the display is still.
+- Agents answer sooner at the end of a task on screen. They used to make extra calls to mark each window and close their display before they replied. Now an agent can say with its last action whether to keep or close the windows, and the display ends by itself a minute later unless the agent goes on.
+- Removing a phone, disconnecting its agent, detaching one of your screens and quitting or reopening Agent Screen used to cut off a working agent at once. Each now asks first and names the agents still using it; Cancel leaves them working. With no agent using it, nothing asks.
+- The Viewer's × sat in the corner of the whole panel, so with several Agent Displays open you couldn't tell which one it would close. Now every display in the sidebar and in Peek has its own ×, always in view and named for its display. A new button folds the sidebar away for a bigger picture; while it is folded, or with one display open, the header shows Close for the display you are looking at. After you close a display, the Viewer moves to the one beside it instead of the first in the list.
+- Switching the macOS Viewer to another agent's display used to mean closing it and going back to Peek. With two or more Agent Displays open, the Viewer now lists them on its right, live, with each task's name and who controls it. Click one to switch. The Viewer keeps the size you dragged it to when the next display has the same shape.
+
+#### On Mac, Agent Displays now stay through an update. Restart to Update used to end every display agents were using, move their windows to your screen and make agents start over. Now the displays, their windows and the agents' own browser stay as they are while the new version opens, which takes a few seconds, and agents go on where they were. Links to a display's web preview keep working too.
+
+Restart to Update asks again only when an agent is using a phone or your own screen, as those disconnect.
+
+This starts with the update after this one: the version you have now still ends its displays when it restarts. Quitting Agent Screen removes its displays as before.
+
+### Fixes
+
+- On Mac, with "Allow agents on your screens" and "No restrictions" both on, agents can now find their way to macOS's prompts. Before, a prompt on an agent's display only told the agent to ask you, and one your window manager had parked out of view stayed there. Now the agent is told to answer it on your screen, and a parked prompt comes back into view. In YOLO nothing asks you first.
+- An agent's second page in Chrome no longer fails now and then with "Google Chrome quit as it started". Agent Screen sometimes missed that the agents' Chrome was already running and started another one, which quit at once. It now recognizes its own Chrome by its connection to it.
+- Agents now read clearer rules about waiting and finishing. They used to sleep for a fixed time, leave windows for you to sort, or work around an Agent Screen error without telling you. The tool descriptions now tell them to wait for the window to change, to keep waiting when their input is still queued, to mark each window keep or close before they end the display, and to report internal errors.
+- On Mac, a Chrome window an agent opens no longer stays behind another Chrome window on the agent's display after that other Chrome briefly takes the front. The agent then clicked and typed in the wrong window.
+- App notes survive a failed read. If Agent Screen couldn't read the saved notes when it first needed them, the next note an agent or you changed replaced all of them. It now changes nothing and tells the agent to try again.
+- An app that makes its window only once it is shown no longer stays hidden, with no window, when an agent opens it. Its window opens on the agent's display.
+- `act_on_element` no longer refuses a call that says `real_input: false` for an action that never uses the real pointer.
+- On Mac, ending a display could report that a window failed to return after its app had already closed it. Agent Screen now releases that window even when the app keeps it in memory. If a window really fails to return, Agent Screen looks up the app name even when the window is off screen.
+- With the lid closed and no monitor connected, agents can make and keep Agent Displays. Before, every new one failed because there was no screen of yours to park it beside. When your screen comes back, their windows also stay where they were on them; some ended up partly off their display.
+- A Help Card that closed while it was opening could leave a gray shadow below the menu bar. The card and its shadow now disappear together when the request ends.
+- The message about an iPhone's missing developer services no longer says "iOS iOS 27+".
+- When macOS refused to let Agent Screen hold your keys during an app launch once, Agent Screen never tried again until it restarted, and keys you typed could reach the launching app. It now tries again at the next launch.
+- On Mac, a cancelled launch could still move a window, and an old launch task could stop watching an app after it moved to another display. Agent Screen now revokes permission on cancellation and ignores results from the old display. When an agent ends a display and its app moves to another display in the same session, late windows follow the app. Closing the display yourself still stops the watch.
+- On Linux, one app that stopped responding could hold up reading and using every other app on the same Agent Display for up to 25 seconds per request. Agent Screen now leaves other apps out of it and gives up on the hung one within seconds. If it cannot tell which app a window belongs to, it says so instead of reading another app's window with the same name. Text that could not be read is now an error, where it used to look like an empty field. A button press the app did not confirm is no longer followed by a second click, and the agent is told to check first. Cancelling one click, key or typing call no longer stops the agent's other calls, and lets go only of what that call pressed: a mouse button held for a drag stays down.
+- On Linux, `AGENTSCREEN_LANG=en` or `AGENTSCREEN_LANG=zh` now sets the language of Agent Screen's own windows. Before, only the system locale counted, so the variable that works on Mac and Windows did nothing. Without it, the system locale still decides.
+- On Linux, listing or moving a window while the display's compositor is slow to answer no longer holds up the app's other work. Before, one slow window list or move could freeze other agents' calls and the control server for up to 3 seconds. Now only that call waits.
+- On Linux, a screenshot zoom `region` that is backwards or reaches outside the screenshot, such as `[100, 100, 50, 50]` or `[0, 0, 9999, 9999]`, now fails with an error that names the screenshot size. Before, it returned a tiny or wrongly cropped image as if it had worked, so an agent could act on a picture that was not what it asked for. This matches Mac.
+- On Mac, plugging in or waking a monitor no longer leaves an agent's windows on your screen. Before, some apps, such as Firefox, answered the display change by shrinking their windows onto your main screen, and those windows stayed there or came back at another place and size. Now they go back to the agent's display where they were. A window you took back, kept, or may have moved yourself in the meantime stays where it is.
+- With OmniWM on a Mac, one window that OmniWM could not settle stopped agents from getting a new display, and the first display after Agent Screen started could time out while OmniWM was slow. Displays no longer wait for windows, and Agent Screen no longer uses up that time with an empty claim at startup. If OmniWM reports that a window has not settled yet, Agent Screen keeps waiting for it. It still never moves a window without OmniWM's confirmation. A timeout now says which claim OmniWM last confirmed.
+- With OmniWM's External Claims on, a pop-up that an app had hidden, such as Outlook's search suggestions, stopped agents from opening or moving any other window: each try waited 5 seconds and failed. Agent Screen now sets such a pop-up aside, still claimed, so other windows open and move as usual.
+- Now and then, opening an app for an agent stopped with "the user intervened" though nobody had touched it, or went on without telling OmniWM, as if OmniWM had quit. macOS had failed to find a running app for a moment. Agent Screen now recognizes the app by its process instead.
+- With OmniWM running, Agent Screen's memory no longer grows while it sits idle. It gained about 30 MB an hour, day and night, until it was restarted.
+- On Android, an old element number could tap a different control after a refresh or a change of session. Agent Screen now rejects stale numbers. If you take over between an agent's tap and typing, the agent stops before entering text, even if you already handed control back.
+- On Mac, an agent that takes over a window of yours now hears whether it stayed on the agent's display. Before, it was told the window was there even when your window manager had already taken it back, or was given its old position. When it goes back to your screen, it is yours again and Agent Screen stops moving it. OmniWM 0.9.7 leaves agents' windows alone once you turn on External Claims in its settings.
+- Agent Screen no longer runs Xcode's `simctl` every few seconds to look for iOS Simulators. It asks again when a simulator starts or stops, and at most once a minute while one runs.
+- An app that quits as an agent opens it no longer makes Agent Screen tell the agent that you acted in the app. The agent now hears that the app is already running, when it allows only one copy, or that it quit.
+- On Mac, a recording now has the sound of the Electron and Chromium apps an agent opened with `launch_app`. The picture was fine, but the sound of such an app was silent.
+- With more than 2,000 recordings in the folder, the Recordings window now always lists the newest ones. Before, some of the newest could be missing.
+- Some Mac apps open a menu by revealing a window they already keep on screen, fully transparent. A real right click that opened such a menu could fail with "another window of the same app covered the click point", or the menu could close before the agent's next click. Agent Screen now recognizes it as a newly opened menu.
+- On Linux, when an agent asked to set a field and left out the value, Agent Screen cleared the field. It now changes nothing and tells the agent that a value is required.
+- Restart to Update warned about an agent's display, the agent finished, and another agent then opened a display. The next click restarted without a warning. The card now warns again.
+- On Mac, a click in the Viewer on a list the agent just opened now leaves that app in front, so what you type next goes there. Agent Screen took your click for the agent's doing and gave the keyboard back to your previous app.
+- Clicking in the Viewer right after moving the pointer no longer makes it jump. Before, a click after a long move could throw the pointer further on by part of that distance, because Agent Screen counted its own cursor correction as your movement. Now only your movement counts.
+- On Mac with separate Spaces per display, reopening the Viewer on a second monitor when it rested near the edge between monitors no longer leaves it invisible while blocking clicks on that monitor. Any portion of the Viewer clipped across a display boundary also stops intercepting the pointer.
+- Fixed the Viewer ignoring your pointer while a notification covered its top right corner. The whole picture stopped taking clicks until the notification left; now only the notification itself is in the way.
+- Choosing a wallpaper for Agent Displays that can't be copied, for example because the disk is full, now leaves your last one in place. Before, it was already deleted.
+- A script that sends `expectSeconds` or `inSeconds` to the control socket as `30.0` is no longer refused.
+- An agent's zoom into an empty part of its display answers right away. It took about 1.5 seconds before.
+
+#### After an element action, agents see the picture and what changed since their own last read. Agents sharing an MCP connection could previously compare against another session's window. Each session now keeps its own bounded history. Agents can request just the picture or the full tree. When a window cannot provide controls, agents can still see its available image.
+
+On macOS, reading text no longer cancels a pending click or releases a held popup. When a control opens a menu outside its window, the agent can see the menu in the display screenshot.
+
+If you take over a display while an agent's action is still settling, the follow-up picture now stops instead of reaching the agent.
+
+#### A macOS prompt you can't see no longer keeps Auto and YOLO waiting. A crash report left on another workspace of AeroSpace or OmniWM used to stop every click that needs your pointer, with nothing to say why. Now only a prompt that shows on a display does.
+
+A click with your pointer now reaches the agent's window when another window of the same app had the keyboard last, such as your own browser window. Before, the app gave the keyboard back to your window as it came to the front, so the click only selected the agent's window, and the agent was told it had clicked.
+
+#### The menu bar icon, Peek and the Viewer no longer freeze while Agent Screen removes a display or saves which session has which display. A display being removed could hold them up for more than a second, and a slow disk for almost five. Both now happen in the background, and an agent still gets its answer only once what it made is saved.
+
+Reports of such freezes, in `~/Library/Logs/Agent Screen`, now name the instance and process they came from. Each instance keeps its own newest 20, so a development build no longer pushes out the installed app's. A Mac that is short of CPU no longer makes a freeze look longer than it was.
+
+#### Two agents that use the same app no longer take each other's windows, and a window an app closed and shows again works with OmniWM.
+
+Before, when one agent clicked in an app that another agent was launching, the window its click opened could go to the other agent's display, if the Mac was busy. Now the window goes to the agent that clicked. If either may have opened it, it stays where it is.
+
+Before, with OmniWM running, `place_window` and `launch_app` could fail on an app whose window was closed and came back, or put the window on your screen for a few seconds. They could also wait until they timed out, because OmniWM looked at a window that was not ready yet only once. Now Agent Screen asks OmniWM again, and the window goes to the agent's display.
+
+#### After you clicked Update in Check for Updates…, the only sign of the download was a small window that others could cover. The menu and Settings said nothing, and the downloaded update waited there without installing by itself. Now a card under the menu bar icon shows the whole update: the check, the offer, the download with its progress, and the restart.
+
+- The card stays until you close it. Hide keeps the download going, and Cancel ends it.
+- The menu and Settings show the progress too. Check for Updates… or Show Update… brings the card back.
+- When the download is done, the card says the update is ready. Choose Restart to Update, or leave it: it installs by itself once no display is in use or waiting for your review.
+- Check for Updates… during a background check or download did nothing. The card now shows that one.
+- If an update fails, the card says why and offers Try Again.
+
 ## 0.1.63 (2026-12-23)
 
 ### Fixes

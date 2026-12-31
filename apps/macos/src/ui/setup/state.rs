@@ -23,7 +23,7 @@ pub(crate) struct UpdateState {
     /// The update the user follows on the Update card.
     pub stage: Option<agent_screen_model::update::Stage>,
     /// Agent Displays agents use, which a restart ends.
-    pub agents_using: usize,
+    pub agents_lose: usize,
 }
 
 /// The agent clients as the shell last read them.
