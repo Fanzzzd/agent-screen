@@ -403,7 +403,7 @@ pub(super) fn perform_uia_action(
         if let Some(front) = &front {
             match step {
                 Step::Press(_) => {
-                    front.limit(None);
+                    front.limit(Some(ACTION_TIMEOUT * 2));
                     click.borrow_mut().get_or_insert_with(|| front.click());
                 }
                 Step::LetGo => {

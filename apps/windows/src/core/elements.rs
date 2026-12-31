@@ -410,9 +410,9 @@ impl WindowsCore {
         unrestricted: bool,
     ) -> Result<UiaActionOutcome, UiaError> {
         let hwnd = target.hwnd;
-        let permission = Arc::new(Permission::default());
         // Whether a click is out, which being allowed to press does not mean.
         let began = Began::default();
+        let permission = Arc::new(Permission::new(began.clone()));
         self.elements.lock().add_action(hwnd, &permission);
         let (tx, rx) = std::sync::mpsc::channel();
         {
@@ -450,7 +450,7 @@ impl WindowsCore {
                         Ok(())
                     };
                     // A button that went down may rename its control. It still has to come up.
-                    if permission.holds().is_some() {
+                    if permission.button_went_down() {
                         target.admit_unless_over(&takeovers, &tables, go)
                     } else {
                         target.admit(&takeovers, &tables, &live, go)

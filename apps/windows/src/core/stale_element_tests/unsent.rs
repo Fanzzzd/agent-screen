@@ -155,3 +155,29 @@ fn a_press_that_is_out_stays_pending_while_its_app_hangs() {
     desk.until_done();
     refused(desk.type_in(BEHIND));
 }
+
+#[test]
+fn a_control_renamed_after_press_admission_is_not_pressed() {
+    let desk = Desk::open();
+    desk.button(true);
+    desk.read(FRONT);
+    desk.read(BEHIND);
+    let (granted, go) = desk.hold_granted();
+    let press = desk.press_submit();
+    granted.recv_timeout(WAIT).unwrap();
+    desk.backend
+        .state
+        .lock()
+        .uia_trees
+        .get_mut(&FRONT)
+        .unwrap()
+        .children[SUBMIT - 1]
+        .name = "Delete all".into();
+    go.send(()).unwrap();
+    let why = press.join().unwrap().unwrap_err();
+    assert_eq!(why.code, "stale_element", "{why}");
+    assert_eq!(desk.actions(), 0);
+    assert!(desk.backend.state.lock().holding.is_empty());
+    // Press never went out, so other windows keep their numbers.
+    desk.type_in(BEHIND).unwrap();
+}

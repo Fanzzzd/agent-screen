@@ -7,6 +7,7 @@ use super::{
     CoreError, DisplayRegistry, ManagedDisplay, WindowsCore, ensure_isolated_virtual_display,
 };
 use crate::win::ccd::{ActiveDisplay, ScreenRect, find_by_target};
+use crate::win::uia::ACTION_TIMEOUT;
 use crate::win::windows::{Placement, WindowInfo, window_belongs_to_display};
 use parking_lot::{Mutex, RwLockWriteGuard};
 use std::collections::{HashMap, HashSet};
@@ -378,8 +379,13 @@ fn wait_for_actions(backend: &dyn HostBackend, elements: &Mutex<ElementTable>, h
     }
     elements.lock().revoke_actions(backend, hwnd);
     // A click lets go now, within the limit the platform gives a release.
-    while elements.lock().holds_button(backend, hwnd) {
+    // Bound the wait so a hung UIA provider cannot block Take Back indefinitely.
+    let release_by = Instant::now() + ACTION_TIMEOUT;
+    while elements.lock().holds_button(backend, hwnd) && Instant::now() < release_by {
         std::thread::sleep(Duration::from_millis(10));
+    }
+    for (window, press) in elements.lock().abandon_holds(backend, hwnd) {
+        backend.cancel_press(window, press);
     }
 }
 

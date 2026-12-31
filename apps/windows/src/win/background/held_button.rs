@@ -279,10 +279,11 @@ impl Shown {
                     };
                     return None;
                 }
-                edit_key_state(&attached, |keys| keys[usize::from(self.vk)] |= 0x80);
-                let (go, going) = channel();
-                *now = Place::Reattached(go);
-                return Some((leave, attached, going));
+                if edit_key_state(&attached, |keys| keys[usize::from(self.vk)] |= 0x80) {
+                    let (go, going) = channel();
+                    *now = Place::Reattached(go);
+                    return Some((leave, attached, going));
+                }
             }
             first = false;
             std::thread::sleep(WATCH);

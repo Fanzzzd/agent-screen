@@ -26,6 +26,10 @@ impl Began {
         self.0.lock().sent > 0
     }
 
+    pub(crate) fn sent(&self) -> usize {
+        self.0.lock().sent
+    }
+
     /// Send an event of the action to `window` with `send`, which must not wait. It counts only
     /// once `send` worked. An action that was closed first sends nothing.
     #[cfg(any(windows, test))]

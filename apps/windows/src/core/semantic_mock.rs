@@ -626,6 +626,11 @@ impl HostBackend for SemanticMockBackend {
                 if let Some(granted) = granted {
                     granted();
                 }
+                // Mirrors `win_impl::begin_press`, which re-checks before posting button down.
+                if let Err(why) = ask(Step::Check) {
+                    ask(Step::LetGo)?;
+                    return Err(why);
+                }
                 let out = began.post(hwnd, || {
                     let mut state = self.state.lock();
                     if state.uia_press_fails {

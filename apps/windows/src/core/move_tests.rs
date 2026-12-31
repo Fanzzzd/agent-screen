@@ -702,3 +702,49 @@ fn a_late_element_click_counts_for_the_window_its_control_moved_to() {
         });
     }
 }
+
+#[test]
+fn take_back_completes_when_a_uia_provider_hangs_after_press_admission() {
+    for after_post in [false, true] {
+        let (backend, core, id) = given_window();
+        let hwnd = backend.state.lock().windows[0].hwnd;
+        let press =
+            map(json!({"displayId": id, "windowId": hwnd, "element": 1, "action": "press"}));
+        let window = map(json!({"displayId": id, "windowId": hwnd}));
+        core.dispatch(1, "windowState", &window).unwrap();
+        let (hook, entered, release) = pause_once();
+        {
+            let mut st = backend.state.lock();
+            st.uia_clicks = true;
+            if after_post {
+                st.uia_act_hook = Some(hook);
+            } else {
+                st.uia_granted_hook = Some(hook);
+            }
+        }
+        let core_for_press = Arc::clone(&core);
+        let pressing =
+            std::thread::spawn(move || core_for_press.dispatch(1, "elementAction", &press));
+        entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let (done, ended) = std::sync::mpsc::channel();
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                take_back(&core, id);
+                done.send(()).unwrap();
+            });
+            let returned = ended.recv_timeout(Duration::from_secs(5));
+            release.send(()).unwrap();
+            returned.unwrap_or_else(|_| panic!("take_back hung (after_post={after_post})"));
+        });
+        if after_post {
+            pressing.join().unwrap().unwrap();
+            assert!(backend.state.lock().cancelled_presses.contains(&hwnd));
+        } else {
+            pressing.join().unwrap().unwrap_err();
+            assert!(backend.state.lock().uia_actions.is_empty());
+            assert!(backend.state.lock().holding.is_empty());
+        }
+        assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+        assert!(!core.elements.lock().holds_button(backend.as_ref(), hwnd));
+    }
+}
