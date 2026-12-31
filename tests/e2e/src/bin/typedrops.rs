@@ -120,6 +120,18 @@ fn test() -> Result<()> {
         field.contains(&format!(r#"value="{SHORT_WORDS}""#)),
         field,
     );
+    call("key", json!({ "keys": "cmd+a" }))?;
+    call("key", json!({ "keys": "Delete" }))?;
+    let at = center(line(&first, "Street busy"))?;
+    call("click", json!({ "x": at.0, "y": at.1 }))?;
+    call("type", json!({ "text": " x y\ta b c d" }))?;
+    sleep_ms(500);
+    let field = line(&tree()?, "Terminal keys").to_string();
+    check(
+        "nor when a Tab in the text moves to it",
+        field.contains(r#"value="a b c d""#),
+        field,
+    );
     let at = center(line(&first, "Street lossy"))?;
     call("click", json!({ "x": at.0, "y": at.1 }))?;
     let typed = call("type", json!({ "text": STREET }));

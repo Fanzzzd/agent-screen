@@ -53,7 +53,8 @@ impl Forwarder {
     /// character per event: many apps read only the first character of a
     /// key event, so batching drops text. Newlines and tabs are the Return
     /// and Tab keys, so they submit and move between fields. The events
-    /// carry no modifiers, whatever the user holds down meanwhile. False
+    /// carry no modifiers, whatever the user holds down meanwhile, but for
+    /// Option on some spaces in Chromium (`stamping::space_flags`). False
     /// when no window on the display can take the text.
     pub(crate) async fn type_text(&self, text: String, within: Rect, gate: PostGate) -> Sent {
         let stopped = self.stopped.clone();
@@ -91,18 +92,25 @@ impl Forwarder {
             }
             // A field that says what it holds is read back after, unless
             // Return or Tab moves on from it.
-            let focused = crate::mac::ax::focused_text(target);
-            let spaces_pair = text.contains(' ')
+            let navigates = |c| matches!(c, '\n' | '\r' | '\t');
+            let stays = !text.contains(navigates);
+            let spaced = text
+                .split(navigates)
+                .next()
+                .is_some_and(|s| s.contains(' '));
+            let focused = (stays || spaced)
+                .then(|| crate::mac::ax::focused_text(target))
+                .flatten();
+            // Until Return or Tab, which may move to another field.
+            let mut spaces_pair = spaced
                 && focused
                     .as_ref()
                     .is_some_and(|f| !crate::mac::ax::is_web_terminal(f))
                 && engine(target.pid) == Some(Engine::Chromium);
-            let field = focused
-                .filter(|_| !text.contains(['\n', '\r', '\t']))
-                .and_then(|f| {
-                    let before = crate::mac::ax::string_attribute(&f, "AXValue")?;
-                    Some((f, before))
-                });
+            let field = focused.filter(|_| stays).and_then(|f| {
+                let before = crate::mac::ax::string_attribute(&f, "AXValue")?;
+                Some((f, before))
+            });
             let (typed, end) = stream_keys_with(
                 w,
                 &text,
@@ -110,6 +118,7 @@ impl Forwarder {
                 |w, character| {
                     let (down, up) = character_events(w.source.as_deref(), character)?;
                     let space = character == ' ';
+                    spaces_pair &= !navigates(character);
                     if space && spaces_pair {
                         let since = w.last_space.map(|at| at.elapsed());
                         CGEvent::set_flags(Some(&down), space_flags(since));
