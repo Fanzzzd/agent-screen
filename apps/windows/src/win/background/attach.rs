@@ -190,13 +190,16 @@ pub(super) fn try_reserve(
 
 #[cfg(test)]
 pub(super) mod tests {
-    use super::super::hold::tests::{answer_sent, own_window};
+    use super::super::hold::tests::{answer_sent, own_window, read_next};
     use super::*;
+    use std::io::{BufRead, BufReader, Read, Write};
+    use std::process::{Child, ChildStdout, Command, Stdio};
     use std::ptr::{null, null_mut};
     use std::sync::atomic::{AtomicUsize, Ordering};
     use windows_sys::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, GWL_EXSTYLE, GetForegroundWindow, SW_SHOW, SW_SHOWNOACTIVATE,
-        SetForegroundWindow, SetWindowLongW, ShowWindow, WS_EX_NOACTIVATE, WS_POPUP,
+        CreateWindowExW, DestroyWindow, GWL_EXSTYLE, GetForegroundWindow, SW_SHOW,
+        SW_SHOWNOACTIVATE, SetForegroundWindow, SetWindowLongW, ShowWindow, WS_EX_NOACTIVATE,
+        WS_POPUP,
     };
 
     /// Only one test at a time may change the front.
@@ -206,16 +209,18 @@ pub(super) mod tests {
         test();
     }
 
-    /// Bring `hwnd`, a window of this thread, to the front until `seen`. Input of other tests
+    /// Bring `hwnd`, a window of this thread or of `UserElsewhere`, to the front until `seen`. Input of other tests
     /// may give the front back meanwhile.
     pub(in super::super) fn go_to(hwnd: HWND, mut seen: impl FnMut() -> bool) {
         let start = Instant::now();
         while !seen() {
             assert!(
                 start.elapsed() < ACT_TIMEOUT * 4,
-                "nobody saw the window in front"
+                "nobody saw {hwnd:?} in front, where {:?} is",
+                // SAFETY: argument-free query.
+                unsafe { GetForegroundWindow() }
             );
-            // SAFETY: shows a window of this thread.
+            // SAFETY: shows a window whose thread reads its messages.
             unsafe {
                 ShowWindow(hwnd, SW_SHOW);
                 if GetForegroundWindow() != hwnd {
@@ -227,6 +232,80 @@ pub(super) mod tests {
             answer_sent();
             std::thread::sleep(Duration::from_millis(1));
         }
+    }
+
+    /// Tells the process that `UserElsewhere` starts to be one.
+    const ELSEWHERE: &str = "AGENT_SCREEN_TEST_USER_ELSEWHERE";
+    const USERS_WINDOW: &str = "the user's window is ";
+
+    /// A user who works in another process. Windows brings a window that gets active to the
+    /// front when another window of its process is there, so `front_window` cannot stand for the
+    /// user of an app that has yet to get its focus.
+    pub(in super::super) struct UserElsewhere {
+        process: Child,
+        /// Open until the process ends, which writes to it.
+        _said: BufReader<ChildStdout>,
+        window: usize,
+    }
+
+    impl UserElsewhere {
+        pub(in super::super) fn start() -> Self {
+            let (_, tests) = module_path!().split_once("::").unwrap();
+            let mut process = Command::new(std::env::current_exe().unwrap())
+                .args(["--exact", &format!("{tests}::the_user_elsewhere")])
+                .env(ELSEWHERE, "")
+                .stdin(Stdio::piped())
+                .stdout(Stdio::piped())
+                .spawn()
+                .unwrap();
+            let mut said = BufReader::new(process.stdout.take().unwrap());
+            let window = said
+                .by_ref()
+                .lines()
+                .map_while(Result::ok)
+                .find_map(|line| {
+                    let (_, window) = line.split_once(USERS_WINDOW)?;
+                    window.parse().ok()
+                });
+            let user = Self {
+                process,
+                _said: said,
+                window: window.unwrap_or(0),
+            };
+            assert_ne!(user.window, 0, "the user's process has no window");
+            user
+        }
+
+        pub(in super::super) fn window(&self) -> HWND {
+            self.window as HWND
+        }
+    }
+
+    impl Drop for UserElsewhere {
+        fn drop(&mut self) {
+            // It goes on until its input ends.
+            drop(self.process.stdin.take());
+            self.process.wait().ok();
+        }
+    }
+
+    /// The process of `UserElsewhere`. A run of the tests skips it.
+    #[test]
+    fn the_user_elsewhere() {
+        if std::env::var_os(ELSEWHERE).is_none() {
+            return;
+        }
+        let window = front_window();
+        // Past what the test harness captures.
+        writeln!(std::io::stdout(), "{USERS_WINDOW}{}", window as usize).unwrap();
+        let input =
+            std::thread::spawn(|| std::io::copy(&mut std::io::stdin(), &mut std::io::sink()));
+        while !input.is_finished() {
+            read_next();
+            std::thread::sleep(Duration::from_millis(1));
+        }
+        // SAFETY: the window belongs to this thread.
+        unsafe { DestroyWindow(window) };
     }
 
     /// Show `hwnd`, which Windows does not bring to the front when the window there goes away.

@@ -327,9 +327,10 @@ mod front_tests;
 
 #[cfg(test)]
 mod tests {
-    use super::super::attach::tests::{front_window, go_to, with_front};
+    use super::super::attach::tests::{UserElsewhere, front_window, go_to, with_front};
     use super::super::held_button::WATCH;
     use super::super::hold::tests::{answer_sent, own_window, read_until, slow_app};
+    use super::super::key_state_tests::telling_app;
     use super::super::{
         modifiers::{Check, VK_RSHIFT, VK_SHIFT},
         reach::front,
@@ -337,13 +338,13 @@ mod tests {
     };
     use super::strokes::post_key;
     use super::*;
-    use std::cell::Cell;
+    use std::cell::{Cell, RefCell};
     use std::ptr::null_mut;
     use std::sync::atomic::Ordering;
     use windows_sys::Win32::UI::WindowsAndMessaging::{
         DestroyWindow, GWL_STYLE, MoveWindow, SW_HIDE, SW_SHOW, SW_SHOWNOACTIVATE,
-        SetForegroundWindow, SetParent, SetWindowLongW, ShowWindow, WM_KEYDOWN, WM_KEYUP,
-        WM_SYSKEYDOWN, WM_SYSKEYUP, WS_CHILD,
+        SetForegroundWindow, SetParent, SetWindowLongW, ShowWindow, WM_APP, WM_KEYDOWN, WM_KEYUP,
+        WM_SETFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP, WS_CHILD,
     };
 
     fn owner(hwnd: HWND) -> Owner {
@@ -517,58 +518,91 @@ mod tests {
     #[test]
     fn a_shortcut_presses_no_key_after_its_permission_ends() {
         with_front(|| {
-            let (windows, downs, _stop) = slow_app(1, Duration::ZERO, WM_KEYDOWN);
-            let raw = windows[0] as u64;
-            // The user's own window has the front. Without one, Windows may give it to the app
-            // that gets the focus, and the shortcut stops for that instead.
-            let users = front_window();
-            go_to(users, || front() == users);
+            const A: u16 = 0x41;
+            let user = UserElsewhere::start();
+            let (window, told) = telling_app(&[]);
+            let (raw, target) = (window as u64, window as HWND);
+            let waits = || front() == user.window() && focus_in(target) == Some(target);
+            // The user is elsewhere, and the app has its focus already, so the shortcut need not
+            // make its window active.
+            let get_ready = || {
+                go_to(user.window(), || {
+                    if waits() {
+                        // An app that just lost the front may have yet to hear of it, and
+                        // loses its focus then.
+                        return let_it_read(target) == Read::Yes && waits();
+                    }
+                    if front() == user.window() {
+                        post(target, WM_SETFOCUS, 0, 0).unwrap();
+                        assert_eq!(told.recv_timeout(ACT_TIMEOUT).unwrap().0, WM_SETFOCUS);
+                    }
+                    false
+                });
+            };
             let chord = KeyChord {
                 modifiers: vec![VK_CONTROL],
-                key: 0x41,
+                key: A,
             };
-            // How many keys the app has read once the shortcut is over, and how many it had
-            // read when the permission ended. `ends` gets the number of checks before this one,
-            // and of keys read so far.
-            let pressed = |ends: &dyn Fn(usize, usize) -> bool| {
-                let before = downs.load(Ordering::SeqCst);
-                let read = || downs.load(Ordering::SeqCst) - before;
+            let (ctrl, a) = (usize::from(VK_CONTROL), usize::from(A));
+            let all = [
+                (WM_KEYDOWN, ctrl),
+                (WM_KEYDOWN, a),
+                (WM_KEYUP, a),
+                (WM_KEYUP, ctrl),
+            ];
+            // How many keys the app had read when the permission ended, if it did. `ends` gets
+            // the number of checks before this one, and of keys read so far.
+            let stopped_after = |ends: &dyn Fn(usize, usize) -> bool| {
+                get_ready();
                 let (asked, ended) = (Cell::new(0), Cell::new(None));
+                let seen = RefCell::new(Vec::new());
+                let read = || {
+                    let mut seen = seen.borrow_mut();
+                    seen.extend(told.try_iter().map(|(message, vk, _)| (message, vk)));
+                    seen.len()
+                };
                 let gate = |_| {
-                    let nth = asked.replace(asked.get() + 1);
-                    if ended.get().is_none() && ends(nth, read()) {
-                        ended.set(Some(read()));
+                    let (nth, read) = (asked.replace(asked.get() + 1), read());
+                    if ended.get().is_none() && ends(nth, read) {
+                        ended.set(Some(read));
                     }
-                    match ended.get() {
-                        Some(_) => Err(WindowError::Refused("taken over".into())),
-                        None => Ok(()),
-                    }
+                    let refused = || WindowError::Refused("taken over".into());
+                    ended.get().map_or(Ok(()), |_| Err(refused()))
                 };
                 let sent = post_key_chord(&Began::default(), raw, &chord, &gate);
-                let fits = match ended.get() {
-                    Some(_) => matches!(sent, Err(WindowError::Refused(_))),
-                    None => sent.is_ok(),
-                };
-                let at = (raw as HWND, users, front());
-                assert!(fits, "{sent:?}, app, user and front: {at:?}");
-                assert!(let_it_read(raw as HWND) == Read::Yes);
-                (read(), ended.get())
+                let state = format!(
+                    "{sent:?} after {} checks, ended at {:?}; app {target:?} with focus {:?}, user {:?}, front {:?}",
+                    asked.get(),
+                    ended.get(),
+                    focus_in(target),
+                    user.window(),
+                    front(),
+                );
+                match ended.get() {
+                    Some(_) => assert!(matches!(sent, Err(WindowError::Refused(_))), "{state}"),
+                    None => assert!(sent.is_ok(), "{state}"),
+                }
+                assert!(let_it_read(target) == Read::Yes, "{state}");
+                read();
+                // What went down before comes up, and nothing else arrives.
+                let downs = ended.get().unwrap_or(2);
+                let expected = [&all[..downs], &all[all.len() - downs..]].concat();
+                assert_eq!(seen.take(), expected, "{state}");
+                ended.get()
             };
-            assert_eq!(pressed(&|_, _| true), (0, Some(0)));
-            assert_eq!(pressed(&|_, _| false), (2, None));
+            assert_eq!(stopped_after(&|_, _| true), Some(0));
+            assert_eq!(stopped_after(&|_, _| false), None);
             // The app has read Ctrl, so only the check before the other key is left.
-            assert_eq!(pressed(&|_, read| read == 1), (1, Some(1)));
-            // Whichever check it ends at, no key follows.
+            assert_eq!(stopped_after(&|_, read| read == 1), Some(1));
+            // The same at every check in turn.
             for last in 0.. {
-                let (read, ended) = pressed(&|nth, _| nth == last);
-                let Some(before) = ended else {
-                    assert_eq!(read, 2);
+                if stopped_after(&|nth, _| nth == last).is_none() {
                     break;
-                };
-                assert_eq!(read, before, "check {last}");
+                }
             }
-            // SAFETY: the window belongs to this thread.
-            unsafe { DestroyWindow(users) };
+            // The app ends once nobody listens.
+            drop(told);
+            post(target, WM_APP, 0, 0).unwrap();
         });
     }
 
