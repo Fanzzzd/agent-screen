@@ -539,3 +539,49 @@ fn only_rows_the_agent_could_rebuild_become_a_baseline() {
         }
     }
 }
+
+#[test]
+fn a_name_finds_its_control_before_text_of_that_name() {
+    const FORM: &str = "\
+[0] window(standardwindow) \"Save\" at (640,400) 760×560
+  [1] statictext value=\"Email\" at (1,1) 2×2
+  [2] textfield \"Email\" value=\"Name\" at (1,1) 2×2
+  [3] button \"Save\" at (1,1) 2×2
+  [4] button \"Save as\"
+  [5] heading \"Tasks\" value=\"1\"
+    [6] statictext value=\"Tasks\"
+  [7] button \"Open\"
+  [8] button \"Open\"
+  [9] statictext value=\"Order \"now\"\" at (1,1) 2×2
+Menu bar (press a title to list its items):
+[10] menubaritem \"File\"";
+    for (name, found) in [
+        ("Email", vec![2]),
+        ("Save", vec![3]),
+        ("Tasks", vec![5]),
+        ("Open", vec![7, 8]),
+        ("Order \"now\"", vec![9]),
+        (" File ", vec![10]),
+        ("Name", vec![]),
+        ("save", vec![]),
+        ("", vec![]),
+    ] {
+        assert_eq!(named(FORM, name), found, "{name:?}");
+    }
+}
+
+#[test]
+fn a_name_in_a_row_finds_the_row() {
+    const TABLE: &str = "\
+[0] table \"Tasks\"
+  [1] row(tablerow) at (1,1) 2×2
+    [2] cell
+      [3] statictext value=\"Lunch\"
+  [4] row(tablerow)
+    [5] cell
+  [6] button \"Done\"";
+    assert_eq!(row_of(TABLE, 3), Some(1));
+    assert_eq!(row_of(TABLE, 4), Some(4));
+    assert_eq!(row_of(TABLE, 6), None);
+    assert_eq!(row_of(TABLE, 9), None);
+}

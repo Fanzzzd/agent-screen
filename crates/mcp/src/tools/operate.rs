@@ -11,8 +11,11 @@ use super::schema::operate::{Do, OperateParams, Place, Step};
 use super::schema::parameters::{Coordinate, DisplayIdParam, WindowIdParam, tree_scope};
 use super::{Output, computer, displays, text, windows};
 use crate::control::{Control, ControlError, Object, Operating};
-use crate::protocol::{ControlMethod, DisplayOnlyRequest, ElementActionRequest};
+use crate::protocol::{
+    ControlMethod, DisplayOnlyRequest, ElementActionRequest, WindowStateRequest,
+};
 use crate::session::Session;
+use agent_screen_model::tree;
 use serde::Deserialize as _;
 use serde_json::{Value, json};
 use std::time::Duration;
@@ -80,7 +83,7 @@ async fn run(
         let n = i + 1;
         let what = step.r#do;
         let name = what.as_ref();
-        let edits = what == Do::Set && step.element.is_some();
+        let edits = what == Do::Set && (step.element.is_some() || step.name.is_some());
         let reply = match run.step(at.window, step).await {
             Ok(reply) => reply,
             Err(error) if error.queue.is_some() || over(&error) => {
@@ -363,9 +366,24 @@ impl Run<'_> {
             .map(|_| ())
     }
 
-    async fn step(&self, window: i64, step: Step) -> Result<Object, ControlError> {
+    async fn step(&self, window: i64, mut step: Step) -> Result<Object, ControlError> {
         use ComputerActionParam as A;
         use ElementActionParam as E;
+        let drag = step.r#do == Do::Drag;
+        if let Some(name) = step.name.take() {
+            if step.element.is_some() || step.at.is_some() {
+                return Err(ControlError::invalid("give one of element, name and at"));
+            }
+            step.element = Some(self.named(window, &name, drag).await?);
+        }
+        if let Some(name) = step.to_name.take() {
+            if step.to_element.is_some() || step.to.is_some() {
+                return Err(ControlError::invalid(
+                    "give one of to_element, to_name and to",
+                ));
+            }
+            step.to_element = Some(self.named(window, &name, drag).await?);
+        }
         let action = match (step.r#do, step.element) {
             (Do::Click, Some(_)) => Some(E::Press),
             (Do::DoubleClick, Some(_)) => Some(E::DoubleClick),
@@ -419,6 +437,50 @@ impl Run<'_> {
         }
         let input: ComputerParams = input.on(DisplayIdParam(self.display));
         computer::perform(input, window, self.control, self.cancel).await
+    }
+
+    /// The one element `name` names in the window as it is now, or the row
+    /// it is in for a drag.
+    async fn named(&self, window: i64, name: &str, drag: bool) -> Result<i64, ControlError> {
+        let request = WindowStateRequest {
+            display_id: self.display,
+            window_id: window,
+            root: None,
+            max_depth: None,
+            image: Some(false),
+        };
+        let state = self
+            .control
+            .call_cancellable(ControlMethod::WindowState, &request, self.cancel)
+            .await?;
+        if state.get("truncated").and_then(Value::as_bool) == Some(true) {
+            return Err(ControlError::invalid(
+                "the window has more elements than its view lists, so a name may not be the only one. Use element",
+            ));
+        }
+        let tree = state
+            .get("tree")
+            .and_then(Value::as_str)
+            .unwrap_or_default();
+        let found = match tree::named(tree, name)[..] {
+            [one] => one,
+            [] => {
+                return Err(ControlError::not_found(format!(
+                    "nothing in the window is named {name:?} now"
+                )));
+            }
+            ref several => {
+                return Err(ControlError::invalid(format!(
+                    "{} elements are named {name:?}. Use element",
+                    several.len()
+                )));
+            }
+        };
+        let found = drag
+            .then(|| tree::row_of(tree, found))
+            .flatten()
+            .unwrap_or(found);
+        i64::try_from(found).map_err(|_| ControlError::invalid("element number out of range"))
     }
 
     /// Where in an element, as its app says now, or the point given: steps

@@ -389,3 +389,63 @@ async fn a_last_look_that_fails_still_says_which_steps_ran() {
         error.message
     );
 }
+
+fn operated(steps: Vec<super::ScriptStep>) -> Vec<super::ScriptStep> {
+    let mut script = opening();
+    script.extend(steps);
+    script.extend([
+        ("listWindows", Ok(windows(&[5]))),
+        ("windowState", Ok(state(5, FORM))),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    script
+}
+
+#[tokio::test]
+async fn a_name_reaches_what_a_step_before_brought_up() {
+    let shown = format!("{FORM}\n  [7] button \"Export\" at (300,400) 80×24");
+    let (control, calls) = scripted(operated(vec![
+        ("elementAction", Ok(json!({ "at": [300, 400, 100, 40] }))),
+        ("move", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        ("listWindows", Ok(windows(&[5]))),
+        ("windowState", Ok(state(5, &shown))),
+        ("elementAction", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+    ]));
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let steps = args(json!({ "steps": [
+        { "do": "hover", "element": 3 },
+        { "do": "click", "name": "Export" },
+    ] }));
+    call("operate", &steps, &control).await.unwrap();
+    let pressed = calls.lock().iter().any(|(method, p)| {
+        method == "elementAction" && p["element"] == 7 && p["action"] == "press"
+    });
+    assert!(pressed);
+}
+
+#[tokio::test]
+async fn a_name_that_does_not_tell_one_element_stops_before_the_step() {
+    let twice = format!("{FORM}\n  [7] button \"Save\" at (300,400) 80×24");
+    let mut cut = state(5, FORM);
+    cut["truncated"] = json!(true);
+    for (seen, name, why) in [
+        (state(5, &twice), "Save", "2 elements are named \"Save\""),
+        (
+            state(5, FORM),
+            "Export",
+            "nothing in the window is named \"Export\"",
+        ),
+        (cut, "Save", "more elements than its view lists"),
+    ] {
+        let (control, calls) = scripted(operated(vec![("windowState", Ok(seen))]));
+        let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+        call("operate", &open, &control).await.unwrap();
+        let steps = args(json!({ "steps": [{ "do": "click", "name": name }] }));
+        let said = said(&call("operate", &steps, &control).await.unwrap());
+        assert!(said.contains(why), "{said}");
+        assert!(!methods(&calls).contains(&"elementAction".to_string()));
+    }
+}

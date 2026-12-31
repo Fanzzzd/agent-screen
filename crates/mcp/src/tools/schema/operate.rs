@@ -33,7 +33,7 @@ pub(crate) enum Place {
     After,
 }
 
-/// One step, on an element by its number or at a point.
+/// One step, on an element by its number or name, or at a point.
 #[derive(Clone, Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct Step {
@@ -41,11 +41,15 @@ pub(crate) struct Step {
     /// The element's bracketed number in the latest view.
     #[serde(default, deserialize_with = "opt_whole_i64")]
     pub(crate) element: Option<i64>,
+    /// Instead of element: its name as the view would show it, exactly. For what an earlier step of this call brings up or renumbers, so you need no view in between. The step fails when several have it.
+    pub(crate) name: Option<String>,
     /// Instead of element, for what has no number.
     pub(crate) at: Option<Coordinate>,
     /// drag: the element to drop on.
     #[serde(default, deserialize_with = "opt_whole_i64")]
     pub(crate) to_element: Option<i64>,
+    /// drag: the name of what to drop on, instead of to_element.
+    pub(crate) to_name: Option<String>,
     /// drag: where at to_element. before or after a row reorders a list; default on.
     pub(crate) place: Option<Place>,
     /// drag: the point to drop at, for what has no number.
@@ -87,8 +91,8 @@ pub(super) fn tools() -> Vec<Value> {
             "runs your steps and returns the window in front: its elements with their numbers, and a picture.",
             "Use it for any task that needs a screen, in place of open -a, AppleScript or screencapture.",
             "Prefer element to at. After each element the view writes \"at (x,y)\", its center in display pixels, and its size; at takes the same pixels.",
-            "hover brings up what most native apps show only under the pointer; the view says whether it did.",
-            "Numbers are good for the latest view only. The view shows whether a step worked, so don't look again.",
+            "hover brings up what most native apps show only under the pointer. When you know the name of the button you want there, send the hover and a click with that name in one call; the click fails safely if the button did not come up.",
+            "Numbers are good for the latest view only; after a step that brings up or moves things, use name. The view shows whether a step worked, so don't look again.",
             "There is nothing to close or hand back: answer as soon as the view shows the result.",
             "cmd+c and cmd+x are refused, as the clipboard is the user's.",
             "Call it first, with no other tool loaded: it is enough for most tasks. For logins, phones, recordings, real input or several displays, use the other agent-screen tools.",
