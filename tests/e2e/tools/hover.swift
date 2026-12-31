@@ -1,7 +1,7 @@
 // A native window for hover: "Export" shows while the pointer is over the
 // gray area and hides 0.4 s after it leaves, and the blue area has a native
-// tooltip. The title counts what happened:
-// "hover shown=0|1 enters=N exits=N pressed=N tip=N".
+// tooltip. The title says what happened:
+// "hover shown=0|1 pressed=N tip=N".
 import AppKit
 
 final class Area: NSView, NSViewToolTipOwner {
@@ -25,7 +25,7 @@ final class Area: NSView, NSViewToolTipOwner {
 
 final class Delegate: NSObject, NSApplicationDelegate {
   var window: NSWindow!, hide: Timer?
-  var enters = 0, exits = 0, pressed = 0, tips = 0
+  var pressed = 0, tips = 0
   let export = NSButton(title: "Export", target: nil, action: nil)
 
   func area(_ x: CGFloat, _ color: NSColor) -> Area {
@@ -45,7 +45,6 @@ final class Delegate: NSObject, NSApplicationDelegate {
                       styleMask: [.titled, .closable], backing: .buffered, defer: false)
     let hot = area(20, .gray), tip = area(180, .systemBlue)
     hot.over = { inside in
-      if inside { self.enters += 1 } else { self.exits += 1 }
       self.hide?.invalidate()
       if inside { self.export.isHidden = false } else {
         self.hide = .scheduledTimer(withTimeInterval: 0.4, repeats: false) { _ in
@@ -69,7 +68,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
   @objc func press() { pressed += 1; show() }
 
   func show() {
-    window.title = "hover shown=\(export.isHidden ? 0 : 1) enters=\(enters) exits=\(exits) pressed=\(pressed) tip=\(tips)"
+    window.title = "hover shown=\(export.isHidden ? 0 : 1) pressed=\(pressed) tip=\(tips)"
   }
 }
 
