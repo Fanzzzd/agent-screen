@@ -126,6 +126,12 @@ pub fn chat_list_app() -> Result<PathBuf> {
     swift_app("chatlist", "ChatList")
 }
 
+/// tools/latedialog.swift as an app: a page whose modal dialog comes up on
+/// SIGUSR1.
+pub fn late_dialog_app() -> Result<PathBuf> {
+    swift_app("latedialog", "LateDialog")
+}
+
 /// tools/dropdown.swift as an app: a results list in a window of its own
 /// over the main window's rows, closed by any press in another app, as
 /// a Qt pop-up is.

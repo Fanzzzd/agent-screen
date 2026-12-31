@@ -286,6 +286,25 @@ pub(crate) fn snapshot(
     })
 }
 
+/// Whether a page no longer shows an element its app still answers for.
+/// `WebKit` keeps answering for what a modal dialog made inert, and takes a
+/// press there that no pointer could make. Read from the page's own tree, so
+/// false wherever that tree can't be read whole.
+pub(crate) fn left_page(element: &AXUIElement, target: WindowTarget) -> bool {
+    // Only what a page made has one, if an empty one.
+    if attribute(element, "AXDOMIdentifier").is_none() {
+        return false;
+    }
+    let listed = |by: &[Element]| by.iter().any(|e| &**e == element);
+    if element_attribute(element, "AXParent")
+        .is_none_or(|parent| listed(&elements_attribute(&parent, "AXChildren")))
+    {
+        return false;
+    }
+    snapshot(target, (0.0, 0.0), 1.0, None, None)
+        .is_ok_and(|now| now.completeness.is_complete() && !listed(&now.elements))
+}
+
 /// Whether an element is in a web page: it has an `AXWebArea` above it,
 /// below its window. None when that can't be told, as when a role or
 /// parent read fails or times out before the window: callers that act on

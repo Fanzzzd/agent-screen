@@ -57,8 +57,8 @@ pub(crate) use text::{
 };
 pub(crate) use text::{activation_focus, focus_webkit_field, needs_webkit_focus};
 pub(crate) use tree::{
-    Page, Snapshot, SnapshotError, in_web_area, page, page_digest, snapshot, web_actions, web_area,
-    web_area_at, web_url,
+    Page, Snapshot, SnapshotError, in_web_area, left_page, page, page_digest, snapshot,
+    web_actions, web_area, web_area_at, web_url,
 };
 #[cfg(test)]
 pub(crate) use window::QuickWindow;

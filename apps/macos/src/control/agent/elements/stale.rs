@@ -58,7 +58,11 @@ pub(super) async fn numbered_element(
     };
     let named = ax::Named::new(number, element, target, stamp);
     let asked = named.clone();
-    let live = match off(cx, move || ax::belongs(asked.element(), target, true)).await {
+    let look = move || match ax::belongs(asked.element(), target, true) {
+        ax::Belongs::Here(_) if ax::left_page(asked.element(), target) => ax::Belongs::Gone,
+        found => found,
+    };
+    let live = match off(cx, look).await {
         ax::Belongs::Here(live) => live,
         found => {
             return Err(named
@@ -252,7 +256,7 @@ pub(in crate::control::agent) fn stale_loan(message: impl Into<String>) -> Contr
 
 fn gone(number: impl std::fmt::Display) -> ControlError {
     ControlError::not_found(format!(
-        "element {number} is no longer in this window; call get_window_state again"
+        "element {number} is no longer in this window, as when a dialog came up over it. Nothing was done; call get_window_state again"
     ))
 }
 

@@ -12,9 +12,9 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, allow_on_your_screen, check, cursor, element_line, find_window_titled, hover_app,
-    json, kill_ours, normal_windows, our_binary, pid_of, probe, run_e2e, sh, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, allow_on_your_screen, check, cursor, element_line, find_window_titled, focused_window,
+    front_pid, hover_app, json, kill_ours, normal_windows, our_binary, pid_of, probe, run_e2e, sh,
+    sleep_ms, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result, ensure};
 use serde_json::Value;
@@ -56,6 +56,13 @@ fn title_with(control: &Control, id: u64, part: &str, ms: u64) -> Result<(bool, 
         sleep_ms(100);
     }
     Ok((false, title))
+}
+
+/// Whether `window` is above `other`, when both show.
+fn order(window: u64, other: u64) -> Result<Option<bool>> {
+    let order = probe(&["order"])?;
+    let place = |id: u64| order.lines().position(|l| l.trim() == id.to_string());
+    Ok(place(window).zip(place(other)).map(|(a, b)| a < b))
 }
 
 fn test(app: &str) -> Result<()> {
@@ -162,6 +169,21 @@ fn test(app: &str) -> Result<()> {
             (now.0.x, now.0.y, &now.1)
         ),
     );
+    let users = front_pid().map_or(0, focused_window);
+    let raised = order(*user_window, users)?;
     control.call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))?;
+    let mut back = None;
+    for _ in 0..50 {
+        sleep_ms(100);
+        back = order(*user_window, users)?;
+        if back == Some(false) {
+            break;
+        }
+    }
+    check(
+        "back on the user's screen, the window is behind the one they work in",
+        users == 0 || back == Some(false),
+        format!("above the user's {users}: {raised:?} then {back:?}"),
+    );
     Ok(())
 }
