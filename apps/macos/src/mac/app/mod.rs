@@ -22,8 +22,8 @@ pub(crate) use wallpaper::{
     made_name, screen_name, set_custom_wallpaper, wallpaper_choice,
 };
 pub(crate) use wallpaper::{
-    Step, finish_label, forget_labels, forget_screen_name, relabel_display, remember_screen_name,
-    set_new_display, start_label,
+    Screens, Step, finish_label, forget_labels, forget_screen_name, relabel_display,
+    remember_screen_name, set_new_display, start_label, unused_pictures,
 };
 
 pub(crate) fn is_running(bundle_id: &str) -> bool {

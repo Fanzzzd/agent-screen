@@ -344,6 +344,7 @@ fn start_app(cx: &mut App, reopen_setup: bool) {
     mac::display::set_geometry(core.read(cx).input_queue.display_geometry());
     core::watch_alerts(core.clone(), cx);
     core::watch_colorsync(core.clone(), cx);
+    core::watch_pictures(cx);
     core::watch_idle(core.clone(), cx);
     core::watch_uc(core.clone(), cx);
     cx.spawn(async move |cx: &mut AsyncApp| {
