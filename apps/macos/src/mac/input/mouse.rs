@@ -489,6 +489,9 @@ impl Worker {
             g.at = at;
             g.moved = true;
         }
+        if let Some(hover) = &mut self.hover {
+            hover.at = at;
+        }
         true
     }
 

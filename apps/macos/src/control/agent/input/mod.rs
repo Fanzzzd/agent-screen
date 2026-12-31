@@ -540,7 +540,7 @@ async fn background_move(
                 .to_string(),
         ),
         Some(Route::Posted) => Some(
-            "Sent a background move only. This app started before Agent Screen could follow it, so hover may follow the system pointer."
+            "Sent a background move only, so hover may follow the system pointer. Apps that started before Agent Screen need a restart to hover in the background."
                 .to_string(),
         ),
         None => None,

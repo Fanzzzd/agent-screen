@@ -285,12 +285,12 @@ impl Worker {
         if (target != host && there) || (other && key == Key::Stays) {
             return WakeOutcome::Done;
         }
-        if stopped() {
-            return WakeOutcome::Stopped;
-        }
         if blocked() {
             self.active = None;
             return WakeOutcome::Regate;
+        }
+        if stopped() {
+            return WakeOutcome::Stopped;
         }
         // SAFETY: as above.
         unsafe { SSKeyForHost(pid, host.pid, host.window_id) };
@@ -311,7 +311,7 @@ impl Worker {
 
 /// Move key status within an app in the background.
 fn make_main(window: WindowTarget, stopped: &dyn Fn() -> bool) {
-    let background = || !stopped() && app_or_host_front_state(window, window).is_background();
+    let background = || app_or_host_front_state(window, window).is_background() && !stopped();
     let made = background() && ax::make_main_if(window, background);
     tracing::debug!("input: made {window:?} main: {made}");
 }

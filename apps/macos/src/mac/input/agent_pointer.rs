@@ -337,6 +337,7 @@ impl Forwarder {
                 let entered = hit.filter(|h| w.enter_window(*h, source));
                 let moved = w.mouse_moved(to, flags(m), source);
                 // Another window can have come under the pointer meanwhile.
+                w.leave_for(moved);
                 hovered = entered.map(|h| h.target).filter(|w| moved == Some(*w));
                 moved.is_some()
             };
