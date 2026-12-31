@@ -390,8 +390,9 @@ impl Frozen {
         std::mem::forget(self);
     }
 
+    /// Sparkle puts the app's path before its bundle id.
     fn pattern() -> String {
-        format!("Autoupdate {BUNDLE_ID}")
+        format!("/Autoupdate .* {BUNDLE_ID} ")
     }
 }
 

@@ -131,7 +131,7 @@ define_class!(
         /// that holds the staged installer and changes nothing on disk.
         /// Dropping `SPUUpdater` doesn't end it: its driver's completion
         /// block retains the updater, and `Autoupdate` refuses a second
-        /// connection while the driver keeps the first (Sparkle 2.10.1).
+        /// connection while the driver keeps the first (Sparkle 2.11.2).
         #[unsafe(method(updaterShouldRelaunchApplication:))]
         fn should_relaunch(&self, _updater: &AnyObject) -> Bool {
             Bool::new(!disarming() && !quitting())

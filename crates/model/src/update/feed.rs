@@ -302,7 +302,7 @@ mod tests {
 
     #[test]
     fn versions_order_as_sparkle_compares() {
-        // The order Sparkle 2.10.1 gave these (`check-sparkle-order.sh`).
+        // The order Sparkle 2.11.2 gave these (`check-sparkle-order.sh`).
         let nightly = |date, run| sparkle_version(&nightly_version("0.1.49", date, run).unwrap());
         let ordered = [
             "0.1.49".to_string(),

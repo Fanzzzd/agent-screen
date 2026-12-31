@@ -6,8 +6,8 @@
 # Usage: scripts/sparkle.sh
 set -euo pipefail
 
-version=2.10.1
-sha256=1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27
+version=2.11.2
+sha256=5bf1bedbee125ed4de7fa2499969976ba5bd8e2a5bd0c2e3a6ad8757178ac528
 
 cd "$(dirname "$0")/.."
 dir="$(cd ../.. && pwd)/target/sparkle-$version"
