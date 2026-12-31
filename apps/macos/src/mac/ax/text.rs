@@ -11,7 +11,7 @@ use crate::model::{Rect, WindowTarget};
 use agent_screen_model::tree::{MAX_DEPTH, MAX_VISITS};
 use agent_screen_model::viewer_keys::{Element as FocusedElement, Focus, caret_in, focus_of};
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFBoolean, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -297,6 +297,25 @@ pub(crate) fn focused_text(target: WindowTarget) -> Option<Element> {
                 .and_then(|w| window_id(&w))
                 .is_some_and(|id| id == target.window_id)
         })
+}
+
+/// Whether `field` is where xterm.js, the terminal of VS Code and other
+/// web apps, takes keys. It can send Option with a key as Escape and the
+/// key.
+pub(crate) fn is_web_terminal(field: &AXUIElement) -> bool {
+    let Some(classes) = attribute(field, "AXDOMClassList") else {
+        return false;
+    };
+    let Some(classes) = classes.downcast_ref::<CFArray>() else {
+        return false;
+    };
+    // SAFETY: `CFArray<T>` is a typed view of the same object for every `T`, and AX arrays hold CF objects.
+    let classes = unsafe { &*std::ptr::from_ref(classes).cast::<CFArray<CFType>>() };
+    classes.iter().any(|class| {
+        class
+            .downcast_ref::<CFString>()
+            .is_some_and(|class| class.to_string() == "xterm-helper-textarea")
+    })
 }
 
 /// What `AXFocusedUIElement` tells `select_all` about the target window.

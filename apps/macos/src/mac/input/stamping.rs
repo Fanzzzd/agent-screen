@@ -320,6 +320,32 @@ pub(super) fn character_events(
     }
 }
 
+/// How soon after another a typed space may count as a double space.
+/// `AppKit` pairs spaces less than 0.4 s apart.
+const DOUBLE_SPACE: Duration = Duration::from_millis(500);
+
+/// The modifiers for a space typed into a Chromium text field, `since` the
+/// last one. While a page is busy, macOS takes that space and one typed a
+/// word earlier for a double space: it writes ". " for the earlier one and
+/// drops this one. It never does so for a space with Option, which Chromium
+/// types as a plain space.
+pub(super) fn space_flags(since: Option<Duration>) -> CGEventFlags {
+    if since.is_some_and(|since| since < DOUBLE_SPACE) {
+        CGEventFlags::MaskAlternate
+    } else {
+        CGEventFlags::empty()
+    }
+}
+
+#[test]
+fn only_a_space_soon_after_another_has_option() {
+    let after = |ms| space_flags(Some(Duration::from_millis(ms)));
+    assert_eq!(space_flags(None), CGEventFlags::empty());
+    assert_eq!(after(5), CGEventFlags::MaskAlternate);
+    assert_eq!(after(400), CGEventFlags::MaskAlternate);
+    assert_eq!(after(500), CGEventFlags::empty());
+}
+
 #[test]
 fn only_presses_arm_the_activation_hold() {
     use CGEventType as T;
