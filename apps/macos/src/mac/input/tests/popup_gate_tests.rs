@@ -6,7 +6,7 @@ use agent_screen_model::key_window::PostGate;
 use std::cell::Cell;
 
 /// The steps of a pop-up's preparation, in order.
-const STEPS: [&str; 4] = ["focus", "reach", "main", "write"];
+const STEPS: [&str; 3] = ["focus", "reach", "write"];
 
 /// Prepare a pop-up gated as `gate`, with the app's front state turning to
 /// `becomes` during step `at`: what came of it, and the steps that ran. The
@@ -38,10 +38,6 @@ fn prepare(
             enter(ran, "reach");
             true
         },
-        |ran| {
-            enter(ran, "main");
-            WakeOutcome::Done
-        },
         |ran, allowed| {
             // The app comes to the front while the write waits its turn.
             if at == "write" {
@@ -64,7 +60,7 @@ fn an_app_that_comes_to_the_front_while_a_popup_is_prepared_gets_nothing() {
             let (result, ran) =
                 prepare(PostGate::Background, FrontState::Background, step, becomes);
             assert_eq!(result, Err(PopupTyped::Regate(0)), "{becomes:?} in {step}");
-            let before = STEPS.len().min(at + 1).min(3);
+            let before = STEPS.len().min(at + 1).min(2);
             assert_eq!(ran, STEPS[..before], "{becomes:?} in {step}");
         }
     }
@@ -86,7 +82,7 @@ fn a_popup_in_the_front_app_goes_on_until_the_front_is_unknown() {
         FrontState::Unknown,
     );
     assert_eq!(result, Err(PopupTyped::Regate(0)));
-    assert_eq!(ran, STEPS[..3]);
+    assert_eq!(ran, STEPS[..2]);
 }
 
 #[test]
@@ -105,24 +101,17 @@ fn a_regate_or_stop_from_a_popup_step_ends_the_preparation() {
         (WakeOutcome::Regate, PopupTyped::Regate(0)),
         (WakeOutcome::Stopped, PopupTyped::Stopped(0)),
     ] {
-        for in_main in [false, true] {
-            let answer = |here| if here { outcome } else { WakeOutcome::Done };
-            let result = prepare_popup_with(
-                &mut (),
-                PostGate::Background,
-                &|| false,
-                // Back in the background by the time anyone looks again.
-                &|| FrontState::Background,
-                |()| answer(!in_main),
-                |()| {
-                    assert!(in_main, "a dropped {outcome:?} went on");
-                    true
-                },
-                |()| answer(in_main),
-                |(), _| panic!("a dropped {outcome:?} reached the focus write"),
-            );
-            assert_eq!(result, Err(expected));
-        }
+        let result = prepare_popup_with(
+            &mut (),
+            PostGate::Background,
+            &|| false,
+            // Back in the background by the time anyone looks again.
+            &|| FrontState::Background,
+            |()| outcome,
+            |()| panic!("a dropped {outcome:?} went on"),
+            |(), _| panic!("a dropped {outcome:?} reached the focus write"),
+        );
+        assert_eq!(result, Err(expected));
     }
 }
 
@@ -136,7 +125,6 @@ fn a_takeover_just_before_the_popup_focus_write_stops_it() {
         &|| FrontState::Background,
         |()| WakeOutcome::Done,
         |()| true,
-        |()| WakeOutcome::Done,
         |(), allowed| {
             stopped.set(true);
             assert!(!allowed());

@@ -1,5 +1,6 @@
 //! Type-ahead into a closed pop-up button (#219).
 
+use super::activation::For;
 use super::focus::{
     KeyDelivery, LiveReach, Stops, WakeOutcome, deliver_guarded_key_with, gate_blocks,
     stream_keys_with,
@@ -84,15 +85,11 @@ pub(super) fn popup_gate(front: FrontState) -> Option<PostGate> {
     }
 }
 
-/// Give the button its app's keys: `focus`, `keys_reach`, `make_key`, then
+/// Give the button its app's keys: `focus`, `keys_reach`, then
 /// `write_focus`, which sets `AXFocused` only if the check it is handed says
 /// yes just before the write. An app that comes to the front on the way, or
 /// one WindowServer can't place, ends it with nothing typed: `gate` is what
 /// was allowed before, and never grows.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "injectable step callbacks for deterministic pop-up gate testing"
-)]
 pub(super) fn prepare_popup_with<S>(
     state: &mut S,
     gate: PostGate,
@@ -100,7 +97,6 @@ pub(super) fn prepare_popup_with<S>(
     front_state: &dyn Fn() -> FrontState,
     focus: impl FnOnce(&mut S) -> WakeOutcome,
     keys_reach: impl FnOnce(&mut S) -> bool,
-    make_key: impl FnOnce(&mut S) -> WakeOutcome,
     write_focus: impl FnOnce(&mut S, &dyn Fn() -> bool) -> Result<(), PopupTyped>,
 ) -> Result<(), PopupTyped> {
     let check = || {
@@ -127,7 +123,6 @@ pub(super) fn prepare_popup_with<S>(
     if !reach {
         return Err(PopupTyped::Refused);
     }
-    step(make_key(state))?;
     let held_back = Cell::new(None);
     let wrote = write_focus(state, &|| match check() {
         Ok(()) => true,
@@ -248,22 +243,10 @@ impl Button {
             &is_stopped,
             &|| self.front(),
             |w| {
-                w.focus_waking_checked(
-                    target,
-                    target,
-                    false,
-                    TakenBy::Agent,
-                    Stops::flag(&is_stopped),
-                )
+                let stops = Stops::flag(&is_stopped);
+                w.reach(target, target, For::Keys, TakenBy::Agent, stops)
             },
             |w| w.keys_reach_checked(target, target, &is_stopped),
-            |w| {
-                if ax::is_window_or_sheet_focused(target) || !self.front().is_background() {
-                    return WakeOutcome::Done;
-                }
-                let _ = ax::make_main_if(target, || !is_stopped() && self.front().is_background());
-                w.send_focus_checked(target, target, &is_stopped)
-            },
             |w, allowed| self.write_focus(w, gate, &is_stopped, allowed),
         )?;
         // The keys go to the app's focused element, which must be the
@@ -456,11 +439,10 @@ impl Forwarder {
             match button.ready(w, gate, &stopped, &admit) {
                 Ok(_) if !admit() => PopupTyped::Stopped(0),
                 Ok(asked) => {
-                    let active = button.native && w.hold_active(target, &|| stopped.is_set());
                     let asked = asked.max(Instant::now());
                     let before = ax::string_attribute(button.element.get(), "AXValue");
                     let typed = button.type_keys(w, &keys, gate, asked, &|| stopped.is_set());
-                    if active && typed == PopupTyped::Typed {
+                    if button.native && typed == PopupTyped::Typed {
                         button.await_choice(before.as_deref(), &|| stopped.is_set());
                     }
                     typed

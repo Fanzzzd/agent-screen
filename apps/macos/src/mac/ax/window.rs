@@ -222,16 +222,8 @@ pub(crate) fn show_app_if(pid: i32, still_valid: impl Fn() -> bool) -> Option<bo
 }
 
 /// Whether a window is an ordinary one, not a panel, dialog or borderless
-/// list: its Accessibility subrole is `AXStandardWindow`.
-/// Asked on the input thread before a click: a busy app gets 0.15 s, as in
-/// `on_title_bar`, not the usual 1 s.
-pub(crate) fn is_standard_window(target: WindowTarget) -> bool {
-    window_is_standard(target) == Some(true)
-}
-
-/// Like [`is_standard_window`], but distinguishes an AX query timeout/failure
-/// or missing window (`None`) from a confirmed non-standard subrole
-/// (`Some(false)`) so focus checks never treat an AX timeout on a user-opened
+/// list: its Accessibility subrole is `AXStandardWindow`. A query timeout or
+/// a missing window is `None`, apart from another subrole's `Some(false)`, so focus checks never treat an AX timeout on a user-opened
 /// Cmd+N window as a confirmed modal dialog.
 pub(crate) fn window_is_standard(target: WindowTarget) -> Option<bool> {
     let app = application(target.pid);

@@ -67,6 +67,10 @@ bool SSSetWindowHitRect(CGWindowID windowID, CGRect rect);
 /// the target window when routing scrolls.
 bool SSEventSetWindowLocation(CGEventRef event, CGPoint point);
 
+/// The id WindowServer would give the first tracking region of a process that
+/// starts now, or 0 when a symbol does not resolve.
+uint64_t SSNextTrackingRegion(void);
+
 /// SLEventSetIntegerValueField with a raw field index.
 bool SSEventSetIntegerField(CGEventRef event, uint32_t field, int64_t value);
 

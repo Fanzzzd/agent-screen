@@ -1,3 +1,4 @@
+use super::activation::For;
 use super::focus::{
     KeyDelivery, KeyPrep, Stops, WakeKind, deliver_guarded_key_with, stream_keys_with,
 };
@@ -219,25 +220,7 @@ impl Forwarder {
         self.run(move |w| w.remember(window, TakenBy::Agent)).await;
     }
 
-    /// Make the first window of an app just started in the background
-    /// take clicks: see `Worker::wake`.
-    /// Spend the click a new window drops, without waiting for it: finding
-    /// an empty spot asks the app, which takes a while just after it
-    /// starts. Input sent after it on this display waits its turn.
-    pub(crate) fn wake(&self, target: WindowTarget, bounds: Rect) {
-        let stopped = self.stopped.clone();
-        self.send(move |w| {
-            let is_stopped = || stopped.is_set();
-            if is_stopped() {
-                return;
-            }
-            if app_turn::take_while(target.pid, What::Pointer, || !is_stopped()) && !is_stopped() {
-                let _ = w.wake_checked(target, target, bounds, Stops::flag(&is_stopped));
-            }
-        });
-    }
-
-    /// Like `wake`, waiting for it and also checking `extra_stop()` before and
+    /// Click the strip along `target`'s top edge, checking `extra_stop()` before and
     /// after `app_turn::take` and inside `wake_checked` so a keyboard Stop,
     /// mode change, or armed-hold expiry while queued cancels the wake click.
     /// For a Keyboard Borrow, which has brought the app to the front.
@@ -304,7 +287,7 @@ impl Forwarder {
     }
 
     /// Like `focus`, also checking `still_valid()` before and after
-    /// `app_turn::take` and inside `focus_waking_checked` so a Take Back,
+    /// `app_turn::take` and inside `reach` so a Take Back,
     /// Hand Over, or onward transfer while queued cancels focus/wake (#413).
     pub(crate) async fn focus_if(
         &self,
@@ -323,7 +306,7 @@ impl Forwarder {
                     flagged: &flagged,
                     full: &is_stopped,
                 };
-                let _ = w.focus_waking_checked(target, target, true, TakenBy::Agent, stops);
+                let _ = w.reach(target, target, For::Keys, TakenBy::Agent, stops);
             }
         })
         .await;

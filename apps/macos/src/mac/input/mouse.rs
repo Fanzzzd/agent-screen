@@ -1,3 +1,4 @@
+use super::activation::For;
 use super::drag_keys::KeptKeys;
 use super::drag_session::{Before, Carried};
 use super::focus::{Stops, display_of};
@@ -6,7 +7,7 @@ use super::hand_back::TakenBy;
 use super::routing::{Hit, hits, menu_pids_for, topmost_hit_in};
 use super::stamping::{deliver_if, post_now, post_now_if, scroll_event, stamp_routing};
 use super::worker::{PostedDown, Press, Worker};
-use super::{Button, SSEventSetWindowLocation, activations, is_front};
+use super::{Button, SSEventSetWindowLocation, is_front};
 use crate::mac::ax::{MenuPress, press_menu_item_at};
 use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
@@ -171,13 +172,8 @@ impl Worker {
             return None;
         }
         let stopped = || !source.allowed();
-        let _ = self.focus_waking_checked(
-            target,
-            hit.host,
-            true,
-            TakenBy::Agent,
-            Stops::flag(&stopped),
-        );
+        let stops = Stops::flag(&stopped);
+        let _ = self.reach(target, hit.host, For::Pointer, TakenBy::Agent, stops);
         if !source.allowed() || !self.send_press(hit, at, button, clicks, flags, source) {
             return None;
         }
@@ -192,7 +188,6 @@ impl Worker {
             self.known = Some(on.map(|h| h.host.window_id).collect());
             self.named = None;
         }
-        self.woken = Some((target.window_id, activations()));
         Some(target)
     }
 
@@ -222,6 +217,10 @@ impl Worker {
         }
         if let Some(moved) = moved {
             post_now(&moved, target.pid, false);
+            self.leave_for(Some(target));
+            if let Some(hover) = &mut self.hover {
+                hover.at = at;
+            }
         }
         // Noting the press can wait on WindowServer.
         let goes = || self.still_there(at) && source.allowed();
@@ -323,6 +322,7 @@ impl Worker {
     /// Only a Takeover hands recovery of the agent's release to the Viewer.
     pub(super) fn release_for_takeover(&mut self) {
         self.drop_agents_hand_backs();
+        self.leave_for(None);
         self.release_agent_button();
         if let Some(g) = self.posted.as_mut().filter(|g| g.press.split()) {
             g.press = Press::TakeoverRelease;
@@ -603,7 +603,7 @@ impl Worker {
             }
             let stopped = || !source.allowed();
             let stops = Stops::flag(&stopped);
-            let _ = self.focus_waking_checked(hit.target, hit.host, true, TakenBy::Agent, stops);
+            let _ = self.reach(hit.target, hit.host, For::Pointer, TakenBy::Agent, stops);
         }
         let Some(event) = scroll_event(
             self.source.as_deref(),

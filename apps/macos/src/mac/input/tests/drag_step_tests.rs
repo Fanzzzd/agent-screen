@@ -1,7 +1,7 @@
 use super::super::Button;
-use super::super::PrepareError;
 use super::super::mouse::PointerSource;
 use super::super::worker::{PostedDown, Press, Worker};
+use super::super::{Moved, PrepareError};
 use crate::keychord::Modifiers;
 use crate::mac::app_turn;
 use crate::model::WindowTarget;
@@ -182,7 +182,7 @@ fn real_input_and_shared_app_clicks_end_a_timed_out_drag_before_routing() {
             assert_eq!(forwarder.run(|w| w.posted.is_none()).await, Some(true));
             assert!(matches!(
                 forwarder.move_to((-1e9, -1e9), Modifiers::default()).await,
-                Ok(false)
+                Ok(Moved::Nowhere)
             ));
             // Hover hit-tests the point. A drag would reuse the old target.
             assert_eq!(forwarder.run(|w| w.cache.is_some()).await, Some(true));
@@ -227,7 +227,7 @@ fn takeover_timeout_cannot_resume_a_drag_after_handback() {
         );
         assert!(matches!(
             forwarder.move_to((-1e9, -1e9), Modifiers::default()).await,
-            Ok(false)
+            Ok(Moved::Nowhere)
         ));
         assert_eq!(
             forwarder

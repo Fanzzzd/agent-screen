@@ -118,8 +118,10 @@ impl Forwarder {
                     // activation ends on its own, unless other input comes
                     // first.
                     let retry = worker.retry.clone();
-                    let idle = worker.active.as_ref().map(|active| active.until);
-                    let job = match retry.iter().map(|(at, _)| *at).chain(idle).min() {
+                    let idle = worker.active.as_ref().map(|lease| lease.until);
+                    let rest = worker.hover.as_ref().map(|hover| hover.next);
+                    let due = retry.iter().map(|(at, _)| *at).chain(idle).chain(rest);
+                    let job = match due.min() {
                         Some(at) => {
                             match rx.recv_timeout(at.saturating_duration_since(Instant::now())) {
                                 Ok(job) => job,
@@ -127,6 +129,9 @@ impl Forwarder {
                                     if let Some((_, stopped)) = retry.filter(|(due, _)| *due == at)
                                     {
                                         worker.retry_hand_backs(&stopped);
+                                        crate::mac::app_turn::job_done();
+                                    } else if rest == Some(at) {
+                                        worker.rest_on();
                                         crate::mac::app_turn::job_done();
                                     } else {
                                         worker.active = None;
@@ -146,6 +151,7 @@ impl Forwarder {
                     // caller waiting has nobody to tell why it was refused.
                     crate::mac::app_turn::job_done();
                 }
+                worker.leave_for(None);
             })
             .expect("input thread");
         let probe = Arc::<(parking_lot::Mutex<Probe>, parking_lot::Condvar)>::default();

@@ -5,6 +5,7 @@ fn main() {
     // The private CoreGraphics and SkyLight shims.
     cc::Build::new()
         .file("native/SkyLight.m")
+        .file("native/Hover.m")
         .file("native/Playback.m")
         .file("native/PhoneTrust.m")
         .file("native/VideoDecoder.m")
