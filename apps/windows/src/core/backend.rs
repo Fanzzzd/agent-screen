@@ -2,6 +2,9 @@
 //! and the `WH_MOUSE_LL` cursor guard so `WindowsCore` lifecycle, routing,
 //! accessibility, and queue logic can be exercised end-to-end in tests.
 
+use crate::win::background::{
+    Began, Gate, PostedInput, Press, cancel_press, held_in, post_input, stop_moves,
+};
 use crate::win::capture::{
     CaptureCapabilities, CaptureError, CapturedFrame, capture_display_rect, probe_capabilities,
 };
@@ -10,21 +13,21 @@ use crate::win::ccd::{
 };
 use crate::win::cursor_guard::WindowsCursorGuard;
 use crate::win::input::{
-    LoanPermit, UserHandsSnapshot, is_process_elevated, post_drag_screen, post_mouse_button_screen,
-    post_move_screen, post_scroll_screen, probe_user_hands, process_image_name, send_input_click,
-    send_input_drag, send_input_hold_key, send_input_key_chord, send_input_scroll, send_input_text,
+    DragPath, Loan, LoanPermit, UserHandsSnapshot, is_process_elevated, probe_user_hands,
+    process_image_name, send_input_click, send_input_drag, send_input_hold_key,
+    send_input_key_chord, send_input_scroll, send_input_text,
 };
 use crate::win::sudovda::{
     AdapterLuid, ProtocolVersion, SudoVdaError, VirtualDisplayAddOut, VirtualDisplayAddParams,
     VirtualDisplayWatchdog, WinGuid, probe_driver,
 };
 use crate::win::uia::{
-    UiaAction, UiaActionOutcome, UiaError, UiaTreeRead, perform_uia_action, read_window_uia_tree,
+    Start, UiaAction, UiaActionOutcome, UiaError, UiaTreeRead, perform_uia_action,
+    read_window_uia_tree,
 };
 use crate::win::windows::{
     KeyChord, MouseButton, Placement, WindowError, WindowInfo, inspect_window, is_moving,
-    list_windows, place_window_no_activate, post_click_screen, post_key_chord, post_text,
-    return_window,
+    list_windows, place_window_no_activate, return_window,
 };
 use agent_screen_model::cursor_guard::GuardLayout;
 use agent_screen_model::user_activity::Hands;
@@ -66,58 +69,32 @@ pub trait HostBackend: Send + Sync {
     /// Set the bounds `hwnd` shows or restores to, and keep it hidden or minimized.
     /// A window that doesn't respond moves once it does.
     fn return_window(&self, hwnd: u64, target: ScreenRect) -> Result<Placement, WindowError>;
-    fn post_click_screen(
+    /// Post `input` to `hwnd` once `gate` lets it through.
+    fn post_input(
         &self,
         hwnd: u64,
-        screen_x: i32,
-        screen_y: i32,
-        button: MouseButton,
-        count: u8,
+        input: &PostedInput<'_>,
+        gate: Gate<'_>,
     ) -> Result<(), WindowError>;
-    fn post_text(&self, hwnd: u64, text: &str) -> Result<(), WindowError>;
-    fn post_key_chord(&self, hwnd: u64, chord: &KeyChord) -> Result<(), WindowError>;
     fn capture_display(&self, bounds: ScreenRect) -> Result<CapturedFrame, CaptureError>;
     fn capture_capabilities(&self) -> CaptureCapabilities;
 
-    fn post_move_screen(&self, hwnd: u64, screen_x: i32, screen_y: i32) -> Result<(), WindowError> {
-        let _ = (hwnd, screen_x, screen_y);
-        Err(WindowError::UnsupportedPlatform)
+    /// The window that now has the control a button pressed on `hwnd` is held on. An app may
+    /// move the control to another window meanwhile, as when a panel leaves its dock.
+    fn held_in(&self, hwnd: u64, press: Press) -> Option<u64> {
+        let _ = (hwnd, press);
+        None
     }
 
-    fn post_mouse_button_screen(
-        &self,
-        hwnd: u64,
-        screen_x: i32,
-        screen_y: i32,
-        button: MouseButton,
-        down: bool,
-    ) -> Result<(), WindowError> {
-        let _ = (hwnd, screen_x, screen_y, button, down);
-        Err(WindowError::UnsupportedPlatform)
+    /// Let go of a button held on `hwnd` without a click.
+    fn cancel_press(&self, hwnd: u64, press: Press) {
+        let _ = (hwnd, press);
     }
 
-    fn post_scroll_screen(
-        &self,
-        hwnd: u64,
-        screen_x: i32,
-        screen_y: i32,
-        delta_x: f64,
-        delta_y: f64,
-    ) -> Result<(), WindowError> {
-        let _ = (hwnd, screen_x, screen_y, delta_x, delta_y);
-        Err(WindowError::UnsupportedPlatform)
-    }
-
-    fn post_drag_screen(
-        &self,
-        hwnd: u64,
-        from_x: i32,
-        from_y: i32,
-        to_x: i32,
-        to_y: i32,
-    ) -> Result<(), WindowError> {
-        let _ = (hwnd, from_x, from_y, to_x, to_y);
-        Err(WindowError::UnsupportedPlatform)
+    /// Stop the window moves that input to `hwnd` was allowed to make but has yet to start. Once
+    /// this returns, a move either counts as begun or never happens.
+    fn stop_moves(&self, hwnd: u64) {
+        let _ = hwnd;
     }
 
     #[expect(
@@ -146,21 +123,14 @@ pub trait HostBackend: Send + Sync {
         Err(WindowError::UnsupportedPlatform)
     }
 
-    #[expect(
-        clippy::too_many_arguments,
-        reason = "mirrors Win32 SendInput drag endpoints plus authorization permit"
-    )]
     fn send_input_drag(
         &self,
         permit: &LoanPermit,
         hwnd: u64,
-        from_x: i32,
-        from_y: i32,
-        to_x: i32,
-        to_y: i32,
+        path: DragPath,
         modifier_vks: &[u16],
     ) -> Result<(), WindowError> {
-        let _ = (permit, hwnd, from_x, from_y, to_x, to_y, modifier_vks);
+        let _ = (permit, hwnd, path, modifier_vks);
         Err(WindowError::UnsupportedPlatform)
     }
 
@@ -226,16 +196,18 @@ pub trait HostBackend: Send + Sync {
         Err(UiaError::UnsupportedPlatform)
     }
 
-    /// `start` runs right before the element acts; when it answers false, nothing happens.
+    /// `start` is asked before each step; once it refuses, nothing more happens. It only allows a
+    /// press to go out: `began` tells whether it did.
     fn perform_uia_action(
         &self,
         hwnd: u64,
         runtime_id: &[i32],
         action: &UiaAction,
         unrestricted: bool,
-        start: &dyn Fn(i32, &str) -> Result<(), UiaError>,
+        start: Start<'_>,
+        began: &Began,
     ) -> Result<UiaActionOutcome, UiaError> {
-        let _ = (hwnd, runtime_id, action, unrestricted, start);
+        let _ = (hwnd, runtime_id, action, unrestricted, start, began);
         Err(UiaError::UnsupportedPlatform)
     }
 
@@ -260,8 +232,6 @@ pub trait HostBackend: Send + Sync {
     }
 
     fn update_cursor_guard(&self, _layout: GuardLayout) {}
-
-    fn set_cursor_guard_loan(&self, _active: bool) {}
 
     /// Delay between CCD discovery polls after `add_display`.
     fn ccd_poll_interval(&self) -> Duration {
@@ -325,6 +295,15 @@ impl LiveWindowsBackend {
             *slot = None;
         }
         res
+    }
+}
+
+impl LiveWindowsBackend {
+    fn loan<'a>(&'a self, permit: &'a LoanPermit) -> Loan<'a> {
+        Loan {
+            permit,
+            fence: &self.cursor_guard,
+        }
     }
 }
 
@@ -420,23 +399,13 @@ impl HostBackend for LiveWindowsBackend {
         return_window(hwnd, target)
     }
 
-    fn post_click_screen(
+    fn post_input(
         &self,
         hwnd: u64,
-        screen_x: i32,
-        screen_y: i32,
-        button: MouseButton,
-        count: u8,
+        input: &PostedInput<'_>,
+        gate: Gate<'_>,
     ) -> Result<(), WindowError> {
-        post_click_screen(hwnd, screen_x, screen_y, button, count)
-    }
-
-    fn post_text(&self, hwnd: u64, text: &str) -> Result<(), WindowError> {
-        post_text(hwnd, text)
-    }
-
-    fn post_key_chord(&self, hwnd: u64, chord: &KeyChord) -> Result<(), WindowError> {
-        post_key_chord(hwnd, chord)
+        post_input(hwnd, input, gate)
     }
 
     fn capture_display(&self, bounds: ScreenRect) -> Result<CapturedFrame, CaptureError> {
@@ -447,41 +416,16 @@ impl HostBackend for LiveWindowsBackend {
         probe_capabilities()
     }
 
-    fn post_move_screen(&self, hwnd: u64, screen_x: i32, screen_y: i32) -> Result<(), WindowError> {
-        post_move_screen(hwnd, screen_x, screen_y)
+    fn held_in(&self, hwnd: u64, press: Press) -> Option<u64> {
+        held_in(hwnd, press)
     }
 
-    fn post_mouse_button_screen(
-        &self,
-        hwnd: u64,
-        screen_x: i32,
-        screen_y: i32,
-        button: MouseButton,
-        down: bool,
-    ) -> Result<(), WindowError> {
-        post_mouse_button_screen(hwnd, screen_x, screen_y, button, down)
+    fn cancel_press(&self, hwnd: u64, press: Press) {
+        cancel_press(hwnd, press);
     }
 
-    fn post_scroll_screen(
-        &self,
-        hwnd: u64,
-        screen_x: i32,
-        screen_y: i32,
-        delta_x: f64,
-        delta_y: f64,
-    ) -> Result<(), WindowError> {
-        post_scroll_screen(hwnd, screen_x, screen_y, delta_x, delta_y)
-    }
-
-    fn post_drag_screen(
-        &self,
-        hwnd: u64,
-        from_x: i32,
-        from_y: i32,
-        to_x: i32,
-        to_y: i32,
-    ) -> Result<(), WindowError> {
-        post_drag_screen(hwnd, from_x, from_y, to_x, to_y)
+    fn stop_moves(&self, hwnd: u64) {
+        stop_moves(hwnd);
     }
 
     fn send_input_click(
@@ -495,7 +439,7 @@ impl HostBackend for LiveWindowsBackend {
         modifier_vks: &[u16],
     ) -> Result<(), WindowError> {
         send_input_click(
-            permit,
+            self.loan(permit),
             hwnd,
             screen_x,
             screen_y,
@@ -509,13 +453,10 @@ impl HostBackend for LiveWindowsBackend {
         &self,
         permit: &LoanPermit,
         hwnd: u64,
-        from_x: i32,
-        from_y: i32,
-        to_x: i32,
-        to_y: i32,
+        path: DragPath,
         modifier_vks: &[u16],
     ) -> Result<(), WindowError> {
-        send_input_drag(permit, hwnd, from_x, from_y, to_x, to_y, modifier_vks)
+        send_input_drag(self.loan(permit), hwnd, path, modifier_vks)
     }
 
     fn send_input_scroll(
@@ -529,7 +470,7 @@ impl HostBackend for LiveWindowsBackend {
         modifier_vks: &[u16],
     ) -> Result<(), WindowError> {
         send_input_scroll(
-            permit,
+            self.loan(permit),
             hwnd,
             screen_x,
             screen_y,
@@ -545,7 +486,7 @@ impl HostBackend for LiveWindowsBackend {
         hwnd: u64,
         text: &str,
     ) -> Result<(), WindowError> {
-        send_input_text(permit, hwnd, text)
+        send_input_text(self.loan(permit), hwnd, text)
     }
 
     fn send_input_key_chord(
@@ -554,7 +495,7 @@ impl HostBackend for LiveWindowsBackend {
         hwnd: u64,
         chord: &KeyChord,
     ) -> Result<(), WindowError> {
-        send_input_key_chord(permit, hwnd, chord)
+        send_input_key_chord(self.loan(permit), hwnd, chord)
     }
 
     fn send_input_hold_key(
@@ -564,7 +505,7 @@ impl HostBackend for LiveWindowsBackend {
         chord: &KeyChord,
         duration: Duration,
     ) -> Result<(), WindowError> {
-        send_input_hold_key(permit, hwnd, chord, duration)
+        send_input_hold_key(self.loan(permit), hwnd, chord, duration)
     }
 
     fn read_window_uia_tree(&self, hwnd: u64) -> Result<UiaTreeRead, UiaError> {
@@ -577,9 +518,10 @@ impl HostBackend for LiveWindowsBackend {
         runtime_id: &[i32],
         action: &UiaAction,
         unrestricted: bool,
-        start: &dyn Fn(i32, &str) -> Result<(), UiaError>,
+        start: Start<'_>,
+        began: &Began,
     ) -> Result<UiaActionOutcome, UiaError> {
-        perform_uia_action(hwnd, runtime_id, action, unrestricted, start)
+        perform_uia_action(hwnd, runtime_id, action, unrestricted, start, began)
     }
 
     fn is_process_elevated(&self, pid: u32) -> Result<bool, WindowError> {
@@ -596,9 +538,5 @@ impl HostBackend for LiveWindowsBackend {
 
     fn update_cursor_guard(&self, layout: GuardLayout) {
         self.cursor_guard.update_layout(layout);
-    }
-
-    fn set_cursor_guard_loan(&self, active: bool) {
-        self.cursor_guard.set_loan_active(active);
     }
 }

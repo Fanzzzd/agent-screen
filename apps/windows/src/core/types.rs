@@ -1,5 +1,6 @@
 //! Public core data structures and control error types for [`super::WindowsCore`].
 
+use crate::win::background::Press;
 use crate::win::capture::CaptureCapabilities;
 use crate::win::ccd::ScreenRect;
 use crate::win::sudovda::{AdapterLuid, ProtocolVersion, WinGuid};
@@ -105,8 +106,20 @@ pub struct ManagedDisplay {
     pub(super) handovers: HashMap<u64, super::handover::Home>,
     #[serde(skip)]
     pub focused_window: Option<u64>,
+    /// The agent's mouseDown that waits for its mouseUp.
+    #[serde(skip)]
+    pub(super) pressed: Option<Pressed>,
     #[serde(skip)]
     pub cursor_pos: Option<(f64, f64)>,
+}
+
+/// A held button.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct Pressed {
+    pub(super) hwnd: u64,
+    /// The app that had the window then. Windows may give its number to another one.
+    pub(super) pid: u32,
+    pub(super) press: Press,
 }
 
 /// Machine-readable host diagnostics snapshot.
@@ -125,4 +138,21 @@ pub struct WindowsDiagnostics {
     pub managed_displays: usize,
     pub pending_cleanup: usize,
     pub watchdog_error: Option<String>,
+}
+
+impl ManagedDisplay {
+    /// What `createDisplay` answers.
+    pub(super) fn created_reply(&self, reused: bool) -> Map<String, Value> {
+        let mut out = Map::new();
+        out.insert("displayId".into(), json!(self.display_id));
+        out.insert("width".into(), json!(self.width));
+        out.insert("height".into(), json!(self.height));
+        out.insert("scale".into(), json!(1.0));
+        out.insert("reused".into(), json!(reused));
+        out.insert("bounds".into(), json!(self.bounds));
+        out.insert("monitorGuid".into(), json!(self.monitor_guid));
+        out.insert("adapterLuid".into(), json!(self.adapter_luid));
+        out.insert("targetId".into(), json!(self.target_id));
+        out
+    }
 }

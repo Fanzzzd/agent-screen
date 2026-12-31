@@ -111,8 +111,7 @@ impl InputQueueState {
     }
 }
 
-/// RAII guard that pauses the cursor guard for the duration of a foreground loan
-/// and guarantees queue loan completion + grant-end acknowledgement on exit.
+/// RAII guard that guarantees queue loan completion + grant-end acknowledgement on exit.
 struct ActiveLoanGuard<'a> {
     core: &'a WindowsCore,
     request_id: RequestId,
@@ -120,7 +119,6 @@ struct ActiveLoanGuard<'a> {
 
 impl<'a> ActiveLoanGuard<'a> {
     fn enter(core: &'a WindowsCore, request_id: RequestId) -> Self {
-        core.backend.set_cursor_guard_loan(true);
         Self { core, request_id }
     }
 }
@@ -186,7 +184,6 @@ pub(super) fn unregister_queue_display_locked(
 
 impl Drop for ActiveLoanGuard<'_> {
     fn drop(&mut self) {
-        self.core.backend.set_cursor_guard_loan(false);
         let mut qs = self.core.queue_state.lock();
         let now = qs.now_ms();
         let had_mode_grant = qs.queue.mode_grant().is_some();
@@ -371,8 +368,9 @@ impl WindowsCore {
             Some(other) => format!("pid:{target_pid}+{other}:{operation}"),
             None => format!("pid:{target_pid}:{operation}"),
         };
-        let permit =
-            self.admit_foreground_loan(managed, policy, &op_key, reason, purpose, expect_seconds)?;
+        let permit = self
+            .admit_foreground_loan(managed, policy, &op_key, reason, purpose, expect_seconds)?
+            .for_target(target_pid, managed.bounds);
         let _loan_guard = ActiveLoanGuard::enter(self, permit.request_id());
         op(&permit)
     }
@@ -500,10 +498,19 @@ impl WindowsCore {
             // Mint the permit while still holding `queue_state` so any subsequent
             // Takeover, Stop Autonomy, or physical-input cancellation that acquires
             // `queue_state` is guaranteed to advance the epoch past this snapshot.
-            Ok(LoanPermit::new_authorized_with_cancel(
-                req_id,
-                self.loan_cancel.clone(),
-            ))
+            let permit = LoanPermit::new_authorized_with_cancel(req_id, self.loan_cancel.clone());
+            // The input may wait before it is sent, and the user may come back meanwhile.
+            let back = Hands {
+                idle_ms: 0,
+                interrupted: true,
+                ..hands
+            };
+            let holds = autonomy::decide(qs.setting.mode(), Crossing::RealInput, subject, &back);
+            if qs.queue.mode_grant().is_some() && holds != Decision::Go {
+                Ok(permit.while_away(stamp))
+            } else {
+                Ok(permit)
+            }
         } else {
             let waiting_on = match decision {
                 Decision::AskPath => "userApproval",

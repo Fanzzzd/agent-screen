@@ -13,6 +13,9 @@ mod input_queue_tests;
 mod input_semantic_tests;
 #[cfg(test)]
 mod lifecycle_tests;
+#[cfg(test)]
+mod move_tests;
+mod press;
 mod queue;
 pub mod routing;
 #[cfg(test)]
@@ -32,6 +35,7 @@ pub use self::watchdog::watchdog_ping_interval;
 use self::backend::{HostBackend, LiveWindowsBackend};
 use self::elements::ElementTable;
 use self::handover::Home;
+use self::press::{Releases, release_displays, stop_moves};
 use self::queue::InputQueueState;
 use self::watchdog::WatchdogState;
 use crate::win::ccd::{ActiveDisplay, ScreenRect, compute_park_origin, find_by_target};
@@ -65,6 +69,9 @@ pub(super) struct DisplayRegistry {
     pub(super) agent_screens: HashSet<(AdapterLuid, u32)>,
     /// Windows on their way back to the user, which move once their app responds.
     pub(super) returning: HashMap<u64, Home>,
+    pub(super) releases: Arc<Releases>,
+    /// The displays and windows that get posted input right now.
+    pub(super) posting: Vec<(u64, u64)>,
 }
 
 /// Shared state for the Windows Agent Screen daemon.
@@ -249,6 +256,13 @@ impl WindowsCore {
     pub fn release_connection(&self, connection: u64) {
         // Interrupt this connection's loan first: a held key keeps the read lock.
         self.disconnect_queue_connection(connection);
+        let ending: Vec<u64> = {
+            let reg = self.registry.lock();
+            let owned = |d: &&ManagedDisplay| d.owner_connection == connection;
+            let ending = reg.displays.values().filter(owned);
+            ending.map(|d| d.display_id).collect()
+        };
+        stop_moves(&self.backend, &self.registry, &ending);
         let mut revision = self.placement.write();
         let owned: Vec<ManagedDisplay> = {
             let mut reg = self.registry.lock();
@@ -269,6 +283,7 @@ impl WindowsCore {
             self.elements.lock().clear_display(disp.display_id);
             self.unregister_queue_display(disp.display_id);
         }
+        release_displays(&self.backend, &self.registry, &owned);
         let mut had_retry = false;
         for disp in owned {
             self.return_on_disconnect(&disp);
@@ -418,7 +433,7 @@ impl WindowsCore {
                 && let Ok(existing_i64) = i64::try_from(existing_id)
                 && let Ok(live) = self.live_owned_display(connection, existing_i64)
             {
-                return Ok(create_display_reply(&live, true));
+                return Ok(live.created_reply(true));
             }
         }
 
@@ -464,6 +479,7 @@ impl WindowsCore {
             authorized_windows: HashMap::new(),
             handovers: HashMap::new(),
             focused_window: None,
+            pressed: None,
             cursor_pos: None,
         };
         {
@@ -482,7 +498,7 @@ impl WindowsCore {
         *self.watchdog_error.lock() = None;
         self.ensure_watchdog_running();
 
-        Ok(create_display_reply(&managed, false))
+        Ok(managed.created_reply(false))
     }
 
     fn park_and_verify_display(
@@ -655,6 +671,7 @@ impl WindowsCore {
                 ))
             })?;
         ensure_isolated_virtual_display(live, &active)?;
+        let changed = managed.bounds != live.bounds;
         managed.bounds = live.bounds;
         managed.width = live.bounds.width;
         managed.height = live.bounds.height;
@@ -664,6 +681,10 @@ impl WindowsCore {
             entry.bounds = live.bounds;
             entry.width = live.bounds.width;
             entry.height = live.bounds.height;
+        }
+        if changed {
+            self.end_press(managed.display_id);
+            managed.pressed = None;
         }
         Ok(managed)
     }
@@ -691,10 +712,15 @@ impl Drop for WindowsCore {
         let (state_lock, cvar) = &*self.watchdog_state;
         state_lock.lock().stop = true;
         cvar.notify_all();
+        // Input borrows the core and stops its own moves as it returns. Should one still wait, it
+        // must not start while the watchdog ends or once its display has left the registry.
+        let ending: Vec<u64> = self.registry.lock().displays.keys().copied().collect();
+        stop_moves(&self.backend, &self.registry, &ending);
         if let Some(handle) = self.watchdog_thread.lock().take() {
             handle.join().ok();
         }
         let displays = std::mem::take(&mut self.registry.lock().displays);
+        release_displays(&self.backend, &self.registry, displays.values());
         let mut guids: Vec<_> = displays
             .values()
             .map(|d| {
@@ -744,20 +770,6 @@ fn ensure_isolated_virtual_display(
         }
     }
     Ok(())
-}
-
-fn create_display_reply(managed: &ManagedDisplay, reused: bool) -> Map<String, Value> {
-    let mut out = Map::new();
-    out.insert("displayId".into(), json!(managed.display_id));
-    out.insert("width".into(), json!(managed.width));
-    out.insert("height".into(), json!(managed.height));
-    out.insert("scale".into(), json!(1.0));
-    out.insert("reused".into(), json!(reused));
-    out.insert("bounds".into(), json!(managed.bounds));
-    out.insert("monitorGuid".into(), json!(managed.monitor_guid));
-    out.insert("adapterLuid".into(), json!(managed.adapter_luid));
-    out.insert("targetId".into(), json!(managed.target_id));
-    out
 }
 
 pub(super) fn parse_request<T: DeserializeOwned>(

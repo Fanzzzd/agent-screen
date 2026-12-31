@@ -1,5 +1,6 @@
 use super::backend::HostBackend;
 use super::*;
+use crate::win::background::{Gate, PostedInput};
 use crate::win::capture::{CaptureCapabilities, CaptureError, CapturedFrame};
 use crate::win::ccd::{ActiveDisplay, CcdError, ScreenRect};
 use crate::win::sudovda::{
@@ -241,28 +242,24 @@ impl HostBackend for MockBackend {
         Ok(Placement::Done)
     }
 
-    fn post_click_screen(
+    fn post_input(
         &self,
         hwnd: u64,
-        screen_x: i32,
-        screen_y: i32,
-        button: MouseButton,
-        count: u8,
+        input: &PostedInput<'_>,
+        _gate: Gate<'_>,
     ) -> Result<(), WindowError> {
-        self.state
-            .lock()
-            .click_calls
-            .push((hwnd, screen_x, screen_y, button, count));
-        Ok(())
-    }
-
-    fn post_text(&self, hwnd: u64, text: &str) -> Result<(), WindowError> {
-        self.state.lock().text_calls.push((hwnd, text.to_string()));
-        Ok(())
-    }
-
-    fn post_key_chord(&self, hwnd: u64, chord: &KeyChord) -> Result<(), WindowError> {
-        self.state.lock().key_calls.push((hwnd, chord.clone()));
+        let mut state = self.state.lock();
+        match *input {
+            PostedInput::Click {
+                at: (x, y),
+                button,
+                count,
+            } => state.click_calls.push((hwnd, x, y, button, count)),
+            PostedInput::Text(text) => state.text_calls.push((hwnd, text.to_owned())),
+            PostedInput::Keys(chord) => state.key_calls.push((hwnd, chord.clone())),
+            _ => return Err(WindowError::UnsupportedPlatform),
+        }
+        drop(state);
         Ok(())
     }
 

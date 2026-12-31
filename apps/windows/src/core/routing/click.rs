@@ -3,6 +3,7 @@ use super::{
     display_point_to_screen, modifier_vks_key, parse_modifiers, send_routed,
 };
 use crate::core::elements;
+use crate::win::background::PostedInput;
 impl WindowsCore {
     #[expect(
         clippy::too_many_arguments,
@@ -32,6 +33,7 @@ impl WindowsCore {
             ));
         }
 
+        self.make_way(managed.display_id, target.hwnd)?;
         let what = Sent::Click((screen_x.into(), screen_y.into()));
         let going = || match element {
             Some(e) => e.pointer(self, target.hwnd, what),
@@ -42,8 +44,12 @@ impl WindowsCore {
             real_input || !modifier_vks.is_empty(),
             going,
             || {
-                self.backend
-                    .post_click_screen(target.hwnd, screen_x, screen_y, button, count)
+                let click = PostedInput::Click {
+                    at: (screen_x, screen_y),
+                    button,
+                    count,
+                };
+                self.post(managed.display_id, &target, &click)
             },
             || {
                 let mods_key = modifier_vks_key(&modifier_vks);

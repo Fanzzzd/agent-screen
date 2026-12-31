@@ -198,14 +198,20 @@ impl WindowsCursorGuard {
         }
     }
 
-    /// Pause or resume the cursor fence around an authorized foreground Input Loan.
-    pub fn set_loan_active(&self, active: bool) {
-        let mut state = self.state.lock();
-        if active {
-            state.begin_loan();
-        } else {
-            state.end_loan();
-        }
+    /// Let the pointer into Agent Displays until the result drops, for the input of a loan.
+    pub fn pause(&self) -> FencePause<'_> {
+        self.state.lock().begin_loan();
+        FencePause(self)
+    }
+}
+
+/// The cursor fence is open while this lives.
+#[must_use]
+pub struct FencePause<'a>(&'a WindowsCursorGuard);
+
+impl Drop for FencePause<'_> {
+    fn drop(&mut self) {
+        self.0.state.lock().end_loan();
     }
 }
 
@@ -529,5 +535,14 @@ mod tests {
             guard.evaluate_pointer(3000, 1800, false),
             CursorGuardAction::Allow
         );
+    }
+
+    #[test]
+    fn the_fence_opens_only_while_a_loan_sends() {
+        let guard = WindowsCursorGuard::new();
+        let sending = guard.pause();
+        assert_eq!(guard.state.lock().loan_depth(), 1);
+        drop(sending);
+        assert_eq!(guard.state.lock().loan_depth(), 0);
     }
 }

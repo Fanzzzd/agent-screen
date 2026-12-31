@@ -1,14 +1,17 @@
 //! User-initiated, non-activating moves between the desktop and an Agent Display.
 use super::backend::HostBackend;
 use super::elements::ElementTable;
+use super::press::release_windows;
 use super::queue::{InputQueueState, withdraw_input_to};
 use super::{
     CoreError, DisplayRegistry, ManagedDisplay, WindowsCore, ensure_isolated_virtual_display,
 };
 use crate::win::ccd::{ActiveDisplay, ScreenRect, find_by_target};
+use crate::win::uia::ACTION_TIMEOUT;
 use crate::win::windows::{Placement, WindowInfo, window_belongs_to_display};
 use parking_lot::{Mutex, RwLockWriteGuard};
 use std::collections::{HashMap, HashSet};
+use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 #[derive(Debug, Clone)]
@@ -140,6 +143,13 @@ impl WindowsCore {
                 self.stop_display_input(id);
             }
         });
+        // The app may take a while to let go, and the user may move the window meanwhile.
+        release_windows(
+            &self.backend,
+            &self.registry,
+            &self.elements,
+            &[choice.hwnd],
+        );
         let w = self
             .transfer_candidates(id, direction)?
             .into_iter()
@@ -169,7 +179,7 @@ impl WindowsCore {
             _ => return Err(CoreError::forbidden("display layout changed")),
         };
         *revision = revision.wrapping_add(1);
-        wait_for_actions(&self.elements, w.hwnd);
+        wait_for_actions(self.backend.as_ref(), &self.elements, w.hwnd);
         self.elements.lock().retire_windows([w.hwnd]);
         let placed = self
             .backend
@@ -328,7 +338,7 @@ impl WindowsCore {
         }
         self.stop_display_input(d.display_id);
         return_windows(
-            self.backend.as_ref(),
+            &self.backend,
             &self.registry,
             &self.elements,
             &self.queue_state,
@@ -360,23 +370,43 @@ fn away_from_user(
 
 /// Let an element action that is still running reach its app before the window moves. An app
 /// that answers runs it at once, and one still busy with it after that shows a dialog and
-/// has taken it. An app that hangs also fails the move.
-fn wait_for_actions(elements: &Mutex<ElementTable>, hwnd: u64) {
+/// has taken it. What an action has not done by then, it never does. A click also gets its
+/// button up. An app that hangs also fails the move.
+fn wait_for_actions(backend: &dyn HostBackend, elements: &Mutex<ElementTable>, hwnd: u64) {
     let deadline = Instant::now() + Duration::from_millis(500);
-    while elements.lock().is_acting(hwnd) && Instant::now() < deadline {
+    while elements.lock().is_acting(backend, hwnd) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
+    }
+    let withdrawn = elements.lock().revoke_actions(backend, hwnd);
+    for out in withdrawn {
+        out.withdraw();
+    }
+    // A click lets go now, within the limit the platform gives a release.
+    // Bound the wait so a hung UIA provider cannot block Take Back indefinitely.
+    let release_by = Instant::now() + ACTION_TIMEOUT;
+    while elements.lock().holds_button(backend, hwnd) && Instant::now() < release_by {
+        std::thread::sleep(Duration::from_millis(10));
+    }
+    let abandoned = elements.lock().abandon_actions(backend, hwnd);
+    for (window, press) in abandoned.holds {
+        backend.cancel_press(window, press);
+    }
+    for (out, sent) in abandoned.deliveries {
+        out.finalize(sent);
     }
 }
 
 /// Return every window handed to `d` that is not on a User Display.
 pub(super) fn return_windows(
-    backend: &dyn HostBackend,
+    backend: &Arc<dyn HostBackend>,
     registry: &Mutex<DisplayRegistry>,
-    elements: &Mutex<ElementTable>,
+    elements: &Arc<Mutex<ElementTable>>,
     queue_state: &Mutex<InputQueueState>,
     d: &ManagedDisplay,
 ) -> Result<(), CoreError> {
     elements.lock().retire_windows(d.handovers.keys().copied());
+    let handed: Vec<u64> = d.handovers.keys().copied().collect();
+    release_windows(backend, registry, elements, &handed);
     // The display itself may already be gone or mirrored; only where the windows are counts.
     let active = backend
         .query_active_displays()
@@ -385,8 +415,16 @@ pub(super) fn return_windows(
     let mut result = Ok(());
     let (mut settled, mut queued) = (Vec::new(), Vec::new());
     for (hwnd, home) in &d.handovers {
-        let away = || away_from_user(backend, &users, *hwnd, home);
-        let Some(w) = away() else {
+        let away = || away_from_user(backend.as_ref(), &users, *hwnd, home);
+        // A drag that still moves the window may take it back off the user's display. Asked
+        // first: where the window is counts only once no move is left.
+        let astray = if backend.is_moving(*hwnd) {
+            let window = backend.inspect_window(*hwnd);
+            window.filter(|w| same_window(home, w))
+        } else {
+            away()
+        };
+        let Some(w) = astray else {
             settled.push(*hwnd);
             continue;
         };
@@ -397,7 +435,7 @@ pub(super) fn return_windows(
                 continue;
             }
         };
-        wait_for_actions(elements, w.hwnd);
+        wait_for_actions(backend.as_ref(), elements, w.hwnd);
         match backend.return_window(w.hwnd, target) {
             Ok(Placement::Queued) => {
                 registry.lock().returning.insert(*hwnd, home.clone());

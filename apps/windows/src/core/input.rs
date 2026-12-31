@@ -114,7 +114,19 @@ impl WindowsCore {
                 CoreError::not_found(format!("window {hwnd} does not exist or is not visible"))
             })
         };
-        read_window()?;
+        let movable = |window: &WindowInfo| {
+            let reg = self.registry.lock();
+            window_belongs_to_display(window.bounds, managed.bounds)
+                || reg
+                    .displays
+                    .get(&managed.display_id)
+                    .is_some_and(|d| d.authorized_windows.contains_key(&hwnd))
+        };
+        // A title bar held since before would move the window back on release. The app may
+        // take a while to let go, so this comes before the checks below.
+        if movable(&read_window()?) {
+            self.end_presses_on(hwnd);
+        }
 
         let guard = self.placement.write();
         if *guard != revision
@@ -130,6 +142,16 @@ impl WindowsCore {
         }
         // The user may have moved the window while this waited for the lock.
         let existing = read_window()?;
+        let held = self.is_held(hwnd)
+            || self
+                .elements
+                .lock()
+                .holds_button(self.backend.as_ref(), hwnd);
+        if movable(&existing) && held {
+            return Err(CoreError::failed(format!(
+                "a button is held on window {hwnd}; try again"
+            )));
+        }
         let target = compute_placed_rect(managed.bounds, existing.bounds, &req)?;
 
         // Enforce strict display membership or atomically claim one-shot PID-matched
@@ -287,6 +309,39 @@ impl WindowsCore {
         }
         let final_frame = prev.ok_or_else(|| CoreError::failed("settle captured no frames"))?;
         Ok((managed, final_frame, false, max_polls))
+    }
+
+    /// The window the agent holds the button on, while it shows on `managed`.
+    pub(super) fn held_window(
+        &self,
+        managed: &ManagedDisplay,
+    ) -> Result<Option<WindowInfo>, CoreError> {
+        let Some(pressed) = &managed.pressed else {
+            return Ok(None);
+        };
+        Ok(self.agent_windows()?.into_iter().find(|w| {
+            (w.hwnd, w.pid) == (pressed.hwnd, pressed.pid)
+                && window_belongs_to_display(w.bounds, managed.bounds)
+        }))
+    }
+
+    /// The window that gets a move: the one the button is held on, wherever the pointer went,
+    /// else the one under the point.
+    pub(super) fn resolve_pointer_target(
+        &self,
+        managed: &ManagedDisplay,
+        screen_x: i32,
+        screen_y: i32,
+        x: f64,
+        y: f64,
+    ) -> Result<WindowInfo, CoreError> {
+        if managed.pressed.is_some() {
+            if let Some(held) = self.held_window(managed)? {
+                return Ok(held);
+            }
+            self.end_press(managed.display_id);
+        }
+        self.resolve_window_at(managed, screen_x, screen_y, x, y)
     }
 
     pub(super) fn resolve_keyboard_target(

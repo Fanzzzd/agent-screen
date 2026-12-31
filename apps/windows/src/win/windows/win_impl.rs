@@ -1,38 +1,26 @@
-//! Win32 window queries, placement and message delivery.
+//! Win32 window queries, placement and state.
 
-use super::{
-    KeyChord, MouseButton, Placement, WindowError, WindowInfo, is_extended_vk, key_lparam,
-    pack_point_lparam,
-};
+use super::moves::{is_moving, move_in_order};
+use super::{Placement, WindowError, WindowInfo};
 use crate::win::ccd::ScreenRect;
-use crate::win::delivery::{Began, deliver};
-use parking_lot::Mutex;
-use std::collections::{BTreeMap, VecDeque};
 use std::io;
 use std::ptr::null_mut;
-use std::sync::mpsc;
 use std::time::Duration;
-use windows_sys::Win32::Foundation::{HWND, LPARAM, POINT, RECT};
+use windows_sys::Win32::Foundation::{HWND, LPARAM, RECT};
 use windows_sys::Win32::Graphics::Dwm::{DWMWA_CLOAKED, DwmGetWindowAttribute};
 use windows_sys::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect, ScreenToClient,
+    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromRect,
 };
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::MapVirtualKeyW;
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     EnumWindows, GetClassNameW, GetWindowPlacement, GetWindowRect, GetWindowTextLengthW,
-    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, PostMessageW,
+    GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible,
     SMTO_ABORTIFHUNG, SW_HIDE, SW_SHOWMINNOACTIVE, SW_SHOWNOACTIVATE, SWP_ASYNCWINDOWPOS,
     SWP_NOACTIVATE, SWP_NOOWNERZORDER, SWP_NOZORDER, SendMessageTimeoutW, SetWindowPlacement,
-    SetWindowPos, WINDOWPLACEMENT, WM_CHAR, WM_KEYDOWN, WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP,
-    WM_MBUTTONDOWN, WM_MBUTTONUP, WM_MOUSEMOVE, WM_NULL, WM_RBUTTONDOWN, WM_RBUTTONUP,
+    SetWindowPos, WINDOWPLACEMENT, WM_NULL,
 };
 
-const MAPVK_VK_TO_VSC_EX: u32 = 4;
 const RESPONSE_TIMEOUT_MS: u32 = 500;
 const MOVE_TIMEOUT: Duration = Duration::from_secs(1);
-const MK_LBUTTON: usize = 0x0001;
-const MK_RBUTTON: usize = 0x0002;
-const MK_MBUTTON: usize = 0x0010;
 
 fn decode_hwnd(raw: u64) -> Result<HWND, WindowError> {
     let ptr = usize::try_from(raw).map_err(|_| WindowError::InvalidHandle(raw))? as HWND;
@@ -67,7 +55,12 @@ fn read_title(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..written.cast_unsigned() as usize])
 }
 
-fn read_class_name(hwnd: HWND) -> String {
+/// Whether `hwnd` is the desktop behind every app window.
+pub(in crate::win) fn is_desktop(hwnd: HWND) -> bool {
+    super::is_desktop_class(&read_class_name(hwnd))
+}
+
+pub(in crate::win) fn read_class_name(hwnd: HWND) -> String {
     let mut buf = [0u16; 256];
     // SAFETY: `buf` has length 256 UTF-16 code units.
     let written = unsafe {
@@ -83,7 +76,7 @@ fn read_class_name(hwnd: HWND) -> String {
     String::from_utf16_lossy(&buf[..written.cast_unsigned() as usize])
 }
 
-fn is_cloaked(hwnd: HWND) -> bool {
+pub(in crate::win) fn is_cloaked(hwnd: HWND) -> bool {
     let mut cloaked = 0u32;
     // SAFETY: `DWMWA_CLOAKED` writes a `u32` attribute into `cloaked`.
     let hr = unsafe {
@@ -236,57 +229,6 @@ fn to_rect(bounds: ScreenRect) -> RECT {
     }
 }
 
-type Move = Box<dyn FnOnce() + Send>;
-
-/// The moves each window still has to make, oldest first. A window is here until the
-/// thread that runs its moves is done.
-static MOVES: Mutex<BTreeMap<u64, VecDeque<Move>>> = Mutex::new(BTreeMap::new());
-
-pub(super) fn is_moving(raw_hwnd: u64) -> bool {
-    MOVES.lock().contains_key(&raw_hwnd)
-}
-
-/// Run `step` after the window's earlier moves, and wait up to `patience` for it. A move
-/// runs the app's handlers, which may never return, so it gets a thread. `SetWindowPlacement`
-/// has no usable alternative: a minimized window ignores `WPF_ASYNCWINDOWPLACEMENT`.
-fn move_in_order(
-    raw_hwnd: u64,
-    patience: Duration,
-    step: impl FnOnce() -> Result<(), WindowError> + Send + 'static,
-) -> Result<Placement, WindowError> {
-    let (done, result) = mpsc::channel();
-    let step: Move = Box::new(move || {
-        done.send(step()).ok();
-    });
-    {
-        let mut moves = MOVES.lock();
-        if let Some(waiting) = moves.get_mut(&raw_hwnd) {
-            waiting.push_back(step);
-        } else {
-            moves.insert(raw_hwnd, VecDeque::from([step]));
-            std::thread::spawn(move || run_moves(raw_hwnd));
-        }
-    }
-    match result.recv_timeout(patience) {
-        Ok(moved) => moved.map(|()| Placement::Done),
-        Err(_) => Ok(Placement::Queued),
-    }
-}
-
-fn run_moves(raw_hwnd: u64) {
-    loop {
-        let step = {
-            let mut moves = MOVES.lock();
-            let Some(step) = moves.get_mut(&raw_hwnd).and_then(VecDeque::pop_front) else {
-                moves.remove(&raw_hwnd);
-                return;
-            };
-            step
-        };
-        step();
-    }
-}
-
 fn set_bounds(raw_hwnd: u64, target: ScreenRect, extra_flags: u32) -> Result<(), WindowError> {
     let hwnd = decode_hwnd(raw_hwnd)?;
     let flags = SWP_NOACTIVATE | SWP_NOZORDER | SWP_NOOWNERZORDER | extra_flags;
@@ -366,120 +308,4 @@ fn move_home(raw_hwnd: u64, target: ScreenRect) -> Result<(), WindowError> {
     // the window was shown elsewhere first.
     apply_placement(hwnd, &mut placement, SW_SHOWNOACTIVATE)?;
     apply_placement(hwnd, &mut placement, SW_SHOWMINNOACTIVE)
-}
-
-pub(super) fn post_click_screen(
-    raw_hwnd: u64,
-    screen_x: i32,
-    screen_y: i32,
-    button: MouseButton,
-    count: u8,
-) -> Result<(), WindowError> {
-    deliver(|began| {
-        let hwnd = decode_hwnd(raw_hwnd)?;
-        let mut pt = POINT {
-            x: screen_x,
-            y: screen_y,
-        };
-        // SAFETY: `hwnd` was validated by `IsWindow`; `ScreenToClient` maps desktop pixels
-        // to the window's client coordinate origin (excluding titlebar and borders).
-        if unsafe { ScreenToClient(hwnd, &raw mut pt) } == 0 {
-            return Err(WindowError::Io(io::Error::last_os_error()));
-        }
-        let clicks = count.max(1);
-        for _ in 0..clicks {
-            click_at(began, raw_hwnd, pt.x, pt.y, button)?;
-        }
-        Ok(())
-    })
-}
-
-pub(super) fn post_click(
-    raw_hwnd: u64,
-    x: i32,
-    y: i32,
-    button: MouseButton,
-) -> Result<(), WindowError> {
-    deliver(|began| click_at(began, raw_hwnd, x, y, button))
-}
-
-fn click_at(
-    began: &Began,
-    raw_hwnd: u64,
-    x: i32,
-    y: i32,
-    button: MouseButton,
-) -> Result<(), WindowError> {
-    let hwnd = decode_hwnd(raw_hwnd)?;
-    let lparam = pack_point_lparam(x, y);
-    let (down_msg, up_msg, wparam) = match button {
-        MouseButton::Left => (WM_LBUTTONDOWN, WM_LBUTTONUP, MK_LBUTTON),
-        MouseButton::Right => (WM_RBUTTONDOWN, WM_RBUTTONUP, MK_RBUTTON),
-        MouseButton::Middle => (WM_MBUTTONDOWN, WM_MBUTTONUP, MK_MBUTTON),
-    };
-    for (msg, wp) in [(WM_MOUSEMOVE, 0usize), (down_msg, wparam), (up_msg, 0usize)] {
-        // SAFETY: `hwnd` is a validated window handle; `PostMessageW` posts asynchronously
-        // without warping the cursor or activating the target window.
-        let ok = unsafe { PostMessageW(hwnd, msg, wp, lparam) };
-        if ok == 0 {
-            return Err(WindowError::Io(io::Error::last_os_error()));
-        }
-        began.set();
-    }
-    Ok(())
-}
-
-pub(super) fn post_text(raw_hwnd: u64, text: &str) -> Result<(), WindowError> {
-    deliver(|began| {
-        let hwnd = decode_hwnd(raw_hwnd)?;
-        for code_unit in text.encode_utf16() {
-            // SAFETY: `hwnd` is a validated window handle; `WM_CHAR` delivers UTF-16 units directly.
-            let ok = unsafe { PostMessageW(hwnd, WM_CHAR, usize::from(code_unit), 1) };
-            if ok == 0 {
-                return Err(WindowError::Io(io::Error::last_os_error()));
-            }
-            began.set();
-        }
-        Ok(())
-    })
-}
-
-fn post_vk_event(began: &Began, hwnd: HWND, vk: u16, is_up: bool) -> Result<(), WindowError> {
-    // SAFETY: `MapVirtualKeyW(MAPVK_VK_TO_VSC_EX)` returns scan code in low byte
-    // and 0xE0/0xE1 prefix in high byte for extended keys.
-    let raw_scan = unsafe { MapVirtualKeyW(u32::from(vk), MAPVK_VK_TO_VSC_EX) };
-    let scan = u8::try_from(raw_scan & 0xFF).unwrap_or(0);
-    let extended = is_extended_vk(vk) || matches!((raw_scan >> 8) & 0xFF, 0xE0 | 0xE1);
-    let lparam = key_lparam(scan, extended, is_up);
-    let msg = if is_up { WM_KEYUP } else { WM_KEYDOWN };
-    // SAFETY: Validated `hwnd`; asynchronous `WM_KEYDOWN`/`WM_KEYUP` does not steal focus.
-    let ok = unsafe { PostMessageW(hwnd, msg, usize::from(vk), lparam) };
-    if ok == 0 {
-        return Err(WindowError::Io(io::Error::last_os_error()));
-    }
-    began.set();
-    Ok(())
-}
-
-pub(super) fn post_virtual_key(raw_hwnd: u64, vk: u16) -> Result<(), WindowError> {
-    deliver(|began| {
-        let hwnd = decode_hwnd(raw_hwnd)?;
-        post_vk_event(began, hwnd, vk, false)?;
-        post_vk_event(began, hwnd, vk, true)
-    })
-}
-
-pub(super) fn post_key_chord(raw_hwnd: u64, chord: &KeyChord) -> Result<(), WindowError> {
-    deliver(|began| {
-        let hwnd = decode_hwnd(raw_hwnd)?;
-        for &m in &chord.modifiers {
-            post_vk_event(began, hwnd, m, false)?;
-        }
-        post_vk_event(began, hwnd, chord.key, false)?;
-        post_vk_event(began, hwnd, chord.key, true)?;
-        for &m in chord.modifiers.iter().rev() {
-            post_vk_event(began, hwnd, m, true)?;
-        }
-        Ok(())
-    })
 }

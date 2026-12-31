@@ -160,6 +160,9 @@ fn hold_up_once() -> (Hook, mpsc::Receiver<()>, mpsc::Sender<()>) {
     (hook, began, go)
 }
 
+mod held;
+mod unsent;
+
 #[track_caller]
 fn refused(reply: Reply) {
     assert_eq!(reply.unwrap_err().code, "stale_element");
@@ -283,7 +286,7 @@ fn no_edit_passes_while_a_line_break_goes_out() {
     desk.read(FRONT);
     let (replies, during) = mpsc::channel();
     let weak = Arc::downgrade(&desk);
-    desk.backend.state.lock().post_text_hook = Some(Arc::new(move || {
+    desk.backend.state.lock().post_hook = Some(Arc::new(move || {
         let desk = weak.upgrade().unwrap();
         replies.send(desk.type_in(FRONT)).unwrap();
         // Nor does a read from before the text is out vouch for the view.
@@ -328,7 +331,12 @@ fn no_edit_passes_until_the_app_is_done_with_a_press_nobody_waits_for() {
     refused(desk.type_in(BEHIND));
     go.send(()).unwrap();
     let deadline = std::time::Instant::now() + WAIT;
-    while desk.core.elements.lock().is_acting(FRONT) {
+    while desk
+        .core
+        .elements
+        .lock()
+        .is_acting(desk.backend.as_ref(), FRONT)
+    {
         assert!(std::time::Instant::now() < deadline);
         std::thread::sleep(Duration::from_millis(5));
     }
@@ -338,7 +346,8 @@ fn no_edit_passes_until_the_app_is_done_with_a_press_nobody_waits_for() {
     assert_eq!(desk.actions(), 2);
 }
 
-/// Every input that can leave a view, by each route it can take.
+/// Every input that can leave a view, by each route it can take. A release is missing, since
+/// one that fails still lets go of the button: see [`held`].
 fn navigating(desk: &Desk) -> Vec<(&'static str, Value)> {
     let field = desk.field();
     let with = |changes: Value| {
@@ -360,7 +369,6 @@ fn navigating(desk: &Desk) -> Vec<(&'static str, Value)> {
         ("click", with(json!({ "realInput": true }))),
         ("click", with(json!({ "modifiers": ["ctrl"] }))),
         ("mouseDown", field.clone()),
-        ("mouseUp", field.clone()),
         ("drag", drag(false)),
         ("drag", drag(true)),
         ("type", json!({ "text": "sent\n", "viaInputMethod": false })),

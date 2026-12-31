@@ -511,6 +511,18 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
         seen.compare(live, title)
     }
 
+    /// As [`Self::check`], excluding one navigating delivery of the caller's own.
+    pub fn check_delivering(
+        &mut self,
+        n: usize,
+        live: &Face,
+        title: Option<&str>,
+    ) -> Result<(), Stale> {
+        self.retitle(title);
+        let seen = self.seen.get(&n).ok_or(Stale::Unseen)?;
+        seen.clone().delivering().compare(live, title)
+    }
+
     /// An edit is over that left `after` ([`Stamp::edited`]): its view keeps
     /// its numbers under the title it has there. The numbers of a view that
     /// came since stay as they are.

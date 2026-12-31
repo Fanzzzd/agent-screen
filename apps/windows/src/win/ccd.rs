@@ -43,6 +43,28 @@ impl ScreenRect {
     pub const fn contains_point(self, px: i32, py: i32) -> bool {
         px >= self.x && px < self.right() && py >= self.y && py < self.bottom()
     }
+
+    /// This area with the part of `frame` outside `shown` added on each side.
+    #[must_use]
+    pub fn grown_by_border(self, frame: Self, shown: Self) -> Self {
+        let left = (shown.x - frame.x).max(0);
+        let top = (shown.y - frame.y).max(0);
+        let right = (frame.right() - shown.right()).max(0);
+        let bottom = (frame.bottom() - shown.bottom()).max(0);
+        Self::new(
+            self.x - left,
+            self.y - top,
+            self.width + (left + right).unsigned_abs(),
+            self.height + (top + bottom).unsigned_abs(),
+        )
+    }
+
+    pub const fn contains(self, other: Self) -> bool {
+        other.x >= self.x
+            && other.y >= self.y
+            && other.right() <= self.right()
+            && other.bottom() <= self.bottom()
+    }
 }
 
 /// Active Windows display described by CCD (`QueryDisplayConfig`).
