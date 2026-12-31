@@ -84,7 +84,7 @@ jobs:
       - name: Do the workflows pass actionlint?
         run: docker run --rm -v "$PWD:/repo" -w /repo rhysd/actionlint:1.7.12 -color
       - name: Install zizmor
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: zizmor
       - name: Do the workflows pass zizmor's security audit?
@@ -201,7 +201,7 @@ jobs:
       # The model, store and mcp crates hold no macOS calls (CLAUDE.md); a
       # Linux build keeps it that way.
       - name: Install Rust CI tools
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-deny,cargo-shear,nextest
       - name: Do dependency licenses, sources and bans hold?
@@ -340,7 +340,7 @@ jobs:
           shared-key: windows
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: nextest
       - shell: bash
@@ -400,7 +400,7 @@ jobs:
           shared-key: rust
           save-if: ${{ github.ref == 'refs/heads/main' }}
       - name: Install nextest
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: nextest
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
