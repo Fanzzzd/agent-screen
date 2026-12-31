@@ -6,7 +6,7 @@ use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 use tokio::sync::Semaphore;
-use zbus::zvariant::{ObjectPath, OwnedObjectPath};
+use zbus::{ObjectPath, OwnedObjectPath};
 
 pub(super) const APP: &str = "/app";
 pub(super) const NOWHERE: &str = "/org/a11y/atspi/null";
@@ -282,7 +282,6 @@ impl EditableText {
 /// Serve `world` and register it as an app. It answers while this lives.
 pub(super) async fn serve(atspi_address: &str, world: &Arc<World>) -> zbus::Connection {
     let connection = zbus::connection::Builder::address(atspi_address)
-        .unwrap()
         // As the reader's own, for a test that asks over this one.
         .method_timeout(Duration::from_millis(1500))
         .build()
@@ -366,7 +365,6 @@ async fn hung_app() {
         return;
     };
     let connection = zbus::connection::Builder::address(address.as_str())
-        .unwrap()
         .build()
         .await
         .unwrap();

@@ -440,12 +440,10 @@ impl<H> Displays<H> {
         // The asker's session has the window now: none of its displays
         // counts it as given away any more, so they hold it again.
         self.retake_given(to, asker.as_ref(), window, &mut given_before);
-        let from_returned_removed = if stranded_review {
-            self.get_mut(from)
-                .is_some_and(|d| d.returned.remove(&window))
-        } else {
-            false
-        };
+        let from_returned_removed = stranded_review
+            && self
+                .get_mut(from)
+                .is_some_and(|d| d.returned.remove(&window));
         let from_lifetime = self.get(from).map_or(0, |d| d.lifetime);
         let d = self.get_mut(to).expect("checked live");
         let to_lifetime = d.lifetime;

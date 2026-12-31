@@ -63,8 +63,8 @@ fn observe_direct(
     // window stacking order or pass on a 1-pixel edge overlap). Only queried
     // for keyboard input so pointer/element guards never block on foreground
     // app AX IPC.
-    let focused_on_display = if need_focus {
-        front_pid
+    let focused_on_display = need_focus
+        && front_pid
             .and_then(ax::focused_window_id)
             .and_then(cg::window_bounds)
             .is_some_and(|bounds| {
@@ -74,10 +74,7 @@ fn observe_direct(
                     .map(cg::display_bounds)
                     .collect();
                 agent_screen_model::arrangement::window_belongs_to_area(&bounds, &area, &others)
-            })
-    } else {
-        false
-    };
+            });
     LiveObservation {
         area,
         hit_pids,

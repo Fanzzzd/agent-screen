@@ -177,7 +177,7 @@ pub(crate) fn screen_recording() -> bool {
 /// capture may need a fresh process even after the user turns it on.
 pub(crate) fn screen_recording_at_launch() -> bool {
     static AT_LAUNCH: OnceLock<bool> = OnceLock::new();
-    *AT_LAUNCH.get_or_init(|| CGPreflightScreenCaptureAccess())
+    *AT_LAUNCH.get_or_init(CGPreflightScreenCaptureAccess)
 }
 
 /// Raw `TCCAccessPreflight` answer for `p`: 0 granted, 1 denied, 2 no entry

@@ -25,7 +25,7 @@ agent-screen-ui.workspace = true
 base64.workspace = true
 dirs.workspace = true
 fs-err.workspace = true
-getrandom = "0.3"
+getrandom = "0.4"
 gpui = { git = "https://github.com/zed-industries/gpui", rev = "0905f884a690af7dd70e260767bad81ec3d8c862", default-features = false, features = ["image", "wayland"] }
 gpui_platform = { git = "https://github.com/zed-industries/gpui", rev = "0905f884a690af7dd70e260767bad81ec3d8c862", default-features = false, features = ["image", "wayland", "x11"] }
 image = { version = "0.25", default-features = false, features = ["jpeg", "png"] }
@@ -44,7 +44,7 @@ wayland-client = "0.31"
 wayland-protocols = { version = "0.32", features = ["client", "staging", "unstable"] }
 wayland-protocols-misc = { version = "0.3", features = ["client"] }
 wayland-protocols-wlr = { version = "0.3", features = ["client"] }
-zbus = { version = "5", default-features = false, features = ["tokio"] }
+zbus = { version = "6.10", default-features = false, features = ["proxy", "service", "tokio"] }
 
 [target.'cfg(not(target_os = "linux"))'.dev-dependencies]
 agent-screen-model.workspace = true

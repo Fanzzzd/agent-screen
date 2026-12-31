@@ -25,9 +25,9 @@ impl Desktop {
 pub(crate) async fn serve(
     present: impl Fn() -> bool + Send + Sync + 'static,
 ) -> anyhow::Result<Connection> {
-    let builder = zbus::connection::Builder::session()?
-        .name(bus_name())?
-        .serve_at(PATH, Desktop(Box::new(present)))?;
+    let builder = zbus::connection::Builder::session()
+        .name(bus_name())
+        .serve_at(PATH, Desktop(Box::new(present)));
     Ok(tokio::time::timeout(TIMEOUT, builder.build()).await??)
 }
 

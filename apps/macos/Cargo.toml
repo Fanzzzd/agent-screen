@@ -21,8 +21,10 @@ anyhow.workspace = true
 base64.workspace = true
 bitflags.workspace = true
 clap = { workspace = true, features = ["string"] }
+digest-io = "0.1"
 dirs.workspace = true
 fs-err.workspace = true
+hex.workspace = true
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 parking_lot.workspace = true
 plist.workspace = true
@@ -66,7 +68,7 @@ rusqlite.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation.workspace = true
-screencapturekit = { version = "11", features = ["macos_15_0"] }
+screencapturekit = { version = "12", features = ["macos_15_0"] }
 objc2 = "0.6"
 block2 = "0.6"
 raw-window-handle = "0.6"

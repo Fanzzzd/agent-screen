@@ -5,6 +5,7 @@ use super::cache_detect::{ddi_cache_dir, detect_system_proxy};
 use agent_screen_model::ios_coredevice::{
     CdFailure, CdStage, DDI_27B52_FILES, DdiSource, PinnedDdiFile, SystemProxy, ddi_download_urls,
 };
+use digest_io::IoWrapper;
 use parking_lot::Mutex;
 use sha2::{Digest, Sha384};
 use std::io;
@@ -42,9 +43,9 @@ fn valid_file(path: &Path, pin: &PinnedDdiFile) -> io::Result<bool> {
     if meta.len() != pin.bytes {
         return Ok(false);
     }
-    let mut hasher = Sha384::new();
+    let mut hasher = IoWrapper(Sha384::new());
     let bytes = io::copy(&mut fs_err::File::open(path)?, &mut hasher)?;
-    Ok(bytes == pin.bytes && format!("{:x}", hasher.finalize()) == pin.sha384)
+    Ok(bytes == pin.bytes && hex::encode(hasher.0.finalize()) == pin.sha384)
 }
 
 fn cache_error(e: &io::Error) -> CdFailure {

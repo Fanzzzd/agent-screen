@@ -168,10 +168,18 @@ impl HelpCard {
             .children(waiting)
             .child(scope)
             .child(
-                agent_screen_ui::card::approval_actions(theme,t,can_approve,
-                    |id,button|button.child(painted(id)),
-                    move |allow,cx|tell(&target,cx,move |shell,cx|shell.answer_input(approval,allow,cx))
-                ).mt(px(if zh {3.}else{2.})),
+                agent_screen_ui::card::approval_actions(
+                    theme,
+                    t,
+                    can_approve,
+                    |id, button| button.child(painted(id)),
+                    move |allow, cx| {
+                        tell(&target, cx, move |shell, cx| {
+                            shell.answer_input(approval, allow, cx);
+                        });
+                    },
+                )
+                .mt(px(if zh { 3. } else { 2. })),
             ),
         )
     }

@@ -48,95 +48,97 @@ fn wait_buttons(
     let let_continue = if tight { t("Continue", "继续") } else { full };
     header
         // The agent waits for the user to leave an app: they may let it
-    // continue now instead (`control::front_hold`).
-    .when(waiting != Wait::Front, |d| {
-        LET_CONTINUE.with(|b| b.set(None));
-        d
-    })
-    // In Auto: a Window Request waits for a window the user is using,
-    // or real input for their hands (ADR 0025).
-    .when_some(
-        match waiting {
-            Wait::Window(serial) => Some(serial),
-            _ => None,
-        },
-        |d, serial| {
-            let (give, keep) = (shell.clone(), shell.clone());
-            d.child(button(
-                "window-wait-give",
-                t("Hand Over", "交给它").to_string(),
-                None,
-                Some(theme.accent),
-                theme,
-                move |cx| {
-                    tell(&give, cx, move |shell, cx| {
-                        shell.answer_window_wait(
-                            id,
-                            Some(serial),
-                            crate::autonomy::WaitAnswer::HandOver,
-                            cx,
-                        );
-                    });
-                },
-            ))
-            .child(button(
-                "window-wait-keep",
-                t("Keep", "保留").to_string(),
-                None,
-                None,
-                theme,
-                move |cx| {
-                    tell(&keep, cx, move |shell, cx| {
-                        shell.answer_window_wait(
-                            id,
-                            Some(serial),
-                            crate::autonomy::WaitAnswer::Keep,
-                            cx,
-                        );
-                    });
-                },
-            ))
-        },
-    )
-    .when(waiting == Wait::Hands, |d| {
-        let allow = shell.clone();
-        d.child(button(
-            "hands-continue",
-            let_continue.to_string(),
-            Some("icons/play.svg"),
-            Some(theme.accent),
-            theme,
-            move |cx| tell(&allow, cx, move |shell, cx| shell.allow_hands(id, cx)),
+        // continue now instead (`control::front_hold`).
+        .when(waiting != Wait::Front, |d| {
+            LET_CONTINUE.with(|b| b.set(None));
+            d
+        })
+        // In Auto: a Window Request waits for a window the user is using,
+        // or real input for their hands (ADR 0025).
+        .when_some(
+            match waiting {
+                Wait::Window(serial) => Some(serial),
+                _ => None,
+            },
+            |d, serial| {
+                let (give, keep) = (shell.clone(), shell.clone());
+                d.child(button(
+                    "window-wait-give",
+                    t("Hand Over", "交给它").to_string(),
+                    None,
+                    Some(theme.accent),
+                    theme,
+                    move |cx| {
+                        tell(&give, cx, move |shell, cx| {
+                            shell.answer_window_wait(
+                                id,
+                                Some(serial),
+                                crate::autonomy::WaitAnswer::HandOver,
+                                cx,
+                            );
+                        });
+                    },
+                ))
+                .child(button(
+                    "window-wait-keep",
+                    t("Keep", "保留").to_string(),
+                    None,
+                    None,
+                    theme,
+                    move |cx| {
+                        tell(&keep, cx, move |shell, cx| {
+                            shell.answer_window_wait(
+                                id,
+                                Some(serial),
+                                crate::autonomy::WaitAnswer::Keep,
+                                cx,
+                            );
+                        });
+                    },
+                ))
+            },
         )
-        .aria_label(full))
-    })
-    .when(waiting == Wait::Front, |d| {
-        let shell = shell.clone();
-        d.child(
-            button(
-                "let-continue",
-                let_continue.to_string(),
-                Some("icons/play.svg"),
-                Some(theme.accent),
-                theme,
-                |_| {},
-            )
-            .aria_label(full)
-            .on_click(move |_, window, cx| {
-                crate::ui::shell::let_continue(&shell, id, window, cx);
-            })
-            .child(
-                canvas(
-                    |bounds, _, _| LET_CONTINUE.with(|b| b.set(Some(bounds))),
-                    |_, (), _, _| {},
+        .when(waiting == Wait::Hands, |d| {
+            let allow = shell.clone();
+            d.child(
+                button(
+                    "hands-continue",
+                    let_continue.to_string(),
+                    Some("icons/play.svg"),
+                    Some(theme.accent),
+                    theme,
+                    move |cx| tell(&allow, cx, move |shell, cx| shell.allow_hands(id, cx)),
                 )
-                .absolute()
-                .top_0()
-                .left_0()
-                .size_full(),
-            ),
-        )
-    })
+                .aria_label(full),
+            )
+        })
+        .when(waiting == Wait::Front, |d| {
+            let shell = shell.clone();
+            d.child(
+                button(
+                    "let-continue",
+                    let_continue.to_string(),
+                    Some("icons/play.svg"),
+                    Some(theme.accent),
+                    theme,
+                    |_| {},
+                )
+                .aria_label(full)
+                .on_click(move |_, window, cx| {
+                    crate::ui::shell::let_continue(&shell, id, window, cx);
+                })
+                .child(
+                    canvas(
+                        |bounds, _, _| LET_CONTINUE.with(|b| b.set(Some(bounds))),
+                        |_, (), _, _| {},
+                    )
+                    .absolute()
+                    .top_0()
+                    .left_0()
+                    .size_full(),
+                ),
+            )
+        })
 }
 
 pub(super) fn header(

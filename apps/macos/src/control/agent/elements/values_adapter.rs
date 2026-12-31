@@ -242,7 +242,7 @@ impl crate::control::values::ValueAccess for AxValues<'_> {
         }
         let item = ax::Sendable(self.element.clone());
         let forwarder = self.forwarder.clone();
-        let mut read = Box::pin(off(self.cx, move || {
+        let mut read = std::pin::pin!(off(self.cx, move || {
             if forwarder.agent_stopped() {
                 return ax::StringRead::Unavailable;
             }

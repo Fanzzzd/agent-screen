@@ -113,7 +113,9 @@ pub(super) fn phone_tile(
                             tf!("Remove “{label}”", "移除“{label}”"),
                             move |cx| {
                                 let pid = remove_id.clone();
-                                tell(&remove, cx, move |shell, cx| shell.dismiss(Dismissal::Phone(pid), cx));
+                                tell(&remove, cx, move |shell, cx| {
+                                    shell.dismiss(Dismissal::Phone(pid), cx);
+                                });
                             },
                         )),
                 ),

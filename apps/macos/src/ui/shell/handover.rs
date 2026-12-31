@@ -363,13 +363,11 @@ impl Shell {
                     )
                 })
                 .await;
-            let physically_on_id = if placed.is_err() {
-                cx.background_executor()
+            let physically_on_id = placed.is_err()
+                && cx
+                    .background_executor()
                     .spawn(async move { windows::physically_on_display(id, target) })
-                    .await
-            } else {
-                false
-            };
+                    .await;
             let recovered = placed.as_ref().ok().copied().unwrap_or_default();
             this.update(cx, |shell, cx| {
                 let landed = shell.core.update(cx, |core, cx| {

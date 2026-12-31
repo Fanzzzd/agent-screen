@@ -139,7 +139,7 @@ pub(crate) async fn type_text(
             "{before}{lead}, so {key_risk}, and the text couldn't go in through accessibility instead: {why}. Nothing reached the user's window. Click the text field in your window first, which picks it, then type again.",
         ))
     };
-    let (field, last) = resolve(id, b, cx).await.map_err(&fail)?;
+    let (field, last) = resolve(id, b, cx).await.map_err(fail)?;
     if forwarder.agent_stopped() {
         return Err(stopped_before(id));
     }
@@ -244,7 +244,7 @@ pub(crate) async fn key(
             .map(|note| (note, None))
             .map_err(|e| e.unwrap_or_else(fail));
     }
-    let (element, last) = resolve(id, b, cx).await.map_err(&fail)?;
+    let (element, last) = resolve(id, b, cx).await.map_err(fail)?;
     if forwarder.agent_stopped() {
         return Err(stopped_before(id));
     }

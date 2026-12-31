@@ -99,7 +99,7 @@ fn half(
             d.hover(|s| s.bg(theme.control_hover))
                 .active(|s| s.opacity(0.7))
                 .on_click(move |_, _, cx| {
-                    open(menu,cx);
+                    open(menu, cx);
                 })
         })
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
@@ -108,7 +108,7 @@ fn half(
         .child(
             canvas(
                 move |bounds, _, _| {
-                    measured(menu,bounds);
+                    measured(menu, bounds);
                 },
                 |_, (), _, _| {},
             )

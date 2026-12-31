@@ -64,7 +64,6 @@ async fn a_registry_that_cannot_be_asked_is_an_error() {
     let display = desk.core.get_display(1).unwrap();
     // A bus without one.
     let elsewhere = zbus::connection::Builder::address(display.env.dbus_address.as_str())
-        .unwrap()
         .build()
         .await
         .unwrap();

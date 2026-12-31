@@ -102,10 +102,6 @@ fn phones_registry_preserves_state_across_sync_and_handles_takeover() {
 }
 
 #[test]
-#[expect(
-    clippy::cognitive_complexity,
-    reason = "one scenario walks every card a phone can show"
-)]
 fn phone_help_and_control_requests_reach_the_card_like_a_displays() {
     let mut reg = Phones::default();
     let a = android_phone("a", true);
