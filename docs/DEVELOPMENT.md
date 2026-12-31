@@ -24,7 +24,7 @@ skills/            the agent-screen skill, docs/agents/AGENTS.md with frontmatte
 .claude-plugin/    the Claude Code marketplace that serves the skill as a plugin
 ```
 
-The root holds the Cargo workspace (`target/` builds there) and a pnpm workspace run by Turborepo:
+The root holds the Cargo workspace (`target/` builds there) and a pnpm workspace run by Turborepo. The website's tools need Node.js 22.19 or newer; use the pnpm version pinned as `packageManager` in the root `package.json`.
 
 ```sh
 pnpm install
