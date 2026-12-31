@@ -524,6 +524,7 @@ async fn background_move(
         Some(Route::Pipe(page)) => {
             let bits = modifier_bits(modifiers);
             show_pointer(core, id, point, false, cx);
+            forwarder.end_hover().await;
             off(cx, move || page.hover(point, bits))
                 .await
                 .map_err(|e| {

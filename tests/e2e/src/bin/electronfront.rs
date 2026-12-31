@@ -15,7 +15,7 @@
 //! frontsources): AppKit's activation notices, `NSWorkspace`, LaunchServices
 //! and WindowServer. None may name the harness, and the stand-in must never
 //! stop being active or lose its key window. The harness itself is told
-//! once that it is active, for all of the agent's input: Electron logs
+//! at most once a round that it is active: Electron logs
 //! `app active` then, and drops clicks before it.
 //!
 //! Needs an Electron.app: `target/e2e/Electron.app`, or `E2E_ELECTRON`.

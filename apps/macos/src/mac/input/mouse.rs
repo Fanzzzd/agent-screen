@@ -1,4 +1,3 @@
-use super::activation::For;
 use super::drag_keys::KeptKeys;
 use super::drag_session::{Before, Carried};
 use super::focus::{Stops, display_of};
@@ -173,7 +172,8 @@ impl Worker {
         }
         let stopped = || !source.allowed();
         let stops = Stops::flag(&stopped);
-        let _ = self.reach(target, hit.host, For::Pointer, TakenBy::Agent, stops);
+        let wakes = hit.needs_wake(&self.pressed_panels);
+        let _ = self.reach(target, hit.host, wakes, TakenBy::Agent, stops);
         if !source.allowed() || !self.send_press(hit, at, button, clicks, flags, source) {
             return None;
         }
@@ -603,7 +603,8 @@ impl Worker {
             }
             let stopped = || !source.allowed();
             let stops = Stops::flag(&stopped);
-            let _ = self.reach(hit.target, hit.host, For::Pointer, TakenBy::Agent, stops);
+            let wakes = hit.needs_wake(&self.pressed_panels);
+            let _ = self.reach(hit.target, hit.host, wakes, TakenBy::Agent, stops);
         }
         let Some(event) = scroll_event(
             self.source.as_deref(),

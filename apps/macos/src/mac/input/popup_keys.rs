@@ -1,6 +1,5 @@
 //! Type-ahead into a closed pop-up button (#219).
 
-use super::activation::For;
 use super::focus::{
     KeyDelivery, LiveReach, Stops, WakeOutcome, deliver_guarded_key_with, gate_blocks,
     stream_keys_with,
@@ -244,7 +243,7 @@ impl Button {
             &|| self.front(),
             |w| {
                 let stops = Stops::flag(&is_stopped);
-                w.reach(target, target, For::Keys, TakenBy::Agent, stops)
+                w.reach(target, target, false, TakenBy::Agent, stops)
             },
             |w| w.keys_reach_checked(target, target, &is_stopped),
             |w, allowed| self.write_focus(w, gate, &is_stopped, allowed),

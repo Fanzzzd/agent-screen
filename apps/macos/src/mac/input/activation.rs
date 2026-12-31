@@ -24,6 +24,7 @@ use super::{
     FrontState, SSFocusWithoutRaiseForHost, SSKeyForHost, SSUnfocusForHost,
     app_or_host_front_state, on_agent_display, on_agent_display_at,
 };
+use crate::mac::app::process_start;
 use crate::mac::{ax, cg};
 use crate::model::WindowTarget;
 use parking_lot::Mutex;
@@ -31,8 +32,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::thread;
 use std::time::{Duration, Instant};
 
-/// How long an app may take to answer that it is active, or its window key.
-/// Input goes out after that all the same: it queues behind the records.
+/// How long to ask an app whether it is active, or its window key; a busy
+/// app can take one Accessibility timeout longer over its last answer. Input goes out after that all the same: it queues behind the records.
 const SETTLE: Duration = Duration::from_millis(300);
 
 /// How long an app stays active after an agent's last input: longer than an
@@ -40,21 +41,32 @@ const SETTLE: Duration = Duration::from_millis(300);
 /// stops being active.
 const KEPT: Duration = Duration::from_secs(60);
 
-/// What is about to be sent.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub(super) enum For {
-    /// A click, a scroll or a hover.
-    Pointer,
-    Keys,
+/// One run of an app: macOS gives a pid out again once its process exits.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, PartialOrd, Ord)]
+struct App {
+    pid: i32,
+    started: u64,
+}
+
+impl App {
+    /// None once the process exited. macOS doesn't say when another user's
+    /// process started.
+    fn running(pid: i32) -> Option<Self> {
+        let started = match process_start(pid) {
+            Err(e) if e.raw_os_error() == Some(libc::ESRCH) => return None,
+            started => started.unwrap_or(0),
+        };
+        Some(Self { pid, started })
+    }
 }
 
 /// What this process told each app, whichever display's input did.
 #[derive(Default)]
 struct Told {
     /// How many leases each active app has.
-    active: BTreeMap<i32, u32>,
+    active: BTreeMap<App, u32>,
     /// Apps that showed the user a window as they became active.
-    refusing: BTreeSet<i32>,
+    refusing: BTreeSet<App>,
 }
 
 static TOLD: Mutex<Told> = Mutex::new(Told {
@@ -62,21 +74,29 @@ static TOLD: Mutex<Told> = Mutex::new(Told {
     refusing: BTreeSet::new(),
 });
 
+/// Whether key status may move from another window of the app.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Key {
+    Moves,
+    Stays,
+}
+
 /// An app told that it is active, until its last lease drops.
 pub(super) struct Lease {
+    app: App,
     window: WindowTarget,
     pub(super) until: Instant,
 }
 
 impl Lease {
     /// The lease, and whether it is the app's first.
-    fn take(window: WindowTarget) -> (Self, bool) {
+    fn take(app: App, window: WindowTarget) -> (Self, bool) {
         let mut told = TOLD.lock();
-        let leases = told.active.entry(window.pid).or_default();
+        let leases = told.active.entry(app).or_default();
         *leases += 1;
         let first = *leases == 1;
         let until = Instant::now() + KEPT;
-        (Self { window, until }, first)
+        (Self { app, window, until }, first)
     }
 }
 
@@ -86,12 +106,15 @@ impl Drop for Lease {
         // Held over the record: a lease another display takes meanwhile
         // sends its own after this one.
         let mut told = TOLD.lock();
-        let left = told.active.get(&pid).map_or(0, |leases| leases - 1);
+        let left = told.active.get(&self.app).map_or(0, |leases| leases - 1);
         if left > 0 {
-            told.active.insert(pid, left);
+            told.active.insert(self.app, left);
             return;
         }
-        told.active.remove(&pid);
+        told.active.remove(&self.app);
+        if App::running(pid) != Some(self.app) {
+            return;
+        }
         // SAFETY: plain integers in; the native side checks SkyLight's symbols and the processes before acting on them.
         unsafe { SSUnfocusForHost(pid, pid, window_id) };
     }
@@ -127,35 +150,24 @@ fn settles(done: impl Fn() -> bool, stopped: &dyn Fn() -> bool) -> bool {
 impl Worker {
     /// Have `input` posted to `target` from now on reach it, and later keys
     /// go there. `host` is the app window that shows `target`, and mostly the
-    /// same. An app in front is the user's and stays as it is.
+    /// same. `wakes` is `Hit::needs_wake`, for input that may click a panel
+    /// first. An app in front is the user's and stays as it is.
     pub(super) fn reach(
         &mut self,
         target: WindowTarget,
         host: WindowTarget,
-        input: For,
+        wakes: bool,
         by: TakenBy,
         stops: Stops<'_>,
     ) -> WakeOutcome {
-        if (stops.full)() {
+        let stopped = stops.full;
+        if stopped() {
             return WakeOutcome::Stopped;
         }
         if app_or_host_front_state(target, host) == FrontState::Unknown {
             return WakeOutcome::Regate;
         }
         self.select_target(target, host);
-        self.prepare(target, host, input, by, stops)
-    }
-
-    /// `reach`, leaving where keys go: a hover moves no keyboard.
-    pub(super) fn prepare(
-        &mut self,
-        target: WindowTarget,
-        host: WindowTarget,
-        input: For,
-        by: TakenBy,
-        stops: Stops<'_>,
-    ) -> WakeOutcome {
-        let stopped = stops.full;
         let front = app_or_host_front_state(target, host);
         let focused = ax::read_focused_window_id(target.pid).ok().flatten();
         if stopped() {
@@ -177,32 +189,59 @@ impl Worker {
             return WakeOutcome::Done;
         }
         if target.pid != host.pid {
-            return self.wake_service(target, host, input, stops);
+            // A panel another process draws, such as a file panel, becomes key
+            // on a click alone.
+            return match cg::window_bounds(target.window_id).filter(|_| wakes) {
+                Some(bounds) => self.wake_checked(target, host, bounds, stops),
+                None => WakeOutcome::Done,
+            };
         }
-        if TOLD.lock().refusing.contains(&target.pid) {
-            if focused != Some(target.window_id) {
-                make_main(host, stopped);
-            }
-            return WakeOutcome::Done;
-        }
-        self.hold_active(target, host, focused, stopped)
+        self.hold_active(target, host, focused, Key::Moves, stopped)
     }
 
-    /// Have `target`'s app count itself active, with `target` key.
+    /// Have a hover in `window` reach it. As under the user's own pointer, no
+    /// window loses key status, so there is none to hand back.
+    pub(super) fn reach_hover(
+        &mut self,
+        window: WindowTarget,
+        stopped: &dyn Fn() -> bool,
+    ) -> WakeOutcome {
+        match app_or_host_front_state(window, window) {
+            FrontState::Unknown => WakeOutcome::Regate,
+            FrontState::Front => WakeOutcome::Done,
+            FrontState::Background => {
+                let focused = ax::read_focused_window_id(window.pid).ok().flatten();
+                self.hold_active(window, window, focused, Key::Stays, stopped)
+            }
+        }
+    }
+
+    /// Have `target`'s app count itself active, with `target` key if `key`
+    /// moves.
     fn hold_active(
         &mut self,
         target: WindowTarget,
         host: WindowTarget,
         focused: Option<u32>,
+        key: Key,
         stopped: &dyn Fn() -> bool,
     ) -> WakeOutcome {
         let pid = target.pid;
-        drop(self.active.take_if(|held| held.window.pid != pid));
+        let Some(app) = App::running(pid) else {
+            return WakeOutcome::Regate;
+        };
+        if TOLD.lock().refusing.contains(&app) {
+            if key == Key::Moves && focused != Some(target.window_id) {
+                make_main(host, stopped);
+            }
+            return WakeOutcome::Done;
+        }
+        drop(self.active.take_if(|held| held.app != app));
         let first = if let Some(held) = &mut self.active {
             (held.window, held.until) = (target, Instant::now() + KEPT);
             false
         } else {
-            let (lease, first) = Lease::take(target);
+            let (lease, first) = Lease::take(app, target);
             self.active = Some(lease);
             first
         };
@@ -210,7 +249,8 @@ impl Worker {
         let activate = first || counts_itself_active(pid) == Some(false);
         let own = [target, host].map(|w| Some(w.window_id));
         let there = own.contains(&focused) || ax::is_window_or_sheet_focused(host);
-        if !activate && there {
+        let other = !there && focused.is_some();
+        if !activate && (there || (other && key == Key::Stays)) {
             return WakeOutcome::Done;
         }
         let blocked = || app_or_host_front_state(target, host).blocks_background();
@@ -230,13 +270,15 @@ impl Worker {
                     "input: {target:?}'s app showed a window as it became active; undone"
                 );
                 self.active = None;
-                TOLD.lock().refusing.insert(pid);
-                make_main(host, stopped);
+                TOLD.lock().refusing.insert(app);
+                if key == Key::Moves {
+                    make_main(host, stopped);
+                }
                 return WakeOutcome::Done;
             }
         }
         // The records below are a press outside a pop-up, which may close it.
-        if target != host && there {
+        if (target != host && there) || (other && key == Key::Stays) {
             return WakeOutcome::Done;
         }
         if stopped() {
@@ -248,9 +290,11 @@ impl Worker {
         }
         // SAFETY: as above.
         unsafe { SSKeyForHost(pid, host.pid, host.window_id) };
+        if key == Key::Stays {
+            return WakeOutcome::Done;
+        }
         make_main(host, stopped);
-        let key = || ax::is_window_or_sheet_focused(host);
-        if !settles(key, stopped) {
+        if !settles(|| ax::is_window_or_sheet_focused(host), stopped) {
             tracing::debug!("input: {host:?}'s app didn't say that its window is key");
         }
         if stopped() {
@@ -259,24 +303,6 @@ impl Worker {
             WakeOutcome::Done
         }
     }
-
-    /// A panel another process draws, such as a file panel, becomes key on a
-    /// click alone. Keys clicked it before they came here, or may not click.
-    fn wake_service(
-        &mut self,
-        target: WindowTarget,
-        host: WindowTarget,
-        input: For,
-        stops: Stops<'_>,
-    ) -> WakeOutcome {
-        if input == For::Keys || self.pressed_panels.contains(&target.window_id) {
-            return WakeOutcome::Done;
-        }
-        let Some(bounds) = cg::window_bounds(target.window_id) else {
-            return WakeOutcome::Done;
-        };
-        self.wake_checked(target, host, bounds, stops)
-    }
 }
 
 /// Move key status within an app in the background.
@@ -284,4 +310,23 @@ fn make_main(window: WindowTarget, stopped: &dyn Fn() -> bool) {
     let background = || !stopped() && app_or_host_front_state(window, window).is_background();
     let made = background() && ax::make_main_if(window, background);
     tracing::debug!("input: made {window:?} main: {made}");
+}
+
+#[test]
+fn a_reused_pid_is_another_app() {
+    let pid = std::process::id().cast_signed();
+    let app = App::running(pid).unwrap();
+    assert_eq!(App::running(pid), Some(app));
+    assert_eq!(App::running(i32::MAX), None);
+    // An earlier process had this pid: its lease counts apart from this one's.
+    let before = App { started: 1, ..app };
+    let window = WindowTarget { pid, window_id: 0 };
+    let (old, first) = Lease::take(before, window);
+    assert!(first);
+    let (new, first) = Lease::take(app, window);
+    assert!(first);
+    drop(old);
+    assert_eq!(TOLD.lock().active.get(&app), Some(&1));
+    drop(new);
+    assert!(!TOLD.lock().active.contains_key(&app));
 }

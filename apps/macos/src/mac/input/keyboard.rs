@@ -1,4 +1,3 @@
-use super::activation::For;
 use super::focus::{
     KeyPrep, LiveReach, Stops, WakeKind, WakeOutcome, deliver_wake_click_with, display_id_of,
     gate_blocks, key_window_now_checked, prepare_wake_and_focus_with, run_background_wake_with,
@@ -30,7 +29,7 @@ impl Worker {
     /// Make `target` the window the user's keys go to, without raising it.
     pub(super) fn focus(&mut self, target: WindowTarget) {
         let stops = Stops::flag(&|| false);
-        let _ = self.reach(target, target, For::Keys, TakenBy::User, stops);
+        let _ = self.reach(target, target, false, TakenBy::User, stops);
     }
 
     pub(super) fn send_focus_checked(
@@ -379,7 +378,7 @@ impl Worker {
             |worker| worker.wake_panel_checked(target, stopped),
             |worker| {
                 let stops = Stops::flag(stopped);
-                worker.reach(target.target, target.host, For::Keys, by, stops)
+                worker.reach(target.target, target.host, false, by, stops)
             },
             |worker| worker.keys_reach_checked(target.target, target.host, stopped),
         )

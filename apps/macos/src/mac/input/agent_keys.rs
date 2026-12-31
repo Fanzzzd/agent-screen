@@ -1,4 +1,3 @@
-use super::activation::For;
 use super::focus::{
     KeyDelivery, KeyPrep, Stops, WakeKind, deliver_guarded_key_with, stream_keys_with,
 };
@@ -306,7 +305,7 @@ impl Forwarder {
                     flagged: &flagged,
                     full: &is_stopped,
                 };
-                let _ = w.reach(target, target, For::Keys, TakenBy::Agent, stops);
+                let _ = w.reach(target, target, false, TakenBy::Agent, stops);
             }
         })
         .await;

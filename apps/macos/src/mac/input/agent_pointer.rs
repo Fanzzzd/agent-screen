@@ -354,6 +354,11 @@ impl Forwarder {
         .unwrap_or(Ok(Moved::Nowhere))
     }
 
+    /// The agent's pointer went to a page that takes it another way.
+    pub(crate) async fn end_hover(&self) {
+        self.run(|w| w.leave_for(None)).await;
+    }
+
     /// Wheel clicks as a wheel sends them: a few lines per event, a frame
     /// apart. Chrome scrolls at most a page for one event, so 800 clicks in
     /// one event moved a long list no further than 3 (#104). Whether any

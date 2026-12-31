@@ -71,6 +71,17 @@ fn test(app: &str) -> Result<()> {
     )?;
 
     let names = ["left", "right"];
+    // Side by side, so no click on one lands on the other.
+    for (name, x) in names.iter().zip([20, 480]) {
+        let window_id = &window(&control, id, name)?["windowId"];
+        control.call(
+            "placeWindow",
+            json!({
+                "sessionKey": KEY, "displayId": id, "windowId": window_id,
+                "x": x, "y": 60, "width": 360, "height": 268,
+            }),
+        )?;
+    }
     let mut texts = [String::new(), String::new()];
     for round in 1..=ROUNDS {
         for (name, text) in names.iter().zip(&mut texts) {

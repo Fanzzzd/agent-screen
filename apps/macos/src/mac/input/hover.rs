@@ -8,20 +8,20 @@
 //! before the process started and one from now, and `AppKit` ignores a report
 //! about any other region.
 
-use super::activation::For;
-use super::focus::Stops;
-use super::hand_back::TakenBy;
+use super::focus::WakeOutcome;
 use super::mouse::PointerSource;
 use super::routing::Hit;
-use super::stamping::{deliver, key_event, post_now, stamp_time};
+use super::stamping::{deliver_guarded, key_event, post_now, stamp_time};
 use super::worker::Worker;
 use super::{Button, SSEventSetIntegerField, SSPostEventToPid};
 use crate::mac::app::process_start;
-use crate::mac::{cg, devtools};
+use crate::mac::{app_turn, cg, devtools};
 use crate::model::WindowTarget;
+use agent_screen_model::app_turn::What;
 use agent_screen_model::devtools::Engine;
 use objc2_core_graphics::{CGEvent, CGEventFlags, CGEventType};
 use parking_lot::Mutex;
+use std::cell::Cell;
 use std::ops::Range;
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
@@ -105,11 +105,14 @@ impl Worker {
         else {
             return false;
         };
+        if !app_turn::take_while(window.pid, What::Pointer, || source.allowed()) {
+            return false;
+        }
         // Most tracking areas follow the pointer only in an active app.
-        if hit.target == hit.host {
-            let stopped = || !source.allowed();
-            let stops = Stops::flag(&stopped);
-            let _ = self.prepare(window, window, For::Pointer, TakenBy::Agent, stops);
+        if hit.target == hit.host
+            && self.reach_hover(window, &|| !source.allowed()) != WakeOutcome::Done
+        {
+            return false;
         }
         let Some(event) = self.mouse_event(
             CGEventType::MouseMoved,
@@ -122,9 +125,6 @@ impl Worker {
         ) else {
             return false;
         };
-        if !crate::mac::app_turn::pass(window.pid, || source.allowed()) {
-            return false;
-        }
         // Core Graphics makes no event of this type itself.
         CGEvent::set_type(Some(&event), ENTERED);
         stamp_time(&event);
@@ -182,8 +182,7 @@ impl Worker {
             return;
         }
         // A button held down moves with its own events.
-        if self.posted.is_none() {
-            self.post_move(&hover, hover.at);
+        if self.posted.is_none() && self.post_move(&hover, hover.at, || !hover.source.is_set()) {
             self.no_tooltip(hover.window);
         }
         hover.next = now + AGAIN;
@@ -199,17 +198,20 @@ impl Worker {
 
     fn leave(&self, hover: &Hover) {
         if let Some(bounds) = cg::routing_window_bounds(hover.window) {
-            self.post_move(hover, (bounds.x - 1.0, bounds.y - 1.0));
+            self.post_move(hover, (bounds.x - 1.0, bounds.y - 1.0), || true);
         }
     }
 
-    fn post_move(&self, hover: &Hover, at: (f64, f64)) {
+    /// False when nothing went out. No call waits for this move, so a loan of
+    /// the app isn't waited out.
+    fn post_move(&self, hover: &Hover, at: (f64, f64), allowed: impl FnOnce() -> bool) -> bool {
         let kind = CGEventType::MouseMoved;
-        if let Some(event) =
-            self.mouse_event(kind, at, hover.window, Button::Left, 0, 0, hover.flags)
-        {
-            deliver(&event, hover.window.pid, false);
-        }
+        let looked = Cell::new(false);
+        self.mouse_event(kind, at, hover.window, Button::Left, 0, 0, hover.flags)
+            .is_some_and(|event| {
+                let once = || !looked.replace(true);
+                deliver_guarded(&event, hover.window.pid, false, once, allowed)
+            })
     }
 }
 
