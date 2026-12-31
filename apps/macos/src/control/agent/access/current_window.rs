@@ -134,11 +134,8 @@ pub(super) fn window_subject(
     autonomy::Subject {
         protected: c.autonomy.protected(reading.bundle.as_deref()),
         kept: c.autonomy.kept.contains(target.window_id),
-        in_use: if check_user_activity {
-            transit_in_use(c, target.window_id).unwrap_or(reading.in_use)
-        } else {
-            false
-        },
+        in_use: check_user_activity
+            && transit_in_use(c, target.window_id).unwrap_or(reading.in_use),
         pressed: reading.pressed,
     }
 }

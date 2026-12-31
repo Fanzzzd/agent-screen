@@ -179,7 +179,7 @@ pub(super) fn execute_click(
             loan: || check_containment(display, area, auth, || None),
             veto: |before_right_down: Option<&[Listed]>| {
                 click_veto(click, user_allowed, before_right_down)
-                    .or_else(|| before_right_down.is_none().then(&element_unfit).flatten())
+                    .or_else(|| before_right_down.is_none().then(element_unfit).flatten())
             },
         },
         || element_kept("as its window came forward"),

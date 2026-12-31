@@ -19,10 +19,10 @@ use std::ptr::null_mut;
 use std::sync::mpsc::{Receiver, channel};
 use std::time::{Duration, Instant};
 use windows_sys::Win32::Foundation::{HWND, WPARAM};
-use windows_sys::Win32::UI::Input::KeyboardAndMouse::GetKeyState;
+use windows_sys::Win32::UI::Input::KeyboardAndMouse::{GetKeyState, SetFocus};
 use windows_sys::Win32::UI::WindowsAndMessaging::{
     DispatchMessageW, GetMessageW, MSG, MoveWindow, PostThreadMessageW, WM_APP, WM_KEYDOWN,
-    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_SYSKEYDOWN, WM_SYSKEYUP,
+    WM_KEYUP, WM_LBUTTONDOWN, WM_LBUTTONUP, WM_SETFOCUS, WM_SYSKEYDOWN, WM_SYSKEYUP,
 };
 
 const LEFT: u16 = 0x01;
@@ -34,7 +34,8 @@ const F: u16 = 0x46;
 pub(super) type Told = (u32, WPARAM, Vec<u16>);
 
 /// A thread with a window that tells of each key, left button and `WM_APP` message it reads, and
-/// which of `keys` are down for it then.
+/// which of `keys` are down for it then. A posted `WM_SETFOCUS`, which Windows only ever sends,
+/// has it take the focus of its thread, and it tells of that as well.
 pub(super) fn telling_app(keys: &'static [u16]) -> (usize, Receiver<Told>) {
     let (made, window) = channel();
     let (tell, told) = channel();
@@ -57,7 +58,12 @@ pub(super) fn telling_app(keys: &'static [u16]) -> (usize, Receiver<Told>) {
                 WM_LBUTTONDOWN,
                 WM_LBUTTONUP,
                 WM_APP,
+                WM_SETFOCUS,
             ];
+            if msg.message == WM_SETFOCUS {
+                // SAFETY: the window belongs to this thread.
+                unsafe { SetFocus(hwnd) };
+            }
             if !kinds.contains(&msg.message) {
                 // SAFETY: hands the message to its window on this thread.
                 unsafe { DispatchMessageW(&raw const msg) };

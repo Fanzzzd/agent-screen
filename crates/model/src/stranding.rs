@@ -351,7 +351,7 @@ pub fn return_to(placement: Placement, main: u32, screens: &[Screen]) -> Return 
         })
     };
     came_from
-        .and_then(&laid)
+        .and_then(laid)
         .or_else(|| users().filter(|s| s.id == main).find_map(&laid))
         .or_else(|| users().find_map(&laid))
         .unwrap_or(Return::Stay)

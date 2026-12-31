@@ -443,11 +443,7 @@ impl Transfer<'_> {
                     let _ = c.displays.turns.leave_call_token(w, to, wtok, now);
                 }
             }
-            let mut kick_turn = if from_same_lt {
-                settle_ended_holder(c, from, w, false, cx)
-            } else {
-                false
-            };
+            let mut kick_turn = from_same_lt && settle_ended_holder(c, from, w, false, cx);
             if same_lt {
                 kick_turn |= settle_ended_holder(c, to, w, false, cx);
             }
@@ -569,15 +565,11 @@ impl Transfer<'_> {
             );
         }
         if !same_move {
-            let kick_turn = if c
+            let kick_turn = c
                 .displays
                 .get(from)
                 .is_some_and(|d| d.lifetime == from_lifetime)
-            {
-                settle_ended_holder(c, from, w, false, cx)
-            } else {
-                false
-            };
+                && settle_ended_holder(c, from, w, false, cx);
             cx.notify();
             return (
                 Some(ControlError::failed(format!(

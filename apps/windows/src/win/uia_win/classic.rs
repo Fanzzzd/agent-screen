@@ -16,8 +16,8 @@ use windows::core::BOOL;
 /// to the user's front to do it.
 pub(super) fn raises_its_window(elem: &IUIAutomationElement) -> bool {
     // SAFETY: reads a property of a valid element.
-    let framework =
-        unsafe { elem.CurrentFrameworkId() }.map_or_else(|_| String::new(), |f| f.to_string());
+    let framework = unsafe { elem.CurrentFrameworkId() }
+        .map_or_else(|_| String::new(), |f| f.display().to_string());
     matches!(framework.as_str(), "Win32" | "WinForm")
 }
 

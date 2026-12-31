@@ -234,7 +234,7 @@ fn read_node_recursive(
         let control_type = elem.CurrentControlType().map_or(0, |c| c.0);
         let name = elem
             .CurrentName()
-            .map_or_else(|_| String::new(), |b| b.to_string());
+            .map_or_else(|_| String::new(), |b| b.display().to_string());
         let bounds = bounds_of(elem);
         let enabled = elem.CurrentIsEnabled().is_ok_and(BOOL::as_bool);
         let focused = elem.CurrentHasKeyboardFocus().is_ok_and(BOOL::as_bool);
@@ -249,7 +249,7 @@ fn read_node_recursive(
         } else {
             value_pat
                 .as_ref()
-                .and_then(|p| p.CurrentValue().ok().map(|b| b.to_string()))
+                .and_then(|p| p.CurrentValue().ok().map(|b| b.display().to_string()))
         };
 
         let sel_pat = elem
@@ -388,7 +388,10 @@ pub(super) fn perform_uia_action(
         // SAFETY: reads properties of a valid element.
         let (role, name) = unsafe { (elem.CurrentControlType(), elem.CurrentName()) };
         let role = role.map_err(|_| UiaError::ElementStale(0))?.0;
-        let name = name.map_err(|_| UiaError::ElementStale(0))?.to_string();
+        let name = name
+            .map_err(|_| UiaError::ElementStale(0))?
+            .display()
+            .to_string();
         start(step, Some((role, &name)))
     };
     // What passes the question on tells only whether it was refused.
@@ -529,7 +532,7 @@ unsafe fn execute_read_text(elem: &IUIAutomationElement) -> UiaActionOutcome {
         let value_text = elem
             .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             .ok()
-            .and_then(|p| p.CurrentValue().ok().map(|b| b.to_string()));
+            .and_then(|p| p.CurrentValue().ok().map(|b| b.display().to_string()));
         let text_pat = elem
             .GetCurrentPatternAs::<IUIAutomationTextPattern>(UIA_TextPatternId)
             .ok();
@@ -537,7 +540,7 @@ unsafe fn execute_read_text(elem: &IUIAutomationElement) -> UiaActionOutcome {
             text_pat.as_ref().and_then(|p| {
                 p.DocumentRange()
                     .ok()
-                    .and_then(|r| r.GetText(-1).ok().map(|b| b.to_string()))
+                    .and_then(|r| r.GetText(-1).ok().map(|b| b.display().to_string()))
             })
         });
         let selected = text_pat.as_ref().and_then(|p| {
@@ -549,7 +552,7 @@ unsafe fn execute_read_text(elem: &IUIAutomationElement) -> UiaActionOutcome {
             ranges
                 .GetElement(0)
                 .ok()
-                .and_then(|r| r.GetText(-1).ok().map(|b| b.to_string()))
+                .and_then(|r| r.GetText(-1).ok().map(|b| b.display().to_string()))
                 .filter(|s| !s.is_empty())
         });
         UiaActionOutcome::ReadText {
@@ -636,7 +639,7 @@ unsafe fn execute_pattern(
                 }
                 let all = extended(text, start, || {
                     pat.CurrentValue()
-                        .map(|held| held.to_string())
+                        .map(|held| held.display().to_string())
                         .map_err(|e| UiaError::Platform(format!("CurrentValue: {e}")))
                 })?;
                 pat.SetValue(&BSTR::from(all.as_str()))

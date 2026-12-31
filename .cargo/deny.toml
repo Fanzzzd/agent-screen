@@ -42,15 +42,10 @@ exceptions = [
     { crate = "webpki-roots@1.0.12", allow = ["CDLA-Permissive-2.0"] },
 ]
 
-# Vulnerabilities and unsound code always fail. An unmaintained crate is
-# listed here only when no maintained release exists and it reaches us
-# through GPUI or another dependency we cannot change; drop the entry once
-# the parent moves off it. .github/workflows/audit.yml runs this weekly.
+# Vulnerabilities and unsound code always fail, in transitive dependencies
+# too: cargo-deny reports unsound code only in direct ones by default.
+# An unmaintained crate fails when a workspace crate depends on it directly.
+# .github/workflows/audit.yml runs this weekly.
 [advisories]
-ignore = [
-    { id = "RUSTSEC-2024-0436", reason = "paste unmaintained; reaches us through gpui -> image -> exr -> pulp" },
-    { id = "RUSTSEC-2026-0192", reason = "ttf-parser unmaintained; reaches us through gpui -> usvg/fontdb" },
-    { id = "RUSTSEC-2026-0370", reason = "zbus family unmaintained; gpui's Linux backend only, never built for macOS" },
-    { id = "RUSTSEC-2026-0371", reason = "zbus family unmaintained; gpui's Linux backend only, never built for macOS" },
-    { id = "RUSTSEC-2026-0372", reason = "zbus family unmaintained; gpui's Linux backend only, never built for macOS" },
-]
+unsound = "all"
+unmaintained = "workspace"

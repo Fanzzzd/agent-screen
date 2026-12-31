@@ -30,8 +30,7 @@ pub(crate) use find::{frame_among, registered};
 pub(crate) use patience::NoAnswer;
 use patience::{call_timed_out, timed_out, until, within};
 use std::time::Duration;
-use zbus::zvariant::OwnedObjectPath;
-use zbus::{Connection, Proxy};
+use zbus::{Connection, OwnedObjectPath, Proxy};
 
 const ATSPI_REGISTRY_BUS: &str = "org.a11y.atspi.Registry";
 const ATSPI_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
@@ -96,7 +95,7 @@ pub(crate) enum ElementOutcome {
 async fn connect_atspi(atspi_address: &str) -> Result<Connection> {
     let conn = tokio::time::timeout(
         Duration::from_secs(3),
-        zbus::connection::Builder::address(atspi_address)?
+        zbus::connection::Builder::address(atspi_address)
             .method_timeout(patience::CALL)
             .build(),
     )
@@ -385,9 +384,9 @@ async fn uncached_proxy<'a>(
 ) -> Result<Proxy<'a>> {
     let builder: zbus::proxy::Builder<'a, Proxy<'a>> = zbus::proxy::Builder::new(conn);
     let proxy = builder
-        .destination(dest)?
-        .path(path)?
-        .interface(iface)?
+        .destination(dest)
+        .path(path)
+        .interface(iface)
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await?;
@@ -446,9 +445,9 @@ async fn climb(conn: &Connection, node: &AtspiRef, frame: &AtspiRef) -> Result<(
 
 async fn get_parent(conn: &Connection, node: &AtspiRef) -> Result<AtspiRef> {
     let proxy = node_proxy(conn, node, "org.a11y.atspi.Accessible").await?;
-    let parent: zbus::zvariant::OwnedValue = proxy.get_property("Parent").await?;
-    let (bus_name, path): (String, zbus::zvariant::ObjectPath<'_>) =
-        zbus::zvariant::Value::from(parent).downcast()?;
+    let parent: zbus::OwnedVariant = proxy.get_property("Parent").await?;
+    let (bus_name, path): (String, zbus::ObjectPath<'_>) =
+        zbus::Variant::from(parent).downcast()?;
     Ok(AtspiRef {
         bus_name,
         path: path.to_string(),

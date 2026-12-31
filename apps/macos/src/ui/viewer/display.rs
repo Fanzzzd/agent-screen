@@ -95,35 +95,37 @@ impl Viewer {
             .into_iter()
             .chain(steps)
             .map(IntoElement::into_any_element);
-        let screen = div().relative().size_full()
-                    // Switching displays crossfades instead of swapping.
-                    .child(
-                        div()
-                            .size_full()
-                            .flex()
-                            .child(div().min_w_0().flex_1().child(screen).with_animation(
-                                gpui::ElementId::NamedInteger("screen-in".into(), self.switches),
-                                Animation::new(std::time::Duration::from_millis(200)),
-                                Styled::opacity,
-                            ))
-                            .children(self.sidebar_view(id, &theme, cx)),
-                    )
-                    .when_some(self.sheet.as_ref(), |d, sheet| {
-                        d.child(self.sheet_view(sheet, &theme, cx).with_animation(
-                            "sheet-in",
-                            Animation::new(SHEET_IN).with_easing(gpui::ease_out_quint()),
-                            Styled::opacity,
-                        ))
-                    })
-                    .when(self.sheet.is_none(), |d| {
-                        d.when_some(self.leaving.as_ref(), |d, sheet| {
-                            d.child(self.sheet_view(sheet, &theme, cx).with_animation(
-                                "sheet-out",
-                                Animation::new(SHEET_OUT).with_easing(gpui::quadratic),
-                                |sheet, t| sheet.opacity(1. - t),
-                            ))
-                        })
-                    });
+        let screen = div()
+            .relative()
+            .size_full()
+            // Switching displays crossfades instead of swapping.
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .child(div().min_w_0().flex_1().child(screen).with_animation(
+                        gpui::ElementId::NamedInteger("screen-in".into(), self.switches),
+                        Animation::new(std::time::Duration::from_millis(200)),
+                        Styled::opacity,
+                    ))
+                    .children(self.sidebar_view(id, &theme, cx)),
+            )
+            .when_some(self.sheet.as_ref(), |d, sheet| {
+                d.child(self.sheet_view(sheet, &theme, cx).with_animation(
+                    "sheet-in",
+                    Animation::new(SHEET_IN).with_easing(gpui::ease_out_quint()),
+                    Styled::opacity,
+                ))
+            })
+            .when(self.sheet.is_none(), |d| {
+                d.when_some(self.leaving.as_ref(), |d, sheet| {
+                    d.child(self.sheet_view(sheet, &theme, cx).with_animation(
+                        "sheet-out",
+                        Animation::new(SHEET_OUT).with_easing(gpui::quadratic),
+                        |sheet, t| sheet.opacity(1. - t),
+                    ))
+                })
+            });
         let card = agent_screen_ui::viewer::page(
             agent_screen_ui::viewer::Frame::Floating,
             label,
@@ -247,7 +249,7 @@ impl Viewer {
         .left_0()
         .size_full();
 
-        agent_screen_ui::viewer::screen(theme,t)
+        agent_screen_ui::viewer::screen(theme, t)
             .child(picture)
             // The capture leaves out the user's menu bar; the agent app's
             // own menus go in its place, where a click opens them.

@@ -166,22 +166,21 @@ fn kill_saved_pid(path: &Path) {
 
 async fn wait_for_registry(atspi_address: &str, timeout: Duration) {
     let deadline = Instant::now() + timeout;
-    let Ok(builder) = zbus::connection::Builder::address(atspi_address) else {
-        return;
-    };
-    let Ok(conn) = builder.build().await else {
+    let Ok(conn) = zbus::connection::Builder::address(atspi_address)
+        .build()
+        .await
+    else {
         return;
     };
     while Instant::now() < deadline {
         let builder: zbus::proxy::Builder<'_, zbus::Proxy<'_>> = zbus::proxy::Builder::new(&conn);
-        if let Ok(builder) = builder
+        if let Ok(proxy) = builder
             .destination("org.freedesktop.DBus")
-            .and_then(|b| b.path("/org/freedesktop/DBus"))
-            .and_then(|b| b.interface("org.freedesktop.DBus"))
-            && let Ok(proxy) = builder
-                .cache_properties(zbus::proxy::CacheProperties::No)
-                .build()
-                .await
+            .path("/org/freedesktop/DBus")
+            .interface("org.freedesktop.DBus")
+            .cache_properties(zbus::proxy::CacheProperties::No)
+            .build()
+            .await
             && proxy
                 .call::<_, _, bool>("NameHasOwner", &("org.a11y.atspi.Registry",))
                 .await
@@ -339,7 +338,7 @@ impl NotificationsService {
         _summary: String,
         _body: String,
         _actions: Vec<String>,
-        _hints: std::collections::HashMap<String, zbus::zvariant::OwnedValue>,
+        _hints: std::collections::HashMap<String, zbus::OwnedVariant>,
         _expire_timeout: i32,
     ) -> u32 {
         if replaces_id > 0 {
@@ -371,20 +370,20 @@ async fn run_companion_services(
     ready: tokio::sync::oneshot::Sender<Result<()>>,
 ) -> Result<()> {
     let setup = async {
-        let conn = zbus::connection::Builder::address(session_address)?
+        let conn = zbus::connection::Builder::address(session_address)
             .serve_at(
                 "/org/a11y/bus",
                 A11yBusService {
                     atspi_address: atspi_address.to_string(),
                 },
-            )?
-            .serve_at("/org/a11y/bus", A11yStatusService)?
+            )
+            .serve_at("/org/a11y/bus", A11yStatusService)
             .serve_at(
                 "/org/freedesktop/Notifications",
                 NotificationsService {
                     next_id: AtomicU32::new(1),
                 },
-            )?
+            )
             .build()
             .await?;
 

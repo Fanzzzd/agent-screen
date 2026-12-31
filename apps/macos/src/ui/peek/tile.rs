@@ -122,18 +122,18 @@ pub(super) fn tile(
     let revoke = shell.clone();
     let picture = kit::display_thumb(id, frame, fit, theme, theme.card, super::TILE_RADIUS, |d| {
         d.child(pointer::layer(id, pointer, size, theme.accent))
-                        .when_some(remind, |d, remind| {
-                            d.child(reminder(remind, size, fit, theme, shell))
-                        })
-                        .when(wait != Wait::None && remind.is_none(), |d| {
-                            d.child(wait_pills(id, &wait, theme, shell))
-                        })
-                        // Keep the reminder's Take Back button, and the one
-                        // that lets the agent continue, visible.
-                        .when_some(
-                            access.filter(|_| remind.is_none() && wait == Wait::None),
-                            |d, access| d.child(access_pill(id, access, theme, revoke)),
-                        )
+            .when_some(remind, |d, remind| {
+                d.child(reminder(remind, size, fit, theme, shell))
+            })
+            .when(wait != Wait::None && remind.is_none(), |d| {
+                d.child(wait_pills(id, &wait, theme, shell))
+            })
+            // Keep the reminder's Take Back button, and the one
+            // that lets the agent continue, visible.
+            .when_some(
+                access.filter(|_| remind.is_none() && wait == Wait::None),
+                |d, access| d.child(access_pill(id, access, theme, revoke)),
+            )
     });
     let badge = recording.then(|| {
         div()
