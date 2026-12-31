@@ -118,7 +118,7 @@ mod tests {
     #[test]
     fn server_args_name_the_version_and_the_socket() {
         let args = server_args(0x1234_abcd, 1080, 8_000_000);
-        assert_eq!(args[0], "5.0.1");
+        assert_eq!(args[0], SERVER_VERSION);
         assert!(args.contains(&"scid=1234abcd".to_string()));
         assert!(args.contains(&"video_bit_rate=8000000".to_string()));
         assert!(args.contains(

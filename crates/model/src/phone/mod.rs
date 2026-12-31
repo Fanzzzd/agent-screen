@@ -20,10 +20,10 @@ mod viewer_geom;
 
 pub use self::access::{AccessDecision, PhoneAccessRequest, PhoneCard, decide_access};
 pub use self::adb::{
-    AdbSource, AndroidLaunch, AndroidSetupKind, adb_ascii_chunks, adb_escape_ascii,
-    adb_resolution_warning, adb_server_version_mismatch_line, android_launch_target,
-    classify_android_setup, is_adb_not_connected_error, is_adb_transport_error,
-    is_app_bundle_exe_path, select_adb_candidate, sh_single_quote,
+    AdbSource, AndroidLaunch, AndroidSetupKind, BUNDLED_ADB_VERSION, adb_ascii_chunks,
+    adb_escape_ascii, adb_resolution_warning, adb_server_version_mismatch_line,
+    android_launch_target, classify_android_setup, is_adb_not_connected_error,
+    is_adb_transport_error, is_app_bundle_exe_path, select_adb_candidate, sh_single_quote,
 };
 pub use self::attachment::{AttachAttempt, UsbAttachError};
 pub use self::keys::PhoneKey;

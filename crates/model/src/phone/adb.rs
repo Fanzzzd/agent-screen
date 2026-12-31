@@ -93,6 +93,10 @@ fn is_android_class(s: &str) -> bool {
         })
 }
 
+/// The Android SDK Platform-Tools release whose `adb` the app bundles.
+/// `apps/macos/scripts/adb.sh` fetches it.
+pub const BUNDLED_ADB_VERSION: &str = "37.0.3";
+
 /// Where an `adb` binary came from. System/user `adb` takes precedence over
 /// the app's bundled copy so Agent Screen shares the user's running port-5037
 /// daemon (Android Studio / Homebrew) without killing it on a version mismatch,
@@ -254,6 +258,20 @@ pub fn android_launch_target(app: &str) -> Result<AndroidLaunch, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn the_bundled_adb_is_the_version_the_app_names() {
+        let script = include_str!("../../../../apps/macos/scripts/adb.sh");
+        let pin = format!("version={BUNDLED_ADB_VERSION}");
+        assert!(script.lines().any(|l| l == pin), "adb.sh lacks {pin}");
+
+        let notices = include_str!("../../../../THIRD_PARTY_NOTICES.md");
+        let named = format!("Android SDK Platform-Tools r{BUNDLED_ADB_VERSION} (");
+        assert!(
+            notices.contains(&named),
+            "THIRD_PARTY_NOTICES.md lacks {named}"
+        );
+    }
 
     #[test]
     fn adb_ascii_escaping_handles_spaces_rejects_percent_and_chunks_long_text() {

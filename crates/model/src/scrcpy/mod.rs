@@ -1,4 +1,4 @@
-//! The scrcpy v5.0.1 wire protocol, as the official client speaks it
+//! The scrcpy wire protocol of [`SERVER_VERSION`], as the official client speaks it
 //! (`app/src/server.c`, `demuxer.c`, `control_msg.c`): the video stream's
 //! headers, H.264 Annex B to AVCC framing for `VideoToolbox`, and the control
 //! messages that inject touches, keys, scrolls and text.
@@ -27,5 +27,24 @@ pub use self::video::{
 };
 
 /// The server version the client names on its command line. The server
-/// refuses to start for any other.
-pub const SERVER_VERSION: &str = "5.0.1";
+/// refuses to start for any other. `apps/macos/scripts/scrcpy.sh` fetches it.
+pub const SERVER_VERSION: &str = "5.2";
+
+#[cfg(test)]
+mod tests {
+    use super::SERVER_VERSION;
+
+    #[test]
+    fn the_bundled_server_is_the_version_the_client_names() {
+        let script = include_str!("../../../../apps/macos/scripts/scrcpy.sh");
+        let pin = format!("version={SERVER_VERSION}");
+        assert!(script.lines().any(|l| l == pin), "scrcpy.sh lacks {pin}");
+
+        let notices = include_str!("../../../../THIRD_PARTY_NOTICES.md");
+        let named = format!("`scrcpy-server` v{SERVER_VERSION} from");
+        assert!(
+            notices.contains(&named),
+            "THIRD_PARTY_NOTICES.md lacks {named}"
+        );
+    }
+}
