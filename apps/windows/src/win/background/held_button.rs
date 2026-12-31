@@ -29,6 +29,8 @@ pub(super) enum Next {
 /// lock settles who clears the button.
 pub(super) enum Place {
     Shown(Sender<Next>),
+    /// Re-attached after another attachment took its place and finished.
+    Reattached(Sender<Next>),
     /// The button is up, and the app may not have read its release.
     Up {
         _attached: Sender<Next>,
@@ -43,7 +45,7 @@ pub(super) enum Place {
 impl Place {
     pub(super) fn make_room(&mut self) {
         match self {
-            Self::Shown(_) => *self = Self::Replaced,
+            Self::Shown(_) | Self::Reattached(_) => *self = Self::Replaced,
             Self::Up { .. } => *self = Self::Ended,
             Self::Replaced | Self::Owed(_) | Self::Ended => {}
         }
@@ -188,19 +190,101 @@ impl Shown {
         });
     }
 
-    /// Have the button cleared once `lasts` ends while nothing of its own is attached.
-    fn watch_replaced(self, place: &Mutex<Place>, lasts: impl Fn() -> bool) {
+    /// Keeps watching an attached button until it ends or its channel disconnects.
+    /// Returns whether the button may have been replaced (disconnected without a pending `Up`).
+    fn hold_attached(
+        self,
+        place: &Mutex<Place>,
+        attached: &Attached,
+        going: &Receiver<Next>,
+        kept: &mut bool,
+        start: Instant,
+    ) -> bool {
+        let mut up = None;
+        loop {
+            match going.recv_timeout(WATCH) {
+                Ok(Next::Keep) => *kept = true,
+                Ok(Next::Up(is_up)) => up = Some(is_up),
+                Err(RecvTimeoutError::Timeout) => {}
+                // `Place` tells who clears the button.
+                Err(RecvTimeoutError::Disconnected) => break,
+            }
+            if up.is_some() && self.clear(attached) {
+                up = None;
+            }
+            if !self.lasts(*kept, start) {
+                let mut now = place.lock();
+                if self.clear(attached) {
+                    if matches!(
+                        *now,
+                        Place::Shown(_) | Place::Reattached(_) | Place::Up { .. } | Place::Replaced
+                    ) {
+                        *now = Place::Ended;
+                    }
+                } else {
+                    let asked = going.try_iter().filter_map(|next| match next {
+                        Next::Up(is_up) => Some(is_up),
+                        Next::Keep => None,
+                    });
+                    match up.or_else(|| asked.last()) {
+                        Some(is_up) => self.owe_to(is_up),
+                        None => *now = Place::Owed(self.owe()),
+                    }
+                }
+                return false;
+            }
+        }
+        if let Some(is_up) = up {
+            self.owe_to(is_up);
+            return false;
+        }
+        true
+    }
+
+    /// Watches a replaced button until it ends or its slot frees up so it can re-attach.
+    ///
+    /// Windows resets a detached thread's synthetic key state whenever another thread in the
+    /// session calls `SetKeyboardState`, so re-attaching after the displacing attachment finishes
+    /// keeps the held button visible to the app.
+    fn watch_replaced(
+        self,
+        place: &Arc<Mutex<Place>>,
+        lasts: impl Fn() -> bool,
+    ) -> Option<(Sender<()>, Attached, Receiver<Next>)> {
+        let mut first = true;
         loop {
             {
-                let mut place = place.lock();
-                if !matches!(*place, Place::Replaced) {
-                    return;
+                let mut now = place.lock();
+                if !matches!(*now, Place::Replaced) {
+                    return None;
                 }
                 if !lasts() {
-                    *place = Place::Owed(self.owe());
-                    return;
+                    *now = Place::Owed(self.owe());
+                    return None;
                 }
             }
+            if !first
+                && let Ok(leave) = try_reserve(self.thread, Some(place))
+                && let Some(attached) = Attached::to(self.window as HWND)
+            {
+                let mut now = place.lock();
+                if !matches!(*now, Place::Replaced) {
+                    return None;
+                }
+                if !lasts() {
+                    *now = if self.clear(&attached) {
+                        Place::Ended
+                    } else {
+                        Place::Owed(self.owe())
+                    };
+                    return None;
+                }
+                edit_key_state(&attached, |keys| keys[usize::from(self.vk)] |= 0x80);
+                let (go, going) = channel();
+                *now = Place::Reattached(go);
+                return Some((leave, attached, going));
+            }
+            first = false;
             std::thread::sleep(WATCH);
         }
     }
@@ -288,39 +372,23 @@ impl HeldState {
                 let held = edit_key_state(&attached, |keys| keys[usize::from(vk)] |= 0x80);
                 answer.send(held).ok();
                 let start = Instant::now();
-                let mut up = None;
-                loop {
-                    match going.recv_timeout(WATCH) {
-                        Ok(Next::Keep) => kept = true,
-                        Ok(Next::Up(is_up)) => up = Some(is_up),
-                        Err(RecvTimeoutError::Timeout) => {}
-                        // `Place` tells who clears the button.
-                        Err(RecvTimeoutError::Disconnected) => break,
-                    }
-                    if up.is_some() && shown.clear(&attached) {
-                        up = None;
-                    }
-                    if !shown.lasts(kept, start) {
-                        if !shown.clear(&attached) {
-                            let mut now = place.lock();
-                            let asked = going.try_iter().filter_map(|next| match next {
-                                Next::Up(is_up) => Some(is_up),
-                                Next::Keep => None,
-                            });
-                            match up.or_else(|| asked.last()) {
-                                Some(is_up) => shown.owe_to(is_up),
-                                None => *now = Place::Owed(shown.owe()),
-                            }
-                        }
-                        return;
-                    }
-                }
-                if let Some(is_up) = up {
-                    shown.owe_to(is_up);
+                if !shown.hold_attached(&place, &attached, &going, &mut kept, start) {
+                    return;
                 }
                 start
             };
-            shown.watch_replaced(&place, || shown.lasts(kept, start));
+            while let Some((leave, attached, going)) =
+                shown.watch_replaced(&place, || shown.lasts(kept, start))
+            {
+                let _leave = leave;
+                let still_replaced =
+                    shown.hold_attached(&place, &attached, &going, &mut kept, start);
+                drop(attached);
+                drop(_leave);
+                if !still_replaced {
+                    break;
+                }
+            }
         });
         if answers.recv_timeout(ACT_TIMEOUT).is_err() {
             state.show_nothing();
@@ -348,7 +416,7 @@ impl HeldState {
     pub(super) fn show_up(&self) -> bool {
         let mut place = self.place.lock();
         let cleared = match std::mem::replace(&mut *place, Place::Ended) {
-            Place::Shown(go) => {
+            Place::Shown(go) | Place::Reattached(go) => {
                 let (up, is_up) = channel();
                 go.send(Next::Up(up)).ok();
                 *place = Place::Up { _attached: go };
@@ -371,7 +439,7 @@ impl Drop for HeldState {
     /// Does not wait: Takeover drops this on the UI thread.
     fn drop(&mut self) {
         match std::mem::replace(&mut *self.place.lock(), Place::Ended) {
-            Place::Shown(go) => {
+            Place::Shown(go) | Place::Reattached(go) => {
                 go.send(Next::Up(channel().0)).ok();
             }
             Place::Replaced => {

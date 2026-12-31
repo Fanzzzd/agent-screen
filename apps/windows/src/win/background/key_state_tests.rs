@@ -235,6 +235,33 @@ fn a_replaced_button_comes_up_once_the_user_may_work_in_its_window() {
 }
 
 #[test]
+fn a_replaced_button_stays_down_when_another_thread_sets_keys() {
+    in_some_try(|| {
+        let (window, told) = telling_app(&[LEFT]);
+        let gesture = shown_left(window);
+        assert!(is_left_down(window, &told));
+        replace(window, WATCH);
+        std::thread::sleep(WATCH * 3);
+        let (other, _other_told) = telling_app(&[SHIFT]);
+        std::thread::spawn(move || {
+            let attached = Attached::to(other as HWND).unwrap();
+            assert!(edit_key_state(&attached, |keys| keys
+                [usize::from(SHIFT)] |=
+                0x80));
+            assert!(edit_key_state(&attached, |keys| keys
+                [usize::from(SHIFT)] &=
+                0x7F));
+        })
+        .join()
+        .unwrap();
+        let stays = is_left_down(window, &told);
+        gesture.cancel(&Began::default());
+        let ends = !is_left_down(window, &told);
+        same(&(stays, ends), &(true, true))
+    });
+}
+
+#[test]
 fn a_replaced_button_that_is_dropped_at_once_comes_up() {
     let (window, told) = telling_app(&[LEFT]);
     let state = HeldState::of(window as HWND, MouseButton::Left, || Ok(())).unwrap();
