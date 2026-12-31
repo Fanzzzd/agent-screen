@@ -71,7 +71,9 @@ fn test(app: &str) -> Result<()> {
     )?;
 
     let names = ["left", "right"];
-    // Side by side, so no click on one lands on the other.
+    // Side by side, so no click on one lands on the other. A window that comes
+    // late is centered as it arrives.
+    sleep_ms(1500);
     for (name, x) in names.iter().zip([20, 480]) {
         let window_id = &window(&control, id, name)?["windowId"];
         control.call(
