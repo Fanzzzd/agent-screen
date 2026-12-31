@@ -1,7 +1,13 @@
-# Dependency updates, one grouped pull request per ecosystem a week.
-# Titles read `build: bump ...` to pass check-pr-title.sh.
+# Weekly version updates for each ecosystem, and security updates as soon as
+# an advisory has a fix.
+# Titles read `build: bump ...` to pass check-pr-title.sh. A group's name ends
+# up in the title, which has 72 characters, so names are short and security
+# updates, whose group titles are longer, stay one pull request per dependency.
 # A 7-day cooldown skips releases younger than a week, the window in which
-# most compromised crate and action releases have been caught and yanked.
+# most compromised releases have been caught and yanked. Security updates
+# don't wait for it.
+# `ignore` rules name `update-types`, which security updates disregard; a
+# rule with `versions` would hold those back too.
 version: 2
 updates:
   - package-ecosystem: github-actions
@@ -13,8 +19,24 @@ updates:
     commit-message:
       prefix: build
     groups:
-      github-actions:
+      ci:
         patterns: ["*"]
+        # Its name alone makes a group title of one update too long.
+        exclude-patterns: ["taiki-e/install-action"]
+
+  # The pnpm workspace: the root and apps/*.
+  - package-ecosystem: npm
+    directory: /
+    schedule:
+      interval: weekly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: build
+    groups:
+      npm:
+        patterns: ["*"]
+        update-types: [minor, patch]
 
   - package-ecosystem: cargo
     directory: /
@@ -24,10 +46,35 @@ updates:
       default-days: 7
     commit-message:
       prefix: build
-    # Major versions and the pinned GPUI revision move by hand.
     ignore:
-      - dependency-name: "*"
-        update-types: ["version-update:semver-major"]
+      # The pinned GPUI revision and vendor/gpui_renderer_metal move together,
+      # by hand.
+      - dependency-name: "gpui*"
+        update-types:
+          - version-update:semver-patch
+          - version-update:semver-minor
+          - version-update:semver-major
+      # GPUI's API exposes these crates' types, so their next breaking release
+      # comes with a GPUI update. For Cargo, 0.3 to 0.4 counts as major.
+      - dependency-name: "objc2*"
+        update-types: [version-update:semver-major]
+      - dependency-name: block2
+        update-types: [version-update:semver-major]
+      - dependency-name: dispatch2
+        update-types: [version-update:semver-major]
+      - dependency-name: raw-window-handle
+        update-types: [version-update:semver-major]
     groups:
       cargo:
         patterns: ["*"]
+        update-types: [minor, patch]
+
+  # The fuzz targets are a workspace of their own, with no lockfile in git.
+  - package-ecosystem: cargo
+    directory: /fuzz
+    schedule:
+      interval: monthly
+    cooldown:
+      default-days: 7
+    commit-message:
+      prefix: build

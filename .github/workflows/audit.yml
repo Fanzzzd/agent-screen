@@ -1,16 +1,30 @@
 name: Audit
 
-# RustSec advisories change without a commit here, so they run on a
-# schedule and when the lockfile changes, not as a pull request gate
-# that could turn red on unrelated work.
+# Advisories change without a commit here, so the audits run on a schedule
+# and when their own lockfile or settings change, not as a pull request
+# gate that could turn red on unrelated work.
 on:
   schedule:
     - cron: "17 6 * * 1"
   push:
     branches: [main]
-    paths: [Cargo.lock, .cargo/deny.toml]
+    paths:
+      - Cargo.lock
+      - .cargo/deny.toml
+      - package.json
+      - apps/website/package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - .github/workflows/audit.yml
   pull_request:
-    paths: [Cargo.lock, .cargo/deny.toml]
+    paths:
+      - Cargo.lock
+      - .cargo/deny.toml
+      - package.json
+      - apps/website/package.json
+      - pnpm-lock.yaml
+      - pnpm-workspace.yaml
+      - .github/workflows/audit.yml
   workflow_dispatch:
 
 permissions:
@@ -21,8 +35,35 @@ concurrency:
   cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
+  scope:
+    name: Changed lockfiles
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    outputs:
+      rust: ${{ steps.scope.outputs.rust }}
+      js: ${{ steps.scope.outputs.js }}
+    steps:
+      # HEAD^1 is the base of a pull request's merge commit, and the
+      # previous commit of main, which takes one squashed commit per push.
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - id: scope
+        run: |
+          rust=true
+          js=true
+          if [[ "$GITHUB_EVENT_NAME" == push || "$GITHUB_EVENT_NAME" == pull_request ]]; then
+            changed() { ! git diff --quiet HEAD^1 HEAD -- .github/workflows/audit.yml "$@"; }
+            changed Cargo.lock .cargo/deny.toml || rust=false
+            changed package.json apps/website/package.json pnpm-lock.yaml pnpm-workspace.yaml || js=false
+          fi
+          printf 'rust=%s\njs=%s\n' "$rust" "$js" | tee -a "$GITHUB_OUTPUT"
+
   advisories:
     name: RustSec advisories
+    needs: scope
+    if: needs.scope.outputs.rust == 'true'
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
@@ -30,8 +71,32 @@ jobs:
         with:
           persist-credentials: false
       - name: Install cargo-deny
-        uses: taiki-e/install-action@b1bff72f9b577aab3eca17ec2d85fb5926c2c457 # v2.90.19
+        uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: cargo-deny
       - name: Do any dependencies have known vulnerabilities or are unmaintained?
         run: cargo deny --config .cargo/deny.toml check advisories
+
+  npm-advisories:
+    name: npm advisories
+    needs: scope
+    if: needs.scope.outputs.js == 'true'
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: pnpm/action-setup@73e46992e05b19abd31f2f3c20e0e7370d762115 # v6.1.1
+      - uses: actions/setup-node@8fccf151e3ba8038c300f83b40c8fd1e94f9c5ce # v7.2.0
+        with:
+          node-version: "22"
+          package-manager-cache: false
+      - name: Do any dependencies have known vulnerabilities?
+        run: pnpm audit
+      - name: Does the whole workspace install from the lockfile?
+        run: pnpm install --frozen-lockfile
+      - name: Do the installed tools start?
+        run: |
+          pnpm exec turbo --version
+          pnpm --dir apps/website exec wrangler --version
