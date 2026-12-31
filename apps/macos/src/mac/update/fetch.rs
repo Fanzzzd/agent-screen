@@ -46,7 +46,7 @@ const CANCELED: isize = 4007;
 
 /// Have Sparkle drop its session and the download in it. `SPUUpdater` offers
 /// no way to end a background check, so this asks the driver it keeps
-/// (2.10.1). Without that driver nothing happens, and the session goes on.
+/// (2.11.2). Without that driver nothing happens, and the session goes on.
 /// `didFinishUpdateCycleForUpdateCheck` tells when it is over.
 fn abort_session() {
     let Some(updater) = UPDATER.with(|u| u.borrow().clone()) else {

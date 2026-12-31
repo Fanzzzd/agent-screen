@@ -47,6 +47,8 @@
 mod asked;
 #[path = "selfupdate/displays.rs"]
 mod displays;
+#[path = "selfupdate/processes.rs"]
+mod processes;
 #[path = "selfupdate/server.rs"]
 mod server;
 
@@ -62,6 +64,7 @@ use agent_screen_tests::{
     put_back_record, root, run_e2e_only, sh, sh_lenient, skip, sleep_ms, socket_of, swap_record,
 };
 use anyhow::{Context, Result, bail};
+use processes::{Frozen, starting_with};
 use server::Server;
 
 const BUNDLE_ID: &str = "app.agentscreen.AgentScreen.updtest";
@@ -99,7 +102,8 @@ fn main() -> ExitCode {
         skip(&format!("no case {only}"));
     }
     run_e2e_only(|| {
-        let dir = out().join("selfupdate");
+        fs_err::create_dir_all(out())?;
+        let dir = fs_err::canonicalize(out())?.join("selfupdate");
         fs_err::remove_dir_all(&dir).ok();
         let bench = Bench {
             sparkle: sh(root().join("apps/macos/scripts/sparkle.sh"), &[])?
@@ -108,13 +112,14 @@ fn main() -> ExitCode {
             key: shellexpand(&key),
             dir,
         };
+        let ours = starting_with(&format!("{}/", bench.dir.display()));
         for (name, case) in CASES {
             if only.as_ref().is_none_or(|only| only == name) {
                 e2e_println!("     {name}");
                 fs_err::remove_dir_all(bench.dir.join("feed")).ok();
                 fs_err::create_dir_all(bench.dir.join("feed"))?;
                 let result = case(&bench);
-                let _ = sh_lenient("/usr/bin/pkill", &["-f", &bench.dir.to_string_lossy()]);
+                let _ = sh_lenient("/usr/bin/pkill", &["-f", &ours]);
                 result.with_context(|| (*name).to_string())?;
             }
         }
@@ -372,33 +377,6 @@ impl<R: agent_screen_store::Record> Saved<R> {
 impl<R: agent_screen_store::Record> Drop for Saved<R> {
     fn drop(&mut self) {
         put_back_record(self.0.take());
-    }
-}
-
-/// The staged update's installer, stopped so that it answers nothing, and
-/// ended when this drops before `resume`.
-struct Frozen;
-
-impl Frozen {
-    fn stop() -> Result<Self> {
-        sh("/usr/bin/pkill", &["-STOP", "-f", &Self::pattern()])?;
-        Ok(Self)
-    }
-
-    fn resume(self) {
-        sh_lenient("/usr/bin/pkill", &["-CONT", "-f", &Self::pattern()]);
-        std::mem::forget(self);
-    }
-
-    /// Sparkle puts the app's path before its bundle id.
-    fn pattern() -> String {
-        format!("/Autoupdate .* {BUNDLE_ID} ")
-    }
-}
-
-impl Drop for Frozen {
-    fn drop(&mut self) {
-        sh_lenient("/usr/bin/pkill", &["-KILL", "-f", &Self::pattern()]);
     }
 }
 
@@ -715,7 +693,11 @@ fn quit_while_cancelling(bench: &Bench, name: &str, frozen: bool) -> Result<()> 
     let versions_out = ["0.0.2", "0.0.3"];
     let mut app = Debug::start(bench, name, Channel::Stable, &versions_out)?;
     app.publish("0.0.3")?;
-    let frozen = if frozen { Some(Frozen::stop()?) } else { None };
+    let frozen = if frozen {
+        Some(Frozen::stop(&app.app, BUNDLE_ID)?)
+    } else {
+        None
+    };
     app.control.call("debugCheckForUpdates", json!({}))?;
     let mut state = Value::Null;
     for _ in 0..500 {

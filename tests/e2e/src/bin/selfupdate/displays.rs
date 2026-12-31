@@ -1,7 +1,7 @@
 //! An agent's display stays up while an update replaces the app: the next
 //! version opens for real, as the same instance, and goes on with it.
 
-use super::{BUNDLE_ID, Bench, Debug, OWNER, PORT, version_of};
+use super::{BUNDLE_ID, Bench, Debug, OWNER, PORT, starting_with, version_of};
 use agent_screen_model::update::Channel;
 use agent_screen_tests::{
     Control, McpClient, allow_on_your_screen, bounds_of, bundle_debug, check, debug_app,
@@ -14,14 +14,14 @@ use std::time::Instant;
 
 pub(super) fn displays(bench: &Bench) -> Result<()> {
     bundle_debug()?;
-    field_app()?;
-    let result = update_under_an_agent(bench);
-    sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "selfupdate-field"]);
+    let field = fs_err::canonicalize(field_app()?)?.join("Contents/MacOS/Field");
+    let field = starting_with(&format!("{} --selfupdate-field", field.display()));
+    let result = update_under_an_agent(bench, &field);
+    sh_lenient("/usr/bin/pkill", &["-KILL", "-f", &field]);
     // macOS opened 0.0.2: no child of this script, so a failure leaves it.
-    sh_lenient(
-        "/usr/bin/pkill",
-        &["-f", "selfupdate/displays/Agent Screen.app"],
-    );
+    let app = bench.dir.join("displays/Agent Screen.app");
+    let app = starting_with(&format!("{}/", app.display()));
+    sh_lenient("/usr/bin/pkill", &["-f", &app]);
     result
 }
 
@@ -51,7 +51,8 @@ fn next_version(bench: &Bench) -> Result<PathBuf> {
     Ok(app)
 }
 
-fn update_under_an_agent(bench: &Bench) -> Result<()> {
+/// `fields` is the `pkill` pattern of the Field the agent launches.
+fn update_under_an_agent(bench: &Bench, fields: &str) -> Result<()> {
     let _server = bench.serve()?;
     let next = next_version(bench)?;
     let app = Debug::launch_to(
@@ -82,7 +83,7 @@ fn update_under_an_agent(bench: &Bench) -> Result<()> {
         .window()
         .context("launch_app gave no window")?
         .window_id;
-    let field = pid_of("selfupdate-field").context("Field's pid")?;
+    let field = pid_of(fields).context("Field's pid")?;
     let there = || window_on_display(field, window, display);
     check(
         "Field opens on the agent's display",
@@ -124,7 +125,7 @@ fn update_under_an_agent(bench: &Bench) -> Result<()> {
         listed.text(),
     );
     // Field first: its window would go to the user's screen.
-    sh_lenient("/usr/bin/pkill", &["-KILL", "-f", "selfupdate-field"]);
+    sh_lenient("/usr/bin/pkill", &["-KILL", "-f", fields]);
     sleep_ms(500);
     agent.call("end_display", json!({ "display_id": display }))?;
     // The app closes a connection that says nothing for 10 s.
@@ -134,12 +135,12 @@ fn update_under_an_agent(bench: &Bench) -> Result<()> {
         within(5, || bounds_of(display).is_ok_and(|b| b[2] == 0.0)),
         format!("display {display} is still there"),
     );
-    let left = || {
-        sh_lenient(
-            "/usr/bin/pgrep",
-            &["-f", "selfupdate/displays/.*hold-displays$"],
-        )
-    };
+    let holder = format!(
+        "{}/Contents/MacOS/AgentScreen hold-displays",
+        app.app.display()
+    );
+    let holder = starting_with(&holder);
+    let left = || sh_lenient("/usr/bin/pgrep", &["-f", &holder]);
     check(
         "no Display Holder outlives the app",
         within(5, || left().is_empty()),

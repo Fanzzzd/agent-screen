@@ -1,4 +1,4 @@
-use super::process::{PidPathCheck, classify_pid_path, whole_list};
+use super::process::{PidPathCheck, arguments_in, classify_pid_path, whole_list};
 use super::wallpaper::keep_picture;
 use super::{
     BUILT_IN_PICTURES, ProcessWatch, bundle_from_executable_path, is_bundle_pid_running,
@@ -250,4 +250,16 @@ fn every_process_shows_its_program_and_name_or_that_it_is_gone() {
     assert_eq!(super::short_name(pid).unwrap_err().raw_os_error(), gone);
     assert_eq!(super::process_start(pid).unwrap_err().raw_os_error(), gone);
     child.wait().unwrap();
+}
+
+#[test]
+fn arguments_that_macos_cuts_off_are_not_taken_for_all_of_them() {
+    let whole = [&3i32.to_ne_bytes()[..], b"/a/b\0\0\0/a/b\0\0c d\0"].concat();
+    let arguments = Some(vec!["/a/b".to_string(), String::new(), "c d".to_string()]);
+    assert_eq!(arguments_in(&whole), arguments);
+    let with_environment = [&whole[..], b"HOME=/\0"].concat();
+    assert_eq!(arguments_in(&with_environment), arguments);
+    for end in 0..whole.len() {
+        assert_eq!(arguments_in(&whole[..end]), None, "{end}");
+    }
 }
