@@ -213,7 +213,7 @@ impl Worker {
         self.hold_active(target, host, focused, Key::Moves, stopped)
     }
 
-    /// Input went to `pid` with no need to tell it anything again.
+    /// Input that `reach` didn't prepare went to `pid`.
     pub(super) fn keep_active(&mut self, pid: i32) {
         if let Some(held) = self.active.as_mut().filter(|held| held.app.pid == pid) {
             held.until = Instant::now() + KEPT;
@@ -221,10 +221,10 @@ impl Worker {
     }
 
     /// The time of the app told last is up. It stays active under a held
-    /// button or a resting pointer, which both end on their own.
+    /// button.
     pub(super) fn end_idle_lease(&mut self) {
         match &mut self.active {
-            Some(held) if self.posted.is_some() || self.hover.is_some() => {
+            Some(held) if self.posted.is_some() => {
                 held.until = Instant::now() + KEPT;
             }
             active => *active = None,

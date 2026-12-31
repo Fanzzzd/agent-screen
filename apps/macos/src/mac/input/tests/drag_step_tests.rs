@@ -413,6 +413,11 @@ fn an_app_stays_active_until_the_button_goes_up() {
     worker.active = Some(super::super::activation::Lease::over(window));
     worker.end_idle_lease();
     assert!(worker.active.as_ref().unwrap().until > std::time::Instant::now());
+    // Its time counts from the last input, such as the release.
+    worker.active.as_mut().unwrap().until = std::time::Instant::now();
+    worker.keep_active(window.pid);
+    let left = worker.active.as_ref().unwrap().until - std::time::Instant::now();
+    assert!(left > std::time::Duration::from_secs(50), "{left:?}");
     worker.posted = None;
     worker.end_idle_lease();
     assert!(worker.active.is_none());

@@ -579,7 +579,8 @@ fn a_chromium_app_naming_the_users_window_while_the_agents_is_main_gets_it_back(
     assert_eq!(hand_back(7, Some(7), false, true), HandBack::Restore);
     // A window the user picked since stays theirs.
     assert_eq!(hand_back(7, Some(8), false, true), HandBack::Leave);
-    assert_eq!(hand_back(7, None, false, true), HandBack::Retry);
+    // An Electron app that names no focused window for a moment.
+    assert_eq!(hand_back(7, None, false, true), HandBack::Restore);
 }
 
 #[test]

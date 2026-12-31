@@ -492,6 +492,7 @@ impl Worker {
         if let Some(hover) = &mut self.hover {
             hover.at = at;
         }
+        self.keep_active(target.pid);
         true
     }
 
@@ -532,6 +533,7 @@ impl Worker {
         allowed: &dyn Fn() -> bool,
     ) -> bool {
         let Some(g) = &self.posted else { return false };
+        let pid = g.target.pid;
         let event = self.mouse_event(button.up(), at, g.target, button, clicks, g.group, flags);
         let retryable = g.press.split();
         let held_back = std::cell::Cell::new(false);
@@ -544,6 +546,9 @@ impl Worker {
         });
         if !sent && held_back.get() {
             return false;
+        }
+        if sent {
+            self.keep_active(pid);
         }
         if !retryable {
             self.posted = None;
@@ -576,7 +581,11 @@ impl Worker {
             0,
             flags,
         )?;
-        deliver_if(&event, hit.target.pid, false, || source.allowed()).then_some(hit.target)
+        if !deliver_if(&event, hit.target.pid, false, || source.allowed()) {
+            return None;
+        }
+        self.keep_active(hit.target.pid);
+        Some(hit.target)
     }
 
     pub(super) fn scroll(

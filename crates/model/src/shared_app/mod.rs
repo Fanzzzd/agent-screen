@@ -538,7 +538,8 @@ pub fn user_window_to_remember(focused: Option<u32>, on_agent_display: bool) -> 
 pub enum HandBack {
     /// The user's window still has focus: keep it for a later hand-back.
     Keep,
-    /// The app didn't say: try again on the next hand-back.
+    /// The app named neither a focused window nor the agent's as main: try
+    /// again on the next hand-back.
     Retry,
     /// Another window of the user's has focus, as one they picked since.
     Leave,
@@ -548,8 +549,9 @@ pub enum HandBack {
 
 /// `agent_main`: the agent's window, on its Agent Display, says it is the
 /// app's main window. Chromium apps such as Dia keep naming the user's
-/// window as focused after a click made the agent's window key, so that
-/// counts as the agent's window having focus.
+/// window as focused after a click made the agent's window key, and an
+/// Electron app can name none for a moment, so either counts as the agent's
+/// window having focus.
 pub fn hand_back(
     user: u32,
     focused: Option<u32>,
@@ -559,6 +561,7 @@ pub fn hand_back(
     match focused {
         Some(id) if id == user && agent_main => HandBack::Restore,
         Some(id) if id == user => HandBack::Keep,
+        None if agent_main => HandBack::Restore,
         None => HandBack::Retry,
         Some(_) if focused_on_agent_display => HandBack::Restore,
         Some(_) => HandBack::Leave,
