@@ -60,7 +60,9 @@ pub(super) async fn launch_now(
         BeforeLaunch::Done(launched) => return Ok(*launched),
     };
     let started = s.started;
-    off(cx, crate::mac::input::note_regions).await;
+    if !s.was_running {
+        off(cx, crate::mac::input::note_regions).await;
+    }
     if let Some(intervened) =
         check_launch_gate(core, launch_id, id, display_lifetime, s.was_running, cx)?
     {
