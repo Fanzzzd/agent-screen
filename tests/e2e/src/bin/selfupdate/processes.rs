@@ -20,21 +20,27 @@ pub(super) fn starting_with(start: &str) -> String {
     pattern
 }
 
+/// As `starting_with`, where `start` ends with a whole argument.
+pub(super) fn starting_with_argument(start: &str) -> String {
+    starting_with(start) + "( |$)"
+}
+
 /// The staged update's installer, stopped so that it answers nothing, and
 /// ended when this drops before `resume`.
-pub(super) struct Frozen(String);
+pub(super) struct Frozen(Option<String>);
 
 impl Frozen {
     /// The one of the copy at `app`.
     pub(super) fn stop(app: &Path, bundle_id: &str) -> Result<Self> {
         let pattern = Self::pattern(app, bundle_id);
         sh("/usr/bin/pkill", &["-STOP", "-f", &pattern])?;
-        Ok(Self(pattern))
+        Ok(Self(Some(pattern)))
     }
 
-    pub(super) fn resume(self) {
-        sh_lenient("/usr/bin/pkill", &["-CONT", "-f", &self.0]);
-        std::mem::forget(self);
+    pub(super) fn resume(mut self) {
+        if let Some(pattern) = self.0.take() {
+            sh_lenient("/usr/bin/pkill", &["-CONT", "-f", &pattern]);
+        }
     }
 
     /// Sparkle 2.11.2 starts it with the app's path, its bundle id and the
@@ -50,6 +56,8 @@ impl Frozen {
 
 impl Drop for Frozen {
     fn drop(&mut self) {
-        sh_lenient("/usr/bin/pkill", &["-KILL", "-f", &self.0]);
+        if let Some(pattern) = &self.0 {
+            sh_lenient("/usr/bin/pkill", &["-KILL", "-f", pattern]);
+        }
     }
 }

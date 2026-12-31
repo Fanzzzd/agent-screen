@@ -1,7 +1,8 @@
 //! An agent's display stays up while an update replaces the app: the next
 //! version opens for real, as the same instance, and goes on with it.
 
-use super::{BUNDLE_ID, Bench, Debug, OWNER, PORT, starting_with, version_of};
+use super::processes::{starting_with, starting_with_argument};
+use super::{BUNDLE_ID, Bench, Debug, OWNER, PORT, version_of};
 use agent_screen_model::update::Channel;
 use agent_screen_tests::{
     Control, McpClient, allow_on_your_screen, bounds_of, bundle_debug, check, debug_app,
@@ -15,7 +16,7 @@ use std::time::Instant;
 pub(super) fn displays(bench: &Bench) -> Result<()> {
     bundle_debug()?;
     let field = fs_err::canonicalize(field_app()?)?.join("Contents/MacOS/Field");
-    let field = starting_with(&format!("{} --selfupdate-field", field.display()));
+    let field = starting_with_argument(&format!("{} --selfupdate-field", field.display()));
     let result = update_under_an_agent(bench, &field);
     sh_lenient("/usr/bin/pkill", &["-KILL", "-f", &field]);
     // macOS opened 0.0.2: no child of this script, so a failure leaves it.
@@ -139,7 +140,7 @@ fn update_under_an_agent(bench: &Bench, fields: &str) -> Result<()> {
         "{}/Contents/MacOS/AgentScreen hold-displays",
         app.app.display()
     );
-    let holder = starting_with(&holder);
+    let holder = starting_with_argument(&holder);
     let left = || sh_lenient("/usr/bin/pgrep", &["-f", &holder]);
     check(
         "no Display Holder outlives the app",
