@@ -134,7 +134,7 @@ impl Forwarder {
                                         worker.rest_on();
                                         crate::mac::app_turn::job_done();
                                     } else {
-                                        worker.active = None;
+                                        worker.end_idle_lease();
                                     }
                                     continue;
                                 }

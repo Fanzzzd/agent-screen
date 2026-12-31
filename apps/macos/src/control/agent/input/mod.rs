@@ -525,6 +525,7 @@ async fn background_move(
             let bits = modifier_bits(modifiers);
             show_pointer(core, id, point, false, cx);
             forwarder.end_hover().await;
+            ensure_still_acting(core, id, generation, "before the pointer move", cx)?;
             off(cx, move || page.hover(point, bits))
                 .await
                 .map_err(|e| {

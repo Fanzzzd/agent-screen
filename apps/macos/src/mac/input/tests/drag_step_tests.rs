@@ -405,3 +405,15 @@ fn takeover_as_the_drop_goes_out_lets_go_short_of_the_target() {
         .unwrap();
     assert!((x - 217.0).abs() < 1e-6 && (y - 222.0).abs() < 1e-6);
 }
+
+#[test]
+fn an_app_stays_active_until_the_button_goes_up() {
+    let mut worker = dragging(i32::MAX - 7, true);
+    let window = worker.posted.as_ref().unwrap().target;
+    worker.active = Some(super::super::activation::Lease::over(window));
+    worker.end_idle_lease();
+    assert!(worker.active.as_ref().unwrap().until > std::time::Instant::now());
+    worker.posted = None;
+    worker.end_idle_lease();
+    assert!(worker.active.is_none());
+}

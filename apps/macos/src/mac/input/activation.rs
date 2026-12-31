@@ -100,6 +100,20 @@ impl Lease {
     }
 }
 
+#[cfg(test)]
+impl Lease {
+    /// A lease of an app that exited, so its end sends nothing.
+    pub(super) fn over(window: WindowTarget) -> Self {
+        let app = App {
+            pid: window.pid,
+            started: 0,
+        };
+        let mut lease = Self::take(app, window).0;
+        lease.until = Instant::now();
+        lease
+    }
+}
+
 impl Drop for Lease {
     fn drop(&mut self) {
         let WindowTarget { pid, window_id } = self.window;
@@ -199,6 +213,24 @@ impl Worker {
         self.hold_active(target, host, focused, Key::Moves, stopped)
     }
 
+    /// Input went to `pid` with no need to tell it anything again.
+    pub(super) fn keep_active(&mut self, pid: i32) {
+        if let Some(held) = self.active.as_mut().filter(|held| held.app.pid == pid) {
+            held.until = Instant::now() + KEPT;
+        }
+    }
+
+    /// The time of the app told last is up. It stays active under a held
+    /// button or a resting pointer, which both end on their own.
+    pub(super) fn end_idle_lease(&mut self) {
+        match &mut self.active {
+            Some(held) if self.posted.is_some() || self.hover.is_some() => {
+                held.until = Instant::now() + KEPT;
+            }
+            active => *active = None,
+        }
+    }
+
     /// Have a hover in `window` reach it. As under the user's own pointer, no
     /// window loses key status, so there is none to hand back.
     pub(super) fn reach_hover(
@@ -236,7 +268,9 @@ impl Worker {
             }
             return WakeOutcome::Done;
         }
-        drop(self.active.take_if(|held| held.app != app));
+        if self.active.take_if(|held| held.app != app).is_some() {
+            self.leave_for(Some(target));
+        }
         let first = if let Some(held) = &mut self.active {
             (held.window, held.until) = (target, Instant::now() + KEPT);
             false

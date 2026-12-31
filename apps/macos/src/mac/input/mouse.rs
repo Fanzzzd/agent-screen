@@ -605,6 +605,8 @@ impl Worker {
             let stops = Stops::flag(&stopped);
             let wakes = hit.needs_wake(&self.pressed_panels);
             let _ = self.reach(hit.target, hit.host, wakes, TakenBy::Agent, stops);
+        } else {
+            self.keep_active(hit.target.pid);
         }
         let Some(event) = scroll_event(
             self.source.as_deref(),
