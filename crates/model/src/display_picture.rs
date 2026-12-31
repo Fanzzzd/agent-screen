@@ -135,10 +135,11 @@ impl<'a> Drawn<'a> {
         })
     }
 
-    /// Whether the screen called `screen` may show this picture or be about
-    /// to: versions before `label` drew the whole name.
-    pub fn fits(&self, screen: &str) -> bool {
-        self.name == safe(screen) || self.name == safe(label(screen))
+    /// Whether the screen called `screen`, `size` pixels large, may be about
+    /// to show this picture: versions before `label` drew the whole name.
+    pub fn fits(&self, screen: &str, size: (u32, u32)) -> bool {
+        size == (self.width, self.height)
+            && (self.name == safe(screen) || self.name == safe(label(screen)))
     }
 
     /// Whether a picture unused for `unused` may go when no screen needs it.
@@ -220,7 +221,7 @@ mod tests {
                 let file = file_name(name, 2560, 1600, lang);
                 let drawn = Drawn::parse(&file).unwrap_or_else(|| panic!("{file}"));
                 assert_eq!((drawn.width, drawn.height), (2560, 1600));
-                assert!(drawn.fits(name), "{file}");
+                assert!(drawn.fits(name, (2560, 1600)), "{file}");
             }
         }
     }
@@ -256,13 +257,15 @@ mod tests {
     fn a_picture_fits_only_the_screen_it_names() {
         let old = file_name("Agent Screen 1 7C4BE19A", 2560, 1600, "en");
         let old = Drawn::parse(&old).unwrap();
-        assert!(old.fits("Agent Screen 1 7C4BE19A"));
-        assert!(!old.fits("Agent Screen 1 00000000"));
+        let size = (2560, 1600);
+        assert!(old.fits("Agent Screen 1 7C4BE19A", size));
+        assert!(!old.fits("Agent Screen 1 00000000", size));
         let shared = file_name("Agent Screen 1", 2560, 1600, "en");
         let shared = Drawn::parse(&shared).unwrap();
-        assert!(shared.fits("Agent Screen 1 7C4BE19A"));
-        assert!(!shared.fits("Agent Screen 2 7C4BE19A"));
-        assert!(!shared.fits("Agent Screen e2e 1 7C4BE19A"));
+        assert!(shared.fits("Agent Screen 1 7C4BE19A", size));
+        assert!(!shared.fits("Agent Screen 1 7C4BE19A", (2560, 1800)));
+        assert!(!shared.fits("Agent Screen 2 7C4BE19A", size));
+        assert!(!shared.fits("Agent Screen e2e 1 7C4BE19A", size));
     }
 
     #[test]

@@ -597,29 +597,20 @@ pub(crate) fn watch_pictures(cx: &mut App) {
                 .background_executor()
                 .spawn(async { app::unused_pictures() })
                 .await;
-            if unused.is_empty() {
-                continue;
-            }
+            let Some(unused) = unused else { continue };
             let online = cx.update(|_| app::Screens::online(objc2::MainThreadMarker::new()?));
             let Some(screens) = online else {
-                tracing::info!("kept unused desktop pictures: not every display has a screen");
+                tracing::info!("kept unused desktop pictures: the displays aren't settled");
                 continue;
             };
             // The screens come back to be dropped on the main thread.
-            let (_screens, removed) = cx
+            let _screens = cx
                 .background_executor()
                 .spawn(async move {
-                    let removed = screens.remove_unneeded(&unused);
-                    (screens, removed)
+                    screens.remove_unneeded(&unused);
+                    screens
                 })
                 .await;
-            if let Some(removed) = removed {
-                tracing::info!("removed {removed} unused desktop pictures");
-            } else {
-                tracing::info!(
-                    "kept unused desktop pictures: macOS didn't say what every screen shows"
-                );
-            }
         }
     })
     .detach();
@@ -738,6 +729,7 @@ fn label_soon(id: DisplayId, cx: &mut Context<Core>) {
                     let (look, wears) = cx
                         .background_executor()
                         .spawn(async move {
+                            look.mark_used();
                             let wears = look.wears();
                             (look, wears)
                         })

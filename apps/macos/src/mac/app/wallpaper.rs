@@ -187,12 +187,7 @@ fn own_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::PathB
             })
             .clone()
     });
-    let frame = screen.frame();
-    let scale = screen.backingScaleFactor().max(1.0);
-    let (width, height) = (
-        crate::num::trunc_u32((frame.size.width * scale).round()),
-        crate::num::trunc_u32((frame.size.height * scale).round()),
-    );
+    let (width, height) = pixels(screen);
     if width == 0 || height == 0 {
         return None;
     }
@@ -213,6 +208,16 @@ fn own_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::PathB
         drawing.elapsed().as_millis()
     );
     drawn.then_some(path)
+}
+
+/// How large a picture for `screen` is.
+fn pixels(screen: &NSScreen) -> (u32, u32) {
+    let frame = screen.frame();
+    let scale = screen.backingScaleFactor().max(1.0);
+    (
+        crate::num::trunc_u32((frame.size.width * scale).round()),
+        crate::num::trunc_u32((frame.size.height * scale).round()),
+    )
 }
 
 /// Draw Agent Screen's picture, `name` over a line on what the display is,
@@ -407,11 +412,15 @@ impl AskedScreen {
 }
 
 impl Look {
-    /// Whether the screen shows the picture already, which counts as a use
-    /// of the picture. As slow as `AskedScreen::picture`: call it off the
-    /// main thread.
-    pub(crate) fn wears(&self) -> bool {
+    /// Keep the picture from `unused_pictures` for a while. Writes to the
+    /// disk: call it off the main thread.
+    pub(crate) fn mark_used(&self) {
         unused::mark_used(Path::new(&self.picture), std::time::SystemTime::now());
+    }
+
+    /// Whether the screen shows the picture already. As slow as
+    /// `AskedScreen::picture`: call it off the main thread.
+    pub(crate) fn wears(&self) -> bool {
         let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&self.picture));
         self.screen
             .picture()
