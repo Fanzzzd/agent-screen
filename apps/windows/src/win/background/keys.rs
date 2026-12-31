@@ -516,49 +516,60 @@ mod tests {
 
     #[test]
     fn a_shortcut_presses_no_key_after_its_permission_ends() {
-        let (windows, downs, _stop) = slow_app(1, Duration::ZERO, WM_KEYDOWN);
-        let raw = windows[0] as u64;
-        let chord = KeyChord {
-            modifiers: vec![VK_CONTROL],
-            key: 0x41,
-        };
-        // How many keys go down when the gate refuses from its call number `limit` on, and
-        // whether it did. Nothing when a window of another test gave this one the front.
-        let pressed = |limit: usize| {
-            let (before, asked) = (downs.load(Ordering::SeqCst), Cell::new(0));
-            let gate = |_| {
-                asked.set(asked.get() + 1);
-                if asked.get() > limit {
-                    return Err(WindowError::AppInFront(raw));
-                }
-                Ok(())
+        with_front(|| {
+            let (windows, downs, _stop) = slow_app(1, Duration::ZERO, WM_KEYDOWN);
+            let raw = windows[0] as u64;
+            // The user's own window has the front. Without one, Windows may give it to the app
+            // that gets the focus, and the shortcut stops for that instead.
+            let users = front_window();
+            go_to(users, || front() == users);
+            let chord = KeyChord {
+                modifiers: vec![VK_CONTROL],
+                key: 0x41,
             };
-            let sent = post_key_chord(&Began::default(), raw, &chord, &gate);
-            let refused = asked.get() > limit;
-            if !refused && matches!(sent, Err(WindowError::AppInFront(_))) {
-                return None;
-            }
-            assert_eq!(sent.is_err(), refused, "{sent:?}");
-            assert!(let_it_read(raw as HWND) == Read::Yes);
-            Some((downs.load(Ordering::SeqCst) - before, refused))
-        };
-        // A call that first gives the window its focus asks more often, so one round may miss
-        // the check between the two keys.
-        let stops_between = || {
-            let mut between = false;
-            for limit in 0.. {
-                match pressed(limit) {
-                    None => return false,
-                    Some((2, false)) => break,
-                    Some((downs, refused)) => {
-                        assert!(refused && downs < 2);
-                        between |= downs == 1;
+            // How many keys the app has read once the shortcut is over, and how many it had
+            // read when the permission ended. `ends` gets the number of checks before this one,
+            // and of keys read so far.
+            let pressed = |ends: &dyn Fn(usize, usize) -> bool| {
+                let before = downs.load(Ordering::SeqCst);
+                let read = || downs.load(Ordering::SeqCst) - before;
+                let (asked, ended) = (Cell::new(0), Cell::new(None));
+                let gate = |_| {
+                    let nth = asked.replace(asked.get() + 1);
+                    if ended.get().is_none() && ends(nth, read()) {
+                        ended.set(Some(read()));
                     }
-                }
+                    match ended.get() {
+                        Some(_) => Err(WindowError::Refused("taken over".into())),
+                        None => Ok(()),
+                    }
+                };
+                let sent = post_key_chord(&Began::default(), raw, &chord, &gate);
+                let fits = match ended.get() {
+                    Some(_) => matches!(sent, Err(WindowError::Refused(_))),
+                    None => sent.is_ok(),
+                };
+                let at = (raw as HWND, users, front());
+                assert!(fits, "{sent:?}, app, user and front: {at:?}");
+                assert!(let_it_read(raw as HWND) == Read::Yes);
+                (read(), ended.get())
+            };
+            assert_eq!(pressed(&|_, _| true), (0, Some(0)));
+            assert_eq!(pressed(&|_, _| false), (2, None));
+            // The app has read Ctrl, so only the check before the other key is left.
+            assert_eq!(pressed(&|_, read| read == 1), (1, Some(1)));
+            // Whichever check it ends at, no key follows.
+            for last in 0.. {
+                let (read, ended) = pressed(&|nth, _| nth == last);
+                let Some(before) = ended else {
+                    assert_eq!(read, 2);
+                    break;
+                };
+                assert_eq!(read, before, "check {last}");
             }
-            between
-        };
-        with_front(|| assert!((0..5).any(|_| stops_between())));
+            // SAFETY: the window belongs to this thread.
+            unsafe { DestroyWindow(users) };
+        });
     }
 
     /// For a window of the thread that sends the keys, which reads them later.
