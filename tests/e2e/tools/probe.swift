@@ -91,6 +91,12 @@ case "windows":
     let b = w[kCGWindowBounds as String] as! [String: Double]
     print("{\"id\":\(w[kCGWindowNumber as String] as! Int),\"layer\":\(w[kCGWindowLayer as String] as! Int),\"x\":\(b["X"]!),\"y\":\(b["Y"]!),\"width\":\(b["Width"]!),\"height\":\(b["Height"]!)}")
   }
+case "order":
+  // The normal windows on every screen, front to back.
+  let list = CGWindowListCopyWindowInfo([.optionOnScreenOnly], kCGNullWindowID) as! [[String: Any]]
+  for w in list where (w[kCGWindowLayer as String] as? Int) == 0 {
+    print(w[kCGWindowNumber as String] as! Int)
+  }
 case "hideloop":
   // Hide PID every 20 ms for SECONDS whenever it shows, from before it
   // checks in, as an app the user hid: its windows never draw.

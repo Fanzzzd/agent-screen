@@ -324,6 +324,7 @@ pub const SCRIPTS: &[Script] = &[
         .manual("it needs you to unplug and replug a USB iPhone on iOS 27 or later"),
     script("keys", &[AgentInput, Browser], Full, Agent, 1),
     script("lastapp", &[Displays, Windows], Full, Agent, 1),
+    script("latedialog", &[AgentInput], Core, Agent, 1).hands_off(),
     script("latewindow", &[Windows], Full, Agent, 1).hands_off(),
     script("hiddenpopup", &[Windows], Full, Agent, 1).hands_off(),
     script("hiddenrecovery", &[Windows], Full, Agent, 1).hands_off(),
