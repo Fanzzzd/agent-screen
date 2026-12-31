@@ -105,7 +105,7 @@ impl Forwarder {
             let mut spaces_pair = spaced
                 && focused
                     .as_ref()
-                    .is_some_and(|f| !crate::mac::ax::is_web_terminal(f))
+                    .is_some_and(|f| !crate::mac::ax::may_be_web_terminal(f))
                 && engine(target.pid) == Some(Engine::Chromium);
             let field = focused.filter(|_| stays).and_then(|f| {
                 let before = crate::mac::ax::string_attribute(&f, "AXValue")?;

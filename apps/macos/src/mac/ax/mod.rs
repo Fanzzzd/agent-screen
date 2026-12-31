@@ -52,8 +52,8 @@ pub(crate) use placement::{
     set_frame_holding_gate, set_frame_into_if, set_frame_repark_if, set_window_position,
 };
 pub(crate) use text::{
-    MAIN_THREAD_LOOKUPS, editing, focused_text, is_focused_element, is_web_terminal, select_all,
-    selected_range, set_selected_range_if, text_focus,
+    MAIN_THREAD_LOOKUPS, editing, focused_text, is_focused_element, may_be_web_terminal,
+    select_all, selected_range, set_selected_range_if, text_focus,
 };
 pub(crate) use text::{activation_focus, focus_webkit_field, needs_webkit_focus};
 pub(crate) use tree::{

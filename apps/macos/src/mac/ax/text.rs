@@ -299,15 +299,15 @@ pub(crate) fn focused_text(target: WindowTarget) -> Option<Element> {
         })
 }
 
-/// Whether `field` is where xterm.js, the terminal of VS Code and other
-/// web apps, takes keys. It can send Option with a key as Escape and the
-/// key.
-pub(crate) fn is_web_terminal(field: &AXUIElement) -> bool {
+/// Whether `field` may be where xterm.js, the terminal of VS Code and
+/// other web apps, takes keys: it is, or the app didn't say its classes.
+/// It can send Option with a key as Escape and the key.
+pub(crate) fn may_be_web_terminal(field: &AXUIElement) -> bool {
     let Some(classes) = attribute(field, "AXDOMClassList") else {
-        return false;
+        return true;
     };
     let Some(classes) = classes.downcast_ref::<CFArray>() else {
-        return false;
+        return true;
     };
     // SAFETY: `CFArray<T>` is a typed view of the same object for every `T`, and AX arrays hold CF objects.
     let classes = unsafe { &*std::ptr::from_ref(classes).cast::<CFArray<CFType>>() };
