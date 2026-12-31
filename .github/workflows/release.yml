@@ -567,7 +567,7 @@ jobs:
       cancel-in-progress: false
     timeout-minutes: 10
     steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v5.1.0  # zizmor: ignore[artipacked] this job pushes with the persisted credentials
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1  # zizmor: ignore[artipacked] this job pushes with the persisted credentials
         with:
           ref: main
           fetch-depth: 0
@@ -630,7 +630,7 @@ jobs:
     timeout-minutes: 15
     continue-on-error: true
     env:
-      MCP_PUBLISHER_VERSION: v1.8.27
+      MCP_PUBLISHER_VERSION: v1.8.41
       VERSION: ${{ needs.build.outputs.version }}
     steps:
       # Every step may fail without failing the release; the last one
