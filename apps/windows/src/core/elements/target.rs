@@ -55,13 +55,27 @@ impl Target {
         UiaError::ElementStale(self.entry.index)
     }
 
-    pub(super) fn check(&self, tables: &mut ElementTable, live: &Live) -> Result<(), UiaError> {
+    pub(super) fn check(
+        &self,
+        tables: &mut ElementTable,
+        live: &Live,
+        own_delivery: bool,
+    ) -> Result<(), UiaError> {
         let key = (self.display, self.hwnd);
         let numbers = tables.tables.get_mut(&key).ok_or_else(|| self.stale())?;
         let ids = &mut numbers.ids;
-        ids.check(self.entry.index, &live.face, live.title.as_deref())
-            .map_err(|_| self.stale())?;
-        self.stamp.check(live).map_err(|_| self.stale())
+        let table_ok = if own_delivery {
+            ids.check_delivering(self.entry.index, &live.face, live.title.as_deref())
+        } else {
+            ids.check(self.entry.index, &live.face, live.title.as_deref())
+        };
+        table_ok.map_err(|_| self.stale())?;
+        let stamp_ok = if own_delivery {
+            self.stamp.clone().delivering().check(live)
+        } else {
+            self.stamp.check(live)
+        };
+        stamp_ok.map_err(|_| self.stale())
     }
 
     /// Let input to it start with `go` if it still is what the agent saw and
@@ -77,7 +91,7 @@ impl Target {
         go: impl FnOnce(&mut ElementTable) -> Result<R, UiaError>,
     ) -> Result<R, UiaError> {
         self.admit_unless_over(takeovers, tables, |tables| {
-            self.check(tables, live)?;
+            self.check(tables, live, false)?;
             go(tables)
         })
     }

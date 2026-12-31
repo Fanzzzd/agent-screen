@@ -64,9 +64,21 @@ pub(in crate::core) struct Outgoing {
 }
 
 impl Outgoing {
+    /// Whether this holds an active display-wide navigating delivery.
+    pub(super) const fn is_navigating(&self) -> bool {
+        self._delivery.is_some()
+    }
+
     /// Nothing went out.
     pub(in crate::core) fn withdraw(mut self) {
         self.what = None;
+    }
+
+    /// End the delivery unlocked: count the input if `sent`, or withdraw it otherwise.
+    pub(in crate::core) fn finalize(self, sent: bool) {
+        if !sent {
+            self.withdraw();
+        }
     }
 }
 

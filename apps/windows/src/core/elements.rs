@@ -18,7 +18,7 @@ use agent_screen_model::{
     numbers::{Epoch, Live, Sent, Traffic},
 };
 use base64::Engine as _;
-use parking_lot::{Mutex, RwLockReadGuard};
+use parking_lot::RwLockReadGuard;
 use serde_json::{Map, Value, json};
 use std::collections::HashMap;
 use std::sync::mpsc::RecvTimeoutError;
@@ -361,6 +361,7 @@ impl WindowsCore {
                     face: face(&target.entry.role, &target.entry.name),
                     title: Some(win.title),
                 },
+                false,
             )
             .map_err(map_uia_error)?;
 
@@ -422,8 +423,6 @@ impl WindowsCore {
             let takeovers = self.takeover_displays.clone();
             let (action, began) = (action.clone(), began.clone());
             std::thread::spawn(move || {
-                // Held until the app is done, even once nobody waits for it.
-                let going = Mutex::new(None);
                 let what = match action {
                     UiaAction::Press => target.stamp.face().press(),
                     UiaAction::ScrollIntoView => Some(Sent::Scroll),
@@ -431,21 +430,19 @@ impl WindowsCore {
                 };
                 let start = |step, seen: Option<(i32, &str)>| {
                     if step == Step::LetGo {
-                        permission.grants(step);
+                        permission.grants(step, || None);
                         return Ok(());
                     }
                     // The user may take over while the window is looked up.
                     let live = target.live(backend.as_ref(), seen)?;
                     let go = |locked: &mut ElementTable| {
-                        if !permission.grants(step) {
+                        let allowed = permission.grants(step, || {
+                            what.map(|what| {
+                                locked.outgoing(&tables, target.display, what, Some(hwnd))
+                            })
+                        });
+                        if !allowed {
                             return Err(UiaError::Unresponsive);
-                        }
-                        if step != Step::Check {
-                            going.lock().get_or_insert_with(|| {
-                                what.map(|what| {
-                                    locked.outgoing(&tables, target.display, what, Some(hwnd))
-                                })
-                            });
                         }
                         Ok(())
                     };
@@ -453,7 +450,10 @@ impl WindowsCore {
                     if permission.button_went_down() {
                         target.admit_unless_over(&takeovers, &tables, go)
                     } else {
-                        target.admit(&takeovers, &tables, &live, go)
+                        target.admit_unless_over(&takeovers, &tables, |locked| {
+                            target.check(locked, &live, permission.has_navigating_delivery())?;
+                            go(locked)
+                        })
                     }
                 };
                 let done = backend.perform_uia_action(
@@ -483,12 +483,7 @@ impl WindowsCore {
                     numbers.ids.edited(&target.stamp.edited(&live));
                 }
                 // Counted before the caller hears back, unless the app got nothing.
-                if let Some(going) = going.into_inner().flatten()
-                    && !permission.changed()
-                    && !began.get()
-                {
-                    going.withdraw();
-                }
+                permission.finish();
                 // Nobody listens once the wait ended.
                 tx.send(done).ok();
             });
@@ -499,7 +494,9 @@ impl WindowsCore {
                 Err(UiaError::Platform("the element action failed".into()))
             }
             Err(RecvTimeoutError::Timeout) => {
-                permission.revoke();
+                if let Some(unposted) = permission.revoke() {
+                    unposted.withdraw();
+                }
                 // Closed even when something else changed, so no click goes out later.
                 let started = began.close() || permission.changed();
                 if started && !matches!(action, UiaAction::ReadText | UiaAction::Locate) {

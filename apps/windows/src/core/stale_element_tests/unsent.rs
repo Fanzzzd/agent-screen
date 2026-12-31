@@ -181,3 +181,36 @@ fn a_control_renamed_after_press_admission_is_not_pressed() {
     // Press never went out, so other windows keep their numbers.
     desk.type_in(BEHIND).unwrap();
 }
+
+#[test]
+fn a_classic_list_item_press_excludes_only_its_own_delivery() {
+    use agent_screen_model::numbers::Sent;
+
+    let desk = Desk::open();
+    {
+        let mut state = desk.backend.state.lock();
+        state.uia_clicks = true;
+        let item = &mut state.uia_trees.get_mut(&FRONT).unwrap().children[SUBMIT - 1];
+        item.control_type = 50007; // ListItem (not a named_control; press navigates)
+        item.name = "Row 1".into();
+        item.patterns.invoke = true;
+    }
+    desk.read(FRONT);
+    // Pre-post validation must not fail against the action's own navigating delivery.
+    desk.act(FRONT, SUBMIT, "press").unwrap();
+    assert_eq!(desk.actions(), 1);
+
+    // Another concurrent navigating delivery must still reject the list item before press.
+    desk.read(FRONT);
+    let (granted, go) = desk.hold_granted();
+    let press = desk.press_submit();
+    granted.recv_timeout(WAIT).unwrap();
+    let display = u64::try_from(desk.display).unwrap();
+    let other = desk.core.outgoing(display, Sent::Navigate, None);
+    go.send(()).unwrap();
+    let why = press.join().unwrap().unwrap_err();
+    assert_eq!(why.code, "stale_element", "{why}");
+    other.withdraw();
+    assert_eq!(desk.actions(), 1);
+    assert!(desk.backend.state.lock().holding.is_empty());
+}

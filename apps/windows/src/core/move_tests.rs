@@ -707,43 +707,88 @@ fn a_late_element_click_counts_for_the_window_its_control_moved_to() {
 fn take_back_completes_when_a_uia_provider_hangs_after_press_admission() {
     for after_post in [false, true] {
         let (backend, core, id) = given_window();
-        let hwnd = backend.state.lock().windows[0].hwnd;
+        let (hwnd, other) = {
+            let mut st = backend.state.lock();
+            let hwnd = st.windows[0].hwnd;
+            st.uia_trees.get_mut(&hwnd).unwrap().children[0].control_type = 50007;
+            let mut second = st.windows[0].clone();
+            second.hwnd = hwnd + 1;
+            let page = st.uia_trees[&hwnd].clone();
+            st.uia_trees.insert(second.hwnd, page);
+            let other = second.hwnd;
+            st.windows.push(second);
+            (hwnd, other)
+        };
         let press =
             map(json!({"displayId": id, "windowId": hwnd, "element": 1, "action": "press"}));
-        let window = map(json!({"displayId": id, "windowId": hwnd}));
-        core.dispatch(1, "windowState", &window).unwrap();
+        let other_win = map(json!({"displayId": id, "windowId": other}));
+        core.dispatch(
+            1,
+            "windowState",
+            &map(json!({"displayId": id, "windowId": hwnd})),
+        )
+        .unwrap();
+        core.dispatch(1, "windowState", &other_win).unwrap();
+        let edit_other = |value: &str| {
+            core.dispatch(
+                1,
+                "elementAction",
+                &map(json!({"displayId": id, "windowId": other, "element": 3, "action": "set_value", "value": value})),
+            )
+        };
         let (hook, entered, release) = pause_once();
         {
             let mut st = backend.state.lock();
             st.uia_clicks = true;
-            if after_post {
-                st.uia_act_hook = Some(hook);
+            *(if after_post {
+                &mut st.uia_act_hook
             } else {
-                st.uia_granted_hook = Some(hook);
-            }
+                &mut st.uia_granted_hook
+            }) = Some(hook);
         }
-        let core_for_press = Arc::clone(&core);
-        let pressing =
-            std::thread::spawn(move || core_for_press.dispatch(1, "elementAction", &press));
+        let pressing = std::thread::spawn({
+            let core = Arc::clone(&core);
+            move || core.dispatch(1, "elementAction", &press)
+        });
         entered.recv_timeout(Duration::from_secs(5)).unwrap();
+        let choice = core
+            .transfer_candidates(id, Transfer::TakeBack)
+            .unwrap()
+            .into_iter()
+            .find(|c| c.hwnd == hwnd)
+            .unwrap();
         let (done, ended) = std::sync::mpsc::channel();
         std::thread::scope(|scope| {
             scope.spawn(|| {
-                take_back(&core, id);
+                core.transfer_window(id, Transfer::TakeBack, &choice)
+                    .unwrap();
                 done.send(()).unwrap();
             });
-            let returned = ended.recv_timeout(Duration::from_secs(5));
-            release.send(()).unwrap();
-            returned.unwrap_or_else(|_| panic!("take_back hung (after_post={after_post})"));
+            if ended.recv_timeout(Duration::from_secs(5)).is_err() {
+                release.send(()).unwrap();
+                panic!("take_back hung (after_post={after_post})");
+            }
         });
+        // Check another window's delivery state while the hung worker is still blocked.
+        if after_post {
+            assert_eq!(edit_other("before").unwrap_err().code, "stale_element");
+            core.dispatch(1, "windowState", &other_win).unwrap();
+            edit_other("fresh").unwrap();
+        } else {
+            edit_other("still-valid").unwrap();
+        }
+        release.send(()).unwrap();
         if after_post {
             pressing.join().unwrap().unwrap();
             assert!(backend.state.lock().cancelled_presses.contains(&hwnd));
         } else {
             pressing.join().unwrap().unwrap_err();
-            assert!(backend.state.lock().uia_actions.is_empty());
-            assert!(backend.state.lock().holding.is_empty());
+            let st = backend.state.lock();
+            assert!(!st.uia_actions.iter().any(|(w, ..)| *w == hwnd));
+            assert!(st.holding.is_empty());
         }
+        // Waking the abandoned worker must not count its delivery a second time.
+        edit_other("after-wake").unwrap();
         assert_eq!(backend.state.lock().windows[0].bounds, HOME);
         assert!(!core.elements.lock().holds_button(backend.as_ref(), hwnd));
     }

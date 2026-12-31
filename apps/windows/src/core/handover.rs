@@ -377,15 +377,22 @@ fn wait_for_actions(backend: &dyn HostBackend, elements: &Mutex<ElementTable>, h
     while elements.lock().is_acting(backend, hwnd) && Instant::now() < deadline {
         std::thread::sleep(Duration::from_millis(10));
     }
-    elements.lock().revoke_actions(backend, hwnd);
+    let withdrawn = elements.lock().revoke_actions(backend, hwnd);
+    for out in withdrawn {
+        out.withdraw();
+    }
     // A click lets go now, within the limit the platform gives a release.
     // Bound the wait so a hung UIA provider cannot block Take Back indefinitely.
     let release_by = Instant::now() + ACTION_TIMEOUT;
     while elements.lock().holds_button(backend, hwnd) && Instant::now() < release_by {
         std::thread::sleep(Duration::from_millis(10));
     }
-    for (window, press) in elements.lock().abandon_holds(backend, hwnd) {
+    let abandoned = elements.lock().abandon_actions(backend, hwnd);
+    for (window, press) in abandoned.holds {
         backend.cancel_press(window, press);
+    }
+    for (out, sent) in abandoned.deliveries {
+        out.finalize(sent);
     }
 }
 
