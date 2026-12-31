@@ -258,7 +258,6 @@ impl Act<'_> {
         }
         if let Some(c) = self.center {
             show_pointer(self.core, self.id, c, true, cx);
-            self.forwarder.take_hover_to(c).await;
         }
         let gate = self.gate.clone();
         let pid = self.window.pid;
@@ -278,6 +277,10 @@ impl Act<'_> {
         })
         .await;
         let done = counted(answer, || self.sent(cx));
+        // Only now: what shows under the pointer alone hides once it leaves.
+        if done && let Some(c) = self.center {
+            self.forwarder.take_hover_to(c, self.window).await;
+        }
         self.gate.check()?;
         if self.gate.taken() {
             return Err(if done {

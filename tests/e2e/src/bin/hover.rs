@@ -16,7 +16,7 @@ use agent_screen_tests::{
     json, kill_ours, normal_windows, our_binary, pid_of, probe, run_e2e, sh, sleep_ms,
     start_test_app, stop_test_app,
 };
-use anyhow::{Context, Result};
+use anyhow::{Context, Result, ensure};
 use serde_json::Value;
 
 const KEY: &str = "hover";
@@ -106,7 +106,10 @@ fn test(app: &str) -> Result<()> {
 
     // As operate and act_on_element press it, without a click.
     control.call("move", at(80.0, 140.0))?;
-    title_with(&control, id, "shown=1", 1000)?;
+    ensure!(
+        title_with(&control, id, "shown=1", 1000)?.0,
+        "setup: no hover"
+    );
     let on = |more: Value| {
         let mut asked =
             json!({ "sessionKey": KEY, "displayId": id, "windowId": shown["windowId"] });
@@ -138,7 +141,10 @@ fn test(app: &str) -> Result<()> {
     );
 
     control.call("move", at(80.0, 140.0))?;
-    title_with(&control, id, "shown=1", 1000)?;
+    ensure!(
+        title_with(&control, id, "shown=1", 1000)?.0,
+        "setup: no hover"
+    );
     control.call("move", at(240.0, 140.0))?;
     let (ok, title) = title_with(&control, id, "shown=0", 1000)?;
     check("moving away hides the button", ok, title);

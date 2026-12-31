@@ -193,10 +193,15 @@ impl Worker {
         self.hover = Some(hover);
     }
 
-    /// Take a resting pointer along to `to`, where the agent acts next
-    /// without a click: a real pointer is on what it presses, not on what it
-    /// left.
-    pub(super) fn take_rest_to(&mut self, to: (f64, f64), source: PointerSource<'_>) {
+    /// Take a resting pointer along to `to` in `window`, where the agent acted
+    /// without a click: a real pointer is on what it pressed, not on what it
+    /// left. The rest ends when that is another window, or one covers it.
+    pub(super) fn take_rest_to(
+        &mut self,
+        to: (f64, f64),
+        window: WindowTarget,
+        source: PointerSource<'_>,
+    ) {
         if self.posted.is_some() {
             return;
         }
@@ -204,7 +209,10 @@ impl Worker {
             return;
         };
         let over = self.hit(to, false).map(|h| h.target);
-        if over != Some(hover.window) || !self.post_move(&hover, to, || source.allowed()) {
+        if hover.window != window
+            || over != Some(window)
+            || !self.post_move(&hover, to, || source.allowed())
+        {
             self.leave(&hover);
             return;
         }
