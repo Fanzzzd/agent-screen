@@ -279,7 +279,10 @@ impl Act<'_> {
         let done = counted(answer, || self.sent(cx));
         // Only now: what shows under the pointer alone hides once it leaves.
         if done && let Some(c) = self.center {
-            self.forwarder.take_hover_to(c, self.window).await;
+            let gate = self.gate.clone();
+            self.forwarder
+                .take_hover_to(c, self.window, move || !gate.taken())
+                .await;
         }
         self.gate.check()?;
         if self.gate.taken() {

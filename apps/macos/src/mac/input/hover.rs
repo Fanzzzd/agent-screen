@@ -200,7 +200,7 @@ impl Worker {
         &mut self,
         to: (f64, f64),
         window: WindowTarget,
-        source: PointerSource<'_>,
+        allowed: impl Fn() -> bool,
     ) {
         if self.posted.is_some() {
             return;
@@ -208,15 +208,13 @@ impl Worker {
         let Some(mut hover) = self.hover.take() else {
             return;
         };
-        let over = self.hit(to, false).map(|h| h.target);
-        if hover.window != window
-            || over != Some(window)
-            || !self.post_move(&hover, to, || source.allowed())
-        {
+        // The press may just have opened a sheet or menu over it.
+        let over = self.hit(to, true).map(|h| h.target);
+        if hover.window != window || over != Some(window) || !self.post_move(&hover, to, &allowed) {
             self.leave(&hover);
             return;
         }
-        self.no_tooltip(hover.window, || source.allowed());
+        self.no_tooltip(hover.window, &allowed);
         let now = Instant::now();
         hover.at = to;
         hover.next = now + SETTLED;

@@ -359,11 +359,14 @@ impl Forwarder {
     }
 
     /// The agent acted on the element at `to` in `window` through
-    /// accessibility.
-    pub(crate) async fn take_hover_to(&self, to: (f64, f64), window: WindowTarget) {
-        let stopped = self.stopped.clone();
-        self.run(move |w| w.take_rest_to(to, window, PointerSource(&stopped)))
-            .await;
+    /// accessibility. `allowed` is asked as the pointer's move goes out.
+    pub(crate) async fn take_hover_to(
+        &self,
+        to: (f64, f64),
+        window: WindowTarget,
+        allowed: impl Fn() -> bool + Send + 'static,
+    ) {
+        self.run(move |w| w.take_rest_to(to, window, allowed)).await;
     }
 
     /// The agent's pointer went to a page that takes it another way.
