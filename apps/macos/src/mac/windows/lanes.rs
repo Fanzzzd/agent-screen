@@ -576,7 +576,8 @@ pub(crate) fn raise_on_display_if(
 
 /// Raise `target` above the other apps' windows that cover it on Agent
 /// Display `display`, with `AXRaise`, which puts a background app's window
-/// right below those of the user's front app and activates nothing. A page
+/// right below those of the user's front app and activates nothing, and with
+/// a click outside the window where that is dropped (`order_click`). A page
 /// of Chromium's that another window covers stops drawing and refuses focus
 /// and keys, and a click at its place goes to what covers it. Its app's own
 /// windows stay above it (`placement::bring_forward`); when one of those is
@@ -597,7 +598,11 @@ pub(crate) fn bring_forward_if(
         bring_forward(&order(), target.window_id, target.pid, front)
     };
     let raises = match plan() {
-        Forward::Clear | Forward::Stuck => return true,
+        Forward::Clear => return true,
+        Forward::Stuck => {
+            tracing::info!(window = target.window_id, order = ?order(), front = ?crate::mac::app::frontmost_pid(), "stays covered");
+            return true;
+        }
         Forward::Raise(windows) => windows,
     };
     let found: Option<Vec<_>> = raises
@@ -609,46 +614,75 @@ pub(crate) fn bring_forward_if(
         })
         .collect();
     let Some(found) = found else {
+        tracing::info!(
+            window = target.window_id,
+            ?raises,
+            "has no element to raise"
+        );
         return true;
     };
     let planned = Forward::Raise(raises.clone());
-    for (window_id, seen, element) in &found {
-        // Once the window is up, its app's others follow even if the user
-        // takes over: stopping between them leaves a dialog behind it.
-        let begun = *window_id != target.window_id;
-        // The lookups, the lane and the App Turn may all have waited, and the
-        // app may have opened a dialog meanwhile.
-        let here = || {
-            (begun || (still_valid() && plan() == planned))
-                && !is_users(*window_id)
-                && crate::mac::app::frontmost_pid().is_some_and(|front| front != target.pid)
-                && order().iter().any(|w| w.window == *window_id)
-        };
-        let raised = LANES.unless_returned_since(*window_id, *seen, false, || {
-            // An app may raise it and answer that it can't, as Calculator
-            // does: the order below tells.
-            Ok(ax::perform_if(element, "AXRaise", here).is_some())
-        });
-        if raised != Ok(true) {
-            return false;
-        }
-    }
+    // The lookups, the lane and the App Turn may all have waited, and the app
+    // may have opened a dialog meanwhile. Once the window is up, its app's
+    // others follow even if the user takes over: stopping between them leaves
+    // a dialog behind it.
+    let may = |window_id: u32, begun: bool| {
+        (begun || (still_valid() && plan() == planned))
+            && !is_users(window_id)
+            && crate::mac::app::frontmost_pid().is_some_and(|front| front != target.pid)
+            && order().iter().any(|w| w.window == window_id)
+    };
+    let raise_all = |clicked: bool| {
+        found.iter().all(|(window_id, seen, element)| {
+            let here = || may(*window_id, clicked || *window_id != target.window_id);
+            let raised = LANES.unless_returned_since(*window_id, *seen, false, || {
+                // An app may raise it and answer that it can't, as Calculator
+                // does: the order below tells.
+                Ok(ax::perform_if(element, "AXRaise", here).is_some())
+            });
+            if raised != Ok(true) {
+                tracing::info!(window = window_id, ?raised, ?planned, now = ?plan(), "was not raised");
+            }
+            raised == Ok(true)
+        })
+    };
     // The raise is done before WindowServer shows the new order: input sent
     // right away still goes to the window that covered this one.
-    for _ in 0..40 {
-        let shown = order();
-        let own = shown.iter().rev().map(|w| &w.window);
-        let kept = own.filter(|w| raises.contains(w)).eq(&raises);
-        if kept && plan() == Forward::Clear {
-            crate::mac::input::note_reordered();
-            let id = target.window_id;
-            tracing::info!(window = id, "uncovered on its Agent Display");
-            return true;
-        }
-        std::thread::sleep(std::time::Duration::from_millis(5));
+    let shows_within = |tries: u32| {
+        (0..tries).any(|_| {
+            let shown = order();
+            let own = shown.iter().rev().map(|w| &w.window);
+            let kept = own.filter(|w| raises.contains(w)).eq(&raises);
+            let up = kept && plan() == Forward::Clear;
+            if !up {
+                std::thread::sleep(std::time::Duration::from_millis(5));
+            }
+            up
+        })
+    };
+    let click = || {
+        let id = target.window_id;
+        LANES.unless_returned_since(id, found[0].1, false, || {
+            let here = || may(id, false);
+            Ok(crate::mac::input::click_outside(target, &still_valid, here))
+        }) == Ok(true)
+    };
+    if !raise_all(false) {
+        return false;
     }
+    let plain = shows_within(8);
+    let up = plain || (click() && raise_all(true) && shows_within(40));
     crate::mac::input::note_reordered();
-    false
+    if up {
+        tracing::info!(
+            window = target.window_id,
+            clicked = !plain,
+            "uncovered on its Agent Display"
+        );
+    } else {
+        tracing::info!(window = target.window_id, ?planned, order = ?order(), "raised, yet still covered");
+    }
+    up
 }
 
 /// Put the user's focused window back above `target` before the agent's

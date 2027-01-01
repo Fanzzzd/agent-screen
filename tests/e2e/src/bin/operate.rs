@@ -2,7 +2,8 @@
 //! one call and shows what they led to. A step that fails stops the rest and
 //! the reply says which ran. Steps in an earlier window that another app's
 //! window covers all run, as that window comes to the front of the display; a
-//! click is refused while it can't. An app this Mac doesn't have gets the
+//! click is refused while it can't. Each of two windows that cover each other
+//! comes forward right after a click in the other. An app this Mac doesn't have gets the
 //! names of those that run. It goes on in a window another tool moved to
 //! another display of the session, by app and by number. The user's pointer
 //! and front app stay as they are.
@@ -182,7 +183,9 @@ fn test(other: &str) -> Result<()> {
         back.first_text(),
     );
 
-    on_any_display(&client, calculator, other, window(&second_view)?)?;
+    let hover = window(&second_view)?;
+    takes_turns_in_front(&client, calculator, hover, four)?;
+    on_any_display(&client, calculator, other, hover)?;
 
     let now = cursor();
     check(
@@ -195,6 +198,34 @@ fn test(other: &str) -> Result<()> {
         front_pid() == front,
         format!("{front:?} -> {:?}", front_pid()),
     );
+    Ok(())
+}
+
+/// Both windows hold `at`, and the one clicked last covers the other there:
+/// macOS drops a plain raise of the other, as its app was clicked earlier.
+fn takes_turns_in_front(
+    client: &McpClient,
+    calculator: u64,
+    hover: u64,
+    at: [f64; 2],
+) -> Result<()> {
+    for (named, id) in [
+        ("the second app's", hover),
+        ("the first app's", calculator),
+        ("the second app's, again,", hover),
+    ] {
+        let clicked = client.tool(
+            "operate",
+            json!({ "window": id, "steps": [{ "do": "click", "at": at }] }),
+        )?;
+        check(
+            &format!("{named} window comes forward after a click in the other"),
+            !clicked.is_error
+                && window(&clicked).is_ok_and(|shown| shown == id)
+                && !clicked.first_text().contains("failed"),
+            clicked.first_text(),
+        );
+    }
     Ok(())
 }
 
