@@ -57,8 +57,9 @@ pub fn find(entries: &[Entry<'_>], name: &str) -> Result<usize, Miss> {
 }
 
 /// The place of the one row that is named `name` or holds something that is,
-/// whatever its role: no role tells one row from another. Outside rows only a
-/// control competes with a row, and with no such row it is as in [`find`].
+/// whatever its role: no role tells one row from another. Outside rows
+/// anything but text competes with a row, and with no such row it is as in
+/// [`find`].
 pub fn find_row(entries: &[Entry<'_>], name: &str) -> Result<usize, Miss> {
     let places = named(entries, name);
     let mut rows: Vec<usize> = places
@@ -69,8 +70,9 @@ pub fn find_row(entries: &[Entry<'_>], name: &str) -> Result<usize, Miss> {
     if rows.is_empty() {
         return find(entries, name);
     }
-    let [controls, ..] = &places;
-    rows.extend(controls.iter().filter(|&&i| row_of(entries, i).is_none()));
+    let [controls, captions, _] = &places;
+    let others = controls.iter().chain(captions);
+    rows.extend(others.filter(|&&i| row_of(entries, i).is_none()));
     rows.sort_unstable();
     rows.dedup();
     only(&rows)
@@ -208,7 +210,8 @@ mod tests {
             (&[row, group, row, button][..], Err(Miss::Several(2))),
             (&[row, text, row, button], Err(Miss::Several(2))),
             (&[row, group, text, button], Ok(0)),
-            (&[heading, row, text], Ok(1)),
+            (&[heading, row, text], Err(Miss::Several(2))),
+            (&[text, row, text], Ok(1)),
             (&[tab, row, text], Err(Miss::Several(2))),
             (&[heading, tab], Ok(1)),
             (&[row, entry("AXButton", "Done", 2)], Err(Miss::Nothing)),
