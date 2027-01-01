@@ -611,16 +611,15 @@ pub(crate) fn bring_forward_if(
     let Some(found) = found else {
         return true;
     };
-    // The lookups may have waited on the app.
-    if plan() != Forward::Raise(raises.clone()) {
-        return true;
-    }
+    let planned = Forward::Raise(raises.clone());
     for (window_id, seen, element) in &found {
         // Once the window is up, its app's others follow even if the user
         // takes over: stopping between them leaves a dialog behind it.
         let begun = *window_id != target.window_id;
+        // The lookups, the lane and the App Turn may all have waited, and the
+        // app may have opened a dialog meanwhile.
         let here = || {
-            (begun || still_valid())
+            (begun || (still_valid() && plan() == planned))
                 && !is_users(*window_id)
                 && crate::mac::app::frontmost_pid().is_some_and(|front| front != target.pid)
                 && order().iter().any(|w| w.window == *window_id)
