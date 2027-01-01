@@ -1,7 +1,8 @@
 // A table whose rows can be reordered, and a second window of the same app
 // that takes a dropped row, for listdrag. The table window's title says the
 // rows from top to bottom (order), the selected one (sel), how many times
-// Undo ran (undo) and what the second window got (box). NOTELIST_DISPLAY
+// Undo ran (undo) and what the second window got (box). SIGUSR1 reverses
+// the rows and leaves the title as it was. NOTELIST_DISPLAY
 // names the Agent Display to open on. Agent Screen centers a new window, so
 // both windows take their places again 1 and 2 s after they show.
 import AppKit
@@ -30,6 +31,7 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
   var rows = ["A", "B", "C", "D"], before: [String]?, undone = 0, box = "-"
   var window: NSWindow!, second: NSWindow!
   let table = NSTableView()
+  let reversed = DispatchSource.makeSignalSource(signal: SIGUSR1, queue: .main)
   // App Nap would delay the timers of an app in the back.
   let awake = ProcessInfo.processInfo.beginActivity(
     options: [.userInitiated, .latencyCritical], reason: "listdrag fixture")
@@ -69,6 +71,12 @@ final class Delegate: NSObject, NSApplicationDelegate, NSTableViewDataSource, NS
     view.got = { [self] in box = $0; show() }
     second.contentView = view
     show()
+    signal(SIGUSR1, SIG_IGN)
+    reversed.setEventHandler { [self] in
+      rows.reverse()
+      table.reloadData()
+    }
+    reversed.resume()
     let place = { [self] in
       let y = screen.frame.maxY - 420
       window.setFrameOrigin(NSPoint(x: screen.frame.minX + 100, y: y))

@@ -2,13 +2,14 @@ use super::actions::{actions, element_at};
 use super::ffi::{
     FACE_NAMES, FACE_NAMES_ARRAY, application, ask_for_web_tree, attribute, children_from_slot,
     element_attribute, elements, elements_attribute, face_from, multiple_values,
-    multiple_values_checked, multiple_values_result, string_attribute, string_from_slot,
+    multiple_values_checked, multiple_values_result, string_attribute, string_from_slot, text_from,
     try_element_attribute, try_elements_attribute,
 };
 use super::window::{frame, frame_from, window_element};
 use super::{Element, belongs, window_or_sheet};
 use crate::model::{Rect, WindowTarget};
 use crate::numbers::Face;
+use agent_screen_model::tree::name::Entry;
 use agent_screen_model::tree::{Completeness, TruncationReasons};
 use objc2_application_services::{AXError, AXUIElement};
 use objc2_core_foundation::{CFBoolean, CFNumber, CFRetained, CFString, CFType};
@@ -149,6 +150,9 @@ pub(crate) struct Snapshot {
     pub elements: Vec<Element>,
     /// Each element's face and global frame.
     pub faces: Vec<(Face, Option<Rect>)>,
+    /// Each element's depth in the tree, and its text where it has no label:
+    /// an error where the app didn't answer for it.
+    pub texts: Vec<(usize, Result<Option<String>, AXError>)>,
     /// The window's title as the walk began.
     pub title: Option<String>,
     pub completeness: Completeness,
@@ -166,6 +170,23 @@ impl Snapshot {
             .iter()
             .zip(&self.faces)
             .map(|(n, (face, frame))| (*n, face.clone(), *frame))
+            .collect()
+    }
+
+    /// The elements as a name is looked up among them. None when the app
+    /// didn't answer for one of their names, which could be the same one.
+    pub(crate) fn entries(&self) -> Option<Vec<Entry<'_>>> {
+        self.faces
+            .iter()
+            .zip(&self.texts)
+            .map(|((face, _), (depth, text))| {
+                let text = text.as_ref().ok()?;
+                Some(Entry {
+                    role: &face.role,
+                    words: face.label.as_deref().or(text.as_deref()),
+                    depth: *depth,
+                })
+            })
             .collect()
     }
 }
@@ -194,6 +215,19 @@ pub(crate) fn snapshot(
     if let Some(root) = &root {
         belongs(root, target, false).as_root()?;
     }
+    Ok(walked(target, window, origin, scale, root, max_depth))
+}
+
+/// As [`snapshot`], in the target's `window`, but takes any `root`: also one
+/// in a menu, which has no window.
+fn walked(
+    target: WindowTarget,
+    window: Element,
+    origin: (f64, f64),
+    scale: f64,
+    root: Option<Element>,
+    max_depth: Option<usize>,
+) -> Snapshot {
     ask_for_web_tree(target.pid, &window);
     let title = string_attribute(&window, "AXTitle");
     let mut walker = TreeWalker {
@@ -202,6 +236,7 @@ pub(crate) fn snapshot(
         lines: Vec::new(),
         elements: Vec::new(),
         faces: Vec::new(),
+        texts: Vec::new(),
         partial_read: false,
     };
     let scoped = root.is_some();
@@ -271,19 +306,21 @@ pub(crate) fn snapshot(
         ));
         walker.elements.push(item);
         walker.faces.push((face, None));
+        walker.texts.push((0, Ok(None)));
     }
     let mut truncation = read.truncation;
     if walker.partial_read {
         truncation |= TruncationReasons::PARTIAL_READ;
     }
-    Ok(Snapshot {
+    Snapshot {
         tree: walker.lines.join("\n"),
         elements: walker.elements,
         faces: walker.faces,
+        texts: walker.texts,
         title,
         completeness: Completeness::from_reasons(truncation),
         depth_limited: read.depth_limited,
-    })
+    }
 }
 
 /// Whether a page no longer shows an element its app still answers for.
@@ -303,6 +340,28 @@ pub(crate) fn left_page(element: &AXUIElement, target: WindowTarget) -> bool {
     }
     snapshot(target, (0.0, 0.0), 1.0, None, None)
         .is_ok_and(|now| now.completeness.is_complete() && !listed(&now.elements))
+}
+
+/// Whether the element, or for a row something it holds, has the whole name
+/// `name` now. Says nothing of where it is, which [`belongs`] tells.
+pub(crate) fn says(element: &Element, target: WindowTarget, name: &str) -> bool {
+    let row = string_attribute(element, "AXRole").as_deref() == Some("AXRow");
+    let depth = (!row).then_some(0);
+    let Some(window) = window_or_sheet(target) else {
+        return false;
+    };
+    let now = walked(
+        target,
+        window,
+        (0.0, 0.0),
+        1.0,
+        Some(element.clone()),
+        depth,
+    );
+    now.completeness.is_complete()
+        && now
+            .entries()
+            .is_some_and(|entries| agent_screen_model::tree::name::says(&entries, name))
 }
 
 /// Whether an element is in a web page: it has an `AXWebArea` above it,
@@ -331,6 +390,7 @@ struct TreeWalker {
     lines: Vec<String>,
     elements: Vec<Element>,
     faces: Vec<(Face, Option<Rect>)>,
+    texts: Vec<(usize, Result<Option<String>, AXError>)>,
     partial_read: bool,
 }
 
@@ -440,6 +500,12 @@ impl TreeWalker {
             self.elements
                 // SAFETY: `element` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
                 .push(unsafe { CFRetained::retain(NonNull::from(element)) });
+            let text = if face.label.is_none() {
+                text_from(&values[4])
+            } else {
+                Ok(None)
+            };
+            self.texts.push((depth, text));
             self.faces.push((face, frame));
         }
         Some(agent_screen_model::tree::Branch { named, children })
@@ -503,22 +569,28 @@ mod tests {
     /// What one read gives of an element with these role, subrole, title and
     /// description.
     fn read(face: [&CFRetained<CFType>; 4]) -> Snapshot {
+        let mut values: Vec<_> = face.into_iter().cloned().collect();
+        values.resize_with(10, || error_slot(AXError::NoValue));
+        read_all(&values)
+    }
+
+    fn read_all(values: &[CFRetained<CFType>]) -> Snapshot {
         let mut walker = TreeWalker {
             origin: (0.0, 0.0),
             scale: 1.0,
             lines: Vec::new(),
             elements: Vec::new(),
             faces: Vec::new(),
+            texts: Vec::new(),
             partial_read: false,
         };
-        let mut values: Vec<_> = face.into_iter().cloned().collect();
-        values.resize_with(10, || error_slot(AXError::NoValue));
         let element = application(std::process::id().cast_signed());
-        walker.number(&element, 0, &values);
+        walker.number(&element, 0, values);
         Snapshot {
             tree: walker.lines.join("\n"),
             elements: walker.elements,
             faces: walker.faces,
+            texts: walker.texts,
             title: Some("Untitled".into()),
             completeness: Completeness::from_reasons(if walker.partial_read {
                 TruncationReasons::PARTIAL_READ
@@ -583,6 +655,32 @@ mod tests {
         assert_eq!(listed, 1);
         let stamp = numbers.stamp(0).expect("a listed number has a stamp");
         assert_eq!(stamp.face().role, "AXUnknown");
+    }
+
+    #[test]
+    fn an_unlabelled_text_the_app_did_not_answer_for_leaves_names_unknown() {
+        let absent = error_slot(AXError::NoValue);
+        let text = |value: CFRetained<CFType>| {
+            let mut values = vec![text_slot("AXStaticText")];
+            values.resize_with(10, || absent.clone());
+            values[4] = value;
+            read_all(&values)
+        };
+        let lunch = text(text_slot("Lunch"));
+        assert_eq!(lunch.entries().expect("read")[0].words, Some("Lunch"));
+        for why in [AXError::NoValue, AXError::Failure] {
+            let none = text(error_slot(why));
+            assert_eq!(none.entries().expect("read")[0].words, None);
+        }
+        for why in [AXError::CannotComplete, AXError::InvalidUIElement] {
+            assert!(text(error_slot(why)).entries().is_none());
+        }
+        let mut values = vec![text_slot("AXStaticText")];
+        values.resize_with(10, || absent.clone());
+        values[2] = text_slot("\u{200B}");
+        values[4] = text_slot("Lunch");
+        let invisible = read_all(&values);
+        assert_eq!(invisible.entries().expect("read")[0].words, Some("Lunch"));
     }
 
     #[test]

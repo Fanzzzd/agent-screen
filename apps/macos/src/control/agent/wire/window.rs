@@ -244,10 +244,19 @@ pub(in crate::control) fn read_scope(p: &Args<'_>) -> Result<Scope, ControlError
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The one element to number instead of the whole tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::control) struct FindParams {
+    pub(in crate::control) name: String,
+    /// The row the element is in, where it is in one.
+    pub(in crate::control) row: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::control) struct WindowStateParams {
     pub(in crate::control) scope: Scope,
     pub(in crate::control) want_image: bool,
+    pub(in crate::control) find: Option<FindParams>,
     pub(in crate::control) window_id: Option<i64>,
 }
 
@@ -257,6 +266,10 @@ pub(in crate::control) fn window_state_params(
     Ok(WindowStateParams {
         scope: read_scope(p)?,
         want_image: p.raw().get("image") != Some(&Value::Bool(false)),
+        find: p.string("find").map(|name| FindParams {
+            name,
+            row: p.raw().get("row") == Some(&Value::Bool(true)),
+        }),
         window_id: p.int("windowId"),
     })
 }

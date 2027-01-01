@@ -199,6 +199,18 @@ pub(super) fn face_from(values: [&CFType; 4]) -> Result<Face, AXError> {
     ))
 }
 
+/// The text in an `AXValue` slot. Another type, or a `Failure`, which
+/// `AppKit` answers on every read of some attributes, is no text. Any other
+/// error is returned, as in [`face_from`].
+pub(super) fn text_from(value: &CFType) -> Result<Option<String>, AXError> {
+    match ax_value_error(value) {
+        None | Some(AXError::AttributeUnsupported | AXError::NoValue | AXError::Failure) => {
+            Ok(value.downcast_ref::<CFString>().map(ToString::to_string))
+        }
+        Some(why) => Err(why),
+    }
+}
+
 /// A slot of `copy_multiple_attribute_values` that holds an error.
 #[cfg(test)]
 pub(super) fn error_slot(mut why: AXError) -> CFRetained<CFType> {

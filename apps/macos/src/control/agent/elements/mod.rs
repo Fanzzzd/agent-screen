@@ -3,6 +3,7 @@
 pub(super) mod act;
 mod insert_text;
 mod join;
+mod name;
 mod place;
 pub(super) mod stale;
 mod values_adapter;
@@ -41,7 +42,10 @@ pub(super) async fn window_state_action(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let super::wire::WindowStateParams {
-        scope, want_image, ..
+        scope,
+        want_image,
+        find,
+        ..
     } = super::wire::window_state_params(p)?;
     let id = display(core, p, false, cx)?;
     let binding = display_binding(core, id, cx);
@@ -53,6 +57,13 @@ pub(super) async fn window_state_action(
     let root = read_root(core, id, target, scope.root, cx).await;
     if binding.kind == crate::model::DisplayKind::User {
         verify_user_display_window_read(core, &binding, target, cx).await?;
+    }
+    if let Some(find) = find {
+        let number = name::number(core, &binding, target, find, cx).await;
+        if binding.kind == crate::model::DisplayKind::User {
+            verify_user_display_window_read(core, &binding, target, cx).await?;
+        }
+        return Ok(json!({ "element": number? }));
     }
     let area = cg::display_bounds(id);
     let origin = (area.x, area.y);

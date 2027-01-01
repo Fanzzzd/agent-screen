@@ -389,3 +389,108 @@ async fn a_last_look_that_fails_still_says_which_steps_ran() {
         error.message
     );
 }
+
+fn operated(steps: Vec<super::ScriptStep>) -> Vec<super::ScriptStep> {
+    let mut script = opening();
+    script.extend(steps);
+    script.extend([
+        ("listWindows", Ok(windows(&[5]))),
+        ("windowState", Ok(state(5, FORM))),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    script
+}
+
+#[tokio::test]
+async fn a_name_reaches_what_a_step_before_brought_up() {
+    let (control, calls) = scripted(operated(vec![
+        ("elementAction", Ok(json!({ "at": [300, 400, 100, 40] }))),
+        ("move", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        ("listWindows", Ok(windows(&[5]))),
+        ("windowState", Ok(json!({ "element": 7 }))),
+        ("elementAction", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+    ]));
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let steps = args(json!({ "steps": [
+        { "do": "hover", "element": 3 },
+        { "do": "click", "name": "Export" },
+    ] }));
+    call("operate", &steps, &control).await.unwrap();
+    let pressed = calls.lock().iter().any(|(method, p)| {
+        method == "elementAction" && p["element"] == 7 && p["action"] == "press"
+    });
+    assert!(pressed);
+}
+
+#[tokio::test]
+async fn a_drag_by_name_asks_for_rows() {
+    let at = |y: i64| Ok(json!({ "at": [300, y, 100, 40] }));
+    let (control, calls) = scripted(operated(vec![
+        ("windowState", Ok(json!({ "element": 7 }))),
+        ("windowState", Ok(json!({ "element": 8 }))),
+        ("elementAction", at(400)),
+        ("elementAction", at(500)),
+        ("drag", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+    ]));
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let steps = args(json!({ "steps": [{ "do": "drag", "name": "Lunch", "to_name": "Dinner" }] }));
+    call("operate", &steps, &control).await.unwrap();
+    let calls = calls.lock();
+    let asked: Vec<_> = calls
+        .iter()
+        .filter(|(method, p)| method == "windowState" && !p["find"].is_null())
+        .map(|(_, p)| (p["find"].clone(), p["row"].clone()))
+        .collect();
+    assert_eq!(
+        asked,
+        [
+            (json!("Lunch"), json!(true)),
+            (json!("Dinner"), json!(true))
+        ]
+    );
+}
+
+#[tokio::test]
+async fn a_name_the_host_does_not_find_stops_before_the_step() {
+    let whole_tree = Ok(state(5, FORM));
+    for (reply, why) in [
+        (Err("2 elements are named \"Save\""), "2 elements are named"),
+        (whole_tree, "names don't work on this display"),
+    ] {
+        let (control, calls) = scripted(operated(vec![("windowState", reply)]));
+        let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+        call("operate", &open, &control).await.unwrap();
+        let steps = args(json!({ "steps": [{ "do": "click", "name": "Save" }] }));
+        let said = said(&call("operate", &steps, &control).await.unwrap());
+        assert!(said.contains(why), "{said}");
+        assert!(!methods(&calls).contains(&"elementAction".to_string()));
+    }
+}
+
+#[tokio::test]
+async fn a_name_a_step_has_no_use_for_stops_before_it() {
+    for (step, why) in [
+        (
+            json!({ "do": "key", "name": "Search", "text": "Return" }),
+            "takes no name",
+        ),
+        (
+            json!({ "do": "key", "to_name": "Search", "text": "Return" }),
+            "only drag takes to_name",
+        ),
+        (json!({ "do": "wait", "name": "Search" }), "takes no name"),
+    ] {
+        let (control, calls) = scripted(operated(vec![]));
+        let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+        call("operate", &open, &control).await.unwrap();
+        let steps = args(json!({ "steps": [step] }));
+        let said = said(&call("operate", &steps, &control).await.unwrap());
+        assert!(said.contains(why), "{said}");
+        assert!(!methods(&calls).contains(&"key".to_string()));
+    }
+}

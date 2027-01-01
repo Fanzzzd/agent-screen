@@ -14,9 +14,9 @@ use agent_screen_mcp::ledger::SavedTurn;
 use agent_screen_mcp::protocol::{
     AdoptGroup, AgentReadyRequest, AnswerHelpRequest, CancelWaitForChangeRequest,
     CancelWaitForControlRequest, ClickRequest, ControlMethod, CreateDisplayRequest,
-    DisplayOnlyRequest, DragRequest, ElementActionRequest, FileReportRequest, FollowUpRequest,
-    HoldKeyRequest, InputQueueRequest, KeyRequest, LaunchAppRequest, ListWindowsRequest,
-    MouseButtonRequest, MoveRequest, PlaceWindowRequest, ReportContextRequest,
+    DisplayOnlyRequest, DragRequest, ElementActionRequest, FileReportRequest, FindElementRequest,
+    FollowUpRequest, HoldKeyRequest, InputQueueRequest, KeyRequest, LaunchAppRequest,
+    ListWindowsRequest, MouseButtonRequest, MoveRequest, PlaceWindowRequest, ReportContextRequest,
     RequestControlRequest, RequestHelpRequest, ScrollRequest, SetDispositionRequest, TypeRequest,
     UsePhoneDisplayRequest, UseScreenDisplayRequest, WaitConditionsRequest,
     WaitElementMatchRequest, WaitForChangeRequest, WaitForControlRequest, WindowAccessRequest,
@@ -451,6 +451,21 @@ fn element_requests_decode_through_production_parsers() {
     assert_eq!(parsed_state.scope.root, Some(3));
     assert_eq!(parsed_state.scope.max_depth, Some(4));
     assert!(!parsed_state.want_image);
+    assert_eq!(parsed_state.find, None);
+
+    let find = wire(&FindElementRequest {
+        display_id: 7,
+        window_id: 42,
+        find: "Export".into(),
+        row: true,
+    });
+    let parsed_find = window_state_params(&Args(&find)).unwrap();
+    assert_eq!(parsed_find.window_id, Some(42));
+    let expected = FindParams {
+        name: "Export".into(),
+        row: true,
+    };
+    assert_eq!(parsed_find.find, Some(expected));
 
     let elem = wire(&ElementActionRequest {
         display_id: 7,

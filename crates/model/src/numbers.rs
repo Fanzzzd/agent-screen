@@ -10,7 +10,7 @@
 //! agent saw there ([`Numbers::saw`]), and [`Numbers::check`] refuses it
 //! once the element, its window or the input since says the view may differ.
 
-mod title;
+pub(crate) mod title;
 
 use crate::model::Rect;
 #[cfg(not(test))]
@@ -267,6 +267,8 @@ pub struct Stamp {
     view: u64,
     at: u64,
     kept: Option<Kept>,
+    /// The name the agent asked for it by.
+    said: Option<String>,
     /// Deliveries that are the action's own.
     own: u64,
     clock: Arc<Clock>,
@@ -285,6 +287,12 @@ impl Stamp {
         &self.face
     }
 
+    /// The name the element or, for a row, something in it must still have.
+    /// The face leaves out a text's words and what a row holds.
+    pub fn said(&self) -> Option<&str> {
+        self.said.as_deref()
+    }
+
     /// For an action that runs within a [`Delivery`] of its own.
     #[must_use]
     pub fn delivering(self) -> Self {
@@ -301,6 +309,8 @@ impl Stamp {
             .filter(|now_titled| self.face.matches(&now.face) && !self.title.names(now_titled));
         Self {
             title: own.map_or(self.title, Title::of),
+            // The edit may have been of the very text that named it.
+            said: None,
             ..self
         }
     }
@@ -457,11 +467,34 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
                     view,
                     at: kept.map_or(at, |kept| kept.at),
                     kept,
+                    said: None,
                     own: 0,
                     clock: self.clock.clone(),
                 },
             );
         }
+    }
+
+    /// A number of its own for an element the agent asked for by its name,
+    /// `said`, from a walk as in [`Self::saw`]. The agent saw nothing else of
+    /// that walk, so every other number keeps naming what it did, also the
+    /// element's own. No read of the window hands this one out or renews what
+    /// it stands for, and a whole one ends it.
+    pub fn found(
+        &mut self,
+        element: E,
+        (face, frame): (Face, Option<Rect>),
+        said: String,
+        title: Option<&str>,
+        at: Epoch,
+    ) -> usize {
+        let n = self.fresh();
+        self.elements.insert(n, element);
+        self.saw(&[(n, face, frame)], title, at);
+        if let Some(seen) = self.seen.get_mut(&n) {
+            seen.said = Some(said);
+        }
+        n
     }
 
     /// What the agent saw under number `n`, for an action to keep.
@@ -537,8 +570,9 @@ impl<E: Hash + Eq + Clone> Numbers<E> {
         }
     }
 
-    /// A title that changes back still showed another view in between.
-    fn retitle(&mut self, title: Option<&str>) {
+    /// The window has this title now. One that changes back still showed
+    /// another view in between.
+    pub fn retitle(&mut self, title: Option<&str>) {
         if let Some(title) = title.filter(|now| !self.title.names(now)) {
             self.clock.view.fetch_add(1, SeqCst);
             self.title = Title::of(title);

@@ -11,10 +11,11 @@ use crate::linux::input::{InputCommand, MouseButton};
 use agent_screen_mcp::ledger::Ledger;
 use agent_screen_mcp::protocol::{
     AgentReadyRequest, CancelWaitForChangeRequest, ClickRequest, ControlMethod,
-    CreateDisplayRequest, DisplayOnlyRequest, DragRequest, ElementActionRequest, FollowUpRequest,
-    HoldKeyRequest, KeyRequest, LaunchAppRequest, MouseButtonRequest, MoveRequest,
-    PlaceWindowRequest, ReportContextRequest, ScrollRequest, SetDispositionRequest, TypeRequest,
-    WaitForChangeRequest, WindowStateRequest, ZoomScreenshotRequest,
+    CreateDisplayRequest, DisplayOnlyRequest, DragRequest, ElementActionRequest,
+    FindElementRequest, FollowUpRequest, HoldKeyRequest, KeyRequest, LaunchAppRequest,
+    MouseButtonRequest, MoveRequest, PlaceWindowRequest, ReportContextRequest, ScrollRequest,
+    SetDispositionRequest, TypeRequest, WaitForChangeRequest, WindowStateRequest,
+    ZoomScreenshotRequest,
 };
 use agent_screen_model::keychord::KeyChord;
 use agent_screen_model::model::{DisplayId, EndReason};
@@ -467,6 +468,9 @@ async fn handle_window_and_element(
                 display.dispositions.lock().insert(window, disposition);
             }
             Ok(obj(json!({ "ok": true })))
+        }
+        ControlMethod::WindowState if FindElementRequest::is(args) => {
+            Err(ControlError::invalid(FindElementRequest::UNSUPPORTED))
         }
         ControlMethod::WindowState => {
             windows::window_state(display, &parse::<WindowStateRequest>(args)?)

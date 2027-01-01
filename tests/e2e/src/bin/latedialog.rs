@@ -82,5 +82,21 @@ fn test(app: &str) -> Result<()> {
         sent.contains("open=0 sent=2"),
         sent,
     );
+
+    sh("/bin/kill", &["-USR1", &pid.to_string()])?;
+    sleep_ms(500);
+    let covered = step(json!({ "do": "click", "name": "Send" }))?;
+    check(
+        "a name finds nothing that the dialog covers",
+        covered.contains("nothing in the window is named") && covered.contains("sent=2"),
+        covered,
+    );
+    let steps = json!([{ "do": "click", "name": "OK" }, { "do": "click", "name": "Send" }]);
+    let both = said(&client.tool("operate", json!({ "steps": steps }))?);
+    check(
+        "one call answers the dialog and presses the button, both by name",
+        both.contains("open=0 sent=3"),
+        both,
+    );
     Ok(())
 }

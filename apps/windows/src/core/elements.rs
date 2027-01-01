@@ -11,7 +11,7 @@ use crate::win::uia::{
 };
 use crate::win::uia::{face, find_node_by_runtime_id};
 use crate::win::windows::{MouseButton, WindowInfo, window_belongs_to_display};
-use agent_screen_mcp::protocol::{ElementActionRequest, WindowStateRequest};
+use agent_screen_mcp::protocol::{ElementActionRequest, FindElementRequest, WindowStateRequest};
 use agent_screen_model::tree::Scope;
 use agent_screen_model::{
     model::{Placed, Rect},
@@ -224,6 +224,9 @@ impl WindowsCore {
         connection: u64,
         params: &Map<String, Value>,
     ) -> Result<Map<String, Value>, CoreError> {
+        if FindElementRequest::is(params) {
+            return Err(CoreError::invalid(FindElementRequest::UNSUPPORTED));
+        }
         let req: WindowStateRequest = parse_request(params)?;
         let (uia_read, epoch, managed, win, _placement) =
             self.read_placed_window(connection, &req)?;

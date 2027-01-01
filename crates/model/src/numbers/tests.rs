@@ -641,3 +641,56 @@ fn a_tree_label_is_trimmed_and_an_empty_one_is_none() {
         assert_eq!(label(empty), None, "{empty:?}");
     }
 }
+
+#[test]
+fn finding_one_element_by_name_vouches_for_no_other() {
+    let button = |label| face("AXButton", label);
+    let mut numbers = Numbers::default();
+    numbers.renumber(vec!["row"]);
+    let at = numbers.epoch();
+    numbers.saw(&[(0, button("Bob"), None)], Some("Chat"), at);
+
+    // The app shows Ann in Bob's element by now. Ann by name is Ann, while
+    // the number the agent has for Bob isn't.
+    let ann = button("Ann");
+    let named = numbers.found("row", (ann.clone(), None), "Ann".into(), Some("Chat"), at);
+    assert_eq!(named, 1);
+    assert_eq!(numbers.get(named), Some(&"row"));
+    assert_eq!(numbers.stamp(named).and_then(Stamp::said), Some("Ann"));
+    assert_eq!(numbers.check(named, &ann, Some("Chat")), Ok(()));
+    assert_eq!(numbers.check(0, &ann, Some("Chat")), Err(Stale::Face));
+}
+
+#[test]
+fn no_read_renews_the_number_a_name_got() {
+    let row = face("AXRow", "");
+    let mut numbers = Numbers::default();
+    let at = numbers.epoch();
+    let lunch = numbers.found("row", (row.clone(), None), "Lunch".into(), None, at);
+    // Another call reads the row, which holds something else by now.
+    let read = numbers.extend(vec!["row"])[0];
+    assert_ne!(read, lunch);
+    numbers.saw(&[(read, row.clone(), None)], None, at);
+    let stamp = numbers.stamp(lunch).expect("just found").clone();
+    assert_eq!(stamp.said(), Some("Lunch"));
+    assert_eq!(numbers.renumber(vec!["row"]), [read]);
+    assert_eq!(numbers.get(lunch), None);
+    let live = Live {
+        face: row,
+        title: None,
+    };
+    assert_eq!(stamp.edited(&live).said(), None);
+}
+
+#[test]
+fn a_title_read_for_a_name_nothing_has_still_ends_the_view() {
+    let send = face("AXButton", "Send");
+    let mut numbers = Numbers::default();
+    numbers.renumber(vec!["send"]);
+    let at = numbers.epoch();
+    numbers.saw(&[(0, send.clone(), None)], Some("Alice"), at);
+    numbers.retitle(Some("Alice"));
+    assert_eq!(numbers.check(0, &send, Some("Alice")), Ok(()));
+    numbers.retitle(Some("Bob"));
+    assert_eq!(numbers.check(0, &send, Some("Alice")), Err(Stale::View));
+}

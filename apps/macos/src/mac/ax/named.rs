@@ -1,6 +1,6 @@
 //! An element an agent named by its number, with what the agent saw there.
 
-use super::{Belongs, Element, Sendable, belongs, frame};
+use super::{Belongs, Element, Sendable, belongs, frame, says};
 use crate::model::WindowTarget;
 use crate::numbers::{Live, Stale, Stamp};
 
@@ -99,7 +99,17 @@ impl Named {
             self.judge(belongs(self.element(), self.window, true))?;
             return Err(Unfit::Moved);
         }
-        self.judge(belongs(self.element(), self.window, true))
+        // The name first: the window's title, read last, then vouches for the
+        // view the name was read in.
+        let says = self.says();
+        let live = self.judge(belongs(self.element(), self.window, true))?;
+        says.then_some(live).ok_or(Unfit::Stale(Stale::Face))
+    }
+
+    /// Whether it still has the name it was asked for by. Asks the app.
+    pub(crate) fn says(&self) -> bool {
+        let said = self.stamp.said();
+        said.is_none_or(|name| says(self.element(), self.window, name))
     }
 
     /// The stamp is read after the app answered, so it knows of all input

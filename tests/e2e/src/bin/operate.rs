@@ -63,6 +63,22 @@ fn test() -> Result<()> {
         added.first_text(),
     );
 
+    let named = client.tool(
+        "operate",
+        json!({ "steps": [
+            { "do": "click", "name": "All Clear" },
+            { "do": "click", "name": "9" },
+            { "do": "click", "name": "Add" },
+            { "do": "click", "name": "4" },
+            { "do": "click", "name": "Equals" },
+        ] }),
+    )?;
+    check(
+        "steps find buttons by their names",
+        !named.is_error && named.first_text().contains("13"),
+        named.first_text(),
+    );
+
     let failed = client.tool(
         "operate",
         json!({ "steps": [click(seven), click(9999), click(seven)] }),

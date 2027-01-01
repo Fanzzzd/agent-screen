@@ -272,6 +272,7 @@ pub(crate) fn menu_items(item: &AXUIElement, first: usize) -> Option<Snapshot> {
                 tree: String::new(),
                 elements: Vec::new(),
                 faces: Vec::new(),
+                texts: Vec::new(),
                 title: None,
                 completeness: Completeness::Truncated(TruncationReasons::PARTIAL_READ),
                 depth_limited: false,
@@ -284,6 +285,7 @@ pub(crate) fn menu_items(item: &AXUIElement, first: usize) -> Option<Snapshot> {
     Some(Snapshot {
         tree: listed.lines.join("\n"),
         elements: listed.elements,
+        texts: vec![(0, Ok(None)); listed.faces.len()],
         faces: listed.faces,
         title: None,
         completeness: Completeness::from_reasons(truncation),
