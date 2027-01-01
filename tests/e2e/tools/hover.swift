@@ -61,6 +61,12 @@ final class Delegate: NSObject, NSApplicationDelegate {
     export.target = self
     export.action = #selector(press)
     window.contentView!.addSubview(export)
+    let icon = NSButton(frame: NSRect(x: 340, y: 120, width: 40, height: 40))
+    icon.image = NSImage(size: NSSize(width: 16, height: 16), flipped: false) { NSColor.black.setFill(); $0.fill(); return true }
+    icon.title = ""
+    icon.imagePosition = .imageOnly
+    icon.toolTip = "Archive"
+    window.contentView!.addSubview(icon)
     show()
     window.orderFrontRegardless()
   }

@@ -698,7 +698,7 @@ pub(crate) fn pid_of(element: &AXUIElement) -> Option<i32> {
     (unsafe { element.pid(NonNull::from(&mut pid)) } == AXError::Success).then_some(pid)
 }
 
-const NAMES: [&str; 10] = [
+const NAMES: [&str; 11] = [
     "AXRole",
     "AXSubrole",
     "AXTitle",
@@ -709,6 +709,7 @@ const NAMES: [&str; 10] = [
     "AXPosition",
     "AXSize",
     "AXChildren",
+    "AXHelp",
 ];
 fn cf_string_array(names: &[&'static str]) -> CFRetained<CFArray<CFString>> {
     let strings: Vec<CFRetained<CFString>> =
