@@ -5,7 +5,7 @@ use crate::mac::app::frontmost_pid;
 use crate::mac::input::{Forwarder, note_reordered, stacked_on};
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, WindowTarget};
-use agent_screen_model::placement::{Forward, bring_forward};
+use agent_screen_model::placement::{Forward, Stacked, bring_forward};
 use std::time::Duration;
 
 /// `target` on Agent Display `display`, as a plan reads them afresh.
@@ -16,13 +16,26 @@ struct Spot {
 }
 
 impl Spot {
-    fn order(self) -> Vec<agent_screen_model::placement::Stacked> {
+    fn order(self) -> Vec<Stacked> {
         stacked_on(cg::display_bounds(self.display))
     }
 
-    fn plan(self) -> Forward {
+    fn plan_in(self, order: &[Stacked]) -> Forward {
         let WindowTarget { pid, window_id } = self.target;
-        bring_forward(&self.order(), window_id, pid, frontmost_pid())
+        bring_forward(order, window_id, pid, frontmost_pid())
+    }
+
+    fn plan(self) -> Forward {
+        self.plan_in(&self.order())
+    }
+
+    /// The plan is also `Clear` once the target is gone, so one read of the
+    /// display tells both.
+    fn is_up(self) -> bool {
+        let order = self.order();
+        let WindowTarget { pid, window_id } = self.target;
+        order.iter().any(|w| (w.window, w.pid) == (window_id, pid))
+            && self.plan_in(&order) == Forward::Clear
     }
 
     /// Whether `window_id`, of the target's app, may be raised there.
@@ -103,8 +116,8 @@ pub(crate) fn bring_forward_if(
             // over since.
             let up = raised
                 || (*window_id == window
-                    && spot.raisable(window)
-                    && spot.plan() == Forward::Clear
+                    && !is_users(window)
+                    && spot.is_up()
                     && (clicked || still_valid()));
             if !up {
                 tracing::info!(window = window_id, ?planned, now = ?spot.plan(), "was not raised");
@@ -119,7 +132,7 @@ pub(crate) fn bring_forward_if(
             let shown = spot.order();
             let own = shown.iter().rev().map(|w| &w.window);
             let kept = own.filter(|w| raises.contains(w)).eq(&raises);
-            let up = kept && spot.plan() == Forward::Clear;
+            let up = kept && spot.is_up();
             if !up {
                 std::thread::sleep(Duration::from_millis(5));
             }
