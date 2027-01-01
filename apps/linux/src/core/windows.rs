@@ -10,9 +10,7 @@ use crate::linux::atspi;
 use crate::linux::capture;
 use crate::linux::launcher;
 use crate::linux::sway_ipc::SwayWindow;
-use agent_screen_mcp::protocol::{
-    OwnWindowRequest, PlaceWindowRequest, WaitForChangeRequest, WindowStateRequest,
-};
+use agent_screen_mcp::protocol::{PlaceWindowRequest, WaitForChangeRequest, WindowStateRequest};
 use agent_screen_model::launch::{LaunchOutcomeKind, resolve_polled_launch};
 use agent_screen_model::numbers::relabel;
 use agent_screen_model::tree::Completeness;
@@ -67,50 +65,6 @@ pub(crate) fn list_windows(display: &LinuxDisplay) -> Result<Map<String, Value>>
     let mut out = Map::new();
     out.insert("windows".into(), Value::Array(list));
     Ok(out)
-}
-
-/// The window `asked` names on the session's `displays`, oldest first. Fails
-/// when a display can't be read, as the window may be there.
-pub(crate) fn own_window(
-    displays: &[Arc<LinuxDisplay>],
-    asked: &OwnWindowRequest,
-) -> Result<Map<String, Value>> {
-    let mut have = Vec::new();
-    for display in displays {
-        let windows = display.windows()?;
-        let app = asked.own_window_of.as_deref();
-        if let Some(window) = find_target_window(&windows, asked.own_window, app) {
-            let front = windows.first().map(|w| w.id);
-            have.push((i64::from(display.id), (window.id, front)));
-        }
-    }
-    let found = the_one(&have, asked.first_display, asked.own_window.is_none());
-    Ok(found.map_or_else(Map::new, |(display, (window, front))| {
-        Map::from_iter([
-            ("displayId".into(), json!(display)),
-            ("windowId".into(), json!(window)),
-            ("frontWindowId".into(), json!(front)),
-        ])
-    }))
-}
-
-/// Which of the displays that `have` a window asked for is meant. Each display
-/// numbers its windows itself, so two may share a number: then only `first`
-/// will do, unless `any` does.
-fn the_one<T: Copy>(have: &[(i64, T)], first: Option<i64>, any: bool) -> Option<(i64, T)> {
-    let preferred = have.iter().find(|(id, _)| Some(*id) == first);
-    let other = have.last().filter(|_| any || have.len() == 1);
-    preferred.or(other).copied()
-}
-
-#[test]
-fn a_window_number_two_displays_share_means_the_one_worked_on() {
-    let both = [(3, 'a'), (4, 'b')];
-    assert_eq!(the_one(&both, Some(3), false), Some((3, 'a')));
-    assert_eq!(the_one(&both, Some(9), false), None);
-    assert_eq!(the_one(&both, None, true), Some((4, 'b')));
-    assert_eq!(the_one(&both[..1], Some(4), false), Some((3, 'a')));
-    assert_eq!(the_one::<char>(&[], Some(4), true), None);
 }
 
 /// Launch an app inside `display`'s isolated Wayland/D-Bus/AT-SPI2 environment
@@ -492,9 +446,11 @@ async fn window_state_for_window(
 }
 
 mod element;
+mod own;
 #[cfg(test)]
 pub(crate) use element::Gate;
 pub(crate) use element::{NoAnswer, StaleElement, element_action};
+pub(crate) use own::{focus_for_keys, own_window};
 
 /// Poll `window`'s AT-SPI2 tree until `conditions` fire, the window/display ends,
 /// timeout expires, or `cancel` triggers.

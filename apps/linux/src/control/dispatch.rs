@@ -339,6 +339,19 @@ async fn handle_input(
     }
 
     let cmd = parse_input_command(method, args, scale)?;
+    let window = match method {
+        ControlMethod::Key => parse::<KeyRequest>(args)?.window_id,
+        ControlMethod::Type => parse::<TypeRequest>(args)?.window_id,
+        _ => None,
+    };
+    if let Some(window) = window {
+        let to = display.clone();
+        tokio::task::spawn_blocking(move || windows::focus_for_keys(&to, window))
+            .await
+            .map_err(|e| ControlError::failed(e.to_string()))?
+            .map_err(|e| ControlError::failed(e.to_string()))?;
+        shown_display(core, connection, args, true)?;
+    }
     display
         .input
         .send(cmd)
