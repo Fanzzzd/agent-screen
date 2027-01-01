@@ -21,6 +21,24 @@ pub(crate) fn window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect)> {
         .map(|h| (h.target, h.bounds))
 }
 
+/// The window `id` while it is on screen with some of it in `area`.
+pub(crate) fn window_in(id: u32, area: Rect) -> Option<WindowTarget> {
+    hits()
+        .into_iter()
+        .find(|h| h.host.window_id == id && h.bounds.intersects(&area))
+        .map(|h| h.host)
+}
+
+/// The window of an app other than `pid` that a press at `at` would reach: a
+/// document, a floating panel or a dialog. None for what sits higher, such
+/// as a menu, a completion list or an input method's candidates, which may
+/// be another process's.
+pub(crate) fn other_app_at(at: (f64, f64), pid: i32) -> Option<u32> {
+    topmost_hit_in(&hits(), at)
+        .filter(|h| (0..=8).contains(&h.layer) && h.host.pid != pid)
+        .map(|h| h.host.window_id)
+}
+
 /// The window under a `real_input` drag's start or end: includes sheets and
 /// panels (levels 0..=8) by their host window (#205), plus the live receiving
 /// process (`hit.target.pid`, resolved at `at` via `Hit::at`) so protected

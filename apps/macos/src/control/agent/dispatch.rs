@@ -3,14 +3,17 @@
 use super::access::window_access;
 use super::displays::changes::watch_for_changes;
 use super::displays::finish::finish_display;
-use super::displays::lifetime::ended_error;
+use super::displays::lifetime::{acting_display, ended_error};
 use super::displays::{create, end_display};
 use super::elements::watch::wait_for_change;
 use super::elements::{add_app_note_placed, element_action, window_state_action};
 use super::input::hold_key::hold_key;
 use super::input::keyboard::{key_action, type_action};
 use super::input::mouse::{click_action, drag_action, mouse_button_action};
-use super::input::{Acted, cursor_position, move_pointer, scroll};
+use super::input::{
+    Acted, check_pointer_bounds, cursor_position, ensure_still_acting, global, live_generation,
+    move_pointer, scroll,
+};
 use super::launch::launch_app;
 use super::queue::input_queue_action;
 use super::screenshot::{record_start, record_stop, screenshot, settle_screenshot};
@@ -22,9 +25,11 @@ use super::user_display::{DisplayBinding, is_user_display, use_display, user_dis
 use super::windows::place::place_window_action;
 use super::windows::{list_strays, list_windows, set_disposition};
 use super::{Args, CallMeta, Params, needs_permissions, permitted, reply, usable, waits, wire};
+use crate::control::off;
+use crate::control::server::cast::id32;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
-use crate::mac::cg;
+use crate::mac::{cg, windows};
 use crate::model::{DisplayId, EndReason};
 use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::input_queue::FrontMethod;
@@ -243,8 +248,81 @@ async fn before_action(
     crate::mac::catch::agent_acted(id);
     if m != ControlMethod::LaunchApp {
         watch_for_changes(core, id, cx);
+        // A button goes down and up where the Agent Pointer is, in no window
+        // the call names.
+        let names_window = !matches!(m, ControlMethod::MouseDown | ControlMethod::MouseUp)
+            && !wire::reads_element(p);
+        if let Some(window) = wire::window_id_arg(p).filter(|_| names_window)
+            && let Err(error) = bring_forward(core, id, id32(window), p, cx).await
+        {
+            return ControlFlow::Break(Err(error));
+        }
     }
     ControlFlow::Continue(Some(id))
+}
+
+/// Uncovers the window an action names, as other apps' windows share the
+/// display. Refuses a pointer action that could reach another window.
+async fn bring_forward(
+    core: &Entity<Core>,
+    id: DisplayId,
+    window: u32,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    acting_display(core, p, cx)?;
+    let generation = live_generation(core, id, cx);
+    let forwarder = core.update(cx, |c, _| c.forwarder(id));
+    let epoch = forwarder.takeover_epoch();
+    let same_epoch = {
+        let forwarder = forwarder.clone();
+        move || forwarder.takeover_epoch() == epoch
+    };
+    let acting = {
+        let same_epoch = same_epoch.clone();
+        move || !forwarder.agent_stopped() && same_epoch()
+    };
+    let bounds = cg::display_bounds(id);
+    let point = match wire::pointer_start(p) {
+        Some((x, y)) => Some(global(core, id, x, y, cx)?),
+        None => None,
+    };
+    let refusal = off(cx, move || {
+        let find = || crate::mac::input::window_in(window, cg::display_bounds(id));
+        let in_order = find().is_none_or(|target| {
+            windows::bring_forward_if(target, id, &acting)
+        });
+        let point = point?;
+        // The raise waits on the app, and the window may close or go home
+        // meanwhile.
+        let Some(target) = find() else {
+            return Some(format!("window {window} is no longer on display {id}"));
+        };
+        if let Some(over) = crate::mac::input::other_app_at(point, target.pid) {
+            return Some(format!(
+                "window {over} of another app covers that point of window {window} and could not go behind it. Move or close window {over}, or act on an element of window {window} instead"
+            ));
+        }
+        (!in_order).then(|| {
+            format!("the windows of window {window}'s app did not come forward in their order. Look at the window again")
+        })
+    })
+    .await;
+    // Whatever was asked before a Takeover or the display's end is off, even
+    // if the user has handed it back or it is another's by now.
+    ensure_still_acting(core, id, generation, "before the action", cx)?;
+    if let Some(point) = point {
+        check_pointer_bounds(bounds, cg::display_bounds(id), point)?;
+    }
+    if !same_epoch() {
+        return Err(ControlError::takeover(format!(
+            "the user took over display {id} meanwhile and handed it back; nothing was sent. Look at the display again before you act."
+        )));
+    }
+    match refusal {
+        Some(why) => Err(ControlError::failed(format!("nothing was sent: {why}")).with_sent(false)),
+        None => Ok(()),
+    }
 }
 
 fn flat(acted: Acted) -> Reply {

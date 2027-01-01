@@ -1,9 +1,9 @@
 //! `operate` opens an app on a display it makes itself, runs several steps in
 //! one call and shows what they led to. A step that fails stops the rest and
-//! the reply says which ran. Steps in an earlier window all run though that
-//! window comes to the front of the display. An app this Mac doesn't have gets
-//! the names of those that run. The user's pointer and front app stay as they
-//! are.
+//! the reply says which ran. Steps in an earlier window that another app's
+//! window covers all run, as that window comes to the front of the display; a
+//! click is refused while it can't. An app this Mac doesn't have gets the
+//! names of those that run. The user's pointer and front app stay as they are.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e operate
 //!
@@ -12,9 +12,10 @@
 
 use std::process::ExitCode;
 
+use agent_screen_model::model::Rect;
 use agent_screen_tests::{
     McpClient, ToolResult, check, cursor, e2e_main, front_pid, hover_app, json, kill_ours,
-    our_binary, quit_app, run, running, skip, start_test_app, stop_test_app,
+    our_binary, quit_app, run, running, sh_lenient, skip, start_test_app, stop_test_app,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -42,6 +43,25 @@ fn button(state: &ToolResult, label: &str) -> Result<u64> {
         .with_context(|| format!("no button {label}: {}", state.first_text()))?[1]
         .parse()
         .context("element number")
+}
+
+/// Where the button is, in display pixels.
+fn place(state: &ToolResult, label: &str) -> Result<[f64; 2]> {
+    let found = Regex::new(&format!(r#"button "{label}".* at \((\d+),(\d+)\)"#))?;
+    let at = found
+        .captures(state.first_text())
+        .with_context(|| format!("no place for {label}: {}", state.first_text()))?;
+    Ok([at[1].parse()?, at[2].parse()?])
+}
+
+/// The window's frame, in display pixels.
+fn frame(state: &ToolResult) -> Result<Rect> {
+    let found = Regex::new(r"(?m)^\[0\] window.* at \((\d+),(\d+)\) (\d+)×(\d+)")?;
+    let at = found
+        .captures(state.first_text())
+        .with_context(|| format!("no frame: {}", state.first_text()))?;
+    let [x, y, width, height] = [1, 2, 3, 4].map(|i| at[i].parse::<f64>().unwrap_or_default());
+    Ok(Rect::new(x - width / 2.0, y - height / 2.0, width, height))
 }
 
 fn window(state: &ToolResult) -> Result<u64> {
@@ -121,17 +141,38 @@ fn test(other: &str) -> Result<()> {
         window(&second).is_ok_and(|id| id != calculator),
         second.first_text().lines().next().unwrap_or_default(),
     );
-    let result = Regex::new(r#"value="[^"\d]*56""#)?;
+    let four = place(&opened, "4")?;
+    check(
+        "the second app's window covers a button of the first",
+        frame(&second)?.contains(four.into()),
+        format!("{four:?}"),
+    );
+    // A stopped app can't bring its window forward.
+    let signal = |name: &str| sh_lenient("/usr/bin/pkill", &[name, "-x", "Calculator"]);
+    let _ = signal("-STOP");
+    let refused = client.tool(
+        "operate",
+        json!({ "window": calculator, "steps": [{ "do": "click", "at": four }] }),
+    );
+    let _ = signal("-CONT");
+    let refused = refused?;
+    check(
+        "a click never goes to the window that still covers its point",
+        refused.first_text().contains("covers that point of window"),
+        refused.first_text(),
+    );
+    let result = Regex::new(r#"value="[^"\d]*592""#)?;
     let back = client.tool(
         "operate",
         json!({ "window": calculator, "steps": [
+            { "do": "click", "at": four },
             { "do": "click", "name": "Multiply" },
             { "do": "key", "text": "8" },
             { "do": "click", "name": "Equals" },
         ] }),
     )?;
     check(
-        "steps back in the first window all run",
+        "steps back in the first window, covered by the other, all run",
         !back.is_error
             && window(&back).is_ok_and(|id| id == calculator)
             && result.is_match(back.first_text())

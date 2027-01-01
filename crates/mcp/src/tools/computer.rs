@@ -5,8 +5,8 @@ use super::windows::strayed_note;
 use super::{Answer, Output, reply_image, text};
 use crate::control::{Control, ControlError, ErrorCode, Object};
 use crate::protocol::{
-    ClickRequest, ControlMethod, DisplayOnlyRequest, DragRequest, HoldKeyRequest, KeyRequest,
-    MouseButtonRequest, MoveRequest, ScrollRequest, TypeRequest, ZoomScreenshotRequest,
+    ClickRequest, ControlMethod, DisplayOnlyRequest, DragRequest, HoldKeyRequest, InWindow,
+    KeyRequest, MouseButtonRequest, MoveRequest, ScrollRequest, TypeRequest, ZoomScreenshotRequest,
 };
 use agent_screen_model::keychord::{KeyChord, ParseError};
 use agent_screen_model::phone::is_phone_handle;
@@ -52,8 +52,8 @@ pub(super) async fn computer(
     run_in_order(&steps, image).await
 }
 
-/// Runs one action, its keys going to `window`, and returns the app's reply
-/// to it, with no picture.
+/// Runs one action in `window`, which comes forward first, and returns the
+/// app's reply to it, with no picture.
 pub(super) async fn perform(
     p: ComputerParams,
     window: i64,
@@ -61,7 +61,7 @@ pub(super) async fn perform(
     cancel: &CancellationToken,
 ) -> Result<Object, ControlError> {
     let mut request = Request::parse(p, None, control, cancel)?;
-    request.keys_for = Some(window);
+    request.window = Some(window);
     request.check()?;
     if request.p.action == ComputerActionParam::Wait {
         return request.wait().await.map(|_| Object::new());
@@ -149,8 +149,9 @@ struct Request<'a> {
     purpose: Option<String>,
     expect_seconds: Option<u64>,
     modifiers: Vec<String>,
-    /// The window keys go to, instead of the one clicked last.
-    keys_for: Option<i64>,
+    /// The window the input is for: keys go to it instead of the one clicked
+    /// last, and it comes forward first.
+    window: Option<i64>,
 }
 
 impl<'a> Request<'a> {
@@ -188,7 +189,7 @@ impl<'a> Request<'a> {
             purpose,
             expect_seconds,
             modifiers,
-            keys_for: None,
+            window: None,
         })
     }
 
@@ -301,7 +302,7 @@ impl<'a> Request<'a> {
         self.control
             .call_cancellable_wait(
                 ControlMethod::Click,
-                &ClickRequest {
+                &self.in_window(ClickRequest {
                     display_id: self.display(),
                     x,
                     y,
@@ -311,10 +312,17 @@ impl<'a> Request<'a> {
                     real_input: self.real_input,
                     purpose: self.purpose.clone(),
                     expect_seconds: self.expect_seconds,
-                },
+                }),
                 self.cancel,
             )
             .await
+    }
+
+    fn in_window<T>(&self, request: T) -> InWindow<T> {
+        InWindow {
+            request,
+            window_id: self.window,
+        }
     }
 
     async fn mouse_move(&self) -> Result<Object, ControlError> {
@@ -322,14 +330,14 @@ impl<'a> Request<'a> {
         self.control
             .call_cancellable_wait(
                 ControlMethod::Move,
-                &MoveRequest {
+                &self.in_window(MoveRequest {
                     display_id: self.display(),
                     x,
                     y,
                     modifiers: self.modifiers.clone(),
                     purpose: self.purpose.clone(),
                     expect_seconds: self.expect_seconds,
-                },
+                }),
                 self.cancel,
             )
             .await
@@ -342,7 +350,7 @@ impl<'a> Request<'a> {
         self.control
             .call_cancellable_wait(
                 ControlMethod::Drag,
-                &DragRequest {
+                &self.in_window(DragRequest {
                     display_id: self.display(),
                     from_x,
                     from_y,
@@ -352,7 +360,7 @@ impl<'a> Request<'a> {
                     real_input: self.real_input,
                     purpose: self.purpose.clone(),
                     expect_seconds: self.expect_seconds,
-                },
+                }),
                 self.cancel,
             )
             .await
@@ -474,7 +482,7 @@ impl<'a> Request<'a> {
         self.control
             .call_cancellable_wait(
                 ControlMethod::Scroll,
-                &ScrollRequest {
+                &self.in_window(ScrollRequest {
                     display_id: self.display(),
                     x,
                     y,
@@ -483,7 +491,7 @@ impl<'a> Request<'a> {
                     modifiers: self.modifiers.clone(),
                     purpose: self.purpose.clone(),
                     expect_seconds: self.expect_seconds,
-                },
+                }),
                 self.cancel,
             )
             .await
@@ -499,7 +507,7 @@ impl<'a> Request<'a> {
                         ControlMethod::Key,
                         &KeyRequest {
                             display_id: self.display(),
-                            window_id: self.keys_for,
+                            window_id: self.window,
                             keys: text,
                             via_input_method,
                             input_source: self.p.input_source.clone(),
@@ -516,7 +524,7 @@ impl<'a> Request<'a> {
                         ControlMethod::Type,
                         &TypeRequest {
                             display_id: self.display(),
-                            window_id: self.keys_for,
+                            window_id: self.window,
                             text,
                             via_input_method,
                             input_source: self.p.input_source.clone(),
