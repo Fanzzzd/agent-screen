@@ -621,6 +621,7 @@ pub(crate) fn bring_forward_if(
         let begun = *window_id != target.window_id;
         let here = || {
             (begun || still_valid())
+                && !is_users(*window_id)
                 && crate::mac::app::frontmost_pid().is_some_and(|front| front != target.pid)
                 && order().iter().any(|w| w.window == *window_id)
         };
