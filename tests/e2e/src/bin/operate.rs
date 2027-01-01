@@ -255,6 +255,15 @@ fn on_any_display(client: &McpClient, calculator: u64, other: &str, hover: u64) 
             by_app.first_text(),
         );
     }
+    let none = client.tool("operate", json!({ "window": 999_999 }))?;
+    check(
+        "a number no window has is refused, not taken for the one in front",
+        none.is_error
+            && none
+                .first_text()
+                .contains("is not on a display of this session"),
+        none.first_text(),
+    );
     let by_number = client.tool(
         "operate",
         json!({ "window": calculator, "steps": [

@@ -438,19 +438,29 @@ async fn own_window(core: &Arc<Core>, asked: &OwnWindowRequest) -> Reply {
         .into_iter()
         .filter_map(|(id, _)| core.get_display(id))
         .collect();
+    let first = asked.first_display;
     tokio::task::spawn_blocking(move || {
-        displays.iter().find_map(|display| {
+        let have = displays.iter().filter_map(|display| {
             let windows = display.windows().ok()?;
             let front = windows.first()?.id;
             let has = windows.iter().any(|w| w.id == window);
-            has.then(
-                || json!({ "displayId": display.id, "windowId": window, "frontWindowId": front }),
-            )
-        })
+            has.then_some((i64::from(display.id), front))
+        });
+        let (display, front) = the_one(&have.collect::<Vec<_>>(), first)?;
+        Some(json!({ "displayId": display, "windowId": window, "frontWindowId": front }))
     })
     .await
     .map(|found| obj(found.unwrap_or_else(|| json!({}))))
     .map_err(|e| ControlError::failed(e.to_string()))
+}
+
+/// Which of the displays that `have` a window of the number asked for is
+/// meant: each display numbers its windows itself, so two may share one.
+fn the_one(have: &[(i64, i64)], first: Option<i64>) -> Option<(i64, i64)> {
+    match have {
+        [only] => Some(*only),
+        _ => have.iter().copied().find(|&(id, _)| Some(id) == first),
+    }
 }
 
 async fn handle_window_and_element(
@@ -584,6 +594,15 @@ pub(super) fn obj(value: Value) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn a_window_number_two_displays_share_means_the_one_worked_on() {
+        let both = [(3, 7), (4, 7)];
+        assert_eq!(the_one(&both, Some(4)), Some((4, 7)));
+        assert_eq!(the_one(&both, None), None);
+        assert_eq!(the_one(&both[..1], Some(4)), Some((3, 7)));
+        assert_eq!(the_one(&[], Some(4)), None);
+    }
 
     #[tokio::test]
     async fn a_display_needs_a_session() {

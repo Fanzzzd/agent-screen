@@ -8,7 +8,7 @@ use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::{app, windows};
-use crate::model::DisplayId;
+use crate::model::{DisplayId, WindowTarget};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
 use std::collections::HashSet;
@@ -19,7 +19,7 @@ struct Place {
     lifetime: Option<u64>,
     /// Taken back by the user or given to another session.
     gone: HashSet<u32>,
-    records: HashSet<u32>,
+    recorded: Vec<WindowTarget>,
 }
 
 /// The display that has the window `own` names, `first` before the session's
@@ -54,7 +54,7 @@ pub(in crate::control::agent) async fn find(
                 id: d.id,
                 lifetime: c.displays.live_generation(d.id),
                 gone: d.returned.iter().chain(d.given.iter()).copied().collect(),
-                records: d.records.keys().copied().collect(),
+                recorded: d.records.values().map(|r| r.target).collect(),
             })
             .collect()
     });
@@ -71,10 +71,18 @@ pub(in crate::control::agent) async fn find(
                     .iter()
                     .find(|w| w.layer == 0 && pids.contains(&w.target.pid))
                     .map(|w| w.target.window_id),
-                // One that shows nowhere now, as minimized, is still its own.
-                (None, Some(window)) => (shown.iter().any(|w| w.target.window_id == window)
-                    || (place.records.contains(&window) && !place.gone.contains(&window)))
-                .then_some(window),
+                (None, Some(window)) => {
+                    let ids: HashSet<u32> = shown.iter().map(|w| w.target.window_id).collect();
+                    // One that shows nowhere now, as minimized, is still its own.
+                    let hidden = || {
+                        let Place {
+                            id, recorded, gone, ..
+                        } = &place;
+                        let held = windows::held_off_screen(*id, recorded, &ids, gone);
+                        held.iter().any(|(w, _)| w.target.window_id == window)
+                    };
+                    (ids.contains(&window) || hidden()).then_some(window)
+                }
                 (None, None) => None,
             }?;
             let front = shown.first().map(|w| w.target.window_id);
