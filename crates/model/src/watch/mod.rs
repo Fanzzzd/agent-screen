@@ -90,8 +90,8 @@ impl Match {
     }
 
     /// Whether a tree line's element matches. Text is looked for in the
-    /// label and in the value, each on its own, as the tree shows them: the
-    /// first 80 characters.
+    /// label, in the value and in the help, each on its own, as the tree
+    /// shows them: the first 80 characters.
     pub fn matches(&self, line: &str) -> bool {
         let Some(element) = Element::parse(line) else {
             return false;
@@ -101,7 +101,7 @@ impl Match {
             .as_ref()
             .is_none_or(|r| *r == element.role || Some(r.as_str()) == element.subrole)
             && self.text.as_ref().is_none_or(|t| {
-                [label, value]
+                [label, value, element.help]
                     .into_iter()
                     .flatten()
                     .any(|s| s.to_lowercase().contains(t.as_str()))
@@ -450,6 +450,10 @@ struct Element<'a> {
     subrole: Option<&'a str>,
     /// Label and value, as the line writes them.
     text: &'a str,
+    /// The tooltip's text, which stands only where there is no label or
+    /// value. Not part of [`Element::key`], as it may change with the
+    /// control's state.
+    help: Option<&'a str>,
 }
 
 impl<'a> Element<'a> {
@@ -478,11 +482,16 @@ impl<'a> Element<'a> {
                 text = "";
             }
         }
+        let help = text.trim().strip_prefix("help=\"");
+        if help.is_some() {
+            text = "";
+        }
         Some(Self {
             number,
             role,
             subrole,
             text: text.trim(),
+            help: help.map(|h| h.strip_suffix('"').unwrap_or(h)),
         })
     }
 

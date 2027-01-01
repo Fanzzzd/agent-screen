@@ -477,6 +477,13 @@ impl TreeWalker {
             {
                 write!(line, " value=\"{value}\"").expect("writing to a String cannot fail");
             }
+            // Its tooltip, which no hover in the background opens.
+            if label.is_none()
+                && value.is_none()
+                && let Some(help) = string(10)
+            {
+                write!(line, " help=\"{help}\"").expect("writing to a String cannot fail");
+            }
             if boolean(5) == Some(false) {
                 line += " disabled";
             }
@@ -570,7 +577,7 @@ mod tests {
     /// description.
     fn read(face: [&CFRetained<CFType>; 4]) -> Snapshot {
         let mut values: Vec<_> = face.into_iter().cloned().collect();
-        values.resize_with(10, || error_slot(AXError::NoValue));
+        values.resize_with(11, || error_slot(AXError::NoValue));
         read_all(&values)
     }
 
@@ -646,6 +653,28 @@ mod tests {
     }
 
     #[test]
+    fn a_tooltip_shows_where_nothing_else_names_the_element() {
+        let absent = error_slot(AXError::NoValue);
+        let line = |title: &CFRetained<CFType>, value: &CFRetained<CFType>| {
+            let mut values = vec![text_slot("AXButton")];
+            values.resize_with(11, || absent.clone());
+            values[2] = title.clone();
+            values[4] = value.clone();
+            values[10] = text_slot("Archive this conversation");
+            read_all(&values).tree
+        };
+        assert_eq!(
+            line(&absent, &absent),
+            "[0] button help=\"Archive this conversation\""
+        );
+        assert_eq!(
+            line(&text_slot("Archive"), &absent),
+            "[0] button \"Archive\""
+        );
+        assert_eq!(line(&absent, &text_slot("1")), "[0] button value=\"1\"");
+    }
+
+    #[test]
     fn a_labelled_element_without_a_role_takes_actions() {
         let title = text_slot("Mode");
         let absent = error_slot(AXError::NoValue);
@@ -662,7 +691,7 @@ mod tests {
         let absent = error_slot(AXError::NoValue);
         let text = |value: CFRetained<CFType>| {
             let mut values = vec![text_slot("AXStaticText")];
-            values.resize_with(10, || absent.clone());
+            values.resize_with(11, || absent.clone());
             values[4] = value;
             read_all(&values)
         };
@@ -676,7 +705,7 @@ mod tests {
             assert!(text(error_slot(why)).entries().is_none());
         }
         let mut values = vec![text_slot("AXStaticText")];
-        values.resize_with(10, || absent.clone());
+        values.resize_with(11, || absent.clone());
         values[2] = text_slot("\u{200B}");
         values[4] = text_slot("Lunch");
         let invisible = read_all(&values);

@@ -146,7 +146,7 @@ If the focused window leaves an Agent Display, keyboard input stops until the ag
 
 - **Typing while an agent opens a menu.** macOS can send your keys to a menu on another display. Agent Screen briefly holds your input while it closes the menu. If the app stays unresponsive, held keystrokes may be lost to keep them from selecting a menu command.
 
-- **Hover.** On an Agent Display, `mouse_move` triggers hover on web pages connected through DevTools. Moving off a page onto a toolbar or another window does not send a leave event to that page. In native Mac apps it triggers hover when the app started after Agent Screen. The pointer then rests there for up to 30 seconds, so the agent can use what the hover showed. Pages without a DevTools connection, tooltips and apps that started before Agent Screen may need the system pointer. Agent Screen leaves it in place.
+- **Hover.** On an Agent Display, `mouse_move` triggers hover on web pages connected through DevTools. Moving off a page onto a toolbar or another window does not send a leave event to that page. In native Mac apps it triggers hover when the app started after Agent Screen. The pointer then rests there for up to 30 seconds, so the agent can use what the hover showed. Pages without a DevTools connection and apps that started before Agent Screen may need the system pointer. Tooltips don't open, because macOS would show them beside your pointer; an agent reads a control's tooltip text when the control has no name. Agent Screen leaves it in place.
 
 - **Focus changes.** If an agent's app comes to the front, Agent Screen blocks stray clicks on its new windows and sends held keys only after it can confirm your window has focus again.
 

@@ -151,7 +151,7 @@ pub(super) fn tools() -> Vec<Value> {
             "On a phone: left_click taps, double_click double-taps, right_click long-presses, left_click_drag swipes, scroll",
             "swipes the content, and key takes one phone key: home, back, recents, power, lock, volume_up, volume_down, mute, enter or backspace.",
             "On an Agent Display, mouse_move triggers web hover through a DevTools pipe. Native title tooltips follow the system pointer, and moving outside the page to a toolbar or another window leaves hover on the previous page.",
-            "Native windows and pages without a pipe get a background move event only. Tracking areas, tooltips and hover may not react.",
+            "In a native app that started after Agent Screen, it brings up what shows under the pointer. Tooltips never open. Pages without a pipe may not react.",
             "For a drag left_click_drag can't express, use left_mouse_down, mouse_move steps, then left_mouse_up;",
             "without a coordinate they act at the pointer.",
             "A drag that needs the user's pointer, such as one from one app to another, returns input_pending: nothing was sent; see input_queue.",

@@ -85,6 +85,6 @@ pub(crate) fn tree_scope(
 pub(crate) struct ElementMatchParam {
     /// A role as the tree writes it, such as button, statictext or row; also matches a subrole.
     pub(crate) role: Option<String>,
-    /// Part of the element's label or value, in any case.
+    /// Part of the element's label, value or help, in any case.
     pub(crate) text: Option<String>,
 }

@@ -127,6 +127,11 @@ fn test(app: &str) -> Result<()> {
     };
     let read = control.call("windowState", on(json!({})))?;
     let tree = read["tree"].as_str().unwrap_or_default();
+    check(
+        "an icon button without a name shows its tooltip's text",
+        tree.contains("button help=\"Archive\""),
+        tree,
+    );
     let (line, _) = element_line(tree, "Export")?;
     let element: u64 = line
         .trim_start()
