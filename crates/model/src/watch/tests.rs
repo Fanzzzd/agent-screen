@@ -117,6 +117,21 @@ fn focus_enabled_state_and_position_are_not_appearances() {
 }
 
 #[test]
+fn a_changed_tooltip_is_another_text_but_not_another_element() {
+    let play = "[1] button help=\"Play\" focused at (1,1) 2×2";
+    let pause = "[1] button help=\"Pause\" at (1,1) 2×2";
+    for when in ["appears", "disappears"] {
+        let c = conditions(&json!({ when: { "role": "button" } }));
+        assert!(check(&c, play, pause, false).is_empty(), "{when}");
+    }
+    let c = conditions(&json!({ "appears": { "text": "pause" } }));
+    assert_eq!(
+        check(&c, play, pause, false),
+        vec![Fired::Appeared(vec![pause.into()])]
+    );
+}
+
+#[test]
 fn text_matches_label_and_value_not_the_role_or_frame() {
     let m = Match::from_json("appears", &json!({ "text": "button" }))
         .unwrap()
