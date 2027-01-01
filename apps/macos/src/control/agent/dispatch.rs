@@ -3,14 +3,16 @@
 use super::access::window_access;
 use super::displays::changes::watch_for_changes;
 use super::displays::finish::finish_display;
-use super::displays::lifetime::ended_error;
+use super::displays::lifetime::{acting_display, ended_error};
 use super::displays::{create, end_display};
 use super::elements::watch::wait_for_change;
 use super::elements::{add_app_note_placed, element_action, window_state_action};
 use super::input::hold_key::hold_key;
 use super::input::keyboard::{key_action, type_action};
 use super::input::mouse::{click_action, drag_action, mouse_button_action};
-use super::input::{Acted, cursor_position, global, move_pointer, scroll};
+use super::input::{
+    Acted, cursor_position, ensure_still_acting, global, live_generation, move_pointer, scroll,
+};
 use super::launch::launch_app;
 use super::queue::input_queue_action;
 use super::screenshot::{record_start, record_stop, screenshot, settle_screenshot};
@@ -267,11 +269,18 @@ async fn bring_forward(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
-    // The action itself reports a display that doesn't exist.
-    if core.read_with(cx, |c, _| c.displays.get(id).is_none()) {
-        return Ok(());
-    }
+    acting_display(core, p, cx)?;
+    let generation = live_generation(core, id, cx);
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
+    let epoch = forwarder.takeover_epoch();
+    let same_epoch = {
+        let forwarder = forwarder.clone();
+        move || forwarder.takeover_epoch() == epoch
+    };
+    let acting = {
+        let same_epoch = same_epoch.clone();
+        move || !forwarder.agent_stopped() && same_epoch()
+    };
     let point = match wire::pointer_start(p) {
         Some((x, y)) => Some(global(core, id, x, y, cx)?),
         None => None,
@@ -279,7 +288,7 @@ async fn bring_forward(
     let refusal = off(cx, move || {
         let find = || crate::mac::input::window_in(window, cg::display_bounds(id));
         let in_order = find().is_none_or(|target| {
-            windows::bring_forward_if(target, id, || !forwarder.agent_stopped())
+            windows::bring_forward_if(target, id, &acting)
         });
         let point = point?;
         // The raise waits on the app, and the window may close or go home
@@ -297,6 +306,14 @@ async fn bring_forward(
         })
     })
     .await;
+    // Whatever was asked before a Takeover or the display's end is off, even
+    // if the user has handed it back or it is another's by now.
+    ensure_still_acting(core, id, generation, "before the action", cx)?;
+    if !same_epoch() {
+        return Err(ControlError::takeover(format!(
+            "the user took over display {id} meanwhile and handed it back; nothing was sent. Look at the display again before you act."
+        )));
+    }
     match refusal {
         Some(why) => Err(ControlError::failed(format!("nothing was sent: {why}")).with_sent(false)),
         None => Ok(()),
