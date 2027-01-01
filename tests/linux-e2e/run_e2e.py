@@ -237,6 +237,12 @@ def verify_keys_reach_the_named_window(mcp, display_id: int, win_id: int) -> Non
         mcp.call_tool("get_window_state", {"display_id": display_id, "window_id": win_id})
     ):
         fail(f"text for window {win_id} did not reach it:\n{said}")
+    further = ", and went on there"
+    said = extract_text(mcp.call_tool("operate", {"steps": [{"do": "type", "text": further}]}))
+    if focused() != win_id or marker + further not in extract_text(
+        mcp.call_tool("get_window_state", {"display_id": display_id, "window_id": win_id})
+    ):
+        fail(f"the step after it left window {win_id}:\n{said}")
     missing = mcp.call_tool("operate", {"window": 999999}, allow_error=True)
     if not missing.get("isError"):
         fail(f"a window number the session doesn't have was taken: {missing}")

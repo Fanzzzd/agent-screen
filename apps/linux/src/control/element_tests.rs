@@ -4,6 +4,7 @@
 mod app;
 mod delivery;
 mod identity;
+mod keys;
 mod session;
 mod silence;
 mod takeover;
@@ -18,7 +19,7 @@ use crate::linux::compositor::HeadlessCompositor;
 use crate::linux::dbus::PrivateBus;
 use crate::linux::elements::Elements;
 use crate::linux::input::{Device, Held, InputCommand, InputHandle, MouseButton, TaskCancel};
-use crate::linux::sway_ipc::{encode_frame, read_frame};
+use crate::linux::sway_ipc::{MSG_RUN_COMMAND, encode_frame, parse_windows, read_frame};
 use agent_screen_mcp::ledger::Ledger;
 use parking_lot::Mutex;
 use serde_json::{Value, json};
@@ -41,6 +42,9 @@ const FIELDS: (f64, f64) = (250.0, 170.0);
 /// A virtual pointer and keyboard that keep what they are asked to send.
 struct Recorder {
     clicks: Arc<Mutex<Vec<(f64, f64)>>>,
+    /// Each text, with the window that had the focus.
+    typed: Arc<Mutex<Vec<(i64, String)>>>,
+    tree: Arc<Mutex<Value>>,
     began: UnboundedSender<()>,
     /// Ends the next command, when a test holds one up.
     hold: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
@@ -74,6 +78,11 @@ impl Device for Recorder {
         }
         match cmd {
             InputCommand::Click { x, y, .. } => self.clicks.lock().push((x, y)),
+            InputCommand::TypeText { text } => {
+                let windows = parse_windows(&self.tree.lock());
+                let focused = windows.iter().find(|w| w.focused).map_or(0, |w| w.id);
+                self.typed.lock().push((focused, text));
+            }
             InputCommand::MouseDown { .. } => self.held.lock().button(MouseButton::Left, true),
             InputCommand::MouseUp { .. } => self.held.lock().button(MouseButton::Left, false),
             _ => {}
@@ -114,13 +123,27 @@ struct Stalled {
     _answer: mpsc::Sender<()>,
 }
 
+/// Focus the window that `command` names.
+fn run_command(tree: &mut Value, command: &[u8]) -> Value {
+    let command = std::str::from_utf8(command).unwrap();
+    let id = command.strip_prefix("[con_id=").unwrap();
+    let id: i64 = id.strip_suffix("] focus").unwrap().parse().unwrap();
+    let workspace = &mut tree["nodes"][0];
+    for kind in ["nodes", "floating_nodes"] {
+        for window in workspace[kind].as_array_mut().unwrap() {
+            window["focused"] = json!(window["id"] == id);
+        }
+    }
+    json!([{ "success": true }])
+}
+
 /// Answer Sway IPC on `socket` with `tree` as it is at each request.
 fn serve_sway(socket: &Path, tree: Arc<Mutex<Value>>, stall: Arc<Mutex<Option<Stall>>>) {
     let listener = UnixListener::bind(socket).unwrap();
     std::thread::spawn(move || {
         for stream in listener.incoming() {
             let Ok(mut stream) = stream else { return };
-            while let Ok((kind, _)) = read_frame(&mut stream) {
+            while let Ok((kind, payload)) = read_frame(&mut stream) {
                 let stalls = stall.lock().take_if(|stall| {
                     let now = stall.answers == 0;
                     stall.answers = stall.answers.saturating_sub(1);
@@ -130,7 +153,11 @@ fn serve_sway(socket: &Path, tree: Arc<Mutex<Value>>, stall: Arc<Mutex<Option<St
                     asked.send(()).ok();
                     until.recv().ok();
                 }
-                let body = tree.lock().to_string();
+                let body = match kind {
+                    MSG_RUN_COMMAND => run_command(&mut tree.lock(), &payload),
+                    _ => tree.lock().clone(),
+                }
+                .to_string();
                 let frame = encode_frame(kind, body.as_bytes()).unwrap();
                 if stream.write_all(&frame).is_err() {
                     break;
@@ -201,6 +228,7 @@ struct Desk {
     tree: Arc<Mutex<Value>>,
     stall: Arc<Mutex<Option<Stall>>>,
     clicks: Arc<Mutex<Vec<(f64, f64)>>>,
+    typed: Arc<Mutex<Vec<(i64, String)>>>,
     began: tokio::sync::Mutex<UnboundedReceiver<()>>,
     hold: Arc<Mutex<Option<mpsc::Receiver<()>>>>,
     fail: Arc<Mutex<Option<Failure>>>,
@@ -235,6 +263,7 @@ impl Desk {
         let app = app::serve(&env.atspi_address, &world).await;
 
         let clicks = Arc::<Mutex<_>>::default();
+        let typed = Arc::<Mutex<_>>::default();
         let hold = Arc::<Mutex<_>>::default();
         let fail = Arc::<Mutex<_>>::default();
         let releases = Arc::new(Semaphore::new(0));
@@ -242,6 +271,8 @@ impl Desk {
         let (began_tx, began) = unbounded_channel();
         let recorder = Recorder {
             clicks: clicks.clone(),
+            typed: typed.clone(),
+            tree: tree.clone(),
             began: began_tx,
             hold: hold.clone(),
             fail: fail.clone(),
@@ -300,6 +331,7 @@ impl Desk {
             tree,
             stall,
             clicks,
+            typed,
             began: tokio::sync::Mutex::new(began),
             hold,
             fail,

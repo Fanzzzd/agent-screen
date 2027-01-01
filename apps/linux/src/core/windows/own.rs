@@ -2,45 +2,55 @@
 
 use super::find_target_window;
 use crate::core::display::LinuxDisplay;
+use crate::linux::input::{CANCEL_SLICE, Ready, TaskCancel};
+use crate::linux::sway_ipc::SwayWindow;
+use crate::linux::sway_query::{focus_until, read_windows_until};
 use agent_screen_mcp::protocol::OwnWindowRequest;
 use anyhow::{Result, bail};
 use serde_json::{Map, Value, json};
+use std::path::PathBuf;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
-/// Gives `window` the keyboard focus before keys meant for it go out, as the
-/// virtual keyboard types into whichever window has it. Blocking.
-pub(crate) fn focus_for_keys(display: &LinuxDisplay, window: i64) -> Result<()> {
-    let focused = || -> Result<bool> {
-        let windows = display.windows()?;
-        let Some(target) = windows.iter().find(|w| w.id == window) else {
-            bail!(
-                "nothing was sent: no window {window} on display {}",
-                display.id
-            );
+/// How long Sway may take for each answer. Other input to the display waits.
+const ANSWERS: Duration = Duration::from_millis(500);
+/// How long a window may take to get the focus once Sway was told.
+const TAKES_FOCUS: Duration = Duration::from_millis(200);
+
+/// Gives `window` the keyboard focus right before keys meant for it go out, as
+/// the virtual keyboard types into whichever window has it.
+pub(crate) fn focused_first(sway_socket: PathBuf, window: i64) -> Ready {
+    Box::new(move |cancel: &TaskCancel<'_>| {
+        let focused = || -> Result<bool> {
+            let windows = read_windows_until(&sway_socket, Instant::now() + ANSWERS, cancel)?;
+            let Some(target) = windows.iter().find(|w| w.id == window) else {
+                bail!("nothing was sent: window {window} isn't on this display");
+            };
+            Ok(target.focused)
         };
-        Ok(target.focused)
-    };
-    if focused()? {
-        return Ok(());
-    }
-    {
-        let compositor = display.compositor.lock();
-        if display.is_in_takeover() {
-            bail!(
-                "nothing was sent: the user took over display {}",
-                display.id
-            );
-        }
-        compositor.place_window(window, None, None, None, None)?;
-    }
-    for _ in 0..20 {
         if focused()? {
             return Ok(());
         }
-        std::thread::sleep(Duration::from_millis(10));
-    }
-    bail!("nothing was sent: window {window} didn't take the keyboard focus")
+        focus_until(&sway_socket, window, Instant::now() + ANSWERS, cancel)?;
+        let told = Instant::now();
+        while !focused()? {
+            if told.elapsed() > TAKES_FOCUS {
+                bail!("nothing was sent: window {window} didn't take the keyboard focus");
+            }
+            std::thread::sleep(CANCEL_SLICE);
+        }
+        Ok(())
+    })
+}
+
+/// The windows of `display`, the one with the focus first and then from the
+/// top down. Sway lists floating windows from the bottom up, after the tiled
+/// ones they cover.
+pub(crate) fn front_first(display: &LinuxDisplay) -> Result<Vec<SwayWindow>> {
+    let mut windows = display.windows()?;
+    windows.reverse();
+    windows.sort_by_key(|w| (!w.focused, !w.floating));
+    Ok(windows)
 }
 
 /// The window `asked` names on the session's `displays`, oldest first. Fails
@@ -51,7 +61,7 @@ pub(crate) fn own_window(
 ) -> Result<Map<String, Value>> {
     let mut have = Vec::new();
     for display in displays {
-        let windows = display.windows()?;
+        let windows = front_first(display)?;
         let app = asked.own_window_of.as_deref();
         if let Some(window) = find_target_window(&windows, asked.own_window, app) {
             let front = windows.first().map(|w| w.id);

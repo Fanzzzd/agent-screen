@@ -53,9 +53,9 @@ pub(crate) fn window_to_json(w: &SwayWindow, disposition: Option<&str>, shot_sca
     obj
 }
 
-/// List all live windows inside `display`.
+/// List all live windows inside `display`, the front one first.
 pub(crate) fn list_windows(display: &LinuxDisplay) -> Result<Map<String, Value>> {
-    let windows = display.windows()?;
+    let windows = front_first(display)?;
     let scale = display.shot_scale();
     let disps = display.dispositions.lock();
     let list: Vec<Value> = windows
@@ -450,7 +450,7 @@ mod own;
 #[cfg(test)]
 pub(crate) use element::Gate;
 pub(crate) use element::{NoAnswer, StaleElement, element_action};
-pub(crate) use own::{focus_for_keys, own_window};
+pub(crate) use own::{focused_first, front_first, own_window};
 
 /// Poll `window`'s AT-SPI2 tree until `conditions` fire, the window/display ends,
 /// timeout expires, or `cancel` triggers.

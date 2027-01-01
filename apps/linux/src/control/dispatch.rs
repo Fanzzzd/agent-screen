@@ -344,19 +344,14 @@ async fn handle_input(
         ControlMethod::Type => parse::<TypeRequest>(args)?.window_id,
         _ => None,
     };
-    if let Some(window) = window {
-        let to = display.clone();
-        tokio::task::spawn_blocking(move || windows::focus_for_keys(&to, window))
-            .await
-            .map_err(|e| ControlError::failed(e.to_string()))?
-            .map_err(|e| ControlError::failed(e.to_string()))?;
-        shown_display(core, connection, args, true)?;
-    }
-    display
-        .input
-        .send(cmd)
-        .await
-        .map_err(|e| ControlError::failed(e.to_string()))?;
+    let sent = match window {
+        Some(window) => {
+            let focused = windows::focused_first(display.env.sway_socket.clone(), window);
+            display.input.send_when(focused, cmd).await
+        }
+        None => display.input.send(cmd).await,
+    };
+    sent.map_err(|e| ControlError::failed(e.to_string()))?;
     Ok(obj(json!({ "ok": true })))
 }
 
