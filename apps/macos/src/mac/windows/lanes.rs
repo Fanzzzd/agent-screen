@@ -616,8 +616,11 @@ pub(crate) fn bring_forward_if(
         return true;
     }
     for (window_id, seen, element) in &found {
+        // Once the window is up, its app's others follow even if the user
+        // takes over: stopping between them leaves a dialog behind it.
+        let begun = *window_id != target.window_id;
         let here = || {
-            still_valid()
+            (begun || still_valid())
                 && crate::mac::app::frontmost_pid().is_some_and(|front| front != target.pid)
                 && order().iter().any(|w| w.window == *window_id)
         };
