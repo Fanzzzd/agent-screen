@@ -428,41 +428,6 @@ fn parse_input_command(
     })
 }
 
-/// An app's own windows aren't looked up here: `launchApp` opens one.
-async fn own_window(core: &Arc<Core>, asked: &OwnWindowRequest) -> Reply {
-    let Some(window) = asked.own_window else {
-        return Ok(obj(json!({})));
-    };
-    let displays: Vec<_> = core
-        .session_displays_summary(&asked.session_key)
-        .into_iter()
-        .filter_map(|(id, _)| core.get_display(id))
-        .collect();
-    let first = asked.first_display;
-    tokio::task::spawn_blocking(move || {
-        let have = displays.iter().filter_map(|display| {
-            let windows = display.windows().ok()?;
-            let front = windows.first()?.id;
-            let has = windows.iter().any(|w| w.id == window);
-            has.then_some((i64::from(display.id), front))
-        });
-        let (display, front) = the_one(&have.collect::<Vec<_>>(), first)?;
-        Some(json!({ "displayId": display, "windowId": window, "frontWindowId": front }))
-    })
-    .await
-    .map(|found| obj(found.unwrap_or_else(|| json!({}))))
-    .map_err(|e| ControlError::failed(e.to_string()))
-}
-
-/// Which of the displays that `have` a window of the number asked for is
-/// meant: each display numbers its windows itself, so two may share one.
-fn the_one(have: &[(i64, i64)], first: Option<i64>) -> Option<(i64, i64)> {
-    match have {
-        [only] => Some(*only),
-        _ => have.iter().copied().find(|&(id, _)| Some(id) == first),
-    }
-}
-
 async fn handle_window_and_element(
     core: &Arc<Core>,
     connection: u64,
@@ -470,7 +435,17 @@ async fn handle_window_and_element(
     args: &Params,
 ) -> Reply {
     if method == ControlMethod::ListWindows && OwnWindowRequest::is(args) {
-        return own_window(core, &parse(args)?).await;
+        let asked = parse::<OwnWindowRequest>(args)?;
+        let displays: Vec<_> = core
+            .session_displays_summary(&asked.session_key)
+            .into_iter()
+            .filter_map(|(id, _)| core.get_display(id))
+            .filter(|display| !display.is_closing())
+            .collect();
+        return tokio::task::spawn_blocking(move || windows::own_window(&displays, &asked))
+            .await
+            .map_err(|e| ControlError::failed(e.to_string()))?
+            .map_err(|e| ControlError::failed(e.to_string()));
     }
     let check_takeover = matches!(
         method,
@@ -594,15 +569,6 @@ pub(super) fn obj(value: Value) -> Map<String, Value> {
 #[cfg(test)]
 mod tests {
     use super::*;
-
-    #[test]
-    fn a_window_number_two_displays_share_means_the_one_worked_on() {
-        let both = [(3, 7), (4, 7)];
-        assert_eq!(the_one(&both, Some(4)), Some((4, 7)));
-        assert_eq!(the_one(&both, None), None);
-        assert_eq!(the_one(&both[..1], Some(4)), Some((3, 7)));
-        assert_eq!(the_one(&[], Some(4)), None);
-    }
 
     #[tokio::test]
     async fn a_display_needs_a_session() {
