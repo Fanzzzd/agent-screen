@@ -355,6 +355,13 @@ pub fn e2e_log_text() -> String {
     fs_err::read_to_string(display_log_path()).unwrap_or_default()
 }
 
+/// Where the displays log's lines of the app now running begin.
+pub fn e2e_log_start() -> usize {
+    let text = e2e_log_text();
+    let started = text.rfind(" app started ").unwrap_or(0);
+    text[..started].rfind('\n').map_or(0, |end| end + 1)
+}
+
 /// Center of the Dock icon named `name`, via Accessibility.
 pub fn dock_icon(name: &str) -> Option<(f64, f64)> {
     let script = format!(

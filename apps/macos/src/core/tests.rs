@@ -81,7 +81,7 @@ fn spare_infos_mark_physically_occupied_spare_without_releasing_it_on_tidy() {
     );
     // `keep_spares` keeps both spares so idle `tidy` causes zero churn (M1).
     assert_eq!(
-        agent_screen_model::spares::keep_spares(&infos, true, 3, &[]),
+        agent_screen_model::spares::keep_spares(&infos, 3, 3, &[]),
         vec![true, true]
     );
 }
