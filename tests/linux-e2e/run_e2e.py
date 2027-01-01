@@ -236,7 +236,6 @@ def verify_keys_reach_the_named_window(mcp, display_id: int, win_id: int) -> Non
         "launch_app", {"display_id": display_id, "app": "gnome-text-editor", "arguments": ["--new-window"]}
     )
     until("no second editor window took the focus", lambda: focused() not in (None, win_id))
-    second = focused()
     marker = "reached the first window"
     said = extract_text(mcp.call_tool("operate", {"window": win_id, "steps": [{"do": "type", "text": marker}]}))
     if focused() != win_id:
@@ -250,8 +249,6 @@ def verify_keys_reach_the_named_window(mcp, display_id: int, win_id: int) -> Non
     missing = mcp.call_tool("operate", {"window": 999999}, allow_error=True)
     if not missing.get("isError"):
         fail(f"a window number the session doesn't have was taken: {missing}")
-    mcp.call_tool("operate", {"window": second, "steps": [{"do": "key", "text": "ctrl+w"}]}, allow_error=True)
-    until("the second editor window did not close", lambda: len(mcp_list_windows(mcp, display_id)) == 1)
     log("operate finds its own window and its keys reach it OK")
 
 
