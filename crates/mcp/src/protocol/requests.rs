@@ -150,6 +150,17 @@ pub struct ClickRequest {
     pub expect_seconds: Option<u64>,
 }
 
+/// A pointer request meant for one window, as a step of `operate` is: the app
+/// brings `window_id` in front of other apps' windows on the display first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InWindow<T> {
+    #[serde(flatten)]
+    pub request: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<i64>,
+}
+
 /// Request for `move`.
 #[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

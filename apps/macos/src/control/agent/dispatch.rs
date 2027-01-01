@@ -10,7 +10,7 @@ use super::elements::{add_app_note_placed, element_action, window_state_action};
 use super::input::hold_key::hold_key;
 use super::input::keyboard::{key_action, type_action};
 use super::input::mouse::{click_action, drag_action, mouse_button_action};
-use super::input::{Acted, cursor_position, move_pointer, scroll};
+use super::input::{Acted, cursor_position, global, move_pointer, scroll};
 use super::launch::launch_app;
 use super::queue::input_queue_action;
 use super::screenshot::{record_start, record_stop, screenshot, settle_screenshot};
@@ -22,9 +22,11 @@ use super::user_display::{DisplayBinding, is_user_display, use_display, user_dis
 use super::windows::place::place_window_action;
 use super::windows::{list_strays, list_windows, set_disposition};
 use super::{Args, CallMeta, Params, needs_permissions, permitted, reply, usable, waits, wire};
+use crate::control::off;
+use crate::control::server::cast::id32;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
-use crate::mac::cg;
+use crate::mac::{cg, windows};
 use crate::model::{DisplayId, EndReason};
 use agent_screen_mcp::protocol::ControlMethod;
 use agent_screen_model::input_queue::FrontMethod;
@@ -243,8 +245,52 @@ async fn before_action(
     crate::mac::catch::agent_acted(id);
     if m != ControlMethod::LaunchApp {
         watch_for_changes(core, id, cx);
+        if let Some(window) = wire::window_id_arg(p).filter(|_| !wire::reads_element(p))
+            && let Err(error) = bring_forward(core, id, id32(window), p, cx).await
+        {
+            return ControlFlow::Break(Err(error));
+        }
     }
     ControlFlow::Continue(Some(id))
+}
+
+/// Uncovers the window an action names, as other apps' windows share the
+/// display. Refuses a pointer action that could reach another window.
+async fn bring_forward(
+    core: &Entity<Core>,
+    id: DisplayId,
+    window: u32,
+    p: &Args<'_>,
+    cx: &mut AsyncApp,
+) -> Result<(), ControlError> {
+    let forwarder = core.update(cx, |c, _| c.forwarder(id));
+    let point = match wire::pointer_start(p) {
+        Some((x, y)) => Some(global(core, id, x, y, cx)?),
+        None => None,
+    };
+    let refusal = off(cx, move || {
+        let found = windows::find_any(window).map(|w| w.target);
+        let in_order = found.is_none_or(|target| {
+            windows::bring_forward_if(target, id, || !forwarder.agent_stopped())
+        });
+        let point = point?;
+        let Some(target) = found else {
+            return Some(format!("window {window} is no longer open"));
+        };
+        if let Some(over) = crate::mac::input::other_app_at(point, target.pid) {
+            return Some(format!(
+                "window {over} of another app covers that point of window {window} and could not go behind it. Move or close window {over}, or act on an element of window {window} instead"
+            ));
+        }
+        (!in_order).then(|| {
+            format!("the windows of window {window}'s app did not come forward in their order. Look at the window again")
+        })
+    })
+    .await;
+    match refusal {
+        Some(why) => Err(ControlError::failed(format!("nothing was sent: {why}")).with_sent(false)),
+        None => Ok(()),
+    }
 }
 
 fn flat(acted: Acted) -> Reply {

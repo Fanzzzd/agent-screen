@@ -554,6 +554,62 @@ pub fn raise_step(
     }
 }
 
+/// A normal window on an Agent Display.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Stacked {
+    pub window: u32,
+    /// The app it belongs to; for a file panel, the one that asked for it.
+    pub pid: i32,
+    pub bounds: Rect,
+    /// A window of macOS itself, which is for the user to see.
+    pub system: bool,
+}
+
+/// What to do so that no other app's window on the display covers a window
+/// (`bring_forward`).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum Forward {
+    /// Nothing covers it, or it isn't on the display.
+    Clear,
+    /// Something covers it that stays where it is.
+    Stuck,
+    /// Raise these, in this order: it, then the windows of its app that are
+    /// above it, which stay so.
+    Raise(Vec<u32>),
+}
+
+/// How `window` of `pid` comes in front of the other apps' windows that
+/// cover it. `order` is front to back. Nothing goes above a window of the
+/// user's front app or of macOS itself, and no window of the user's front
+/// app is raised, nor any while that app can't be read.
+pub fn bring_forward(order: &[Stacked], window: u32, pid: i32, user_front: Option<i32>) -> Forward {
+    let Some(at) = order
+        .iter()
+        .position(|w| w.window == window && w.pid == pid)
+    else {
+        return Forward::Clear;
+    };
+    let (above, target) = (&order[..at], order[at]);
+    let others = || above.iter().filter(|w| w.pid != pid);
+    if !others().any(|w| w.bounds.intersects(&target.bounds)) {
+        return Forward::Clear;
+    }
+    let Some(user_front) = user_front.filter(|&front| front != pid) else {
+        return Forward::Stuck;
+    };
+    let raised: Vec<&Stacked> = core::iter::once(&target)
+        .chain(above.iter().rev().filter(|w| w.pid == pid))
+        .collect();
+    let stays = |w: &&Stacked| w.system || w.pid == user_front;
+    if others()
+        .filter(stays)
+        .any(|w| raised.iter().any(|r| r.bounds.intersects(&w.bounds)))
+    {
+        return Forward::Stuck;
+    }
+    Forward::Raise(raised.iter().map(|w| w.window).collect())
+}
+
 /// Whether the user's focused window `user` goes above `window` again
 /// before the agent sends that one home: it lies below it in `order`, the
 /// normal windows on every screen, front to back, as an input to a window

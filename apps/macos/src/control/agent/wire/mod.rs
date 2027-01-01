@@ -122,6 +122,15 @@ pub(in crate::control) fn window_id_arg(p: &Args<'_>) -> Option<i64> {
     p.int("windowId")
 }
 
+/// Where a pointer action starts, in screenshot pixels: a drag at its from
+/// point.
+pub(in crate::control) fn pointer_start(p: &Args<'_>) -> Option<(f64, f64)> {
+    let number = |key| p.raw().get(key).and_then(Value::as_f64);
+    number("x")
+        .zip(number("y"))
+        .or_else(|| number("fromX").zip(number("fromY")))
+}
+
 pub(in crate::control) fn has_phone_arg(p: &Args<'_>) -> bool {
     p.string("phone").is_some()
 }

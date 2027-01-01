@@ -488,3 +488,60 @@ fn a_placement_waits_long_only_when_something_may_move_the_window_again() {
     assert_eq!(total(false, false, false).as_millis(), 100);
     assert_eq!(total(false, false, true).as_millis(), 1500);
 }
+
+#[test]
+fn a_covered_window_comes_in_front_of_other_apps_windows() {
+    const USER: Option<i32> = Some(9);
+    let at = |window, pid, x: f64| Stacked {
+        window,
+        pid,
+        bounds: Rect::new(x, 0.0, 100.0, 100.0),
+        system: false,
+    };
+    let covered = [at(1, 10, 50.0), at(2, 20, 0.0)];
+    assert_eq!(
+        bring_forward(&covered, 2, 20, USER),
+        Forward::Raise(vec![2])
+    );
+    // Beside it, in front of it already, or not on the display.
+    let beside = [at(1, 10, 200.0), at(2, 20, 0.0)];
+    assert_eq!(bring_forward(&beside, 2, 20, USER), Forward::Clear);
+    assert_eq!(bring_forward(&covered, 1, 10, USER), Forward::Clear);
+    assert_eq!(bring_forward(&covered, 3, 30, USER), Forward::Clear);
+    assert_eq!(bring_forward(&covered, 2, 30, USER), Forward::Clear);
+    // Its app's dialog stays above it, and alone covers nothing.
+    let dialog = [
+        at(4, 20, 0.0),
+        at(1, 10, 0.0),
+        at(3, 20, 0.0),
+        at(2, 20, 0.0),
+    ];
+    assert_eq!(
+        bring_forward(&dialog, 2, 20, USER),
+        Forward::Raise(vec![2, 3, 4])
+    );
+    assert_eq!(bring_forward(&dialog[2..], 2, 20, USER), Forward::Clear);
+    // Nothing goes above the user's front app.
+    for front in [Some(10), Some(20), None] {
+        assert_eq!(bring_forward(&covered, 2, 20, front), Forward::Stuck);
+    }
+    // Nor above a macOS prompt, be it over another window of the app.
+    let prompt = |x| Stacked {
+        system: true,
+        ..at(5, 50, x)
+    };
+    let over_it = [prompt(50.0), at(2, 20, 0.0)];
+    assert_eq!(bring_forward(&over_it, 2, 20, USER), Forward::Stuck);
+    let over_dialog = [
+        prompt(300.0),
+        at(3, 20, 300.0),
+        at(1, 10, 0.0),
+        at(2, 20, 0.0),
+    ];
+    assert_eq!(bring_forward(&over_dialog, 2, 20, USER), Forward::Stuck);
+    let elsewhere = [prompt(300.0), at(1, 10, 0.0), at(2, 20, 0.0)];
+    assert_eq!(
+        bring_forward(&elsewhere, 2, 20, USER),
+        Forward::Raise(vec![2])
+    );
+}

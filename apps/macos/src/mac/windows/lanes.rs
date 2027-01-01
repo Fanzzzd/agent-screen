@@ -3,7 +3,9 @@ use super::recovery::Recovered;
 use super::{all, confirmed_on_user_display, place_if, recover_if, space_eligible_owner};
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use agent_screen_model::placement::{RaiseStep, raise_step, user_window_below};
+use agent_screen_model::placement::{
+    Forward, RaiseStep, bring_forward, raise_step, user_window_below,
+};
 use agent_screen_model::stranding::{Placement, Return};
 /// What Agent Screen knows of windows the user took back, and a lane per
 /// window for the OS calls that move it. A move for the agent, a frame
@@ -570,6 +572,78 @@ pub(crate) fn raise_on_display_if(
             Ok(raise_in_lane_if(target, display, &still_valid))
         })
         .unwrap_or(RaiseStep::Returned)
+}
+
+/// Raise `target` above the other apps' windows that cover it on Agent
+/// Display `display`, with `AXRaise`, which puts a background app's window
+/// right below those of the user's front app and activates nothing. A page
+/// of Chromium's that another window covers stops drawing and refuses focus
+/// and keys, and a click at its place goes to what covers it. Its app's own
+/// windows stay above it (`placement::bring_forward`); when one of those is
+/// no window Accessibility can raise, as a file panel, nothing moves. Each
+/// raise is in the window's lane, on a fresh read of the display. False when
+/// it raised some of them and they don't show in their order. Blocking.
+pub(crate) fn bring_forward_if(
+    target: WindowTarget,
+    display: DisplayId,
+    still_valid: impl Fn() -> bool,
+) -> bool {
+    if cg::window_display_role(display) != crate::model::DisplayRole::Agent {
+        return true;
+    }
+    let order = || crate::mac::input::stacked_on(cg::display_bounds(display));
+    let plan = || {
+        let front = crate::mac::app::frontmost_pid();
+        bring_forward(&order(), target.window_id, target.pid, front)
+    };
+    let raises = match plan() {
+        Forward::Clear | Forward::Stuck => return true,
+        Forward::Raise(windows) => windows,
+    };
+    let found: Option<Vec<_>> = raises
+        .iter()
+        .map(|&window_id| {
+            let seen = times_returned(window_id);
+            let pid = target.pid;
+            ax::window_element(WindowTarget { pid, window_id }).map(|e| (window_id, seen, e))
+        })
+        .collect();
+    let Some(found) = found else {
+        return true;
+    };
+    // The lookups may have waited on the app.
+    if plan() != Forward::Raise(raises.clone()) {
+        return true;
+    }
+    for (window_id, seen, element) in &found {
+        let here = || {
+            still_valid()
+                && crate::mac::app::frontmost_pid().is_some_and(|front| front != target.pid)
+                && order().iter().any(|w| w.window == *window_id)
+        };
+        let raised = LANES.unless_returned_since(*window_id, *seen, false, || {
+            // An app may raise it and answer that it can't, as Calculator
+            // does: the order below tells.
+            Ok(ax::perform_if(element, "AXRaise", here).is_some())
+        });
+        if raised != Ok(true) {
+            return false;
+        }
+    }
+    // The raise is done before WindowServer shows the new order: input sent
+    // right away still goes to the window that covered this one.
+    for _ in 0..40 {
+        let shown = order();
+        let own = shown.iter().rev().map(|w| &w.window);
+        let kept = own.filter(|w| raises.contains(w)).eq(&raises);
+        if kept && plan() == Forward::Clear {
+            let id = target.window_id;
+            tracing::info!(window = id, "uncovered on its Agent Display");
+            return true;
+        }
+        std::thread::sleep(std::time::Duration::from_millis(5));
+    }
+    false
 }
 
 /// Put the user's focused window back above `target` before the agent's

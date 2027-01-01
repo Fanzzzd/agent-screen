@@ -3,6 +3,7 @@ use crate::mac::cg;
 use crate::model::{Rect, WindowTarget};
 use agent_screen_model::key_window::{Focus, Lost, keys_fallback};
 use agent_screen_model::open_menu::{Framed, press_reaches};
+use agent_screen_model::placement::Stacked;
 use objc2_core_graphics::{CGWindowLevelForKey, CGWindowLevelKey};
 use std::time::{Duration, Instant};
 
@@ -384,6 +385,35 @@ pub(crate) fn hosted_panel_host_ids() -> std::collections::HashSet<u32> {
             .filter(|h| h.target != h.host && h.content.is_none())
             .map(|h| h.host),
     )
+}
+
+/// The normal windows whose middle is in `area`, front to back, each with
+/// the app it belongs to: a file panel another process draws is the asking
+/// app's.
+pub(crate) fn stacked_on(area: Rect) -> Vec<Stacked> {
+    hits()
+        .into_iter()
+        .filter(|h| h.layer == 0 && area.contains(h.bounds.mid()))
+        .map(|h| Stacked {
+            window: h.host.window_id,
+            pid: h.host.pid,
+            bounds: h.bounds,
+            system: of_system(h.host.pid),
+        })
+        .collect()
+}
+
+/// Whether a process's windows are macOS's own; one that is no app macOS
+/// knows counts too.
+fn of_system(pid: i32) -> bool {
+    use crate::mac::app::{bundle_id, executable_name};
+    match (bundle_id(pid), executable_name(pid)) {
+        (None, None) => true,
+        (id, name) => agent_screen_model::alerts::is_system_window(
+            id.as_deref(),
+            name.as_deref().unwrap_or_default(),
+        ),
+    }
 }
 
 /// The windows among `hosts`, each at the frame and layer of a remote view,
