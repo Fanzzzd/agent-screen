@@ -211,23 +211,23 @@ pub(crate) fn snapshot(
     root: Option<Element>,
     max_depth: Option<usize>,
 ) -> Result<Snapshot, SnapshotError> {
+    let window = window_or_sheet(target).ok_or(SnapshotError::WindowUnavailable)?;
     if let Some(root) = &root {
-        window_or_sheet(target).ok_or(SnapshotError::WindowUnavailable)?;
         belongs(root, target, false).as_root()?;
     }
-    walked(target, origin, scale, root, max_depth)
+    Ok(walked(target, window, origin, scale, root, max_depth))
 }
 
-/// As [`snapshot`], but takes any `root`: also one in a menu, which has no
-/// window.
+/// As [`snapshot`], in the target's `window`, but takes any `root`: also one
+/// in a menu, which has no window.
 fn walked(
     target: WindowTarget,
+    window: Element,
     origin: (f64, f64),
     scale: f64,
     root: Option<Element>,
     max_depth: Option<usize>,
-) -> Result<Snapshot, SnapshotError> {
-    let window = window_or_sheet(target).ok_or(SnapshotError::WindowUnavailable)?;
+) -> Snapshot {
     ask_for_web_tree(target.pid, &window);
     let title = string_attribute(&window, "AXTitle");
     let mut walker = TreeWalker {
@@ -312,7 +312,7 @@ fn walked(
     if walker.partial_read {
         truncation |= TruncationReasons::PARTIAL_READ;
     }
-    Ok(Snapshot {
+    Snapshot {
         tree: walker.lines.join("\n"),
         elements: walker.elements,
         faces: walker.faces,
@@ -320,7 +320,7 @@ fn walked(
         title,
         completeness: Completeness::from_reasons(truncation),
         depth_limited: read.depth_limited,
-    })
+    }
 }
 
 /// Whether a page no longer shows an element its app still answers for.
@@ -347,12 +347,21 @@ pub(crate) fn left_page(element: &AXUIElement, target: WindowTarget) -> bool {
 pub(crate) fn says(element: &Element, target: WindowTarget, name: &str) -> bool {
     let row = string_attribute(element, "AXRole").as_deref() == Some("AXRow");
     let depth = (!row).then_some(0);
-    walked(target, (0.0, 0.0), 1.0, Some(element.clone()), depth).is_ok_and(|now| {
-        now.completeness.is_complete()
-            && now
-                .entries()
-                .is_some_and(|entries| agent_screen_model::tree::name::says(&entries, name))
-    })
+    let Some(window) = window_or_sheet(target) else {
+        return false;
+    };
+    let now = walked(
+        target,
+        window,
+        (0.0, 0.0),
+        1.0,
+        Some(element.clone()),
+        depth,
+    );
+    now.completeness.is_complete()
+        && now
+            .entries()
+            .is_some_and(|entries| agent_screen_model::tree::name::says(&entries, name))
 }
 
 /// Whether an element is in a web page: it has an `AXWebArea` above it,
