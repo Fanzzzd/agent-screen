@@ -41,7 +41,7 @@ pub(crate) struct Step {
     /// The element's bracketed number in the latest view.
     #[serde(default, deserialize_with = "opt_whole_i64")]
     pub(crate) element: Option<i64>,
-    /// Instead of element: its whole name, exactly as the view would show it. For what an earlier step of this call brings up or moves, so you need no view in between. A control goes before text of the same name. The step fails with nothing done when several have it, or when the window is too large to read whole. Not for wait, nor for key, which goes to the field that has focus.
+    /// Instead of element: its whole name, exactly as the view would show it. For what an earlier step of this call brings up or moves, so you need no view in between. A control goes before a heading, group or text of the same name. The step fails with nothing done when several have it, or when the window is too large to read whole. Not for wait, nor for key, which goes to the field that has focus.
     pub(crate) name: Option<String>,
     /// Instead of element, for what has no number.
     pub(crate) at: Option<Coordinate>,

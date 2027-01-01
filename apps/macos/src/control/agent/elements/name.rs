@@ -10,7 +10,7 @@ use crate::core::Core;
 use crate::mac::ax;
 use crate::model::WindowTarget;
 use crate::numbers::Numbers;
-use agent_screen_model::tree::name::{Miss, find, row_of};
+use agent_screen_model::tree::name::{Miss, find, find_row};
 use gpui::{AsyncApp, Entity};
 
 pub(super) async fn number(
@@ -37,7 +37,8 @@ pub(super) async fn number(
                 "the window's elements could not all be read, so the name may not be the only one. Use element",
             )
         })?;
-    let found = find(&entries, &name).map_err(|miss| match miss {
+    let lookup = if row { find_row } else { find };
+    let place = lookup(&entries, &name).map_err(|miss| match miss {
         Miss::Nothing => {
             ControlError::not_found(format!("nothing in the window is named {name:?} now"))
         }
@@ -45,10 +46,6 @@ pub(super) async fn number(
             ControlError::invalid(format!("{n} elements are named {name:?}. Use element"))
         }
     })?;
-    let place = row
-        .then(|| row_of(&entries, found))
-        .flatten()
-        .unwrap_or(found);
     let element = snapshot.elements[place].clone();
     let face = snapshot.faces[place].clone();
     core.update(cx, |c, _| {

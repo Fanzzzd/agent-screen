@@ -1,6 +1,6 @@
 //! Running apps and screens, through AppKit.
 
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_foundation::NSString;
 use std::path::{Path, PathBuf};
 
@@ -525,6 +525,20 @@ pub(crate) fn dock_pid() -> Option<i32> {
     ))
     .firstObject()
     .map(|app| app.processIdentifier())
+}
+
+/// The apps in the Dock that run now, by name, for an agent that asked for
+/// one this Mac doesn't have.
+pub(crate) fn names_running() -> Vec<String> {
+    let mut names: Vec<String> = NSWorkspace::sharedWorkspace()
+        .runningApplications()
+        .iter()
+        .filter(|app| app.activationPolicy() == NSApplicationActivationPolicy::Regular)
+        .filter_map(|app| app.localizedName().map(|name| name.to_string()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// The running apps named `name`, as the Dock and the app switcher name
