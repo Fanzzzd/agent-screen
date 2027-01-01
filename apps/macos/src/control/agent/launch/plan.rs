@@ -299,9 +299,12 @@ pub(super) async fn resolve_app(
     let asked = name.to_string();
     match off(cx, move || app::resolve_detailed(&asked)).await {
         Ok(path) => Ok(path),
-        Err(AppLookupError::NotFound) => Err(ControlError::not_found(format!(
-            "no app named {name}; give its bundle id, or the absolute path of its .app bundle if Launch Services doesn't list it, as for a build under /tmp"
-        ))),
+        Err(AppLookupError::NotFound) => {
+            let running = off(cx, app::names_running).await.join(", ");
+            Err(ControlError::not_found(format!(
+                "no app named {name}; give its bundle id, or the absolute path of its .app bundle if Launch Services doesn't list it, as for a build under /tmp. Running now: {running}"
+            )))
+        }
         Err(AppLookupError::Ambiguous(candidates)) => {
             let list = candidates
                 .iter()

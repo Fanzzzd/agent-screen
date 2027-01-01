@@ -22,13 +22,14 @@ pub enum Miss {
 }
 
 /// The place of the one element whose whole name is `name`. A control goes
-/// before text of the same name, which is its caption or its own words.
+/// before a group or heading of the same name, and those before text: each is
+/// a caption of the one before it, or holds its words.
 pub fn find(entries: &[Entry<'_>], name: &str) -> Result<usize, Miss> {
     let name = plain(name);
     if name.is_empty() {
         return Err(Miss::Nothing);
     }
-    let (mut texts, mut controls) = (Vec::new(), Vec::new());
+    let (mut controls, mut captions, mut texts) = (Vec::new(), Vec::new(), Vec::new());
     for (i, entry) in entries.iter().enumerate() {
         if entry.words.is_none_or(|words| plain(words) != name) {
             continue;
@@ -36,10 +37,14 @@ pub fn find(entries: &[Entry<'_>], name: &str) -> Result<usize, Miss> {
         match entry.role {
             "AXWindow" | "AXSheet" | "AXWebArea" => {}
             "AXStaticText" => texts.push(i),
+            "AXGroup" | "AXHeading" => captions.push(i),
             _ => controls.push(i),
         }
     }
-    let found = if controls.is_empty() { texts } else { controls };
+    let found = [controls, captions, texts]
+        .into_iter()
+        .find(|places| !places.is_empty())
+        .unwrap_or_default();
     match found[..] {
         [] => Err(Miss::Nothing),
         [one] => Ok(one),
@@ -108,8 +113,19 @@ mod tests {
             entry("AXButton", "Delete\" permanently", 1),
             entry("AXButton", "Two\nlines\u{200E}", 1),
             entry("AXGroup", "", 1),
+            entry("AXGroup", "Status", 1),
+            entry("AXStaticText", "Status", 2),
+            entry("AXPopUpButton", "Status", 1),
+            entry("AXHeading", "Sign in", 1),
+            entry("AXStaticText", "Sign in", 2),
+            entry("AXButton", "Sign in", 1),
+            entry("AXHeading", "Report", 1),
+            entry("AXStaticText", "Report", 2),
         ];
         for (name, found) in [
+            ("Status", Ok(13)),
+            ("Sign in", Ok(16)),
+            ("Report", Ok(17)),
             ("Email", Ok(2)),
             (" Save ", Ok(3)),
             ("Total", Ok(5)),

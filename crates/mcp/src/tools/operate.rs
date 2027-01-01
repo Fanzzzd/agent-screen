@@ -51,7 +51,7 @@ async fn run(
     cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let steps = p.steps.unwrap_or_default();
-    let at = match (p.app, p.window, control.operating(&session.key)) {
+    let mut at = match (p.app, p.window, control.operating(&session.key)) {
         (Some(app), ..) => {
             let (display, _) = windows::own_display(session, control, cancel).await?;
             *on = Some(display);
@@ -110,6 +110,9 @@ async fn run(
         }
         if n < total {
             let front = run.front().await.map_err(|error| ran_before(error, n))?;
+            if front == Some(at.window) {
+                at.front = front;
+            }
             if front != at.front {
                 let why = front.map_or("the window closed", |_| "another window came up");
                 stopped = Some(format!("{}Stopped there: {why}.", ran(n)));

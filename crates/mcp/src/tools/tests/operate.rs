@@ -98,6 +98,33 @@ async fn steps_go_on_in_the_same_window_until_another_comes_up() {
 }
 
 #[tokio::test]
+async fn steps_go_on_when_their_own_window_comes_to_the_front() {
+    let mut script = opening();
+    script.extend([
+        ("elementAction", Ok(json!({}))),
+        ("listWindows", Ok(windows(&[9, 5]))),
+        ("elementAction", Ok(json!({}))),
+        ("listWindows", Ok(windows(&[5, 9]))),
+        ("listWindows", Ok(windows(&[5, 9]))),
+        ("windowState", Ok(state(5, FORM))),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let (control, calls) = scripted(script);
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let steps = args(json!({ "window": 9, "steps": [
+        { "do": "set", "element": 1, "text": "Ada" },
+        { "do": "set", "element": 2, "text": "Lovelace" },
+        { "do": "set", "element": 3, "text": "London" },
+    ] }));
+    let said = said(&call("operate", &steps, &control).await.unwrap());
+    let edits = methods(&calls);
+    assert_eq!(edits.iter().filter(|m| *m == "elementAction").count(), 2);
+    assert!(said.contains("Steps 1 to 2 ran"), "{said}");
+    assert!(said.contains("another window came up"), "{said}");
+}
+
+#[tokio::test]
 async fn a_failed_step_still_shows_the_window() {
     let mut script = opening();
     script.extend([
