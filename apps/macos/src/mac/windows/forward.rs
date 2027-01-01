@@ -79,10 +79,11 @@ pub(crate) fn bring_forward_if(
     // The lookups, the lane and the App Turn may all have waited, and the app
     // may have opened a dialog meanwhile.
     let target_may = {
-        let planned = planned.clone();
-        move || still_valid() && spot.plan() == planned && spot.raisable(window)
+        let (planned, still_valid) = (planned.clone(), still_valid.clone());
+        // The reads take time in which the user may take over, so that is last.
+        move || spot.plan() == planned && spot.raisable(window) && still_valid()
     };
-    let raise_all = || {
+    let raise_all = |clicked: bool| {
         found.iter().all(|(window_id, seen, element)| {
             // Once the window is up, its app's others follow even if the user
             // takes over: stopping between them leaves a dialog behind it.
@@ -98,7 +99,13 @@ pub(crate) fn bring_forward_if(
                 // does: the order below tells.
                 ax::perform_if(element, "AXRaise", here).is_some()
             });
-            let up = raised || (*window_id == window && spot.plan() == Forward::Clear);
+            // The click alone may have brought it up, even if the user took
+            // over since.
+            let up = raised
+                || (*window_id == window
+                    && spot.raisable(window)
+                    && spot.plan() == Forward::Clear
+                    && (clicked || still_valid()));
             if !up {
                 tracing::info!(window = window_id, ?planned, now = ?spot.plan(), "was not raised");
             }
@@ -119,7 +126,7 @@ pub(crate) fn bring_forward_if(
             up
         })
     };
-    if !raise_all() {
+    if !raise_all(false) {
         return false;
     }
     let plain = shows_within(8);
@@ -128,7 +135,7 @@ pub(crate) fn bring_forward_if(
         let may = target_may.clone();
         // In no lane: the input thread may itself wait for one.
         forwarder.click_outside(target, move || times_returned(window) == seen && may())
-            && raise_all()
+            && raise_all(true)
             && shows_within(40)
     };
     note_reordered();

@@ -50,6 +50,11 @@ async fn run(
     control: &Control,
     cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
+    if p.open.is_some() && p.app.is_none() {
+        return Err(ControlError::invalid(
+            "give app with open: the app that opens it",
+        ));
+    }
     let steps = p.steps.unwrap_or_default();
     let window = p.window.filter(|_| p.open.is_none());
     let mut at = match (p.app, window, control.operating(&session.key)) {

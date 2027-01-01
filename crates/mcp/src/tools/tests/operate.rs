@@ -610,3 +610,20 @@ async fn a_name_a_step_has_no_use_for_stops_before_it() {
         assert!(!methods(&calls).contains(&"key".to_string()));
     }
 }
+
+#[tokio::test]
+async fn something_to_open_needs_its_app_and_runs_no_step_elsewhere() {
+    let (control, calls) = scripted(operated(vec![]));
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let before = methods(&calls).len();
+    let bare = args(json!({
+        "window": 5, "open": "/tmp/a.txt", "steps": [{ "do": "key", "text": "Return" }]
+    }));
+    let refused = call("operate", &bare, &control)
+        .await
+        .err()
+        .expect("open needs app");
+    assert!(refused.message.contains("give app"), "{}", refused.message);
+    assert_eq!(methods(&calls).len(), before);
+}

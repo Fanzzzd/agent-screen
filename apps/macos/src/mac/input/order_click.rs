@@ -55,7 +55,7 @@ fn click(target: WindowTarget, go: impl Fn() -> bool, allowed: impl FnOnce() -> 
     let (Some(down), Some(up)) = (event(button.down()), event(button.up())) else {
         return false;
     };
-    if !deliver_guarded(&down, target.pid, false, &go, || go() && allowed()) {
+    if !deliver_guarded(&down, target.pid, false, &go, || allowed() && go()) {
         return false;
     }
     std::thread::sleep(HELD);
