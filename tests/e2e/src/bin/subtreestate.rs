@@ -98,8 +98,10 @@ fn test(electron: &std::path::Path) -> Result<()> {
     }
     let first = numbered(&full, "Conversation 0").context("first conversation element")?;
     check(
-        "the native default read exhausts its budget before the later pane",
-        full.first_text().contains("truncated") && numbered(&full, "Message pane").is_none(),
+        "a full read leaves the long list and still reads the pane after it",
+        full.first_text().contains("truncated")
+            && full.first_text().contains("more inside")
+            && numbered(&full, "Message pane").is_some(),
         format!(
             "{} bytes, pane {:?}",
             full.first_text().len(),

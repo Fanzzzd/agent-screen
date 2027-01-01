@@ -26,6 +26,9 @@ pub struct Scope {
 }
 
 pub const MAX_ELEMENTS: usize = 400;
+/// What a read takes past [`MAX_ELEMENTS`] once it leaves the longest list,
+/// such as the toolbar after a sidebar.
+pub const MAX_AFTER_LIST: usize = 100;
 pub const MAX_VISITS: usize = 3000;
 pub const MAX_DEPTH: usize = 40;
 
@@ -59,7 +62,8 @@ impl Walk {
     }
 }
 
-/// A named element whose children were not read.
+/// A named element whose children were not read, or the rest of a list the
+/// read left.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cut {
     /// The element's place among the named elements read, from 0.
@@ -85,7 +89,8 @@ pub fn cut_line(cut: &Cut) -> String {
 
 /// Bounded depth-first traversal used by accessibility snapshots. The
 /// depth cut happens before descendants are read, so an earlier long
-/// list cannot spend the element budget on rows the caller omitted.
+/// list cannot spend the element budget on rows the caller omitted. At the
+/// budget it leaves the longest list for what comes after it.
 pub fn walk<E>(
     root: E,
     max_depth: Option<usize>,
@@ -104,13 +109,36 @@ pub fn walk_until<E>(
     mut read: impl FnMut(&E, usize) -> Option<Branch<E>>,
 ) -> Walk {
     let mut result = Walk::default();
-    let mut pending = vec![(root, 0)];
-    while let Some((element, depth)) = pending.pop() {
+    let mut limit = MAX_ELEMENTS;
+    let mut pending = vec![Pending {
+        next: Next::Read(root),
+        depth: 0,
+        list: 0,
+    }];
+    loop {
+        if limit == MAX_ELEMENTS && result.named == limit && leave_longest_list(&mut pending) {
+            result.truncation |= TruncationReasons::NODE_CAP;
+            limit += MAX_AFTER_LIST;
+        }
+        let Some(Pending { next, depth, .. }) = pending.pop() else {
+            break;
+        };
+        let element = match next {
+            Next::Read(element) => element,
+            Next::Left(children) => {
+                result.cuts.push(Cut {
+                    after: result.named - 1,
+                    depth,
+                    children,
+                });
+                continue;
+            }
+        };
         if expired() {
             result.truncation |= TruncationReasons::TIME_BUDGET;
             break;
         }
-        if result.named == MAX_ELEMENTS || result.visited == MAX_VISITS {
+        if result.named == limit || result.visited == MAX_VISITS {
             result.truncation |= TruncationReasons::NODE_CAP;
             break;
         }
@@ -136,16 +164,53 @@ pub fn walk_until<E>(
                 });
             }
         } else {
-            pending.extend(
-                branch
-                    .children
-                    .into_iter()
-                    .rev()
-                    .map(|child| (child, next_depth)),
-            );
+            pending.extend(branch.children.into_iter().rev().map(|element| Pending {
+                next: Next::Read(element),
+                depth: next_depth,
+                list: result.visited,
+            }));
         }
     }
     result
+}
+
+/// A place in the tree the read still comes to.
+struct Pending<E> {
+    next: Next<E>,
+    depth: usize,
+    /// The same for all children of one element.
+    list: usize,
+}
+
+enum Next<E> {
+    Read(E),
+    /// Where a list was left, with this many of its elements unread.
+    Left(usize),
+}
+
+/// Leave what is unread of the longest list, if there is more than that list.
+/// What its last element read holds still comes before the place it was left.
+fn leave_longest_list<E>(pending: &mut Vec<Pending<E>>) -> bool {
+    let Some(longest) = pending
+        .chunk_by(|a, b| a.list == b.list)
+        .max_by_key(|list| list.len())
+    else {
+        return false;
+    };
+    let (list, depth, children) = (longest[0].list, longest[0].depth, longest.len());
+    if children == pending.len() {
+        return false;
+    }
+    let Some(at) = pending.iter().position(|p| p.list == list) else {
+        return false;
+    };
+    let left = Pending {
+        next: Next::Left(children),
+        depth,
+        list,
+    };
+    pending.splice(at..at + children, [left]);
+    true
 }
 
 /// Whether a current parent chain reaches the requested window. Detached

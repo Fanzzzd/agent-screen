@@ -207,7 +207,7 @@ fn wait_truncation_note(completeness: Completeness) -> String {
     let reasons = completeness.reasons();
     if reasons.is_empty() || reasons == TruncationReasons::NODE_CAP {
         format!(
-            " A read stopped at its budget of {} elements, so elements past it are not watched and none counts as gone; pass root to watch the part you need.",
+            " A read reached its budget of {} elements, so the ones it left out are not watched and none counts as gone; pass root to watch the part you need.",
             agent_screen_model::tree::MAX_ELEMENTS
         )
     } else {
