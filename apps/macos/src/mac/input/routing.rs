@@ -387,6 +387,18 @@ pub(crate) fn hosted_panel_host_ids() -> std::collections::HashSet<u32> {
     )
 }
 
+static REORDERED: parking_lot::Mutex<Option<Instant>> = parking_lot::Mutex::new(None);
+
+/// Agent Screen raised windows: a list of them read before now has the old
+/// order.
+pub(crate) fn note_reordered() {
+    *REORDERED.lock() = Some(Instant::now());
+}
+
+pub(super) fn reordered_since(read: Instant) -> bool {
+    REORDERED.lock().is_some_and(|at| at >= read)
+}
+
 /// The normal windows whose middle is in `area`, front to back, each with
 /// the app it belongs to: a file panel another process draws is the asking
 /// app's.

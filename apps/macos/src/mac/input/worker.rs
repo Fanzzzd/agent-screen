@@ -5,7 +5,7 @@ use super::forwarder::AgentStop;
 use super::hand_back::Restore;
 use super::held_chord::HeldKey;
 use super::hover::Hover;
-use super::routing::{Hit, hits, topmost_hit_in};
+use super::routing::{Hit, hits, reordered_since, topmost_hit_in};
 use super::stamping::stamp_routing;
 use super::{Admit, Button, Refused, SSEventSetIntegerField};
 use crate::model::WindowTarget;
@@ -212,14 +212,14 @@ impl Worker {
     }
 
     /// Topmost window at a global point in visual Z-order (`M2`). Moves and
-    /// scrolls reuse a list up to 100 ms old; clicks always query WindowServer.
+    /// scrolls reuse a list up to 100 ms old, unless windows were raised
+    /// since; clicks always query WindowServer.
     pub(super) fn hit(&mut self, at: (f64, f64), fresh: bool) -> Option<Hit> {
         let now = Instant::now();
         let reuse = !fresh
-            && self
-                .cache
-                .as_ref()
-                .is_some_and(|(_, t)| now - *t < Duration::from_millis(100));
+            && self.cache.as_ref().is_some_and(|(_, t)| {
+                now - *t < Duration::from_millis(100) && !reordered_since(*t)
+            });
         if !reuse {
             self.cache = Some((hits(), now));
         }

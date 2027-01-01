@@ -640,12 +640,14 @@ pub(crate) fn bring_forward_if(
         let own = shown.iter().rev().map(|w| &w.window);
         let kept = own.filter(|w| raises.contains(w)).eq(&raises);
         if kept && plan() == Forward::Clear {
+            crate::mac::input::note_reordered();
             let id = target.window_id;
             tracing::info!(window = id, "uncovered on its Agent Display");
             return true;
         }
         std::thread::sleep(std::time::Duration::from_millis(5));
     }
+    crate::mac::input::note_reordered();
     false
 }
 
