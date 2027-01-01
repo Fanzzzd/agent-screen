@@ -263,12 +263,11 @@ impl Core {
                     released = true;
                     false
                 });
-                let (ready, most) = agent_screen_model::spares::standing(
+                let (ready, usable) = agent_screen_model::spares::standing(
                     core.last_used.map(|t| t.elapsed()),
                     core.started_at.elapsed(),
                     SPARES,
                 );
-                let warm = ready > 0;
                 let raw: Vec<_> = core
                     .spares
                     .iter()
@@ -279,7 +278,8 @@ impl Core {
                     .iter()
                     .filter_map(|&id| Self::online_unit_in(id, &online))
                     .collect();
-                let keep = agent_screen_model::spares::keep_spares(&infos, warm, most, &live_units);
+                let keep =
+                    agent_screen_model::spares::keep_spares(&infos, usable, SPARES, &live_units);
                 let mut kept = Vec::new();
                 let mut kept_infos = Vec::new();
                 for ((spare, info), stay) in std::mem::take(&mut core.spares)
@@ -296,7 +296,7 @@ impl Core {
                     }
                 }
                 core.spares = kept;
-                if !warm
+                if ready == 0
                     && core.displays.virtual_displays().next().is_none()
                     && core.spares.is_empty()
                 {
@@ -308,8 +308,7 @@ impl Core {
                     core.repark(cx);
                 }
                 // One at a time, a tidy apart. A frozen spare is no spare.
-                if warm
-                    && agent_screen_model::spares::pool(&kept_infos) < ready
+                if agent_screen_model::spares::pool(&kept_infos) < ready
                     && !core.warming
                     && display::creation_refusal().is_none()
                     && core.budget_allows().is_ok()

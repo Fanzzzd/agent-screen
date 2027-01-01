@@ -57,7 +57,7 @@ fn overhanging_and_covered_spares_cause_zero_tidy_churn_while_pick_spare_skips_c
                     frozen: false,
                 },
             ];
-            let keep = keep_spares(&pool, true, MAX_SPARES, &[7]);
+            let keep = keep_spares(&pool, MAX_SPARES, MAX_SPARES, &[7]);
             let released_now = keep.iter().filter(|&&stay| !stay).count();
             let remaining = keep.iter().filter(|&&stay| stay).count();
             releases += released_now;
