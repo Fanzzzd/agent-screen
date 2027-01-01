@@ -23,7 +23,7 @@ use super::takeover::{
 };
 use super::user_display::{DisplayBinding, is_user_display, use_display, user_displays_off};
 use super::windows::place::place_window_action;
-use super::windows::{list_strays, list_windows, set_disposition};
+use super::windows::{list_strays, list_windows, own_window, set_disposition};
 use super::{Args, CallMeta, Params, needs_permissions, permitted, reply, usable, waits, wire};
 use crate::control::off;
 use crate::control::server::cast::id32;
@@ -397,6 +397,9 @@ async fn route_plain(
         ControlMethod::CursorPosition => cursor_position(core, p, cx).await,
         ControlMethod::ListWindows if wire::list_windows_strays(p) => {
             list_strays(core, p, cx).await
+        }
+        ControlMethod::ListWindows if let Some(own) = wire::own_window(p) => {
+            own_window::find(core, connection, p, own, cx).await
         }
         ControlMethod::ListWindows => list_windows(core, p, cx).await,
         ControlMethod::SetDisposition => set_disposition(core, p, cx).await,

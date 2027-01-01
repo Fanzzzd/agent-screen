@@ -58,14 +58,28 @@ async fn run(
     }
     let steps = p.steps.unwrap_or_default();
     let window = p.window.filter(|_| p.open.is_none());
-    let mut at = match (p.app, window, control.operating(&session.key)) {
-        (_, Some(window), at) => find(window, at, on, session, control, cancel).await?,
-        (Some(app), _, at) => {
-            let (display, made) = windows::own_display(session, control, cancel).await?;
-            let worked_on = at.is_some_and(|at| at.display == display);
-            *on = (is_new(&made) || worked_on).then_some(display);
-            let what = (app, p.open);
-            open_on(display, what, p.user_instruction, session, control, cancel).await?
+    let at = control.operating(&session.key);
+    let own = Own {
+        session,
+        control,
+        cancel,
+        first: at.map(|at| at.display),
+    };
+    let mut at = match (p.app, window, at) {
+        (_, Some(window), _) => own.window(window).await?,
+        (Some(app), ..) => {
+            let new = p.open.is_some() || p.user_instruction.is_some();
+            let had = if new { None } else { own.app(&app).await? };
+            if let Some(at) = had {
+                at
+            } else {
+                let (display, made) = windows::own_display(session, control, cancel).await?;
+                let worked_on = control.operating(&session.key).map(|at| at.display);
+                let is_new = made["reused"] != true;
+                *on = (is_new || worked_on == Some(display)).then_some(display);
+                let what = (app, p.open);
+                open_on(display, what, p.user_instruction, session, control, cancel).await?
+            }
         }
         (None, None, Some(at)) => at,
         (None, None, None) => {
@@ -189,92 +203,60 @@ fn opened_menu(reply: &Object) -> bool {
         || reply.get("popup").is_some_and(|v| v["windowId"].is_u64())
 }
 
-/// Whether `create_display` made the display for this call.
-fn is_new(made: &Value) -> bool {
-    made["reused"] != true
+/// Looks for a window this session already has on any of its displays.
+struct Own<'a> {
+    session: &'a Session,
+    control: &'a Control,
+    cancel: &'a CancellationToken,
+    /// The display to look on before the others.
+    first: Option<i64>,
 }
 
-/// The display of this session that has `window`: the one it worked on last,
-/// `at`, or another.
-async fn find(
-    window: i64,
-    at: Option<Operating>,
-    on: &mut Option<i64>,
-    session: &Session,
-    control: &Control,
-    cancel: &CancellationToken,
-) -> Result<Operating, ControlError> {
-    *on = at.map(|at| at.display);
-    let mut displays: Vec<i64> = on.iter().copied().collect();
-    let mut asked = false;
-    loop {
-        for &display in &displays {
-            let windows = match listed(control, display, cancel).await {
-                Err(error) if error.code == "ended" && !asked => continue,
-                windows => windows?,
-            };
-            if windows.contains(&window) {
-                let front = windows.first().copied();
-                return Ok(Operating {
-                    display,
-                    window,
-                    front,
-                });
-            }
-        }
-        if asked {
-            return Err(ControlError::new(
+impl Own<'_> {
+    async fn app(&self, app: &str) -> Result<Option<Operating>, ControlError> {
+        self.find(OwnWindowRequest {
+            own_window_of: Some(app.into()),
+            ..OwnWindowRequest::default()
+        })
+        .await
+    }
+
+    async fn window(&self, window: i64) -> Result<Operating, ControlError> {
+        let found = self
+            .find(OwnWindowRequest {
+                own_window: Some(window),
+                ..OwnWindowRequest::default()
+            })
+            .await?;
+        found.ok_or_else(|| {
+            ControlError::new(
                 "not_found",
                 format!(
                     "window {window} is not on a display of this session, so no step ran. Give app instead"
                 ),
-            ));
-        }
-        asked = true;
-        let (latest, made) = windows::own_display(session, control, cancel).await?;
-        if is_new(&made) {
-            *on = Some(latest);
-        }
-        let others = made["displays"].as_array().into_iter().flatten();
-        displays = std::iter::once(latest)
-            .chain(
-                others
-                    .filter_map(|d| d["display_id"].as_i64())
-                    .filter(|&id| id != latest),
             )
-            .collect();
+        })
     }
-}
 
-/// The window of `app` that this session already has, in front on `display`
-/// or else on another of its displays.
-async fn own_window(
-    display_id: i64,
-    app: &str,
-    control: &Control,
-    cancel: &CancellationToken,
-) -> Result<Option<Operating>, ControlError> {
-    let request = OwnWindowRequest {
-        display_id,
-        own_window_of: app.into(),
-    };
-    let reply = control
-        .call_cancellable(ControlMethod::LaunchApp, &request, cancel)
-        .await?;
-    let found = reply.get("window").and_then(|w| w["windowId"].as_i64());
-    let Some(window) = found else {
-        return Ok(None);
-    };
-    let display = reply
-        .get("displayId")
-        .and_then(Value::as_i64)
-        .unwrap_or(display_id);
-    let front = front_of(control, display, cancel).await?;
-    Ok(Some(Operating {
-        display,
-        window,
-        front,
-    }))
+    async fn find(&self, what: OwnWindowRequest) -> Result<Option<Operating>, ControlError> {
+        let request = OwnWindowRequest {
+            session_key: self.session.key.clone(),
+            first_display: self.first,
+            ..what
+        };
+        let reply = self
+            .control
+            .call_cancellable(ControlMethod::ListWindows, &request, self.cancel)
+            .await?;
+        let id = |key| reply.get(key).and_then(Value::as_i64);
+        Ok(id("displayId")
+            .zip(id("windowId"))
+            .map(|(display, window)| Operating {
+                display,
+                window,
+                front: id("frontWindowId"),
+            }))
+    }
 }
 
 /// What to do when the running app's windows are all on the user's screen
@@ -282,8 +264,7 @@ async fn own_window(
 const ON_USERS_SCREEN: &str = "The app is running, its window is on the user's screen and it opens no second one; nothing was moved. If the user told you in this chat to take that window, call operate again with the app and user_instruction, their words quoted exactly. Otherwise call place_window with the app's name, which asks the user as their Autonomy Mode requires, and then operate again.";
 
 /// Puts `app` on this session's display: the user's open window when they
-/// asked for work in it, else the one the session already has there, else a
-/// window of its own.
+/// asked for work in it, else a window of its own.
 async fn open_on(
     display: i64,
     (app, open): (String, Option<String>),
@@ -293,12 +274,6 @@ async fn open_on(
     cancel: &CancellationToken,
 ) -> Result<Operating, ControlError> {
     let args = |value: Value| -> Object { value.as_object().cloned().unwrap_or_default() };
-    if user_instruction.is_none()
-        && open.is_none()
-        && let Some(at) = own_window(display, &app, control, cancel).await?
-    {
-        return Ok(at);
-    }
     let opened = if user_instruction.is_some() && open.is_none() {
         let args = args(
             json!({ "display_id": display, "app": app, "user_instruction": user_instruction }),

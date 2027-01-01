@@ -7,7 +7,6 @@ mod first_window;
 mod hidden_recovery;
 mod late_document;
 mod open_window;
-mod own_window;
 pub(super) mod plan;
 mod reply;
 pub(super) mod running;
@@ -745,9 +744,6 @@ pub(super) async fn launch_app(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    if let Some(app) = super::wire::own_window_of(p) {
-        return own_window::find(core, p, &app, cx).await;
-    }
     let id = input_display(core, p, cx).await?;
     let lifetime = core.read_with(cx, |c, _| c.displays.live_generation(id));
     let super::wire::LaunchTargetParams {

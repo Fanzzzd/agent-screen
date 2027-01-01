@@ -428,12 +428,40 @@ fn parse_input_command(
     })
 }
 
+/// An app's own windows aren't looked up here: `launchApp` opens one.
+async fn own_window(core: &Arc<Core>, asked: &OwnWindowRequest) -> Reply {
+    let Some(window) = asked.own_window else {
+        return Ok(obj(json!({})));
+    };
+    let displays: Vec<_> = core
+        .session_displays_summary(&asked.session_key)
+        .into_iter()
+        .filter_map(|(id, _)| core.get_display(id))
+        .collect();
+    tokio::task::spawn_blocking(move || {
+        displays.iter().find_map(|display| {
+            let windows = display.windows().ok()?;
+            let front = windows.first()?.id;
+            let has = windows.iter().any(|w| w.id == window);
+            has.then(
+                || json!({ "displayId": display.id, "windowId": window, "frontWindowId": front }),
+            )
+        })
+    })
+    .await
+    .map(|found| obj(found.unwrap_or_else(|| json!({}))))
+    .map_err(|e| ControlError::failed(e.to_string()))
+}
+
 async fn handle_window_and_element(
     core: &Arc<Core>,
     connection: u64,
     method: ControlMethod,
     args: &Params,
 ) -> Reply {
+    if method == ControlMethod::ListWindows && OwnWindowRequest::is(args) {
+        return own_window(core, &parse(args)?).await;
+    }
     let check_takeover = matches!(
         method,
         ControlMethod::PlaceWindow | ControlMethod::LaunchApp | ControlMethod::ElementAction
@@ -454,7 +482,6 @@ async fn handle_window_and_element(
                 .map_err(|e| ControlError::failed(e.to_string()))?
                 .map_err(|e| ControlError::not_found(e.to_string()))
         }
-        ControlMethod::LaunchApp if OwnWindowRequest::is(args) => Ok(obj(json!({}))),
         ControlMethod::LaunchApp => {
             let r: LaunchAppRequest = parse(args)?;
             let app = filled("app", r.app.unwrap_or_default())?;
