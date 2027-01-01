@@ -131,6 +131,30 @@ fn traversal_depth_discovers_a_later_sibling_without_reading_the_long_list() {
 }
 
 #[test]
+fn a_list_is_left_after_the_row_being_read() {
+    // 0 holds the title 3, the list 1 and the toolbar 2; each row holds a button.
+    let mut seen = Vec::new();
+    let read = walk(0, None, |element, depth| {
+        seen.push((*element, depth));
+        Some(Branch {
+            named: true,
+            children: match *element {
+                0 => vec![3, 1, 2],
+                1 => (1000..1800).collect(),
+                row @ 1000..1800 => vec![row + 1000],
+                _ => Vec::new(),
+            },
+        })
+    });
+    // The budget ends on a row whose button is still to come.
+    assert_eq!(seen[MAX_ELEMENTS - 1..], [(1198, 2), (2198, 3), (2, 1)]);
+    let [cut] = &read.cuts[..] else {
+        panic!("one list is left: {:?}", read.cuts);
+    };
+    assert_eq!((cut.after, cut.depth, cut.children), (400, 2, 601));
+}
+
+#[test]
 fn a_read_past_its_budget_ends() {
     let read = |lists: usize| {
         walk(0, None, |element, _| {

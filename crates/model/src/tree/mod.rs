@@ -111,21 +111,28 @@ pub fn walk_until<E>(
     let mut result = Walk::default();
     let mut limit = MAX_ELEMENTS;
     let mut pending = vec![Pending {
-        element: root,
+        next: Next::Read(root),
         depth: 0,
         list: 0,
     }];
     loop {
-        if limit == MAX_ELEMENTS
-            && result.named == limit
-            && let Some(cut) = leave_longest_list(&mut pending, result.named - 1)
-        {
+        if limit == MAX_ELEMENTS && result.named == limit && leave_longest_list(&mut pending) {
             result.truncation |= TruncationReasons::NODE_CAP;
-            result.cuts.push(cut);
             limit += MAX_AFTER_LIST;
         }
-        let Some(Pending { element, depth, .. }) = pending.pop() else {
+        let Some(Pending { next, depth, .. }) = pending.pop() else {
             break;
+        };
+        let element = match next {
+            Next::Read(element) => element,
+            Next::Left(children) => {
+                result.cuts.push(Cut {
+                    after: result.named - 1,
+                    depth,
+                    children,
+                });
+                continue;
+            }
         };
         if expired() {
             result.truncation |= TruncationReasons::TIME_BUDGET;
@@ -158,7 +165,7 @@ pub fn walk_until<E>(
             }
         } else {
             pending.extend(branch.children.into_iter().rev().map(|element| Pending {
-                element,
+                next: Next::Read(element),
                 depth: next_depth,
                 list: result.visited,
             }));
@@ -167,29 +174,43 @@ pub fn walk_until<E>(
     result
 }
 
-/// An element still to read.
+/// A place in the tree the read still comes to.
 struct Pending<E> {
-    element: E,
+    next: Next<E>,
     depth: usize,
     /// The same for all children of one element.
     list: usize,
 }
 
-/// Drop what is left of the longest list, if that leaves anything to read.
-fn leave_longest_list<E>(pending: &mut Vec<Pending<E>>, after: usize) -> Option<Cut> {
-    let longest = pending
+enum Next<E> {
+    Read(E),
+    /// Where a list was left, with this many of its elements unread.
+    Left(usize),
+}
+
+/// Leave what is unread of the longest list, if there is more than that list.
+/// What its last element read holds still comes before the place it was left.
+fn leave_longest_list<E>(pending: &mut Vec<Pending<E>>) -> bool {
+    let Some(longest) = pending
         .chunk_by(|a, b| a.list == b.list)
-        .max_by_key(|list| list.len())?;
+        .max_by_key(|list| list.len())
+    else {
+        return false;
+    };
     let (list, depth, children) = (longest[0].list, longest[0].depth, longest.len());
     if children == pending.len() {
-        return None;
+        return false;
     }
-    pending.retain(|p| p.list != list);
-    Some(Cut {
-        after,
+    let Some(at) = pending.iter().position(|p| p.list == list) else {
+        return false;
+    };
+    let left = Pending {
+        next: Next::Left(children),
         depth,
-        children,
-    })
+        list,
+    };
+    pending.splice(at..at + children, [left]);
+    true
 }
 
 /// Whether a current parent chain reaches the requested window. Detached
