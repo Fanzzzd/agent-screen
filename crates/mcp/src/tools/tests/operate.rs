@@ -375,7 +375,7 @@ async fn an_app_the_session_has_a_window_of_goes_on_there() {
 #[tokio::test]
 async fn a_window_is_found_on_any_display_of_the_session() {
     let made = json!({
-        "displayId": 3, "width": 1280, "height": 800, "scale": 1.0,
+        "displayId": 3, "width": 1280, "height": 800, "scale": 1.0, "reused": true,
         "displays": [{ "displayId": 2, "label": "a" }, { "displayId": 3, "label": "b" }],
     });
     let placed_by_another_tool = vec![
@@ -395,16 +395,17 @@ async fn a_window_is_found_on_any_display_of_the_session() {
         assert_eq!([&read["displayId"], &read["windowId"]], [2, 9]);
     }
 
-    let (control, _) = scripted(vec![
+    let (control, calls) = scripted(vec![
         ("createDisplay", Ok(made)),
         ("listWindows", Ok(windows(&[5]))),
         ("listWindows", Ok(windows(&[]))),
-        ("finishDisplay", Ok(json!({}))),
     ]);
     let Err(error) = call("operate", &args(json!({ "window": 9 })), &control).await else {
         panic!("the session has no such window");
     };
     assert!(error.message.contains("window 9"), "{}", error.message);
+    // Another tool may still work on those displays.
+    assert!(!methods(&calls).contains(&"finishDisplay".to_string()));
 }
 
 #[tokio::test]

@@ -42,7 +42,8 @@ pub(super) async fn operate(
     done
 }
 
-/// `on` is the display the call works on, as soon as there is one.
+/// `on` is the display to end if the call fails: one `operate` made or worked
+/// on, never one that only another tool uses.
 async fn run(
     p: OperateParams,
     on: &mut Option<i64>,
@@ -59,9 +60,10 @@ async fn run(
     let window = p.window.filter(|_| p.open.is_none());
     let mut at = match (p.app, window, control.operating(&session.key)) {
         (_, Some(window), at) => find(window, at, on, session, control, cancel).await?,
-        (Some(app), ..) => {
-            let (display, _) = windows::own_display(session, control, cancel).await?;
-            *on = Some(display);
+        (Some(app), _, at) => {
+            let (display, made) = windows::own_display(session, control, cancel).await?;
+            let worked_on = at.is_some_and(|at| at.display == display);
+            *on = (is_new(&made) || worked_on).then_some(display);
             let what = (app, p.open);
             open_on(display, what, p.user_instruction, session, control, cancel).await?
         }
@@ -187,6 +189,11 @@ fn opened_menu(reply: &Object) -> bool {
         || reply.get("popup").is_some_and(|v| v["windowId"].is_u64())
 }
 
+/// Whether `create_display` made the display for this call.
+fn is_new(made: &Value) -> bool {
+    made["reused"] != true
+}
+
 /// The display of this session that has `window`: the one it worked on last,
 /// `at`, or another.
 async fn find(
@@ -197,11 +204,11 @@ async fn find(
     control: &Control,
     cancel: &CancellationToken,
 ) -> Result<Operating, ControlError> {
-    let mut displays: Vec<i64> = at.iter().map(|at| at.display).collect();
+    *on = at.map(|at| at.display);
+    let mut displays: Vec<i64> = on.iter().copied().collect();
     let mut asked = false;
     loop {
         for &display in &displays {
-            *on = Some(display);
             let windows = match listed(control, display, cancel).await {
                 Err(error) if error.code == "ended" && !asked => continue,
                 windows => windows?,
@@ -225,6 +232,9 @@ async fn find(
         }
         asked = true;
         let (latest, made) = windows::own_display(session, control, cancel).await?;
+        if is_new(&made) {
+            *on = Some(latest);
+        }
         let others = made["displays"].as_array().into_iter().flatten();
         displays = std::iter::once(latest)
             .chain(

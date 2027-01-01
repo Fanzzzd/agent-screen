@@ -96,15 +96,16 @@ pub(crate) fn bring_forward_if(
         // The reads take time in which the user may take over, so that is last.
         move || spot.plan() == planned && spot.raisable(window) && still_valid()
     };
-    let raise_all = |clicked: bool| {
+    let raise_all = || {
         found.iter().all(|(window_id, seen, element)| {
-            // Once the window is up, its app's others follow even if the user
-            // takes over: stopping between them leaves a dialog behind it.
+            // Once the window shows up there, its app's others follow even if
+            // the user takes over: stopping between them leaves a dialog
+            // behind it.
             let here = || {
                 if *window_id == window {
                     target_may()
                 } else {
-                    spot.raisable(*window_id)
+                    spot.raisable(*window_id) && (still_valid() || spot.is_up())
                 }
             };
             let raised = unless_returned(*window_id, *seen, || {
@@ -112,13 +113,8 @@ pub(crate) fn bring_forward_if(
                 // does: the order below tells.
                 ax::perform_if(element, "AXRaise", here).is_some()
             });
-            // The click alone may have brought it up, even if the user took
-            // over since.
-            let up = raised
-                || (*window_id == window
-                    && !is_users(window)
-                    && spot.is_up()
-                    && (clicked || still_valid()));
+            // The click alone may have brought it up.
+            let up = raised || (*window_id == window && !is_users(window) && spot.is_up());
             if !up {
                 tracing::info!(window = window_id, ?planned, now = ?spot.plan(), "was not raised");
             }
@@ -139,7 +135,7 @@ pub(crate) fn bring_forward_if(
             up
         })
     };
-    if !raise_all(false) {
+    if !raise_all() {
         return false;
     }
     let plain = shows_within(8);
@@ -148,7 +144,7 @@ pub(crate) fn bring_forward_if(
         let may = target_may.clone();
         // In no lane: the input thread may itself wait for one.
         forwarder.click_outside(target, move || times_returned(window) == seen && may())
-            && raise_all(true)
+            && raise_all()
             && shows_within(40)
     };
     note_reordered();
