@@ -21,17 +21,14 @@ pub enum Miss {
     Several(usize),
 }
 
-/// The place of the one element whose whole name is `name`. A control goes
-/// before a group or heading of the same name, and those before text: each is
-/// a caption of the one before it, or holds its words.
-pub fn find(entries: &[Entry<'_>], name: &str) -> Result<usize, Miss> {
+/// The places of every element whose whole name is `name`: controls, then the
+/// groups and headings, then text. Each is a caption of the ones before it,
+/// or holds their words.
+fn named(entries: &[Entry<'_>], name: &str) -> [Vec<usize>; 3] {
     let name = plain(name);
-    if name.is_empty() {
-        return Err(Miss::Nothing);
-    }
     let (mut controls, mut captions, mut texts) = (Vec::new(), Vec::new(), Vec::new());
     for (i, entry) in entries.iter().enumerate() {
-        if entry.words.is_none_or(|words| plain(words) != name) {
+        if name.is_empty() || entry.words.is_none_or(|words| plain(words) != name) {
             continue;
         }
         match entry.role {
@@ -41,15 +38,42 @@ pub fn find(entries: &[Entry<'_>], name: &str) -> Result<usize, Miss> {
             _ => controls.push(i),
         }
     }
-    let found = [controls, captions, texts]
-        .into_iter()
-        .find(|places| !places.is_empty())
-        .unwrap_or_default();
-    match found[..] {
+    [controls, captions, texts]
+}
+
+fn only(places: &[usize]) -> Result<usize, Miss> {
+    match *places {
         [] => Err(Miss::Nothing),
         [one] => Ok(one),
         ref several => Err(Miss::Several(several.len())),
     }
+}
+
+/// The place of the one element whose whole name is `name`. A control goes
+/// before a group or heading of the same name, and those before text.
+pub fn find(entries: &[Entry<'_>], name: &str) -> Result<usize, Miss> {
+    let places = named(entries, name);
+    only(places.iter().find(|p| !p.is_empty()).map_or(&[], |p| p))
+}
+
+/// The place of the one row that is named `name` or holds something that is,
+/// whatever its role: no role tells one row from another. Outside rows only a
+/// control competes with a row, and with no such row it is as in [`find`].
+pub fn find_row(entries: &[Entry<'_>], name: &str) -> Result<usize, Miss> {
+    let places = named(entries, name);
+    let mut rows: Vec<usize> = places
+        .iter()
+        .flatten()
+        .filter_map(|&i| row_of(entries, i))
+        .collect();
+    if rows.is_empty() {
+        return find(entries, name);
+    }
+    let [controls, ..] = &places;
+    rows.extend(controls.iter().filter(|&&i| row_of(entries, i).is_none()));
+    rows.sort_unstable();
+    rows.dedup();
+    only(&rows)
 }
 
 /// Whether the first of `entries`, read from it down, has the whole name
@@ -168,6 +192,29 @@ mod tests {
         assert_eq!(row_of(&table, 4), Some(4));
         assert_eq!(row_of(&table, 5), None);
         assert_eq!(row_of(&table, 9), None);
+    }
+
+    #[test]
+    fn a_name_in_two_rows_is_refused_whatever_has_it() {
+        let row = entry("AXRow", "", 1);
+        let (group, button) = (
+            entry("AXGroup", "Archive", 2),
+            entry("AXButton", "Archive", 2),
+        );
+        let text = entry("AXStaticText", "Archive", 3);
+        let heading = entry("AXHeading", "Archive", 1);
+        let tab = entry("AXRadioButton", "Archive", 1);
+        for (table, found) in [
+            (&[row, group, row, button][..], Err(Miss::Several(2))),
+            (&[row, text, row, button], Err(Miss::Several(2))),
+            (&[row, group, text, button], Ok(0)),
+            (&[heading, row, text], Ok(1)),
+            (&[tab, row, text], Err(Miss::Several(2))),
+            (&[heading, tab], Ok(1)),
+            (&[row, entry("AXButton", "Done", 2)], Err(Miss::Nothing)),
+        ] {
+            assert_eq!(find_row(table, "Archive"), found, "{table:?}");
+        }
     }
 
     #[test]

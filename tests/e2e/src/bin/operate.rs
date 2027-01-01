@@ -121,6 +121,7 @@ fn test(other: &str) -> Result<()> {
         window(&second).is_ok_and(|id| id != calculator),
         second.first_text().lines().next().unwrap_or_default(),
     );
+    let result = Regex::new(r#"value="[^"\d]*56""#)?;
     let back = client.tool(
         "operate",
         json!({ "window": calculator, "steps": [
@@ -133,7 +134,7 @@ fn test(other: &str) -> Result<()> {
         "steps back in the first window all run",
         !back.is_error
             && window(&back).is_ok_and(|id| id == calculator)
-            && back.first_text().contains("56")
+            && result.is_match(back.first_text())
             && !back.first_text().contains("Stopped there"),
         back.first_text(),
     );
