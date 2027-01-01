@@ -322,6 +322,23 @@ pub struct LaunchAppRequest {
     pub environment: Option<BTreeMap<String, String>>,
 }
 
+/// Request for `launchApp` that launches nothing: it asks for the window of
+/// `app` in front on the session's displays. The reply has no `window` when
+/// there is none, as on a host that can't look it up.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnWindowRequest {
+    pub display_id: i64,
+    /// The app, as `launchApp` takes it.
+    pub own_window_of: String,
+}
+
+impl OwnWindowRequest {
+    pub fn is(args: &serde_json::Map<String, serde_json::Value>) -> bool {
+        args.contains_key("ownWindowOf")
+    }
+}
+
 /// Request for `windowAccess`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

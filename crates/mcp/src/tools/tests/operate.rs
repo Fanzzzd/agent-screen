@@ -101,6 +101,7 @@ async fn steps_go_on_in_the_same_window_until_another_comes_up() {
 async fn steps_go_on_when_their_own_window_comes_to_the_front() {
     let mut script = opening();
     script.extend([
+        ("listWindows", Ok(windows(&[5, 9]))),
         ("elementAction", Ok(json!({}))),
         ("listWindows", Ok(windows(&[9, 5]))),
         ("elementAction", Ok(json!({}))),
@@ -249,6 +250,7 @@ async fn an_app_with_no_window_runs_no_step_in_another_apps() {
     let mut script = opening();
     script.extend([
         opening().remove(0),
+        ("launchApp", Ok(json!({}))),
         (
             "launchApp",
             Ok(json!({ "note": "Notes is still starting." })),
@@ -321,6 +323,7 @@ async fn a_closed_menu_lists_its_items_to_press_next() {
 async fn keys_go_to_the_window_the_call_names() {
     let mut script = opening();
     script.extend([
+        ("listWindows", Ok(windows(&[5, 9]))),
         ("key", Ok(json!({}))),
         ("settle", Ok(json!({}))),
         ("listWindows", Ok(windows(&[5, 9]))),
@@ -335,6 +338,92 @@ async fn keys_go_to_the_window_the_call_names() {
     let calls = calls.lock();
     let (_, key) = calls.iter().find(|(method, _)| method == "key").unwrap();
     assert_eq!(key["windowId"], 9);
+}
+
+#[tokio::test]
+async fn an_app_the_session_has_a_window_of_goes_on_there() {
+    let mut script = opening();
+    script.extend([
+        opening().remove(0),
+        (
+            "launchApp",
+            Ok(json!({ "displayId": 2, "window": { "windowId": 9 } })),
+        ),
+        ("listWindows", Ok(windows(&[9]))),
+        ("elementAction", Ok(json!({}))),
+        ("settle", Ok(json!({}))),
+        ("listWindows", Ok(windows(&[9]))),
+        ("windowState", Ok(state(9, FORM))),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let (control, calls) = scripted(script);
+    let forms = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &forms, &control).await.unwrap();
+    let press = args(json!({ "app": "Notes", "steps": [{ "do": "click", "element": 2 }] }));
+    call("operate", &press, &control).await.unwrap();
+    let calls = calls.lock();
+    let asked: Vec<&Value> = calls
+        .iter()
+        .filter(|(method, _)| method == "launchApp")
+        .map(|(_, params)| params)
+        .collect();
+    assert_eq!(asked, [&json!({ "displayId": 3, "ownWindowOf": "Notes" })]);
+    let (_, press) = calls.iter().find(|(m, _)| m == "elementAction").unwrap();
+    assert_eq!([&press["displayId"], &press["windowId"]], [2, 9]);
+}
+
+#[tokio::test]
+async fn a_window_is_found_on_any_display_of_the_session() {
+    let made = json!({
+        "displayId": 3, "width": 1280, "height": 800, "scale": 1.0,
+        "displays": [{ "displayId": 2, "label": "a" }, { "displayId": 3, "label": "b" }],
+    });
+    let placed_by_another_tool = vec![
+        ("createDisplay", Ok(made.clone())),
+        ("listWindows", Ok(windows(&[]))),
+        ("listWindows", Ok(windows(&[9]))),
+        ("listWindows", Ok(windows(&[9]))),
+        ("windowState", Ok(state(9, FORM))),
+        ("finishDisplay", Ok(json!({}))),
+    ];
+    for app in [Value::Null, json!("Forms")] {
+        let (control, calls) = scripted(placed_by_another_tool.clone());
+        let look = args(json!({ "app": app, "window": 9 }));
+        call("operate", &look, &control).await.unwrap();
+        let calls = calls.lock();
+        let (_, read) = calls.iter().find(|(m, _)| m == "windowState").unwrap();
+        assert_eq!([&read["displayId"], &read["windowId"]], [2, 9]);
+    }
+
+    let (control, _) = scripted(vec![
+        ("createDisplay", Ok(made)),
+        ("listWindows", Ok(windows(&[5]))),
+        ("listWindows", Ok(windows(&[]))),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let Err(error) = call("operate", &args(json!({ "window": 9 })), &control).await else {
+        panic!("the session has no such window");
+    };
+    assert!(error.message.contains("window 9"), "{}", error.message);
+}
+
+#[tokio::test]
+async fn a_window_on_the_users_screen_is_asked_for_through_operate() {
+    let (control, _) = scripted(vec![
+        opening().remove(0),
+        ("launchApp", Ok(json!({}))),
+        (
+            "launchApp",
+            Ok(json!({ "wasRunning": true, "reason": "no_new_window" })),
+        ),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let Err(error) = call("operate", &args(json!({ "app": "Forms" })), &control).await else {
+        panic!("the window is the user's");
+    };
+    let said = error.message;
+    assert!(said.contains("call operate again"), "{said}");
+    assert!(said.contains("If the user told you in this chat"), "{said}");
 }
 
 #[tokio::test]

@@ -12,7 +12,7 @@ use super::schema::parameters::{Coordinate, DisplayIdParam, WindowIdParam, tree_
 use super::{Output, computer, displays, text, windows};
 use crate::control::{Control, ControlError, Object, Operating};
 use crate::protocol::{
-    ControlMethod, DisplayOnlyRequest, ElementActionRequest, FindElementRequest,
+    ControlMethod, DisplayOnlyRequest, ElementActionRequest, FindElementRequest, OwnWindowRequest,
 };
 use crate::session::Session;
 use serde::Deserialize as _;
@@ -51,16 +51,17 @@ async fn run(
     cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
     let steps = p.steps.unwrap_or_default();
-    let mut at = match (p.app, p.window, control.operating(&session.key)) {
+    let window = p.window.filter(|_| p.open.is_none());
+    let mut at = match (p.app, window, control.operating(&session.key)) {
+        (_, Some(window), at) => find(window, at, on, session, control, cancel).await?,
         (Some(app), ..) => {
             let (display, _) = windows::own_display(session, control, cancel).await?;
             *on = Some(display);
             let what = (app, p.open);
             open_on(display, what, p.user_instruction, session, control, cancel).await?
         }
-        (None, Some(window), Some(at)) => Operating { window, ..at },
         (None, None, Some(at)) => at,
-        (None, _, None) => {
+        (None, None, None) => {
             return Err(ControlError::invalid(
                 "give app: this session has no window open yet",
             ));
@@ -181,8 +182,93 @@ fn opened_menu(reply: &Object) -> bool {
         || reply.get("popup").is_some_and(|v| v["windowId"].is_u64())
 }
 
+/// The display of this session that has `window`: the one it worked on last,
+/// `at`, or another.
+async fn find(
+    window: i64,
+    at: Option<Operating>,
+    on: &mut Option<i64>,
+    session: &Session,
+    control: &Control,
+    cancel: &CancellationToken,
+) -> Result<Operating, ControlError> {
+    let mut displays: Vec<i64> = at.iter().map(|at| at.display).collect();
+    let mut asked = false;
+    loop {
+        for &display in &displays {
+            *on = Some(display);
+            let windows = match listed(control, display, cancel).await {
+                Err(error) if error.code == "ended" && !asked => continue,
+                windows => windows?,
+            };
+            if windows.contains(&window) {
+                let front = windows.first().copied();
+                return Ok(Operating {
+                    display,
+                    window,
+                    front,
+                });
+            }
+        }
+        if asked {
+            return Err(ControlError::new(
+                "not_found",
+                format!(
+                    "window {window} is not on a display of this session, so no step ran. Give app instead"
+                ),
+            ));
+        }
+        asked = true;
+        let (latest, made) = windows::own_display(session, control, cancel).await?;
+        let others = made["displays"].as_array().into_iter().flatten();
+        displays = std::iter::once(latest)
+            .chain(
+                others
+                    .filter_map(|d| d["display_id"].as_i64())
+                    .filter(|&id| id != latest),
+            )
+            .collect();
+    }
+}
+
+/// The window of `app` that this session already has, in front on `display`
+/// or else on another of its displays.
+async fn own_window(
+    display_id: i64,
+    app: &str,
+    control: &Control,
+    cancel: &CancellationToken,
+) -> Result<Option<Operating>, ControlError> {
+    let request = OwnWindowRequest {
+        display_id,
+        own_window_of: app.into(),
+    };
+    let reply = control
+        .call_cancellable(ControlMethod::LaunchApp, &request, cancel)
+        .await?;
+    let found = reply.get("window").and_then(|w| w["windowId"].as_i64());
+    let Some(window) = found else {
+        return Ok(None);
+    };
+    let display = reply
+        .get("displayId")
+        .and_then(Value::as_i64)
+        .unwrap_or(display_id);
+    let front = front_of(control, display, cancel).await?;
+    Ok(Some(Operating {
+        display,
+        window,
+        front,
+    }))
+}
+
+/// What to do when the running app's windows are all on the user's screen
+/// and it opens no other.
+const ON_USERS_SCREEN: &str = "The app is running, its window is on the user's screen and it opens no second one; nothing was moved. If the user told you in this chat to take that window, call operate again with the app and user_instruction, their words quoted exactly. Otherwise call place_window with the app's name, which asks the user as their Autonomy Mode requires, and then operate again.";
+
 /// Puts `app` on this session's display: the user's open window when they
-/// asked for work in it, else a window of its own.
+/// asked for work in it, else the one the session already has there, else a
+/// window of its own.
 async fn open_on(
     display: i64,
     (app, open): (String, Option<String>),
@@ -192,6 +278,12 @@ async fn open_on(
     cancel: &CancellationToken,
 ) -> Result<Operating, ControlError> {
     let args = |value: Value| -> Object { value.as_object().cloned().unwrap_or_default() };
+    if user_instruction.is_none()
+        && open.is_none()
+        && let Some(at) = own_window(display, &app, control, cancel).await?
+    {
+        return Ok(at);
+    }
     let opened = if user_instruction.is_some() && open.is_none() {
         let args = args(
             json!({ "display_id": display, "app": app, "user_instruction": user_instruction }),
@@ -212,7 +304,15 @@ async fn open_on(
         .as_i64()
         .or_else(|| opened["window"]["windowId"].as_i64())
         .ok_or_else(|| {
-            let why = opened["note"].as_str().unwrap_or_default();
+            let on_users_screen = matches!(
+                opened["reason"].as_str(),
+                Some("no_new_window" | "menus_unreadable")
+            ) && opened["windowsOn"].is_null()
+                && opened["turns"].is_null();
+            let why = match opened["note"].as_str() {
+                Some(_) if on_users_screen => ON_USERS_SCREEN,
+                note => note.unwrap_or_default(),
+            };
             let said = format!("{app} shows no window yet, so no step ran. {why}");
             ControlError::new("not_found", said.trim_end())
         })?;

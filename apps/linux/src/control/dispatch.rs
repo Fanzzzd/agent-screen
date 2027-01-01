@@ -13,8 +13,8 @@ use agent_screen_mcp::protocol::{
     AgentReadyRequest, CancelWaitForChangeRequest, ClickRequest, ControlMethod,
     CreateDisplayRequest, DisplayOnlyRequest, DragRequest, ElementActionRequest,
     FindElementRequest, FollowUpRequest, HoldKeyRequest, KeyRequest, LaunchAppRequest,
-    MouseButtonRequest, MoveRequest, PlaceWindowRequest, ReportContextRequest, ScrollRequest,
-    SetDispositionRequest, TypeRequest, WaitForChangeRequest, WindowStateRequest,
+    MouseButtonRequest, MoveRequest, OwnWindowRequest, PlaceWindowRequest, ReportContextRequest,
+    ScrollRequest, SetDispositionRequest, TypeRequest, WaitForChangeRequest, WindowStateRequest,
     ZoomScreenshotRequest,
 };
 use agent_screen_model::keychord::KeyChord;
@@ -454,6 +454,7 @@ async fn handle_window_and_element(
                 .map_err(|e| ControlError::failed(e.to_string()))?
                 .map_err(|e| ControlError::not_found(e.to_string()))
         }
+        ControlMethod::LaunchApp if OwnWindowRequest::is(args) => Ok(obj(json!({}))),
         ControlMethod::LaunchApp => {
             let r: LaunchAppRequest = parse(args)?;
             let app = filled("app", r.app.unwrap_or_default())?;

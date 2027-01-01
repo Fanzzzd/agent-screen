@@ -98,6 +98,11 @@ pub(in crate::control) fn launch_target_params(
     Ok(LaunchTargetParams { app, open })
 }
 
+/// The app an `OwnWindowRequest` asks the session's window of.
+pub(in crate::control) fn own_window_of(p: &Args<'_>) -> Option<String> {
+    p.string("ownWindowOf").filter(|s| !s.is_empty())
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(in crate::control) struct LaunchProcessParams {
     pub(in crate::control) arguments: Vec<String>,
