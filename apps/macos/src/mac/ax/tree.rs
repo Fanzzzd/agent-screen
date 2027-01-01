@@ -211,10 +211,23 @@ pub(crate) fn snapshot(
     root: Option<Element>,
     max_depth: Option<usize>,
 ) -> Result<Snapshot, SnapshotError> {
-    let window = window_or_sheet(target).ok_or(SnapshotError::WindowUnavailable)?;
     if let Some(root) = &root {
+        window_or_sheet(target).ok_or(SnapshotError::WindowUnavailable)?;
         belongs(root, target, false).as_root()?;
     }
+    walked(target, origin, scale, root, max_depth)
+}
+
+/// As [`snapshot`], but takes any `root`: also one in a menu, which has no
+/// window.
+fn walked(
+    target: WindowTarget,
+    origin: (f64, f64),
+    scale: f64,
+    root: Option<Element>,
+    max_depth: Option<usize>,
+) -> Result<Snapshot, SnapshotError> {
+    let window = window_or_sheet(target).ok_or(SnapshotError::WindowUnavailable)?;
     ask_for_web_tree(target.pid, &window);
     let title = string_attribute(&window, "AXTitle");
     let mut walker = TreeWalker {
@@ -330,11 +343,11 @@ pub(crate) fn left_page(element: &AXUIElement, target: WindowTarget) -> bool {
 }
 
 /// Whether the element, or for a row something it holds, has the whole name
-/// `name` now.
+/// `name` now. Says nothing of where it is, which [`belongs`] tells.
 pub(crate) fn says(element: &Element, target: WindowTarget, name: &str) -> bool {
     let row = string_attribute(element, "AXRole").as_deref() == Some("AXRow");
     let depth = (!row).then_some(0);
-    snapshot(target, (0.0, 0.0), 1.0, Some(element.clone()), depth).is_ok_and(|now| {
+    walked(target, (0.0, 0.0), 1.0, Some(element.clone()), depth).is_ok_and(|now| {
         now.completeness.is_complete()
             && now
                 .entries()
@@ -478,7 +491,7 @@ impl TreeWalker {
             self.elements
                 // SAFETY: `element` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
                 .push(unsafe { CFRetained::retain(NonNull::from(element)) });
-            let text = if label.is_none() {
+            let text = if face.label.is_none() {
                 text_from(&values[4])
             } else {
                 Ok(None)
@@ -653,6 +666,12 @@ mod tests {
         for why in [AXError::CannotComplete, AXError::InvalidUIElement] {
             assert!(text(error_slot(why)).entries().is_none());
         }
+        let mut values = vec![text_slot("AXStaticText")];
+        values.resize_with(10, || absent.clone());
+        values[2] = text_slot("\u{200B}");
+        values[4] = text_slot("Lunch");
+        let invisible = read_all(&values);
+        assert_eq!(invisible.entries().expect("read")[0].words, Some("Lunch"));
     }
 
     #[test]

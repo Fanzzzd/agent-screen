@@ -127,7 +127,7 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
         said_reply(&place),
     );
 
-    let first = named_first(c, id, list, row(0))?;
+    let first = names(c, id, list, pid, [row(0), row(3)])?;
 
     let (cx, cy) = row(1);
     let clicked = c.call(
@@ -143,6 +143,7 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
         "order=BCDA",
         &moved,
     );
+    named_moved(c, id, list, first, row(3))?;
     let place = locate(a);
     check(
         "a number seen before the drag never gives the row's old place",
@@ -155,7 +156,6 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
         is_at(&place, row(3)),
         said_reply(&place),
     );
-    named_moved(c, id, list, first, row(3))?;
     let undone = key("cmd+z");
     report("cmd+z undoes the move", "order=ABCD", &undone);
     let moved = drag(row(3), (x + 60, y + 3));
@@ -185,6 +185,14 @@ fn steps(c: &Control, id: u64, fixture: &std::path::Path) -> Result<()> {
     Ok(())
 }
 
+/// The number of row A's name, once names were tried on rows and a menu.
+fn names(c: &Control, id: u64, list: u64, pid: i64, rows: [(i64, i64); 2]) -> Result<u64> {
+    let first = named_first(c, id, list, rows[0])?;
+    named_reversed(c, id, list, first, pid, rows)?;
+    named_menu(c, id, list);
+    named(&find(c, id, list, "A")?)
+}
+
 /// A row's face says nothing of what it holds, only a name in it does.
 fn named_first(c: &Control, id: u64, list: u64, at: (i64, i64)) -> Result<u64> {
     let first = named(&find(c, id, list, "A")?)?;
@@ -202,6 +210,71 @@ fn named_first(c: &Control, id: u64, list: u64, at: (i64, i64)) -> Result<u64> {
         said_reply(&none),
     );
     Ok(first)
+}
+
+/// The app puts other rows under the same elements, with no input sent and
+/// the title unchanged: only the name tells.
+fn named_reversed(
+    c: &Control,
+    id: u64,
+    list: u64,
+    first: u64,
+    pid: i64,
+    [top, bottom]: [(i64, i64); 2],
+) -> Result<()> {
+    let reverse = || -> Result<()> {
+        let pid = pid.to_string();
+        let sent = std::process::Command::new("kill")
+            .args(["-USR1", &pid])
+            .status()?;
+        anyhow::ensure!(sent.success(), "kill -USR1 {pid}");
+        Ok(())
+    };
+    let a_at = |at| {
+        within(3, || {
+            find(c, id, list, "A")
+                .and_then(|found| named(&found))
+                .is_ok_and(|n| is_at(&locate(c, id, list, n), at))
+        })
+    };
+    let title = window_title(c, KEY, id, list)?;
+    reverse()?;
+    check(
+        "the name finds the row where the app put it",
+        a_at(bottom),
+        "",
+    );
+    let place = locate(c, id, list, first);
+    let same = window_title(c, KEY, id, list)? == title;
+    check(
+        "the number a name got is refused once its row holds another name",
+        same && place.is_err(),
+        format!("title unchanged: {same}; {}", said_reply(&place)),
+    );
+    reverse()?;
+    check("the rows are back", a_at(top), "");
+    Ok(())
+}
+
+fn named_menu(c: &Control, id: u64, list: u64) {
+    let found = c.call(
+        "windowState",
+        json!({ "sessionKey": KEY, "displayId": id, "windowId": list, "find": "Edit" }),
+    );
+    let items = found.and_then(|found| {
+        c.call(
+            "elementAction",
+            json!({ "sessionKey": KEY, "displayId": id, "windowId": list,
+                    "element": named(&found)?, "action": "press" }),
+        )
+    });
+    check(
+        "a menu title found by its name lists its items",
+        items
+            .as_ref()
+            .is_ok_and(|items| items.to_string().contains("Undo")),
+        said_reply(&items),
+    );
 }
 
 fn named_moved(c: &Control, id: u64, list: u64, before: u64, at: (i64, i64)) -> Result<()> {
