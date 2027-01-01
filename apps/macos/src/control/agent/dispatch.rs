@@ -269,14 +269,20 @@ async fn bring_forward(
         None => None,
     };
     let refusal = off(cx, move || {
-        let find = || windows::find_any(window).map(|w| w.target);
+        let find = || {
+            windows::find_any(window)
+                .filter(|w| w.bounds.intersects(&cg::display_bounds(id)))
+                .map(|w| w.target)
+                .filter(|target| cg::on_screen_ids().contains(&target.window_id))
+        };
         let in_order = find().is_none_or(|target| {
             windows::bring_forward_if(target, id, || !forwarder.agent_stopped())
         });
         let point = point?;
-        // The raise waits on the app, which may close the window meanwhile.
+        // The raise waits on the app, and the window may close or go home
+        // meanwhile.
         let Some(target) = find() else {
-            return Some(format!("window {window} is no longer open"));
+            return Some(format!("window {window} is no longer on display {id}"));
         };
         if let Some(over) = crate::mac::input::other_app_at(point, target.pid) {
             return Some(format!(
