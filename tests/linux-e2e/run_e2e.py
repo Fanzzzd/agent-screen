@@ -224,6 +224,14 @@ def verify_keys_reach_the_named_window(mcp, display_id: int, win_id: int) -> Non
                 fail(f"{what}: {mcp_list_windows(mcp, display_id)}")
             time.sleep(0.1)
 
+    def written() -> str:
+        """The whole text, as the tree shows only its start."""
+        at = {"display_id": display_id, "window_id": win_id}
+        element = text_element(extract_text(mcp.call_tool("get_window_state", at)))
+        read = {**at, "element": element, "action": "read_text"}
+        # The editor may rename its window in between, which ends the number.
+        return extract_text(mcp.call_tool("act_on_element", read, allow_error=True))
+
     mcp.call_tool(
         "launch_app", {"display_id": display_id, "app": "gnome-text-editor", "arguments": ["--new-window"]}
     )
@@ -233,16 +241,12 @@ def verify_keys_reach_the_named_window(mcp, display_id: int, win_id: int) -> Non
     said = extract_text(mcp.call_tool("operate", {"window": win_id, "steps": [{"do": "type", "text": marker}]}))
     if focused() != win_id:
         fail(f"keys for window {win_id} left window {focused()} focused:\n{said}")
-    if marker not in said and marker not in extract_text(
-        mcp.call_tool("get_window_state", {"display_id": display_id, "window_id": win_id})
-    ):
-        fail(f"text for window {win_id} did not reach it:\n{said}")
+    until(f"text for window {win_id} did not reach it", lambda: marker in written())
     further = ", and went on there"
     said = extract_text(mcp.call_tool("operate", {"steps": [{"do": "type", "text": further}]}))
-    if focused() != win_id or marker + further not in extract_text(
-        mcp.call_tool("get_window_state", {"display_id": display_id, "window_id": win_id})
-    ):
+    if focused() != win_id:
         fail(f"the step after it left window {win_id}:\n{said}")
+    until(f"the step after it did not reach window {win_id}", lambda: marker + further in written())
     missing = mcp.call_tool("operate", {"window": 999999}, allow_error=True)
     if not missing.get("isError"):
         fail(f"a window number the session doesn't have was taken: {missing}")
