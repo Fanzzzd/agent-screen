@@ -29,7 +29,7 @@ mod worker;
 pub(crate) use agent_pointer::{AgentClickRoute, Moved, PrepareError};
 pub(crate) use click_target::{
     host_at, other_app_at, real_click_at, real_click_hit_pid, real_drag_window_at,
-    remote_panel_pid_at, window_at,
+    remote_panel_pid_at, window_at, window_in,
 };
 pub(crate) use drag::DragSight;
 pub(crate) use drag_session::{Carried, Dragged};

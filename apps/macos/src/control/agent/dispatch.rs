@@ -245,7 +245,11 @@ async fn before_action(
     crate::mac::catch::agent_acted(id);
     if m != ControlMethod::LaunchApp {
         watch_for_changes(core, id, cx);
-        if let Some(window) = wire::window_id_arg(p).filter(|_| !wire::reads_element(p))
+        // A button goes down and up where the Agent Pointer is, in no window
+        // the call names.
+        let names_window = !matches!(m, ControlMethod::MouseDown | ControlMethod::MouseUp)
+            && !wire::reads_element(p);
+        if let Some(window) = wire::window_id_arg(p).filter(|_| names_window)
             && let Err(error) = bring_forward(core, id, id32(window), p, cx).await
         {
             return ControlFlow::Break(Err(error));
@@ -269,12 +273,7 @@ async fn bring_forward(
         None => None,
     };
     let refusal = off(cx, move || {
-        let find = || {
-            windows::find_any(window)
-                .filter(|w| w.bounds.intersects(&cg::display_bounds(id)))
-                .map(|w| w.target)
-                .filter(|target| cg::on_screen_ids().contains(&target.window_id))
-        };
+        let find = || crate::mac::input::window_in(window, cg::display_bounds(id));
         let in_order = find().is_none_or(|target| {
             windows::bring_forward_if(target, id, || !forwarder.agent_stopped())
         });

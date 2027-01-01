@@ -379,7 +379,7 @@ impl<'a> Request<'a> {
         self.control
             .call_cancellable_wait(
                 method,
-                &self.in_window(MouseButtonRequest {
+                &MouseButtonRequest {
                     display_id: self.display(),
                     modifiers: self.modifiers.clone(),
                     real_input: self.real_input,
@@ -387,7 +387,7 @@ impl<'a> Request<'a> {
                     y,
                     purpose: self.purpose.clone(),
                     expect_seconds: self.expect_seconds,
-                }),
+                },
                 self.cancel,
             )
             .await

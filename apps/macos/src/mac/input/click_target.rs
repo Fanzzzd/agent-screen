@@ -21,6 +21,14 @@ pub(crate) fn window_at(at: (f64, f64)) -> Option<(WindowTarget, Rect)> {
         .map(|h| (h.target, h.bounds))
 }
 
+/// The window `id` while it is on screen with some of it in `area`.
+pub(crate) fn window_in(id: u32, area: Rect) -> Option<WindowTarget> {
+    hits()
+        .into_iter()
+        .find(|h| h.host.window_id == id && h.bounds.intersects(&area))
+        .map(|h| h.host)
+}
+
 /// The window of an app other than `pid` that a press at `at` would reach: a
 /// document, a floating panel or a dialog. None for what sits higher, such
 /// as a menu, a completion list or an input method's candidates, which may
