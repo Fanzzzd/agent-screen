@@ -279,7 +279,7 @@ async fn bring_forward(
         move || forwarder.takeover_epoch() == epoch
     };
     let acting = {
-        let same_epoch = same_epoch.clone();
+        let (same_epoch, forwarder) = (same_epoch.clone(), forwarder.clone());
         move || !forwarder.agent_stopped() && same_epoch()
     };
     let bounds = cg::display_bounds(id);
@@ -290,7 +290,7 @@ async fn bring_forward(
     let refusal = off(cx, move || {
         let find = || crate::mac::input::window_in(window, cg::display_bounds(id));
         let in_order = find().is_none_or(|target| {
-            windows::bring_forward_if(target, id, &acting)
+            windows::bring_forward_if(target, id, &forwarder, acting)
         });
         let point = point?;
         // The raise waits on the app, and the window may close or go home

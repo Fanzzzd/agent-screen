@@ -3,6 +3,7 @@
 //! click after the asking app's own last one. `AXRaise` then does nothing.
 //! A click sent to the window makes its app the one clicked last.
 
+use super::forwarder::Forwarder;
 use super::stamping::{deliver_guarded, post_now, stamp_routing};
 use super::{Button, SSEventSetIntegerField};
 use crate::mac::cg;
@@ -15,15 +16,28 @@ use std::time::Duration;
 const OUTSIDE: f64 = 9000.0;
 const HELD: Duration = Duration::from_millis(5);
 
-/// Click `target` outside its bounds, which presses nothing in it, moves no
-/// pointer and leaves the user's front app in front. In the app's App Turn,
-/// waiting for it only while `waits`, and sent only if `allowed` right
-/// before. False when nothing was sent. Blocking.
-pub(crate) fn click_outside(
-    target: WindowTarget,
-    waits: impl Fn() -> bool,
-    allowed: impl FnOnce() -> bool,
-) -> bool {
+impl Forwarder {
+    /// Click `target` outside its bounds, which presses nothing in it, moves
+    /// no pointer and leaves the user's front app in front. On the display's
+    /// input thread, in the app's App Turn up to the release, and sent only
+    /// while the agent may act, no button is held and `allowed` right before.
+    /// False when nothing was sent. Blocking.
+    pub(crate) fn click_outside(
+        &self,
+        target: WindowTarget,
+        allowed: impl FnOnce() -> bool + Send + 'static,
+    ) -> bool {
+        let stopped = self.stopped.clone().until_takeover();
+        let (tx, rx) = std::sync::mpsc::channel();
+        self.send(move |worker| {
+            let sent = worker.posted.is_none() && click(target, || !stopped.is_set(), allowed);
+            tx.send(sent).ok();
+        });
+        rx.recv().unwrap_or(false)
+    }
+}
+
+fn click(target: WindowTarget, go: impl Fn() -> bool, allowed: impl FnOnce() -> bool) -> bool {
     let Some(bounds) = cg::routing_window_bounds(target) else {
         return false;
     };
@@ -41,7 +55,7 @@ pub(crate) fn click_outside(
     let (Some(down), Some(up)) = (event(button.down()), event(button.up())) else {
         return false;
     };
-    if !deliver_guarded(&down, target.pid, false, waits, allowed) {
+    if !deliver_guarded(&down, target.pid, false, &go, || go() && allowed()) {
         return false;
     }
     std::thread::sleep(HELD);

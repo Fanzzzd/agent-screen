@@ -36,7 +36,6 @@ pub(crate) use drag::DragSight;
 pub(crate) use drag_session::{Carried, Dragged};
 pub(crate) use forwarder::{Forwarder, RunStop};
 pub(crate) use hover::note_regions;
-pub(crate) use order_click::click_outside;
 pub(crate) use probe::lookup_ms;
 pub(crate) use routing::{
     aimed_press_reaches, click_check_at, foreign_window_at, hosted_panel_host_ids, note_reordered,

@@ -3,9 +3,7 @@ use super::recovery::Recovered;
 use super::{all, confirmed_on_user_display, place_if, recover_if, space_eligible_owner};
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, Rect, WindowTarget};
-use agent_screen_model::placement::{
-    Forward, RaiseStep, bring_forward, raise_step, user_window_below,
-};
+use agent_screen_model::placement::{RaiseStep, raise_step, user_window_below};
 use agent_screen_model::stranding::{Placement, Return};
 /// What Agent Screen knows of windows the user took back, and a lane per
 /// window for the OS calls that move it. A move for the agent, a frame
@@ -548,6 +546,12 @@ pub(crate) fn write_frame_unless_returned<T>(
     LANES.unless_returned_since(window, seen, false, write)
 }
 
+/// Whether `raise` ran and said yes, in the window's lane and not once it
+/// went home since `seen`. Blocking.
+pub(super) fn unless_returned(window: u32, seen: u64, raise: impl FnOnce() -> bool) -> bool {
+    LANES.unless_returned_since(window, seen, false, || Ok(raise())) == Ok(true)
+}
+
 /// Raise a window the agent placed above its app's other windows on Agent
 /// Display `display` (#342), with `AXRaise`, which orders it front and
 /// activates nothing (ADR 0022). In the window's lane, after any Take Back
@@ -572,117 +576,6 @@ pub(crate) fn raise_on_display_if(
             Ok(raise_in_lane_if(target, display, &still_valid))
         })
         .unwrap_or(RaiseStep::Returned)
-}
-
-/// Raise `target` above the other apps' windows that cover it on Agent
-/// Display `display`, with `AXRaise`, which puts a background app's window
-/// right below those of the user's front app and activates nothing, and with
-/// a click outside the window where that is dropped (`order_click`). A page
-/// of Chromium's that another window covers stops drawing and refuses focus
-/// and keys, and a click at its place goes to what covers it. Its app's own
-/// windows stay above it (`placement::bring_forward`); when one of those is
-/// no window Accessibility can raise, as a file panel, nothing moves. Each
-/// raise is in the window's lane, on a fresh read of the display. False when
-/// it raised some of them and they don't show in their order. Blocking.
-pub(crate) fn bring_forward_if(
-    target: WindowTarget,
-    display: DisplayId,
-    still_valid: impl Fn() -> bool,
-) -> bool {
-    if cg::window_display_role(display) != crate::model::DisplayRole::Agent {
-        return true;
-    }
-    let order = || crate::mac::input::stacked_on(cg::display_bounds(display));
-    let plan = || {
-        let front = crate::mac::app::frontmost_pid();
-        bring_forward(&order(), target.window_id, target.pid, front)
-    };
-    let raises = match plan() {
-        Forward::Clear => return true,
-        Forward::Stuck => {
-            tracing::info!(window = target.window_id, order = ?order(), front = ?crate::mac::app::frontmost_pid(), "stays covered");
-            return true;
-        }
-        Forward::Raise(windows) => windows,
-    };
-    let found: Option<Vec<_>> = raises
-        .iter()
-        .map(|&window_id| {
-            let seen = times_returned(window_id);
-            let pid = target.pid;
-            ax::window_element(WindowTarget { pid, window_id }).map(|e| (window_id, seen, e))
-        })
-        .collect();
-    let Some(found) = found else {
-        tracing::info!(
-            window = target.window_id,
-            ?raises,
-            "has no element to raise"
-        );
-        return true;
-    };
-    let planned = Forward::Raise(raises.clone());
-    // The lookups, the lane and the App Turn may all have waited, and the app
-    // may have opened a dialog meanwhile. Once the window is up, its app's
-    // others follow even if the user takes over: stopping between them leaves
-    // a dialog behind it.
-    let may = |window_id: u32, begun: bool| {
-        (begun || (still_valid() && plan() == planned))
-            && !is_users(window_id)
-            && crate::mac::app::frontmost_pid().is_some_and(|front| front != target.pid)
-            && order().iter().any(|w| w.window == window_id)
-    };
-    let raise_all = |clicked: bool| {
-        found.iter().all(|(window_id, seen, element)| {
-            let here = || may(*window_id, clicked || *window_id != target.window_id);
-            let raised = LANES.unless_returned_since(*window_id, *seen, false, || {
-                // An app may raise it and answer that it can't, as Calculator
-                // does: the order below tells.
-                Ok(ax::perform_if(element, "AXRaise", here).is_some())
-            });
-            if raised != Ok(true) {
-                tracing::info!(window = window_id, ?raised, ?planned, now = ?plan(), "was not raised");
-            }
-            raised == Ok(true)
-        })
-    };
-    // The raise is done before WindowServer shows the new order: input sent
-    // right away still goes to the window that covered this one.
-    let shows_within = |tries: u32| {
-        (0..tries).any(|_| {
-            let shown = order();
-            let own = shown.iter().rev().map(|w| &w.window);
-            let kept = own.filter(|w| raises.contains(w)).eq(&raises);
-            let up = kept && plan() == Forward::Clear;
-            if !up {
-                std::thread::sleep(std::time::Duration::from_millis(5));
-            }
-            up
-        })
-    };
-    let click = || {
-        let id = target.window_id;
-        LANES.unless_returned_since(id, found[0].1, false, || {
-            let here = || may(id, false);
-            Ok(crate::mac::input::click_outside(target, &still_valid, here))
-        }) == Ok(true)
-    };
-    if !raise_all(false) {
-        return false;
-    }
-    let plain = shows_within(8);
-    let up = plain || (click() && raise_all(true) && shows_within(40));
-    crate::mac::input::note_reordered();
-    if up {
-        tracing::info!(
-            window = target.window_id,
-            clicked = !plain,
-            "uncovered on its Agent Display"
-        );
-    } else {
-        tracing::info!(window = target.window_id, ?planned, order = ?order(), "raised, yet still covered");
-    }
-    up
 }
 
 /// Put the user's focused window back above `target` before the agent's
