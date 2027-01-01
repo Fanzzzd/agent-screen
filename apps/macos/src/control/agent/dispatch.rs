@@ -267,6 +267,10 @@ async fn bring_forward(
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Result<(), ControlError> {
+    // The action itself reports a display that doesn't exist.
+    if core.read_with(cx, |c, _| c.displays.get(id).is_none()) {
+        return Ok(());
+    }
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
     let point = match wire::pointer_start(p) {
         Some((x, y)) => Some(global(core, id, x, y, cx)?),
