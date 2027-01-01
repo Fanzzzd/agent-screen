@@ -11,7 +11,8 @@ use super::input::hold_key::hold_key;
 use super::input::keyboard::{key_action, type_action};
 use super::input::mouse::{click_action, drag_action, mouse_button_action};
 use super::input::{
-    Acted, cursor_position, ensure_still_acting, global, live_generation, move_pointer, scroll,
+    Acted, check_pointer_bounds, cursor_position, ensure_still_acting, global, live_generation,
+    move_pointer, scroll,
 };
 use super::launch::launch_app;
 use super::queue::input_queue_action;
@@ -281,6 +282,7 @@ async fn bring_forward(
         let same_epoch = same_epoch.clone();
         move || !forwarder.agent_stopped() && same_epoch()
     };
+    let bounds = cg::display_bounds(id);
     let point = match wire::pointer_start(p) {
         Some((x, y)) => Some(global(core, id, x, y, cx)?),
         None => None,
@@ -309,6 +311,9 @@ async fn bring_forward(
     // Whatever was asked before a Takeover or the display's end is off, even
     // if the user has handed it back or it is another's by now.
     ensure_still_acting(core, id, generation, "before the action", cx)?;
+    if let Some(point) = point {
+        check_pointer_bounds(bounds, cg::display_bounds(id), point)?;
+    }
     if !same_epoch() {
         return Err(ControlError::takeover(format!(
             "the user took over display {id} meanwhile and handed it back; nothing was sent. Look at the display again before you act."
