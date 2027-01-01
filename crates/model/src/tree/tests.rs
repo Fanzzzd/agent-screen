@@ -80,10 +80,19 @@ fn traversal_depth_discovers_a_later_sibling_without_reading_the_long_list() {
         full.completeness(),
         Completeness::Truncated(TruncationReasons::NODE_CAP)
     );
-    assert_eq!(full.named, MAX_ELEMENTS);
-    assert!(
-        !full_seen.contains(&2),
-        "the default read spends its budget on the earlier rows"
+    assert_eq!(full.named, MAX_ELEMENTS + 2);
+    assert_eq!(
+        full_seen[MAX_ELEMENTS..],
+        [2, 803],
+        "what comes after the long list is read"
+    );
+    assert_eq!(
+        full.cuts,
+        [Cut {
+            after: MAX_ELEMENTS - 1,
+            depth: 2,
+            children: 402
+        }]
     );
     let mut seen = Vec::new();
     let read = walk(0, Some(1), |element, depth| {
@@ -119,6 +128,35 @@ fn traversal_depth_discovers_a_later_sibling_without_reading_the_long_list() {
     });
     assert_eq!(pane, [(2, 0), (803, 1)]);
     assert!(!read.is_truncated());
+}
+
+#[test]
+fn a_read_past_its_budget_ends() {
+    let read = |lists: usize| {
+        walk(0, None, |element, _| {
+            Some(Branch {
+                named: true,
+                children: match *element {
+                    0 => (1..=lists).collect(),
+                    n if n <= lists => (n * 1000..n * 1000 + 600).collect(),
+                    _ => Vec::new(),
+                },
+            })
+        })
+    };
+    let one = read(1);
+    assert_eq!((one.named, one.cuts.len()), (MAX_ELEMENTS, 0));
+    let two = read(2);
+    assert_eq!(
+        (two.named, two.cuts.len()),
+        (MAX_ELEMENTS + MAX_AFTER_LIST, 1)
+    );
+    for read in [one, two] {
+        assert_eq!(
+            read.completeness(),
+            Completeness::Truncated(TruncationReasons::NODE_CAP)
+        );
+    }
 }
 
 #[test]

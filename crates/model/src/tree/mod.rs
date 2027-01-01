@@ -26,6 +26,9 @@ pub struct Scope {
 }
 
 pub const MAX_ELEMENTS: usize = 400;
+/// What a read takes past [`MAX_ELEMENTS`] once it leaves the longest list,
+/// such as the toolbar after a sidebar.
+pub const MAX_AFTER_LIST: usize = 100;
 pub const MAX_VISITS: usize = 3000;
 pub const MAX_DEPTH: usize = 40;
 
@@ -59,7 +62,8 @@ impl Walk {
     }
 }
 
-/// A named element whose children were not read.
+/// A named element whose children were not read, or the rest of a list the
+/// read left.
 #[derive(Debug, PartialEq, Eq)]
 pub struct Cut {
     /// The element's place among the named elements read, from 0.
@@ -85,7 +89,8 @@ pub fn cut_line(cut: &Cut) -> String {
 
 /// Bounded depth-first traversal used by accessibility snapshots. The
 /// depth cut happens before descendants are read, so an earlier long
-/// list cannot spend the element budget on rows the caller omitted.
+/// list cannot spend the element budget on rows the caller omitted. At the
+/// budget it leaves the longest list for what comes after it.
 pub fn walk<E>(
     root: E,
     max_depth: Option<usize>,
@@ -104,13 +109,29 @@ pub fn walk_until<E>(
     mut read: impl FnMut(&E, usize) -> Option<Branch<E>>,
 ) -> Walk {
     let mut result = Walk::default();
-    let mut pending = vec![(root, 0)];
-    while let Some((element, depth)) = pending.pop() {
+    let mut limit = MAX_ELEMENTS;
+    let mut pending = vec![Pending {
+        element: root,
+        depth: 0,
+        list: 0,
+    }];
+    loop {
+        if limit == MAX_ELEMENTS
+            && result.named == limit
+            && let Some(cut) = leave_longest_list(&mut pending, result.named - 1)
+        {
+            result.truncation |= TruncationReasons::NODE_CAP;
+            result.cuts.push(cut);
+            limit += MAX_AFTER_LIST;
+        }
+        let Some(Pending { element, depth, .. }) = pending.pop() else {
+            break;
+        };
         if expired() {
             result.truncation |= TruncationReasons::TIME_BUDGET;
             break;
         }
-        if result.named == MAX_ELEMENTS || result.visited == MAX_VISITS {
+        if result.named == limit || result.visited == MAX_VISITS {
             result.truncation |= TruncationReasons::NODE_CAP;
             break;
         }
@@ -136,16 +157,39 @@ pub fn walk_until<E>(
                 });
             }
         } else {
-            pending.extend(
-                branch
-                    .children
-                    .into_iter()
-                    .rev()
-                    .map(|child| (child, next_depth)),
-            );
+            pending.extend(branch.children.into_iter().rev().map(|element| Pending {
+                element,
+                depth: next_depth,
+                list: result.visited,
+            }));
         }
     }
     result
+}
+
+/// An element still to read.
+struct Pending<E> {
+    element: E,
+    depth: usize,
+    /// The same for all children of one element.
+    list: usize,
+}
+
+/// Drop what is left of the longest list, if that leaves anything to read.
+fn leave_longest_list<E>(pending: &mut Vec<Pending<E>>, after: usize) -> Option<Cut> {
+    let longest = pending
+        .chunk_by(|a, b| a.list == b.list)
+        .max_by_key(|list| list.len())?;
+    let (list, depth, children) = (longest[0].list, longest[0].depth, longest.len());
+    if children == pending.len() {
+        return None;
+    }
+    pending.retain(|p| p.list != list);
+    Some(Cut {
+        after,
+        depth,
+        children,
+    })
 }
 
 /// Whether a current parent chain reaches the requested window. Detached
