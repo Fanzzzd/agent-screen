@@ -101,6 +101,10 @@ async fn steps_go_on_in_the_same_window_until_another_comes_up() {
 async fn steps_go_on_when_their_own_window_comes_to_the_front() {
     let mut script = opening();
     script.extend([
+        (
+            "listWindows",
+            Ok(json!({ "displayId": 3, "windowId": 9, "frontWindowId": 5 })),
+        ),
         ("elementAction", Ok(json!({}))),
         ("listWindows", Ok(windows(&[9, 5]))),
         ("elementAction", Ok(json!({}))),
@@ -248,6 +252,7 @@ async fn steps_without_an_app_need_a_window_first() {
 async fn an_app_with_no_window_runs_no_step_in_another_apps() {
     let mut script = opening();
     script.extend([
+        ("listWindows", Ok(json!({}))),
         opening().remove(0),
         (
             "launchApp",
@@ -321,6 +326,7 @@ async fn a_closed_menu_lists_its_items_to_press_next() {
 async fn keys_go_to_the_window_the_call_names() {
     let mut script = opening();
     script.extend([
+        has(3, 9),
         ("key", Ok(json!({}))),
         ("settle", Ok(json!({}))),
         ("listWindows", Ok(windows(&[5, 9]))),
@@ -337,12 +343,113 @@ async fn keys_go_to_the_window_the_call_names() {
     assert_eq!(key["windowId"], 9);
 }
 
+fn has(display: i64, window: i64) -> super::ScriptStep {
+    let found = json!({ "displayId": display, "windowId": window, "frontWindowId": window });
+    ("listWindows", Ok(found))
+}
+
+#[tokio::test]
+async fn a_window_the_session_has_goes_on_there_on_any_display() {
+    for (named, asked) in [
+        (json!({ "app": "Notes" }), json!({ "ownWindowOf": "Notes" })),
+        (json!({ "window": 9 }), json!({ "ownWindow": 9 })),
+        (
+            json!({ "app": "Notes", "window": 9 }),
+            json!({ "ownWindow": 9 }),
+        ),
+    ] {
+        let mut script = opening();
+        script.extend([
+            has(2, 9),
+            ("elementAction", Ok(json!({}))),
+            ("settle", Ok(json!({}))),
+            ("listWindows", Ok(windows(&[9]))),
+            ("windowState", Ok(state(9, FORM))),
+            ("finishDisplay", Ok(json!({}))),
+        ]);
+        let (control, calls) = scripted(script);
+        let forms = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+        call("operate", &forms, &control).await.unwrap();
+        let before = calls.lock().len();
+        let mut press = args(named);
+        press.insert("steps".into(), json!([{ "do": "click", "element": 2 }]));
+        call("operate", &press, &control).await.unwrap();
+        let calls = calls.lock();
+        let (_, mut look) = calls[before].clone();
+        look.as_object_mut().unwrap().remove("sessionKey");
+        let mut expected = asked;
+        expected["firstDisplay"] = json!(3);
+        assert_eq!(look, expected);
+        let (_, press) = calls.iter().find(|(m, _)| m == "elementAction").unwrap();
+        assert_eq!([&press["displayId"], &press["windowId"]], [2, 9]);
+    }
+}
+
+#[tokio::test]
+async fn a_window_the_session_does_not_have_touches_no_display() {
+    let (control, calls) = scripted(vec![("listWindows", Ok(json!({})))]);
+    let Err(error) = call("operate", &args(json!({ "window": 9 })), &control).await else {
+        panic!("the session has no such window");
+    };
+    assert!(error.message.contains("window 9"), "{}", error.message);
+    assert_eq!(methods(&calls), ["listWindows"]);
+}
+
+#[tokio::test]
+async fn a_new_display_with_an_ended_ones_number_is_not_the_one_worked_on() {
+    for (reused, ends) in [(true, 2), (false, 1)] {
+        let made =
+            json!({ "displayId": 3, "width": 1280, "height": 800, "scale": 1.0, "reused": reused });
+        let again =
+            json!({ "displayId": 3, "width": 1280, "height": 800, "scale": 1.0, "reused": true });
+        let mut script = opening();
+        script.extend([
+            ("createDisplay", Ok(made)),
+            ("listWindows", Ok(json!({}))),
+            ("createDisplay", Ok(again)),
+            ("launchApp", Err("it did not start")),
+            ("finishDisplay", Ok(json!({}))),
+        ]);
+        let (control, calls) = scripted(script);
+        let forms = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+        call("operate", &forms, &control).await.unwrap();
+        call("create_display", &args(json!({})), &control)
+            .await
+            .unwrap();
+        let notes = args(json!({ "app": "Notes" }));
+        assert!(call("operate", &notes, &control).await.is_err());
+        let ended = methods(&calls);
+        let ended = ended.iter().filter(|m| *m == "finishDisplay").count();
+        assert_eq!(ended, ends, "reused: {reused}");
+    }
+}
+
+#[tokio::test]
+async fn a_window_on_the_users_screen_is_asked_for_through_operate() {
+    let (control, _) = scripted(vec![
+        ("listWindows", Ok(json!({}))),
+        opening().remove(0),
+        (
+            "launchApp",
+            Ok(json!({ "wasRunning": true, "reason": "no_new_window" })),
+        ),
+        ("finishDisplay", Ok(json!({}))),
+    ]);
+    let Err(error) = call("operate", &args(json!({ "app": "Forms" })), &control).await else {
+        panic!("the window is the user's");
+    };
+    let said = error.message;
+    assert!(said.contains("call operate again"), "{said}");
+    assert!(said.contains("If the user told you in this chat"), "{said}");
+}
+
 #[tokio::test]
 async fn an_app_that_fails_to_open_ends_the_display_made_for_it() {
     let (control, calls) = scripted(
         opening()
             .into_iter()
             .chain([
+                ("listWindows", Ok(json!({}))),
                 (
                     "createDisplay",
                     Ok(json!({ "displayId": 4, "width": 1280, "height": 800, "scale": 1.0 })),
@@ -520,4 +627,21 @@ async fn a_name_a_step_has_no_use_for_stops_before_it() {
         assert!(said.contains(why), "{said}");
         assert!(!methods(&calls).contains(&"key".to_string()));
     }
+}
+
+#[tokio::test]
+async fn something_to_open_needs_its_app_and_runs_no_step_elsewhere() {
+    let (control, calls) = scripted(operated(vec![]));
+    let open = args(json!({ "app": "Forms", "user_instruction": OPEN }));
+    call("operate", &open, &control).await.unwrap();
+    let before = methods(&calls).len();
+    let bare = args(json!({
+        "window": 5, "open": "/tmp/a.txt", "steps": [{ "do": "key", "text": "Return" }]
+    }));
+    let refused = call("operate", &bare, &control)
+        .await
+        .err()
+        .expect("open needs app");
+    assert!(refused.message.contains("give app"), "{}", refused.message);
+    assert_eq!(methods(&calls).len(), before);
 }

@@ -33,7 +33,7 @@ mod proto;
 
 pub(crate) use self::cmd::{
     Aim, Aimed, CANCEL_SLICE, CancelGuard, ControlWatch, Device, Held, InputCommand, InputOrigin,
-    MouseButton, TaskCancel,
+    MouseButton, Ready, TaskCancel,
 };
 use self::cmd::{
     InputMessage, InputTask, clamped_hold_seconds, deliver, hand_over, sleep_cancellable,
@@ -112,7 +112,9 @@ impl InputHandle {
                                 origin: task.origin,
                             };
                             let leaves_held = task.cmd.leaves_held();
-                            let result = cancel.check().and_then(|()| {
+                            let ready = task.ready.unwrap_or_else(|| Box::new(|_| Ok(())));
+                            let result = cancel.check().and_then(|()| ready(&cancel));
+                            let result = result.and_then(|()| {
                                 let pointer = *cursor_worker.lock();
                                 deliver(&mut device, task.cmd, &cancel, pointer, &elements, &lands)
                             });
@@ -164,15 +166,28 @@ impl InputHandle {
     /// Dropping the future or timing out cancels this command alone, queued or running, and
     /// releases what it pressed; Takeover cancels every command and releases everything.
     pub(crate) async fn send(&self, cmd: InputCommand) -> Result<()> {
-        self.send_with_origin(cmd, InputOrigin::Agent).await
+        self.send_with_origin(None, cmd, InputOrigin::Agent).await
+    }
+
+    /// As [`Self::send`], once `ready` has run on the worker thread, where no
+    /// other command comes between the two. Sends nothing when it fails.
+    pub(crate) async fn send_when(&self, ready: Ready, cmd: InputCommand) -> Result<()> {
+        self.send_with_origin(Some(ready), cmd, InputOrigin::Agent)
+            .await
     }
 
     /// Execute one user Viewer Pointer Portal command while Takeover is active.
     pub(crate) async fn send_portal(&self, cmd: InputCommand) -> Result<()> {
-        self.send_with_origin(cmd, InputOrigin::UserPortal).await
+        self.send_with_origin(None, cmd, InputOrigin::UserPortal)
+            .await
     }
 
-    async fn send_with_origin(&self, cmd: InputCommand, origin: InputOrigin) -> Result<()> {
+    async fn send_with_origin(
+        &self,
+        ready: Option<Ready>,
+        cmd: InputCommand,
+        origin: InputOrigin,
+    ) -> Result<()> {
         let expected_gen = self.generation.load(Ordering::Acquire);
         let paused = self.paused.load(Ordering::Acquire);
         match origin {
@@ -193,6 +208,7 @@ impl InputHandle {
         };
         self.tx
             .send(InputMessage::Task(InputTask {
+                ready,
                 cmd,
                 reply: reply_tx,
                 cancelled,

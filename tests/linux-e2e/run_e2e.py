@@ -210,6 +210,48 @@ def text_element(tree: str) -> int:
     raise AssertionError("unreachable")
 
 
+def verify_keys_reach_the_named_window(mcp, display_id: int, win_id: int) -> None:
+    """`operate` goes on in the editor's own window, and its keys go there
+    while another window has the focus."""
+
+    def focused() -> int | None:
+        return next((int(w["windowId"]) for w in mcp_list_windows(mcp, display_id) if w["focused"]), None)
+
+    def until(what: str, done) -> None:
+        deadline = time.monotonic() + 10.0
+        while not done():
+            if time.monotonic() > deadline:
+                fail(f"{what}: {mcp_list_windows(mcp, display_id)}")
+            time.sleep(0.1)
+
+    def written() -> str:
+        """The whole text, as the tree shows only its start."""
+        at = {"display_id": display_id, "window_id": win_id}
+        element = text_element(extract_text(mcp.call_tool("get_window_state", at)))
+        read = {**at, "element": element, "action": "read_text"}
+        # The editor may rename its window in between, which ends the number.
+        return extract_text(mcp.call_tool("act_on_element", read, allow_error=True))
+
+    mcp.call_tool(
+        "launch_app", {"display_id": display_id, "app": "gnome-text-editor", "arguments": ["--new-window"]}
+    )
+    until("no second editor window took the focus", lambda: focused() not in (None, win_id))
+    marker = "reached the first window"
+    said = extract_text(mcp.call_tool("operate", {"window": win_id, "steps": [{"do": "type", "text": marker}]}))
+    if focused() != win_id:
+        fail(f"keys for window {win_id} left window {focused()} focused:\n{said}")
+    until(f"text for window {win_id} did not reach it", lambda: marker in written())
+    further = ", and went on there"
+    said = extract_text(mcp.call_tool("operate", {"steps": [{"do": "type", "text": further}]}))
+    if focused() != win_id:
+        fail(f"the step after it left window {win_id}:\n{said}")
+    until(f"the step after it did not reach window {win_id}", lambda: marker + further in written())
+    missing = mcp.call_tool("operate", {"window": 999999}, allow_error=True)
+    if not missing.get("isError"):
+        fail(f"a window number the session doesn't have was taken: {missing}")
+    log("operate finds its own window and its keys reach it OK")
+
+
 def run_headless_suite(binary: Path, tier: str, require_all_apps: bool) -> None:
     tmp_root = Path(tempfile.mkdtemp(prefix="as-linux-e2e-"))
     xdg_state = tmp_root / "state"
@@ -429,6 +471,8 @@ def run_headless_suite(binary: Path, tier: str, require_all_apps: bool) -> None:
         ):
             fail("app_notes round-trip mismatch")
         mcp.call_tool("app_notes", {"action": "delete", "bundle_id": "org.gnome.TextEditor"})
+
+        verify_keys_reach_the_named_window(mcp, display_id, win_id)
 
         extra_windows = 0
         if tier == "full":

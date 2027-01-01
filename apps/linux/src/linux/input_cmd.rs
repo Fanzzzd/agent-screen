@@ -156,6 +156,10 @@ impl std::fmt::Debug for Aim {
     }
 }
 
+/// What must come true right before a command goes out, or why it must not go.
+/// Like an [`Aim`], it must end soon, and at once when cancelled.
+pub(crate) type Ready = Box<dyn FnOnce(&TaskCancel<'_>) -> anyhow::Result<()> + Send>;
+
 /// What carries input to the compositor.
 pub(crate) trait Device {
     /// Send `cmd`, or nothing if it is cancelled by now.
@@ -325,6 +329,7 @@ pub(super) enum InputMessage {
 }
 
 pub(super) struct InputTask {
+    pub(super) ready: Option<Ready>,
     pub(super) cmd: InputCommand,
     pub(super) reply: tokio::sync::oneshot::Sender<Reply>,
     pub(super) cancelled: Arc<AtomicBool>,

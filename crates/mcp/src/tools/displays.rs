@@ -89,6 +89,11 @@ fn opened_display(
         control
             .ledger()
             .made_display(id, kind, &session.key, reused);
+        // A new display may have the number of one that ended.
+        let worked_on = control.operating(&session.key).map(|at| at.display);
+        if !reused && worked_on == i64::try_from(id).ok() {
+            control.operates_nowhere(&session.key);
+        }
     }
     let mut out = json!({
         "display_id": reply.get("displayId"),

@@ -291,7 +291,7 @@ pub(in crate::control::agent) async fn agents_run(
     .await
 }
 
-pub(super) async fn resolve_app(
+pub(in crate::control::agent) async fn resolve_app(
     name: &str,
     cx: &mut AsyncApp,
 ) -> Result<std::path::PathBuf, ControlError> {

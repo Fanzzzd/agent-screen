@@ -20,6 +20,7 @@ mod held_chord;
 mod hover;
 mod keyboard;
 mod mouse;
+mod order_click;
 mod popup_keys;
 mod probe;
 mod readback;

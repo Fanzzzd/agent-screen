@@ -12,7 +12,7 @@ use super::schema::parameters::{Coordinate, DisplayIdParam, WindowIdParam, tree_
 use super::{Output, computer, displays, text, windows};
 use crate::control::{Control, ControlError, Object, Operating};
 use crate::protocol::{
-    ControlMethod, DisplayOnlyRequest, ElementActionRequest, FindElementRequest,
+    ControlMethod, DisplayOnlyRequest, ElementActionRequest, FindElementRequest, OwnWindowRequest,
 };
 use crate::session::Session;
 use serde::Deserialize as _;
@@ -42,7 +42,8 @@ pub(super) async fn operate(
     done
 }
 
-/// `on` is the display the call works on, as soon as there is one.
+/// `on` is the display to end if the call fails: one `operate` made or worked
+/// on, never one that only another tool uses.
 async fn run(
     p: OperateParams,
     on: &mut Option<i64>,
@@ -50,17 +51,38 @@ async fn run(
     control: &Control,
     cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
+    if p.open.is_some() && p.app.is_none() {
+        return Err(ControlError::invalid(
+            "give app with open: the app that opens it",
+        ));
+    }
     let steps = p.steps.unwrap_or_default();
-    let mut at = match (p.app, p.window, control.operating(&session.key)) {
+    let window = p.window.filter(|_| p.open.is_none());
+    let at = control.operating(&session.key);
+    let own = Own {
+        session,
+        control,
+        cancel,
+        first: at.map(|at| at.display),
+    };
+    let mut at = match (p.app, window, at) {
+        (_, Some(window), _) => own.window(window).await?,
         (Some(app), ..) => {
-            let (display, _) = windows::own_display(session, control, cancel).await?;
-            *on = Some(display);
-            let what = (app, p.open);
-            open_on(display, what, p.user_instruction, session, control, cancel).await?
+            let new = p.open.is_some() || p.user_instruction.is_some();
+            let had = if new { None } else { own.app(&app).await? };
+            if let Some(at) = had {
+                at
+            } else {
+                let (display, made) = windows::own_display(session, control, cancel).await?;
+                let worked_on = control.operating(&session.key).map(|at| at.display);
+                let is_new = made["reused"] != true;
+                *on = (is_new || worked_on == Some(display)).then_some(display);
+                let what = (app, p.open);
+                open_on(display, what, p.user_instruction, session, control, cancel).await?
+            }
         }
-        (None, Some(window), Some(at)) => Operating { window, ..at },
         (None, None, Some(at)) => at,
-        (None, _, None) => {
+        (None, None, None) => {
             return Err(ControlError::invalid(
                 "give app: this session has no window open yet",
             ));
@@ -181,6 +203,66 @@ fn opened_menu(reply: &Object) -> bool {
         || reply.get("popup").is_some_and(|v| v["windowId"].is_u64())
 }
 
+/// Looks for a window this session already has on any of its displays.
+struct Own<'a> {
+    session: &'a Session,
+    control: &'a Control,
+    cancel: &'a CancellationToken,
+    /// The display to look on before the others.
+    first: Option<i64>,
+}
+
+impl Own<'_> {
+    async fn app(&self, app: &str) -> Result<Option<Operating>, ControlError> {
+        self.find(OwnWindowRequest {
+            own_window_of: Some(app.into()),
+            ..OwnWindowRequest::default()
+        })
+        .await
+    }
+
+    async fn window(&self, window: i64) -> Result<Operating, ControlError> {
+        let found = self
+            .find(OwnWindowRequest {
+                own_window: Some(window),
+                ..OwnWindowRequest::default()
+            })
+            .await?;
+        found.ok_or_else(|| {
+            ControlError::new(
+                "not_found",
+                format!(
+                    "window {window} is not on a display of this session, so no step ran. Give app instead"
+                ),
+            )
+        })
+    }
+
+    async fn find(&self, what: OwnWindowRequest) -> Result<Option<Operating>, ControlError> {
+        let request = OwnWindowRequest {
+            session_key: self.session.key.clone(),
+            first_display: self.first,
+            ..what
+        };
+        let reply = self
+            .control
+            .call_cancellable(ControlMethod::ListWindows, &request, self.cancel)
+            .await?;
+        let id = |key| reply.get(key).and_then(Value::as_i64);
+        Ok(id("displayId")
+            .zip(id("windowId"))
+            .map(|(display, window)| Operating {
+                display,
+                window,
+                front: id("frontWindowId"),
+            }))
+    }
+}
+
+/// What to do when the running app's windows are all on the user's screen
+/// and it opens no other.
+const ON_USERS_SCREEN: &str = "The app is running, its window is on the user's screen and it opens no second one; nothing was moved. If the user told you in this chat to take that window, call operate again with the app and user_instruction, their words quoted exactly. Otherwise call place_window with the app's name, which asks the user as their Autonomy Mode requires, and then operate again.";
+
 /// Puts `app` on this session's display: the user's open window when they
 /// asked for work in it, else a window of its own.
 async fn open_on(
@@ -212,7 +294,15 @@ async fn open_on(
         .as_i64()
         .or_else(|| opened["window"]["windowId"].as_i64())
         .ok_or_else(|| {
-            let why = opened["note"].as_str().unwrap_or_default();
+            let on_users_screen = matches!(
+                opened["reason"].as_str(),
+                Some("no_new_window" | "menus_unreadable")
+            ) && opened["windowsOn"].is_null()
+                && opened["turns"].is_null();
+            let why = match opened["note"].as_str() {
+                Some(_) if on_users_screen => ON_USERS_SCREEN,
+                note => note.unwrap_or_default(),
+            };
             let said = format!("{app} shows no window yet, so no step ran. {why}");
             ControlError::new("not_found", said.trim_end())
         })?;

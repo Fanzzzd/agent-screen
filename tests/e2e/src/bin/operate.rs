@@ -2,12 +2,15 @@
 //! one call and shows what they led to. A step that fails stops the rest and
 //! the reply says which ran. Steps in an earlier window that another app's
 //! window covers all run, as that window comes to the front of the display; a
-//! click is refused while it can't. An app this Mac doesn't have gets the
-//! names of those that run. The user's pointer and front app stay as they are.
+//! click is refused while it can't. Each of two windows that cover each other
+//! comes forward right after a click in the other. An app this Mac doesn't have gets the
+//! names of those that run. It goes on in a window another tool moved to
+//! another display of the session, by app and by number. The user's pointer
+//! and front app stay as they are.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e operate
 //!
-//! Makes 1 display. Skips while Calculator runs, since it may be yours;
+//! Makes 2 displays. Skips while Calculator runs, since it may be yours;
 //! quits Calculator after.
 
 use std::process::ExitCode;
@@ -135,16 +138,16 @@ fn test(other: &str) -> Result<()> {
     );
 
     let calculator = window(&opened)?;
-    let second = client.tool("operate", json!({ "app": other }))?;
+    let second_view = client.tool("operate", json!({ "app": other }))?;
     check(
         "a second app opens beside the first",
-        window(&second).is_ok_and(|id| id != calculator),
-        second.first_text().lines().next().unwrap_or_default(),
+        window(&second_view).is_ok_and(|id| id != calculator),
+        second_view.first_text().lines().next().unwrap_or_default(),
     );
     let four = place(&opened, "4")?;
     check(
         "the second app's window covers a button of the first",
-        frame(&second)?.contains(four.into()),
+        frame(&second_view)?.contains(four.into()),
         format!("{four:?}"),
     );
     // A stopped app can't bring its window forward.
@@ -180,6 +183,10 @@ fn test(other: &str) -> Result<()> {
         back.first_text(),
     );
 
+    let hover = window(&second_view)?;
+    takes_turns_in_front(&client, calculator, hover, four)?;
+    on_any_display(&client, calculator, other, hover)?;
+
     let now = cursor();
     check(
         "the pointer stayed where it was",
@@ -190,6 +197,85 @@ fn test(other: &str) -> Result<()> {
         "the front app stayed in front",
         front_pid() == front,
         format!("{front:?} -> {:?}", front_pid()),
+    );
+    Ok(())
+}
+
+/// Both windows hold `at`, and the one clicked last covers the other there:
+/// macOS drops a plain raise of the other, as its app was clicked earlier.
+fn takes_turns_in_front(
+    client: &McpClient,
+    calculator: u64,
+    hover: u64,
+    at: [f64; 2],
+) -> Result<()> {
+    for (named, id) in [
+        ("the second app's", hover),
+        ("the first app's", calculator),
+        ("the second app's, again,", hover),
+    ] {
+        let clicked = client.tool(
+            "operate",
+            json!({ "window": id, "steps": [{ "do": "click", "at": at }] }),
+        )?;
+        check(
+            &format!("{named} window comes forward after a click in the other"),
+            !clicked.is_error
+                && window(&clicked).is_ok_and(|shown| shown == id)
+                && !clicked.first_text().contains("failed"),
+            clicked.first_text(),
+        );
+    }
+    Ok(())
+}
+
+/// `calculator` moves to a second display through other tools; `hover`, the
+/// window of `other`, stays on the first.
+fn on_any_display(client: &McpClient, calculator: u64, other: &str, hover: u64) -> Result<()> {
+    let made = client.tool("create_display", json!({ "new": true }))?;
+    let display = &made.structured_content["display_id"];
+    let moved = client.tool(
+        "place_window",
+        json!({ "display_id": display, "app": "Calculator" }),
+    )?;
+    check(
+        "another tool moves the window to a second display",
+        !moved.is_error && display.is_u64(),
+        format!("{} {}", made.structured_content, moved.first_text()),
+    );
+    let (first, second) = (json!("Calculator"), json!(other));
+    for (named, app, id) in [
+        ("the app there", first, calculator),
+        ("the app on the earlier display", second, hover),
+    ] {
+        let by_app = client.tool("operate", json!({ "app": app }))?;
+        check(
+            &format!("naming {named} goes on in its window"),
+            window(&by_app).is_ok_and(|found| found == id),
+            by_app.first_text(),
+        );
+    }
+    let none = client.tool("operate", json!({ "window": 999_999 }))?;
+    check(
+        "a number no window has is refused, not taken for the one in front",
+        none.is_error
+            && none
+                .first_text()
+                .contains("is not on a display of this session"),
+        none.first_text(),
+    );
+    let by_number = client.tool(
+        "operate",
+        json!({ "window": calculator, "steps": [
+            { "do": "key", "text": "Escape" },
+            { "do": "click", "name": "9" },
+        ] }),
+    )?;
+    check(
+        "a window's number is enough on any display",
+        window(&by_number).is_ok_and(|id| id == calculator)
+            && !by_number.first_text().contains("failed"),
+        by_number.first_text(),
     );
     Ok(())
 }

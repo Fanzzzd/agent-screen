@@ -2,9 +2,12 @@
 //! a deadline, or at once when their command is cancelled, however Sway stalls.
 
 use super::input::{CANCEL_SLICE, CancelGuard, ControlWatch, TaskCancel};
-use super::sway_ipc::{MSG_GET_TREE, SwayWindow, exchange, parse_windows};
+use super::sway_ipc::{
+    MSG_GET_TREE, MSG_RUN_COMMAND, SwayWindow, check_command_reply, exchange, parse_windows,
+};
 use super::wayland_io::poll_fd_until;
 use anyhow::Result;
+use serde_json::Value;
 use socket2::{Domain, SockAddr, Socket, Type};
 use std::io::{self, ErrorKind, Read, Write};
 use std::os::fd::AsRawFd as _;
@@ -19,14 +22,37 @@ pub(crate) fn read_windows_until(
     deadline: Instant,
     cancel: &TaskCancel<'_>,
 ) -> Result<Vec<SwayWindow>> {
+    let tree = ask_until(sway_sock, MSG_GET_TREE, &[], deadline, cancel)?;
+    Ok(parse_windows(&tree))
+}
+
+/// Have the Sway at `sway_sock` raise `window` and give it the keyboard focus.
+pub(crate) fn focus_until(
+    sway_sock: &Path,
+    window: i64,
+    deadline: Instant,
+    cancel: &TaskCancel<'_>,
+) -> Result<()> {
+    let command = format!("[con_id={window}] focus");
+    let command = command.as_bytes();
+    let reply = ask_until(sway_sock, MSG_RUN_COMMAND, command, deadline, cancel)?;
+    check_command_reply(&reply)
+}
+
+fn ask_until(
+    sway_sock: &Path,
+    message: u32,
+    payload: &[u8],
+    deadline: Instant,
+    cancel: &TaskCancel<'_>,
+) -> Result<Value> {
     let mut sway = Bounded {
         socket: Socket::new(Domain::UNIX, Type::STREAM, None)?,
         deadline,
         cancel,
     };
     sway.connect(&SockAddr::unix(sway_sock)?)?;
-    let tree = exchange(&mut sway, MSG_GET_TREE, &[])?;
-    Ok(parse_windows(&tree))
+    exchange(&mut sway, message, payload)
 }
 
 /// As [`read_windows_until`], for an agent's action that waits on an async

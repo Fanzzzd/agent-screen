@@ -456,6 +456,8 @@ mod tests {
     use super::*;
     use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
+    const COMMIT: &str = "0123456789abcdef0123456789abcdef01234567";
+
     async fn test_collect(
         collector: Collector,
         connect: impl Future<Output = std::io::Result<(Reader, Writer)>>,
@@ -510,6 +512,8 @@ mod tests {
 
     #[tokio::test]
     async fn report_crosses_ndjson_and_drops_unlisted_fields() {
+        // Another test sets it too, which may come between the two reads.
+        set_revision(COMMIT, "true");
         let (client, server) = tokio::io::duplex(8192);
         let app = tokio::spawn(async move {
             let (read, mut write) = tokio::io::split(server);
@@ -637,13 +641,12 @@ mod tests {
 
     #[test]
     fn reports_name_the_commit_the_app_gives() {
-        let commit = "0123456789abcdef0123456789abcdef01234567";
-        set_revision(commit, "true");
+        set_revision(COMMIT, "true");
         let build = build_identity("0.2.0");
-        assert_eq!(build.git_revision.as_deref(), Some(commit));
+        assert_eq!(build.git_revision.as_deref(), Some(COMMIT));
         assert_eq!(build.dirty, Some(true));
         assert!(build.valid());
-        assert!(version("0.2.0").contains(commit));
+        assert!(version("0.2.0").contains(COMMIT));
     }
 
     #[test]

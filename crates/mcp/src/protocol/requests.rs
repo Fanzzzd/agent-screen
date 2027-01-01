@@ -322,6 +322,30 @@ pub struct LaunchAppRequest {
     pub environment: Option<BTreeMap<String, String>>,
 }
 
+/// Request for `listWindows` that asks for one window the session already has
+/// on any of its displays: `own_window_of`'s front one, or `own_window`. The
+/// reply has `displayId`, `windowId` and `frontWindowId`, or nothing when
+/// there is none. It counts as no use of a display.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnWindowRequest {
+    pub session_key: String,
+    /// The app, as `launchApp` takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_window_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_window: Option<i64>,
+    /// The display to look on before the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_display: Option<i64>,
+}
+
+impl OwnWindowRequest {
+    pub fn is(args: &serde_json::Map<String, serde_json::Value>) -> bool {
+        args.contains_key("ownWindowOf") || args.contains_key("ownWindow")
+    }
+}
+
 /// Request for `windowAccess`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]

@@ -4,7 +4,8 @@ use super::Args;
 use crate::control::agent::Params;
 use crate::control::agent::launch::open_target;
 use crate::control::server::{ControlError, cast};
-use crate::model::{Disposition, FrameRequest};
+use crate::model::{DisplayId, Disposition, FrameRequest};
+use agent_screen_mcp::protocol::OwnWindowRequest;
 use agent_screen_model::access;
 use agent_screen_model::tree::{Completeness, Scope};
 use agent_screen_model::{watch, window_turn};
@@ -96,6 +97,25 @@ pub(in crate::control) fn launch_target_params(
         .ok_or_else(|| ControlError::invalid("app is required"))?;
     let open = fields.open.map(|t| open_target(&t)).transpose()?;
     Ok(LaunchTargetParams { app, open })
+}
+
+/// What an `OwnWindowRequest` asks for.
+pub(in crate::control) struct OwnWindow {
+    pub(in crate::control) app: Option<String>,
+    pub(in crate::control) window: Option<u32>,
+    pub(in crate::control) first: Option<DisplayId>,
+}
+
+pub(in crate::control) fn own_window(p: &Args<'_>) -> Option<OwnWindow> {
+    let id = |key| {
+        let id = p.raw().get(key)?.as_u64()?;
+        u32::try_from(id).ok()
+    };
+    OwnWindowRequest::is(p.raw()).then(|| OwnWindow {
+        app: p.string("ownWindowOf").filter(|s| !s.is_empty()),
+        window: id("ownWindow"),
+        first: id("firstDisplay"),
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]

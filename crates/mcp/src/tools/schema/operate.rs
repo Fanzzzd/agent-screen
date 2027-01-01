@@ -68,13 +68,13 @@ pub(crate) struct Step {
 #[derive(Deserialize, JsonSchema)]
 #[serde(deny_unknown_fields)]
 pub(crate) struct OperateParams {
-    /// The app to work in, by name. Give it on the first call and to switch apps; leave it out to go on in the window you saw last.
+    /// The app to work in, by name. Give it on the first call and to switch apps, where it goes on in the window you already have; leave it out to go on in the window you saw last.
     pub(crate) app: Option<String>,
     /// A file path or URL to open in app.
     pub(crate) open: Option<String>,
-    /// When the task is about a window the user already has open: their words that say so, quoted exactly. Takes that window, and gives it back when you are done. Without it, app opens a window of its own.
+    /// When the task is about a window the user already has open: their words that say so, quoted exactly. Takes that window, and gives it back when you are done. Without it, app opens a window of its own unless you have one.
     pub(crate) user_instruction: Option<String>,
-    /// Go on in this window of your display instead.
+    /// Go on in this window of yours instead, by its number, on any of your displays.
     #[serde(default, deserialize_with = "opt_whole_i64")]
     pub(crate) window: Option<i64>,
     /// What to do, in order. Send every step you already know, such as all fields of a form and then its button. It stops at a step that fails or once another window comes up, and says which steps ran. With no steps it only looks.

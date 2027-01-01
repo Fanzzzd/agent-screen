@@ -13,8 +13,8 @@ use agent_screen_mcp::protocol::{
     AgentReadyRequest, CancelWaitForChangeRequest, ClickRequest, ControlMethod,
     CreateDisplayRequest, DisplayOnlyRequest, DragRequest, ElementActionRequest,
     FindElementRequest, FollowUpRequest, HoldKeyRequest, KeyRequest, LaunchAppRequest,
-    MouseButtonRequest, MoveRequest, PlaceWindowRequest, ReportContextRequest, ScrollRequest,
-    SetDispositionRequest, TypeRequest, WaitForChangeRequest, WindowStateRequest,
+    MouseButtonRequest, MoveRequest, OwnWindowRequest, PlaceWindowRequest, ReportContextRequest,
+    ScrollRequest, SetDispositionRequest, TypeRequest, WaitForChangeRequest, WindowStateRequest,
     ZoomScreenshotRequest,
 };
 use agent_screen_model::keychord::KeyChord;
@@ -339,11 +339,19 @@ async fn handle_input(
     }
 
     let cmd = parse_input_command(method, args, scale)?;
-    display
-        .input
-        .send(cmd)
-        .await
-        .map_err(|e| ControlError::failed(e.to_string()))?;
+    let window = match method {
+        ControlMethod::Key => parse::<KeyRequest>(args)?.window_id,
+        ControlMethod::Type => parse::<TypeRequest>(args)?.window_id,
+        _ => None,
+    };
+    let sent = match window {
+        Some(window) => {
+            let focused = windows::focused_first(display.env.sway_socket.clone(), window);
+            display.input.send_when(focused, cmd).await
+        }
+        None => display.input.send(cmd).await,
+    };
+    sent.map_err(|e| ControlError::failed(e.to_string()))?;
     Ok(obj(json!({ "ok": true })))
 }
 
@@ -434,6 +442,19 @@ async fn handle_window_and_element(
     method: ControlMethod,
     args: &Params,
 ) -> Reply {
+    if method == ControlMethod::ListWindows && OwnWindowRequest::is(args) {
+        let asked = parse::<OwnWindowRequest>(args)?;
+        let displays: Vec<_> = core
+            .session_displays_summary(&asked.session_key)
+            .into_iter()
+            .filter_map(|(id, _)| core.get_display(id))
+            .filter(|display| !display.is_closing())
+            .collect();
+        return tokio::task::spawn_blocking(move || windows::own_window(&displays, &asked))
+            .await
+            .map_err(|e| ControlError::failed(e.to_string()))?
+            .map_err(|e| ControlError::failed(e.to_string()));
+    }
     let check_takeover = matches!(
         method,
         ControlMethod::PlaceWindow | ControlMethod::LaunchApp | ControlMethod::ElementAction
