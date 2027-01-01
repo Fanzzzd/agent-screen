@@ -10,6 +10,7 @@
 use crate::model::Rect;
 #[cfg(not(test))]
 use crate::prelude::*;
+use core::time::Duration;
 
 /// Facts about one spare display, gathered on the caller's side.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,6 +42,28 @@ impl SpareInfo {
     /// Whether a new session may take this spare.
     fn free(&self) -> bool {
         !self.has_windows && !self.physically_covered && !self.frozen
+    }
+}
+
+/// How many spares the idle tidy keeps ready, making them as needed, and how
+/// many stay at most, past `SPARE_LIFE` too. Both are 0 and `max_spares`
+/// once nothing is worth keeping.
+///
+/// Within an hour of the last use, two are ready, so that several sessions
+/// in a row add no display. Each one costs `WindowServer` about 90 MB, more
+/// on a Retina screen, so after that hour, and for an app no agent used yet,
+/// one stays for a day: the next task takes it rather than adding a display
+/// while the user works.
+///
+/// `used` is the time since a display was last taken on, `running` since the
+/// app started.
+pub fn standing(used: Option<Duration>, running: Duration, max_spares: usize) -> (usize, usize) {
+    const HOUR: Duration = Duration::from_hours(1);
+    const DAY: Duration = Duration::from_hours(24);
+    match used {
+        Some(used) if used < HOUR => (2, max_spares),
+        _ if used.unwrap_or(running) < DAY => (1, 1),
+        _ => (0, max_spares),
     }
 }
 
@@ -337,6 +360,20 @@ mod tests {
         // The pool is not full with only the frozen spare in it.
         assert_eq!(retire_instead(&spares[..1], 1, Some(3)), None);
         assert_eq!(retire_instead(&spares, 1, Some(3)), Some(1));
+    }
+
+    #[test]
+    fn one_spare_stays_ready_for_a_day_after_the_last_use_or_the_start() {
+        let (minute, hours) = (Duration::from_mins(1), Duration::from_hours);
+        assert_eq!(standing(None, minute, 3), (1, 1));
+        assert_eq!(standing(Some(minute), hours(90), 3), (2, 3));
+        assert_eq!(standing(Some(hours(1)), hours(90), 3), (1, 1));
+        assert_eq!(standing(Some(hours(23)), hours(90), 3), (1, 1));
+        assert_eq!(standing(Some(hours(24)), hours(90), 3), (0, 3));
+        assert_eq!(standing(None, hours(24), 3), (0, 3));
+        // The one kept is the lowest unit.
+        let spares = [8, 7, 9].map(|u| spare(u, true));
+        assert_eq!(keep_spares(&spares, true, 1, &[]), vec![false, true, false]);
     }
 
     #[test]

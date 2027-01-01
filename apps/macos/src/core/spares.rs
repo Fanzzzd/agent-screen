@@ -29,12 +29,6 @@ pub(super) const MADE: usize = 10;
 /// every `TIDY_EVERY`.
 const IDLE: Duration = Duration::from_secs(60);
 const TIDY_EVERY: Duration = Duration::from_secs(15);
-/// While displays were used within `WARM`, the pool makes spares until
-/// `READY` are ready, so that many "+" in a row add no display, and no
-/// spare expires: up to `SPARES` stay, so idle tidy changes no display
-/// that Universal Control would recompute and send to a linked Mac.
-const WARM: Duration = Duration::from_hours(1);
-const READY: usize = 2;
 pub(super) const MADE_WINDOW: Duration = Duration::from_mins(10);
 
 impl Core {
@@ -206,10 +200,9 @@ impl Core {
     }
 
     /// While the user is idle: release what waited for it, spares kept
-    /// longer than `SPARE_LIFE` once displays went unused for `WARM` among
-    /// them, and make spares when displays were used lately and fewer than
-    /// `READY` are ready. Window and display
-    /// queries run off the UI thread.
+    /// longer than `SPARE_LIFE` past what `spares::standing` keeps among
+    /// them, and make the spares it wants ready. Window and display queries
+    /// run off the UI thread.
     fn tidy(&mut self, cx: &mut Context<Self>) {
         self.drain_dropped_launches();
         if !self.tidy_may_change() {
@@ -270,7 +263,12 @@ impl Core {
                     released = true;
                     false
                 });
-                let warm = core.last_used.is_some_and(|t| t.elapsed() < WARM);
+                let (ready, most) = agent_screen_model::spares::standing(
+                    core.last_used.map(|t| t.elapsed()),
+                    core.started_at.elapsed(),
+                    SPARES,
+                );
+                let warm = ready > 0;
                 let raw: Vec<_> = core
                     .spares
                     .iter()
@@ -281,8 +279,7 @@ impl Core {
                     .iter()
                     .filter_map(|&id| Self::online_unit_in(id, &online))
                     .collect();
-                let keep =
-                    agent_screen_model::spares::keep_spares(&infos, warm, SPARES, &live_units);
+                let keep = agent_screen_model::spares::keep_spares(&infos, warm, most, &live_units);
                 let mut kept = Vec::new();
                 let mut kept_infos = Vec::new();
                 for ((spare, info), stay) in std::mem::take(&mut core.spares)
@@ -312,7 +309,7 @@ impl Core {
                 }
                 // One at a time, a tidy apart. A frozen spare is no spare.
                 if warm
-                    && agent_screen_model::spares::pool(&kept_infos) < READY
+                    && agent_screen_model::spares::pool(&kept_infos) < ready
                     && !core.warming
                     && display::creation_refusal().is_none()
                     && core.budget_allows().is_ok()
