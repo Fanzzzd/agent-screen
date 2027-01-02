@@ -38,6 +38,7 @@ The developer's Agent Screen, AeroSpace and apps are running while you work.
 - `cargo e2e run` moves the real pointer. Run it only when the user is away or asks for it.
 - TextEdit, Safari and Preview may be the user's. The scripts skip when they are running; don't work around that. Quit Calculator after a script that opens it.
 - Don't move the user's windows and don't switch their AeroSpace workspace. If you do, put it back and say so.
+- Run one workspace build at a time, at low priority and with 8 jobs: `lockf -k /tmp/agent-screen-build.lock nice -n 10 cargo clippy --workspace --all-targets -j 8`. Two jobs behind that lock leave most cores idle while every other agent waits. Below 12 GB of free disk, build nothing.
 - Create virtual displays sparingly, one at a time, and never from several agents at once. Each new display makes WindowServer and ColorSync reconfigure; dozens in a few hours once froze the machine.
 - `apps/macos/scripts/install.sh` replaces the installed app and ends its Agent Displays, including other agents' displays. Check before running it.
 
