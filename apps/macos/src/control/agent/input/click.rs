@@ -89,6 +89,8 @@ pub(in crate::control::agent) async fn click_action(
                 "a click with the user's pointer presses its button one to three times",
             )
         })?;
+        aimed_at(id, p, aimed_popup(p), point, cx).await?;
+        let bound = NamedPress::look(id, p, point, cx).await?;
         return Ok(queued_click(
             core,
             connection,
@@ -98,6 +100,7 @@ pub(in crate::control::agent) async fn click_action(
             click,
             modifiers,
             None,
+            bound.as_ref(),
             p,
             cx,
         )

@@ -112,6 +112,25 @@ impl Stage {
         )
     }
 
+    /// The same click, and a drag from there, asked for with the user's
+    /// pointer.
+    fn real_input(&self, window: usize) -> [Result<Value>; 2] {
+        let ask = |method, mut params: Value| {
+            params["sessionKey"] = json!(KEY);
+            params["displayId"] = json!(self.id);
+            params["windowId"] = self.windows[window].clone();
+            params["realInput"] = json!(true);
+            self.control.call(method, params)
+        };
+        [
+            ask("click", json!({ "x": 440, "y": 270 })),
+            ask(
+                "drag",
+                json!({ "fromX": 440, "fromY": 270, "toX": 400, "toY": 270 }),
+            ),
+        ]
+    }
+
     /// Drag left from just outside the right edge of "second".
     fn drag_edge(&self, window: usize) -> Result<Value> {
         self.control.call(
@@ -277,6 +296,7 @@ fn edges(stage: &Stage) -> Result<()> {
             stage.signal("-STOP");
         }
         let under = stage.click(0, 440);
+        let real = stage.real_input(0);
         stage.signal("-CONT");
         stage.signal(signal);
         sleep_ms(300);
@@ -286,6 +306,14 @@ fn edges(stage: &Stage) -> Result<()> {
             under.is_err() && why.contains("of the same app is at that point"),
             why,
         );
+        for (kind, asked) in ["click", "drag"].into_iter().zip(real) {
+            let why = format!("{asked:?}");
+            check(
+                &format!("{what}: a {kind} with the user's pointer too"),
+                asked.is_err() && why.contains("of the same app is at that point"),
+                why,
+            );
+        }
     }
 
     stage.place(0, 0)?;

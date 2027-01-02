@@ -150,7 +150,9 @@ impl Worker {
         if hit.layer == popup_menu && matches!(button, Button::Left) {
             let pids = menu_pids_for(&hit, &windows);
             let allowed = || source.allowed();
-            match press_menu_item_at(&pids, at, allowed, || self.still_there(at)) {
+            match press_menu_item_at(&pids, at, allowed, || {
+                self.still_there(at) && self.still_reaches(at, hit)
+            }) {
                 // No posted: the release that follows has nothing to send.
                 MenuPress::Pressed => {
                     tracing::debug!("input: pressed the menu item at {at:?}");

@@ -144,6 +144,7 @@ impl DragCall<'_> {
             self.modifiers,
             why,
             (aim, self.p),
+            self.named.as_ref(),
             cx,
         )
         .await
@@ -435,6 +436,7 @@ pub(in crate::control::agent) async fn mouse_button_action(
             modifiers,
             "Requested real-input press",
             aimed,
+            None,
             cx,
         )
         .await);
@@ -574,6 +576,7 @@ impl PipePress<'_> {
                         modifiers,
                         &devtools::refused_message(&app),
                         (aim, p),
+                        None,
                         cx,
                     )
                     .await,

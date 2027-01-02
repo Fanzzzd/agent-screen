@@ -47,7 +47,7 @@ pub(in crate::control::agent) fn aimed_host(
 
 /// A press that goes only to the window found at its point once the named
 /// window was known to take it there.
-pub(super) struct NamedPress {
+pub(in crate::control::agent) struct NamedPress {
     at: (f64, f64),
     named: u32,
     only: Only,
@@ -91,7 +91,7 @@ impl NamedPress {
 
     /// An error unless `window`, which an action found at the point itself,
     /// is the one the press is bound to.
-    pub(super) fn takes(&self, window: u32) -> Result<(), ControlError> {
+    pub(in crate::control::agent) fn takes(&self, window: u32) -> Result<(), ControlError> {
         self.only
             .missed
             .store(window != self.only.host, Ordering::Relaxed);
