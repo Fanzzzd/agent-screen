@@ -1,37 +1,56 @@
-//! Brings a window above other apps' windows that share its Agent Display.
+//! Brings a window above the others that share its Agent Display.
 
 use super::lanes::{is_users, times_returned, unless_returned};
 use crate::mac::app::frontmost_pid;
-use crate::mac::input::{Forwarder, note_reordered, stacked_on};
+use crate::mac::input::{Forwarder, Landing, note_reordered, stacked_on};
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, WindowTarget};
-use agent_screen_model::placement::{Forward, Stacked, bring_forward};
+use agent_screen_model::placement::{Described, Forward, Stacked, apart, bring_forward, misses};
+use std::sync::Arc;
 use std::time::Duration;
 
 /// `target` on Agent Display `display`, as a plan reads them afresh.
-#[derive(Clone, Copy)]
+#[derive(Clone)]
 struct Spot {
     target: WindowTarget,
     display: DisplayId,
+    /// Its app's other documents (`placement::apart`), read once: one that
+    /// opens later counts as its dialog.
+    apart: Arc<[u32]>,
 }
 
 impl Spot {
-    fn order(self) -> Vec<Stacked> {
+    fn new(target: WindowTarget, display: DisplayId) -> Self {
+        let WindowTarget { pid, window_id } = target;
+        let mut documents = None;
+        let document = |id| {
+            let documents = documents.get_or_insert_with(|| ax::Documents::of(pid));
+            documents.describe(id) == Described::Document
+        };
+        let order = stacked_on(cg::display_bounds(display));
+        Self {
+            target,
+            display,
+            apart: apart(&order, window_id, pid, root, document).into(),
+        }
+    }
+
+    fn order(&self) -> Vec<Stacked> {
         stacked_on(cg::display_bounds(self.display))
     }
 
-    fn plan_in(self, order: &[Stacked]) -> Forward {
+    fn plan_in(&self, order: &[Stacked]) -> Forward {
         let WindowTarget { pid, window_id } = self.target;
-        bring_forward(order, window_id, pid, frontmost_pid())
+        bring_forward(order, window_id, pid, &self.apart, frontmost_pid())
     }
 
-    fn plan(self) -> Forward {
+    fn plan(&self) -> Forward {
         self.plan_in(&self.order())
     }
 
     /// The plan is also `Clear` once the target is gone, so one read of the
     /// display tells both.
-    fn is_up(self) -> bool {
+    fn is_up(&self) -> bool {
         let order = self.order();
         let WindowTarget { pid, window_id } = self.target;
         order.iter().any(|w| (w.window, w.pid) == (window_id, pid))
@@ -39,24 +58,42 @@ impl Spot {
     }
 
     /// Whether `window_id`, of the target's app, may be raised there.
-    fn raisable(self, window_id: u32) -> bool {
+    fn raisable(&self, window_id: u32) -> bool {
         !is_users(window_id)
             && frontmost_pid().is_some_and(|front| front != self.target.pid)
             && self.order().iter().any(|w| w.window == window_id)
     }
 }
 
-/// Raise `target` above the other apps' windows that cover it on Agent
-/// Display `display`, with `AXRaise`, which puts a background app's window
-/// right below those of the user's front app and activates nothing, and with
-/// a click outside the window where that is dropped (`order_click`). A page
-/// of Chromium's that another window covers stops drawing and refuses focus
-/// and keys, and a click at its place goes to what covers it. Its app's own
-/// windows stay above it (`placement::bring_forward`); when one of those is
-/// no window Accessibility can raise, as a file panel, nothing moves. Each
-/// raise is in the window's lane, on a fresh read of the display. False when
-/// it raised some of them and they don't show in their order. Blocking: call
-/// it from no input thread, as the click waits for `forwarder`'s.
+/// The window at the top of what `window` is attached to.
+fn root(window: u32) -> Option<u32> {
+    cg::window_ancestors(window).map(|up| up.last().copied().unwrap_or(window))
+}
+
+/// Whether a press that lands in a window of `target`'s app reaches one that
+/// has no part in `target` (`placement::misses`).
+pub(crate) fn lands_beside(landing: &Landing, target: WindowTarget) -> bool {
+    !landing.menu
+        && misses(
+            &landing.window,
+            landing.level > 0,
+            target.window_id,
+            |id| root(id).unwrap_or(id),
+            |id| ax::Documents::of(target.pid).describe(id),
+        )
+}
+
+/// Raise `target` above the windows that cover it on Agent Display
+/// `display`, with `AXRaise`, which puts a background app's window right
+/// below those of the user's front app and activates nothing, and with a
+/// click outside the window where that is dropped (`order_click`). A page of
+/// Chromium's that another window covers stops drawing and refuses focus and
+/// keys, and a click at its place goes to what covers it. Its dialogs and
+/// panels stay above it (`placement::apart`); when one of those is no window
+/// Accessibility can raise, as a file panel, nothing moves. Each raise is in
+/// the window's lane, on a fresh read of the display. False when its dialogs
+/// don't show in their order above it. Blocking: call it from no input
+/// thread, as the click waits for `forwarder`'s.
 pub(crate) fn bring_forward_if(
     target: WindowTarget,
     display: DisplayId,
@@ -66,7 +103,7 @@ pub(crate) fn bring_forward_if(
     if cg::window_display_role(display) != crate::model::DisplayRole::Agent {
         return true;
     }
-    let spot = Spot { target, display };
+    let spot = Spot::new(target, display);
     let window = target.window_id;
     let raises = match spot.plan() {
         Forward::Clear => return true,
@@ -92,7 +129,7 @@ pub(crate) fn bring_forward_if(
     // The lookups, the lane and the App Turn may all have waited, and the app
     // may have opened a dialog meanwhile.
     let target_may = {
-        let (planned, still_valid) = (planned.clone(), still_valid.clone());
+        let (spot, planned, still_valid) = (spot.clone(), planned.clone(), still_valid.clone());
         // The reads take time in which the user may take over, so that is last.
         move || spot.plan() == planned && spot.raisable(window) && still_valid()
     };
@@ -135,8 +172,11 @@ pub(crate) fn bring_forward_if(
             up
         })
     };
+    // With no dialog to keep in order, a window that stays covered is as it
+    // was, and the point that an action names tells whether it reaches it.
+    let alone = raises.len() == 1;
     if !raise_all() {
-        return false;
+        return alone;
     }
     let plain = shows_within(8);
     let up = plain || {
@@ -153,5 +193,5 @@ pub(crate) fn bring_forward_if(
     } else {
         tracing::info!(window, ?planned, order = ?spot.order(), "raised, yet still covered");
     }
-    up
+    up || alone
 }

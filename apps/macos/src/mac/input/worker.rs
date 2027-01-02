@@ -7,7 +7,7 @@ use super::held_chord::HeldKey;
 use super::hover::Hover;
 use super::routing::{Hit, hits, reordered_since, topmost_hit_in};
 use super::stamping::stamp_routing;
-use super::{Admit, Button, Refused, SSEventSetIntegerField};
+use super::{Admit, Button, Only, Refused, SSEventSetIntegerField};
 use crate::model::WindowTarget;
 use agent_screen_model::key_window::{Focus, Lost};
 use agent_screen_model::open_menu::Framed;
@@ -88,6 +88,9 @@ pub(super) struct Worker {
     /// windows. A press whose window there, by the window its panels
     /// belong to, is another goes nowhere (`Center::of`).
     pub(super) expect: Option<Vec<u32>>,
+    /// For a press that names its window: a point over no window still
+    /// closes a menu, and any other window gets nothing.
+    pub(super) only: Option<Only>,
     /// For an agent's click on an element (`Forwarder::click_in`): check
     /// the user's focus again as the press goes out.
     pub(super) check_front: bool,
@@ -136,6 +139,7 @@ impl Worker {
             last_held: 0,
             cache: None,
             expect: None,
+            only: None,
             check_front: false,
             admit: None,
             aim: None,
@@ -209,6 +213,11 @@ impl Worker {
         crate::mac::ax::window_element(hit.target)
             .is_some_and(|w| crate::mac::ax::settable(&w, "AXSize"))
             .then_some(hit)
+    }
+
+    /// What a press at a point goes to, read afresh.
+    pub(super) fn press_hit(&mut self, at: (f64, f64)) -> Option<Hit> {
+        self.hit(at, true).or_else(|| self.edge_hit(at))
     }
 
     /// Topmost window at a global point in visual Z-order (`M2`). Moves and

@@ -6,6 +6,7 @@ pub(super) mod hold_key;
 pub(super) mod keyboard;
 pub(super) mod keyboard_borrow;
 pub(super) mod mouse;
+pub(super) mod named;
 pub(super) mod popups;
 
 use self::drag_route::{modifier_bits, web_route};

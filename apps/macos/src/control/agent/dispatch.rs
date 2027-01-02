@@ -261,8 +261,8 @@ async fn before_action(
     ControlFlow::Continue(Some(id))
 }
 
-/// Uncovers the window an action names, as other apps' windows share the
-/// display. Refuses a pointer action that could reach another window.
+/// Uncovers the window an action names, as others share the display. Refuses
+/// a pointer action that could reach another window.
 async fn bring_forward(
     core: &Entity<Core>,
     id: DisplayId,
@@ -288,20 +288,15 @@ async fn bring_forward(
         None => None,
     };
     let refusal = off(cx, move || {
-        let find = || crate::mac::input::window_in(window, cg::display_bounds(id));
-        let in_order = find().is_none_or(|target| {
+        let target = crate::mac::input::window_in(window, cg::display_bounds(id));
+        let in_order = target.is_none_or(|target| {
             windows::bring_forward_if(target, id, &forwarder, acting)
         });
         let point = point?;
         // The raise waits on the app, and the window may close or go home
         // meanwhile.
-        let Some(target) = find() else {
-            return Some(format!("window {window} is no longer on display {id}"));
-        };
-        if let Some(over) = crate::mac::input::other_app_at(point, target.pid) {
-            return Some(format!(
-                "window {over} of another app covers that point of window {window} and could not go behind it. Move or close window {over}, or act on an element of window {window} instead"
-            ));
+        if let Err(why) = super::input::named::aimed_host(point, window, id) {
+            return Some(why);
         }
         (!in_order).then(|| {
             format!("the windows of window {window}'s app did not come forward in their order. Look at the window again")

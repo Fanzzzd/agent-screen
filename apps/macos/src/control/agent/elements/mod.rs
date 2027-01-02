@@ -606,6 +606,7 @@ impl MenuAsk<'_> {
             RIGHT_CLICK,
             crate::keychord::Modifiers::default(),
             Some((self.named.clone(), own)),
+            None,
             self.p,
             cx,
         )

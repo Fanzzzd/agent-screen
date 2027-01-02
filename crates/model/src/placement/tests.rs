@@ -497,18 +497,19 @@ fn a_covered_window_comes_in_front_of_other_apps_windows() {
         pid,
         bounds: Rect::new(x, 0.0, 100.0, 100.0),
         system: false,
+        hosted: false,
     };
     let covered = [at(1, 10, 50.0), at(2, 20, 0.0)];
     assert_eq!(
-        bring_forward(&covered, 2, 20, USER),
+        bring_forward(&covered, 2, 20, &[], USER),
         Forward::Raise(vec![2])
     );
     // Beside it, in front of it already, or not on the display.
     let beside = [at(1, 10, 200.0), at(2, 20, 0.0)];
-    assert_eq!(bring_forward(&beside, 2, 20, USER), Forward::Clear);
-    assert_eq!(bring_forward(&covered, 1, 10, USER), Forward::Clear);
-    assert_eq!(bring_forward(&covered, 3, 30, USER), Forward::Clear);
-    assert_eq!(bring_forward(&covered, 2, 30, USER), Forward::Clear);
+    assert_eq!(bring_forward(&beside, 2, 20, &[], USER), Forward::Clear);
+    assert_eq!(bring_forward(&covered, 1, 10, &[], USER), Forward::Clear);
+    assert_eq!(bring_forward(&covered, 3, 30, &[], USER), Forward::Clear);
+    assert_eq!(bring_forward(&covered, 2, 30, &[], USER), Forward::Clear);
     // Its app's dialog stays above it, and alone covers nothing.
     let dialog = [
         at(4, 20, 0.0),
@@ -517,13 +518,16 @@ fn a_covered_window_comes_in_front_of_other_apps_windows() {
         at(2, 20, 0.0),
     ];
     assert_eq!(
-        bring_forward(&dialog, 2, 20, USER),
+        bring_forward(&dialog, 2, 20, &[], USER),
         Forward::Raise(vec![2, 3, 4])
     );
-    assert_eq!(bring_forward(&dialog[2..], 2, 20, USER), Forward::Clear);
+    assert_eq!(
+        bring_forward(&dialog[2..], 2, 20, &[], USER),
+        Forward::Clear
+    );
     // Nothing goes above the user's front app.
     for front in [Some(10), Some(20), None] {
-        assert_eq!(bring_forward(&covered, 2, 20, front), Forward::Stuck);
+        assert_eq!(bring_forward(&covered, 2, 20, &[], front), Forward::Stuck);
     }
     // Nor above a macOS prompt, be it over another window of the app.
     let prompt = |x| Stacked {
@@ -531,17 +535,134 @@ fn a_covered_window_comes_in_front_of_other_apps_windows() {
         ..at(5, 50, x)
     };
     let over_it = [prompt(50.0), at(2, 20, 0.0)];
-    assert_eq!(bring_forward(&over_it, 2, 20, USER), Forward::Stuck);
+    assert_eq!(bring_forward(&over_it, 2, 20, &[], USER), Forward::Stuck);
     let over_dialog = [
         prompt(300.0),
         at(3, 20, 300.0),
         at(1, 10, 0.0),
         at(2, 20, 0.0),
     ];
-    assert_eq!(bring_forward(&over_dialog, 2, 20, USER), Forward::Stuck);
+    assert_eq!(
+        bring_forward(&over_dialog, 2, 20, &[], USER),
+        Forward::Stuck
+    );
     let elsewhere = [prompt(300.0), at(1, 10, 0.0), at(2, 20, 0.0)];
     assert_eq!(
-        bring_forward(&elsewhere, 2, 20, USER),
+        bring_forward(&elsewhere, 2, 20, &[], USER),
         Forward::Raise(vec![2])
+    );
+}
+
+/// App 20's windows over window 2; `attached` pairs a window with the one it
+/// belongs to, and `dialogs` stand alone.
+fn apart_over(order: &[Stacked], attached: &[(u32, u32)], dialogs: &[u32]) -> Vec<u32> {
+    let root = |id| {
+        let to = attached.iter().find(|&&(child, _)| child == id);
+        Some(to.map_or(id, |&(_, parent)| parent))
+    };
+    apart(order, 2, 20, root, |id| !dialogs.contains(&id))
+}
+
+#[test]
+fn a_covered_window_comes_in_front_of_its_apps_other_documents() {
+    let at = |window, x: f64| Stacked {
+        window,
+        pid: 20,
+        bounds: Rect::new(x, 0.0, 100.0, 100.0),
+        system: false,
+        hosted: false,
+    };
+    let forward = |order: &[Stacked], apart: &[u32]| bring_forward(order, 2, 20, apart, Some(9));
+
+    // Another document goes behind, with the sheet attached to it.
+    let order = [at(4, 0.0), at(3, 50.0), at(2, 0.0)];
+    let found = apart_over(&order, &[(4, 3)], &[]);
+    assert_eq!(found, [4, 3]);
+    assert_eq!(forward(&order, &found), Forward::Raise(vec![2]));
+
+    // The window's own sheet stays above it, and so does a lone dialog.
+    for (attached, dialogs) in [(&[(4, 2)][..], &[][..]), (&[], &[4])] {
+        let found = apart_over(&order, attached, dialogs);
+        assert_eq!(found, [3]);
+        assert_eq!(forward(&order, &found), Forward::Raise(vec![2, 4]));
+        assert_eq!(forward(&[order[0], order[2]], &[]), Forward::Clear);
+    }
+
+    // A file panel another process draws is a dialog whatever it reads as.
+    let panel = Stacked {
+        hosted: true,
+        ..at(4, 0.0)
+    };
+    assert!(apart_over(&[panel, at(2, 0.0)], &[], &[]).is_empty());
+
+    // The user's front app keeps its order, so the window stays covered.
+    assert_eq!(
+        bring_forward(&order, 2, 20, &[4, 3], Some(20)),
+        Forward::Stuck
+    );
+}
+
+#[test]
+fn an_apps_windows_are_read_only_while_one_covers_another() {
+    let at = |window, x: f64| Stacked {
+        window,
+        pid: 20,
+        bounds: Rect::new(x, 0.0, 100.0, 100.0),
+        system: false,
+        hosted: false,
+    };
+    let unread = |order: &[Stacked]| {
+        apart(
+            order,
+            2,
+            20,
+            |_| unreachable!("root"),
+            |_| unreachable!("ordinary"),
+        )
+    };
+    assert!(unread(&[at(3, 200.0), at(2, 0.0)]).is_empty());
+    assert!(unread(&[at(2, 0.0), at(3, 0.0)]).is_empty());
+    assert!(unread(&[at(3, 0.0)]).is_empty());
+    // Nothing goes behind a window while its own place can't be read.
+    let covered = [at(3, 0.0), at(2, 0.0)];
+    assert!(apart(&covered, 2, 20, |_| None, |_| true).is_empty());
+}
+
+#[test]
+fn a_press_misses_the_named_window_in_another_document_only() {
+    let hit = |window, hosted| Stacked {
+        window,
+        pid: 20,
+        bounds: Rect::new(300.0, 0.0, 100.0, 100.0),
+        system: false,
+        hosted,
+    };
+    // Window 4 is attached to 3, and 5 to the named 2.
+    let root = |id| match id {
+        4 => 3,
+        5 => 2,
+        id => id,
+    };
+    let misses = |id, hosted, says| misses(&hit(id, hosted), false, 2, root, |_| says);
+    for window in [3, 4] {
+        for says in [Described::Document, Described::Nothing, Described::Unread] {
+            assert!(misses(window, false, says), "{says:?}");
+        }
+        assert!(!misses(window, false, Described::Other));
+    }
+    let floating = |says| super::misses(&hit(3, false), true, 2, root, |_| says);
+    assert!(floating(Described::Document), "a document kept on top");
+    assert!(floating(Described::Unread), "it may be one");
+    assert!(!floating(Described::Nothing), "a list the app draws");
+    assert!(!floating(Described::Other), "a palette");
+    assert!(!misses(2, false, Described::Document), "the named window");
+    assert!(!misses(5, false, Described::Document), "its own sheet");
+    assert!(
+        !misses(6, true, Described::Nothing),
+        "a file panel on its own"
+    );
+    assert!(
+        misses(4, true, Described::Document),
+        "the other document's panel"
     );
 }

@@ -137,6 +137,7 @@ bin = [
     { name = "shared", test = false, bench = false },
     { name = "sharedbrowser", test = false, bench = false },
     { name = "shots", test = false, bench = false },
+    { name = "siblings", test = false, bench = false },
     { name = "signupcontrols", test = false, bench = false },
     { name = "slowwindow", test = false, bench = false },
     { name = "smoke", test = false, bench = false },

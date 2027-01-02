@@ -1,6 +1,7 @@
 //! The Accessibility API: other apps' windows and their element trees.
 
 mod actions;
+mod documents;
 mod ffi;
 mod focus;
 mod guarded;
@@ -19,6 +20,7 @@ pub(crate) use actions::{
     open_in_address_field, perform, perform_if, target_at, try_action, try_action_if,
 };
 pub(crate) use actions::{CursorHint, CursorRegion, PointerHit, menu_opener_at, pointer_hit};
+pub(crate) use documents::Documents;
 pub(crate) use ffi::{
     MIN_READ_TIMEOUT, StringRead, app_flag, application, attribute, element_attribute,
     elements_attribute, ensure_web_tree, focused_app_pid, is_trusted, pid_of, same, set_attribute,

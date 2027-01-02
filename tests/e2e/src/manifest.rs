@@ -422,6 +422,7 @@ pub const SCRIPTS: &[Script] = &[
     script("transitdock", &[WindowAccess, Windows, Displays], Full, Real, 3).hands_off(),
     script("turnfail", &[WindowAccess, Windows], Full, Hook, 3).hands_off(),
     script("turnplace", &[WindowAccess, Windows], Full, Hook, 3),
+    script("siblings", &[AgentInput, Windows], Core, Agent, 1).hands_off(),
     script("twowindows", &[AgentInput], Core, Agent, 1).hands_off(),
     script("typedrops", &[AgentInput, Browser], Full, Agent, 1),
     script("unheldwindow", &[WindowAccess, Windows, Autonomy], Full, Hook, 3).hands_off(),

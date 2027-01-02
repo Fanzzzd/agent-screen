@@ -29,8 +29,8 @@ mod stamping;
 mod worker;
 pub(crate) use agent_pointer::{AgentClickRoute, Moved, PrepareError};
 pub(crate) use click_target::{
-    host_at, other_app_at, real_click_at, real_click_hit_pid, real_drag_window_at,
-    remote_panel_pid_at, window_at, window_in,
+    host_at, real_click_at, real_click_hit_pid, real_drag_window_at, remote_panel_pid_at,
+    window_at, window_in,
 };
 pub(crate) use drag::DragSight;
 pub(crate) use drag_session::{Carried, Dragged};
@@ -38,8 +38,8 @@ pub(crate) use forwarder::{Forwarder, RunStop};
 pub(crate) use hover::note_regions;
 pub(crate) use probe::lookup_ms;
 pub(crate) use routing::{
-    aimed_press_reaches, click_check_at, foreign_window_at, hosted_panel_host_ids, note_reordered,
-    press_hit_at, reachable_listed, stacked_on, unmovable_hosts,
+    Landing, aimed_press_reaches, click_check_at, foreign_window_at, hosted_panel_host_ids,
+    landing_at, note_reordered, press_hit_at, reachable_listed, stacked_on, unmovable_hosts,
 };
 
 #[cfg(test)]
@@ -173,6 +173,15 @@ pub(crate) use agent_screen_model::typing::typed_text;
 /// Whether an element's input may still go out, asked on the input thread
 /// after every wait. It keeps its own reason when it says no.
 pub(crate) type Admit = Box<dyn Fn() -> bool + Send>;
+
+/// The one window, by the window that hosts it, that every press of a click
+/// or drag may reach.
+#[derive(Clone, Debug)]
+pub(crate) struct Only {
+    pub host: u32,
+    /// Set once a press was held back, as it would have reached another.
+    pub missed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
 
 /// What came of `Forwarder::click_in`.
 #[derive(Clone, Copy, Debug, Default)]

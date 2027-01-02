@@ -3,6 +3,7 @@
 use super::super::displays::lifetime::still_live_in;
 use super::super::elements::stale::{stale, stale_loan};
 use super::super::input::drag_route::modifier_bits;
+use super::super::input::named::NamedPress;
 use super::super::input::popups::{Aimed, aimed_at, popup_closed};
 use super::super::input::show_pointer;
 use super::super::{Args, reply};
@@ -45,6 +46,7 @@ pub(in crate::control::agent) async fn queued_drag(
     modifiers: crate::keychord::Modifiers,
     why: &str,
     aimed: (Option<Aimed>, &Args<'_>),
+    bound: Option<&NamedPress>,
     cx: &mut AsyncApp,
 ) -> Reply {
     let (from, to) = path;
@@ -55,6 +57,7 @@ pub(in crate::control::agent) async fn queued_drag(
     let (target, frame, from_pid) = off(cx, move || crate::mac::input::real_drag_window_at(from))
         .await
         .ok_or_else(|| ControlError::not_found("no window at the drag's start"))?;
+    bound.map_or(Ok(()), |bound| bound.takes(target.window_id))?;
     // The window under the end may be another window of the display, as
     // when a file goes from Finder onto a web page (ADR 0013, "Drags
     // between windows").
@@ -162,6 +165,7 @@ pub(in crate::control::agent) async fn queued_click(
     click: real_click::Click,
     modifiers: crate::keychord::Modifiers,
     element: Option<(ax::Named, Vec<u32>)>,
+    bound: Option<&NamedPress>,
     p: &Args<'_>,
     cx: &mut AsyncApp,
 ) -> Reply {
@@ -190,8 +194,10 @@ pub(in crate::control::agent) async fn queued_click(
     let plan = click_plan(id, at, click, modifiers, aim, cx).await?;
     // A window may have covered the element since its center was read.
     // Bind the actual hit, including a menu, before the loan takes over.
+    let hit = plan.menu.map_or(plan.target, |(menu, _)| menu).window_id;
+    bound.map_or(Ok(()), |bound| bound.takes(hit))?;
     if let Some(own) = own
-        && !own.contains(&plan.menu.map_or(plan.target, |(menu, _)| menu).window_id)
+        && !own.contains(&hit)
     {
         return Err(ControlError::failed(
             "the element's window is no longer at its center. Nothing was sent. Call get_window_state again",

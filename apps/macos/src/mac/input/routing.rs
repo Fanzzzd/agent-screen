@@ -29,6 +29,16 @@ pub(super) fn topmost_hit_in(hits: &[Hit], at: (f64, f64)) -> Option<Hit> {
 }
 
 impl Hit {
+    fn stacked(self) -> Stacked {
+        Stacked {
+            window: self.host.window_id,
+            pid: self.host.pid,
+            bounds: self.bounds,
+            system: of_system(self.host.pid),
+            hosted: self.target != self.host,
+        }
+    }
+
     /// Where a point on this window goes: a point of a popover outside
     /// the content another process draws, such as on its arrow, goes to
     /// the app's window.
@@ -406,13 +416,27 @@ pub(crate) fn stacked_on(area: Rect) -> Vec<Stacked> {
     hits()
         .into_iter()
         .filter(|h| h.layer == 0 && area.contains(h.bounds.mid()))
-        .map(|h| Stacked {
-            window: h.host.window_id,
-            pid: h.host.pid,
-            bounds: h.bounds,
-            system: of_system(h.host.pid),
-        })
+        .map(Hit::stacked)
         .collect()
+}
+
+/// The window a press would reach, and where it sits.
+pub(crate) struct Landing {
+    pub window: Stacked,
+    pub level: i64,
+    pub menu: bool,
+}
+
+/// Where a press at `at` would land, from one look at the windows.
+pub(crate) fn landing_at(at: (f64, f64)) -> Option<Landing> {
+    let menu = i64::from(CGWindowLevelForKey(
+        CGWindowLevelKey::PopUpMenuWindowLevelKey,
+    ));
+    topmost_hit_in(&hits(), at).map(|h| Landing {
+        window: h.stacked(),
+        level: h.layer,
+        menu: h.layer == menu,
+    })
 }
 
 /// Whether a process's windows are macOS's own; one that is no app macOS

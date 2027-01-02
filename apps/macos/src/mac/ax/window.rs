@@ -15,6 +15,7 @@ use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFBoolean, CFRetained, CFType, CGPoint, CGSize};
 use std::ffi::c_void;
 use std::ptr::NonNull;
+use std::time::Duration;
 
 /// The top-level `AXWindow` for `target`: `window_element(target)` itself, or
 /// when `target` is a modal sheet (`NSWindow.beginSheet`), the parent
@@ -69,7 +70,7 @@ pub(crate) fn is_minimized_or_fullscreen(target: WindowTarget) -> bool {
 pub(crate) fn is_main(target: WindowTarget) -> Option<bool> {
     let window = host_window_element(target)?;
     // SAFETY: `window` is a live AX element, and setting its messaging timeout only stores the value on it.
-    unsafe { window.set_messaging_timeout(0.15) };
+    unsafe { window.set_messaging_timeout(INPUT_TIMEOUT.as_secs_f32()) };
     attribute(&window, "AXMain").and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
 }
 
@@ -237,9 +238,11 @@ pub(crate) fn window_is_standard(target: WindowTarget) -> Option<bool> {
     }
 }
 
-fn input_timeout(element: &AXUIElement) {
+pub(super) const INPUT_TIMEOUT: Duration = Duration::from_millis(150);
+
+pub(super) fn input_timeout(element: &AXUIElement) {
     // SAFETY: The element is live and the timeout is stored on this reference.
-    unsafe { element.set_messaging_timeout(0.15) };
+    unsafe { element.set_messaging_timeout(INPUT_TIMEOUT.as_secs_f32()) };
 }
 
 fn input_window(app: &AXUIElement, id: u32) -> Option<Element> {

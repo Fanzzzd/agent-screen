@@ -8,6 +8,7 @@ use super::super::user_display::{
 use super::super::{Args, reply};
 use super::drag_route::{modifier_bits, pipe_drag, unmapped, web_route};
 use super::keyboard::{app_busy, busy_error, forwarder_stopped};
+use super::named::NamedPress;
 use super::popups::{Aimed, aimed_at, aimed_popup, pointer_point, popup_closed};
 use super::{
     Acted, GRAB, HOLDS, check_pointer_bounds, drag_to, ensure_still_acting, finished, global_in,
@@ -43,7 +44,7 @@ pub(in crate::control::agent) async fn drag_action(
     let bounds = cg::display_bounds(id);
     let from = global_in(core, id, from_x, from_y, bounds, cx)?;
     let to = global_in(core, id, to_x, to_y, bounds, cx)?;
-    let call = DragCall {
+    let mut call = DragCall {
         core,
         connection,
         id,
@@ -52,6 +53,7 @@ pub(in crate::control::agent) async fn drag_action(
         to,
         button,
         modifiers,
+        named: None,
     };
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
@@ -64,6 +66,7 @@ pub(in crate::control::agent) async fn drag_action(
     // The pop-up the agent's screenshot showed at the drag's start, if it
     // is aimed at one: no route presses anything else (#348).
     let aim = aimed_popup(p);
+    call.named = NamedPress::look(id, p, from, cx).await?;
     if real_input {
         return Ok(call.queue("Requested real-input retry", aim, cx).await);
     }
@@ -121,9 +124,17 @@ struct DragCall<'a> {
     to: (f64, f64),
     button: Button,
     modifiers: crate::keychord::Modifiers,
+    /// For a drag that names its window.
+    named: Option<NamedPress>,
 }
 
 impl DragCall<'_> {
+    /// An error when the drag names a window and `window` isn't its.
+    fn takes(&self, window: crate::model::WindowTarget) -> Result<(), ControlError> {
+        let named = self.named.as_ref();
+        named.map_or(Ok(()), |named| named.takes(window.window_id))
+    }
+
     async fn queue(&self, why: &str, aim: Option<Aimed>, cx: &mut AsyncApp) -> Reply {
         queued_drag(
             self.core,
@@ -133,6 +144,7 @@ impl DragCall<'_> {
             self.modifiers,
             why,
             (aim, self.p),
+            self.named.as_ref(),
             cx,
         )
         .await
@@ -195,6 +207,7 @@ impl DragCall<'_> {
         // can't do.
         if let Some(grab) = title_bar_for(id, from, aim, cx).await {
             aimed_at(id, p, aim, from, cx).await?;
+            self.takes(grab.target)?;
             show_pointer(core, id, to, false, cx);
             if !drag_to(grab, to, cx).await {
                 return Err(ControlError::failed(
@@ -233,6 +246,7 @@ impl DragCall<'_> {
         let refused = match web_route(from, cx).await {
             Route::Pipe(page) => {
                 aimed_at(id, p, aim, from, cx).await?;
+                self.takes(page.window())?;
                 let navigates = Some(numbers::Sent::Navigate);
                 let _going = going_out(core, id, navigates, cx);
                 let dragged = pipe_drag(core, id, page, (from, to), modifiers, (aim, p), cx).await;
@@ -246,6 +260,7 @@ impl DragCall<'_> {
         if let Some((target, _)) = off(cx, move || crate::mac::input::window_at(from)).await {
             // A slider's drag sets its value through accessibility.
             aimed_at(id, p, aim, from, cx).await?;
+            self.takes(target)?;
             let forwarder = core.update(cx, |c, _| c.forwarder(id));
             let guard = forwarder.clone();
             let _going = going_out(core, id, Some(numbers::Sent::Navigate), cx);
@@ -305,7 +320,13 @@ impl DragCall<'_> {
         let forwarder = show_pointer(core, id, from, true, cx);
         let _going = going_out(core, id, Some(numbers::Sent::Navigate), cx);
         let Ok(dragged) = forwarder
-            .drag(from, to, modifiers, aim.map(|aim| aim.popup))
+            .drag(
+                from,
+                to,
+                modifiers,
+                aim.map(|aim| aim.popup),
+                self.named.as_ref().map(NamedPress::only),
+            )
             .await
         else {
             return Err(popup_closed(id, p));
@@ -336,6 +357,7 @@ impl DragCall<'_> {
             return Err(busy);
         }
         if dragged == Dragged::Nowhere {
+            self.named.as_ref().map_or(Ok(()), NamedPress::check)?;
             let (fx, fy) = super::super::wire::drag_origin_hint(p);
             return Err(ControlError::not_found(format!(
                 "nothing at ({}, {}) to drag",
@@ -414,6 +436,7 @@ pub(in crate::control::agent) async fn mouse_button_action(
             modifiers,
             "Requested real-input press",
             aimed,
+            None,
             cx,
         )
         .await);
@@ -553,6 +576,7 @@ impl PipePress<'_> {
                         modifiers,
                         &devtools::refused_message(&app),
                         (aim, p),
+                        None,
                         cx,
                     )
                     .await,

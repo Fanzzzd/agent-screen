@@ -10,6 +10,7 @@ use super::super::wire::own_windows;
 use super::super::{Args, reply};
 use super::drag_route::modifier_bits;
 use super::keyboard::app_busy;
+use super::named::NamedPress;
 use super::popups::{Aimed, aimed_at, aimed_popup, popup_closed};
 use super::{
     Acted, RunStop, check_pointer_bounds, finished, foreign_point_error, going_out,
@@ -59,6 +60,7 @@ pub(in crate::control::agent) async fn click_action(
         initial: Some((binding.kind, binding.lifetime)),
         forwarder: None,
         gate: None,
+        named: None,
     };
     if binding.kind == crate::model::DisplayKind::User {
         return call.on_user_display(&binding, cx).await;
@@ -87,6 +89,8 @@ pub(in crate::control::agent) async fn click_action(
                 "a click with the user's pointer presses its button one to three times",
             )
         })?;
+        aimed_at(id, p, aimed_popup(p), point, cx).await?;
+        let bound = NamedPress::look(id, p, point, cx).await?;
         return Ok(queued_click(
             core,
             connection,
@@ -96,6 +100,7 @@ pub(in crate::control::agent) async fn click_action(
             click,
             modifiers,
             None,
+            bound.as_ref(),
             p,
             cx,
         )
@@ -134,6 +139,7 @@ pub(in crate::control::agent) async fn click_action(
         }
         bound_to = host;
     }
+    call.named = NamedPress::look(id, p, point, cx).await?;
     // The routes below may pick a field or press before the posted click's
     // own last look.
     let _going = if let Some(gate) = call.gate.clone() {
@@ -186,6 +192,8 @@ struct ClickCall<'a> {
     forwarder: Option<crate::mac::input::Forwarder>,
     /// For a click an element action waits as: asked as it goes out.
     gate: Option<Gate>,
+    /// For a click that names its window.
+    named: Option<NamedPress>,
 }
 
 impl ClickCall<'_> {
@@ -202,12 +210,14 @@ impl ClickCall<'_> {
     }
 
     fn admit(&self) -> Option<Admit> {
-        self.gate.as_ref().map(Gate::admit)
+        let named = || self.named.as_ref().map(NamedPress::admit);
+        self.gate.as_ref().map(Gate::admit).or_else(named)
     }
 
-    /// The error of a click its element's last look held back.
+    /// The error of a click that `admit` held back.
     fn admitted(&self) -> Result<(), ControlError> {
-        self.gate.as_ref().map_or(Ok(()), Gate::check)
+        self.gate.as_ref().map_or(Ok(()), Gate::check)?;
+        self.named.as_ref().map_or(Ok(()), NamedPress::check)
     }
 
     fn still_acting(&self, cx: &AsyncApp) -> Result<(), ControlError> {
@@ -278,9 +288,10 @@ impl ClickCall<'_> {
         // can accessibility as it looks up the element at the point.
         let p = self.p;
         let gone = Arc::new(AtomicBool::new(false));
-        let admit = self
-            .admit()
-            .or_else(|| Some(admit_aim(aim?.popup, point, gone.clone())));
+        let admit = match aim {
+            Some(aim) if self.gate.is_none() => Some(admit_aim(aim.popup, point, gone.clone())),
+            _ => self.admit(),
+        };
         let plain = self.modifiers == crate::keychord::Modifiers::default();
         let left = self.button == Button::Left;
         let forwarder = self.forwarder()?;
@@ -385,7 +396,8 @@ impl ClickCall<'_> {
                 own,
                 check_front,
                 aim.map(|aim| aim.popup),
-                self.admit(),
+                self.gate.as_ref().map(Gate::admit),
+                self.named.as_ref().map(NamedPress::only),
             )
             .await;
         let (hit, stopped) = (clicked.hit, clicked.stopped);
