@@ -7,10 +7,16 @@ use crate::win::ccd::ScreenRect;
 use agent_screen_model::tree::{MAX_DEPTH, MAX_VISITS, TruncationReasons};
 use std::cell::{Cell, RefCell};
 use std::ffi::c_void;
-use windows::Win32::Foundation::{HWND, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
+use windows::Win32::Foundation::{HWND, RECT, RPC_E_CHANGED_MODE, S_FALSE, S_OK};
 
+#[path = "uia_win/cached.rs"]
+mod cached;
+#[cfg(test)]
+#[path = "uia_win/cached_tests.rs"]
+mod cached_tests;
 #[path = "uia_win/classic.rs"]
 mod classic;
+use cached::WholeView;
 use classic::{click_element, raises_its_window, text_box, write_text};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
@@ -149,74 +155,91 @@ fn classify_step<T>(res: windows::core::Result<T>) -> UiaWalkStep<T> {
     classify_uia_hresult(res.map_err(|err| err.code().0))
 }
 
+/// How much of a window to read, and why some of it is missing.
+#[derive(Default)]
+struct VisitBudget {
+    visited: usize,
+    truncation: TruncationReasons,
+}
+
+impl VisitBudget {
+    const fn visit(&mut self) {
+        self.visited = self.visited.saturating_add(1);
+    }
+
+    /// Some of the tree did not answer.
+    fn missed(&mut self) {
+        self.truncation |= TruncationReasons::PARTIAL_READ;
+    }
+
+    /// Whether to read one more child, one there is, of an element at `depth`.
+    fn allows(&mut self, depth: usize) -> bool {
+        if depth >= MAX_DEPTH {
+            self.truncation |= TruncationReasons::DEPTH_CAP;
+        } else if self.visited >= MAX_VISITS {
+            self.truncation |= TruncationReasons::NODE_CAP;
+        } else {
+            return true;
+        }
+        false
+    }
+}
+
 fn read_node_children(
     walker: &IUIAutomationTreeWalker,
+    whole: &mut WholeView,
     elem: &IUIAutomationElement,
     depth: usize,
-    budget: &mut usize,
-    truncation: &mut TruncationReasons,
+    budget: &mut VisitBudget,
 ) -> Vec<UiaNode> {
-    if depth >= MAX_DEPTH {
-        // SAFETY: probing whether any child exists beyond MAX_DEPTH.
-        match classify_step(unsafe { walker.GetFirstChildElement(elem) }) {
-            UiaWalkStep::Element(_) => *truncation |= TruncationReasons::DEPTH_CAP,
-            UiaWalkStep::End => {}
-            UiaWalkStep::Error => *truncation |= TruncationReasons::PARTIAL_READ,
-        }
-        return Vec::new();
-    }
-    if *budget >= MAX_VISITS {
-        // SAFETY: probing whether any child exists beyond MAX_VISITS.
-        match classify_step(unsafe { walker.GetFirstChildElement(elem) }) {
-            UiaWalkStep::Element(_) => *truncation |= TruncationReasons::NODE_CAP,
-            UiaWalkStep::End => {}
-            UiaWalkStep::Error => *truncation |= TruncationReasons::PARTIAL_READ,
-        }
-        return Vec::new();
-    }
     let mut children = Vec::new();
     // SAFETY: walking direct control-view children.
-    let mut next = match classify_step(unsafe { walker.GetFirstChildElement(elem) }) {
-        UiaWalkStep::Element(child) => Some(child),
-        UiaWalkStep::End => None,
-        UiaWalkStep::Error => {
-            *truncation |= TruncationReasons::PARTIAL_READ;
-            None
-        }
-    };
-    while let Some(child) = next {
-        if *budget >= MAX_VISITS {
-            *truncation |= TruncationReasons::NODE_CAP;
-            break;
-        }
-        children.push(read_node_recursive(
-            walker,
-            &child,
-            depth + 1,
-            budget,
-            truncation,
-        ));
-        // SAFETY: advancing to next sibling in control view.
-        next = match classify_step(unsafe { walker.GetNextSiblingElement(&child) }) {
-            UiaWalkStep::Element(sibling) => Some(sibling),
-            UiaWalkStep::End => None,
-            UiaWalkStep::Error => {
-                *truncation |= TruncationReasons::PARTIAL_READ;
-                None
+    let mut step = classify_step(unsafe { walker.GetFirstChildElement(elem) });
+    loop {
+        match step {
+            UiaWalkStep::Element(child) => {
+                if !budget.allows(depth) {
+                    break;
+                }
+                children.push(read_node_recursive(
+                    walker,
+                    whole,
+                    &child,
+                    depth + 1,
+                    budget,
+                ));
+                // SAFETY: advancing to next sibling in control view.
+                step = classify_step(unsafe { walker.GetNextSiblingElement(&child) });
             }
-        };
+            UiaWalkStep::End => break,
+            UiaWalkStep::Error => {
+                budget.missed();
+                break;
+            }
+        }
     }
     children
 }
 
+/// The value of an element, unless it is a password field.
+fn read_value(pattern: Option<&IUIAutomationValuePattern>, is_password: bool) -> Option<String> {
+    let pattern = pattern.filter(|_| !is_password)?;
+    // SAFETY: reads a property of a valid pattern.
+    let value = unsafe { pattern.CurrentValue() }.ok()?;
+    Some(value.display().to_string())
+}
+
 fn read_node_recursive(
     walker: &IUIAutomationTreeWalker,
+    whole: &mut WholeView,
     elem: &IUIAutomationElement,
     depth: usize,
-    budget: &mut usize,
-    truncation: &mut TruncationReasons,
+    budget: &mut VisitBudget,
 ) -> UiaNode {
-    *budget = budget.saturating_add(1);
+    if let Some(whole) = whole.of(elem) {
+        return cached::node(&whole, depth, budget);
+    }
+    budget.visit();
     // SAFETY: UIA COM property getters on a valid `IUIAutomationElement`.
     let (
         runtime_id,
@@ -244,13 +267,7 @@ fn read_node_recursive(
         let value_pat = elem
             .GetCurrentPatternAs::<IUIAutomationValuePattern>(UIA_ValuePatternId)
             .ok();
-        let value = if is_password {
-            None
-        } else {
-            value_pat
-                .as_ref()
-                .and_then(|p| p.CurrentValue().ok().map(|b| b.display().to_string()))
-        };
+        let value = read_value(value_pat.as_ref(), is_password);
 
         let sel_pat = elem
             .GetCurrentPatternAs::<IUIAutomationSelectionItemPattern>(UIA_SelectionItemPatternId)
@@ -274,7 +291,7 @@ fn read_node_recursive(
         )
     };
 
-    let children = read_node_children(walker, elem, depth, budget, truncation);
+    let children = read_node_children(walker, whole, elem, depth, budget);
 
     UiaNode {
         runtime_id,
@@ -292,6 +309,13 @@ fn read_node_recursive(
 }
 
 pub(super) fn read_window_uia_tree(hwnd: u64) -> Result<UiaTreeRead, UiaError> {
+    read_tree(hwnd, WholeView::new)
+}
+
+fn read_tree(
+    hwnd: u64,
+    whole: impl FnOnce(&IUIAutomation) -> WholeView,
+) -> Result<UiaTreeRead, UiaError> {
     let _com = ComGuard::init_mta()?;
     let uia = create_automation()?;
     let raw_hwnd = hwnd_from_u64(hwnd)?;
@@ -301,10 +325,12 @@ pub(super) fn read_window_uia_tree(hwnd: u64) -> Result<UiaTreeRead, UiaError> {
     // SAFETY: `ControlViewWalker` returns the COM control-view tree walker.
     let walker = unsafe { uia.ControlViewWalker() }
         .map_err(|e| UiaError::Platform(format!("ControlViewWalker: {e}")))?;
-    let mut budget = 0usize;
-    let mut truncation = TruncationReasons::empty();
-    let root = read_node_recursive(&walker, &root, 0, &mut budget, &mut truncation);
-    Ok(UiaTreeRead { root, truncation })
+    let mut budget = VisitBudget::default();
+    let root = read_node_recursive(&walker, &mut whole(&uia), &root, 0, &mut budget);
+    Ok(UiaTreeRead {
+        root,
+        truncation: budget.truncation,
+    })
 }
 
 fn find_live_element(
@@ -492,7 +518,10 @@ unsafe fn execute_press(
 /// The element's place on the screen, if it has any.
 unsafe fn bounds_of(elem: &IUIAutomationElement) -> Option<ScreenRect> {
     // SAFETY: a property read on a valid COM `IUIAutomationElement`.
-    let r = unsafe { elem.CurrentBoundingRectangle() }.ok()?;
+    rect_of(unsafe { elem.CurrentBoundingRectangle() }.ok()?)
+}
+
+fn rect_of(r: RECT) -> Option<ScreenRect> {
     let w = u32::try_from(r.right.saturating_sub(r.left)).ok()?;
     let h = u32::try_from(r.bottom.saturating_sub(r.top)).ok()?;
     (w > 0 && h > 0).then(|| ScreenRect::new(r.left, r.top, w, h))
