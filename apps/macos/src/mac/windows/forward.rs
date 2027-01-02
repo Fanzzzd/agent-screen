@@ -2,10 +2,10 @@
 
 use super::lanes::{is_users, times_returned, unless_returned};
 use crate::mac::app::frontmost_pid;
-use crate::mac::input::{Forwarder, host_at, note_reordered, stacked_on};
+use crate::mac::input::{Forwarder, note_reordered, stacked_at, stacked_on};
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, WindowTarget};
-use agent_screen_model::placement::{Forward, Stacked, apart, bring_forward};
+use agent_screen_model::placement::{Forward, Stacked, apart, bring_forward, misses};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -20,12 +20,13 @@ struct Spot {
 }
 
 impl Spot {
-    /// `unsaid`: whether a window the app doesn't describe is a document.
-    fn new(target: WindowTarget, display: DisplayId, unsaid: bool) -> Self {
+    fn new(target: WindowTarget, display: DisplayId) -> Self {
         let WindowTarget { pid, window_id } = target;
-        let root = |id| cg::window_ancestors(id).map(|up| up.last().copied().unwrap_or(id));
-        let document =
-            |window_id| ax::window_is_document(WindowTarget { pid, window_id }).unwrap_or(unsaid);
+        let mut documents = None;
+        let document = |id| {
+            let documents = documents.get_or_insert_with(|| ax::Documents::of(pid));
+            documents.contains(id) == Some(true)
+        };
         let order = stacked_on(cg::display_bounds(display));
         Self {
             target,
@@ -64,18 +65,22 @@ impl Spot {
     }
 }
 
-/// The other document of `target`'s app that a press at `at` would reach,
-/// or a window there that the app doesn't describe.
-pub(crate) fn sibling_over(
-    at: (f64, f64),
-    target: WindowTarget,
-    display: DisplayId,
-) -> Option<u32> {
-    let (over, _) = host_at(at)?;
-    (over != target && over.pid == target.pid)
-        .then(|| Spot::new(target, display, true).apart)
-        .filter(|apart| apart.contains(&over.window_id))
-        .map(|_| over.window_id)
+/// The window at the top of what `window` is attached to.
+fn root(window: u32) -> Option<u32> {
+    cg::window_ancestors(window).map(|up| up.last().copied().unwrap_or(window))
+}
+
+/// The window of `target`'s app that a press at `at` would reach though it
+/// has no part in `target` (`placement::misses`).
+pub(crate) fn sibling_at(at: (f64, f64), target: WindowTarget) -> Option<u32> {
+    let hit = stacked_at(at).filter(|hit| hit.pid == target.pid)?;
+    misses(
+        &hit,
+        target.window_id,
+        |id| root(id).unwrap_or(id),
+        |id| ax::Documents::of(target.pid).contains(id),
+    )
+    .then_some(hit.window)
 }
 
 /// Raise `target` above the windows that cover it on Agent Display
@@ -98,7 +103,7 @@ pub(crate) fn bring_forward_if(
     if cg::window_display_role(display) != crate::model::DisplayRole::Agent {
         return true;
     }
-    let spot = Spot::new(target, display, false);
+    let spot = Spot::new(target, display);
     let window = target.window_id;
     let raises = match spot.plan() {
         Forward::Clear => return true,

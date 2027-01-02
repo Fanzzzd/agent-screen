@@ -553,7 +553,7 @@ fn a_covered_window_comes_in_front_of_other_apps_windows() {
     );
 }
 
-/// Windows 1 to 9 of app 20; `attached` pairs a window with the one it
+/// App 20's windows over window 2; `attached` pairs a window with the one it
 /// belongs to, and `dialogs` stand alone.
 fn apart_over(order: &[Stacked], attached: &[(u32, u32)], dialogs: &[u32]) -> Vec<u32> {
     let root = |id| {
@@ -626,4 +626,31 @@ fn an_apps_windows_are_read_only_while_one_covers_another() {
     // Nothing goes behind a window while its own place can't be read.
     let covered = [at(3, 0.0), at(2, 0.0)];
     assert!(apart(&covered, 2, 20, |_| None, |_| true).is_empty());
+}
+
+#[test]
+fn a_press_misses_the_named_window_in_another_document_only() {
+    let hit = |window, hosted| Stacked {
+        window,
+        pid: 20,
+        bounds: Rect::new(300.0, 0.0, 100.0, 100.0),
+        system: false,
+        hosted,
+    };
+    // Window 4 is attached to 3, and 5 to the named 2.
+    let root = |id| match id {
+        4 => 3,
+        5 => 2,
+        id => id,
+    };
+    let misses = |id, hosted, document| misses(&hit(id, hosted), 2, root, |_| document);
+    for window in [3, 4] {
+        assert!(misses(window, false, Some(true)));
+        assert!(misses(window, false, None), "the app doesn't say");
+        assert!(!misses(window, false, Some(false)), "a dialog");
+    }
+    assert!(!misses(2, false, Some(true)), "the named window");
+    assert!(!misses(5, false, Some(true)), "its own sheet");
+    assert!(!misses(6, true, None), "a file panel on its own");
+    assert!(misses(4, true, Some(true)), "the other document's panel");
 }

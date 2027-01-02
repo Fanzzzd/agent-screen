@@ -8,6 +8,7 @@ use super::super::user_display::{
 use super::super::{Args, reply};
 use super::drag_route::{modifier_bits, pipe_drag, unmapped, web_route};
 use super::keyboard::{app_busy, busy_error, forwarder_stopped};
+use super::named::NamedPress;
 use super::popups::{Aimed, aimed_at, aimed_popup, pointer_point, popup_closed};
 use super::{
     Acted, GRAB, HOLDS, check_pointer_bounds, drag_to, ensure_still_acting, finished, global_in,
@@ -302,10 +303,17 @@ impl DragCall<'_> {
             self.modifiers,
         );
         shared_app::posted_press_allowed(from, "drag", cx).await?;
+        let named = NamedPress::look(id, p, from, cx).await?;
         let forwarder = show_pointer(core, id, from, true, cx);
         let _going = going_out(core, id, Some(numbers::Sent::Navigate), cx);
         let Ok(dragged) = forwarder
-            .drag(from, to, modifiers, aim.map(|aim| aim.popup))
+            .drag(
+                from,
+                to,
+                modifiers,
+                aim.map(|aim| aim.popup),
+                named.as_ref().map(NamedPress::admit),
+            )
             .await
         else {
             return Err(popup_closed(id, p));
@@ -336,6 +344,7 @@ impl DragCall<'_> {
             return Err(busy);
         }
         if dragged == Dragged::Nowhere {
+            named.as_ref().map_or(Ok(()), NamedPress::check)?;
             let (fx, fy) = super::super::wire::drag_origin_hint(p);
             return Err(ControlError::not_found(format!(
                 "nothing at ({}, {}) to drag",

@@ -288,25 +288,15 @@ async fn bring_forward(
         None => None,
     };
     let refusal = off(cx, move || {
-        let find = || crate::mac::input::window_in(window, cg::display_bounds(id));
-        let in_order = find().is_none_or(|target| {
+        let target = crate::mac::input::window_in(window, cg::display_bounds(id));
+        let in_order = target.is_none_or(|target| {
             windows::bring_forward_if(target, id, &forwarder, acting)
         });
         let point = point?;
         // The raise waits on the app, and the window may close or go home
         // meanwhile.
-        let Some(target) = find() else {
-            return Some(format!("window {window} is no longer on display {id}"));
-        };
-        if let Some(over) = crate::mac::input::other_app_at(point, target.pid) {
-            return Some(format!(
-                "window {over} of another app covers that point of window {window} and could not go behind it. Move or close window {over}, or act on an element of window {window} instead"
-            ));
-        }
-        if let Some(over) = windows::sibling_over(point, target, id) {
-            return Some(format!(
-                "window {over} of the same app covers that point of window {window} and could not go behind it. Move or close window {over}, or act on an element of window {window} instead. If you mean window {over}, name that one"
-            ));
+        if let Some(why) = super::input::named::misses(point, window, id) {
+            return Some(why);
         }
         (!in_order).then(|| {
             format!("the windows of window {window}'s app did not come forward in their order. Look at the window again")

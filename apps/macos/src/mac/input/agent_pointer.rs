@@ -137,13 +137,14 @@ impl Forwarder {
     ///
     /// A drag aimed at a pop-up (`aim`, as for `click_in`) presses only
     /// that pop-up: `Err` when it was no longer at `from`, and nothing was
-    /// sent.
+    /// sent. `admit` has the last word on the press.
     pub(crate) async fn drag(
         &self,
         from: (f64, f64),
         to: (f64, f64),
         m: Modifiers,
         aim: Option<Framed>,
+        admit: Option<Admit>,
     ) -> Result<Dragged, PopupClosed> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
@@ -153,9 +154,12 @@ impl Forwarder {
                 return Ok(Dragged::Nowhere);
             }
             w.aim = aim;
+            w.admit = admit;
             w.closed = false;
             let pressed = w.mouse_down(from, Button::Left, 1, flags(m), PointerSource(&stopped));
             w.aim = None;
+            w.admit = None;
+            w.moved = false;
             if std::mem::take(&mut w.closed) {
                 return Err(PopupClosed);
             }

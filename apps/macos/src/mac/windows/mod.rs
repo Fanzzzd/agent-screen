@@ -14,7 +14,7 @@ pub(crate) use before_change::{
     apps_may_answer, before_change, change_begins, may_be_users_by_now, may_be_users_move,
     note_at_rest, user_touched,
 };
-pub(crate) use forward::{bring_forward_if, sibling_over};
+pub(crate) use forward::{bring_forward_if, sibling_at};
 #[cfg(test)]
 pub(crate) use lanes::Lanes;
 pub(crate) use lanes::{

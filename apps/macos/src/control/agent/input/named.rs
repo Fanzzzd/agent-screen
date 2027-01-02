@@ -1,0 +1,104 @@
+//! A press in the window its action names.
+
+use super::super::Args;
+use super::super::wire::{own_windows, window_id_arg};
+use crate::control::off;
+use crate::control::server::ControlError;
+use crate::control::server::cast::id32;
+use crate::mac::input::{Admit, host_at, other_app_at, window_in};
+use crate::mac::{cg, windows};
+use crate::model::DisplayId;
+use gpui::AsyncApp;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+/// Why a press at `at` wouldn't reach `window` on display `id`, if so.
+/// Blocking.
+pub(in crate::control::agent) fn misses(
+    at: (f64, f64),
+    window: u32,
+    id: DisplayId,
+) -> Option<String> {
+    let Some(target) = window_in(window, cg::display_bounds(id)) else {
+        return Some(format!("window {window} is no longer on display {id}"));
+    };
+    if let Some(over) = other_app_at(at, target.pid) {
+        return Some(format!(
+            "window {over} of another app covers that point of window {window} and could not go behind it. Move or close window {over}, or act on an element of window {window} instead"
+        ));
+    }
+    let over = windows::sibling_at(at, target)?;
+    Some(format!(
+        "window {over} of the same app is at that point, not window {window}. To act in window {over}, name that one. Otherwise move or close it, or act on an element of window {window}"
+    ))
+}
+
+/// A press that goes only to the window found at its point once the named
+/// window was known to take it there.
+pub(super) struct NamedPress {
+    at: (f64, f64),
+    named: u32,
+    host: u32,
+    missed: Arc<AtomicBool>,
+}
+
+impl NamedPress {
+    /// None for a press that names no window, or that a queued element
+    /// action binds to its own.
+    pub(super) async fn look(
+        id: DisplayId,
+        p: &Args<'_>,
+        at: (f64, f64),
+        cx: &mut AsyncApp,
+    ) -> Result<Option<Self>, ControlError> {
+        let Some(named) = window_id_arg(p)
+            .filter(|_| own_windows(p).is_none())
+            .map(id32)
+        else {
+            return Ok(None);
+        };
+        let (host, why) = off(cx, move || {
+            let host = || host_at(at).map(|(host, _)| host.window_id);
+            let before = host();
+            let why = misses(at, named, id).or_else(|| {
+                (host() != before).then(|| {
+                    format!("the windows at that point of window {named} are changing. Take a screenshot before you act again")
+                })
+            });
+            (before, why)
+        })
+        .await;
+        match why {
+            Some(why) => {
+                Err(ControlError::failed(format!("nothing was sent: {why}")).with_sent(false))
+            }
+            None => Ok(host.map(|host| Self {
+                at,
+                named,
+                host,
+                missed: Arc::default(),
+            })),
+        }
+    }
+
+    pub(super) fn admit(&self) -> Admit {
+        let (at, host, missed) = (self.at, self.host, self.missed.clone());
+        Box::new(move || {
+            let there = host_at(at).is_some_and(|(now, _)| now.window_id == host);
+            missed.store(!there, Ordering::Relaxed);
+            there
+        })
+    }
+
+    /// The error of a press that `admit` held back.
+    pub(super) fn check(&self) -> Result<(), ControlError> {
+        if !self.missed.load(Ordering::Relaxed) {
+            return Ok(());
+        }
+        Err(ControlError::failed(format!(
+            "nothing was sent: another window came to that point of window {} just before the press. Take a screenshot before you act again",
+            self.named
+        ))
+        .with_sent(false))
+    }
+}
