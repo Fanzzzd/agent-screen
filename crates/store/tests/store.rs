@@ -146,7 +146,7 @@ fn two_handles_never_lose_an_update() {
             s.spawn(|| {
                 start.wait();
                 // SQLite may keep one handle waiting until the other is done,
-                // and gives up after 5 s, which a slow disk took for 200.
+                // and gives up after 5 s, so the writes stay few.
                 for _ in 0..49 {
                     increment(store).unwrap();
                 }
