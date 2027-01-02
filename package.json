@@ -3,6 +3,7 @@
   "private": true,
   "packageManager": "pnpm@11.29.1",
   "scripts": {
+    "prepare": "node -e \"process.platform === 'darwin' && require('node:child_process').spawnSync('apps/macos/scripts/seed-target.sh', { stdio: 'inherit' })\"",
     "check": "turbo run check:rust",
     "check:lines": ".github/scripts/check-file-lines.py",
     "check:lint-ratchet": ".github/scripts/check-lint-ratchet.py",
