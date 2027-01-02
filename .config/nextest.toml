@@ -8,6 +8,9 @@ leak-timeout = "5s"
 
 [profile.ci]
 fail-fast = false
+# Half the time of the tests is spent waiting, not computing, so a runner's
+# 3 or 4 cores take twice as many at once.
+test-threads = 8
 slow-timeout = { period = "30s", terminate-after = 4 }
 leak-timeout = "5s"
 
