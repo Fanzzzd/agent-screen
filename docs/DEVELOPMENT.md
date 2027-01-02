@@ -50,6 +50,8 @@ apps/macos/scripts/release.sh            # the DMG and Homebrew cask for a relea
 
 A debug bundle is a separate app, "Agent Screen Dev" (`app.agentscreen.AgentScreen.dev`), so it runs beside an installed Agent Screen without touching it: its own privacy grants, its own control socket (instance `dev` unless `AGENTSCREEN_INSTANCE` says otherwise), and its own agent registration (`agent-screen-dev`). Its menu bar icon is purple.
 
+In a new git worktree on a Mac, `pnpm install` runs `apps/macos/scripts/seed-target.sh`: it clones another worktree's third-party builds into `target/`, so Cargo compiles this repository's crates and only the third-party ones that don't match. A clone shares its disk space with the original until one side changes, and the space is free again once every worktree that shares it is gone. Run `cargo clean` for a build from nothing.
+
 The Rust toolchain is pinned in `rust-toolchain.toml`. The bundle script matches the signing identity of the [installed copy](#install-a-local-build) for that build.
 
 Development switches for the Rust app:
