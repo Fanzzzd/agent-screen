@@ -75,7 +75,7 @@ fn find<'a>(node: &'a UiaNode, name: &str) -> Option<&'a UiaNode> {
 ///
 /// Edge can replace its first window, leave out a frame, or stop a page that another window
 /// covers, so a page that does not show in time gets a new browser.
-fn on_page<T>(title: &str, mut read: impl FnMut(u64) -> Result<T, String>) -> T {
+pub(super) fn on_page<T>(title: &str, mut read: impl FnMut(u64) -> Result<T, String>) -> T {
     let mut why = String::new();
     for _ in 0..4 {
         let _browser = open(title);
@@ -94,7 +94,7 @@ fn on_page<T>(title: &str, mut read: impl FnMut(u64) -> Result<T, String>) -> T 
     panic!("{why}");
 }
 
-fn shows_all(page: &UiaNode) -> bool {
+pub(super) fn shows_all(page: &UiaNode) -> bool {
     find(page, "Last").is_some() && find(page, "Framed").is_some()
 }
 
