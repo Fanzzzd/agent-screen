@@ -10,6 +10,11 @@ cat > "$tmp/gh" <<'SH'
 #!/usr/bin/env bash
 set -euo pipefail
 echo "$*" >> "$LOG"
+if [[ $1 == api ]]; then
+  [[ "$*" == 'api --method DELETE https://api.example.org/draft' && -f "$REMOTE.draft" ]]
+  rm -r "$REMOTE" "$REMOTE.draft"
+  exit
+fi
 [[ $1 == release ]]
 op=$2
 shift 3
@@ -23,7 +28,8 @@ case $op in
       if [[ $MODE == http404 ]]; then echo 'HTTP 404' >&2; else echo 'release not found' >&2; fi
       exit 1
     fi
-    ls -1 "$REMOTE" | jq -Rn '[inputs | {name: .}] | {assets: ., isDraft: false}'
+    ls -1 "$REMOTE" | jq -Rn --arg draft "$(cat "$REMOTE.draft" 2>/dev/null || true)" \
+      '[inputs | {name: .}] | {apiUrl: "https://api.example.org/draft", assets: ., isDraft: ($draft != ""), targetCommitish: $draft}'
     ;;
   create)
     touch "$REMOTE.attempt"
@@ -86,7 +92,7 @@ run() {
   echo "ok   $2"
 }
 no_writes() {
-  if grep -Eq '^release (create|upload|edit)' "$LOG"; then cat "$LOG"; exit 1; fi
+  if grep -Eq '^(release (create|upload|edit)|api)' "$LOG"; then cat "$LOG"; exit 1; fi
 }
 
 fixtures 0.1.60
@@ -157,6 +163,21 @@ fixtures 0.1.60
 run ok 'repair a missing appcast with the original build'
 diff -r "$dir" "$REMOTE"
 
+REMOTE="$tmp/draft"
+mkdir "$REMOTE"
+cp "$dir/appcast.xml" "$dir/$dmg.sha256" "$REMOTE/"
+echo truncated > "$REMOTE/$zip"
+echo cafe > "$REMOTE.draft"
+run fail 'reject a draft of another commit'
+no_writes
+echo deadbeef > "$REMOTE.draft"
+MACOS_ONLY=true run fail 'never delete a draft for a macOS-only release'
+no_writes
+run ok 'replace an interrupted draft with this build'
+diff -r "$dir" "$REMOTE"
+[[ ! -e "$REMOTE.draft" ]]
+grep -q 'release create v0.1.60 .*--discussion-category Announcements' "$LOG"
+
 REMOTE="$tmp/legacy"
 mkdir "$REMOTE"
 cp "$dir/$dmg" "$dir/appcast.xml" "$REMOTE/"
@@ -172,7 +193,11 @@ no_writes
 
 REMOTE="$tmp/rolling"
 fixtures 0.1.61-nightly.20261222.1
-run ok 'first nightly'
+mkdir "$REMOTE"
+echo cafe > "$REMOTE.draft"
+echo stale > "$REMOTE/stale"
+run ok 'first nightly replaces an interrupted draft of an older commit'
+[[ ! -e "$REMOTE/stale" ]]
 grep -q 'release create nightly .*--prerelease --latest=false' "$LOG"
 fixtures 0.1.61-nightly.20261222.2
 run ok 'rolling nightly'

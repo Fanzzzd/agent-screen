@@ -39,7 +39,7 @@ feed="$dir/appcast.xml"
 grep -Fq "/$dmg\"" "$feed" || fail "Feed does not reference $dmg"
 
 lookup() {
-  if gh release view "$tag" --json assets,isDraft,targetCommitish > "$work/release" 2> "$work/error"; then
+  if gh release view "$tag" --json apiUrl,assets,isDraft,targetCommitish > "$work/release" 2> "$work/error"; then
     return 0
   fi
   grep -Eiq 'release not found|HTTP 404|404 Not Found' "$work/error" || {
@@ -74,12 +74,20 @@ download() {
   gh "${args[@]}"
 }
 
-draft=false
+exists=false
 if lookup; then
-  draft=$(jq -er '.isDraft | tostring' "$work/release")
-  if [[ "$draft" == true ]]; then
-    [[ "$(jq -r .targetCommitish "$work/release")" == "$target" ]] || fail "Draft targets another commit"
+  exists=true
+  if [[ "$(jq -r .isDraft "$work/release")" == true ]]; then
+    [[ "${MACOS_ONLY:-false}" != true ]] || fail "$tag is an unpublished draft"
+    [[ "$tag" == nightly || "$(jq -r .targetCommitish "$work/release")" == "$target" ]] ||
+      fail "Draft $tag targets another commit"
+    # A tag can name a draft and a published release at once; the URL
+    # names only the draft.
+    gh api --method DELETE "$(jq -er .apiUrl "$work/release")"
+    exists=false
   fi
+fi
+if [[ "$exists" == true ]]; then
   present=()
   missing=()
   for file in "${files[@]}" "$feed"; do
@@ -139,7 +147,6 @@ for name in "${packages[@]}"; do
   if [[ -f "$work/prior/$name.sha256" ]]; then expected="$work/prior/$name.sha256"; fi
   cmp "$expected" "$check/$name.sha256"
 done
-if [[ "$draft" == true ]]; then gh release edit "$tag" --draft=false; fi
 if [[ "$tag" != nightly && -n "${GITHUB_OUTPUT:-}" ]]; then
   echo "dmg_sha=$(cut -d' ' -f1 "$check/$dmg.sha256")" >> "$GITHUB_OUTPUT"
 fi
