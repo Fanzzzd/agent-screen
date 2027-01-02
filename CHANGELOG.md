@@ -1,5 +1,62 @@
 # Changelog
 
+## 0.1.65 (2027-01-02)
+
+### Features
+
+- Agents can hover in native Mac apps without your pointer. Buttons that appear only under the pointer now show and can be clicked, in apps started after Agent Screen. Before, `mouse_move` reached these apps but nothing appeared. Native tooltips still need your pointer.
+- On Windows, background clicks, typing, shortcuts and scrolling now reach the buttons, text fields and lists inside a window. Before, many apps ignored them although the agent was told they had worked. Agents can also double-click, drag scroll bars, and move, resize, maximize or close windows, all without taking your pointer. An app that brings itself to your front when it gets input, such as Edge, is sent back, usually within 30 ms. If Windows refuses that, the app stays in front. Pressing or filling a control by its number no longer brings its window to your front. While you work in another window of the same app, the agent is asked to wait when its input could take your focus. When something only responds to the real pointer, such as a menu bar, the agent gets an error that says so.
+
+#### Agents finish tasks in fewer calls. The new `operate` tool opens an app, runs the steps and returns the resulting window in one call, and the display ends by itself afterwards. Before, an agent made separate calls to open the app, look, act and close.
+
+Placing a window on an agent's display no longer waits a fixed 1.5 seconds. It waits that long only when a window manager such as AeroSpace could pull the window back.
+
+Filling in a field of a web page in Safari and in apps that show pages with WebKit now works at once. Before, the page dropped the text unless the field had focus, and the agent had to type it key by key.
+
+Lists in native apps now work in the background. A click selects the row, `⌘Z` undoes, and a dragged row lands where it was dropped, in another window of the same app too. Before, the app ignored these, or the drag waited for your pointer. Agents can't press `⌘C` or `⌘X`, so your clipboard stays yours.
+
+Choosing an item of a closed pop-up button in a background app now works. Before, the app ignored the keys, so the agent opened the menu instead, and the menu took your keyboard while it was open. Item titles with a space work too.
+
+A window you gave the agent no longer lands on top of the window you are working in when it comes back to your screen. Filling in a field or pressing a button no longer moves the window above yours either.
+
+#### Phones used to appear in Peek and agent lists as soon as Agent Screen found them. Now choose **Add Device** in Peek or **Add & Allow** on a phone request. Until you add a phone, Agent Screen skips background discovery. Add previously detected phones once after upgrading.
+
+Manage one connection at a time per device. Choose USB, LAN, Tailscale or EraMesh for Android, or link an iPhone Mirroring window to its USB phone. Switching ends agent control.
+
+### Fixes
+
+- Agent Screen now bundles scrcpy-server 5.2 and Google's adb 37.0.3, up from 5.0.1 and 37.0.0. When an Android phone can't send any video data for 10 seconds, its server now ends the stream instead of waiting forever. Once Agent Screen sees that the stream ended, it shows screenshots and tries to reconnect. A picture that freezes for another reason may take longer to recover.
+- When a dialog comes up over a web page just as an agent presses a button behind it, the press is now refused, and the agent is told why and sees the dialog. Before, the press counted as done: it could work the covered button behind the dialog, or do nothing and leave the agent waiting.
+- Agent Screen uses current versions of the libraries it is built on, with their security and memory-safety fixes. Saved settings, permissions and connected agents carry over.
+- Agents type faster on a Mac with many windows open. Each key used to ask macOS to describe every window. Now Agent Screen asks again only when a window opened or closed. With OmniWM running, the same change cuts the work Agent Screen causes while idle.
+- Scrolling an iPhone in the Viewer with the pointer near an edge of its screen no longer taps what is under the pointer.
+- On Linux, text and keys an agent sends to a window now go to that window. Before, they went to whichever window had the keyboard focus, so text could land in another app on the agent's display.
+- Clicks and typing reach background apps the first time. In an app with several windows, the first click on another window was often lost, and some Electron apps ignored clicks after you switched apps. Agent Screen now prepares every app the same way, without the extra click on the window's title bar it sent before.
+- Agents finish tasks across several apps sooner. `operate` now goes on in a window the agent already has, on any of its displays and whichever tool put it there. Before, it said the app had no window, and the agent went on with slower single clicks. When the window an agent needs is open on your screen, the reply now says how to go on with `operate`; you are asked as before unless you told the agent to take it.
+- Agents lose fewer steps when a task spans several apps. When an agent goes back to an earlier window, its steps no longer stop because that window comes to the front of the agent's display. A field or button is found by its name even when a heading or group has the same name. When a list row and something else hold the same name, a drag is refused instead of guessing which is meant. When an agent tries to open an app this Mac doesn't have, the reply names the running apps that show in the Dock.
+- An agent that works in two apps on its display no longer gets stuck on the one behind. Once it had clicked in one app, macOS ignored Agent Screen's request to bring the other app's window forward, so choosing from a pop-up menu there failed, and clicks were refused because another window covered them. The window now comes forward every time, and the app you are using stays in front.
+- Agents can use what comes after a long list in a window. Reading a window stops after 400 elements, and a sidebar with hundreds of rows used all of them, so the toolbar after it was missing and agents could not press its buttons. A read now leaves the list there, says how many rows it left, and reads up to 100 elements after it.
+- In Auto or YOLO with the lid closed and no other screen on, an agent's `real_input` click waited 60 seconds and then reported only that nothing waited on it. Meanwhile Agent Screen kept trying to take your mouse about once a second. It still never uses your mouse without a screen to show the red glow on, but now it doesn't try, and it tells the agent the reason at once. When a real click times out for another reason, the agent now sees that reason too.
+- Text an agent types into a busy web page keeps its spaces. macOS could take two spaces with a short word between them for a double space, so "Avenue Apartment 56" became "Avenue. Apartment56" and the call still reported success.
+- An agent's first task after a quiet hour, or after Agent Screen started, often added a new virtual display while you worked, and every window on the Mac stopped drawing for a moment. Agent Screen now makes one display ready while you are away from the Mac, and keeps one for about a day after the last use.
+- Agent Screen now updates itself with Sparkle 2.11.2, which includes that framework's latest security fixes. If you replace the app while a downloaded update waits, for example with a newer DMG, quitting keeps the copy you put there. Before, the waiting update was installed over it.
+- Agents finish hover menus and list reordering in fewer calls: a step in `operate` can name the button or row it means. Before, a button that shows on hover, or a row that had just moved, needed another look at the window for its new number first.
+- Agents can tell icon buttons apart when only a tooltip names them. The tooltip's text now shows beside the button in what the agent reads. Before, such a button had no name, and the agent had to guess from the picture or wait for a tooltip that never opened.
+- An agent that waits a moment on its display now gets the screenshot with the answer. It used to need a second call to see what changed.
+- Agent displays no longer fill your disk with desktop pictures. Since 0.1.61, every new agent display got a picture of its own: Agent Screen kept the picture it drew, and macOS kept a 16 MB copy for its wallpaper, and neither was ever deleted. Displays with the same number and size now share one picture, so macOS stops adding a copy per display. Agent Screen also removes the pictures it drew once no display has used them for a week, or for a month when a later display could use them again. It checks a minute after it starts and then once a day. It never removes a picture you chose, and it keeps those that check finds in use on a connected screen. The copies macOS already made are not removed.
+
+#### Agents lost steps when windows of several apps lay over each other on their display: a click went to the window on top, and a covered Chrome or Electron window took no keys or text. Now the window a step is for comes in front of the other apps' windows on that display first. Your own front app and your screen stay as they are.
+
+When you told an agent to take a window you have open and it asked for it without passing on your words, a card waited for your answer. The reply now tells the agent how to pass them on, so the window moves right away.
+
+#### Agents reach buttons that show only under the pointer in fewer calls: `operate` takes a `hover` step. Before, they had to find the display and hover with a separate tool.
+
+When an agent presses an element by its number, its pointer now goes there too. Before, an app the agent had hovered in still saw the pointer at the old place.
+
+#### After a menu opened by a real click closed by itself, the agent could not click its button again: every try was refused as "different pop-ups", even after new screenshots, until it clicked somewhere else. Now one new screenshot of the display that no longer shows the menu is enough to open it again.
+
+A click aimed at a menu that moved or changed size after the screenshot could choose another item. Agent Screen now refuses it and asks for a new screenshot, also when the menu moves while the click waits to go out. A screenshot that was cancelled or failed no longer counts as seen, so a click aimed at a menu in the picture before it is still refused if the menu closed. Each action is now checked against the screenshots the agent had when it asked for it. A new screenshot taken meanwhile does not let a click based on an older one through, and repeating a refused click stays refused until the agent takes a new screenshot. Zooming in on a part of the display does not replace the screenshot before it. If a menu opened by a real click moves, a zoom alone no longer lets the next real click through at the old place. A click, a key press, a held key or typing is also refused after a screenshot for which macOS did not say which windows were open.
+
 ## 0.1.64 (2026-12-29)
 
 ### Features
