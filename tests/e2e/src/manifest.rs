@@ -514,6 +514,24 @@ mod tests {
         assert_eq!(entries.len(), SCRIPTS.len(), "a script is listed twice");
     }
 
+    /// Cargo links and starts a test program for every script Cargo.toml
+    /// doesn't exempt, and never runs the tests of one it does.
+    #[test]
+    fn only_scripts_with_unit_tests_get_a_test_program() {
+        let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
+        let cargo = fs_err::read_to_string(root.join("Cargo.toml")).unwrap();
+        for name in files() {
+            let source = fs_err::read_to_string(root.join(format!("src/bin/{name}.rs"))).unwrap();
+            let entry = format!("{{ name = \"{name}\", test = false, bench = false }}");
+            assert_eq!(
+                cargo.contains(&entry),
+                !source.contains("#[test]"),
+                "tests/e2e/Cargo.toml's `bin` list holds exactly the scripts \
+                 without a #[test]; add or remove `{entry},`"
+            );
+        }
+    }
+
     #[test]
     fn every_script_the_suite_runs_covers_an_area() {
         for s in SCRIPTS.iter().filter(|s| s.tier != Tier::Manual) {

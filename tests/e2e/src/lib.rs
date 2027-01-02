@@ -43,6 +43,9 @@ pub use input::*;
 pub use mcp::{McpClient, ToolResult, Window};
 pub use num::*;
 pub use phone_guide::PhoneStep;
+/// Only scripts match text with it, and Cargo calls a dependency unused when
+/// it builds the library's tests without them.
+pub use regex;
 pub use runner::*;
 pub use screen::*;
 pub use serde_json::{Value, json};
