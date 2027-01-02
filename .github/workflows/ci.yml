@@ -381,8 +381,19 @@ jobs:
       # builds the native shims for the runner's SDK (26.5).
       - name: Build for LSMinimumSystemVersion
         run: echo "MACOSX_DEPLOYMENT_TARGET=$(/usr/libexec/PlistBuddy -c 'Print :LSMinimumSystemVersion' apps/macos/resources/Info.plist)" >> "$GITHUB_ENV"
-      - name: Check local signing and upgrades
-        run: .github/scripts/test-signing.sh
+      # Half a minute, mostly macOS vetting newly built programs, so it runs
+      # beside the toolchain and cache downloads. Its result is read below,
+      # before the build takes every core.
+      - name: Start checking local signing and upgrades
+        run: |
+          out="$RUNNER_TEMP/signing"
+          mkdir "$out"
+          {
+            code=0
+            .github/scripts/test-signing.sh >"$out/log" 2>&1 || code=$?
+            echo "$code" >"$out/code.new"
+            mv "$out/code.new" "$out/code"
+          } </dev/null >/dev/null 2>&1 &
       - run: rustup show active-toolchain
       # rust-cache hashes every installed toolchain into its key, and runner
       # images differ in theirs (1.100.0 appeared on some in November and
@@ -403,6 +414,13 @@ jobs:
         uses: taiki-e/install-action@4fead11d320dd82fe0017341561c0da863a5896b # v2.91.7
         with:
           tool: nextest
+      - name: Do local signing and upgrades work?
+        timeout-minutes: 5
+        run: |
+          out="$RUNNER_TEMP/signing"
+          until [[ -f "$out/code" ]]; do sleep 1; done
+          cat "$out/log"
+          exit "$(<"$out/code")"
       - run: cargo clippy --workspace --all-targets --locked -- -D warnings
       # The stricter lints the code is migrating to: per-file counts may
       # only fall (.config/lint-ratchet.txt).
@@ -415,6 +433,11 @@ jobs:
       # branch, below. test-ci-main.sh fails when one gains macOS code.
       - name: Do the tests pass?
         if: github.event_name == 'pull_request' || github.ref == 'refs/heads/main'
+        # Line tables cost build time, and a panic names its line without
+        # them. Set here, not on the job: rust-cache puts the job's CARGO_*
+        # variables into its key.
+        env:
+          CARGO_PROFILE_DEV_DEBUG: 0
         run: >-
           cargo nextest run --profile ci --workspace --locked
           --exclude agent-screen-model --exclude agent-screen-ui
