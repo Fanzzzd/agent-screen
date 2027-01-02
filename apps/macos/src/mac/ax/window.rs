@@ -237,6 +237,19 @@ pub(crate) fn window_is_standard(target: WindowTarget) -> Option<bool> {
     }
 }
 
+/// Whether a window is a document the user can work beside: an ordinary one
+/// (`window_is_standard`) that isn't modal. None when the app doesn't say.
+pub(crate) fn window_is_document(target: WindowTarget) -> Option<bool> {
+    let app = application(target.pid);
+    input_timeout(&app);
+    let w = input_window(&app, target.window_id)?;
+    let modal = || {
+        attribute(&w, "AXModal").and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
+    };
+    let subrole = try_string_attribute(&w, "AXSubrole").ok()??;
+    Some(subrole == "AXStandardWindow" && modal() != Some(true))
+}
+
 fn input_timeout(element: &AXUIElement) {
     // SAFETY: The element is live and the timeout is stored on this reference.
     unsafe { element.set_messaging_timeout(0.15) };

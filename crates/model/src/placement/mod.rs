@@ -563,26 +563,67 @@ pub struct Stacked {
     pub bounds: Rect,
     /// A window of macOS itself, which is for the user to see.
     pub system: bool,
+    /// Another process draws its content, as a file panel's.
+    pub hosted: bool,
 }
 
-/// What to do so that no other app's window on the display covers a window
-/// (`bring_forward`).
+/// What to do so that nothing but its own dialogs and panels covers a window
+/// on the display (`bring_forward`).
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum Forward {
     /// Nothing covers it, or it isn't on the display.
     Clear,
     /// Something covers it that stays where it is.
     Stuck,
-    /// Raise these, in this order: it, then the windows of its app that are
-    /// above it, which stay so.
+    /// Raise these, in this order: it, then the windows of its app that stay
+    /// above it.
     Raise(Vec<u32>),
 }
 
-/// How `window` of `pid` comes in front of the other apps' windows that
-/// cover it. `order` is front to back. Nothing goes above a window of the
-/// user's front app or of macOS itself, and no window of the user's front
-/// app is raised, nor any while that app can't be read.
-pub fn bring_forward(order: &[Stacked], window: u32, pid: i32, user_front: Option<i32>) -> Forward {
+/// The windows of `pid` above `window` that may go behind it: another
+/// document, with the sheets and panels attached to that one. A dialog that
+/// stands alone isn't among them, as it may be about `window`. `root` is the
+/// window at the top of what one is attached to, itself if it stands alone;
+/// `ordinary` tells a document from a dialog. Neither is asked while none of
+/// the app's windows covers `window`.
+pub fn apart(
+    order: &[Stacked],
+    window: u32,
+    pid: i32,
+    root: impl Fn(u32) -> Option<u32>,
+    ordinary: impl Fn(u32) -> bool,
+) -> Vec<u32> {
+    let own: Vec<&Stacked> = order.iter().filter(|w| w.pid == pid).collect();
+    let Some(at) = own.iter().position(|w| w.window == window) else {
+        return Vec::new();
+    };
+    let (above, target) = (&own[..at], own[at]);
+    if !above.iter().any(|w| w.bounds.intersects(&target.bounds)) {
+        return Vec::new();
+    }
+    let Some(home) = root(window) else {
+        return Vec::new();
+    };
+    let hosted = |id| own.iter().any(|w| w.window == id && w.hosted);
+    above
+        .iter()
+        .map(|w| w.window)
+        .filter(|&id| root(id).is_some_and(|top| top != home && !hosted(top) && ordinary(top)))
+        .collect()
+}
+
+/// How `window` of `pid` comes in front of the other apps' windows, and of
+/// its app's in `apart`, that cover it. `order` is front to back. Nothing
+/// goes above a window of the user's front app or of macOS itself, and no
+/// window of the user's front app is raised, nor any while that app can't be
+/// read.
+pub fn bring_forward(
+    order: &[Stacked],
+    window: u32,
+    pid: i32,
+    apart: &[u32],
+    user_front: Option<i32>,
+) -> Forward {
     let Some(at) = order
         .iter()
         .position(|w| w.window == window && w.pid == pid)
@@ -590,7 +631,8 @@ pub fn bring_forward(order: &[Stacked], window: u32, pid: i32, user_front: Optio
         return Forward::Clear;
     };
     let (above, target) = (&order[..at], order[at]);
-    let others = || above.iter().filter(|w| w.pid != pid);
+    let stays_above = |w: &&Stacked| w.pid == pid && !apart.contains(&w.window);
+    let others = || above.iter().filter(|w| !stays_above(w));
     if !others().any(|w| w.bounds.intersects(&target.bounds)) {
         return Forward::Clear;
     }
@@ -598,7 +640,7 @@ pub fn bring_forward(order: &[Stacked], window: u32, pid: i32, user_front: Optio
         return Forward::Stuck;
     };
     let raised: Vec<&Stacked> = core::iter::once(&target)
-        .chain(above.iter().rev().filter(|w| w.pid == pid))
+        .chain(above.iter().rev().filter(stays_above))
         .collect();
     let stays = |w: &&Stacked| w.system || w.pid == user_front;
     if others()

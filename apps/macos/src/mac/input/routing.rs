@@ -411,6 +411,7 @@ pub(crate) fn stacked_on(area: Rect) -> Vec<Stacked> {
             pid: h.host.pid,
             bounds: h.bounds,
             system: of_system(h.host.pid),
+            hosted: h.target != h.host,
         })
         .collect()
 }

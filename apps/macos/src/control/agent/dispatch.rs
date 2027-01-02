@@ -261,8 +261,8 @@ async fn before_action(
     ControlFlow::Continue(Some(id))
 }
 
-/// Uncovers the window an action names, as other apps' windows share the
-/// display. Refuses a pointer action that could reach another window.
+/// Uncovers the window an action names, as others share the display. Refuses
+/// a pointer action that could reach another window.
 async fn bring_forward(
     core: &Entity<Core>,
     id: DisplayId,
@@ -301,6 +301,11 @@ async fn bring_forward(
         if let Some(over) = crate::mac::input::other_app_at(point, target.pid) {
             return Some(format!(
                 "window {over} of another app covers that point of window {window} and could not go behind it. Move or close window {over}, or act on an element of window {window} instead"
+            ));
+        }
+        if let Some(over) = windows::sibling_over(point, target, id) {
+            return Some(format!(
+                "window {over} of the same app covers that point of window {window} and could not go behind it. Move or close window {over}, or act on an element of window {window} instead. If you mean window {over}, name that one"
             ));
         }
         (!in_order).then(|| {

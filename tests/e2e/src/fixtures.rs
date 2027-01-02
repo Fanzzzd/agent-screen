@@ -85,6 +85,12 @@ pub fn two_windows_app() -> Result<PathBuf> {
     swift_app("twowindows", "TwoWindows")
 }
 
+/// tools/siblings.swift as an app: two documents that overlap, and a sheet
+/// and a dialog on a signal, each counting its clicks.
+pub fn siblings_app() -> Result<PathBuf> {
+    swift_app("siblings", "Siblings")
+}
+
 /// tools/filepanel.swift as an app: a window whose app opens a file panel
 /// on a signal.
 pub fn file_panel_app() -> Result<PathBuf> {
