@@ -123,6 +123,7 @@ fn a_run_withdrawn_or_taken_over_before_the_worker_gets_to_it_sends_nothing() {
                 false,
                 None,
                 None,
+                None,
             ));
             assert!(futures::poll!(&mut click).is_pending());
             // The queue trips the run's stop at a withdrawal and at a Takeover,

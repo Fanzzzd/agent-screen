@@ -15,6 +15,7 @@ use agent_screen_model::open_menu::press_reaches;
 use agent_screen_model::shared_app::{bound_click_reaches, press_still_bound};
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEventFlags, CGEventType, CGWindowLevelForKey, CGWindowLevelKey};
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 const DRAG_STEPS: i32 = 20;
@@ -93,8 +94,7 @@ impl Worker {
         if !self.ready_for_press() {
             return None;
         }
-        let hit = self.hit(at, true);
-        let hit = hit.or_else(|| self.edge_hit(at));
+        let hit = self.press_hit(at);
         // A click for an element's press goes only to the element's own
         // window, checked here, as the press goes out: another window that
         // covers it since, or none, gets nothing.
@@ -106,6 +106,11 @@ impl Worker {
                 hit.map(|h| h.host.window_id)
             );
             self.moved = true;
+            return None;
+        }
+        if let Some(hit) = hit
+            && !self.may_reach(at, hit, Some(hit))
+        {
             return None;
         }
         // A press aimed at a pop-up goes only onto it, checked here, as the
@@ -260,6 +265,26 @@ impl Worker {
         false
     }
 
+    /// Whether a press at `at` that goes to `hit` may, when it finds `now`
+    /// there: `hit` belongs to the window it is bound to (`only`) and is
+    /// still what the point shows. On a miss it records why.
+    fn may_reach(&mut self, at: (f64, f64), hit: Hit, now: Option<Hit>) -> bool {
+        let Some(only) = &self.only else { return true };
+        let ids = |h: Hit| (h.target.window_id, h.host.window_id);
+        if press_still_bound(ids(hit), now.map(ids), &[only.host]) {
+            return true;
+        }
+        tracing::info!(
+            "input: press at {at:?} finds {:?} there, not {:?} of window {}; nothing sent",
+            now.map(ids),
+            ids(hit),
+            only.host
+        );
+        only.missed.store(true, Ordering::Relaxed);
+        self.moved = true;
+        false
+    }
+
     /// `still_aimed` by the windows there now.
     fn still_there(&mut self, at: (f64, f64)) -> bool {
         self.aim.is_none() || self.still_aimed(at, topmost_hit_in(&hits(), at))
@@ -285,6 +310,12 @@ impl Worker {
                     ids(&hit)
                 );
                 self.moved = true;
+                return false;
+            }
+        }
+        if self.only.is_some() {
+            let now = self.press_hit(at);
+            if !self.may_reach(at, hit, now) {
                 return false;
             }
         }

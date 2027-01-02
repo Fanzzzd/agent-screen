@@ -3,7 +3,7 @@ use super::forwarder::Forwarder;
 use super::mouse::PointerSource;
 use super::stamping::WHEEL_GAP;
 use super::worker::{Press, Worker};
-use super::{Admit, Button, Clicked, Dragged, PRESS_DELAY_MS, PopupClosed, flags};
+use super::{Admit, Button, Clicked, Dragged, Only, PRESS_DELAY_MS, PopupClosed, flags};
 use crate::keychord::Modifiers;
 use crate::mac::app_turn::Busy;
 use crate::model::WindowTarget;
@@ -60,7 +60,8 @@ impl Forwarder {
     /// showed at `at`, each press goes out only if it hits that window where
     /// it was (`open_menu::press_reaches`): one that closed or moved since
     /// gets nothing, and neither does the window under it (#348). `admit` has the last
-    /// word on the first press.
+    /// word on the first press. `only` binds each press of a click that names
+    /// its window.
     #[expect(
         clippy::too_many_arguments,
         reason = "click_in forwards target, coordinates, button, click count, and modifier flags"
@@ -75,10 +76,12 @@ impl Forwarder {
         check_front: bool,
         aim: Option<Framed>,
         admit: Option<Admit>,
+        only: Option<Only>,
     ) -> Clicked {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             w.expect = own;
+            w.only = only;
             w.check_front = check_front;
             w.aim = aim;
             w.admit = admit;
@@ -116,6 +119,7 @@ impl Forwarder {
                 }
             }
             w.expect = None;
+            w.only = None;
             w.check_front = false;
             w.aim = None;
             w.admit = None;
@@ -137,14 +141,14 @@ impl Forwarder {
     ///
     /// A drag aimed at a pop-up (`aim`, as for `click_in`) presses only
     /// that pop-up: `Err` when it was no longer at `from`, and nothing was
-    /// sent. `admit` has the last word on the press.
+    /// sent. `only` binds the press of a drag that names its window.
     pub(crate) async fn drag(
         &self,
         from: (f64, f64),
         to: (f64, f64),
         m: Modifiers,
         aim: Option<Framed>,
-        admit: Option<Admit>,
+        only: Option<Only>,
     ) -> Result<Dragged, PopupClosed> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
@@ -154,11 +158,11 @@ impl Forwarder {
                 return Ok(Dragged::Nowhere);
             }
             w.aim = aim;
-            w.admit = admit;
+            w.only = only;
             w.closed = false;
             let pressed = w.mouse_down(from, Button::Left, 1, flags(m), PointerSource(&stopped));
             w.aim = None;
-            w.admit = None;
+            w.only = None;
             w.moved = false;
             if std::mem::take(&mut w.closed) {
                 return Err(PopupClosed);

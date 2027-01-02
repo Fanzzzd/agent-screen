@@ -312,7 +312,7 @@ impl DragCall<'_> {
                 to,
                 modifiers,
                 aim.map(|aim| aim.popup),
-                named.as_ref().map(NamedPress::admit),
+                named.as_ref().map(NamedPress::only),
             )
             .await
         else {

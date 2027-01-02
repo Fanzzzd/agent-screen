@@ -174,6 +174,15 @@ pub(crate) use agent_screen_model::typing::typed_text;
 /// after every wait. It keeps its own reason when it says no.
 pub(crate) type Admit = Box<dyn Fn() -> bool + Send>;
 
+/// The one window, by the window that hosts it, that every press of a click
+/// or drag may reach.
+#[derive(Clone, Debug)]
+pub(crate) struct Only {
+    pub host: u32,
+    /// Set once a press was held back, as it would have reached another.
+    pub missed: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
 /// What came of `Forwarder::click_in`.
 #[derive(Clone, Copy, Debug, Default)]
 pub(crate) struct Clicked {

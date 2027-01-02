@@ -3,8 +3,10 @@
 //! with its sheet. The named window's own sheet, and a dialog that stands
 //! alone, stay above it and take the click. While the app is stopped and
 //! can't bring the window forward, the click is refused, and so is one beside
-//! the named document that the other would take. The user's pointer and front
-//! app stay.
+//! the named document that the other would take, a click under a document the
+//! app doesn't list to Accessibility, and a drag from the other's edge. A
+//! double click that closes the named document leaves the one under it open.
+//! The user's pointer and front app stay.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e siblings
 //!
@@ -110,6 +112,31 @@ impl Stage {
         )
     }
 
+    /// Drag left from just outside the right edge of "second".
+    fn drag_edge(&self, window: usize) -> Result<Value> {
+        self.control.call(
+            "drag",
+            json!({
+                "sessionKey": KEY, "displayId": self.id, "windowId": self.windows[window],
+                "fromX": 982, "fromY": 270, "toX": 922, "toY": 270,
+            }),
+        )
+    }
+
+    /// The width of `window`, if it is on the display.
+    fn width(&self, window: usize) -> Result<Option<f64>> {
+        let listed = self.control.call(
+            "listWindows",
+            json!({ "sessionKey": KEY, "displayId": self.id }),
+        )?;
+        let windows = listed.as_array().or_else(|| listed["windows"].as_array());
+        Ok(windows
+            .context("the display's windows")?
+            .iter()
+            .find(|w| w["windowId"] == self.windows[window])
+            .and_then(|w| w["width"].as_f64().or_else(|| w["frame"]["width"].as_f64())))
+    }
+
     fn signal(&self, name: &str) {
         let _ = sh_lenient("/bin/kill", &[name, &self.pid]);
     }
@@ -131,7 +158,9 @@ impl Stage {
 fn test(app: &str) -> Result<()> {
     let (pointer, front) = (cursor(), probe(&["front"])?);
     let stage = Stage::open(Control::connect()?, app)?;
-    let result = documents(&stage).and_then(|()| attached(&stage));
+    let result = documents(&stage)
+        .and_then(|()| attached(&stage))
+        .and_then(|()| edges(&stage));
     let now = (cursor(), probe(&["front"])?);
     check(
         "the user's pointer and front app stay",
@@ -217,4 +246,65 @@ fn attached(stage: &Stage) -> Result<()> {
         0,
         ["first clicks=2 sheet=1", "second clicks=3"],
     )
+}
+
+fn edges(stage: &Stage) -> Result<()> {
+    stage.took(
+        "the other document is in front again",
+        1,
+        ["first clicks=2 sheet=1", "second clicks=4"],
+    )?;
+    stage.signal("-INFO");
+    sleep_ms(300);
+    let unlisted = stage.click(0, 440);
+    stage.signal("-INFO");
+    sleep_ms(300);
+    let why = format!("{unlisted:?}");
+    check(
+        "a click under a document the app doesn't list is refused",
+        unlisted.is_err() && why.contains("of the same app is at that point"),
+        why,
+    );
+
+    stage.place(0, 0)?;
+    stage.place(1, 500)?;
+    let others = stage.drag_edge(0);
+    sleep_ms(300);
+    let width = stage.width(1)?;
+    check(
+        "a drag from the edge of another document is refused",
+        others.is_err() && width == Some(480.0),
+        format!("{width:?}, {others:?}"),
+    );
+    let own = stage.drag_edge(1);
+    sleep_ms(300);
+    let width = stage.width(1)?;
+    check(
+        "the same drag resizes the document it names",
+        own.is_ok() && width.is_some_and(|w| w < 460.0),
+        format!("{width:?}, {own:?}"),
+    );
+
+    stage.place(1, 200)?;
+    stage.place(0, 200)?;
+    stage.took(
+        "the named document is in front of the other",
+        0,
+        ["first clicks=3 sheet=1", "second clicks=4"],
+    )?;
+    let closed = stage.control.call(
+        "click",
+        json!({
+            "sessionKey": KEY, "displayId": stage.id, "windowId": stage.windows[0],
+            "x": 214, "y": 114, "count": 2,
+        }),
+    );
+    sleep_ms(500);
+    let left = (stage.width(0)?, stage.width(1)?);
+    check(
+        "a double click on Close closes the named document alone",
+        left.0.is_none() && left.1.is_some(),
+        format!("{left:?}, {closed:?}"),
+    );
+    Ok(())
 }

@@ -393,7 +393,8 @@ impl ClickCall<'_> {
                 own,
                 check_front,
                 aim.map(|aim| aim.popup),
-                self.admit(),
+                self.gate.as_ref().map(Gate::admit),
+                self.named.as_ref().map(NamedPress::only),
             )
             .await;
         let (hit, stopped) = (clicked.hit, clicked.stopped);

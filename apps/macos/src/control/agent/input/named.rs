@@ -5,12 +5,12 @@ use super::super::wire::{own_windows, window_id_arg};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::control::server::cast::id32;
-use crate::mac::input::{Admit, host_at, other_app_at, window_in};
+use crate::mac::input::{Admit, Only, host_at, other_app_at, window_in};
 use crate::mac::{cg, windows};
 use crate::model::DisplayId;
 use gpui::AsyncApp;
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::Ordering;
 
 /// Why a press at `at` wouldn't reach `window` on display `id`, if so.
 /// Blocking.
@@ -38,8 +38,7 @@ pub(in crate::control::agent) fn misses(
 pub(super) struct NamedPress {
     at: (f64, f64),
     named: u32,
-    host: u32,
-    missed: Arc<AtomicBool>,
+    only: Only,
 }
 
 impl NamedPress {
@@ -68,35 +67,42 @@ impl NamedPress {
             (before, why)
         })
         .await;
-        match why {
-            Some(why) => {
-                Err(ControlError::failed(format!("nothing was sent: {why}")).with_sent(false))
-            }
-            None => Ok(host.map(|host| Self {
-                at,
-                named,
-                host,
-                missed: Arc::default(),
-            })),
+        if let Some(why) = why {
+            return Err(ControlError::failed(format!("nothing was sent: {why}")).with_sent(false));
         }
+        Ok(Some(Self {
+            at,
+            named,
+            only: Only {
+                // Just outside a window, a press takes its edge: that of the
+                // named one alone.
+                host: host.unwrap_or(named),
+                missed: Arc::default(),
+            },
+        }))
     }
 
+    pub(super) fn only(&self) -> Only {
+        self.only.clone()
+    }
+
+    /// `only`, for a press through accessibility.
     pub(super) fn admit(&self) -> Admit {
-        let (at, host, missed) = (self.at, self.host, self.missed.clone());
+        let (at, only) = (self.at, self.only());
         Box::new(move || {
-            let there = host_at(at).is_some_and(|(now, _)| now.window_id == host);
-            missed.store(!there, Ordering::Relaxed);
+            let there = host_at(at).is_some_and(|(now, _)| now.window_id == only.host);
+            only.missed.store(!there, Ordering::Relaxed);
             there
         })
     }
 
-    /// The error of a press that `admit` held back.
+    /// The error of a press that was held back.
     pub(super) fn check(&self) -> Result<(), ControlError> {
-        if !self.missed.load(Ordering::Relaxed) {
+        if !self.only.missed.load(Ordering::Relaxed) {
             return Ok(());
         }
         Err(ControlError::failed(format!(
-            "nothing was sent: another window came to that point of window {} just before the press. Take a screenshot before you act again",
+            "nothing was sent: the press at that point would have gone to another window than {}. Take a screenshot before you act again",
             self.named
         ))
         .with_sent(false))

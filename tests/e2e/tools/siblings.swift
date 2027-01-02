@@ -2,8 +2,17 @@
 // title counts its clicks: "first clicks=N". SIGUSR1 opens a sheet on "first",
 // then closes it; SIGUSR2 shows a dialog that stands alone over both, then
 // hides it. A title tells what the sheet or dialog took: "first clicks=N
-// sheet=N", "dialog clicks=N".
+// sheet=N", "dialog clicks=N". SIGINFO takes "second" out of the windows the
+// app lists to Accessibility, then puts it back. Both documents resize and
+// close.
 import AppKit
+
+final class Siblings: NSApplication {
+  var unlisted: NSWindow?
+  override func accessibilityWindows() -> [Any]? {
+    super.accessibilityWindows()?.filter { ($0 as? NSWindow) !== unlisted || unlisted == nil }
+  }
+}
 
 final class Pad: NSView {
   var clicks = 0
@@ -32,6 +41,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
     for name in ["first", "second"] {
       let pad = Pad()
       let window = window(name, pad, NSSize(width: 480, height: 320))
+      window.styleMask.formUnion([.resizable, .closable])
       pad.changed = { self.show() }
       window.orderFrontRegardless()
       documents.append(window)
@@ -44,6 +54,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
       let first = self.documents[0]
       if let sheet = first.attachedSheet { first.endSheet(sheet) } else { first.beginSheet(self.sheet) }
     }
+    on(SIGINFO) { app.unlisted = app.unlisted == nil ? self.documents[1] : nil }
     on(SIGUSR2) {
       if self.dialog.isVisible { return self.dialog.orderOut(nil) }
       let under = self.documents[0].frame
@@ -68,7 +79,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
   }
 }
 
-let app = NSApplication.shared
+let app = Siblings.shared as! Siblings
 let delegate = Delegate()
 app.delegate = delegate
 app.setActivationPolicy(.regular)
