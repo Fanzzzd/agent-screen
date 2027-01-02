@@ -215,15 +215,34 @@ pub(super) fn may_run() -> bool {
     presence() != Presence::Absent
 }
 
+/// The time a quit waits in.
+pub(super) trait Clock {
+    /// Since the wait began.
+    fn elapsed(&self) -> Duration;
+    fn sleep(&self, time: Duration);
+}
+
+impl Clock for Instant {
+    fn elapsed(&self) -> Duration {
+        Self::elapsed(self)
+    }
+    fn sleep(&self, time: Duration) {
+        std::thread::sleep(time);
+    }
+}
+
 /// Wait until `look` finds no cancelled installer any more, and `end` one
 /// that doesn't exit by itself. False when it may still run or start after
 /// that.
-pub(super) fn wait_until_gone(look: impl Fn() -> Presence, end: impl Fn(&[Process])) -> bool {
-    let start = Instant::now();
+pub(super) fn wait_until_gone(
+    clock: &impl Clock,
+    look: impl Fn() -> Presence,
+    end: impl Fn(&[Process]),
+) -> bool {
     let mut ended = false;
     loop {
         let presence = look();
-        let step = Quit::next(start.elapsed(), presence != Presence::Absent, ended);
+        let step = Quit::next(clock.elapsed(), presence != Presence::Absent, ended);
         match step {
             Quit::Go => return true,
             Quit::Stay => {
@@ -242,6 +261,6 @@ pub(super) fn wait_until_gone(look: impl Fn() -> Presence, end: impl Fn(&[Proces
         if ended && let Presence::Running(processes) = &presence {
             end(processes);
         }
-        std::thread::sleep(POLL);
+        clock.sleep(POLL);
     }
 }
