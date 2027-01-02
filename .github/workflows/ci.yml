@@ -132,6 +132,11 @@ jobs:
           done
           exit "$bad"
 
+      - name: Do all the versions knope releases together agree?
+        run: .github/scripts/check-versions.sh
+      - name: Do the version check rules hold?
+        run: .github/scripts/test-versions.sh
+
       # The Worker lets browsers keep a versioned /media/ file for a year,
       # so a film changed without its new version would never reach them.
       - name: Do the website's media versions match the files?
@@ -356,7 +361,7 @@ jobs:
       - name: Does the Windows app compile without debug assertions?
         shell: bash
         run: cargo check --release --locked -p agent-screen-windows
-      - name: Package and smoke-test the Windows Preview zip
+      - name: Package and smoke-test the Windows Beta zip
         shell: pwsh
         run: ./apps/windows/scripts/package-beta.ps1 -Profile debug -Version 1.2.3-nightly.20261201.4
 
