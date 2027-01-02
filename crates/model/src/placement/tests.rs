@@ -643,12 +643,15 @@ fn a_press_misses_the_named_window_in_another_document_only() {
         5 => 2,
         id => id,
     };
-    let misses = |id, hosted, document| misses(&hit(id, hosted), 2, root, |_| document);
+    let misses = |id, hosted, document| misses(&hit(id, hosted), false, 2, root, |_| document);
     for window in [3, 4] {
         assert!(misses(window, false, Some(true)));
         assert!(misses(window, false, None), "the app doesn't say");
         assert!(!misses(window, false, Some(false)), "a dialog");
     }
+    let floating = |document| super::misses(&hit(3, false), true, 2, root, |_| document);
+    assert!(floating(Some(true)), "a document kept on top");
+    assert!(!floating(None), "a list the app draws");
     assert!(!misses(2, false, Some(true)), "the named window");
     assert!(!misses(5, false, Some(true)), "its own sheet");
     assert!(!misses(6, true, None), "a file panel on its own");

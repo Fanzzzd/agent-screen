@@ -73,9 +73,10 @@ fn root(window: u32) -> Option<u32> {
 /// The window of `target`'s app that a press at `at` would reach though it
 /// has no part in `target` (`placement::misses`).
 pub(crate) fn sibling_at(at: (f64, f64), target: WindowTarget) -> Option<u32> {
-    let hit = stacked_at(at).filter(|hit| hit.pid == target.pid)?;
+    let (hit, floats) = stacked_at(at).filter(|(hit, _)| hit.pid == target.pid)?;
     misses(
         &hit,
+        floats,
         target.window_id,
         |id| root(id).unwrap_or(id),
         |id| ax::Documents::of(target.pid).contains(id),

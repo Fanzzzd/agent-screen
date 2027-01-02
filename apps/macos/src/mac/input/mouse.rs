@@ -228,7 +228,7 @@ impl Worker {
             }
         }
         // Noting the press can wait on WindowServer.
-        let goes = || self.still_there(at) && source.allowed();
+        let goes = || self.still_there(at) && self.still_reaches(at, hit) && source.allowed();
         if !post_now_if(&down, target.pid, false, goes) {
             return false;
         }
@@ -285,6 +285,15 @@ impl Worker {
         false
     }
 
+    /// `may_reach` by the windows there now.
+    fn still_reaches(&mut self, at: (f64, f64), hit: Hit) -> bool {
+        if self.only.is_none() {
+            return true;
+        }
+        let now = self.press_hit(at);
+        self.may_reach(at, hit, now)
+    }
+
     /// `still_aimed` by the windows there now.
     fn still_there(&mut self, at: (f64, f64)) -> bool {
         self.aim.is_none() || self.still_aimed(at, topmost_hit_in(&hits(), at))
@@ -313,11 +322,8 @@ impl Worker {
                 return false;
             }
         }
-        if self.only.is_some() {
-            let now = self.press_hit(at);
-            if !self.may_reach(at, hit, now) {
-                return false;
-            }
+        if !self.still_reaches(at, hit) {
+            return false;
         }
         if self.check_front && !crate::mac::shared_app::posts_to(hit.host) {
             tracing::info!(

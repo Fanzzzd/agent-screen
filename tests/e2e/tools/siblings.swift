@@ -3,7 +3,8 @@
 // then closes it; SIGUSR2 shows a dialog that stands alone over both, then
 // hides it. A title tells what the sheet or dialog took: "first clicks=N
 // sheet=N", "dialog clicks=N". SIGINFO takes "second" out of the windows the
-// app lists to Accessibility, then puts it back. Both documents resize and
+// app lists to Accessibility, then puts it back. SIGWINCH keeps "second" on top
+// of all normal windows, then no longer. Both documents resize and
 // close.
 import AppKit
 
@@ -55,6 +56,10 @@ final class Delegate: NSObject, NSApplicationDelegate {
       if let sheet = first.attachedSheet { first.endSheet(sheet) } else { first.beginSheet(self.sheet) }
     }
     on(SIGINFO) { app.unlisted = app.unlisted == nil ? self.documents[1] : nil }
+    on(SIGWINCH) {
+      let second = self.documents[1]
+      second.level = second.level == .normal ? .floating : .normal
+    }
     on(SIGUSR2) {
       if self.dialog.isVisible { return self.dialog.orderOut(nil) }
       let under = self.documents[0].frame

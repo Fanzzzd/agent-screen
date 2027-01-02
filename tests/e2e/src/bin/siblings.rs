@@ -254,17 +254,28 @@ fn edges(stage: &Stage) -> Result<()> {
         1,
         ["first clicks=2 sheet=1", "second clicks=4"],
     )?;
-    stage.signal("-INFO");
-    sleep_ms(300);
-    let unlisted = stage.click(0, 440);
-    stage.signal("-INFO");
-    sleep_ms(300);
-    let why = format!("{unlisted:?}");
-    check(
-        "a click under a document the app doesn't list is refused",
-        unlisted.is_err() && why.contains("of the same app is at that point"),
-        why,
-    );
+    for (signal, what) in [
+        (
+            "-INFO",
+            "a click under a document the app doesn't list is refused",
+        ),
+        (
+            "-WINCH",
+            "a click under a document that floats on top is refused",
+        ),
+    ] {
+        stage.signal(signal);
+        sleep_ms(300);
+        let under = stage.click(0, 440);
+        stage.signal(signal);
+        sleep_ms(300);
+        let why = format!("{under:?}");
+        check(
+            what,
+            under.is_err() && why.contains("of the same app is at that point"),
+            why,
+        );
+    }
 
     stage.place(0, 0)?;
     stage.place(1, 500)?;

@@ -420,11 +420,15 @@ pub(crate) fn stacked_on(area: Rect) -> Vec<Stacked> {
         .collect()
 }
 
-/// The normal window a press at `at` would reach.
-pub(crate) fn stacked_at(at: (f64, f64)) -> Option<Stacked> {
+/// The window a press at `at` would reach, unless that is a menu, and
+/// whether it floats above the normal ones.
+pub(crate) fn stacked_at(at: (f64, f64)) -> Option<(Stacked, bool)> {
+    let menu = i64::from(CGWindowLevelForKey(
+        CGWindowLevelKey::PopUpMenuWindowLevelKey,
+    ));
     topmost_hit_in(&hits(), at)
-        .filter(|h| h.layer == 0)
-        .map(Hit::stacked)
+        .filter(|h| (0..menu).contains(&h.layer))
+        .map(|h| (h.stacked(), h.layer != 0))
 }
 
 /// Whether a process's windows are macOS's own; one that is no app macOS

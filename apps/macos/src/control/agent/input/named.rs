@@ -86,6 +86,15 @@ impl NamedPress {
         self.only.clone()
     }
 
+    /// An error unless `window`, which an action found at the point itself,
+    /// is the one the press is bound to.
+    pub(super) fn takes(&self, window: u32) -> Result<(), ControlError> {
+        self.only
+            .missed
+            .store(window != self.only.host, Ordering::Relaxed);
+        self.check()
+    }
+
     /// `only`, for a press through accessibility.
     pub(super) fn admit(&self) -> Admit {
         let (at, only) = (self.at, self.only());

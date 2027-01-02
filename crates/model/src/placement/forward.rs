@@ -75,12 +75,14 @@ pub fn apart(
         .collect()
 }
 
-/// Whether a press that lands in `hit`, a normal window of the same app,
-/// misses the `window` its action names: `hit` is another document, or is
-/// attached to one. A window the app doesn't describe counts, as the action
-/// can name it; a file panel that stands alone doesn't.
+/// Whether a press that lands in `hit`, a window of the same app, misses the
+/// `window` its action names: `hit` is another document, or is attached to
+/// one. A window the app doesn't describe counts, as the action can name it,
+/// unless it `floats` above the normal ones, as a list the app draws under a
+/// field does. A file panel that stands alone doesn't count.
 pub fn misses(
     hit: &Stacked,
+    floats: bool,
     window: u32,
     root: impl Fn(u32) -> u32,
     document: impl FnOnce(u32) -> Option<bool>,
@@ -89,7 +91,7 @@ pub fn misses(
     hit.window != window
         && top != root(window)
         && !(hit.hosted && top == hit.window)
-        && document(top) != Some(false)
+        && document(top).unwrap_or(!floats)
 }
 
 /// How `window` of `pid` comes in front of the other apps' windows, and of
