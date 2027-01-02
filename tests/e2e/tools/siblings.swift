@@ -4,7 +4,7 @@
 // hides it. A title tells what the sheet or dialog took: "first clicks=N
 // sheet=N", "dialog clicks=N". SIGINFO takes "second" out of the windows the
 // app lists to Accessibility, then puts it back. SIGWINCH keeps "second" on top
-// of all normal windows, then no longer. Both documents resize and
+// of all windows and menus, then no longer. Both documents resize and
 // close.
 import AppKit
 
@@ -58,7 +58,8 @@ final class Delegate: NSObject, NSApplicationDelegate {
     on(SIGINFO) { app.unlisted = app.unlisted == nil ? self.documents[1] : nil }
     on(SIGWINCH) {
       let second = self.documents[1]
-      second.level = second.level == .normal ? .screenSaver : .normal
+      let aboveMenus = NSWindow.Level(rawValue: NSWindow.Level.popUpMenu.rawValue + 99)
+      second.level = second.level == .normal ? aboveMenus : .normal
     }
     on(SIGUSR2) {
       if self.dialog.isVisible { return self.dialog.orderOut(nil) }
