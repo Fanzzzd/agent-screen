@@ -16,18 +16,25 @@ use windows::Win32::UI::Accessibility::{
     UIA_SelectionItemPatternId, UIA_TextPatternId, UIA_TogglePatternId,
     UIA_ValueIsReadOnlyPropertyId, UIA_ValuePatternId,
 };
-use windows::core::BOOL;
+use windows::core::{BOOL, Result};
 
 /// Asks for everything a [`UiaNode`] holds but the value, which waits until the element is known
 /// not to be a password field.
-pub(super) struct WholeView(pub(super) Option<IUIAutomationCacheRequest>);
+pub(super) struct WholeView(pub(super) Option<Ask>);
+
+/// Returns an element with all below it.
+type Ask = Box<dyn Fn(&IUIAutomationElement) -> Result<IUIAutomationElement>>;
 
 impl WholeView {
     pub(super) fn new(uia: &IUIAutomation) -> Self {
-        Self(Self::request(uia).ok())
+        let request = Self::request(uia).ok();
+        Self(request.map(|request| -> Ask {
+            // SAFETY: reads a valid element with a complete request.
+            Box::new(move |elem| unsafe { elem.BuildUpdatedCache(&request) })
+        }))
     }
 
-    fn request(uia: &IUIAutomation) -> windows::core::Result<IUIAutomationCacheRequest> {
+    fn request(uia: &IUIAutomation) -> Result<IUIAutomationCacheRequest> {
         // SAFETY: fills in a cache request made here.
         unsafe {
             let request = uia.CreateCacheRequest()?;
@@ -67,14 +74,13 @@ impl WholeView {
     /// Only Chromium is asked. Windows itself answers for classic controls, and leaves out list
     /// items of a large window without an error. WPF takes longer this way in a huge window.
     pub(super) fn of(&mut self, elem: &IUIAutomationElement) -> Option<IUIAutomationElement> {
-        let request = self.0.as_ref()?;
+        let ask = self.0.as_ref()?;
         // SAFETY: reads a property of a valid element.
         let framework = unsafe { elem.CurrentFrameworkId() }.ok()?;
         if framework != "Chrome" {
             return None;
         }
-        // SAFETY: reads a valid element with a complete request.
-        let whole = unsafe { elem.BuildUpdatedCache(request) };
+        let whole = ask(elem);
         if whole.is_err() {
             // A hung app would fail again below this element, after the same long wait.
             self.0 = None;
