@@ -135,6 +135,8 @@ if ! git ls-tree --name-only "$picked" .changeset/ | grep -q '\.md$'; then
   exit 0
 fi
 
+"$(dirname "$0")/check-packagers.sh" "$picked"
+
 # Whether an open release pull request has the release branch's head.
 pull_request_open() {
   local head heads

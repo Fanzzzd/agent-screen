@@ -1,16 +1,25 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-root=$(cd "$(dirname "$0")/../../.." && pwd)
+here=$(cd "$(dirname "$0")" && pwd)
+if [[ -f "$here/agent-screen.desktop" ]]; then
+  binary=${1:-"$here/agent-screen-linux"}
+  icon="$here/agent-screen.png"
+  desktop="$here/agent-screen.desktop"
+else
+  root=$(cd "$here/../../.." && pwd)
+  binary=${1:-"${CARGO_TARGET_DIR:-$root/target}/release/agent-screen-linux"}
+  icon="$root/crates/ui/assets/app-icon.png"
+  desktop="$root/apps/linux/resources/agent-screen.desktop"
+fi
 data=${XDG_DATA_HOME:-"$HOME/.local/share"}
-binary=${1:-"$root/target/release/agent-screen-linux"}
 dest="$HOME/.local/bin/agent-screen-linux"
 
 command -v python3 >/dev/null
 install -Dm755 "$binary" "$dest"
-install -Dm644 "$root/crates/ui/assets/app-icon.png" "$data/icons/hicolor/256x256/apps/agent-screen.png"
+install -Dm644 "$icon" "$data/icons/hicolor/256x256/apps/agent-screen.png"
 entry="$data/applications/agent-screen.desktop"
-install -Dm644 "$root/apps/linux/resources/agent-screen.desktop" "$entry"
+install -Dm644 "$desktop" "$entry"
 
 # Desktop launchers may omit ~/.local/bin from PATH. Exec has its own escaping rules.
 python3 - "$entry" "$dest" <<'PY'

@@ -141,6 +141,18 @@ expect "an hour after: wait, though appcast.xml is newer" wait "$(gap)"
 printf '{"body":"x","assets":[{"name":"appcast.xml","created_at":"2025-12-15T11:59:00Z"}]}' >"$work/release.json"
 expect "a release with no DMG: publish" publish "$(gap)"
 
+old=AgentScreen-0.1.50-nightly.20261204.9
+for ext in .dmg -windows-x86_64-beta.zip -linux-x86_64.tar.gz -linux-x86_64.deb; do
+  expired=$(printf '%s\n' "$old$ext" "$old$ext.sha256" "$old$ext.asc" appcast.xml \
+    "AgentScreen-0.1.50$ext" "${old%.*}.10$ext" "${old%.*}.11$ext.sha256" |
+    "$root/.github/scripts/nightly-expired.sh" 0.1.50-nightly.20261204.10)
+  expect "expire only older $ext and its checksum" "$(printf '%s\n' "$old$ext" "$old$ext.sha256")" "$expired"
+  # A rerun after midnight UTC keeps the run number and changes the date.
+  expired=$(printf '%s\n' "$old$ext" "$old$ext.sha256" "${old/20261204/20261205}$ext" |
+    "$root/.github/scripts/nightly-expired.sh" 0.1.50-nightly.20261205.9)
+  expect "expire an earlier attempt's $ext of the same run" "$(printf '%s\n' "$old$ext" "$old$ext.sha256")" "$expired"
+done
+
 # The queue each event waits in. GitHub keeps one waiting run per group and
 # cancels the one before it, so a run whose decide job skips must not wait
 # in nightly-run: on 21 and 23 December 2026 the runs of a failed CI did,
@@ -204,13 +216,15 @@ expect "a forced dispatch: skips the queue" "nightly-forced-7 runs" "$(queue wor
 
 # The status the report job leaves on main's commit.
 status() { "$root/.github/scripts/nightly-status.sh" "$@"; }
-expect "published: green" success "$(status success success success success true)"
-expect "another nightly published first: no mark" none "$(status success success success success "")"
+expect "published: green" success "$(status success success success success success success true)"
+expect "another nightly published first: no mark" none "$(status success success success success success success "")"
 for bad in failure cancelled; do
-  expect "decide $bad: red" failure "$(status "$bad" skipped skipped skipped "")"
-  expect "build $bad: red" failure "$(status success "$bad" skipped skipped "")"
-  expect "macOS 15 $bad: red" failure "$(status success success "$bad" skipped "")"
-  expect "publish $bad: red" failure "$(status success success success "$bad" "")"
+  expect "decide $bad: red" failure "$(status "$bad" skipped skipped skipped skipped skipped "")"
+  expect "macOS build $bad: red" failure "$(status success "$bad" success success skipped skipped "")"
+  expect "Windows build $bad: red" failure "$(status success success "$bad" success success skipped "")"
+  expect "Linux build $bad: red" failure "$(status success success success "$bad" success skipped "")"
+  expect "macOS 15 $bad: red" failure "$(status success success success success "$bad" skipped "")"
+  expect "publish $bad: red" failure "$(status success success success success success "$bad" "")"
 done
 report_if="$(sed -n '/^  report:/,/runs-on:/p' "$root/.github/workflows/nightly.yml")"
 for part in "always()" "needs.decide.result == 'failure'" "needs.decide.result == 'cancelled'" "needs.decide.outputs.build == 'true'"; do

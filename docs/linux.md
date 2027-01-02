@@ -68,7 +68,7 @@ The binary is `target/release/agent-screen-linux`.
 
 ### Add Agent Screen to the applications menu
 
-Run `apps/linux/scripts/install-desktop.sh` from the repository root after the release build. It requires Python 3 and installs the binary in `~/.local/bin`, plus a launcher and the macOS artwork under `$XDG_DATA_HOME` (default `~/.local/share`). You can pass the path to another build as the first argument.
+Run `apps/linux/scripts/install-desktop.sh` from the repository root after the release build. It requires Python 3 and installs the binary in `~/.local/bin`, plus a launcher and the macOS artwork under `$XDG_DATA_HOME` (default `~/.local/share`). You can pass the path to another build as the first argument. With the downloaded `.tar.gz`, run `./install-desktop.sh` from the extracted folder instead.
 
 The launcher starts Agent Screen with the Viewer open. If you close the Viewer, launch Agent Screen again to reopen it in the same desktop session. This works without a tray through the host session D-Bus. A headless daemon has no Viewer to reopen. Drag the title to move the window and drag its edges to resize it. The compositor decides how tiled windows move and resize.
 
