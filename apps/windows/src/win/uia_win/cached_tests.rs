@@ -6,6 +6,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 use tempfile::TempDir;
 use windows::Win32::Foundation::E_FAIL;
+use windows::Win32::UI::Accessibility::IUIAutomationElement;
 use windows_sys::Win32::UI::WindowsAndMessaging::FindWindowW;
 
 const EDGE: &str = r"C:\Program Files (x86)\Microsoft\Edge\Application\msedge.exe";
@@ -71,14 +72,15 @@ fn find<'a>(node: &'a UiaNode, name: &str) -> Option<&'a UiaNode> {
 }
 
 /// Reads the test page with `read` and element by element, until both agree on all of it.
-fn read_both_ways(title: &str, read: impl Fn(u64) -> UiaTreeRead) -> UiaNode {
+fn read_both_ways(title: &str, read: impl Fn(u64) -> Option<UiaTreeRead>) -> UiaNode {
     let _browser = open(title);
     // The page loads meanwhile, so the two reads only count once nothing changed between them.
+    // Edge can also replace its first window while it starts.
     let begun = Instant::now();
     loop {
-        let reads = window(title).map(|hwnd| {
-            let by_element = read_tree(hwnd, |_| WholeView(None)).unwrap();
-            (by_element, read(hwnd))
+        let reads = window(title).and_then(|hwnd| {
+            let by_element = read_tree(hwnd, |_| WholeView(None)).ok()?;
+            Some((by_element, read(hwnd)?))
         });
         if let Some((by_element, other)) = &reads
             && by_element == other
@@ -98,7 +100,7 @@ fn read_both_ways(title: &str, read: impl Fn(u64) -> UiaTreeRead) -> UiaNode {
 #[test]
 fn a_page_reads_the_same_in_one_call_as_element_by_element() {
     let page = read_both_ways("Agent Screen reads a page", |hwnd| {
-        read_window_uia_tree(hwnd).unwrap()
+        read_window_uia_tree(hwnd).ok()
     });
     let secret = find(&page, "Secret").unwrap();
     assert!(secret.is_password);
@@ -107,19 +109,15 @@ fn a_page_reads_the_same_in_one_call_as_element_by_element() {
 
 #[test]
 fn a_browser_that_refuses_the_one_call_is_asked_once_and_read_element_by_element() {
+    let asked = Rc::new(Cell::new(0));
     read_both_ways("Agent Screen is refused a page", |hwnd| {
-        let asked = Rc::new(Cell::new(0));
+        asked.set(0);
         let count = Rc::clone(&asked);
-        let read = read_tree(hwnd, |_| {
-            WholeView(Some(Box::new(move |_| {
-                count.set(count.get() + 1);
-                Err(E_FAIL.into())
-            })))
-        });
-        // A window that still opens has no page to ask for yet.
-        assert!(asked.get() <= 1, "asked {} times", asked.get());
-        let read = read.unwrap();
-        assert!(asked.get() == 1 || find(&read.root, "Last").is_none());
-        read
+        let refuse = move |_: &IUIAutomationElement| {
+            count.set(count.get() + 1);
+            Err(E_FAIL.into())
+        };
+        read_tree(hwnd, |_| WholeView(Some(Box::new(refuse)))).ok()
     });
+    assert_eq!(asked.get(), 1);
 }
