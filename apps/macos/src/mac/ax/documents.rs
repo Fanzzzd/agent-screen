@@ -4,12 +4,10 @@ use super::Element;
 use super::ffi::{
     application, try_attribute, try_elements_attribute, try_string_attribute, window_id,
 };
-use super::window::input_timeout;
+use super::window::{INPUT_TIMEOUT, input_timeout};
 use objc2_application_services::AXError;
 use objc2_core_foundation::CFBoolean;
-use std::time::{Duration, Instant};
-
-const PATIENCE: Duration = Duration::from_millis(150);
+use std::time::Instant;
 
 /// The windows an app lists in one `AXWindows` reply. Once the app doesn't
 /// answer in time it is asked nothing more.
@@ -20,14 +18,18 @@ impl Documents {
         let app = application(pid);
         input_timeout(&app);
         let listed = try_elements_attribute(&app, "AXWindows").unwrap_or_default();
-        let asked = Instant::now();
-        let ids = listed.into_iter().filter_map(|window| {
+        let mut windows = Vec::new();
+        for window in listed {
             input_timeout(&window);
-            let id = window_id(&window).filter(|&id| id != 0)?;
-            Some((id, window))
-        });
-        // A lookup that fails doesn't say whether it ran out of time.
-        Self(ids.take_while(|_| asked.elapsed() < PATIENCE).collect())
+            let asked = Instant::now();
+            match window_id(&window) {
+                Some(id) => windows.push((id, window)),
+                // The lookup doesn't say why it failed.
+                None if asked.elapsed() >= INPUT_TIMEOUT => break,
+                None => {}
+            }
+        }
+        Self(windows)
     }
 
     /// Whether `id` is an ordinary window (`AXStandardWindow`) that isn't
