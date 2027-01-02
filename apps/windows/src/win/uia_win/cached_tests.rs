@@ -1,5 +1,5 @@
 use super::cached::WholeView;
-use super::{UiaNode, UiaTreeRead, read_tree, read_window_uia_tree};
+use super::{UiaError, UiaNode, UiaTreeRead, read_tree, read_window_uia_tree};
 use std::cell::Cell;
 use std::process::{Child, Command, Stdio};
 use std::rc::Rc;
@@ -71,37 +71,48 @@ fn find<'a>(node: &'a UiaNode, name: &str) -> Option<&'a UiaNode> {
     node.children.iter().find_map(|child| find(child, name))
 }
 
-/// Reads the test page with `read` and element by element, until both agree on all of it.
-fn read_both_ways(title: &str, read: impl Fn(u64) -> Option<UiaTreeRead>) -> UiaNode {
-    let _browser = open(title);
-    // The page loads meanwhile, so the two reads only count once nothing changed between them.
-    // Edge can also replace its first window while it starts.
-    let begun = Instant::now();
-    loop {
-        let reads = window(title).and_then(|hwnd| {
-            let by_element = read_tree(hwnd, |_| WholeView(None)).ok()?;
-            Some((by_element, read(hwnd)?))
-        });
-        if let Some((by_element, other)) = &reads
-            && by_element == other
-            && find(&other.root, "Last").is_some()
-            && find(&other.root, "Framed").is_some()
-        {
-            return other.root.clone();
+/// What `read` returns for the test page once all of it shows.
+///
+/// Edge can replace its first window, leave out a frame, or stop a page that another window
+/// covers, so a page that does not show in time gets a new browser.
+fn on_page<T>(title: &str, mut read: impl FnMut(u64) -> Result<T, String>) -> T {
+    let mut why = String::new();
+    for _ in 0..4 {
+        let _browser = open(title);
+        let begun = Instant::now();
+        while begun.elapsed() < Duration::from_secs(15) {
+            match window(title)
+                .ok_or_else(|| "no window".to_owned())
+                .and_then(&mut read)
+            {
+                Ok(done) => return done,
+                Err(not_yet) => why = not_yet,
+            }
+            std::thread::sleep(Duration::from_millis(300));
         }
-        assert!(
-            begun.elapsed() < Duration::from_secs(40),
-            "the two reads never agreed: {reads:#?}"
-        );
-        std::thread::sleep(Duration::from_millis(300));
     }
+    panic!("{why}");
+}
+
+fn shows_all(page: &UiaNode) -> bool {
+    find(page, "Last").is_some() && find(page, "Framed").is_some()
+}
+
+/// Reads the test page with `read` and element by element, until both agree on all of it.
+fn read_both_ways(title: &str, read: impl Fn(u64) -> Result<UiaTreeRead, UiaError>) -> UiaNode {
+    on_page(title, |hwnd| {
+        let by_element = read_tree(hwnd, |_| WholeView(None)).map_err(|e| e.to_string())?;
+        let other = read(hwnd).map_err(|e| e.to_string())?;
+        if by_element == other && shows_all(&other.root) {
+            return Ok(other.root);
+        }
+        Err(format!("{by_element:#?}\n{other:#?}"))
+    })
 }
 
 #[test]
 fn a_page_reads_the_same_in_one_call_as_element_by_element() {
-    let page = read_both_ways("Agent Screen reads a page", |hwnd| {
-        read_window_uia_tree(hwnd).ok()
-    });
+    let page = read_both_ways("Agent Screen reads a page", read_window_uia_tree);
     let secret = find(&page, "Secret").unwrap();
     assert!(secret.is_password);
     assert_eq!(secret.value, None);
@@ -117,7 +128,7 @@ fn a_browser_that_refuses_the_one_call_is_asked_once_and_read_element_by_element
             count.set(count.get() + 1);
             Err(E_FAIL.into())
         };
-        read_tree(hwnd, |_| WholeView(Some(Box::new(refuse)))).ok()
+        read_tree(hwnd, |_| WholeView(Some(Box::new(refuse))))
     });
     assert_eq!(asked.get(), 1);
 }
