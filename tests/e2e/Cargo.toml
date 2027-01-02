@@ -1,5 +1,5 @@
 # Cargo builds and starts a test program for every script unless told not to,
-# and macOS checks each new program online before its first start.
+# and macOS checks each new program before its first start.
 bin = [
     { name = "agentbrowser", test = false, bench = false },
     { name = "agentfront", test = false, bench = false },

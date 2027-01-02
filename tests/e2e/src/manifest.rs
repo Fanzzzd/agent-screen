@@ -521,11 +521,18 @@ mod tests {
         let root = std::path::Path::new(env!("CARGO_MANIFEST_DIR"));
         let cargo = fs_err::read_to_string(root.join("Cargo.toml")).unwrap();
         for name in files() {
-            let source = fs_err::read_to_string(root.join(format!("src/bin/{name}.rs"))).unwrap();
+            let script = root.join(format!("src/bin/{name}.rs"));
+            let modules = fs_err::read_dir(script.with_extension(""))
+                .into_iter()
+                .flatten()
+                .map(|e| e.unwrap().path());
+            let tested = std::iter::once(script)
+                .chain(modules)
+                .any(|p| fs_err::read_to_string(p).unwrap().contains("#[test]"));
             let entry = format!("{{ name = \"{name}\", test = false, bench = false }}");
             assert_eq!(
                 cargo.contains(&entry),
-                !source.contains("#[test]"),
+                !tested,
                 "tests/e2e/Cargo.toml's `bin` list holds exactly the scripts \
                  without a #[test]; add or remove `{entry},`"
             );
