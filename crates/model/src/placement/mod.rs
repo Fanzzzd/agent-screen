@@ -7,7 +7,7 @@
 mod candidates;
 mod forward;
 pub use candidates::{CandidatePlan, CandidateWindow, WindowKind, select_candidates};
-pub use forward::{Forward, Stacked, apart, bring_forward, misses};
+pub use forward::{Described, Forward, Stacked, apart, bring_forward, misses};
 
 use crate::model::Rect;
 #[cfg(not(test))]

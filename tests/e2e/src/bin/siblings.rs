@@ -254,19 +254,30 @@ fn edges(stage: &Stage) -> Result<()> {
         1,
         ["first clicks=2 sheet=1", "second clicks=4"],
     )?;
-    for (signal, what) in [
+    for (signal, stopped, what) in [
         (
             "-INFO",
+            false,
             "a click under a document the app doesn't list is refused",
         ),
         (
             "-WINCH",
+            false,
             "a click under a document that floats on top is refused",
+        ),
+        (
+            "-WINCH",
+            true,
+            "so is one while the app doesn't say what floats there",
         ),
     ] {
         stage.signal(signal);
         sleep_ms(300);
+        if stopped {
+            stage.signal("-STOP");
+        }
         let under = stage.click(0, 440);
+        stage.signal("-CONT");
         stage.signal(signal);
         sleep_ms(300);
         let why = format!("{under:?}");

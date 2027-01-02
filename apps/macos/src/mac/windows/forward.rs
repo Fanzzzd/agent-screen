@@ -5,7 +5,7 @@ use crate::mac::app::frontmost_pid;
 use crate::mac::input::{Forwarder, note_reordered, stacked_at, stacked_on};
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, WindowTarget};
-use agent_screen_model::placement::{Forward, Stacked, apart, bring_forward, misses};
+use agent_screen_model::placement::{Described, Forward, Stacked, apart, bring_forward, misses};
 use std::sync::Arc;
 use std::time::Duration;
 
@@ -25,7 +25,7 @@ impl Spot {
         let mut documents = None;
         let document = |id| {
             let documents = documents.get_or_insert_with(|| ax::Documents::of(pid));
-            documents.contains(id) == Some(true)
+            documents.describe(id) == Described::Document
         };
         let order = stacked_on(cg::display_bounds(display));
         Self {
@@ -79,7 +79,7 @@ pub(crate) fn sibling_at(at: (f64, f64), target: WindowTarget) -> Option<u32> {
         floats,
         target.window_id,
         |id| root(id).unwrap_or(id),
-        |id| ax::Documents::of(target.pid).contains(id),
+        |id| ax::Documents::of(target.pid).describe(id),
     )
     .then_some(hit.window)
 }

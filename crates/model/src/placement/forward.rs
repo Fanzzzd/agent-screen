@@ -18,6 +18,19 @@ pub struct Stacked {
     pub hosted: bool,
 }
 
+/// What an app says one of its windows is.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Described {
+    /// An ordinary window the user can work beside.
+    Document,
+    /// A dialog, panel or pop-up.
+    Other,
+    /// The app answered without it, or without saying what it is.
+    Nothing,
+    /// The app didn't answer in full.
+    Unread,
+}
+
 /// What to do so that nothing but its own dialogs and panels covers a window
 /// on the display (`bring_forward`).
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -77,21 +90,26 @@ pub fn apart(
 
 /// Whether a press that lands in `hit`, a window of the same app, misses the
 /// `window` its action names: `hit` is another document, or is attached to
-/// one. A window the app doesn't describe counts, as the action can name it,
-/// unless it `floats` above the normal ones, as a list the app draws under a
-/// field does. A file panel that stands alone doesn't count.
+/// one. A window that wasn't read counts, and so does one the app says
+/// nothing about, as the action can name it, unless that one `floats` above
+/// the normal ones, as a list the app draws under a field does. A file panel
+/// that stands alone doesn't count.
 pub fn misses(
     hit: &Stacked,
     floats: bool,
     window: u32,
     root: impl Fn(u32) -> u32,
-    document: impl FnOnce(u32) -> Option<bool>,
+    described: impl FnOnce(u32) -> Described,
 ) -> bool {
     let top = root(hit.window);
     hit.window != window
         && top != root(window)
         && !(hit.hosted && top == hit.window)
-        && document(top).unwrap_or(!floats)
+        && match described(top) {
+            Described::Document | Described::Unread => true,
+            Described::Other => false,
+            Described::Nothing => !floats,
+        }
 }
 
 /// How `window` of `pid` comes in front of the other apps' windows, and of

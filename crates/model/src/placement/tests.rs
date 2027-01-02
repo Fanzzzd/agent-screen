@@ -643,17 +643,26 @@ fn a_press_misses_the_named_window_in_another_document_only() {
         5 => 2,
         id => id,
     };
-    let misses = |id, hosted, document| misses(&hit(id, hosted), false, 2, root, |_| document);
+    let misses = |id, hosted, says| misses(&hit(id, hosted), false, 2, root, |_| says);
     for window in [3, 4] {
-        assert!(misses(window, false, Some(true)));
-        assert!(misses(window, false, None), "the app doesn't say");
-        assert!(!misses(window, false, Some(false)), "a dialog");
+        for says in [Described::Document, Described::Nothing, Described::Unread] {
+            assert!(misses(window, false, says), "{says:?}");
+        }
+        assert!(!misses(window, false, Described::Other));
     }
-    let floating = |document| super::misses(&hit(3, false), true, 2, root, |_| document);
-    assert!(floating(Some(true)), "a document kept on top");
-    assert!(!floating(None), "a list the app draws");
-    assert!(!misses(2, false, Some(true)), "the named window");
-    assert!(!misses(5, false, Some(true)), "its own sheet");
-    assert!(!misses(6, true, None), "a file panel on its own");
-    assert!(misses(4, true, Some(true)), "the other document's panel");
+    let floating = |says| super::misses(&hit(3, false), true, 2, root, |_| says);
+    assert!(floating(Described::Document), "a document kept on top");
+    assert!(floating(Described::Unread), "it may be one");
+    assert!(!floating(Described::Nothing), "a list the app draws");
+    assert!(!floating(Described::Other), "a palette");
+    assert!(!misses(2, false, Described::Document), "the named window");
+    assert!(!misses(5, false, Described::Document), "its own sheet");
+    assert!(
+        !misses(6, true, Described::Nothing),
+        "a file panel on its own"
+    );
+    assert!(
+        misses(4, true, Described::Document),
+        "the other document's panel"
+    );
 }
