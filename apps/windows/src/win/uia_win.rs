@@ -16,8 +16,14 @@ mod cached;
 mod cached_tests;
 #[path = "uia_win/classic.rs"]
 mod classic;
+#[path = "uia_win/live.rs"]
+mod live;
+#[cfg(test)]
+#[path = "uia_win/live_tests.rs"]
+mod live_tests;
 use cached::WholeView;
 use classic::{click_element, raises_its_window, text_box, write_text};
+use live::ask_chromium;
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoUninitialize,
 };
@@ -383,7 +389,9 @@ pub(super) fn perform_uia_action(
     if runtime_id.is_empty() {
         return Err(UiaError::ElementStale(0));
     }
-    let elem = find_live_element(&walker, &root, runtime_id).ok_or(UiaError::ElementStale(0))?;
+    let elem = ask_chromium(&uia, raw_hwnd, &root, runtime_id)
+        .or_else(|| find_live_element(&walker, &root, runtime_id))
+        .ok_or(UiaError::ElementStale(0))?;
 
     let guards_text = !unrestricted
         && matches!(
