@@ -52,7 +52,7 @@ jobs:
             dpkg-dev libfontconfig1-dev libvulkan-dev libwayland-dev libxcb1-dev \
             libxcb-xkb-dev libxkbcommon-dev libxkbcommon-x11-dev pkg-config
           apps/linux/scripts/package.sh "$VERSION"
-      - name: Build and verify the x86_64 Windows Preview
+      - name: Build and verify the x86_64 Windows Beta
         if: inputs.platform == 'windows'
         shell: pwsh
         env:

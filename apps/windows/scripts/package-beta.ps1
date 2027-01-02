@@ -1,6 +1,6 @@
 <#
 .SYNOPSIS
-    Build and package an unsigned x86_64 Windows Preview archive for Agent Screen.
+    Build and package an unsigned x86_64 Windows Beta archive for Agent Screen.
 .DESCRIPTION
     Builds `agent-screen-windows` in release mode on Windows x64, stages the
     binary, SudoVDA helper scripts, beta guide, and license notices into a
@@ -63,7 +63,7 @@ try {
     }
     New-Item -ItemType Directory -Path $distRoot -Force | Out-Null
 
-    $bundleName = "AgentScreen-$Version-windows-x86_64-preview"
+    $bundleName = "AgentScreen-$Version-windows-x86_64-beta"
     $stageDir = Join-Path ([IO.Path]::GetTempPath()) ([IO.Path]::GetRandomFileName())
     New-Item -ItemType Directory -Path (Join-Path $stageDir "scripts") -Force | Out-Null
 
@@ -76,8 +76,8 @@ try {
     Copy-Item -LiteralPath "THIRD_PARTY_NOTICES.md" -Destination (Join-Path $stageDir "THIRD_PARTY_NOTICES.md")
 
     Copy-Item -LiteralPath "apps/macos/resources/webpki-roots-LICENSE.txt" -Destination $stageDir
-    "Windows Preview. The executable is unsigned. SudoVDA is test-signed and must be installed separately. See WINDOWS_BETA.md." |
-        Set-Content -LiteralPath (Join-Path $stageDir "PREVIEW.txt") -Encoding Ascii
+    "Windows Beta. The executable is unsigned. SudoVDA is test-signed and must be installed separately. See WINDOWS_BETA.md." |
+        Set-Content -LiteralPath (Join-Path $stageDir "BETA.txt") -Encoding Ascii
 
     $zipPath = Join-Path $distRoot "$bundleName.zip"
     Compress-Archive -Path (Join-Path $stageDir "*") -DestinationPath $zipPath -Force

@@ -561,7 +561,7 @@ jobs:
             echo
             echo "On macOS, choose Settings, Updates, Nightly for automatic updates."
             echo
-            echo "Linux packages and the unsigned Windows Preview zip are for x86_64. SudoVDA is test-signed and installed separately."
+            echo "Linux packages and the unsigned Windows Beta zip are for x86_64. SudoVDA is test-signed and installed separately."
             echo
             if git rev-parse -q --verify "refs/tags/v$RELEASED^{commit}" > /dev/null; then
               echo "Changes since v$RELEASED:"

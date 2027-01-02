@@ -14,7 +14,7 @@ prefix="AgentScreen-$version"
 dmg="$prefix.dmg"
 packages=("$dmg")
 if [[ "${MACOS_ONLY:-false}" != true ]]; then
-  packages+=("$prefix-windows-x86_64-preview.zip" "$prefix-linux-x86_64.tar.gz" "$prefix-linux-x86_64.deb")
+  packages+=("$prefix-windows-x86_64-beta.zip" "$prefix-linux-x86_64.tar.gz" "$prefix-linux-x86_64.deb")
 elif [[ "$tag" == nightly ]]; then
   echo "::error::Nightlies require all desktop packages." >&2
   exit 1

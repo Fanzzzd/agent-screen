@@ -21,7 +21,7 @@ Agent Screen for Windows gives each MCP agent session a dedicated off-screen vir
 
 ## Installing SudoVDA (Test Signing)
 
-Unsigned or test-signed `SudoVDA` builds require Windows Test Signing until EV/WHQL signing is in place. Run the helper script from an elevated Administrator PowerShell prompt:
+Unsigned or test-signed `SudoVDA` builds require Windows Test Signing until EV/WHQL signing is in place. Run the helper script from an elevated Administrator PowerShell prompt. In the downloaded zip, this script and `uninstall-sudovda.ps1` are in `.\scripts\` instead of `.\apps\windows\scripts\`:
 
 ```powershell
 powershell -NoProfile -ExecutionPolicy Bypass -File .\apps\windows\scripts\install-sudovda.ps1 `

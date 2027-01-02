@@ -69,7 +69,7 @@ mkdir "$dir"
 fixtures() {
   version=$1
   dmg="AgentScreen-$version.dmg"
-  zip="AgentScreen-$version-windows-x86_64-preview.zip"
+  zip="AgentScreen-$version-windows-x86_64-beta.zip"
   tar="AgentScreen-$version-linux-x86_64.tar.gz"
   deb="AgentScreen-$version-linux-x86_64.deb"
   for name in "$dmg" "$zip" "$tar" "$deb"; do

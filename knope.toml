@@ -58,7 +58,7 @@ base = "main"
 template = "chore(release): Agent Screen $version"
 
 [workflows.steps.body]
-template = "Merging this releases Agent Screen $version: the signed macOS DMG, Homebrew cask, Windows Preview zip and Linux packages.\n\n$changelog"
+template = "Merging this releases Agent Screen $version: the signed macOS DMG, Homebrew cask, Windows Beta zip and Linux packages.\n\n$changelog"
 
 [[workflows]]
 name = "release"

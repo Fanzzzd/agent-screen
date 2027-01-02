@@ -6,7 +6,7 @@ version=${1:?missing nightly version}
 number='[0-9]+\.[0-9]+\.[0-9]+-nightly\.[0-9]{8}\.([1-9][0-9]*)'
 [[ "$version" =~ ^$number$ ]] || exit 2
 run=${BASH_REMATCH[1]}
-pattern="^AgentScreen-($number)(\\.dmg|-windows-x86_64-preview\\.zip|-linux-x86_64\\.(tar\\.gz|deb))(\\.sha256)?\$"
+pattern="^AgentScreen-($number)(\\.dmg|-windows-x86_64-beta\\.zip|-linux-x86_64\\.(tar\\.gz|deb))(\\.sha256)?\$"
 while IFS= read -r asset; do
   if [[ "$asset" =~ $pattern ]] && [[ "${BASH_REMATCH[1]}" != "$version" ]] && ((BASH_REMATCH[2] <= run)); then
     echo "$asset"
