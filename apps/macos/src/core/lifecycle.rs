@@ -1,5 +1,5 @@
 use super::spares::{SPARE_LIFE, SPARES};
-use super::{Core, DisplayHandle, EndSeed, Spare, SpareSnapshot, label_soon};
+use super::{Core, DisplayHandle, EndSeed, Spare, SpareSnapshot};
 use crate::mac::colorsync;
 use crate::mac::display::{self, VirtualDisplay};
 use crate::mac::input::Forwarder;
@@ -108,17 +108,11 @@ impl Core {
         self.end_transactions.clear_latest_for_display(id);
         self.displays
             .add(id, name, size, owner, DisplayHandle::Virtual(handle));
-        if let Some(display) = self.displays.get(id) {
-            let _ = crate::web::register_display(id, display.label(), size);
-        }
         self.last_used = Some(Instant::now());
         // Its record is new and has all 39 names.
         self.reclaim_soon(cx);
-        label_soon(id, cx);
-        self.tucked.insert(id);
-        self.repark_state
-            .note_adopted(id, crate::mac::cg::display_bounds(id));
-        cx.notify();
+        self.open_preview(id, None);
+        self.settled_in(id, cx);
         Some(id)
     }
 
@@ -148,9 +142,6 @@ impl Core {
                 let session_key = owner.session_key.clone();
                 if !self.input_queue.rebind_owner(id, &owner) {
                     return Err("the connection closed".into());
-                }
-                for token in self.input_queue.drain_retired_element_tokens() {
-                    crate::loan::release_direct_element(token);
                 }
                 if let Some(d) = self.displays.get_mut(id) {
                     d.name = name;
@@ -268,7 +259,7 @@ impl Core {
             .or_else(|| shown.and_then(|id| displays.get(id)?.session().map(String::from)))
             .or_else(|| sessions.get(&connection).cloned());
         if let Some(ref k) = key {
-            displays.sessions.note_call_start(k, now_ms);
+            displays.note_call_start(k, shown, now_ms);
         }
         (key, rebound)
     }
@@ -304,6 +295,7 @@ impl Core {
         }
         let id = displays.for_session(key)?.id;
         Self::rebind_session_in(displays, input_queue, closed, key, connection, now_ms);
+        displays.note_call_on(id);
         Some(id)
     }
 
@@ -371,14 +363,11 @@ impl Core {
             #[cfg(debug_assertions)]
             crate::mac::cg::clear_user_stage(id);
             crate::web::expire_display(id);
-            self.input_queue.end_display(id);
-            for token in self.input_queue.drain_retired_element_tokens() {
-                crate::loan::release_direct_element(token);
-            }
-            self.stop_live_flags(id);
             if let Some(forwarder) = self.forwarders.get(&id) {
                 forwarder.stop_agent(true);
             }
+            self.input_queue.end_display(id);
+            self.stop_live_flags(id);
             super::hooks::release_hold(id);
             super::hooks::forget_display(id);
             stop_recording(id, cx);
@@ -396,16 +385,14 @@ impl Core {
             // An app it handed to a live display of the session is caught
             // there instead.
             let mut handed = std::collections::BTreeMap::<DisplayId, Vec<i32>>::new();
-            for (display, catch) in &self.kept_catches {
-                if *display == id
-                    && let Some(to) = self.displays.starter_of(catch.pid())
-                {
-                    handed.entry(to).or_default().push(catch.pid());
+            for pid in self.kept_catches.apps_on(id) {
+                if let Some(to) = self.displays.starter_of(pid) {
+                    handed.entry(to).or_default().push(pid);
                 }
             }
-            self.kept_catches.retain(|(display, _)| *display != id);
+            self.kept_catches.forget_display(id);
             for (to, pids) in handed {
-                super::hooks::catch_again(cx.entity(), to, pids, cx);
+                super::hooks::catch_again(self, to, pids, cx);
             }
             // A window it took on a visit goes back, and one a session
             // waits for goes on, instead of home (ADR 0030).
@@ -416,8 +403,8 @@ impl Core {
                 cx.spawn(async move |_, cx| super::hooks::kick_turn(&core, cx))
                     .detach();
             }
-            self.return_handovers(id, &moving, cx);
-            super::hooks::reconcile_ended_handovers(self, cx);
+            self.return_handovers(id, &moving, Vec::new(), cx);
+            self.return_deferred_end_handovers(cx);
         }
         cx.notify();
         schedule_sweep(cx);
@@ -426,7 +413,7 @@ impl Core {
     /// The user took the display over, or handed it back: an agent's
     /// typing or drag in flight stops while they're in control.
     pub(crate) fn stop_agent_input(
-        &self,
+        &mut self,
         id: DisplayId,
         takeover: agent_screen_model::takeover_end::Takeover,
     ) {
@@ -446,9 +433,12 @@ impl Core {
             id,
             serde_json::json!({ "action": if stop { "takeoverStart" } else { "takeoverEnd" } }),
         );
-        if let Some(forwarder) = self.forwarders.get(&id) {
-            forwarder.takeover(takeover);
-        }
+        super::handover::publish_takeover(
+            self.forwarders.get(&id),
+            &mut self.input_queue,
+            id,
+            takeover,
+        );
         if stop {
             super::hooks::release_hold(id);
         }
@@ -459,7 +449,6 @@ impl Core {
         self.drain_dropped_launches();
         #[cfg(debug_assertions)]
         crate::mac::cg::clear_user_stage_connection(connection);
-        let grace = disconnect_grace();
         let now_ms = self.elapsed_ms();
         self.release_phone_connection(connection, cx);
         let marked = Self::disconnect_connection_in(
@@ -471,26 +460,34 @@ impl Core {
             connection,
             now_ms,
         );
+        if marked > 0 {
+            self.expire_after_grace(cx);
+        }
+    }
+
+    /// Displays were just disconnected: end those still so once their
+    /// Disconnect Grace is over.
+    pub(super) fn expire_after_grace(&mut self, cx: &mut Context<Self>) {
+        let grace = disconnect_grace();
         if grace.is_zero() {
-            let ended = self.displays.expire_disconnected(now_ms, 0);
-            self.finished(&ended, cx);
+            self.expire(cx);
             return;
         }
-        if marked > 0 {
-            cx.notify();
-            let grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX);
-            cx.spawn(async move |this, cx| {
-                cx.background_executor().timer(grace).await;
-                this.update(cx, |core, cx| {
-                    let ended = core
-                        .displays
-                        .expire_disconnected(core.elapsed_ms(), grace_ms);
-                    core.finished(&ended, cx);
-                })
-                .ok();
-            })
-            .detach();
-        }
+        cx.notify();
+        cx.spawn(async move |this, cx| {
+            cx.background_executor().timer(grace).await;
+            this.update(cx, Self::expire).ok();
+        })
+        .detach();
+    }
+
+    /// End the disconnected displays whose Disconnect Grace is over.
+    fn expire(&mut self, cx: &mut Context<Self>) {
+        let grace_ms = u64::try_from(disconnect_grace().as_millis()).unwrap_or(u64::MAX);
+        let ended = self
+            .displays
+            .expire_disconnected(self.elapsed_ms(), grace_ms);
+        self.finished(&ended, cx);
     }
 
     pub(crate) fn disconnect_connection_in<H>(
@@ -633,7 +630,7 @@ impl Core {
 
     pub(super) fn forget_display_windows(&mut self, id: DisplayId) {
         self.elements.retain(|(display, _), _| *display != id);
-        self.kept_catches.retain(|(display, _)| *display != id);
+        self.kept_catches.forget_display(id);
         self.returning.retain(|(display, _)| *display != id);
         self.pending_returns.remove_display(id);
         self.told.retain(|(display, _)| *display != id);

@@ -10,8 +10,9 @@ mod phone_card;
 mod resize;
 mod setup_view;
 mod sheet;
+mod sidebar;
 
-pub(crate) use controls::{WindowMenu, let_continue_button};
+pub(crate) use controls::{HeaderButton, WindowMenu, let_continue_button};
 
 use crate::core::Core;
 use crate::dismissal::Item;
@@ -53,9 +54,11 @@ const PHONE_KEY_REACH: f32 = 4.;
 const _: () = assert!(PHONE_KEY_DEPTH_HOVER <= PHONE_KEY_GUTTER);
 const _: () = assert!(PHONE_KEY_REACH < PHONE_INSET + 1.);
 /// The header's buttons need this much at their longest: "Let {agent}
-/// Continue" at its 220-pt cap beside Give | Take Back and the two icons.
+/// Continue" at its 220-pt cap beside Give | Take Back, Close and the two
+/// icons.
 /// A narrower display shows letterboxed in a Viewer this wide.
-const MIN_WIDTH: f64 = 640.;
+pub(crate) const MIN_WIDTH: f64 = 720.;
+pub(crate) const MIN_HEIGHT: f64 = 360.;
 const PHONE_MIN_WIDTH: f64 = 310.;
 /// The header fades in after the card lands.
 const HEADER_IN: std::time::Duration = std::time::Duration::from_millis(120);
@@ -168,6 +171,9 @@ pub(crate) struct Viewer {
     pub(crate) phone_retrying: bool,
     /// Windows on the display, refreshed by the shell.
     pub(crate) count: usize,
+    sidebar: sidebar::Sidebar,
+    /// Size of the display it last showed.
+    pub(crate) last_size: (f64, f64),
     pub(crate) sheet: Option<Sheet>,
     /// An answered sheet, fading out.
     pub(crate) leaving: Option<Sheet>,
@@ -222,7 +228,7 @@ impl Viewer {
         })
         .detach();
         cx.subscribe(&streams, |viewer: &mut Self, _, frame: &NewFrame, cx| {
-            if viewer.display == Some(frame.0) {
+            if viewer.display == Some(frame.0) || viewer.sidebar.lists(frame.0) {
                 cx.notify();
             }
         })
@@ -255,6 +261,8 @@ impl Viewer {
             phone_rect: Rc::new(Cell::new(None)),
             menu_bar: None,
             count: 0,
+            sidebar: sidebar::Sidebar::load(),
+            last_size: (0., 0.),
             sheet: None,
             leaving: None,
             morphing: false,
@@ -358,7 +366,7 @@ impl Viewer {
             }
         }
         if let Some(phone_id) = self.phone.clone() {
-            return self.render_phone(&phone_id, &theme, window, cx);
+            return self.render_phone(&phone_id, &theme, cx);
         }
         self.render_display(&theme, window, cx)
     }

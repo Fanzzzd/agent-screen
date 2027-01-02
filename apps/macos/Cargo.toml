@@ -1,6 +1,6 @@
 [package]
 name = "agent-screen"
-version = "0.1.61"
+version = "0.1.64"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -21,8 +21,10 @@ anyhow.workspace = true
 base64.workspace = true
 bitflags.workspace = true
 clap = { workspace = true, features = ["string"] }
+digest-io = "0.1"
 dirs.workspace = true
 fs-err.workspace = true
+hex.workspace = true
 jiff = { version = "1", default-features = false, features = ["std", "tz-system", "tzdb-zoneinfo"] }
 parking_lot.workspace = true
 plist.workspace = true
@@ -40,6 +42,7 @@ log.workspace = true
 regex.workspace = true
 agent-screen-mcp.workspace = true
 agent-screen-colorsync.workspace = true
+agent-screen-revision.workspace = true
 agent-screen-store.workspace = true
 agent-screen-ui.workspace = true
 
@@ -61,10 +64,11 @@ idevice = { version = "0.1.68", default-features = false, features = [
 
 [dev-dependencies]
 insta.workspace = true
+rusqlite.workspace = true
 
 [target.'cfg(target_os = "macos")'.dependencies]
 core-foundation.workspace = true
-screencapturekit = { version = "11", features = ["macos_15_0"] }
+screencapturekit = { version = "12", features = ["macos_15_0"] }
 objc2 = "0.6"
 block2 = "0.6"
 raw-window-handle = "0.6"
@@ -76,6 +80,7 @@ objc2-core-video = { version = "0.3", default-features = false, features = ["CVB
 objc2-application-services = "0.3"
 libc.workspace = true
 rustc-demangle = "0.1"
+rustix.workspace = true
 dispatch2 = "0.3"
 objc2-user-notifications = "0.3"
 objc2-quartz-core = "0.3"

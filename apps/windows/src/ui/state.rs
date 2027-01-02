@@ -3,7 +3,6 @@
 
 use crate::core::{CoreUiSnapshot, DisplaySummary, QueueUiSnapshot, WindowsCore};
 use crate::i18n::t;
-use crate::tf;
 use agent_screen_model::autonomy::Mode;
 use gpui::{ImageFrame, RenderImage};
 use std::collections::HashMap;
@@ -406,23 +405,6 @@ pub fn autonomy_mode_description(mode: Mode) -> &'static str {
             "Agents run foreground loans immediately until you switch modes or click Stop. Protected apps and UAC stay gated.",
             "立即执行前台输入借用，直到您切换模式或点击停止；受保护应用和 UAC 窗口仍保持拦截。",
         ),
-    }
-}
-
-/// Grammatically accurate active display count summary.
-pub fn active_displays_summary(count: usize) -> String {
-    match count {
-        0 => t("No active virtual displays", "当前无运行中的虚拟显示器").to_owned(),
-        1 => t("1 virtual display active", "当前 1 个虚拟显示器运行中").to_owned(),
-        n => tf!("{n} virtual displays active", "当前 {n} 个虚拟显示器运行中"),
-    }
-}
-
-/// Grammatically accurate window count badge text.
-pub fn window_count_label(count: usize) -> String {
-    match count {
-        1 => t("1 window", "1 个窗口").to_owned(),
-        n => tf!("{n} windows", "{n} 个窗口"),
     }
 }
 

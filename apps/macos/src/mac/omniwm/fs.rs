@@ -4,6 +4,7 @@
 //! unique PID/nonce temp file opened with `O_CREAT | O_EXCL | O_NOFOLLOW` and
 //! mode `0600`.
 
+use crate::mac::claims::gate::{CLOSED, Gate};
 use agent_screen_model::omniwm_claims::{
     Acknowledgement, Capability, ClaimDocument, PROTOCOL, StartTime,
 };
@@ -82,7 +83,11 @@ pub(super) fn validate_subdir(root: &Path, relative: &str) -> Result<PathBuf, St
     Ok(current)
 }
 
-pub(super) fn read_secure_file(root: &Path, subdir: Option<&str>, name: &str) -> Option<Vec<u8>> {
+fn read_secure_file(
+    root: &Path,
+    subdir: Option<&str>,
+    name: &str,
+) -> Option<(Vec<u8>, std::fs::Metadata)> {
     if !is_single_name(name) {
         return None;
     }
@@ -107,20 +112,31 @@ pub(super) fn read_secure_file(root: &Path, subdir: Option<&str>, name: &str) ->
     if u64::try_from(bytes.len()).ok()? > MAX_JSON_BYTES {
         return None;
     }
-    Some(bytes)
+    Some((bytes, meta))
 }
 
-pub(super) fn read_capability_raw(root: &Path) -> Option<Capability> {
-    let bytes = read_secure_file(root, None, "capability.json")?;
-    serde_json::from_slice(&bytes).ok()
+pub(super) struct CapabilityFile {
+    pub capability: Capability,
+    pub modified: Option<std::time::Duration>,
 }
 
-pub(super) fn read_capability(root: &Path) -> Option<Capability> {
-    read_capability_raw(root).filter(Capability::supports_version)
+pub(super) fn read_capability_raw(root: &Path) -> Option<CapabilityFile> {
+    let (bytes, meta) = read_secure_file(root, None, "capability.json")?;
+    Some(CapabilityFile {
+        capability: serde_json::from_slice(&bytes).ok()?,
+        modified: meta
+            .modified()
+            .ok()
+            .and_then(|time| time.duration_since(std::time::UNIX_EPOCH).ok()),
+    })
+}
+
+pub(super) fn read_capability(root: &Path) -> Option<CapabilityFile> {
+    read_capability_raw(root).filter(|file| file.capability.supports_version())
 }
 
 pub(super) fn read_ack(root: &Path, producer: &str) -> Option<Acknowledgement> {
-    let bytes = read_secure_file(root, Some(ACKS_SUBDIR), &format!("{producer}.json"))?;
+    let (bytes, _) = read_secure_file(root, Some(ACKS_SUBDIR), &format!("{producer}.json"))?;
     serde_json::from_slice(&bytes).ok()
 }
 
@@ -148,6 +164,7 @@ pub(super) fn write_atomic(
     claims_directory: &str,
     producer: &str,
     contents: &[u8],
+    gate: &Gate,
 ) -> Result<(), String> {
     if !is_single_name(producer) {
         return Err(format!("invalid producer id {producer:?}"));
@@ -189,13 +206,15 @@ pub(super) fn write_atomic(
             .map_err(|error| format!("could not write {}: {error}", final_path.display()))?;
         std::io::Write::write_all(&mut file, contents)
             .map_err(|error| format!("could not write {}: {error}", final_path.display()))?;
-        file.sync_all()
-            .map_err(|error| format!("could not write {}: {error}", final_path.display()))?;
         drop(file);
         validate_subdir(root, claims_directory)
             .map_err(|error| format!("could not write {}: {error}", final_path.display()))?;
-        fs_err::rename(&temporary, &final_path)
-            .map_err(|error| format!("could not write {}: {error}", final_path.display()))
+        gate.put(
+            || fs_err::rename(&temporary, &final_path),
+            || remove_claim_file(root, producer),
+        )
+        .unwrap_or_else(|| Err(std::io::Error::other(CLOSED)))
+        .map_err(|error| format!("could not write {}: {error}", final_path.display()))
     })();
     if result.is_err()
         && let Err(error) = fs_err::remove_file(&temporary)
@@ -244,7 +263,7 @@ pub(super) enum ProducerLiveness {
 /// files, and symlinks untouched.
 pub(super) fn sweep_dead_in(
     root: &Path,
-    own_producer_id: Option<&str>,
+    own_producer_ids: &[String],
     liveness: impl Fn(i32, StartTime) -> ProducerLiveness,
 ) -> usize {
     let Ok(directory) = validate_subdir(root, CLAIMS_SUBDIR) else {
@@ -265,7 +284,7 @@ pub(super) fn sweep_dead_in(
         {
             continue;
         }
-        let Some(bytes) = read_secure_file(root, Some(CLAIMS_SUBDIR), &name) else {
+        let Some((bytes, _)) = read_secure_file(root, Some(CLAIMS_SUBDIR), &name) else {
             continue;
         };
         let Ok(document) = serde_json::from_slice::<ClaimDocument>(&bytes) else {
@@ -276,7 +295,7 @@ pub(super) fn sweep_dead_in(
         {
             continue;
         }
-        if own_producer_id == Some(document.producer.id.as_str()) {
+        if own_producer_ids.contains(&document.producer.id) {
             continue;
         }
         if liveness(document.producer.pid, document.producer.start_time) != ProducerLiveness::Dead {

@@ -25,7 +25,9 @@ pub(super) fn build_launch_reply(
             c.displays.get(id).is_some_and(|d| d.started.contains(pid))
         })
     });
-    let app_note = crate::app_notes::reply_value(bundle);
+    let app_note = bundle
+        .and_then(|id| crate::state::store().app_note(id))
+        .map(|n| n.to_json());
     build_launch_reply_value(launched, scale, bundle, app_note, started_pid)
 }
 
@@ -69,7 +71,16 @@ pub(super) fn build_launch_reply_value(
         reply["windowsOn"] = launched
             .windows_on
             .iter()
-            .map(|(label, holder)| json!({ "display": label, "holder": holder.tag() }))
+            .map(|d| {
+                let mut entry = json!({
+                    "display": d.label,
+                    "holder": d.holder.tag(),
+                });
+                if d.hosted_panels_only {
+                    entry["hostedPanelsOnly"] = json!(true);
+                }
+                entry
+            })
             .collect();
     }
     if let Some(bundle) = bundle {

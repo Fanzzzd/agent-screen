@@ -96,17 +96,23 @@ fn start(serial: &str, size: (u32, u32), frames: &Arc<Frames>) -> Session {
     let started = Instant::now();
     let session = {
         let frames = frames.clone();
-        Session::start(serial, move |pb| {
-            // SAFETY: `pb` is a live pixel buffer for the whole callback.
-            let surface = unsafe { CVPixelBufferGetIOSurface(&raw const *pb) };
-            let ok = CVPixelBufferGetPixelFormatType(&pb)
-                == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
-                && !surface.is_null();
-            if !ok {
-                frames.bad.fetch_add(1, Ordering::Relaxed);
-            }
-            frames.arrivals.lock().push(Instant::now());
-        })
+        Session::start(
+            serial,
+            0,
+            || false,
+            Arc::new(|| false),
+            move |pb| {
+                // SAFETY: `pb` is a live pixel buffer for the whole callback.
+                let surface = unsafe { CVPixelBufferGetIOSurface(&raw const *pb) };
+                let ok = CVPixelBufferGetPixelFormatType(&pb)
+                    == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange
+                    && !surface.is_null();
+                if !ok {
+                    frames.bad.fetch_add(1, Ordering::Relaxed);
+                }
+                frames.arrivals.lock().push(Instant::now());
+            },
+        )
         .expect("scrcpy session")
     };
     let connect = started.elapsed();
@@ -193,7 +199,7 @@ fn next_frame(arrivals: &Mutex<Vec<Instant>>, n: usize, t: Instant) -> Option<u6
 /// Input round trip: a touch move to the first frame it causes, each probe
 /// starting from a still screen, against `adb shell input swipe`.
 fn input_latency(serial: &str, size: (u32, u32), arrivals: &Mutex<Vec<Instant>>) {
-    let control = super::control(serial).expect("live control");
+    let control = super::control::control(serial).expect("live control");
     let (width, height) = (f64::from(size.0), f64::from(size.1));
     let x = width * 0.5;
     let (y0, y1) = (height * 0.6, height * 0.5);

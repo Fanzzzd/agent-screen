@@ -14,7 +14,7 @@ use agent_screen_store::Store;
 use agent_screen_store::seal::{Sealed, Sealer};
 use parking_lot::Mutex;
 use serde_json::{Map, Value, json};
-use std::collections::{HashMap, HashSet};
+use std::collections::HashSet;
 use std::time::Instant;
 
 /// Policy evaluation result for a target process.
@@ -30,7 +30,7 @@ impl TargetPolicy {
     }
 }
 
-/// Core state coordinating the Input Queue, sealed Autonomy setting, and CDP port bindings.
+/// Core state coordinating the Input Queue and the sealed Autonomy setting.
 pub(super) struct InputQueueState {
     pub(super) queue: Queue,
     pub(super) setting: Setting,
@@ -43,8 +43,6 @@ pub(super) struct InputQueueState {
     pub(super) clock_offset_ms: u64,
     pub(super) started_at: Instant,
     pub(super) next_op_seq: u64,
-    pub(super) cdp_pid_ports: HashMap<u32, u16>,
-    pub(super) cdp_hwnd_ports: HashMap<u64, u16>,
 }
 
 impl InputQueueState {
@@ -66,8 +64,6 @@ impl InputQueueState {
             clock_offset_ms: 0,
             started_at: Instant::now(),
             next_op_seq: 0,
-            cdp_pid_ports: HashMap::new(),
-            cdp_hwnd_ports: HashMap::new(),
         }
     }
 
@@ -115,8 +111,7 @@ impl InputQueueState {
     }
 }
 
-/// RAII guard that pauses the cursor guard for the duration of a foreground loan
-/// and guarantees queue loan completion + grant-end acknowledgement on exit.
+/// RAII guard that guarantees queue loan completion + grant-end acknowledgement on exit.
 struct ActiveLoanGuard<'a> {
     core: &'a WindowsCore,
     request_id: RequestId,
@@ -124,7 +119,6 @@ struct ActiveLoanGuard<'a> {
 
 impl<'a> ActiveLoanGuard<'a> {
     fn enter(core: &'a WindowsCore, request_id: RequestId) -> Self {
-        core.backend.set_cursor_guard_loan(true);
         Self { core, request_id }
     }
 }
@@ -190,7 +184,6 @@ pub(super) fn unregister_queue_display_locked(
 
 impl Drop for ActiveLoanGuard<'_> {
     fn drop(&mut self) {
-        self.core.backend.set_cursor_guard_loan(false);
         let mut qs = self.core.queue_state.lock();
         let now = qs.now_ms();
         let had_mode_grant = qs.queue.mode_grant().is_some();
@@ -212,37 +205,6 @@ pub(super) fn to_model_display_id(display_id: u64) -> DisplayId {
 }
 
 impl WindowsCore {
-    /// Register a loopback CDP debugging port (`127.0.0.1:<port>`) for a specific window HWND.
-    pub fn register_cdp_window_port(&self, hwnd: u64, port: u16) -> Result<(), CoreError> {
-        if port == 0 {
-            return Err(CoreError::invalid("CDP port must be non-zero"));
-        }
-        self.queue_state.lock().cdp_hwnd_ports.insert(hwnd, port);
-        Ok(())
-    }
-
-    /// Register a loopback CDP debugging port (`127.0.0.1:<port>`) for a Chromium/Electron PID.
-    pub fn register_cdp_pid_port(&self, pid: u32, port: u16) -> Result<(), CoreError> {
-        if port == 0 {
-            return Err(CoreError::invalid("CDP port must be non-zero"));
-        }
-        self.queue_state.lock().cdp_pid_ports.insert(pid, port);
-        Ok(())
-    }
-
-    /// Remove any registered CDP port binding for `hwnd`.
-    pub fn unregister_cdp_window_port(&self, hwnd: u64) {
-        self.queue_state.lock().cdp_hwnd_ports.remove(&hwnd);
-    }
-
-    pub(super) fn lookup_cdp_port(&self, hwnd: u64, pid: u32) -> Option<u16> {
-        let qs = self.queue_state.lock();
-        qs.cdp_hwnd_ports
-            .get(&hwnd)
-            .copied()
-            .or_else(|| qs.cdp_pid_ports.get(&pid).copied())
-    }
-
     /// Current Input Queue approval revision (carried by user approval UI cards).
     pub fn input_queue_approval(&self) -> u64 {
         self.queue_state.lock().queue.approval()
@@ -406,8 +368,9 @@ impl WindowsCore {
             Some(other) => format!("pid:{target_pid}+{other}:{operation}"),
             None => format!("pid:{target_pid}:{operation}"),
         };
-        let permit =
-            self.admit_foreground_loan(managed, policy, &op_key, reason, purpose, expect_seconds)?;
+        let permit = self
+            .admit_foreground_loan(managed, policy, &op_key, reason, purpose, expect_seconds)?
+            .for_target(target_pid, managed.bounds);
         let _loan_guard = ActiveLoanGuard::enter(self, permit.request_id());
         op(&permit)
     }
@@ -535,10 +498,19 @@ impl WindowsCore {
             // Mint the permit while still holding `queue_state` so any subsequent
             // Takeover, Stop Autonomy, or physical-input cancellation that acquires
             // `queue_state` is guaranteed to advance the epoch past this snapshot.
-            Ok(LoanPermit::new_authorized_with_cancel(
-                req_id,
-                self.loan_cancel.clone(),
-            ))
+            let permit = LoanPermit::new_authorized_with_cancel(req_id, self.loan_cancel.clone());
+            // The input may wait before it is sent, and the user may come back meanwhile.
+            let back = Hands {
+                idle_ms: 0,
+                interrupted: true,
+                ..hands
+            };
+            let holds = autonomy::decide(qs.setting.mode(), Crossing::RealInput, subject, &back);
+            if qs.queue.mode_grant().is_some() && holds != Decision::Go {
+                Ok(permit.while_away(stamp))
+            } else {
+                Ok(permit)
+            }
         } else {
             let waiting_on = match decision {
                 Decision::AskPath => "userApproval",

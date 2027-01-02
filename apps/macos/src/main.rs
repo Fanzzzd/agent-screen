@@ -32,8 +32,8 @@ macro_rules! cli_err {
 // First, so `tf!` is in scope in every module below.
 #[macro_use]
 mod i18n;
-mod app_notes;
 mod autonomy;
+mod child_output;
 mod cli;
 mod control;
 mod core;
@@ -73,7 +73,6 @@ fn register_layer_hooks() {
         catch_again: control::agent::catch_again,
         display_ended_turn: control::turn::display_ended,
         kick_turn: control::turn::kick,
-        reconcile_ended_handovers: control::turn::reconcile_ended_handovers,
         forget_reopened: control::agent::forget_reopened,
         reopened_token: control::agent::reopened_token,
         reopened_can_return: control::agent::reopened_can_return,
@@ -86,10 +85,10 @@ fn register_layer_hooks() {
                 .update(cx, |shell, cx| shell.send_home(target, id, given, cx))
                 .ok()
         },
-        send_home_if_there: |target, id, given, cx| {
+        send_home_if_there: |target, id, given, when, cx| {
             ui::shell::current()?
                 .update(cx, |shell, cx| {
-                    shell.send_home_if_there(target, id, given, cx)
+                    shell.send_home_if_there(target, id, given, when, cx)
                 })
                 .ok()
         },
@@ -101,13 +100,20 @@ fn register_layer_hooks() {
                 tracing::debug!("put_back_stranded skipped: {error}");
             }
         },
-        hand_over_with_seq: |target, frame, display, gave, req_seq, cx| {
+        hand_over_with_seq: |target, display, req_seq, cx| {
             if let Some(shell) = ui::shell::current()
                 && let Err(error) = shell.update(cx, |_, cx| {
-                    ui::shell::Shell::hand_over_with_seq(target, frame, display, gave, req_seq, cx);
+                    ui::shell::Shell::hand_over_with_seq(target, None, display, false, req_seq, cx);
                 })
             {
                 tracing::debug!("hand_over_with_seq skipped: {error}");
+            }
+        },
+        open_review_viewer: |id, cx| {
+            if let Some(shell) = ui::shell::current()
+                && let Err(error) = shell.update(cx, |shell, cx| shell.open_review_viewer(id, cx))
+            {
+                tracing::debug!("open_review_viewer skipped: {error}");
             }
         },
     });
@@ -204,7 +210,9 @@ fn app_menu(cx: &mut App) {
         ));
     });
     cx.on_action(|_: &HideApp, cx| cx.hide());
-    cx.on_action(|_: &QuitApp, cx| cx.quit());
+    cx.on_action(|_: &QuitApp, _| {
+        mac::native::send(mac::native::Native::Menu(mac::native::MenuAction::Quit));
+    });
     cx.set_menus(vec![Menu {
         name: "Agent Screen".into(),
         items: vec![
@@ -333,16 +341,24 @@ fn start_app(cx: &mut App, reopen_setup: bool) {
     mac::omniwm::start();
     register_layer_hooks();
     let core = cx.new(core::Core::new);
+    mac::display::set_geometry(core.read(cx).input_queue.display_geometry());
     core::watch_alerts(core.clone(), cx);
     core::watch_colorsync(core.clone(), cx);
+    core::watch_pictures(cx);
     core::watch_idle(core.clone(), cx);
     core::watch_uc(core.clone(), cx);
     cx.spawn(async move |cx: &mut AsyncApp| {
         if let Err(error) = ui::shell::start(&core, reopen_setup, cx).await {
             tracing::error!("Agent Screen: UI failed: {error}");
         }
+        // Before the update check and the agents: neither finds it half done.
+        let kept = core::kept::take(cx).await;
+        let port = kept.as_ref().and_then(|k| k.note.preview_port);
+        cx.update(|cx| start_web_preview(port, cx));
+        if let Some(kept) = kept {
+            core::kept::restore(&core, kept, cx).await;
+        }
         cx.update(|cx| {
-            start_web_preview(cx);
             mac::update::start();
             app_menu(cx);
             start_control_socket(core, cx);
@@ -351,8 +367,8 @@ fn start_app(cx: &mut App, reopen_setup: bool) {
     .detach();
 }
 
-fn start_web_preview(cx: &mut App) {
-    match web::start() {
+fn start_web_preview(port: Option<u16>, cx: &mut App) {
+    match web::start(port) {
         Ok(mut web_events) => {
             cx.spawn(async move |cx: &mut AsyncApp| {
                 while let Some(event) = web_events.next().await {
@@ -393,6 +409,9 @@ fn start_web_preview(cx: &mut App) {
 fn start_control_socket(core: gpui::Entity<core::Core>, cx: &mut App) {
     match server::start() {
         Ok(mut events) => {
+            // Displays kept through a restart are this run's before any
+            // session asks for what the last run left.
+            server::resume_ledger(&core.read(cx).displays);
             cx.spawn(async move |cx: &mut AsyncApp| {
                 while let Some(event) = events.next().await {
                     match event {
@@ -401,22 +420,27 @@ fn start_control_socket(core: gpui::Entity<core::Core>, cx: &mut App) {
                             method,
                             params,
                             reply,
+                            input_wait,
                         } => {
                             let core = core.clone();
                             cx.spawn(async move |cx: &mut AsyncApp| {
-                                let result = control::agent::handle(
-                                    core.clone(),
-                                    connection,
-                                    &method,
-                                    params,
-                                    cx,
-                                )
-                                .await;
+                                let result = server::INPUT_WAIT
+                                    .scope(
+                                        input_wait,
+                                        control::agent::handle(
+                                            core.clone(),
+                                            connection,
+                                            &method,
+                                            params,
+                                            cx,
+                                        ),
+                                    )
+                                    .await;
                                 // Before the reply: an abort right after
                                 // it still leaves what it made or launched.
-                                core.read_with(cx, |core, _| {
-                                    server::keep_ledger(&core.displays);
-                                });
+                                core.read_with(cx, |core, _| server::keep_ledger(&core.displays))
+                                    .wait()
+                                    .await;
                                 reply.send(result).ok();
                             })
                             .detach();

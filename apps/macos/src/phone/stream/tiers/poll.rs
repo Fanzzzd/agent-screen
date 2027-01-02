@@ -57,6 +57,10 @@ pub(super) fn open(
     info: &PhoneInfo,
     ctx: StreamCtx,
 ) -> Result<Box<dyn StreamTransport>, StreamFault> {
+    let route_gen = crate::phone::hub::route_generation(&info.id);
+    if ctx.sink.is_halted() {
+        return Err(StreamFault::plain("stream invalidated"));
+    }
     if info.route != PhoneRoute::Synthetic {
         tracing::warn!(
             "phone stream {} ({}): entering screenshot polling fallback",
@@ -79,7 +83,7 @@ pub(super) fn open(
     let worker_sink = ctx.sink.clone();
     std::thread::Builder::new()
         .name(format!("phone-poll-{}", info.id))
-        .spawn(move || poll_loop(&worker_info, &worker_shared, &worker_sink))
+        .spawn(move || poll_loop(&worker_info, route_gen, &worker_shared, &worker_sink))
         .map_err(|err| {
             StreamFault::plain(format!("failed to spawn screenshot poll worker: {err}"))
         })?;
@@ -92,25 +96,26 @@ pub(super) fn open(
 
 fn capture(
     info: &PhoneInfo,
+    route_gen: u64,
     max_dim: usize,
 ) -> Result<(CFRetained<CVPixelBuffer>, u32, u32), String> {
     match info.route {
         PhoneRoute::Adb | PhoneRoute::AdbEndpoint => {
-            android::capture_pixel_buffer(&info.serial, Some(max_dim))
+            android::capture_pixel_buffer(info, route_gen, Some(max_dim))
         }
-        _ => crate::phone::capture(info)
+        _ => crate::phone::capture_at_generation(info, route_gen)
             .and_then(|shot| frame::decode_to_pixel_buffer(&shot.png, Some(max_dim))),
     }
 }
 
-fn poll_loop(info: &PhoneInfo, shared: &Shared, sink: &FrameSink) {
+fn poll_loop(info: &PhoneInfo, route_gen: u64, shared: &Shared, sink: &FrameSink) {
     let _guard = EndGuard(shared);
     loop {
         if sink.is_halted() || shared.stopped() {
             break;
         }
         let viewer = shared.is_viewer.load(Ordering::Relaxed);
-        let decoded = capture(info, if viewer { 1080 } else { 420 });
+        let decoded = capture(info, route_gen, if viewer { 1080 } else { 420 });
         if shared.stopped() {
             break;
         }

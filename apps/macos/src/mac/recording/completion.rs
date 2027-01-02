@@ -180,14 +180,15 @@ pub(super) fn writer_shutdown_deadline(reserve_mux: bool) -> Option<Instant> {
         .map(|dl| writer_deadline_from(dl, reserve_mux))
 }
 
-/// Wait on a channel `rx` for `interactive_wait`, automatically extending to
+/// Wait for a recording delegate callback (`Ok`) or delegate deallocation
+/// (`Err(Disconnected)`) for `interactive_wait`, automatically extending to
 /// `shutdown_deadline()` whenever Quit is active or starts mid-wait. Checks
 /// `try_recv()` first so an already-delivered item is never missed at deadline.
-fn wait_for_channel_with<T>(
-    rx: &mpsc::Receiver<T>,
+pub(super) fn wait_for_terminal_with(
+    rx: &mpsc::Receiver<Result<(), String>>,
     interactive_wait: Duration,
     shutdown_deadline: impl Fn() -> Option<Instant>,
-) -> Result<T, mpsc::RecvTimeoutError> {
+) -> Result<Result<(), String>, mpsc::RecvTimeoutError> {
     let mut deadline = shutdown_deadline().unwrap_or_else(|| Instant::now() + interactive_wait);
     loop {
         match rx.try_recv() {
@@ -209,17 +210,6 @@ fn wait_for_channel_with<T>(
             return received;
         }
     }
-}
-
-/// Wait for a recording delegate callback (`Ok`) or delegate deallocation
-/// (`Err(Disconnected)`). Uses `interactive_wait` normally, and automatically
-/// extends to `shutdown_deadline()` whenever Quit is active or starts mid-wait.
-pub(super) fn wait_for_terminal_with(
-    finished: &mpsc::Receiver<Result<(), String>>,
-    interactive_wait: Duration,
-    shutdown_deadline: impl Fn() -> Option<Instant>,
-) -> Result<Result<(), String>, mpsc::RecvTimeoutError> {
-    wait_for_channel_with(finished, interactive_wait, shutdown_deadline)
 }
 
 /// Wait for a deferred partial-cleanup watcher: bounded strictly by `max_wait`,

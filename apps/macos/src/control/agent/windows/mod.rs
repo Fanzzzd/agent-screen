@@ -1,7 +1,9 @@
 //! Window lists, dispositions, frames, and Placement within one Agent Session.
 
 pub(super) mod follow;
+pub(in crate::control::agent) mod hosted_panel;
 pub(super) mod opened;
+pub(super) mod own_window;
 pub(super) mod place;
 pub(super) mod place_lifecycle;
 pub(super) mod recovery;
@@ -10,10 +12,10 @@ pub(super) mod strays;
 
 use self::place_lifecycle::{ReopenCheck, guard_placed_with, place_and_hold_for_lifetime_with};
 use self::reopen::reopened_token;
-use self::strays::strays;
+use self::strays::{app_followed, strays};
 use super::Args;
 use super::access::request::same_lifetime_in;
-use super::displays::lifetime::{display, ended_during_lifetime_in};
+use super::displays::lifetime::{display, ended_during_lifetime_in, still_live_in};
 use super::screenshot::display_scale;
 use super::user_display::{DisplayBinding, display_binding, live_user_display_guard};
 use crate::control::off;
@@ -27,6 +29,10 @@ use agent_screen_model::window_turn;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Map, Value, json};
 use std::time::Duration;
+
+/// Why a window an agent placed isn't on its display. A retry meets the same
+/// window manager, so it names the setting that ends it.
+const MOVED_OFF: &str = "it didn't stay on the display: its app or a window manager moved it off or hid it. OmniWM does that until the user turns on External Claims in its Advanced settings, which 0.9.7 and later have";
 
 /// Apply only an explicit frame request. The callback is the real AX writer
 /// in `frame_window` and an offline capture in the geometry regression tests.
@@ -118,7 +124,7 @@ fn check_refused_write(
 pub(super) async fn frame_window(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     asked: FrameRequest,
     cx: &mut AsyncApp,
@@ -197,12 +203,7 @@ pub(super) async fn frame_window(
     })
     .await;
     let (frame, constrained) = frame.map_err(ControlError::failed)?;
-    core.read_with(cx, |c, _| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
-        Ok(())
-    })?;
+    core.read_with(cx, |c, _| still_live_in(c, id, initial))?;
     core.update(cx, |c, _| {
         if let Some(d) = c.displays.get_mut(id) {
             _ = d.set_pending_recovery(target.window_id, false);
@@ -256,7 +257,7 @@ pub(super) async fn move_between_own(
     core: &Entity<Core>,
     from: DisplayId,
     to: DisplayId,
-    to_initial: Option<(crate::model::DisplayKind, u64)>,
+    to_initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     asked: FrameRequest,
     cx: &mut AsyncApp,
@@ -268,10 +269,9 @@ pub(super) async fn move_between_own(
         )));
     }
     let moved = core.update(cx, |c, cx| {
-        if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)) {
-            return Err(ended_during_lifetime_in(c, to, to_initial));
-        }
+        still_live_in(c, to, to_initial)?;
         cx.notify();
+        c.window_left(from, target.window_id);
         c.displays
             .move_between(from, to, target, true)
             .map_err(ControlError::failed)
@@ -317,18 +317,16 @@ pub(super) async fn move_between_own(
         if let Some(err) = ended_err {
             return Err(err);
         }
+        // It may have landed all the same, and then kept its record there.
+        app_followed(core, to, target, physically_on_to, cx).await;
         return Err(ControlError::failed(format!(
             "could not move window {} from display {from}: {e}",
             target.window_id
         )));
     }
     core.update(cx, |c, _| c.displays.placed(&moved));
-    core.read_with(cx, |c, _| {
-        if !to_initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(to, lt)) {
-            return Err(ended_during_lifetime_in(c, to, to_initial));
-        }
-        Ok(())
-    })?;
+    app_followed(core, to, target, true, cx).await;
+    core.read_with(cx, |c, _| still_live_in(c, to, to_initial))?;
     tracing::info!(
         "window {} moved from display {from} to display {to}, both of one session",
         target.window_id

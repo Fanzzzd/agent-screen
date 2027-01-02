@@ -24,11 +24,18 @@ pub enum Front {
     No,
     /// The front app, with a window of the agent's focused, as when an app
     /// the agent started brought itself forward: the target, or another
-    /// window on the target's Agent Display, such as a Handover of the
-    /// app's (#162). Posted input reaches the agent's windows only.
+    /// window on the target's Agent Display with no user window on the user's
+    /// screens (#162). Posted input reaches the agent's windows only.
     TargetFocused,
-    /// The front app, with another window focused, the user's: posted
-    /// input would reach that window or take its focus.
+    /// The front app, with another window or sheet on the target's Agent
+    /// Display focused (such as an `NSOpenPanel` Go-to-Folder sheet) while
+    /// the app also has a window on the user's screens (#696). Discrete keys
+    /// and clicks post directly onto the Agent Display, while multi-character
+    /// `type` streams keep `#162` protection.
+    AgentDisplayFocused,
+    /// The front app, with another window off the target's Agent Display
+    /// focused, the user's: posted input would reach that window or take its
+    /// focus.
     OtherFocused,
     /// The front app, and accessibility didn't say which window has focus.
     FocusUnknown,
@@ -63,27 +70,46 @@ impl Front {
             {
                 Self::TargetFocused
             }
+            (true, Some(f)) if f.on_target_display => Self::AgentDisplayFocused,
             (true, Some(_)) => Self::OtherFocused,
             (true, None) => Self::FocusUnknown,
         }
     }
 
-    /// Whether posted events reach the target window and nothing else.
+    /// Same as [`Self::of`] for an out-of-process hosted panel (`target.pid != host.pid`,
+    /// such as `NSOpenPanel` / `NSSavePanel`, #696). Frontmost state is evaluated
+    /// against the host app; whenever the host app also has a user window off the
+    /// Agent Display (`user_window`), focus on the Agent Display (including the
+    /// panel host proxy or its Go-to-Folder sub-sheet) classifies as
+    /// `AgentDisplayFocused` so multi-character streams keep `#162` protection
+    /// while single discrete keys post cleanly.
+    pub fn of_remote(host_is_front: bool, focused: Option<Focused>) -> Self {
+        match (host_is_front, focused) {
+            (false, _) => Self::No,
+            (true, Some(f)) if f.on_target_display && !f.user_window => Self::TargetFocused,
+            (true, Some(f)) if f.on_target_display => Self::AgentDisplayFocused,
+            (true, Some(_)) => Self::OtherFocused,
+            (true, None) => Self::FocusUnknown,
+        }
+    }
+
+    /// Whether posted events (including multi-character streams) reach the
+    /// target window and nothing else.
     pub fn posts(self) -> bool {
         matches!(self, Self::No | Self::TargetFocused)
     }
 
     /// Whether the user may be working in another window of the target's
     /// app, so a posted click or press could take their focus: one of its
-    /// windows has focus, or none is known to and the app has a window on
-    /// the user's screens (`user_window`). An app whose windows are all
-    /// on Agent Displays, as one that never answers which window has
-    /// focus, such as a Java app or a game, has no window of the user's.
+    /// windows off the target display has focus, or none is known to and the
+    /// app has a window on the user's screens (`user_window`). An app whose
+    /// focused window sits on the target Agent Display (`AgentDisplayFocused`)
+    /// is not focused on the user's window.
     pub fn shared(self, user_window: bool) -> bool {
         match self {
             Self::OtherFocused => true,
             Self::FocusUnknown => user_window,
-            Self::No | Self::TargetFocused => false,
+            Self::No | Self::TargetFocused | Self::AgentDisplayFocused => false,
         }
     }
 }
@@ -102,8 +128,10 @@ pub enum TextRoute {
 pub fn text_route(front: Front, text: &str) -> TextRoute {
     match front {
         Front::No | Front::TargetFocused => TextRoute::Post,
-        Front::OtherFocused if text.contains(['\n', '\r', '\t']) => TextRoute::RefuseKeysInText,
-        Front::OtherFocused => TextRoute::Insert,
+        Front::AgentDisplayFocused | Front::OtherFocused if text.contains(['\n', '\r', '\t']) => {
+            TextRoute::RefuseKeysInText
+        }
+        Front::AgentDisplayFocused | Front::OtherFocused => TextRoute::Insert,
         Front::FocusUnknown => TextRoute::Refuse,
     }
 }
@@ -136,7 +164,7 @@ const A: u16 = 0;
 
 pub fn key_route(front: Front, chord: KeyChord) -> KeyRoute {
     match front {
-        Front::No | Front::TargetFocused => return KeyRoute::Post,
+        Front::No | Front::TargetFocused | Front::AgentDisplayFocused => return KeyRoute::Post,
         Front::FocusUnknown => return KeyRoute::Refuse,
         Front::OtherFocused => {}
     }
@@ -306,18 +334,6 @@ pub fn effect(before: Watch, after: Watch) -> Effect {
     }
 }
 
-/// Whether a click beside the user's window goes in as a press on the
-/// element under it: only when the element lists `AXPress`. An element
-/// found only by its role (`press_anyway`) may ignore the press: Dia lists
-/// no `AXPress` on a page's elements and ignored every press, 0 of 14
-/// (#219). Pressing it anyway left the agent unable to tell whether it
-/// acted, and a retry could submit twice. Such a click waits in the
-/// Input Queue for the app to leave the front instead, and then goes in
-/// as a posted click.
-pub fn press_goes_in(listed: bool) -> bool {
-    listed
-}
-
 /// How `act_on_element`'s press reaches an element.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ElementPress {
@@ -384,8 +400,8 @@ pub fn press_still_bound(aimed: (u32, u32), now: Option<(u32, u32)>, own: &[u32]
 /// How a click checked as it goes out ended, from whether any press of it
 /// went out (`delivered`), whether one was held back because the user's
 /// window of the app took focus (`front_took`), and whether one was held
-/// back because the element's window was no longer at the point
-/// (`moved`).
+/// back because the element's window was no longer at the point or the
+/// pop-up there moved (`moved`).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum ClickEnd {
     /// Every press went out.
@@ -516,34 +532,14 @@ pub fn user_window_to_remember(focused: Option<u32>, on_agent_display: bool) -> 
     focused.filter(|_| !on_agent_display)
 }
 
-/// Whether a focus record may go to a window of an app in the background
-/// whose key window, as Accessibility names it, is `key`.
-///
-/// The record is `AppKit`'s "application activated" event. `AppKit` in the
-/// app takes it for its app becoming active, posts that to the app, and
-/// Electron apps report it as `did-become-active`, though `WindowServer`
-/// keeps the user's app in front (#273). When another window of the app
-/// is key, it moves nothing: a click or accessibility moves key status.
-/// When the target is key already, keys reach it without the record, and
-/// after the front app changed the wake click makes its page take clicks
-/// again (electronfront and nativeclick, measured with and without it).
-/// So it goes out only where the app `answered` and named no key window,
-/// as for a new window. Never where the read failed, as when a busy app
-/// let it time out: the app may have a key window of its own, and a
-/// record on each of an agent's actions made it the active app over the
-/// user's front window again and again (the 10-agent benchmark, Finder
-/// under load). The worker reads again before the next input.
-pub fn focus_record_needed(key: Option<u32>, answered: bool) -> bool {
-    answered && key.is_none()
-}
-
 /// What to do with a remembered user window once the agent's input is
 /// done, by the app's focused window now.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum HandBack {
     /// The user's window still has focus: keep it for a later hand-back.
     Keep,
-    /// The app didn't say: try again on the next hand-back.
+    /// The app named neither a focused window nor the agent's as main: try
+    /// again on the next hand-back.
     Retry,
     /// Another window of the user's has focus, as one they picked since.
     Leave,
@@ -553,8 +549,9 @@ pub enum HandBack {
 
 /// `agent_main`: the agent's window, on its Agent Display, says it is the
 /// app's main window. Chromium apps such as Dia keep naming the user's
-/// window as focused after a click made the agent's window key, so that
-/// counts as the agent's window having focus.
+/// window as focused after a click made the agent's window key, and an
+/// Electron app can name none for a moment, so either counts as the agent's
+/// window having focus.
 pub fn hand_back(
     user: u32,
     focused: Option<u32>,
@@ -564,6 +561,7 @@ pub fn hand_back(
     match focused {
         Some(id) if id == user && agent_main => HandBack::Restore,
         Some(id) if id == user => HandBack::Keep,
+        None if agent_main => HandBack::Restore,
         None => HandBack::Retry,
         Some(_) if focused_on_agent_display => HandBack::Restore,
         Some(_) => HandBack::Leave,

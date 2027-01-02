@@ -440,12 +440,10 @@ impl<H> Displays<H> {
         // The asker's session has the window now: none of its displays
         // counts it as given away any more, so they hold it again.
         self.retake_given(to, asker.as_ref(), window, &mut given_before);
-        let from_returned_removed = if stranded_review {
-            self.get_mut(from)
-                .is_some_and(|d| d.returned.remove(&window))
-        } else {
-            false
-        };
+        let from_returned_removed = stranded_review
+            && self
+                .get_mut(from)
+                .is_some_and(|d| d.returned.remove(&window));
         let from_lifetime = self.get(from).map_or(0, |d| d.lifetime);
         let d = self.get_mut(to).expect("checked live");
         let to_lifetime = d.lifetime;
@@ -620,8 +618,13 @@ pub fn timed_out_message(app: &str, seconds: f64, held: Option<&Held>) -> String
         Some(h) => format!(", a protected app, held by {}", h.label),
         None => String::new(),
     };
+    let words = if held.is_none() {
+        ". If they told you in this chat to take that window, call again with their words as user_instruction. Otherwise ask"
+    } else {
+        ". Ask"
+    };
     format!(
-        "the user didn't answer your request for the {app} window{whose} within {seconds:.0} s, so it's withdrawn. Ask again when they're around, or work without it"
+        "the user didn't answer your request for the {app} window{whose} within {seconds:.0} s, so it's withdrawn{words} again when they're around, or work without it"
     )
 }
 

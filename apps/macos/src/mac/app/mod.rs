@@ -1,6 +1,6 @@
 //! Running apps and screens, through AppKit.
 
-use objc2_app_kit::{NSRunningApplication, NSWorkspace};
+use objc2_app_kit::{NSApplicationActivationPolicy, NSRunningApplication, NSWorkspace};
 use objc2_foundation::NSString;
 use std::path::{Path, PathBuf};
 
@@ -12,17 +12,18 @@ mod wallpaper;
 
 pub(crate) use launch::{open_new_instance, send_reopen_event};
 pub(crate) use process::{
-    ProcessWatch, arguments, is_bundle_pid_running, launched_within, parent_pid, peer_pid_version,
-    pid_version, process_identity, process_path, processes_of, running_pid, running_pids,
+    ProcessWatch, all_process_ids, arguments, executable, is_bundle_pid_running, is_pid_running,
+    launched_within, parent_pid, peer_pid_version, pid_version, process_identity, process_path,
+    process_start, processes_of, running_pid, running_pids, short_name,
 };
 use wallpaper::support_folder;
 pub(crate) use wallpaper::{
     BUILT_IN_PICTURES, choose_wallpaper, custom_wallpaper, forget_screen_names, label_display,
-    screen_name, set_custom_wallpaper, wallpaper_choice,
+    made_name, screen_name, set_custom_wallpaper, wallpaper_choice,
 };
 pub(crate) use wallpaper::{
-    Step, finish_label, forget_labels, forget_screen_name, relabel_display, remember_screen_name,
-    set_new_display, start_label,
+    Screens, Step, finish_label, forget_labels, forget_screen_name, relabel_display,
+    remember_screen_name, set_new_display, start_label, unused_pictures,
 };
 
 pub(crate) fn is_running(bundle_id: &str) -> bool {
@@ -212,6 +213,23 @@ pub(crate) fn activate_if(pid: i32, allowed: impl FnOnce() -> bool) -> bool {
     app.activateWithOptions(objc2_app_kit::NSApplicationActivationOptions::empty())
 }
 
+/// Ask app `pid` to come to the front, through Accessibility, so that it
+/// activates itself. Some apps, Electron ones and Dia, may take the write
+/// and stay behind. Setting WindowServer's front process instead
+/// (`input::give_front`) can leave the windows of the app that had the
+/// front above every other app's on their display, whatever is raised
+/// there. `None` when nothing was sent. Blocking: the app's turn, then up
+/// to the AX timeout.
+pub(crate) fn ask_front_if(pid: i32, allowed: impl FnOnce() -> bool) -> Option<bool> {
+    super::catch::note_ours(pid);
+    super::ax::set_attribute_if(
+        &super::ax::application(pid),
+        "AXFrontmost",
+        objc2_core_foundation::CFBoolean::new(true),
+        allowed,
+    )
+}
+
 /// The frontmost app's pid.
 pub(crate) fn frontmost_pid() -> Option<i32> {
     NSWorkspace::sharedWorkspace()
@@ -309,7 +327,7 @@ pub(crate) fn names(pid: i32) -> Vec<String> {
     names
 }
 
-/// Show a hidden app's windows, where they are now.
+/// Whether an app is hidden.
 pub(crate) fn is_hidden(pid: i32) -> bool {
     NSRunningApplication::runningApplicationWithProcessIdentifier(pid)
         .is_some_and(|app| app.isHidden())
@@ -507,6 +525,20 @@ pub(crate) fn dock_pid() -> Option<i32> {
     ))
     .firstObject()
     .map(|app| app.processIdentifier())
+}
+
+/// The apps in the Dock that run now, by name, for an agent that asked for
+/// one this Mac doesn't have.
+pub(crate) fn names_running() -> Vec<String> {
+    let mut names: Vec<String> = NSWorkspace::sharedWorkspace()
+        .runningApplications()
+        .iter()
+        .filter(|app| app.activationPolicy() == NSApplicationActivationPolicy::Regular)
+        .filter_map(|app| app.localizedName().map(|name| name.to_string()))
+        .collect();
+    names.sort();
+    names.dedup();
+    names
 }
 
 /// The running apps named `name`, as the Dock and the app switcher name

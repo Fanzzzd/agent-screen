@@ -120,3 +120,37 @@ fn cancel_guard_marks_flag_unless_disarmed() {
     }
     assert!(!flag2.load(Ordering::Acquire));
 }
+
+#[test]
+fn only_a_commands_own_presses_are_rolled_back() {
+    let mut held = Held::default();
+    let left = MouseButton::Left;
+    held.button(left, true);
+    held.mods = 1;
+    assert_eq!(held.own(), [left]);
+    assert_eq!(held.mods_to_restore(), Some(0));
+
+    // A click with other modifiers during that hold.
+    held.begin();
+    assert!(held.own().is_empty());
+    held.mods = 4;
+    held.button(left, true);
+    held.button(MouseButton::Right, true);
+    assert_eq!(held.own(), [left, MouseButton::Right]);
+    assert_eq!(held.mods_to_restore(), Some(1));
+    for button in held.own() {
+        held.button(button, false);
+    }
+    assert!(held.is_down(left));
+    assert!(!held.is_down(MouseButton::Right));
+
+    // The button may come up, and then it is nobody's.
+    held.begin();
+    held.button(left, false);
+    assert!(held.own().is_empty() && !held.is_down(left));
+
+    held.button(left, true);
+    held.begin();
+    held.keep_nothing();
+    assert_eq!(held.own(), [left]);
+}

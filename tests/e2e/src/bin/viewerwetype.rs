@@ -6,8 +6,8 @@ use std::process::{ExitCode, Stdio};
 
 use agent_screen_tests::{
     Control, check, command, e2e_main, e2e_println, field_app, hid, json, kill_ours, locked,
-    now_ms, our_binary, out, own_input_now, probe, run, sign_step, skip, sleep_ms, start_test_app,
-    stop_test_app, tool, wait_for_idle,
+    now_ms, our_binary, out, probe, rect, run, sign_step, skip, sleep_ms, start_test_app,
+    stop_test_app, tool, wait_for_unlocked,
 };
 use anyhow::{Context, Result, bail};
 use serde_json::Value;
@@ -69,17 +69,6 @@ fn main() -> ExitCode {
             result
         })
     })
-}
-
-/// `[x, y, width, height]` from a JSON array.
-fn rect(v: &Value) -> Option<[f64; 4]> {
-    let a = v.as_array()?;
-    Some([
-        a.first()?.as_f64()?,
-        a.get(1)?.as_f64()?,
-        a.get(2)?.as_f64()?,
-        a.get(3)?.as_f64()?,
-    ])
 }
 
 fn intersects(a: [f64; 4], b: [f64; 4]) -> bool {
@@ -294,7 +283,6 @@ fn type_case(
     let mut held: Vec<(u128, String, String)> = Vec::new();
 
     let status = loop {
-        own_input_now();
         let now = b.read();
         if held
             .last()
@@ -307,7 +295,6 @@ fn type_case(
         }
         sleep_ms(40);
     };
-    own_input_now();
     sleep_ms(400);
     let (text, marked) = b.read();
     let after = b.viewer();
@@ -507,7 +494,7 @@ fn test(control: &Control, field: &Path, source: &str, any_typed: &mut bool) -> 
         source,
     };
     sign_step("typing with your keyboard", "正在使用你的键盘，请勿操作");
-    if !wait_for_idle() {
+    if !wait_for_unlocked() {
         bail!("the screen is locked");
     }
     for (index, case) in cases().iter().enumerate() {

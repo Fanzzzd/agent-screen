@@ -10,9 +10,8 @@
 //!
 //! Before keys go out, the app's focused window must be the agent's, or
 //! at least on an Agent Display. The focus record alone doesn't take key
-//! focus from the user's window; a click on the agent's title bar or
-//! `AXMain` does, with `TextEdit` still in the background. When neither can,
-//! the call fails and sends nothing, which this script counts as a
+//! focus from the user's window; `AXMain` does, with `TextEdit` still in
+//! the background. When it can't, the call fails and sends nothing, which this script counts as a
 //! failure too: on this Mac delivery can be made safe.
 //!
 //! Not covered: a window a shortcut opens. `TextEdit` in the background
@@ -30,7 +29,7 @@ use std::process::{Command, ExitCode};
 
 use agent_screen_tests::{
     Control, McpClient, allow_on_your_screen, check, cut, in_test_app, instance, json, now_ms,
-    pid_of, quit_discarding, quoted, run, running, skip, sleep_ms, try_osa, wait_for_idle,
+    pid_of, quit_discarding, quoted, run, running, skip, sleep_ms, try_osa, wait_for_unlocked,
 };
 use anyhow::{Context, Result};
 
@@ -44,7 +43,7 @@ fn main() -> ExitCode {
     if running("TextEdit") {
         skip("TextEdit is the user's");
     }
-    if instance().is_some() && !wait_for_idle() {
+    if instance().is_some() && !wait_for_unlocked() {
         return ExitCode::FAILURE;
     }
     run(|| in_test_app(test))

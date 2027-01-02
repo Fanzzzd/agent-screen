@@ -1,11 +1,13 @@
+use super::drag_session::Carried;
 use super::forwarder::Forwarder;
 use super::mouse::PointerSource;
 use super::stamping::WHEEL_GAP;
 use super::worker::{Press, Worker};
-use super::{Button, Clicked, PRESS_DELAY_MS, PopupClosed, Sent, flags};
+use super::{Admit, Button, Clicked, Dragged, PRESS_DELAY_MS, PopupClosed, flags};
 use crate::keychord::Modifiers;
 use crate::mac::app_turn::Busy;
 use crate::model::WindowTarget;
+use agent_screen_model::open_menu::Framed;
 use agent_screen_model::scroll::wheel_chunks;
 use objc2_core_graphics::CGEventFlags;
 use std::thread;
@@ -17,7 +19,16 @@ pub(crate) struct Interrupted {
     pub(crate) sent: bool,
 }
 
-const DRAG_STEPS: i32 = 20;
+/// What an agent's pointer move did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum Moved {
+    /// No window is at the point.
+    Nowhere,
+    Sent,
+    /// The app also heard that the pointer entered its window, so its
+    /// tracking areas follow the move.
+    Hovering,
+}
 
 /// The background route can finish with a shared app's accessibility press.
 #[derive(Debug, PartialEq, Eq)]
@@ -46,9 +57,10 @@ impl Forwarder {
     /// of the user's then (`posts_to`), checked after the wait for another
     /// display's input, just before it goes out. Else nothing is sent and
     /// the hit is None. When `aim` names the pop-up the agent's screenshot
-    /// showed at `at`, each press goes out only if it hits that window
-    /// (`open_menu::press_reaches`): one that closed since gets nothing,
-    /// and neither does the window under it (#348).
+    /// showed at `at`, each press goes out only if it hits that window where
+    /// it was (`open_menu::press_reaches`): one that closed or moved since
+    /// gets nothing, and neither does the window under it (#348). `admit` has the last
+    /// word on the first press.
     #[expect(
         clippy::too_many_arguments,
         reason = "click_in forwards target, coordinates, button, click count, and modifier flags"
@@ -61,13 +73,15 @@ impl Forwarder {
         m: Modifiers,
         own: Option<Vec<u32>>,
         check_front: bool,
-        aim: Option<u32>,
+        aim: Option<Framed>,
+        admit: Option<Admit>,
     ) -> Clicked {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             w.expect = own;
             w.check_front = check_front;
             w.aim = aim;
+            w.admit = admit;
             w.front_took = None;
             w.moved = false;
             w.closed = false;
@@ -81,7 +95,7 @@ impl Forwarder {
             for index in 1..=count {
                 // A takeover since the agent asked: no press of its lands on
                 // the display the user now operates (#287).
-                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                if stopped.is_set() {
                     stopped_now = true;
                     break;
                 }
@@ -89,10 +103,12 @@ impl Forwarder {
                 // first click; the first hit is the answer.
                 let Some(down) = w.mouse_down(at, button, index, flags(m), PointerSource(&stopped))
                 else {
-                    stopped_now = stopped.load(std::sync::atomic::Ordering::Relaxed);
+                    stopped_now = stopped.is_set();
                     break;
                 };
                 hit.get_or_insert(down);
+                // The first press may change the view itself.
+                w.admit = None;
                 thread::sleep(Duration::from_millis(30));
                 w.mouse_up(at, button, index, flags(m));
                 if index < count {
@@ -102,6 +118,7 @@ impl Forwarder {
             w.expect = None;
             w.check_front = false;
             w.aim = None;
+            w.admit = None;
             Clicked {
                 hit,
                 stopped: stopped_now,
@@ -126,14 +143,14 @@ impl Forwarder {
         from: (f64, f64),
         to: (f64, f64),
         m: Modifiers,
-        aim: Option<u32>,
-    ) -> Result<Sent, PopupClosed> {
+        aim: Option<Framed>,
+    ) -> Result<Dragged, PopupClosed> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             // A takeover since the agent asked: nothing is pressed. The
             // caller reads `agent_stopped`.
-            if stopped.load(std::sync::atomic::Ordering::Relaxed) {
-                return Ok(Sent::Nowhere);
+            if stopped.is_set() {
+                return Ok(Dragged::Nowhere);
             }
             w.aim = aim;
             w.closed = false;
@@ -143,29 +160,37 @@ impl Forwarder {
                 return Err(PopupClosed);
             }
             if pressed.is_none() {
-                return Ok(Sent::Nowhere);
+                return Ok(Dragged::Nowhere);
+            }
+            if let Some(g) = &mut w.posted {
+                g.drop = Some(to);
             }
             thread::sleep(Duration::from_millis(100));
-            for step in 1..=DRAG_STEPS {
-                let t = f64::from(step) / f64::from(DRAG_STEPS);
-                let at = (from.0 + (to.0 - from.0) * t, from.1 + (to.1 - from.1) * t);
-                w.mouse_dragged(at, Button::Left, flags(m));
-                // The user took over: let go where the pointer is, short of
-                // the drop the agent was heading for. Checked after a move,
-                // so the release is at least a step away from the source,
-                // though still inside a large one.
-                if stopped.load(std::sync::atomic::Ordering::Relaxed) {
-                    w.mouse_up(at, Button::Left, 1, flags(m));
-                    return Ok(Sent::Stopped(at));
+            let allowed = || !stopped.is_set();
+            if let Some(at) = w.drag_along(from, to, flags(m), &allowed) {
+                w.mouse_up(at, Button::Left, 1, flags(m));
+                return Ok(Dragged::Stopped(at));
+            }
+            let carried = w.posted.as_ref().and_then(|g| g.carried);
+            match carried {
+                // A drag that never moved lets go where it pressed.
+                Some(Carried::Unkept) => {
+                    w.mouse_up(from, Button::Left, 1, flags(m));
                 }
-                thread::sleep(Duration::from_millis(16));
+                // The drop is over: this release drops nothing.
+                Some(Carried::Taken) => {
+                    w.mouse_up(to, Button::Left, 1, flags(m));
+                }
+                _ => {
+                    if let Some(at) = w.drop_at(from, to, flags(m), &allowed) {
+                        return Ok(Dragged::Stopped(at));
+                    }
+                }
             }
-            thread::sleep(Duration::from_millis(100));
-            w.mouse_up(to, Button::Left, 1, flags(m));
-            Ok(Sent::All)
+            Ok(carried.map_or(Dragged::All, Dragged::Carried))
         })
         .await
-        .unwrap_or(Ok(Sent::Nowhere))
+        .unwrap_or(Ok(Dragged::Nowhere))
     }
 
     /// A queued click and an accessibility press both bypass `mouse_down`.
@@ -237,14 +262,14 @@ impl Forwarder {
         at: (f64, f64),
         down: bool,
         m: Modifiers,
-        aim: Option<u32>,
+        aim: Option<Framed>,
     ) -> Result<(Option<WindowTarget>, Option<Busy>), PopupClosed> {
         let stopped = self.stopped.clone();
         let (hit, busy) = self
             .run_with_busy(move |w| {
                 // A takeover since the agent asked: its press must not land
                 // after the release the takeover sent.
-                if down && stopped.load(std::sync::atomic::Ordering::Relaxed) {
+                if down && stopped.is_set() {
                     return Ok(None);
                 }
                 if down {
@@ -292,13 +317,14 @@ impl Forwarder {
     }
 
     /// The agent moves the pointer: a drag while it holds the button down.
-    pub(crate) async fn move_to(&self, to: (f64, f64), m: Modifiers) -> Result<bool, Interrupted> {
+    pub(crate) async fn move_to(&self, to: (f64, f64), m: Modifiers) -> Result<Moved, Interrupted> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             let source = PointerSource(&stopped);
             if !source.allowed() {
                 return Err(Interrupted { sent: false });
             }
+            let mut hovered = None;
             let sent = if w
                 .posted
                 .as_ref()
@@ -306,26 +332,58 @@ impl Forwarder {
             {
                 w.mouse_dragged_while(to, Button::Left, CGEventFlags::empty(), || source.allowed())
             } else {
-                w.mouse_moved(to, flags(m), source)
+                let hit = w.hit(to, false);
+                w.leave_for(hit.map(|h| h.target));
+                let entered = hit.filter(|h| w.enter_window(*h, source));
+                let moved = w.mouse_moved(to, flags(m), source);
+                // Another window can have come under the pointer meanwhile.
+                w.leave_for(moved);
+                hovered = entered.map(|h| h.target).filter(|w| moved == Some(*w));
+                moved.is_some()
             };
             if !source.allowed() {
                 return Err(Interrupted { sent });
             }
-            Ok(sent)
+            Ok(match (sent, hovered) {
+                (false, _) => Moved::Nowhere,
+                (true, None) => Moved::Sent,
+                (true, Some(window)) => {
+                    w.no_tooltip(window, || source.allowed());
+                    w.rest_at(window, to, flags(m), source);
+                    Moved::Hovering
+                }
+            })
         })
         .await
-        .unwrap_or(Ok(false))
+        .unwrap_or(Ok(Moved::Nowhere))
+    }
+
+    /// The agent acted on the element at `to` in `window` through
+    /// accessibility. `allowed` is asked as the pointer's move goes out.
+    pub(crate) async fn take_hover_to(
+        &self,
+        to: (f64, f64),
+        window: WindowTarget,
+        allowed: impl Fn() -> bool + Send + 'static,
+    ) {
+        self.run(move |w| w.take_rest_to(to, window, allowed)).await;
+    }
+
+    /// The agent's pointer went to a page that takes it another way.
+    pub(crate) async fn end_hover(&self) {
+        self.run(|w| w.leave_for(None)).await;
     }
 
     /// Wheel clicks as a wheel sends them: a few lines per event, a frame
     /// apart. Chrome scrolls at most a page for one event, so 800 clicks in
-    /// one event moved a long list no further than 3 (#104).
+    /// one event moved a long list no further than 3 (#104). Whether any
+    /// went out: none does where no window is.
     pub(crate) async fn wheel(
         &self,
         at: (f64, f64),
         delta: (f64, f64),
         m: Modifiers,
-    ) -> Result<(), Interrupted> {
+    ) -> Result<bool, Interrupted> {
         let stopped = self.stopped.clone();
         self.run(move |w| {
             let source = PointerSource(&stopped);
@@ -343,9 +401,19 @@ impl Forwarder {
                 }
                 sent |= posted;
             }
-            Ok(())
+            Ok(sent)
         })
         .await
-        .unwrap_or(Ok(()))
+        .unwrap_or(Ok(false))
     }
+}
+
+#[test]
+fn a_scroll_where_no_window_is_sends_nothing() {
+    futures::executor::block_on(async {
+        let nowhere = (-1.0e6, -1.0e6);
+        let forwarder = Forwarder::for_display(88);
+        let scrolled = forwarder.wheel(nowhere, (0.0, 3.0), Modifiers::default());
+        assert_eq!(scrolled.await.ok(), Some(false));
+    });
 }

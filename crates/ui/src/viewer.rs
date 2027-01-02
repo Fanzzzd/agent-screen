@@ -78,7 +78,8 @@ pub fn draggable(area: Div) -> Div {
         })
 }
 
-/// Native controls (e.g. window handover) occupy the slot between the primary action and Close.
+/// Native controls (e.g. window handover) occupy the slot after the primary action. A `Floating`
+/// header has no Close of its own: its host puts one there while no tile offers it.
 pub fn header(
     parts: Header<'_>,
     theme: &Theme,
@@ -164,16 +165,18 @@ pub fn header(
     let close = dispatch.clone();
     header
         .children(extra)
-        .child(
-            circle(
-                "close-display",
-                "icons/close.svg",
-                t("Close Display…", "关闭显示器…"),
-                theme,
+        .when(frame == Frame::Window, |header| {
+            header.child(
+                circle(
+                    "close-display",
+                    "icons/close.svg",
+                    t("Close Display…", "关闭显示器…"),
+                    theme,
+                )
+                .focusable_button(theme)
+                .on_click(move |_, window, cx| close(Action::Close, window, cx)),
             )
-            .when(frame == Frame::Window, |b| b.focusable_button(theme))
-            .on_click(move |_, window, cx| close(Action::Close, window, cx)),
-        )
+        })
         .child(
             circle(
                 "collapse",

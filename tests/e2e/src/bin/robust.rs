@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 use agent_screen_tests::{
     Control, McpClient, ToolResult, Value, Window, allow_on_your_screen, check, check_within, cut,
     e2e_println, in_test_app, instance, json, load_average, now_ms, quit_app, quit_discarding,
-    quoted, run, running, sh, sh_lenient, skip, sleep_ms, tool, try_osa, wait_for_idle,
+    quoted, run, running, sh, sh_lenient, skip, sleep_ms, tool, try_osa, wait_for_unlocked,
     watch_flash,
 };
 use anyhow::{Context, Result};
@@ -90,13 +90,15 @@ impl Robust {
         self.client.tool("list_windows", args)
     }
 
+    /// The app's windows without its panels: with Caps Lock on, macOS shows
+    /// an indicator panel beside the text the app is editing.
     fn windows_of(&self, app: &str) -> Result<Vec<Window>> {
         Ok(self
             .list(false)?
             .windows()
             .context("list_windows gave no windows")?
             .into_iter()
-            .filter(|w| w.app == app)
+            .filter(|w| w.app == app && w.kind != "panel")
             .collect())
     }
 
@@ -566,6 +568,37 @@ impl Robust {
                 cut(key.text(), 80)
             ),
         );
+        // In one call, each window may show as the next key press starts. Only
+        // new ones count: a window of the second session's ended display can
+        // go back to the user's screen meanwhile.
+        let held: Vec<u64> = self
+            .windows_of("TextEdit")?
+            .iter()
+            .map(|w| w.window_id)
+            .collect();
+        self.computer(json!({
+            "action": "key",
+            "text": "cmd+n",
+            "then": [
+                { "action": "key", "text": "cmd+n" },
+                { "action": "key", "text": "cmd+n" },
+            ],
+        }))?;
+        let pressed = Instant::now();
+        let mut opened = 0;
+        while opened < 3 && pressed.elapsed() < Duration::from_secs(5) {
+            sleep_ms(100);
+            opened = self
+                .windows_of("TextEdit")?
+                .iter()
+                .filter(|w| !held.contains(&w.window_id))
+                .count();
+        }
+        check(
+            "windows a batch of key presses opens all land on the display",
+            opened == 3,
+            format!("{opened} of 3 after {} ms", pressed.elapsed().as_millis()),
+        );
         sleep_ms(3500);
         // Past the cold start too, or the late window is the agent's.
         let past_cold_start = agent_screen_model::new_window::COLD_START + Duration::from_secs(1);
@@ -695,7 +728,7 @@ fn main() -> ExitCode {
         skip("TextEdit or Calculator is the user's");
     }
     // Launching windows can show them on the user's screen for a moment.
-    if instance().is_some() && !wait_for_idle() {
+    if instance().is_some() && !wait_for_unlocked() {
         return ExitCode::FAILURE;
     }
     run(|| in_test_app(test))

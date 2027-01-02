@@ -14,8 +14,8 @@ pub(crate) use agent_screen_ui::{
     key_button, key_button_if, paint_corner_mask, tabular,
 };
 pub(crate) use card::{
-    button_row, card_button, dialog, display_thumb, forget_painted, label_row, painted,
-    painted_button, painted_buttons, reason_text, title_row,
+    button_row, card_button, corner_close, dialog, display_thumb, forget_painted, label_row,
+    painted, painted_button, painted_buttons, progress_bar, reason_text, title_row,
 };
 
 /// What a waiting card's badge says: a request for the user's approval

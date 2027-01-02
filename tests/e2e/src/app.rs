@@ -51,6 +51,12 @@ pub fn debug_pid() -> Option<u32> {
         .and_then(|p| p.parse().ok())
 }
 
+pub fn claim_path(pid: u32) -> PathBuf {
+    PathBuf::from(std::env::var("HOME").unwrap_or_default())
+        .join("Library/Application Support/AeroSpace/claims")
+        .join(format!("{pid}.json"))
+}
+
 pub fn binary_of(app: &Path) -> String {
     format!("{}/Contents/MacOS/AgentScreen", app.display())
 }

@@ -5,6 +5,14 @@ fn no_window(id: i64, sighting: &WindowSighting) -> String {
 }
 
 #[test]
+fn the_users_window_goes_above_one_sent_home_over_it() {
+    assert!(user_window_below(&[2, 1], 2, 1));
+    assert!(!user_window_below(&[1, 2], 2, 1));
+    assert!(!user_window_below(&[2], 2, 1));
+    assert!(!user_window_below(&[1], 2, 1));
+}
+
+#[test]
 fn the_system_window_note_names_the_window_and_request_help() {
     let note = system_window_note(5, "Problem Reporter");
     assert!(note.contains("request_help") && note.contains("Window 5"));
@@ -329,4 +337,211 @@ fn no_off_screen_answer_asks_the_user_to_bring_a_window_up() {
             assert!(!text.contains(banned), "{text:?} contains {banned:?}");
         }
     }
+}
+
+#[test]
+fn reports_stranded_hosted_panel_when_no_document_window_exists() {
+    let candidates = [CandidateWindow {
+        window_id: 47463,
+        kind: WindowKind::HostedPanel,
+    }];
+    assert_eq!(
+        select_candidates(None, &candidates),
+        CandidatePlan::OnlyHostedPanels {
+            panel_ids: vec![47463],
+        }
+    );
+    let msg = no_app_window_named(
+        "WeChat",
+        &AppSighting::OnlyHostedPanels {
+            name: "WeChat".into(),
+            holder: Some(Holder::Review),
+        },
+        Some(("Agent Screen 1", 1)),
+    );
+    assert!(msg.contains("open or save panel"), "{msg}");
+    assert!(msg.contains("Agent Screen 1"), "{msg}");
+    assert!(msg.contains("dismiss"), "{msg}");
+    assert!(!msg.contains("Call place_window again"), "{msg}");
+}
+
+#[test]
+fn explicit_window_id_for_hosted_panel_returns_unmovable_panel_reason() {
+    let candidates = [
+        CandidateWindow {
+            window_id: 47463,
+            kind: WindowKind::HostedPanel,
+        },
+        CandidateWindow {
+            window_id: 34803,
+            kind: WindowKind::Document,
+        },
+    ];
+    assert_eq!(
+        select_candidates(Some(47463), &candidates),
+        CandidatePlan::ExplicitHostedPanel { window_id: 47463 }
+    );
+    let msg = no_window_named(
+        47463,
+        &WindowSighting::HostedPanel {
+            app: Some("WeChat".into()),
+            holder: Some(Holder::Review),
+        },
+        Some("Agent Screen 1"),
+    );
+    assert!(msg.contains("47463"), "{msg}");
+    assert!(msg.contains("open or save panel"), "{msg}");
+    assert!(msg.contains("cannot move"), "{msg}");
+    assert!(msg.contains("dismiss"), "{msg}");
+    assert!(!msg.contains("Call place_window again"), "{msg}");
+}
+
+#[test]
+fn held_window_filtering_skips_orphan_hosted_panel_on_review_display() {
+    use Holder::*;
+
+    // When a Review Display holds only an orphan NSOpenPanel (no movable
+    // document window), held-window filtering yields OnlyHostedPanels so
+    // `place_window` does not route into `take_held` and instead falls
+    // through to `put_away()` / `reopen_for_place`.
+    let orphan_only = [CandidateWindow {
+        window_id: 47463,
+        kind: WindowKind::HostedPanel,
+    }];
+    assert_eq!(
+        select_candidates(None, &orphan_only),
+        CandidatePlan::OnlyHostedPanels {
+            panel_ids: vec![47463],
+        }
+    );
+
+    // If a movable document window also sits on a held display alongside an
+    // orphan hosted panel, only the movable window is selected for `take_held`.
+    let panel_and_doc = [
+        CandidateWindow {
+            window_id: 47463,
+            kind: WindowKind::HostedPanel,
+        },
+        CandidateWindow {
+            window_id: 34803,
+            kind: WindowKind::Document,
+        },
+    ];
+    assert_eq!(
+        select_candidates(None, &panel_and_doc),
+        CandidatePlan::Movable {
+            indices: vec![1],
+            skipped_panels: vec![47463],
+        }
+    );
+
+    // Every holder variant produces a truthful non-looping message for
+    // `OnlyHostedPanels` and `HostedPanel`.
+    for holder in [
+        None,
+        Some(Mine),
+        Some(Review),
+        Some(Unheld),
+        Some(OtherSession),
+        Some(Other),
+    ] {
+        let app_msg = no_app_window_named(
+            "WeChat",
+            &AppSighting::OnlyHostedPanels {
+                name: "WeChat".into(),
+                holder,
+            },
+            Some(("Agent Screen 1", 1)),
+        );
+        let win_msg = no_window_named(
+            47463,
+            &WindowSighting::HostedPanel {
+                app: if matches!(holder, Some(OtherSession | Other)) {
+                    None
+                } else {
+                    Some("WeChat".into())
+                },
+                holder,
+            },
+            Some("Agent Screen 1"),
+        );
+        for text in [&app_msg, &win_msg] {
+            assert!(text.contains("open or save panel"), "{text}");
+            assert!(!text.contains("Call place_window again"), "{text}");
+        }
+        if matches!(holder, Some(OtherSession | Other)) {
+            assert!(!win_msg.contains("WeChat"), "{win_msg}");
+        }
+    }
+}
+
+#[test]
+fn a_placement_waits_long_only_when_something_may_move_the_window_again() {
+    let total = |manager, changed, left| {
+        let watch = watch_placed(manager, changed, left);
+        assert!(watch.looks >= STAYED);
+        watch.every * watch.looks
+    };
+    assert_eq!(total(true, true, false).as_millis(), 1500);
+    assert_eq!(total(true, false, false).as_millis(), 500);
+    assert_eq!(total(false, true, false).as_millis(), 100);
+    assert_eq!(total(false, false, false).as_millis(), 100);
+    assert_eq!(total(false, false, true).as_millis(), 1500);
+}
+
+#[test]
+fn a_covered_window_comes_in_front_of_other_apps_windows() {
+    const USER: Option<i32> = Some(9);
+    let at = |window, pid, x: f64| Stacked {
+        window,
+        pid,
+        bounds: Rect::new(x, 0.0, 100.0, 100.0),
+        system: false,
+    };
+    let covered = [at(1, 10, 50.0), at(2, 20, 0.0)];
+    assert_eq!(
+        bring_forward(&covered, 2, 20, USER),
+        Forward::Raise(vec![2])
+    );
+    // Beside it, in front of it already, or not on the display.
+    let beside = [at(1, 10, 200.0), at(2, 20, 0.0)];
+    assert_eq!(bring_forward(&beside, 2, 20, USER), Forward::Clear);
+    assert_eq!(bring_forward(&covered, 1, 10, USER), Forward::Clear);
+    assert_eq!(bring_forward(&covered, 3, 30, USER), Forward::Clear);
+    assert_eq!(bring_forward(&covered, 2, 30, USER), Forward::Clear);
+    // Its app's dialog stays above it, and alone covers nothing.
+    let dialog = [
+        at(4, 20, 0.0),
+        at(1, 10, 0.0),
+        at(3, 20, 0.0),
+        at(2, 20, 0.0),
+    ];
+    assert_eq!(
+        bring_forward(&dialog, 2, 20, USER),
+        Forward::Raise(vec![2, 3, 4])
+    );
+    assert_eq!(bring_forward(&dialog[2..], 2, 20, USER), Forward::Clear);
+    // Nothing goes above the user's front app.
+    for front in [Some(10), Some(20), None] {
+        assert_eq!(bring_forward(&covered, 2, 20, front), Forward::Stuck);
+    }
+    // Nor above a macOS prompt, be it over another window of the app.
+    let prompt = |x| Stacked {
+        system: true,
+        ..at(5, 50, x)
+    };
+    let over_it = [prompt(50.0), at(2, 20, 0.0)];
+    assert_eq!(bring_forward(&over_it, 2, 20, USER), Forward::Stuck);
+    let over_dialog = [
+        prompt(300.0),
+        at(3, 20, 300.0),
+        at(1, 10, 0.0),
+        at(2, 20, 0.0),
+    ];
+    assert_eq!(bring_forward(&over_dialog, 2, 20, USER), Forward::Stuck);
+    let elsewhere = [prompt(300.0), at(1, 10, 0.0), at(2, 20, 0.0)];
+    assert_eq!(
+        bring_forward(&elsewhere, 2, 20, USER),
+        Forward::Raise(vec![2])
+    );
 }

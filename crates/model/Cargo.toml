@@ -1,6 +1,6 @@
 [package]
 name = "agent-screen-model"
-version = "0.1.61"
+version = "0.1.64"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -10,10 +10,17 @@ description = "Agent Screen's domain rules: displays, sessions, window fates, ke
 bitflags.workspace = true
 futures-channel.workspace = true
 hex.workspace = true
+hmac-sha256.workspace = true
+once_cell.workspace = true
+percent-encoding.workspace = true
+quick-xml.workspace = true
+roxmltree.workspace = true
 rustc-hash.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+strum.workspace = true
 thiserror.workspace = true
+url.workspace = true
 
 [dev-dependencies]
 divan.workspace = true

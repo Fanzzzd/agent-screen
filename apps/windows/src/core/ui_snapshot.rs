@@ -4,6 +4,7 @@
 //! Layer rule: `core/` exposes read-only snapshots and explicit user actions
 //! without importing `ui/`.
 
+use super::press::taken_over;
 use super::queue::{InputQueueState, operation_base, reconcile_queue, to_model_display_id};
 use super::{
     CoreError, ManagedDisplay, WindowsCore, WindowsDiagnostics, ensure_isolated_virtual_display,
@@ -136,12 +137,22 @@ impl WindowsCore {
         {
             let mut set = self.takeover_displays.lock();
             if active {
-                set.insert(display_id);
-            } else {
-                set.remove(&display_id);
+                if set.insert(display_id) {
+                    self.elements.lock().taken_over(display_id);
+                }
+            } else if set.remove(&display_id) {
+                self.elements.lock().sent(
+                    display_id,
+                    agent_screen_model::numbers::Sent::Navigate,
+                    None,
+                );
             }
         }
         self.apply_queue_takeover(display_id, active);
+        if active {
+            self.stop_moves(display_id);
+            self.drop_press(display_id);
+        }
         Ok(active)
     }
 
@@ -156,8 +167,12 @@ impl WindowsCore {
         // Leave the queue before waiting for agent input that is already running:
         // this interrupts a held key and stops a request that is still being admitted.
         self.unregister_queue_display(display_id);
+        self.stop_moves(display_id);
         let mut revision = self.placement.write();
         *revision = revision.wrapping_add(1);
+        // Windows leave the display next.
+        self.drop_press(display_id);
+        self.settle_releases();
         let managed = self.display_for_transfer(display_id)?;
         // Restoring may succeed where removing fails: old element numbers must not outlive it.
         self.elements.lock().retire_display(display_id);
@@ -190,10 +205,7 @@ impl WindowsCore {
     ) -> Result<ManagedDisplay, CoreError> {
         let managed = self.live_owned_display(connection, display_id)?;
         if self.is_takeover_active(managed.display_id) {
-            return Err(CoreError::forbidden(format!(
-                "display {} is in user takeover; wait for the user to hand control back",
-                managed.display_id
-            )));
+            return Err(taken_over(managed.display_id));
         }
         Ok(managed)
     }
@@ -255,17 +267,6 @@ impl WindowsCore {
             .decline_matching(approval, now, |id| reviewed_ids.contains(&id));
         reconcile_queue(&mut qs, now);
         qs.queue.approval() != before
-    }
-
-    /// Decline all currently waiting Input Queue requests matching `approval`.
-    pub fn decline_input_queue(&self, approval: u64) -> bool {
-        let reviewed_ids: Vec<u64> = {
-            let mut qs = self.queue_state.lock();
-            let now = qs.now_ms();
-            reconcile_queue(&mut qs, now);
-            qs.queue.waiting().map(|r| r.id).collect()
-        };
-        self.decline_input_queue_reviewed(approval, &reviewed_ids)
     }
 
     /// Stop Autonomy Mode (resets to Ask, revokes active/open loans, and persists

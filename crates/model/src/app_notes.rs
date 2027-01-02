@@ -88,6 +88,8 @@ pub enum NoteError {
         "the note looks like it holds a credential ({0}). App notes keep UI behavior, shortcuts and workarounds only: never credentials, personal data or message contents"
     )]
     Credential(&'static str),
+    #[error("the saved app notes can't be read now, so nothing was changed; try again later")]
+    Unreadable,
 }
 
 /// The bundle id `raw` names, trimmed (rule 1).
@@ -202,7 +204,7 @@ pub const BUILT_IN: &[(&str, &str)] = &[
 - To forward one message, locate its bubble in a screenshot. It may be missing from the tree. Try computer right_click on the bubble. If no menu appears, retry with real_input: true in Auto or YOLO. In the returned screenshot, find the Forward command and immediately use computer left_click with real_input: true on that item. If the menu is missing or closes, do not click the old coordinates. Verify the message and recipient before confirming.
 - Before a real_input click on a chat-list row, dismiss search with Escape and clear the search field with act_on_element set_value \"\". Take a fresh screenshot, verify the row, then use computer left_click with real_input: true if permitted.
 - Search results may stay hidden in the background until WeCom comes forward, then cover the chat list. For background search, focus a previously unfocused search field and set_value to a new query. Verify the dropdown and selected result in a screenshot before pressing Return.
-- Send a message: find the chat textarea with get_window_state (max_depth 2, image false), act_on_element insert_text, read_text to check it, focus, then computer key Return.",
+- Send a message: find the chat textarea with get_window_state (max_depth 2, image false), act_on_element insert_text, read_text to check it, focus, then computer key Return. Return can open another chat in the same textarea: call get_window_state again before the next element action.",
     ),
 ];
 
@@ -356,12 +358,6 @@ impl AppNotes {
         changed
     }
 
-    /// Back to what Agent Screen ships for every app.
-    pub fn reset_all(&mut self) {
-        self.learned.clear();
-        self.dismissed.clear();
-    }
-
     /// Every note that shows, by bundle id.
     pub fn list(&self) -> Vec<AppNote> {
         let mut ids: Vec<String> = self.learned.keys().cloned().collect();
@@ -510,13 +506,13 @@ mod tests {
         assert!(!notes.reset(WECOM));
 
         // Clearing learned notes keeps deleted built-in notes deleted;
-        // reset_all brings them back.
+        // restoring brings them back.
         notes.delete(WECHAT);
         notes.set("a.b", "tip").unwrap();
         assert_eq!(notes.clear_learned(), 1);
         assert_eq!(notes.get(WECHAT), None);
         assert!(!notes.dismissed.is_empty());
-        notes.reset_all();
+        assert!(notes.restore_built_in());
         assert_eq!(notes.get(WECHAT).unwrap().source, Source::BuiltIn);
         assert_eq!(notes, AppNotes::default());
 
@@ -529,7 +525,7 @@ mod tests {
         assert_eq!(notes.get(WECHAT).unwrap().source, Source::BuiltIn);
         assert_eq!(notes.get("a.b").unwrap().text, "tip");
         assert!(!notes.restore_built_in());
-        notes.reset_all();
+        notes.clear_learned();
 
         // A plain app has nothing to delete or reset.
         assert!(!notes.delete("a.b"));

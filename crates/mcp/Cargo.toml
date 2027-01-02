@@ -1,6 +1,6 @@
 [package]
 name = "agent-screen-mcp"
-version = "0.1.61"
+version = "0.1.64"
 edition.workspace = true
 license.workspace = true
 publish = false
@@ -34,7 +34,7 @@ strum.workspace = true
 tempfile.workspace = true
 thiserror.workspace = true
 toml_edit = "0.25"
-url = "2"
+url = { workspace = true, features = ["std"] }
 yaml-rust2 = { version = "0.13", default-features = false }
 
 [dev-dependencies]
@@ -45,7 +45,7 @@ pretty_assertions.workspace = true
 libc.workspace = true
 
 [target.'cfg(windows)'.dependencies]
-windows-sys = { version = "0.61", features = [
+windows-sys = { version = "0.101", features = [
     "Win32_Foundation",
     "Win32_System_Diagnostics_ToolHelp",
     "Win32_System_SystemInformation",

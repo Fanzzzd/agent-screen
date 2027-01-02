@@ -1,7 +1,9 @@
 //! Places a user’s window under a Window Authorization.
 
-use super::super::displays::lifetime::ended_during_lifetime_in;
-use super::super::windows::place_lifecycle::{MoveAuth, guard_placed_with};
+use super::super::displays::lifetime::{ended_during_lifetime_in, still_live_in};
+use super::super::windows::place_lifecycle::{
+    MoveAuth, ReopenCheck, guard_placed_with, hold_for_lifetime_with,
+};
 use super::super::windows::reopen::{begin_reopen_handover, forget_reopened};
 use super::request::{HELD_ELSEWHERE, NOW_ON_SCREEN, same_lifetime_in, transit_in_use};
 use crate::control::off;
@@ -15,6 +17,12 @@ use gpui::{AsyncApp, Entity};
 use objc2::MainThreadMarker;
 use serde_json::{Map, Value, json};
 
+/// Internal error code returned by `hand_over` when Accessibility reports
+/// `MoveError::NoWindow` (`"no such window"`), such as for an unpaired
+/// out-of-process hosted panel (#694). `place_window` strips this code before
+/// returning any error to an agent.
+pub(in crate::control::agent) const NO_SUCH_WINDOW: &str = "no_such_window";
+
 /// Hand one of the user's windows over on their word or under the
 /// session's Window Access: claimed with the check in one step, checked
 /// again right before it moves, and given up if a revoke, a Takeover, a
@@ -26,7 +34,7 @@ use serde_json::{Map, Value, json};
 pub(in crate::control::agent) async fn hand_over(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     authority: Authority,
     words: Option<String>,
@@ -92,8 +100,8 @@ pub(in crate::control::agent) async fn hand_over(
     // Read with the confirmation: a Take Back after it bumps the count,
     // and the move then stays home.
     let seen = windows::times_returned(target.window_id);
-    let (forwarder, live_flag, seq_guard) = match confirmed {
-        Ok(triple) => triple,
+    let (forwarder, live_flag, seq_guard, serials) = match confirmed {
+        Ok(confirmed) => confirmed,
         Err(err) => {
             core.update(cx, |_, cx| cx.notify());
             return Err(err);
@@ -135,21 +143,22 @@ pub(in crate::control::agent) async fn hand_over(
         )
     })
     .await;
-    let mut recovered = placed.as_ref().ok().copied().unwrap_or_default();
-    if let Err(e) = placed {
-        moving.check(&e, cx).await?;
-        // `AXPosition` already landed the window on display `id` before a
-        // subsequent `AXSize` was cancelled: fall through to commit the
-        // Handover record so ownership matches physical placement and the
-        // window is never stranded without a return record (#414).
-        recovered = windows::Recovered::default();
-    }
-    let docked = recovered.docked;
-    let from_dock = from_dock || docked.is_some();
-    let landed = core.update(cx, |c, cx| moving.commit(c, cx, recovered, &authority))?;
+    let (docked, unheld) = moving
+        .settle(placed, guard_auth.clone(), serials, seen, cx)
+        .await?;
+    let from_dock = from_dock || docked;
+    let landed = core.update(cx, |c, cx| moving.commit(c, cx, &authority))?;
     if !landed {
         return Err(ControlError::failed(format!(
             "the user took the {app_name} window back while it moved; it stays theirs"
+        )));
+    }
+    if let Some(e) = unheld {
+        if core.read_with(cx, |c, _| c.displays.get(id).is_some_and(|d| d.takeover)) {
+            return Err(ControlError::takeover(Refusal::Takeover.message(&app_name)));
+        }
+        return Err(ControlError::failed(format!(
+            "could not move the {app_name} window: {e}"
         )));
     }
     guard_placed_with(core, target, id, guard_auth, request_seq, None, cx);
@@ -160,12 +169,13 @@ type Confirmed = (
     crate::mac::input::Forwarder,
     std::sync::Arc<std::sync::atomic::AtomicBool>,
     Option<(std::sync::Arc<std::sync::atomic::AtomicU64>, u64)>,
+    (Option<u64>, Option<u64>),
 );
 
 struct Moving<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: crate::model::WindowTarget,
     ticket: &'a crate::model::Ticket,
     request_seq: Option<u64>,
@@ -189,7 +199,13 @@ impl Moving<'_> {
         }
         let seq_guard = request_seq.map(|seq| (c.window_request_atomic(id), seq));
         match c.displays.confirm_hand_over(id, target, ticket) {
-            Ok(()) => Ok((c.forwarder(id), live_flag, seq_guard)),
+            Ok(()) => {
+                let serials = c.displays.get(id).map_or((None, None), |d| {
+                    let window = target.window_id;
+                    (d.record_serial(window), d.handing_over_serial(window))
+                });
+                Ok((c.forwarder(id), live_flag, seq_guard, serials))
+            }
             Err(refusal) => {
                 c.displays.abandon_hand_over(id, ticket);
                 Err(match refusal {
@@ -200,25 +216,85 @@ impl Moving<'_> {
         }
     }
 
+    /// Watch the window as any placement's before its record is committed, and
+    /// undo a move that ends on the user's screen. Whether it came from the
+    /// Dock, and why it isn't held though it didn't go back to the user.
+    async fn settle(
+        &self,
+        placed: Result<windows::Recovered, String>,
+        auth: Option<MoveAuth>,
+        (record_serial, handover_serial): (Option<u64>, Option<u64>),
+        seen: u64,
+        cx: &mut AsyncApp,
+    ) -> Result<(bool, Option<String>), ControlError> {
+        let recovered = match placed {
+            Ok(recovered) => recovered,
+            // `AXPosition` already landed the window on display `id` before a
+            // subsequent `AXSize` was cancelled: go on to commit the Handover
+            // record so ownership matches physical placement and the window is
+            // never stranded without a return record (#414).
+            Err(_) if self.landed(cx).await => windows::Recovered::default(),
+            Err(e) => return Err(self.give_up(&e, cx)),
+        };
+        // A Take Back from here on puts it back there.
+        self.core.update(cx, |c, _| {
+            if let Some(frame) = recovered.docked {
+                c.displays.note_docked(self.id, self.ticket, frame);
+            }
+            // From another Space: it goes back there with its frame.
+            if let Some(space) = recovered.space {
+                c.displays.note_space(self.id, self.ticket, space);
+            }
+        });
+        let target = self.target;
+        let held = hold_for_lifetime_with(
+            self.core,
+            target,
+            self.id,
+            self.initial,
+            auth,
+            self.request_seq,
+            record_serial,
+            handover_serial,
+            ReopenCheck::None,
+            |c| {
+                c.displays
+                    .confirm_hand_over(self.id, target, self.ticket)
+                    .map_err(|refusal| refusal.message(self.app_name))
+            },
+            cx,
+        )
+        .await;
+        let Err(e) = held else {
+            return Ok((recovered.docked.is_some(), None));
+        };
+        let with_user = off(cx, move || {
+            windows::write_frame_unless_returned(target.window_id, seen, || {
+                let with_user = windows::confirmed_on_user_display(target);
+                if with_user {
+                    recovered.undo(target);
+                }
+                Ok(with_user)
+            })
+        })
+        .await
+        .unwrap_or(true);
+        if with_user {
+            return Err(self.give_up(&e, cx));
+        }
+        Ok((recovered.docked.is_some(), Some(e)))
+    }
+
     fn commit(
         &self,
         c: &mut Core,
         cx: &mut gpui::Context<Core>,
-        recovered: windows::Recovered,
         authority: &Authority,
     ) -> Result<bool, ControlError> {
         let (id, initial, target, ticket) = (self.id, self.initial, self.target, self.ticket);
-        let docked = recovered.docked;
         let same_lt = same_lifetime_in(c, id, initial);
         let same_live = initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt));
         if same_lt {
-            if let Some(frame) = docked {
-                c.displays.note_docked(id, ticket, frame);
-            }
-            // From another Space: it goes back there with its frame.
-            if let Some(space) = recovered.space {
-                c.displays.note_space(id, ticket, space);
-            }
             let landed = c.displays.commit_hand_over(id, ticket, None);
             if !same_live {
                 cx.notify();
@@ -246,16 +322,18 @@ impl Moving<'_> {
             Err(ended_during_lifetime_in(c, id, initial))
         }
     }
-    async fn check(&self, e: &str, cx: &mut AsyncApp) -> Result<(), ControlError> {
-        let (core, id, initial, target) = (self.core, self.id, self.initial, self.target);
-        let app_name = self.app_name;
-        let same_lt_now = core.read_with(cx, |c, _| same_lifetime_in(c, id, initial));
-        let physically_on_id =
-            same_lt_now && off(cx, move || windows::physically_on_display(id, target)).await;
-        if physically_on_id {
-            return Ok(());
-        }
-        let (ended_err, superseded) = core.update(cx, |c, cx| {
+
+    async fn landed(&self, cx: &mut AsyncApp) -> bool {
+        let (id, initial, target) = (self.id, self.initial, self.target);
+        self.core
+            .read_with(cx, |c, _| same_lifetime_in(c, id, initial))
+            && off(cx, move || windows::physically_on_display(id, target)).await
+    }
+
+    /// Abandon the claim on a window that isn't on the display, and say why.
+    fn give_up(&self, e: &str, cx: &mut AsyncApp) -> ControlError {
+        let (id, initial, app_name) = (self.id, self.initial, self.app_name);
+        let (ended_err, takeover, superseded) = self.core.update(cx, |c, cx| {
             let same_lt = same_lifetime_in(c, id, initial);
             let same_live = initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt));
             if same_lt {
@@ -264,27 +342,35 @@ impl Moving<'_> {
             }
             (
                 (!same_live).then(|| ended_during_lifetime_in(c, id, initial)),
+                c.displays.get(id).is_some_and(|d| d.takeover),
                 self.request_seq
                     .is_some_and(|s| !c.is_current_window_request(id, s)),
             )
         });
         if let Some(err) = ended_err {
-            return Err(err);
+            return err;
+        }
+        if takeover {
+            return ControlError::takeover(Refusal::Takeover.message(app_name));
         }
         if superseded {
-            return Err(super::withdrawn_error(app_name));
+            return super::withdrawn_error(app_name);
         }
         if e == windows::NOW_ON_SCREEN {
-            return Err(ControlError::with_code(NOW_ON_SCREEN, e));
+            return ControlError::with_code(NOW_ON_SCREEN, e);
         }
         if self.mode_moved && (e == "the display ended" || e == "cancelled") {
-            return Err(ControlError::failed(format!(
+            return ControlError::failed(format!(
                 "the {app_name} window wasn't moved: the user changed the Autonomy Mode or started using it. Call place_window again to ask for it"
-            )));
+            ));
         }
-        Err(ControlError::failed(format!(
-            "could not move the {app_name} window: {e}"
-        )))
+        if crate::control::agent::windows::hosted_panel::is_no_such_window_error(e) {
+            return ControlError::with_code(
+                NO_SUCH_WINDOW,
+                format!("could not move the {app_name} window: {e}"),
+            );
+        }
+        ControlError::failed(format!("could not move the {app_name} window: {e}"))
     }
 }
 
@@ -341,7 +427,7 @@ async fn recheck_mode(
 
 struct Claim<'a> {
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     request_seq: Option<u64>,
     app_name: &'a str,
     target: crate::model::WindowTarget,
@@ -368,9 +454,7 @@ impl Claim<'_> {
             home,
             words,
         } = self;
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
+        still_live_in(c, id, initial)?;
         if request_seq.is_some_and(|seq| !c.is_current_window_request(id, seq)) {
             return Err(super::withdrawn_error(app_name));
         }

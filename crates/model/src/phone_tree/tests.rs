@@ -84,6 +84,19 @@ fn android_fullscreen_contentless_overlay_preserves_siblings_and_children() {
 }
 
 #[test]
+fn only_the_top_hierarchy_tag_is_a_wrapper() {
+    let empty = parse_android_xml("<hierarchy rotation=\"0\"/>").unwrap();
+    assert!(empty.roots.is_empty() && empty.total_numbered == 0);
+
+    let xml =
+        "<hierarchy><node class=\"hierarchy\" text=\"Tree\" bounds=\"[0,0][9,9]\"/></hierarchy>";
+    let tree = parse_android_xml(xml).unwrap();
+    assert_eq!(tree.total_numbered, 1);
+    assert_eq!(tree.roots[0].number, Some(1));
+    assert_eq!(tree.roots[0].label.as_deref(), Some("Tree"));
+}
+
+#[test]
 fn rejects_truncated_xml() {
     for bad in [
         "no tags at all",

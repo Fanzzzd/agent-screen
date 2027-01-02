@@ -183,6 +183,7 @@ fn live_scroll_queue_coalesces_backlog() {
     };
     let mk = |phase: ScrollPhase, dx: f64, dy: f64| PendingScroll {
         info: info.clone(),
+        route_gen: 0,
         x: 10.0,
         y: 20.0,
         dx,
@@ -305,6 +306,7 @@ fn swipe_scroll_queue_scales_pixels_debounces_caps_reverses_and_drops_post_ended
     // Raw pixel inputs (scaled by SWIPE_WHEEL_PX_SCALE = 18.0 inside push_swipe).
     let mk_scaled = |phase: ScrollPhase, dx_units: f64, dy_units: f64| PendingScroll {
         info: info.clone(),
+        route_gen: 0,
         x: 500.0,
         y: 1200.0,
         dx: dx_units * SWIPE_WHEEL_PX_SCALE,

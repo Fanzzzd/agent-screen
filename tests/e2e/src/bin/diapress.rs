@@ -36,10 +36,9 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, Value, check, cut, e2e_eprintln, e2e_main, e2e_println, exact_pid, focused_window,
-    front_pid, fronts_during, json, mark_log as mark, probe, round_i64, run, said_reply as said,
-    seen_event as seen, serve_agent_page, sh_lenient, since_events as since, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, Value, check, cut, dia_main, e2e_println, element_line as element, focused_window,
+    front_pid, fronts_during, json, mark_log as mark, probe, round_i64, said_reply as said,
+    seen_event as seen, sh_lenient, since_events as since, sleep_ms, start_test_app, window_tree,
 };
 use anyhow::{Context, Result, bail};
 
@@ -79,35 +78,18 @@ const PRESSED: [(&str, &str); 3] = [
 ];
 
 fn main() -> ExitCode {
-    e2e_main(|| {
-        if std::env::var("E2E_DIA").as_deref() != Ok("1") {
-            skip("Dia is your own browser: set E2E_DIA=1 to let the script bring it forward");
-        }
-        let Some(dia) = exact_pid("Dia") else {
-            skip("Dia isn't running");
-        };
-        let log: Log = Arc::default();
-        let port = match serve_agent_page(AGENT_PAGE, log.clone()) {
-            Ok(port) => port,
-            Err(e) => {
-                e2e_eprintln!("no loopback server: {e:#}");
-                return ExitCode::FAILURE;
-            }
-        };
-        run(|| {
-            let original = front_pid().context("no front app")?;
-            let yours = if original == dia {
-                exact_pid("Finder").context("Dia is in front and Finder isn't running")?
-            } else {
-                original
-            };
+    dia_main(
+        AGENT_PAGE,
+        || (),
+        |dia| {
+            let pid = dia.dia;
             let workspace = aerospace_workspace();
             start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
             let control = Control::connect()?;
-            let found = enhanced(&control, dia, None, None)?;
+            let found = enhanced(&control, pid, None, None)?;
             let was = found["enhanced"].as_bool();
             e2e_println!(
-                "     Dia {dia}: AXManualAccessibility {}, AXEnhancedUserInterface {}",
+                "     Dia {pid}: AXManualAccessibility {}, AXEnhancedUserInterface {}",
                 found["manual"],
                 found["enhanced"]
             );
@@ -118,40 +100,26 @@ fn main() -> ExitCode {
             )?;
             let id = made["displayId"].clone();
             let mut opened = None;
-            let result = test(&control, &id, dia, yours, port, &log, &mut opened);
-            // The attribute back as the script found it, your app back in
-            // front, then only the script's window closes, on the display.
-            let back = enhanced(&control, dia, Some(was.unwrap_or(false)), None);
+            let result = test(
+                &control,
+                &id,
+                pid,
+                dia.yours,
+                dia.port,
+                &dia.log,
+                &mut opened,
+            );
+            // The attribute back as the script found it.
+            let back = enhanced(&control, pid, Some(was.unwrap_or(false)), None);
             let now = back.as_ref().ok().and_then(|v| v["enhanced"].as_bool());
             check(
                 "Dia's AXEnhancedUserInterface is back to the value the script found",
                 now.unwrap_or(false) == was.unwrap_or(false),
                 format!("found {was:?}, now {now:?}"),
             );
-            if front_pid() != Some(original) {
-                probe(&["activate", &original.to_string()]).ok();
-                sleep_ms(500);
-            }
-            if let Some(window) = opened {
-                let said =
-                    probe(&["close", &dia.to_string(), &window.to_string()]).unwrap_or_default();
-                sleep_ms(1000);
-                check(
-                    "the script closes the Dia window it opened, on the display",
-                    said.trim() == "closed",
-                    said.trim(),
-                );
-            }
+            dia.give_back(opened);
             control.call("debugFrontWait", json!({ "ms": 0 })).ok();
-            control
-                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
-                .ok();
-            stop_test_app();
-            check(
-                "the app you were in is in front again",
-                front_pid() == Some(original),
-                format!("front {:?}, yours {original}", front_pid()),
-            );
+            dia.finish(&control, KEY, &id);
             let after = aerospace_workspace();
             check(
                 "AeroSpace's focused workspace is the one you had",
@@ -159,8 +127,8 @@ fn main() -> ExitCode {
                 format!("before {workspace:?}, after {after:?}"),
             );
             result
-        })
-    })
+        },
+    )
 }
 
 #[expect(clippy::too_many_lines, reason = "one linear scenario")]
@@ -600,27 +568,7 @@ fn frames(pid: i32) -> Vec<(u64, i64, i64, i64, i64)> {
 }
 
 fn tree(control: &Control, id: &Value, window: u64) -> Result<String> {
-    let state = control.call(
-        "windowState",
-        json!({ "sessionKey": KEY, "displayId": id, "windowId": window }),
-    )?;
-    Ok(state["tree"].as_str().unwrap_or_default().to_string())
-}
-
-/// The line of a labelled element in a window state's tree, and its
-/// middle.
-fn element(tree: &str, label: &str) -> Result<(String, (i64, i64))> {
-    let line = tree
-        .lines()
-        .find(|l| l.contains(&format!("\"{label}\"")))
-        .with_context(|| format!("no {label} in the tree:\n{}", cut(tree, 2000)))?;
-    let at = line
-        .split(" at (")
-        .nth(1)
-        .and_then(|rest| rest.split(')').next())
-        .with_context(|| format!("no position in {line}"))?;
-    let (x, y) = at.split_once(',').context("x,y")?;
-    Ok((line.to_string(), (x.trim().parse()?, y.trim().parse()?)))
+    window_tree(control, KEY, id, window)
 }
 
 fn number(tree: &str, label: &str) -> Result<u64> {

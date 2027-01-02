@@ -140,6 +140,8 @@ impl PhoneDriver for SyntheticDriver {
             roots: vec![
                 PhoneNode {
                     number: Some(1),
+                    package: Some("synthetic".into()),
+                    class: "Button".into(),
                     role: "button".into(),
                     label: Some("Continue".into()),
                     value: None,
@@ -156,6 +158,8 @@ impl PhoneDriver for SyntheticDriver {
                 },
                 PhoneNode {
                     number: Some(2),
+                    package: Some("synthetic".into()),
+                    class: "EditText".into(),
                     role: "text_field".into(),
                     label: Some("Search".into()),
                     value: None,

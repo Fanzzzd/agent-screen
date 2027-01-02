@@ -10,6 +10,7 @@
 use crate::model::Rect;
 #[cfg(not(test))]
 use crate::prelude::*;
+use core::time::Duration;
 
 /// Facts about one spare display, gathered on the caller's side.
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -41,6 +42,27 @@ impl SpareInfo {
     /// Whether a new session may take this spare.
     fn free(&self) -> bool {
         !self.has_windows && !self.physically_covered && !self.frozen
+    }
+}
+
+/// How many spares the idle tidy makes ready, and how many that a session
+/// could take it then keeps past `SPARE_LIFE` (`keep_spares`).
+///
+/// Within an hour of the last use, two are ready, so that several sessions
+/// in a row add no display. Each one costs `WindowServer` about 90 MB, more
+/// on a Retina screen, so after that hour, and for an app no agent used yet,
+/// one stays for a day: the next task takes it rather than adding a display
+/// while the user works.
+///
+/// `used` is the time since a display was last taken on, `running` since the
+/// app started.
+pub fn standing(used: Option<Duration>, running: Duration, max_spares: usize) -> (usize, usize) {
+    const HOUR: Duration = Duration::from_hours(1);
+    const DAY: Duration = Duration::from_hours(24);
+    match used {
+        Some(used) if used < HOUR => (2, max_spares),
+        _ if used.unwrap_or(running) < DAY => (1, 1),
+        _ => (0, 0),
     }
 }
 
@@ -125,8 +147,8 @@ pub fn retire_instead(
 /// - A `frozen` spare stays, expired or not, and counts toward no
 ///   `max_spares` (`arrangement::OldSide`).
 /// - Unexpired windowless spares stay.
-/// - While `warm`, windowless spares stay expired or not, up to
-///   `max_spares`, preferring the lowest unit numbers so higher units
+/// - Expired windowless spares stay until `usable` of those kept could go to
+///   a session, up to `max_spares`, preferring the lowest unit numbers so higher units
 ///   release from the top down. Each release is a display reconfiguration
 ///   that Universal Control recomputes and sends to a linked Mac, and the
 ///   pool remade a released spare within 30 minutes after 8 of 15 releases
@@ -136,7 +158,7 @@ pub fn retire_instead(
 ///   live display or kept spare stays rather than opening a unit gap below it.
 pub fn keep_spares(
     spares: &[SpareInfo],
-    warm: bool,
+    usable: usize,
     max_spares: usize,
     live_units: &[u32],
 ) -> Vec<bool> {
@@ -168,14 +190,16 @@ pub fn keep_spares(
         .collect();
     expired_low_first.sort_by_key(|&i| unit_key(spares[i].unit, i));
 
-    if warm {
-        for &i in &expired_low_first {
-            if kept_count >= max_spares {
-                break;
-            }
-            keep[i] = true;
-            kept_count += 1;
-        }
+    let fresh = (0..spares.len())
+        .filter(|&i| keep[i] && spares[i].free())
+        .count();
+    let room = max_spares.saturating_sub(kept_count);
+    for &i in expired_low_first
+        .iter()
+        .take(usable.saturating_sub(fresh).min(room))
+    {
+        keep[i] = true;
+        kept_count += 1;
     }
 
     // Recompute highest active unit as low-unit spares below it are retained.
@@ -274,14 +298,14 @@ mod tests {
         // unit 9 both aged past SPARE_LIFE while READY = 1; keeping unit 9 and
         // releasing unit 8 made every later create collide with unit 9.
         let spares = [spare(8, true), spare(9, true)];
-        assert_eq!(keep_spares(&spares, true, 1, &[]), vec![true, false]);
+        assert_eq!(keep_spares(&spares, 1, 1, &[]), vec![true, false]);
 
         // Even when cold (warm = false), an expired spare at unit 8 stays
         // while a live display at unit 9 is online, whereas unit 10 above it
         // releases.
         let spares_around_live = [spare(8, true), spare(10, true)];
         assert_eq!(
-            keep_spares(&spares_around_live, false, 3, &[9]),
+            keep_spares(&spares_around_live, 0, 3, &[9]),
             vec![true, false]
         );
     }
@@ -298,7 +322,7 @@ mod tests {
         // If a window refused to move off a spare during stray return, tidy
         // releases that spare (even unexpired or below a live unit) so macOS
         // brings the window back onto the user's screen.
-        assert_eq!(keep_spares(&spares, true, 3, &[10]), vec![false, true]);
+        assert_eq!(keep_spares(&spares, 3, 3, &[10]), vec![false, true]);
         assert_eq!(retire_instead(&spares, 2, Some(8)), Some(1));
     }
 
@@ -315,11 +339,11 @@ mod tests {
         assert_eq!(pick_spare(&spares, DEFAULT), Some(1));
         assert_eq!(pick_spare(&spares[..1], DEFAULT), None);
         // Expired and cold: the frozen one stays, the free spare goes.
-        assert_eq!(keep_spares(&spares, false, 3, &[]), vec![true, false]);
-        assert_eq!(keep_spares(&spares[..1], false, 0, &[]), vec![true]);
+        assert_eq!(keep_spares(&spares, 0, 3, &[]), vec![true, false]);
+        assert_eq!(keep_spares(&spares[..1], 0, 0, &[]), vec![true]);
         // A stray window that tidy couldn't move doesn't release it either.
         let stuck = windowed(spares[0]);
-        assert_eq!(keep_spares(&[stuck], false, 0, &[]), vec![true]);
+        assert_eq!(keep_spares(&[stuck], 0, 0, &[]), vec![true]);
         assert_eq!(pick_spare(&[stuck], DEFAULT), None);
         // Never retired in favor of an ending display either.
         assert_eq!(retire_instead(&spares[..1], 0, Some(3)), None);
@@ -332,22 +356,53 @@ mod tests {
         // Warm, room for one spare: the frozen one leaves it to unit 9.
         // Counting the frozen one would release unit 9 and make a new
         // spare on the next tidy.
-        assert_eq!(keep_spares(&spares, true, 1, &[]), vec![true, true]);
-        assert_eq!(keep_spares(&spares, true, 3, &[]), vec![true, true]);
+        assert_eq!(keep_spares(&spares, 1, 1, &[]), vec![true, true]);
+        assert_eq!(keep_spares(&spares, 3, 3, &[]), vec![true, true]);
         // The pool is not full with only the frozen spare in it.
         assert_eq!(retire_instead(&spares[..1], 1, Some(3)), None);
         assert_eq!(retire_instead(&spares, 1, Some(3)), Some(1));
     }
 
     #[test]
+    fn one_spare_stays_ready_for_a_day_after_the_last_use_or_the_start() {
+        let (minute, hours) = (Duration::from_mins(1), Duration::from_hours);
+        assert_eq!(standing(None, minute, 3), (1, 1));
+        assert_eq!(standing(Some(minute), hours(90), 3), (2, 3));
+        assert_eq!(standing(Some(hours(1)), hours(90), 3), (1, 1));
+        assert_eq!(standing(Some(hours(23)), hours(90), 3), (1, 1));
+        assert_eq!(standing(Some(hours(24)), hours(90), 3), (0, 0));
+        assert_eq!(standing(None, hours(24), 3), (0, 0));
+    }
+
+    #[test]
+    fn one_usable_spare_stays_beside_those_kept_for_another_reason() {
+        // Of expired spares, the lowest unit.
+        let spares = [8, 7, 9].map(|u| spare(u, true));
+        assert_eq!(keep_spares(&spares, 1, 3, &[]), vec![false, true, false]);
+        // None below a live display goes, as that opens a unit gap.
+        let below = [spare(7, true), spare(8, true)];
+        assert_eq!(keep_spares(&below, 1, 3, &[9]), vec![true, true]);
+        let mixed = [spare(7, true), spare(8, false)];
+        assert_eq!(keep_spares(&mixed, 1, 3, &[9]), vec![true, true]);
+        // No session can take a covered one.
+        let mut covered = spare(7, true);
+        covered.physically_covered = true;
+        let beside = [covered, spare(8, true), spare(9, true)];
+        assert_eq!(keep_spares(&beside, 1, 3, &[]), vec![true, true, false]);
+        // A fresh one is the usable one.
+        let after = [spare(7, false), spare(8, true)];
+        assert_eq!(keep_spares(&after, 1, 3, &[]), vec![true, false]);
+    }
+
+    #[test]
     fn warm_spares_never_expire_so_tidy_makes_no_display_change() {
         // Two spares the pool made and a third an ended display left, all
-        // past SPARE_LIFE, the user active within WARM: an hour of tidy
+        // past SPARE_LIFE, a display used within the hour: an hour of tidy
         // ticks releases nothing, so nothing is remade when the next
         // session takes one.
         let spares = [7, 8, 9].map(|u| spare(u, true));
         for _ in 0..240 {
-            assert_eq!(keep_spares(&spares, true, 3, &[6]), vec![true; 3]);
+            assert_eq!(keep_spares(&spares, 3, 3, &[6]), vec![true; 3]);
         }
         assert_eq!(pool(&spares), 3);
     }
@@ -356,7 +411,7 @@ mod tests {
     fn warm_spares_past_the_cap_release_from_the_top_unit() {
         let spares = [9, 7, 8, 10].map(|u| spare(u, true));
         assert_eq!(
-            keep_spares(&spares, true, 3, &[]),
+            keep_spares(&spares, 3, 3, &[]),
             vec![true, true, true, false]
         );
     }
@@ -367,32 +422,32 @@ mod tests {
         // max_spares, releasing highest units first.
         let spares = [9, 7, 8, 10].map(|u| spare(u, false));
         assert_eq!(
-            keep_spares(&spares, true, 3, &[]),
+            keep_spares(&spares, 3, 3, &[]),
             vec![true, true, true, false]
         );
         assert_eq!(
-            keep_spares(&spares, false, 3, &[]),
+            keep_spares(&spares, 0, 3, &[]),
             vec![true, true, true, false]
         );
     }
 
     #[test]
     fn cold_expired_spares_release_and_fresh_ones_stay() {
-        // Idle past WARM: expired spares go, one made within SPARE_LIFE
+        // A day after the last use: expired spares go, one made within SPARE_LIFE
         // stays until it expires too. (An expired spare below a kept one
         // stays, so no unit gap opens.)
         let spares = [spare(7, false), spare(8, true)];
-        assert_eq!(keep_spares(&spares, false, 3, &[]), vec![true, false]);
+        assert_eq!(keep_spares(&spares, 0, 3, &[]), vec![true, false]);
         let below = [spare(7, true), spare(8, false)];
-        assert_eq!(keep_spares(&below, false, 3, &[]), vec![true, true]);
+        assert_eq!(keep_spares(&below, 0, 3, &[]), vec![true, true]);
         let spares = [spare(7, true), spare(8, true)];
-        assert_eq!(keep_spares(&spares, false, 3, &[]), vec![false, false]);
+        assert_eq!(keep_spares(&spares, 0, 3, &[]), vec![false, false]);
     }
 
     #[test]
     fn a_warm_spare_with_a_stuck_window_still_releases() {
         let spares = [windowed(spare(7, false)), spare(8, true)];
-        assert_eq!(keep_spares(&spares, true, 3, &[]), vec![false, true]);
+        assert_eq!(keep_spares(&spares, 3, 3, &[]), vec![false, true]);
     }
 
     #[test]

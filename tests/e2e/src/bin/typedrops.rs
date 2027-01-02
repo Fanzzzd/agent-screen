@@ -12,8 +12,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, check, fixture, json, out, quit_profile, run, running_headed, skip, sleep_ms,
-    start_test_app, stop_test_app,
+    Control, check, json, out, quit_profile, run, running_headed, skip, sleep_ms, start_test_app,
+    stop_test_app, throwaway_chrome,
 };
 use anyhow::{Context, Result};
 use regex::Regex;
@@ -21,6 +21,7 @@ use serde_json::Value;
 
 const KEY: &str = "typedrops";
 const STREET: &str = "1234 Wonderland Avenue Apartment 56 North";
+const SHORT_WORDS: &str = "a b c d e f g h i j k l m n o p";
 
 fn main() -> ExitCode {
     if running_headed("Google Chrome") {
@@ -38,7 +39,7 @@ fn main() -> ExitCode {
 /// A field's line in a window state's tree.
 fn line<'a>(tree: &'a str, label: &str) -> &'a str {
     tree.lines()
-        .find(|l| l.contains(&format!(r#"textfield "{label}""#)))
+        .find(|l| l.contains(&format!(r#" "{label}""#)) && l.contains("] text"))
         .unwrap_or_default()
 }
 
@@ -51,24 +52,7 @@ fn center(line: &str) -> Result<(f64, f64)> {
 
 fn test() -> Result<()> {
     let control = Control::connect()?;
-    let profile = out().join("typedrops-profile");
-    fs_err::remove_dir_all(&profile).ok();
-    let page = format!("file://{}", fixture("web/autocomplete.html").display());
-    let display = control.call(
-        "createDisplay",
-        json!({ "sessionKey": KEY, "title": "Type drops", "width": 1100, "height": 700 }),
-    )?;
-    let id = display["displayId"].as_u64().context("display id")?;
-    let launched = control.call(
-        "launchApp",
-        json!({ "sessionKey": KEY, "displayId": id, "app": "Google Chrome", "arguments": [
-            format!("--user-data-dir={}", profile.display()),
-            "--no-first-run", "--no-default-browser-check", page,
-        ] }),
-    )?;
-    let window = launched["window"]["windowId"]
-        .as_u64()
-        .context("no window")?;
+    let (id, window) = throwaway_chrome(&control, KEY, "Type drops", "web/autocomplete.html")?;
     // The page's scripts, focus handling included, run once it has loaded.
     sleep_ms(1500);
     let call = |method: &str, mut params: Value| {
@@ -106,6 +90,48 @@ fn test() -> Result<()> {
             format!("{typed:?}; {field}"),
         );
     }
+    // macOS takes two spaces close in time for a double space while the
+    // page is busy with the word between them.
+    let at = center(line(&first, "Street busy"))?;
+    let mut wrong = Vec::new();
+    for _ in 0..6 {
+        call("click", json!({ "x": at.0, "y": at.1 }))?;
+        call("key", json!({ "keys": "cmd+a" }))?;
+        call("key", json!({ "keys": "Delete" }))?;
+        call("type", json!({ "text": SHORT_WORDS }))?;
+        sleep_ms(500);
+        let field = line(&tree()?, "Street busy").to_string();
+        if !field.contains(&format!(r#"value="{SHORT_WORDS}""#)) {
+            wrong.push(field);
+        }
+    }
+    check(
+        "spaces between short words stay spaces on a busy page",
+        wrong.is_empty(),
+        format!("{} of 6 wrong: {wrong:?}", wrong.len()),
+    );
+    let at = center(line(&first, "Terminal keys"))?;
+    call("click", json!({ "x": at.0, "y": at.1 }))?;
+    call("type", json!({ "text": SHORT_WORDS }))?;
+    sleep_ms(300);
+    let field = line(&tree()?, "Terminal keys").to_string();
+    check(
+        "a web terminal gets no Option with its spaces",
+        field.contains(&format!(r#"value="{SHORT_WORDS}""#)),
+        field,
+    );
+    call("key", json!({ "keys": "cmd+a" }))?;
+    call("key", json!({ "keys": "Delete" }))?;
+    let at = center(line(&first, "Street busy"))?;
+    call("click", json!({ "x": at.0, "y": at.1 }))?;
+    call("type", json!({ "text": " x y\ta b c d" }))?;
+    sleep_ms(500);
+    let field = line(&tree()?, "Terminal keys").to_string();
+    check(
+        "nor when a Tab in the text moves to it",
+        field.contains(r#"value="a b c d""#),
+        field,
+    );
     let at = center(line(&first, "Street lossy"))?;
     call("click", json!({ "x": at.0, "y": at.1 }))?;
     let typed = call("type", json!({ "text": STREET }));

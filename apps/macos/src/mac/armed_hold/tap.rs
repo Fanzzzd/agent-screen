@@ -1,6 +1,6 @@
 use super::{
-    LOCKED, State, dispatch_stop_chord, dispatch_timeout, state, sync_tap_enabled, unlock_matching,
-    update_held_stop_mods,
+    LOCKED, LockId, State, dispatch_stop_chord, dispatch_timeout, state, sync_tap_enabled,
+    unlock_matching, update_held_stop_mods,
 };
 use agent_screen_model::input_lock::{
     ExpiryEvent, LockAction, LockEvent, Modifiers, modifier_for_keycode,
@@ -289,6 +289,15 @@ pub(super) unsafe extern "C-unwind" fn seen(
 }
 
 pub(super) fn handle_seen(kind: CGEventType, cg: &CGEvent) -> bool {
+    handle_seen_with(kind, cg, |id| unlock_matching(Some(id), true))
+}
+
+/// `emergency_unlock` answers false when another unlock came first.
+pub(super) fn handle_seen_with(
+    kind: CGEventType,
+    cg: &CGEvent,
+    emergency_unlock: impl FnOnce(LockId) -> bool,
+) -> bool {
     let ev = classify(kind, cg);
     if ev == LockEvent::Ours {
         return false;
@@ -306,6 +315,7 @@ pub(super) fn handle_seen(kind: CGEventType, cg: &CGEvent) -> bool {
             return false;
         };
         let now_ms = crate::num::elapsed_ms(*started);
+        crate::mac::real_input::note_user_activity();
         let action = lock.see(ev, now_ms);
         (action, *id, *saved_pointer, lock.held_mods())
     };
@@ -327,18 +337,17 @@ pub(super) fn handle_seen(kind: CGEventType, cg: &CGEvent) -> bool {
             if matches!(ev, LockEvent::Modifiers { .. }) {
                 update_held_stop_mods(held_mods);
             }
-            crate::mac::real_input::note_user_activity();
             true
         }
         LockAction::UnlockStopChord => {
-            if unlock_matching(Some(id), true) {
+            if emergency_unlock(id) {
                 tracing::info!("input lock: Stop chord unlocked immediately on tap thread");
                 dispatch_stop_chord();
             }
             true
         }
         LockAction::UnlockExpired(boundary) => {
-            if unlock_matching(Some(id), true) {
+            if emergency_unlock(id) {
                 tracing::warn!("input lock: dead-man timeout unlocked on tap thread");
                 dispatch_timeout();
             }

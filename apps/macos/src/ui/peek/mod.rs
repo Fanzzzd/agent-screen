@@ -9,7 +9,7 @@ mod tile;
 mod tests;
 
 pub(crate) use add::Remind;
-pub(crate) use tile::{Slide, thumb_height, waiting};
+pub(crate) use tile::{Slide, close_label, thumb_height, waiting};
 
 use add::add_tiles;
 use phone_tile::phone_tile;
@@ -43,7 +43,7 @@ const MIN_TILE: f32 = 120.;
 
 /// With displays or phones around, New Display and Add Device stack in a
 /// narrow column at the end.
-const NARROW: f32 = 44.;
+const NARROW: f32 = 124.;
 /// With no displays or phones yet, New Display and Add Device sit side by side.
 const EMPTY_ADD_TILE: f32 = 156.;
 const WIDE_ADD: f32 = EMPTY_ADD_TILE * 2. + SPACING;

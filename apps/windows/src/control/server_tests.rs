@@ -1,5 +1,6 @@
 use super::*;
 use crate::core::tests::MockBackend;
+use std::time::Duration;
 use tokio::io::AsyncBufReadExt as _;
 
 #[tokio::test]

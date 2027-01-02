@@ -104,6 +104,24 @@ pub(crate) const fn map_atspi_role(role_id: u32) -> RoleKind {
     }
 }
 
+#[cfg(target_os = "linux")]
+impl RoleKind {
+    pub(crate) fn face(self, label: Option<&str>) -> agent_screen_model::numbers::Face {
+        let (Self::Named(role) | Self::Container(role)) = self;
+        agent_screen_model::numbers::Face::from_tree_role(
+            if role == "text" { "textarea" } else { role },
+            label,
+        )
+    }
+}
+
+/// Whether an element of the role shows its children only inside its frame:
+/// `LIST`, `SCROLL_PANE`, `TABLE`, `TREE`, `TREE_TABLE`, `VIEWPORT` and `LIST_BOX`.
+#[cfg(target_os = "linux")]
+pub(crate) const fn hides_overflow(role_id: u32) -> bool {
+    matches!(role_id, 31 | 49 | 55 | 65 | 66 | 68 | 98)
+}
+
 /// True when the AT-SPI2 role is a password field (`ATSPI_ROLE_PASSWORD_TEXT`).
 pub(crate) const fn is_password_role(role_id: u32) -> bool {
     role_id == ROLE_PASSWORD_TEXT

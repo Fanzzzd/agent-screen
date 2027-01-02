@@ -4,7 +4,8 @@ use super::Args;
 use crate::control::agent::Params;
 use crate::control::agent::launch::open_target;
 use crate::control::server::{ControlError, cast};
-use crate::model::{Disposition, FrameRequest};
+use crate::model::{DisplayId, Disposition, FrameRequest};
+use agent_screen_mcp::protocol::OwnWindowRequest;
 use agent_screen_model::access;
 use agent_screen_model::tree::{Completeness, Scope};
 use agent_screen_model::{watch, window_turn};
@@ -96,6 +97,25 @@ pub(in crate::control) fn launch_target_params(
         .ok_or_else(|| ControlError::invalid("app is required"))?;
     let open = fields.open.map(|t| open_target(&t)).transpose()?;
     Ok(LaunchTargetParams { app, open })
+}
+
+/// What an `OwnWindowRequest` asks for.
+pub(in crate::control) struct OwnWindow {
+    pub(in crate::control) app: Option<String>,
+    pub(in crate::control) window: Option<u32>,
+    pub(in crate::control) first: Option<DisplayId>,
+}
+
+pub(in crate::control) fn own_window(p: &Args<'_>) -> Option<OwnWindow> {
+    let id = |key| {
+        let id = p.raw().get(key)?.as_u64()?;
+        u32::try_from(id).ok()
+    };
+    OwnWindowRequest::is(p.raw()).then(|| OwnWindow {
+        app: p.string("ownWindowOf").filter(|s| !s.is_empty()),
+        window: id("ownWindow"),
+        first: id("firstDisplay"),
+    })
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -244,10 +264,19 @@ pub(in crate::control) fn read_scope(p: &Args<'_>) -> Result<Scope, ControlError
     })
 }
 
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+/// The one element to number instead of the whole tree.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(in crate::control) struct FindParams {
+    pub(in crate::control) name: String,
+    /// The row the element is in, where it is in one.
+    pub(in crate::control) row: bool,
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
 pub(in crate::control) struct WindowStateParams {
     pub(in crate::control) scope: Scope,
     pub(in crate::control) want_image: bool,
+    pub(in crate::control) find: Option<FindParams>,
     pub(in crate::control) window_id: Option<i64>,
 }
 
@@ -257,6 +286,10 @@ pub(in crate::control) fn window_state_params(
     Ok(WindowStateParams {
         scope: read_scope(p)?,
         want_image: p.raw().get("image") != Some(&Value::Bool(false)),
+        find: p.string("find").map(|name| FindParams {
+            name,
+            row: p.raw().get("row") == Some(&Value::Bool(true)),
+        }),
         window_id: p.int("windowId"),
     })
 }
@@ -266,6 +299,15 @@ pub(in crate::control) struct ElementActionBody {
     pub(in crate::control) element: i64,
     pub(in crate::control) action: String,
     pub(in crate::control) value: Option<String>,
+}
+
+pub(in crate::control) fn reads_element(p: &Args<'_>) -> bool {
+    use agent_screen_model::direct_input::{ElementOpKind, classify_element_action};
+    p.raw()
+        .get("action")
+        .and_then(Value::as_str)
+        .and_then(classify_element_action)
+        == Some(ElementOpKind::ReadOnly)
 }
 
 pub(in crate::control) fn element_action_body(
@@ -290,7 +332,7 @@ pub(in crate::control) fn real_input_param(
         Some(Value::Bool(value)) => Some(*value),
         Some(_) => return Err(ControlError::invalid("realInput must be true or false")),
     };
-    if real_input.is_some() && !matches!(action, "press" | "right_click") {
+    if real_input == Some(true) && !matches!(action, "press" | "right_click") {
         return Err(ControlError::invalid(
             "real_input applies to right_click or press on a menu item of an Electron app's menu bar",
         ));
@@ -324,10 +366,10 @@ pub(in crate::control) fn element_operation(p: &Args<'_>) -> String {
     format!("elementAction {call}")
 }
 
-/// Copy session and negotiation metadata from an `elementAction` request into
+/// Copy the session, the pictures it has and negotiation metadata from an `elementAction` request into
 /// the synthesized `click` parameters queued on its behalf.
 pub(in crate::control) fn copy_element_click_context(p: &Args<'_>, params: &mut Params) {
-    for key in ["sessionKey", "purpose", "expectSeconds"] {
+    for key in ["sessionKey", super::SAW_SHOTS, "purpose", "expectSeconds"] {
         if let Some(value) = p.raw().get(key) {
             params.insert(key.into(), value.clone());
         }

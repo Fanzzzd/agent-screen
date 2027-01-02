@@ -1,6 +1,5 @@
 use super::*;
 
-use super::super::Typed;
 use super::super::borrow::{
     FocusWait, HOLD_UNAVAILABLE, OBSERVER_UNAVAILABLE, SetupStop, SourceWait,
     acquire_target_focus_with, capture_baseline_and_admit, may_borrow_with, start_hold_for_borrow,
@@ -12,20 +11,6 @@ use super::super::source::{restore_source_with, switch_source_with};
 use crate::mac::real_input::ObserverToken;
 use agent_screen_model::ime::BorrowStop;
 use std::time::Duration;
-
-#[test]
-fn burst_of_posts_never_causes_a_false_stop_during_live_borrow() {
-    // Other agents post every 1 ms (exceeding any small post ring): live
-    // borrows use observer seq + untapped HID counter, never the post ring.
-    let mut script = Script {
-        watching: true,
-        others_post_every: Some(ms(1)),
-        focus_read: ms(3),
-        ..Script::default()
-    };
-    assert_eq!(run(&mut script, MAX_BORROW_KEYS, Mode::Ask), Typed::All);
-    assert_eq!(script.posts.len(), 2 * MAX_BORROW_KEYS);
-}
 
 #[test]
 fn baseline_captured_before_admit_catches_mid_admission_touch_and_outage() {

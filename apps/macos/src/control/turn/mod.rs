@@ -3,7 +3,7 @@
 //! reply carries, and the moves `window_turn` decides.
 //!
 //! The model decides; this side counts calls, moves windows one at a time
-//! with `agent::transfer_window`, and answers `place_window` for a window
+//! with `agent::Transfer`, and answers `place_window` for a window
 //! another live session has.
 
 use super::off;
@@ -321,12 +321,6 @@ pub(crate) fn display_ended(core: &mut Core, id: DisplayId) -> Vec<u32> {
         tracing::info!("display {id}: windows {due:?} move on by turn as it ends");
     }
     due
-}
-
-/// Return any Handover on an ended display whose end-of-display return was
-/// deferred only because a Window Turn was due or in flight (#414).
-pub(crate) fn reconcile_ended_handovers(c: &mut Core, cx: &mut gpui::Context<Core>) {
-    c.return_deferred_end_handovers(cx);
 }
 
 /// Kick the mover from a model change outside a call.

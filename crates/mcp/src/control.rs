@@ -13,15 +13,20 @@
 //! The MCP server runs in the app and reaches it through an in-process
 //! stream; a v1 process (ADR 0021) reaches it through the control socket.
 
+mod app_notes;
 mod error;
 mod launch;
+pub(crate) mod pictures;
+mod trees;
 
+pub use app_notes::answer_app_notes;
 pub use error::{AbortOnDrop, Abortable, ControlError, ErrorCode};
+
+pub(crate) use trees::SeenTree;
 
 use crate::endpoint::{self, Reader, Writer};
 use crate::ledger::Ledger;
 use crate::protocol::ControlMethod;
-use agent_screen_model::tree::{Scope, TreeBaselines, TreeSnapshot};
 use rustc_hash::FxHashMap;
 use serde::Serialize;
 use serde_json::{Map, Value, json};
@@ -37,6 +42,7 @@ type Reply = Result<Object, ControlError>;
 
 struct Connection {
     writer: Mutex<Writer>,
+    shutdown: CancellationToken,
     pending: Arc<parking_lot::Mutex<FxHashMap<u64, oneshot::Sender<Reply>>>>,
     open: Arc<AtomicBool>,
     _receive_task: Option<AbortOnDrop<tokio::task::AbortHandle>>,
@@ -52,12 +58,16 @@ pub enum AppLink {
     /// The app's own connection handler, in the app's process: the MCP host.
     /// Each call opens one connection.
     InProcess(Arc<dyn Fn() -> (Reader, Writer) + Send + Sync>),
+    /// One session stream (None) plus disposable input streams (Some).
+    /// All streams share the session's display ownership.
+    Session(Arc<dyn Fn(Option<CancellationToken>) -> (Reader, Writer) + Send + Sync>),
 }
 
 impl AppLink {
     async fn connect(&self, start: bool) -> Result<(Reader, Writer), ControlError> {
         match self {
             Self::InProcess(open) => Ok(open()),
+            Self::Session(open) => Ok(open(None)),
             Self::Socket => match endpoint::connect().await {
                 Ok(ends) => Ok(ends),
                 // The app isn't running: start it, as the user would, and
@@ -109,13 +119,23 @@ pub struct Control {
     /// The displays sessions made here and the apps they started, for a
     /// display that ended when the app quit.
     ledger: Arc<Ledger>,
-    /// The last element tree snapshot each window sent, by display, window and
-    /// read scope, for `act_on_element`'s changes and `wait_for_change`.
-    trees: parking_lot::Mutex<TreeBaselines>,
+    trees: parking_lot::Mutex<trees::Trees>,
+    pictures: Arc<parking_lot::Mutex<pictures::Pictures>>,
     /// The App Notes each session was shown (ADR 0037).
     notes_seen: crate::session::NotesSeen,
+    /// Where each session's `operate` left off.
+    operating: parking_lot::Mutex<std::collections::HashMap<String, Operating>>,
     /// Cancels background tasks owned by this `Control` when dropped.
     cancel: CancellationToken,
+}
+
+/// Where a session's `operate` works.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) struct Operating {
+    pub(crate) display: i64,
+    pub(crate) window: i64,
+    /// The display's front window when the session last saw it.
+    pub(crate) front: Option<i64>,
 }
 
 impl Drop for Control {
@@ -275,7 +295,9 @@ impl Control {
             greeting: parking_lot::Mutex::default(),
             ledger,
             trees: parking_lot::Mutex::default(),
+            pictures: Arc::default(),
             notes_seen: crate::session::NotesSeen::default(),
+            operating: parking_lot::Mutex::default(),
             cancel: CancellationToken::new(),
         }
     }
@@ -288,31 +310,16 @@ impl Control {
         &self.notes_seen
     }
 
-    /// Record a window's latest tree snapshot and return the baseline to diff
-    /// against. Truncated snapshots never overwrite a complete baseline.
-    pub fn record_tree(
-        &self,
-        display: i64,
-        window: i64,
-        scope: Scope,
-        snapshot: TreeSnapshot,
-    ) -> Option<TreeSnapshot> {
-        self.trees.lock().record(display, window, scope, snapshot)
+    pub(crate) fn operating(&self, session: &str) -> Option<Operating> {
+        self.operating.lock().get(session).copied()
     }
 
-    /// A window's latest stored tree snapshot in a scope.
-    pub fn last_tree(&self, display: i64, window: i64, scope: Scope) -> Option<TreeSnapshot> {
-        self.trees.lock().get(display, window, scope).cloned()
+    pub(crate) fn operates(&self, session: &str, at: Operating) {
+        self.operating.lock().insert(session.to_string(), at);
     }
 
-    /// Drop every cached tree baseline for a window that closed or left.
-    pub fn invalidate_window_trees(&self, display: i64, window: i64) {
-        self.trees.lock().invalidate_window(display, window);
-    }
-
-    /// Drop every cached tree baseline for a display that ended.
-    pub fn invalidate_display_trees(&self, display: i64) {
-        self.trees.lock().invalidate_display(display);
+    pub(crate) fn operates_nowhere(&self, session: &str) {
+        self.operating.lock().remove(session);
     }
 
     /// Invoke a production control method with a typed serializable request.
@@ -321,7 +328,7 @@ impl Control {
         method: ControlMethod,
         params: &R,
     ) -> Result<Object, ControlError> {
-        self.call_inner(method, params, None, &CancellationToken::new())
+        self.call_inner(method, params, OnCancel::Ignore, &CancellationToken::new())
             .await
     }
 
@@ -332,13 +339,24 @@ impl Control {
         params: &R,
         cancel: &CancellationToken,
     ) -> Result<Object, ControlError> {
-        self.call_inner(method, params, None, cancel).await
+        self.call_inner(method, params, OnCancel::Ignore, cancel)
+            .await
+    }
+
+    pub(crate) async fn call_cancellable_wait<R: Serialize>(
+        &self,
+        method: ControlMethod,
+        params: &R,
+        cancel: &CancellationToken,
+    ) -> Result<Object, ControlError> {
+        self.call_inner(method, params, OnCancel::Disconnect, cancel)
+            .await
     }
 
     /// Invoke a long-running wait control method, sending `cancel_method` on
     /// the same open connection if `cancel` fires after the wait request was
     /// written to the wire.
-    pub async fn call_cancellable_wait<R: Serialize, C: Serialize>(
+    pub async fn call_with_cancel_method<R: Serialize, C: Serialize>(
         &self,
         method: ControlMethod,
         params: &R,
@@ -348,15 +366,20 @@ impl Control {
     ) -> Result<Object, ControlError> {
         let cancel_value = serde_json::to_value(cancel_params)
             .map_err(|e| ControlError::new("failed", e.to_string()))?;
-        self.call_inner(method, params, Some((cancel_method, cancel_value)), cancel)
-            .await
+        self.call_inner(
+            method,
+            params,
+            OnCancel::Send(cancel_method, cancel_value),
+            cancel,
+        )
+        .await
     }
 
     async fn call_inner<R: Serialize>(
         &self,
         method: ControlMethod,
         params: &R,
-        on_cancel: Option<(ControlMethod, Value)>,
+        on_cancel: OnCancel,
         cancel: &CancellationToken,
     ) -> Result<Object, ControlError> {
         if cancel.is_cancelled() {
@@ -369,11 +392,32 @@ impl Control {
             () = cancel.cancelled() => return Err(ControlError::cancelled()),
             res = self.open() => res?,
         };
-        match self.call_wire(&connection, method, value, cancel).await? {
+        if let (OnCancel::Disconnect, AppLink::Session(open)) = (&on_cancel, &self.link) {
+            let token = cancel.child_token();
+            let (reader, writer) = open(Some(token.clone()));
+            let _end = token.drop_guard();
+            return self
+                .call_on_cancellable(&attach(reader, writer), method, value, cancel)
+                .await;
+        }
+        let outcome = self.call_wire(&connection, method, value, cancel).await;
+        if matches!(outcome, Ok(WireCall::CancelledAfterSend))
+            && matches!(on_cancel, OnCancel::Disconnect)
+        {
+            invalidate(&connection, "the input wait was cancelled");
+        }
+        if !connection.open.load(Ordering::Acquire) {
+            let mut slot = self.connection.lock().await;
+            if slot.as_ref().is_some_and(|c| Arc::ptr_eq(c, &connection)) {
+                *slot = None;
+                self.forget_trees();
+            }
+        }
+        match outcome? {
             WireCall::Replied(reply) => reply,
             WireCall::CancelledBeforeSend => Err(ControlError::cancelled()),
             WireCall::CancelledAfterSend => {
-                if let Some((cancel_method, cancel_value)) = on_cancel {
+                if let OnCancel::Send(cancel_method, cancel_value) = on_cancel {
                     self.send_cancel_bounded(
                         &connection,
                         cancel_method,
@@ -438,6 +482,7 @@ impl Control {
         params: Value,
         cancel: &CancellationToken,
     ) -> Result<WireCall, ControlError> {
+        let of = (params["displayId"].as_i64(), params.get("region").is_some());
         let (id, rx) = match self
             .send_cancellable(connection, method, params, cancel)
             .await?
@@ -455,6 +500,9 @@ impl Control {
             }
             reply = rx => reply.unwrap_or_else(|_| Err(closed("the connection dropped"))),
         };
+        if let Ok(reply) = &mut reply {
+            self.note_reply(method, of, reply);
+        }
         collect_reply_turns(&mut reply);
         Ok(WireCall::Replied(reply))
     }
@@ -469,7 +517,7 @@ impl Control {
         if cancel.is_cancelled() {
             return Ok(SentRequest::CancelledBeforeWrite);
         }
-        let params = with_session(params);
+        let params = self.with_pictures(with_session(params));
         let id = self.next_id.fetch_add(1, Ordering::Relaxed) + 1;
         let mut line =
             serde_json::to_vec(&json!({ "id": id, "method": method.as_ref(), "params": params }))
@@ -478,6 +526,7 @@ impl Control {
         let mut writer = tokio::select! {
             biased;
             () = cancel.cancelled() => return Ok(SentRequest::CancelledBeforeWrite),
+            () = connection.shutdown.cancelled() => return Err(closed("the connection closed")),
             guard = connection.writer.lock() => guard,
         };
         if cancel.is_cancelled() {
@@ -489,7 +538,7 @@ impl Control {
             // comes after the drain hears the connection closed, instead of
             // waiting for an answer that never comes.
             let mut pending = connection.pending.lock();
-            if !connection.open.load(Ordering::Relaxed) {
+            if !connection.open.load(Ordering::Acquire) {
                 return Err(closed("the connection closed"));
             }
             pending.insert(id, tx);
@@ -500,6 +549,7 @@ impl Control {
                 invalidate(connection, "the connection closed after a cancelled write");
                 return Ok(SentRequest::CancelledDuringWrite);
             }
+            () = connection.shutdown.cancelled() => return Err(closed("the connection closed")),
             res = writer.write_all(&line) => res,
         };
         if let Err(error) = write_result {
@@ -537,7 +587,7 @@ impl Control {
                         .lock()
                         .await
                         .as_ref()
-                        .is_some_and(|c| c.open.load(Ordering::Relaxed));
+                        .is_some_and(|c| c.open.load(Ordering::Acquire));
                     if !open {
                         let _ = control.open_running().await;
                     }
@@ -546,7 +596,7 @@ impl Control {
         }
         *self.greeting.lock() = Some((method, params));
         let slot = self.connection.lock().await;
-        if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Relaxed)) {
+        if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Acquire)) {
             self.send_greeting(connection).await;
             return;
         }
@@ -567,7 +617,12 @@ impl Control {
             return;
         };
         line.push(b'\n');
-        connection.writer.lock().await.write_all(&line).await.ok();
+        connection
+            .shutdown
+            .run_until_cancelled(async {
+                connection.writer.lock().await.write_all(&line).await.ok();
+            })
+            .await;
     }
 
     async fn open_running(&self) -> Option<Arc<Connection>> {
@@ -580,16 +635,25 @@ impl Control {
 
     async fn open_with(&self, start: bool) -> Result<Arc<Connection>, ControlError> {
         let mut slot = self.connection.lock().await;
-        if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Relaxed)) {
+        if let Some(connection) = slot.as_ref().filter(|c| c.open.load(Ordering::Acquire)) {
             return Ok(connection.clone());
         }
         let (reader, writer) = self.link.connect(start).await?;
+        if slot.is_some() {
+            self.forget_trees();
+        }
         self.ledger.connected();
         let connection = attach(reader, writer);
         self.send_greeting(&connection).await;
         *slot = Some(connection.clone());
         Ok(connection)
     }
+}
+
+enum OnCancel {
+    Ignore,
+    Disconnect,
+    Send(ControlMethod, Value),
 }
 
 enum SentRequest {
@@ -613,7 +677,7 @@ fn drain_pending(
     reason: &str,
 ) {
     let mut pending = pending.lock();
-    open.store(false, Ordering::Relaxed);
+    open.store(false, Ordering::Release);
     for (_, reply) in pending.drain() {
         reply.send(Err(closed(reason))).ok();
     }
@@ -621,18 +685,22 @@ fn drain_pending(
 
 fn invalidate(connection: &Connection, reason: &str) {
     drain_pending(&connection.pending, &connection.open, reason);
+    connection.shutdown.cancel();
 }
 
 fn attach(reader: Reader, writer: Writer) -> Arc<Connection> {
     let pending: Arc<parking_lot::Mutex<FxHashMap<u64, oneshot::Sender<Reply>>>> = Arc::default();
     let open = Arc::new(AtomicBool::new(true));
-    let receive_task = tokio::spawn(receive(
-        BufReader::new(reader),
-        pending.clone(),
-        open.clone(),
-    ));
+    let shutdown = CancellationToken::new();
+    let reader_shutdown = shutdown.clone();
+    let replies = receive(BufReader::new(reader), pending.clone(), open.clone());
+    let receive_task = tokio::spawn(async move {
+        reader_shutdown.run_until_cancelled(replies).await;
+        reader_shutdown.cancel();
+    });
     Arc::new(Connection {
         writer: Mutex::new(writer),
+        shutdown,
         pending,
         open,
         _receive_task: Some(AbortOnDrop(receive_task.abort_handle())),

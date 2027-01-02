@@ -4,7 +4,13 @@
 # says in the job's annotation. A test that failed, a step that failed and
 # a run cancelled by a newer push are left alone, and so is a pull
 # request's run once the pull request has a newer one: its rerun would
-# join the pull request's concurrency group and cancel the newer run.
+# join the pull request's concurrency group and cancel the newer run. For
+# the same reason, a run cancelled before any job started stays cancelled.
+# CI's run on main is left alone once main has a newer one, which tests the
+# same changes and more (ci-main-paths.sh).
+#
+# A rerun starts only once the attempt before it ended, so a run never
+# holds two Macs.
 #
 # A rerun started with GITHUB_TOKEN fires workflow_run again when it
 # finishes (canonical/snapd's bot attempts 2 to 5 of Tests run
@@ -12,14 +18,14 @@
 # attempt before), so MAX_ATTEMPTS is what bounds the reruns.
 #
 # Usage: rerun-unassigned.sh <run id> | --scheduled
-# Env: GH_TOKEN, GITHUB_REPOSITORY; MAX_ATTEMPTS (default 3: two reruns);
+# Env: GH_TOKEN, GITHUB_REPOSITORY; MAX_ATTEMPTS (default 6 for CI, 3 for
+# the rest, which build for much longer once a Mac takes them);
 # DRY_RUN=1 prints the verdict without rerunning; ATTEMPT picks an older
 # attempt, with DRY_RUN, to check the verdict on past runs.
 set -euo pipefail
 
 run="$1"
 repo="${GITHUB_REPOSITORY:?}"
-max="${MAX_ATTEMPTS:-3}"
 unassigned='was not acquired by Runner'
 # CI's summary job fails whenever another job failed. Without a runner
 # annotation of its own it says nothing about why, and a rerun of the
@@ -27,17 +33,18 @@ unassigned='was not acquired by Runner'
 summary='CI passed'
 
 if [[ "$run" == --scheduled ]]; then
-  # Only CI waits. A delayed Release could overwrite a newer Homebrew cask.
+  # CI's last retry, and any the completed event missed. Not Release: a
+  # delayed one could overwrite a newer Homebrew cask.
   since="$(jq -nr 'now - 86400 | todate')"
   ids="$(gh api --paginate --method GET "repos/$repo/actions/workflows/ci.yml/runs" \
     -f created=">=$since" -f per_page=100 |
-    jq -r '.workflow_runs[] | select(.run_attempt == 2 and .status == "completed"
+    jq -r '.workflow_runs[] | select(.run_attempt < 6 and .status == "completed"
       and (.conclusion == "failure" or .conclusion == "cancelled")
-      and (.updated_at | fromdate) <= (now - 1200)) | .id')"
+      and (.updated_at | fromdate) <= (now - 1200)) | "\(.id):\(.run_attempt)"')"
   failed=0
-  for id in $ids; do
+  for found in $ids; do
     # Re-read the run before acting. It may have been retried manually.
-    EXPECT_ATTEMPT=2 "$0" "$id" || failed=1
+    EXPECT_ATTEMPT="${found#*:}" "$0" "${found%%:*}" || failed=1
   done
   exit "$failed"
 fi
@@ -45,6 +52,7 @@ fi
 IFS=$'\t' read -r latest_attempt event head_branch workflow_id workflow_name status conclusion < <(
   gh api "repos/$repo/actions/runs/$run" --jq '[.run_attempt, .event, .head_branch, .workflow_id, .name, .status, .conclusion] | @tsv')
 attempt="$latest_attempt"
+max="${MAX_ATTEMPTS:-$([[ "$workflow_name" == CI ]] && echo 6 || echo 3)}"
 if [[ "${DRY_RUN:-0}" == 1 && -n "${ATTEMPT:-}" ]]; then
   attempt="$ATTEMPT"
 elif [[ "$latest_attempt" != "${EXPECT_ATTEMPT:-1}" || "$status" != completed ||
@@ -56,6 +64,14 @@ jobs="$(gh api --paginate "repos/$repo/actions/runs/$run/attempts/$attempt/jobs?
   --jq '.jobs[] | select(.conclusion == "failure" or .conclusion == "cancelled" or .conclusion == "timed_out") | "\(.id)\t\(.name)"')"
 
 if [[ -z "$jobs" ]]; then
+  # A run cancelled while it waited for its concurrency group has no jobs.
+  # A newer run took its place, or someone cancelled it. A rerun would wait
+  # in the group again and cancel whichever run waits there now.
+  if [[ "$conclusion" == cancelled &&
+        "$(gh api "repos/$repo/actions/runs/$run/attempts/$attempt/jobs?per_page=1" --jq .total_count)" == 0 ]]; then
+    echo "Run $run attempt $attempt: cancelled before any job started; not rerunning, which could cancel a newer waiting run."
+    exit 0
+  fi
   echo "Run $run attempt $attempt: no failed or cancelled job."
   exit 0
 fi
@@ -94,6 +110,14 @@ if [[ "$event" == pull_request ]]; then
     -f event=pull_request -f branch="$head_branch" -f per_page=1 --jq '.workflow_runs[0].id')"
   if [[ "$newest" != "$run" ]]; then
     echo "Run $run is not the latest PR run for $head_branch ($newest). Skipping."
+    exit 0
+  fi
+fi
+if [[ "$workflow_name" == CI && "$event" == push && "$head_branch" == main ]]; then
+  newest="$(gh api --method GET "repos/$repo/actions/workflows/$workflow_id/runs" \
+    -f event=push -f branch=main -f per_page=1 --jq '.workflow_runs[0].id')"
+  if [[ "$newest" != "$run" ]]; then
+    echo "Run $run is not the latest CI run on main ($newest), which tests its changes. Skipping."
     exit 0
   fi
 fi

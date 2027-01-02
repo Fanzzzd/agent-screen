@@ -4,13 +4,14 @@
 //! it is off every claimed display.
 
 use agent_screen_model::claims::{
-    AfterLeaving, Claims, MoveClaim, MoveFor, Publication, WorkspaceReturn, after_leaving,
-    move_claim,
+    AfterLeaving, AfterRelease, Claims, MoveClaim, MoveFor, Publication, WorkspaceReturn,
+    after_leaving, move_claim,
 };
 use agent_screen_model::stranding::{Held, Sighting, stranded};
 use parking_lot::Mutex;
 use std::time::{Duration, Instant};
 
+pub(crate) mod gate;
 pub(crate) mod providers;
 pub(crate) use providers::{DisplayClaims, OwnerReservationError, WindowOwnerClaims};
 
@@ -27,6 +28,44 @@ fn change(apply: impl FnOnce(&mut Claims) -> bool) {
 
 fn write(claims: &Claims) -> std::io::Result<()> {
     providers::publish(claims).map_err(std::io::Error::other)
+}
+
+/// The claims, handed to `holder` for the app's next run.
+#[derive(Default, serde::Serialize, serde::Deserialize)]
+pub(crate) struct Handed {
+    /// Each claimed window with its display.
+    windows: Vec<(u32, u32)>,
+    providers: Vec<Vec<String>>,
+}
+
+/// Claim everything as `holder` too, so no window manager takes the windows
+/// while the app restarts.
+pub(crate) fn hand_over(holder: u32) -> Handed {
+    let claims = CLAIMS.lock();
+    Handed {
+        windows: claims.desired().windows().collect(),
+        providers: providers::hand_over(claims.desired(), holder),
+    }
+}
+
+/// Claim what the last run had claimed on `displays`, in one change, and
+/// remove what it handed over.
+pub(crate) fn take_back(handed: &Handed, displays: &[u32]) {
+    change(|c| {
+        for &display in displays {
+            c.add_display(display);
+        }
+        for &(window, display) in &handed.windows {
+            c.claim(window, display);
+        }
+        true
+    });
+    providers::take_back(&handed.providers);
+}
+
+/// Nothing takes over what `hand_over` gave after all.
+pub(crate) fn drop_handed(handed: &Handed) {
+    providers::take_back(&handed.providers);
 }
 
 pub(crate) fn add_display(display: u32) {
@@ -335,6 +374,44 @@ pub(crate) fn is_off_or_filed(window: u32, moved: bool, mut filed: impl FnMut() 
     }
 }
 
+/// Check both sides of publication, outside the lock. An app can show
+/// its window again without changing the generation of our claim.
+pub(crate) fn release_if_closed(
+    display: u32,
+    window: u32,
+    closed: impl FnOnce() -> bool,
+    after_release: impl FnOnce() -> AfterRelease,
+) -> Option<bool> {
+    let observed = with_desired(|c| c.generation_of(window));
+    if !closed() {
+        return None;
+    }
+    let mut released = false;
+    change(|c| {
+        released = c.closed_before_return(display, window, observed);
+        released && observed.is_some()
+    });
+    if !released {
+        return Some(false);
+    }
+    let after = after_release();
+    let generation = {
+        let mut claims = CLAIMS.lock();
+        match claims.reconcile_return(display, window, after, write) {
+            Err(error) => {
+                tracing::warn!("claims: could not reconcile window {window}: {error}");
+                return Some(false);
+            }
+            Ok(Some(done)) => return Some(done),
+            Ok(None) => claims.published().generation_of(window),
+        }
+    };
+    let ready = generation.is_some()
+        && window_confirmed(window)
+        && with_desired(|c| c.generation_of(window) == generation);
+    (!ready).then_some(false)
+}
+
 /// After a move meant to take a window off the claimed displays: release it
 /// once it is off all of them, and say whether it is. A failed move, or a
 /// window still on one, keeps its claim. Blocking.
@@ -354,11 +431,6 @@ pub(crate) fn release_once_off(window: u32, moved: bool) -> bool {
         returned
     });
     returned
-}
-
-/// A window that stays where it is on one of the claimed displays.
-pub(crate) fn claim(window: u32, display: u32) -> bool {
-    claim_confirmed(window, display)
 }
 
 /// Claim a window that stays on a claimed display, and say whether the
@@ -417,10 +489,18 @@ pub(crate) fn touch() {
     }
 }
 
-/// Withdraw every provider's claim. On quit the window manager treats what is
-/// left as the user's.
+/// Withdraw every provider's claim, after a panic. The window manager treats
+/// what is left as the user's.
 pub(crate) fn delete() {
     providers::withdraw_all();
+}
+
+/// `delete`, as the app quits: no claim file comes after it, not even from
+/// a write under way on another thread. Such a write may hold `CLAIMS` or a
+/// provider's own lock for as long as the disk takes, so this takes neither,
+/// and waits at most `within` for a file being renamed into place.
+pub(crate) fn close(within: Duration) {
+    providers::close(Instant::now() + within);
 }
 
 /// Write the claims again, after a panic the app lived through removed

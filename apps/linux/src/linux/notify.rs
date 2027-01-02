@@ -6,7 +6,7 @@
 
 use std::collections::HashMap;
 use std::time::Duration;
-use zbus::zvariant::Value;
+use zbus::Variant;
 
 const NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -14,10 +14,10 @@ const NOTIFY_TIMEOUT: Duration = Duration::from_secs(2);
 pub(crate) async fn send_notification(summary: &str, body: &str, urgent: bool) {
     let work = async {
         let conn = zbus::Connection::session().await?;
-        let mut hints: HashMap<&str, Value<'_>> = HashMap::new();
+        let mut hints: HashMap<&str, Variant<'_>> = HashMap::new();
         let urgency: u8 = if urgent { 2 } else { 1 };
-        hints.insert("urgency", Value::U8(urgency));
-        hints.insert("desktop-entry", Value::from("agent-screen"));
+        hints.insert("urgency", Variant::U8(urgency));
+        hints.insert("desktop-entry", Variant::from("agent-screen"));
         let actions: Vec<&str> = Vec::new();
         let _id: u32 = conn
             .call_method(

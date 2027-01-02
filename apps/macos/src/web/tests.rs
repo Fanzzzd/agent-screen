@@ -2,52 +2,13 @@
 
 use super::*;
 use crate::web::feed::{EncodedFrame, FeedHandle};
-use crate::web::http::{
-    ParsedRequest, format_mjpeg_part, page_response_head, parse_http_request, serve_connection,
-    write_stream_chunk_timeout,
-};
+use crate::web::http::{serve_connection, write_stream_chunk_timeout};
 use agent_screen_model::web_preview::PAGE_CSP;
 use std::sync::atomic::Ordering;
 use std::time::Instant;
 use tokio::io::{AsyncReadExt, AsyncWriteExt};
 use tokio::net::TcpStream;
 use tokio::sync::watch;
-
-#[test]
-fn http_request_parser_accepts_get_and_rejects_other_methods() {
-    let req = b"GET /d/0123456789abcdef0123456789abcdef/stream HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n";
-    assert_eq!(
-        parse_http_request(req),
-        Some(ParsedRequest::Get(
-            "/d/0123456789abcdef0123456789abcdef/stream"
-        ))
-    );
-    assert_eq!(
-        parse_http_request(b"POST /d/abc HTTP/1.1\r\n\r\n"),
-        Some(ParsedRequest::MethodNotAllowed)
-    );
-    assert_eq!(
-        parse_http_request(b"GET not-a-path HTTP/1.1\r\n\r\n"),
-        Some(ParsedRequest::BadRequest)
-    );
-    assert_eq!(parse_http_request(b"GET /incomplete"), None);
-}
-
-#[test]
-fn mjpeg_part_frames_content_length_and_trailing_boundary() {
-    let part = format_mjpeg_part(&[0xff, 0xd8, 0xff, 0xd9]);
-    let expected =
-        b"Content-Type: image/jpeg\r\nContent-Length: 4\r\n\r\n\xff\xd8\xff\xd9\r\n--frame\r\n";
-    assert_eq!(part, expected);
-}
-
-#[test]
-fn page_head_sends_real_content_security_policy_header() {
-    let head = page_response_head(512);
-    assert!(head.contains(&format!("Content-Security-Policy: {PAGE_CSP}\r\n")));
-    assert!(head.contains("Content-Type: text/html; charset=utf-8\r\n"));
-    assert!(head.contains("Cache-Control: no-store\r\n"));
-}
 
 fn test_feed_handle(
     generation: u64,

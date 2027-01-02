@@ -67,12 +67,53 @@ bool SSSetWindowHitRect(CGWindowID windowID, CGRect rect);
 /// the target window when routing scrolls.
 bool SSEventSetWindowLocation(CGEventRef event, CGPoint point);
 
+/// The id WindowServer would give the first tracking region of a process that
+/// starts now, or 0 when a symbol does not resolve.
+uint64_t SSNextTrackingRegion(void);
+
 /// SLEventSetIntegerValueField with a raw field index.
 bool SSEventSetIntegerField(CGEventRef event, uint32_t field, int64_t value);
+
+typedef struct {
+    uint32_t high;
+    uint32_t low;
+} SSProcessSerialNumber;
+
+/// The system lookups `SSResolveProcess` asks; a missing one is NULL. Each
+/// returns 0 on success.
+typedef struct {
+    int32_t (*windowOwner)(uint32_t connection, uint32_t window, uint32_t *owner);
+    int32_t (*connectionPSN)(uint32_t owner, SSProcessSerialNumber *psn);
+    int32_t (*processPID)(const SSProcessSerialNumber *psn, pid_t *pid);
+    int32_t (*processForPID)(pid_t pid, SSProcessSerialNumber *psn);
+} SSProcessLookups;
+
+/// The serial number of process `pid`, through its window `windowID` when that
+/// window is confirmed to be its own, and by pid otherwise (0 for no window).
+/// A hosted panel's service paired with its host's window is still the service.
+/// False, with `psn` untouched, when no lookup answers.
+bool SSResolveProcess(const SSProcessLookups *lookups, uint32_t connection, CGWindowID windowID,
+                      pid_t pid, SSProcessSerialNumber *psn);
 
 /// Make `windowID` the input target of `pid` without raising it or switching
 /// Spaces: defocus the current front process, then focus the target window.
 bool SSFocusWithoutRaise(pid_t pid, CGWindowID windowID);
+/// Like `SSFocusWithoutRaise`, also aborting when a hosted panel's host app
+/// (`hostPid`) is WindowServer's front process (#696).
+bool SSFocusWithoutRaiseForHost(pid_t pid, pid_t hostPid, CGWindowID windowID);
+/// Make `windowID` the key window of `pid`, a background app that takes
+/// itself for active. Raises nothing. False when `pid` or `hostPid` is in front.
+bool SSKeyForHost(pid_t pid, pid_t hostPid, CGWindowID windowID);
+/// Undo `SSFocusWithoutRaiseForHost`: AppKit in `pid` takes its app for
+/// inactive again. Same refusals.
+bool SSUnfocusForHost(pid_t pid, pid_t hostPid, CGWindowID windowID);
+/// Live WindowServer frontmost state for `pid` (via its own `windowID`, or 0 when
+/// that isn't known) and `hostPid`,
+/// resolving both PSNs before reading the front process (#696):
+/// returns 0 when confirmed background (neither target nor host is front),
+/// 1 when target or host is front, or -1 when front state cannot be determined
+/// (invalid pid, missing symbol, or failed PSN/front/comparison lookup).
+int32_t SSIsFrontForHost(pid_t pid, pid_t hostPid, CGWindowID windowID);
 bool SSMakeSelfFront(CGWindowID windowID);
 /// Make `pid` WindowServer's front process with `windowID` its key window,
 /// as the user's click on that window would: the front hold's hand-back.
@@ -119,6 +160,13 @@ int SSDisplaySpaces(char *out, int size);
 /// SLSCopySpacesForWindows: the ids of the Spaces that hold a window, up to
 /// `capacity`, into `out`; how many hold it, -1 if unknown.
 int SSWindowSpaceIDs(CGWindowID windowID, uint64_t *out, int capacity);
+/// SLSWindowQueryWindows: whether the window server has a window: 1 for one
+/// that is open, minimized, hidden or ordered out, 0 for one that closed, -1
+/// if unknown.
+int SSWindowExists(CGWindowID windowID);
+/// SLSWindowIteratorGetParentID: the window that `windowID` is attached to,
+/// 0 for none, into `parent`. False if unknown.
+bool SSWindowParent(CGWindowID windowID, CGWindowID *parent);
 /// Ask the window server to move another app's window to a Space, as
 /// yabai does since macOS 14.5: asynchronous, never focusing, raising or
 /// switching a Space. False when this macOS lacks the operation.

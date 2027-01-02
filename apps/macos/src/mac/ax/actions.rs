@@ -1,7 +1,7 @@
 use super::Element;
 use super::ffi::{
     Budget, application, attribute, element_attribute, elements_attribute, pid_of, set_attribute,
-    set_attribute_answer_if, settable, string_attribute, try_element_attribute,
+    set_attribute_answer_if, set_attribute_if, settable, string_attribute, try_element_attribute,
     try_string_attribute, window_id,
 };
 use super::guarded::{Outcome, write_action};
@@ -124,23 +124,9 @@ pub(crate) fn drag_slider(
     allowed: impl Fn() -> bool,
 ) -> Result<bool, String> {
     use agent_screen_model::substitute::{self, Slider};
-    let mut raw: *const AXUIElement = std::ptr::null();
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
-    let result = unsafe {
-        application(target.pid).copy_element_at_position(
-            crate::num::to_f32(from.0),
-            crate::num::to_f32(from.1),
-            NonNull::from(&mut raw),
-        )
-    };
-    if result != AXError::Success {
-        return Ok(false);
-    }
-    let Some(raw) = NonNull::new(raw.cast_mut()) else {
+    let Some(mut element) = element_at(target.pid, from) else {
         return Ok(false);
     };
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
-    let mut element = unsafe { CFRetained::from_raw(raw) };
     for _ in 0..8 {
         match string_attribute(&element, "AXRole").as_deref() {
             Some("AXSlider") => break,
@@ -189,13 +175,14 @@ pub(crate) fn drag_slider(
     let Some(value) = substitute::drag_value(slider, from, to, current) else {
         return Ok(false);
     };
-    if !allowed() {
-        return Err("The slider action stopped before setting its value; its window is no longer available for agent input.".into());
-    }
     let confirmed = || {
         number("AXValue").is_some_and(|read| substitute::confirmed(slider, current, value, read))
     };
-    if set_attribute(&element, "AXValue", &CFNumber::new_f64(value)) && confirmed() {
+    let set = set_attribute_if(&element, "AXValue", &CFNumber::new_f64(value), &allowed);
+    if set.is_none() {
+        return Err("The slider action stopped before setting its value; its window moved or is no longer available for agent input.".into());
+    }
+    if set == Some(true) && confirmed() {
         return Ok(true);
     }
     // Chromium reports the write as done and ignores it; its slider moves
@@ -212,10 +199,11 @@ pub(crate) fn drag_slider(
         if !substitute::step_closer(value, at, step) {
             break;
         }
-        if !allowed() {
-            return Err("The slider stopped moving partway; its window is no longer available for agent input. Inspect its current value before retrying.".into());
+        let stepped = perform_if(&element, action, &allowed);
+        if stepped.is_none() {
+            return Err("The slider stopped moving partway; its window moved or is no longer available for agent input. Inspect its current value before retrying.".into());
         }
-        if !perform(&element, action) {
+        if stepped == Some(false) {
             break;
         }
         let mut read = number("AXValue");

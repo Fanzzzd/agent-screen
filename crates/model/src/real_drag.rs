@@ -1,15 +1,29 @@
 //! A drag with the user's real pointer (ADR 0013, "Drags between
 //! windows"). A drag may run from one window to another on the same Agent
 //! Display, as a file from Finder onto a web page does (issue #166). A
-//! system drag session follows only the real pointer, so such a drag can't
-//! run in the background; it asks for the user's pointer instead.
+//! posted drag's system session lasts a few tens of milliseconds: enough for
+//! another window of the same app, too short for another app, so such a
+//! drag asks for the user's pointer instead.
 
 use crate::model::{Rect, WindowTarget};
 #[cfg(not(test))]
 use crate::prelude::*;
 
 /// Why a drag between two windows enters the Input Queue.
-pub const BETWEEN_WINDOWS: &str = "A drag from one window to another, such as a file onto a web page, needs a system drag session, which follows only the user's pointer, so it can't run in the background.";
+pub const BETWEEN_WINDOWS: &str = "The drag was sent in the background first, and the other window didn't take it. It can run with the user's pointer.";
+
+/// The same for a drag to another app or out of a web page, which isn't
+/// tried: a posted drag's session ends before another process answers it.
+pub const BETWEEN_APPS: &str = "A drag from one app's window to another's, such as a file onto a web page, needs a system drag session that lasts, which only the user's pointer keeps open, so it can't run in the background.";
+
+/// What the agent hears of a drag inside a window whose drop was refused.
+pub const REFUSED: &str = "Nothing took the drop: what was dragged went back to where it was. Take a screenshot and check the drop point. If the point is right, the same drag with real_input uses the user's pointer once they allow it.";
+
+/// What the agent hears when a drop's outcome didn't show.
+pub const UNSEEN: &str = "The drag was sent, but whether anything took the drop didn't show. Look at the window before you do anything else, and don't repeat the drag if it worked.";
+
+/// What the agent hears of a drag that wasn't tried.
+pub const UNKEPT: &str = "The drag was given up: the user's keyboard couldn't be kept theirs for it. The press may have worked as a click. Try the drag again.";
 
 /// A drag the user allowed, in global points: its display, its ends, and
 /// the windows under them when the agent asked. Both are the same window
@@ -27,6 +41,12 @@ pub struct Path {
 /// user's pointer: both ends lie on windows, and not the same one.
 pub fn between_windows(start: Option<WindowTarget>, end: Option<WindowTarget>) -> bool {
     matches!((start, end), (Some(a), Some(b)) if a != b)
+}
+
+/// Whether both windows are of one process, which can take its own drag in
+/// the background.
+pub fn within_app(start: Option<WindowTarget>, end: Option<WindowTarget>) -> bool {
+    matches!((start, end), (Some(a), Some(b)) if a.pid == b.pid)
 }
 
 /// Why the drag may not send its event at `at`, or None. `under` is the
@@ -154,6 +174,57 @@ pub fn rest_before_release(over_ms: u64) -> u64 {
     REST_MS.max(OVER_DROP_MS.saturating_sub(over_ms))
 }
 
+/// What a release at a point where one may go would reach.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
+pub struct Spot {
+    /// The window the press started in is there.
+    pub source: bool,
+    /// The window the press would end in is there.
+    pub drop: bool,
+    /// No window is there.
+    pub empty: bool,
+}
+
+/// Where on `display` the button of a press that has to stop goes up:
+/// back at `from`, where the pointer is (`current`), or at a point that
+/// drops nothing, one with no window first. Never a point off `display`:
+/// the pointer goes there, and other displays are the user's. `look` gives
+/// None where no release may go, as over a Protected App, and this gives
+/// None when that is so everywhere.
+pub fn release_point(
+    display: Rect,
+    (from, to): ((f64, f64), (f64, f64)),
+    current: (f64, f64),
+    look: impl Fn((f64, f64)) -> Option<Spot>,
+) -> Option<(f64, f64)> {
+    const CELLS: u32 = 5;
+    let on_display = |p| Some(p).filter(|p| display.contains(*p)).and_then(&look);
+    let back = on_display(from);
+    if back.is_some_and(|spot| spot.source) {
+        return Some(from);
+    }
+    let drops_nothing = |p| on_display(p).filter(|spot| !spot.drop);
+    if current != to && drops_nothing(current).is_some() {
+        return Some(current);
+    }
+    let along = |start: f64, length: f64, cell: u32| {
+        start + length * (f64::from(cell) + 0.5) / f64::from(CELLS)
+    };
+    let mut over_window = None;
+    for cell in 0..CELLS * CELLS {
+        let p = (
+            along(display.x, display.width, cell % CELLS),
+            along(display.y, display.height, cell / CELLS),
+        );
+        match drops_nothing(p) {
+            Some(spot) if spot.empty => return Some(p),
+            Some(_) => over_window = over_window.or(Some(p)),
+            None => {}
+        }
+    }
+    over_window.or_else(|| back.map(|_| from))
+}
+
 /// The index in `points` after which a drag between two windows waits for
 /// the source's system drag session: the first point `SESSION_AFTER` from
 /// the press, or the last point of a shorter drag.
@@ -185,6 +256,96 @@ mod tests {
         pid: 4,
         window_id: 40,
     };
+
+    const RELEASE_AREA: Rect = Rect::new(2000.0, 0.0, 1280.0, 800.0);
+
+    #[test]
+    fn a_release_never_leaves_the_display_for_the_users() {
+        let users = (500.0, 300.0);
+        let only_users_is_clear = |p| {
+            (!RELEASE_AREA.contains(p)).then(|| Spot {
+                source: p == users,
+                empty: true,
+                ..Spot::default()
+            })
+        };
+        let item = (2300.0, 300.0);
+        for ends in [(item, item), (users, item), (item, users)] {
+            for current in [item, users] {
+                assert_eq!(
+                    release_point(RELEASE_AREA, ends, current, only_users_is_clear),
+                    None,
+                    "{ends:?} {current:?}"
+                );
+            }
+        }
+        let gone = Rect::new(0.0, 0.0, 0.0, 0.0);
+        assert_eq!(
+            release_point(gone, (item, item), users, |_| Some(Spot::default())),
+            None
+        );
+    }
+
+    #[test]
+    fn release_probes_only_inside_the_target_even_at_shared_edges() {
+        let left = Rect::new(-100.0, -50.0, 100.0, 100.0);
+        let to = (-50.0, 0.0);
+        let clear = |p| {
+            assert!(left.contains(p));
+            Some(Spot {
+                empty: true,
+                ..Spot::default()
+            })
+        };
+        let ends = ((0.0, 0.0), to);
+        assert_eq!(
+            release_point(left, ends, (-100.0, -50.0), clear),
+            Some((-100.0, -50.0))
+        );
+        assert_eq!(
+            release_point(left, ends, (-50.0, 50.0), clear),
+            Some((-90.0, -40.0))
+        );
+        assert_eq!(
+            release_point(left, ends, (0.0, 0.0), |p| {
+                assert!(left.contains(p));
+                None
+            }),
+            None
+        );
+    }
+
+    #[test]
+    fn a_release_goes_back_or_to_a_point_that_drops_nothing() {
+        let (from, to) = ((2300.0, 300.0), (2900.0, 300.0));
+        let release = |current, look: &dyn Fn((f64, f64)) -> Option<Spot>| {
+            release_point(RELEASE_AREA, (from, to), current, look)
+        };
+        let source = |_| {
+            Some(Spot {
+                source: true,
+                ..Spot::default()
+            })
+        };
+        assert_eq!(release(to, &source), Some(from));
+        let midway = (2600.0, 300.0);
+        assert_eq!(release(midway, &|_| Some(Spot::default())), Some(midway));
+        let desktop_right = |p: (f64, f64)| {
+            Some(Spot {
+                drop: p.0 < 2900.0,
+                empty: p.0 > 3000.0,
+                ..Spot::default()
+            })
+        };
+        assert!(release(to, &desktop_right).is_some_and(|p| p.0 > 3000.0));
+        let all_drop = |_| {
+            Some(Spot {
+                drop: true,
+                ..Spot::default()
+            })
+        };
+        assert_eq!(release(to, &all_drop), Some(from));
+    }
 
     fn path() -> Path {
         Path {

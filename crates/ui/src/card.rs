@@ -173,3 +173,22 @@ pub fn label_row(
             )
         })
 }
+
+/// A thin bar showing how far a download or install has come.
+#[must_use]
+pub fn progress_bar(progress: f32, theme: &Theme) -> gpui::Div {
+    div()
+        .w_full()
+        .flex_none()
+        .h(px(4.))
+        .rounded_full()
+        .bg(theme.label.opacity(0.1))
+        .overflow_hidden()
+        .child(
+            div()
+                .h_full()
+                .rounded_full()
+                .bg(theme.accent)
+                .w(gpui::relative(progress.clamp(0.0, 1.0))),
+        )
+}

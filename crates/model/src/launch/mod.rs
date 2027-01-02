@@ -7,6 +7,7 @@
 
 #[cfg(not(test))]
 use crate::prelude::*;
+use percent_encoding::{AsciiSet, percent_decode_str, utf8_percent_encode};
 
 pub mod coordinator;
 mod lookup;
@@ -17,9 +18,7 @@ pub use coordinator::{
     LaunchTransitionError, LaunchedKind, PendingReason, ProcessIdentity, TimeoutStage,
     UnsupportedReason, UserIntervention, normalize_slot_key, resolve_polled_launch,
 };
-pub use lookup::{
-    AppCandidate, AppLookup, AppLookupError, InstalledBundle, app_folders, find_app, resolve_app,
-};
+pub use lookup::{AppCandidate, AppLookup, AppLookupError, InstalledBundle, resolve_app};
 
 #[cfg(test)]
 use crate::host::Path;
@@ -445,17 +444,8 @@ pub fn browser_window_switches(display: Rect) -> Vec<String> {
 /// A file URL for an absolute path, as a browser takes it in its address
 /// field: everything but unreserved characters and `/` percent-encoded.
 pub fn file_url(path: &str) -> String {
-    use core::fmt::Write as _;
-
-    let mut url = String::from("file://");
-    for byte in path.bytes() {
-        if byte.is_ascii_alphanumeric() || b"/-._~".contains(&byte) {
-            url.push(byte as char);
-        } else {
-            write!(url, "%{byte:02X}").expect("a String takes any write");
-        }
-    }
-    url
+    const PATH: &AsciiSet = &crate::report::UNRESERVED.remove(b'/');
+    format!("file://{}", utf8_percent_encode(path, PATH))
 }
 
 /// The path of a file URL, with its percent escapes decoded.
@@ -463,23 +453,7 @@ pub fn file_url_path(url: &str) -> Option<PathBuf> {
     let rest = url.strip_prefix("file://")?;
     let rest = rest.split(['?', '#']).next().unwrap_or(rest);
     let rest = rest.strip_prefix("localhost").unwrap_or(rest);
-    let bytes = rest.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(byte) = rest
-                .get(i + 1..i + 3)
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    let path = String::from_utf8(out).ok()?;
+    let path = percent_decode_str(rest).decode_utf8().ok()?;
     Some(PathBuf::from(path.trim_end_matches('/')))
 }
 
@@ -604,23 +578,11 @@ pub fn same_page(asked: &str, shown: &str) -> bool {
 
 /// Whether a catch keeps a window its app couldn't describe as it showed,
 /// as a busy running app's (#270), for the launch to take once the app
-/// describes it, and how many windows the catch may take after. Only a
-/// launch's own catch on a running app keeps one: not kept past the
-/// launch, not returning windows to the user, not waiting for a file, and
-/// with a window still to take. A catch on an app the launch starts takes
-/// any number of windows (`left` None); its launch watches the app start
-/// instead. The window kept uses up the one, so the next window the app
-/// makes, such as the user's Command-N, stays where it opens.
-pub fn keep_undescribed(
-    kept: bool,
-    returning: bool,
-    for_document: bool,
-    left: Option<usize>,
-) -> (bool, Option<usize>) {
-    match left {
-        Some(n) if n > 0 && !kept && !returning && !for_document => (true, Some(n - 1)),
-        _ => (false, left),
-    }
+/// describes it. Only a launch's own catch does: not kept past the launch,
+/// not returning windows to the user, not waiting for a file. The window
+/// must also be one the launch asked for (`Asked::enter_undescribed`).
+pub fn keep_undescribed(kept: bool, returning: bool, for_document: bool) -> bool {
+    !kept && !returning && !for_document
 }
 
 /// A window of the app, as accessibility lists it once the app answers.

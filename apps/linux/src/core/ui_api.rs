@@ -133,9 +133,9 @@ impl Core {
         if !display.is_same_takeover(generation) {
             anyhow::bail!("clipboard bridge is only allowed during the active user Takeover");
         }
-        let env = display.display_env();
+        let env = &display.env;
         let text =
-            run_while_in_takeover(&display, generation, clipboard::read_display_text(&env)).await?;
+            run_while_in_takeover(&display, generation, clipboard::read_display_text(env)).await?;
         if !display.is_same_takeover(generation) {
             anyhow::bail!("Takeover ended before clipboard read completed");
         }
@@ -157,11 +157,11 @@ impl Core {
         if !display.is_same_takeover(generation) {
             anyhow::bail!("clipboard bridge is only allowed during the active user Takeover");
         }
-        let env = display.display_env();
+        let env = &display.env;
         run_while_in_takeover(
             &display,
             generation,
-            clipboard::write_display_text(&env, text),
+            clipboard::write_display_text(env, text),
         )
         .await
     }
@@ -171,7 +171,7 @@ impl Core {
         let Some(display) = self.get_display(id) else {
             return false;
         };
-        let env = display.display_env();
+        let env = display.env.clone();
         let Ok(windows) = tokio::task::spawn_blocking(move || display.windows()).await else {
             return false;
         };

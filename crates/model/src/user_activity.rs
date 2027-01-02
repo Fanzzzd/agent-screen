@@ -29,9 +29,6 @@ pub const LEAD_MS: u64 = 400;
 pub const BORROW_REST_MS: u64 = 2_000;
 /// How long an Auto Keyboard Borrow waits for that quiet.
 pub const BORROW_WAIT_MS: u64 = 10_000;
-/// In YOLO, how long a running operation may go on after the first user
-/// key or press is held.
-pub const HELD_GRACE_MS: u64 = 1_500;
 /// After a hold ends, the time the user's input flows freely before
 /// another may start.
 pub const HOLD_GAP_MS: u64 = 1_000;
@@ -302,11 +299,6 @@ impl Tracker {
     /// A hold ended: none starts for `HOLD_GAP_MS`.
     pub fn hold_ended(&mut self, now_ms: u64) {
         self.hold_ended = Some(now_ms);
-    }
-
-    /// The last sample.
-    pub fn last(&self) -> &Sample {
-        &self.last
     }
 }
 

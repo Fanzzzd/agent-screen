@@ -15,7 +15,7 @@
 //! macOS Keychain (alg 2, in the app).
 
 use base64::Engine;
-use hmac::{Hmac, Mac};
+use hmac::{Hmac, KeyInit as _, Mac};
 use serde_json::{Value, json};
 use sha2::Sha256;
 use std::collections::BTreeMap;
@@ -615,6 +615,22 @@ mod tests {
             assert!(!partitions_are_team(&parts(bad), team), "{bad:?}");
         }
         assert!(!partitions_are_team(&parts(&["teamid:"]), ""));
+    }
+
+    /// Saved keys and seals outlive the crates that made them.
+    #[test]
+    fn a_saved_key_and_seal_keep_their_bytes() {
+        let saved = br#"{"k":"AAECAwQFBgcICQoLDA0ODxAREhMUFRYXGBkaGxwdHh8=","seq":{}}"#;
+        let mut state = KeyState::from_json(saved).unwrap();
+        let seal = state.seal(1, "default/autonomy", b"payload");
+        assert_eq!(
+            hex::encode(seal),
+            concat!(
+                "01",
+                "0000000000000001",
+                "1543045143acc7b3f08da46c29ba7ff46c68a822f5b06701f580cdc8eacc899f"
+            )
+        );
     }
 
     #[test]

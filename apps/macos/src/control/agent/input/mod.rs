@@ -2,6 +2,7 @@
 
 pub(super) mod click;
 pub(super) mod drag_route;
+pub(super) mod hold_key;
 pub(super) mod keyboard;
 pub(super) mod keyboard_borrow;
 pub(super) mod mouse;
@@ -13,73 +14,54 @@ use self::mouse::click_action;
 use self::popups::Aimed;
 use super::displays::lifetime::{display, input_display};
 use super::user_display::{
-    display_binding, display_size, hit_user_display_at, live_user_display_guard,
-    queued_direct_input,
+    direct_point, display_binding, display_size, live_user_display_guard, queued_direct_input,
 };
 use super::{Args, reply};
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
 use crate::mac::devtools::Route;
+use crate::mac::input::Moved;
 use crate::mac::windows::Grab;
 use crate::mac::{cg, devtools};
-use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowTarget, shot_scale};
-use agent_screen_model::{held, real_click};
+use crate::model::{DEFAULT_SIZE, DisplayId, Rect, WindowId, WindowTarget, shot_scale};
+use crate::numbers::{Delivery, Sent};
+use agent_screen_model::held;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
 
-/// Outcome of an extracted `handle_one` arm: preserves the exact control flow
-/// of inline arms with respect to `handle_one`'s trailing `agent_acted` refresh
-/// (ADR 0007).
-pub(super) enum Arm {
-    /// Arm completed via its tail expression; `handle_one` refreshes
-    /// `agent_acted` before encoding the reply.
-    Finish(Result<Value, ControlError>),
-    /// Arm returned early (`return reply(...)`, `queued_click`, `queued_drag`,
-    /// `pipe_drag`, `through_input_method`, `shared_app::...`); `handle_one`
-    /// returns directly and skips the trailing `agent_acted` refresh.
-    Early(Reply),
-}
+/// What an input action came to. Its own error is one from before any input.
+pub(super) type Acted = Result<Reply, ControlError>;
 
-/// Run a queued click, key or type call again (`front_queue`).
+pub(in crate::control) use crate::mac::input::RunStop;
+
+/// Run a queued click, key or type call again (`front_queue`), up to `stop`:
+/// a click for an element action only while `named` still is what the agent
+/// saw.
 pub(in crate::control) async fn replay(
     core: &Entity<Core>,
     connection: u64,
     method: agent_screen_model::input_queue::FrontMethod,
     p: &Args<'_>,
+    named: Option<crate::mac::ax::Named>,
+    stop: &RunStop,
     cx: &mut AsyncApp,
 ) -> Reply {
     use agent_screen_model::input_queue::FrontMethod;
-    let acted = super::wire::opt_display_id(p);
-    let refresh = || {
-        if let Some(id) = acted {
-            crate::mac::catch::agent_acted(id);
-        }
-    };
-    match method {
+    let stop = Some(stop);
+    let acted = match method {
         // Boxed: a click with real_input waits in the Input Queue too.
-        FrontMethod::Click => finish_arm(
-            Box::pin(click_action(core, connection, p, cx)).await,
-            refresh,
-        ),
-        FrontMethod::Type => finish_arm(
-            Box::pin(type_action(core, connection, p, cx)).await,
-            refresh,
-        ),
-        FrontMethod::Key => {
-            finish_arm(Box::pin(key_action(core, connection, p, cx)).await, refresh)
-        }
-    }
+        FrontMethod::Click => Box::pin(click_action(core, connection, p, named, stop, cx)).await,
+        FrontMethod::Type => Box::pin(type_action(core, connection, p, stop, cx)).await,
+        FrontMethod::Key => Box::pin(key_action(core, connection, p, stop, cx)).await,
+    };
+    acted.map_err(ControlError::before_input)?
 }
 
-pub(super) fn finish_arm(arm: Result<Arm, ControlError>, on_finish: impl FnOnce()) -> Reply {
-    match arm? {
-        Arm::Finish(result) => {
-            on_finish();
-            result.and_then(reply)
-        }
-        Arm::Early(reply) => reply,
-    }
+/// The reply of input sent to display `id`, which the agent acted on until now.
+pub(super) fn finished(id: DisplayId, result: Result<Value, ControlError>) -> Reply {
+    crate::mac::catch::agent_acted(id);
+    result.and_then(reply)
 }
 
 /// Refuse agent pointer input at `at` on `id` if the visibly topmost window
@@ -118,9 +100,18 @@ pub(super) async fn guard_prompt_point(
     else {
         return Ok(());
     };
-    Err(ControlError::failed(format!(
-        "a macOS prompt ({prompt}) is at that point. macOS's prompts belong to the user, so nothing was sent, and Agent Screen moved it to the user's screen. If your task needs it answered, call request_help and ask the user to answer it."
+    Err(prompt_refused(&format!(
+        "a macOS prompt ({prompt}) is at that point"
     )))
+}
+
+fn prompt_refused(what: &str) -> ControlError {
+    let next = if crate::autonomy::agents_answer_prompts() {
+        "Nothing was sent. The prompt goes to the user's screen, and the user lets agents answer prompts there: if your task needs it answered, call use_display, take a screenshot and click the prompt."
+    } else {
+        "macOS's prompts belong to the user, so nothing was sent, and Agent Screen moved it to the user's screen. If your task needs it answered, call request_help and ask the user to answer it."
+    };
+    ControlError::failed(format!("{what}. {next}"))
 }
 
 /// An accessibility action on a macOS prompt is refused as a press on it
@@ -140,8 +131,8 @@ pub(super) async fn guard_prompt_window(
     else {
         return Ok(());
     };
-    Err(ControlError::failed(format!(
-        "that window is a macOS prompt ({prompt}). macOS's prompts belong to the user, so nothing was done, and Agent Screen moved it to the user's screen. If your task needs it answered, call request_help and ask the user to answer it."
+    Err(prompt_refused(&format!(
+        "that window is a macOS prompt ({prompt})"
     )))
 }
 
@@ -229,12 +220,9 @@ pub(super) async fn title_bar_for(
     aim: Option<Aimed>,
     cx: &mut AsyncApp,
 ) -> Option<Grab> {
-    title_bar_at(id, at, cx).await.filter(|grab| {
-        let window = grab.target.window_id;
-        aim.is_none_or(|aim| {
-            agent_screen_model::open_menu::press_reaches(aim.window, Some((window, window)))
-        })
-    })
+    title_bar_at(id, at, cx)
+        .await
+        .filter(|grab| aim.is_none_or(|aim| aim.popup.0 == grab.target.window_id))
 }
 
 /// Move a held window as far as the pointer moved from the press.
@@ -349,7 +337,11 @@ fn global_in(
 
 /// A display can move without changing its lifetime. A global point
 /// computed before the release wait then names a different location.
-fn check_pointer_bounds(before: Rect, now: Rect, point: (f64, f64)) -> Result<(), ControlError> {
+pub(super) fn check_pointer_bounds(
+    before: Rect,
+    now: Rect,
+    point: (f64, f64),
+) -> Result<(), ControlError> {
     if before != now || !now.contains(point) {
         return Err(ControlError::failed(
             "the display bounds changed or the point left the display. Take a new screenshot before retrying",
@@ -426,6 +418,7 @@ pub(super) fn stopped_input(id: DisplayId, what: &str, some: bool) -> ControlErr
     ControlError::takeover(format!(
         "the user took over display {id} {sent}, so the rest of {what} was not sent. Call wait_for_control to wait until they hand it back."
     ))
+    .with_sent(some)
 }
 
 /// Whether the user is operating display `id`.
@@ -438,37 +431,32 @@ pub(super) async fn move_pointer(
     connection: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let (id, point, bounds) = target_with_bounds(core, p, cx).await?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
-        live_user_display_guard(core, &binding, cx)?;
         let modifiers = super::wire::modifiers(p)?;
-        let target_pid = hit_user_display_at(point, cx).await?;
-        let area = cg::display_bounds(id);
-        let (x, y) = real_click::display_point(point, area);
-        return Ok(Arm::Early(
-            queued_direct_input(
-                core,
-                connection,
-                &binding,
-                p,
-                format!("direct-move:{id}:{x}:{y}:{}", modifier_bits(modifiers)),
-                format!("Move pointer to ({x}, {y}) on the user's screen"),
-                target_pid,
-                agent_screen_model::input_queue::DirectAction::Move {
-                    at: point,
-                    flags: crate::mac::input::flags(modifiers).0,
-                },
-                cx,
-            )
-            .await,
-        ));
+        let (target_pid, (x, y)) = direct_point(core, &binding, point, cx).await?;
+        return Ok(queued_direct_input(
+            core,
+            connection,
+            &binding,
+            p,
+            format!("direct-move:{id}:{x}:{y}:{}", modifier_bits(modifiers)),
+            format!("Move pointer to ({x}, {y}) on the user's screen"),
+            target_pid,
+            agent_screen_model::input_queue::DirectAction::Move {
+                at: point,
+                flags: crate::mac::input::flags(modifiers).0,
+            },
+            cx,
+        )
+        .await);
     }
     if let Some(grab) = GRAB.with(|g| g.borrow().get(&id).copied()) {
         show_pointer(core, id, point, false, cx);
         drag_to(grab, point, cx).await;
-        return Ok(Arm::Early(reply(json!({}))));
+        return Ok(reply(json!({})));
     }
     if let Some(mut drag) = HOLDS.with(|h| h.borrow_mut().remove(&id)) {
         let generation = live_generation(core, id, cx);
@@ -501,7 +489,7 @@ pub(super) async fn move_pointer(
             return Err(err);
         }
         HOLDS.with(|h| h.borrow_mut().insert(id, drag));
-        return Ok(Arm::Early(reply(json!({}))));
+        return Ok(reply(json!({})));
     }
     let modifiers = super::wire::modifiers(p)?;
     background_move(core, id, point, bounds, modifiers, cx).await
@@ -514,7 +502,7 @@ async fn background_move(
     bounds: Rect,
     modifiers: crate::keychord::Modifiers,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let generation = live_generation(core, id, cx);
     let forwarder = core.update(cx, |c, _| c.forwarder(id));
     let route = forwarder
@@ -536,12 +524,14 @@ async fn background_move(
         Some(Route::Pipe(page)) => {
             let bits = modifier_bits(modifiers);
             show_pointer(core, id, point, false, cx);
+            forwarder.end_hover().await;
+            ensure_still_acting(core, id, generation, "before the pointer move", cx)?;
             off(cx, move || page.hover(point, bits))
                 .await
                 .map_err(|e| {
                     ControlError::failed(format!("the move didn't reach the page: {e}"))
                 })?;
-            return Ok(Arm::Finish(Ok(json!({ "route": "devtools" }))));
+            return Ok(finished(id, Ok(json!({ "route": "devtools" }))));
         }
         Some(Route::Unmapped(why)) => Some(format!(
             "Sent a background move only; could not map the web page under that point ({why}), so hover may follow the system pointer."
@@ -551,7 +541,7 @@ async fn background_move(
                 .to_string(),
         ),
         Some(Route::Posted) => Some(
-            "Sent a background move only. AppKit tracking areas and tooltips may follow the system pointer."
+            "Sent a background move only, so hover may follow the system pointer. Apps that started before Agent Screen need a restart to hover in the background."
                 .to_string(),
         ),
         None => None,
@@ -565,11 +555,12 @@ async fn background_move(
         return Err(busy);
     }
     let result = match (sent, note) {
-        (false, _) => json!({ "note": "No window received a move event at that point." }),
-        (true, Some(note)) => json!({ "route": "posted", "note": note }),
-        (true, None) => json!({}),
+        (Moved::Nowhere, _) => json!({ "note": "No window received a move event at that point." }),
+        (Moved::Hovering, _) => json!({ "route": "posted" }),
+        (Moved::Sent, Some(note)) => json!({ "route": "posted", "note": note }),
+        (Moved::Sent, None) => json!({}),
     };
-    Ok(Arm::Finish(Ok(result)))
+    Ok(finished(id, Ok(result)))
 }
 
 pub(super) async fn cursor_position(
@@ -615,52 +606,96 @@ pub(super) async fn cursor_position(
     })
 }
 
+/// Tell display `id`'s numbered elements what an action sent, and which
+/// window its click hit. An error counts as sent unless it says nothing
+/// went out.
+pub(super) fn note_sent<T>(
+    core: &Entity<Core>,
+    id: DisplayId,
+    ended: &Result<T, ControlError>,
+    what: Option<Sent>,
+    hit: Option<WindowId>,
+    cx: &mut AsyncApp,
+) {
+    if let Some(what) = sent_by(ended, what) {
+        core.update(cx, |c, _| c.note_sent(id, what, hit));
+    }
+}
+
+/// Held while input that sends `what` goes out, until `note_sent`: nothing
+/// acts on the view it may leave in between.
+pub(super) fn going_out(
+    core: &Entity<Core>,
+    id: DisplayId,
+    what: Option<Sent>,
+    cx: &mut AsyncApp,
+) -> Option<Delivery> {
+    what.filter(|what| *what != Sent::Scroll)
+        .map(|_| core.update(cx, |c, _| c.navigating(id)))
+}
+
+/// `what`, unless the action that `ended` sent nothing.
+fn sent_by<T>(ended: &Result<T, ControlError>, what: Option<Sent>) -> Option<Sent> {
+    what.filter(|_| went_out(ended))
+}
+
+fn went_out<T>(ended: &Result<T, ControlError>) -> bool {
+    !matches!(ended, Err(e) if e.sent == Some(false))
+}
+
+#[test]
+fn only_an_error_that_says_so_sent_nothing() {
+    let failed = || ControlError::failed("why");
+    assert!(went_out(&Ok(())));
+    assert!(went_out::<()>(&Err(failed())));
+    assert!(went_out::<()>(&Err(failed().with_sent(true))));
+    assert!(!went_out::<()>(&Err(failed().before_input())));
+}
+
 pub(super) async fn scroll(
     core: &Entity<Core>,
     connection: u64,
     p: &Args<'_>,
     cx: &mut AsyncApp,
-) -> Result<Arm, ControlError> {
+) -> Acted {
     let (id, point) = target(core, p, cx).await?;
     let super::wire::ScrollParams { delta, modifiers } = super::wire::scroll_params(p)?;
     let binding = display_binding(core, id, cx);
     if binding.kind == crate::model::DisplayKind::User {
-        live_user_display_guard(core, &binding, cx)?;
-        let target_pid = hit_user_display_at(point, cx).await?;
-        let area = cg::display_bounds(id);
-        let (x, y) = real_click::display_point(point, area);
-        return Ok(Arm::Early(
-            queued_direct_input(
-                core,
-                connection,
-                &binding,
-                p,
-                format!(
-                    "direct-scroll:{id}:{x}:{y}:{}:{}:{}",
-                    crate::num::round_i64(delta.0),
-                    crate::num::round_i64(delta.1),
-                    modifier_bits(modifiers)
-                ),
-                format!("Scroll at ({x}, {y}) on the user's screen"),
-                target_pid,
-                agent_screen_model::input_queue::DirectAction::Scroll {
-                    at: point,
-                    delta,
-                    flags: crate::mac::input::flags(modifiers).0,
-                },
-                cx,
-            )
-            .await,
-        ));
+        let (target_pid, (x, y)) = direct_point(core, &binding, point, cx).await?;
+        return Ok(queued_direct_input(
+            core,
+            connection,
+            &binding,
+            p,
+            format!(
+                "direct-scroll:{id}:{x}:{y}:{}:{}:{}",
+                crate::num::round_i64(delta.0),
+                crate::num::round_i64(delta.1),
+                modifier_bits(modifiers)
+            ),
+            format!("Scroll at ({x}, {y}) on the user's screen"),
+            target_pid,
+            agent_screen_model::input_queue::DirectAction::Scroll {
+                at: point,
+                delta,
+                flags: crate::mac::input::flags(modifiers).0,
+            },
+            cx,
+        )
+        .await);
     }
     guard_agent_point(core, id, point, cx).await?;
     let forwarder = show_pointer(core, id, point, false, cx);
-    forwarder
+    let scrolled = forwarder
         .wheel(point, delta, modifiers)
         .await
-        .map_err(|stopped| stopped_input(id, "the scroll", stopped.sent))?;
+        .map_err(|stopped| stopped_input(id, "the scroll", stopped.sent));
+    let what = (!matches!(scrolled, Ok(false))).then_some(Sent::Scroll);
+    note_sent(core, id, &scrolled, what, None, cx);
+    scrolled?;
     if let Some(busy) = app_busy(core, &forwarder, cx).await {
         return Err(busy);
     }
-    Ok(Arm::Finish(Ok(json!({}))))
+    Ok(finished(id, Ok(json!({}))))
 }

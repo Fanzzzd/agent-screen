@@ -1,14 +1,16 @@
-use super::Output;
 use super::args::{parse_expect_seconds, parse_user_instruction};
+use super::feedback::forget_trees;
 use super::queue::add_app_note;
 use super::schema::apps::{LaunchAppParams, SetDispositionParams};
+use super::schema::displays::CreateDisplayParams;
 use super::schema::windows::{
     ListWindowsParams, PlaceWindowParams, WindowAccessActionParam, WindowAccessParams,
 };
+use super::{Answer, Output, reply_image};
 use crate::control::{Control, ControlError, Object};
 use crate::protocol::{
-    ControlMethod, LaunchAppRequest, ListWindowsRequest, PlaceWindowRequest, SetDispositionRequest,
-    WindowAccessRequest,
+    ControlMethod, FollowUpRequest, LaunchAppRequest, ListWindowsRequest, PlaceWindowRequest,
+    SetDispositionRequest, WindowAccessRequest,
 };
 use crate::session::Session;
 use serde_json::{Value, json};
@@ -39,7 +41,7 @@ pub(super) async fn place_window(
     session: &Session,
     control: &Control,
     cancel: &CancellationToken,
-) -> Result<Output, ControlError> {
+) -> Result<Answer, ControlError> {
     let asked = [
         ("x", p.x),
         ("y", p.y),
@@ -73,7 +75,7 @@ pub(super) async fn place_window(
         .await?;
     let mut out = place_output(&reply, &asked);
     add_app_note(&mut out, &reply, session, control);
-    Ok(Output::Object(out))
+    Ok((Output::Object(out), None))
 }
 
 pub(super) async fn launch_app(
@@ -82,11 +84,19 @@ pub(super) async fn launch_app(
     control: &Control,
     cancel: &CancellationToken,
 ) -> Result<Output, ControlError> {
-    let display = p.display_id.0;
     let app = p.app.filter(|s| !s.is_empty());
+    if app.is_none() && p.display_id.is_none() {
+        return Err(ControlError::invalid("app is required"));
+    }
+    let (display, made) = if let Some(id) = p.display_id {
+        (id.0, None)
+    } else {
+        let made = own_display(session, control, cancel).await?;
+        (made.0, Some(made.1))
+    };
     // A phone opens a URL in its default app, so app is optional there.
-    let phone_url = u32::try_from(display).is_ok_and(agent_screen_model::phone::is_phone_handle)
-        && p.open.as_deref().is_some_and(|s| !s.is_empty());
+    let phone = u32::try_from(display).is_ok_and(agent_screen_model::phone::is_phone_handle);
+    let phone_url = phone && p.open.as_deref().is_some_and(|s| !s.is_empty());
     if app.is_none() && !phone_url {
         return Err(ControlError::invalid("app is required"));
     }
@@ -102,13 +112,88 @@ pub(super) async fn launch_app(
             },
             cancel,
         )
-        .await?;
+        .await
+        .map_err(|mut error| {
+            forget_trees(control, display, &error);
+            // An ended or taken-over display says itself what to do next.
+            if made.is_some() && !matches!(error.code.as_str(), "ended" | "takeover") {
+                write!(
+                    error.message,
+                    " Display {display} is open for this session: pass its display_id to try again, or call end_display."
+                ).ok();
+            }
+            error
+        })?;
     if let Some(pid) = reply.get("pid").and_then(Value::as_i64) {
         control.ledger().started_app(display.cast_unsigned(), pid);
     }
     let mut out = launch_output(&Value::Object(reply.clone()));
     add_app_note(&mut out, &reply, session, control);
-    Ok(Output::Object(out))
+    if let Some(made) = made {
+        out["display"] = made;
+    }
+    let shown = !phone && reply.get("window").is_some_and(Value::is_object);
+    let mut failed = String::new();
+    let shot = if shown {
+        let request = FollowUpRequest {
+            display_id: display,
+            settle: true,
+            news: false,
+        };
+        control
+            .call_cancellable(ControlMethod::Screenshot, &request, cancel)
+            .await
+            .unwrap_or_else(|error| {
+                forget_trees(control, display, &error);
+                failed = format!(
+                    "The app opened, but its screenshot failed: {}",
+                    error.message
+                );
+                Object::new()
+            })
+    } else {
+        Object::new()
+    };
+    let picture = reply_image(&shot);
+    // The app tells of a stray window or a pop-up once, with this screenshot.
+    let told = [
+        out["note"].as_str().unwrap_or_default(),
+        &failed,
+        strayed_note(&shot).trim(),
+        shot.get("popupNote")
+            .and_then(Value::as_str)
+            .unwrap_or_default(),
+    ]
+    .into_iter()
+    .filter(|note| !note.is_empty())
+    .collect::<Vec<_>>()
+    .join(" ");
+    if !told.is_empty() {
+        out["note"] = json!(told);
+    }
+    Ok(match picture {
+        Some(image) => Output::ObjectWithImage(out, image),
+        None => Output::Object(out),
+    })
+}
+
+/// The session's display, made now if it has none, and what `create_display`
+/// says of it.
+pub(super) async fn own_display(
+    session: &Session,
+    control: &Control,
+    cancel: &CancellationToken,
+) -> Result<(i64, Value), ControlError> {
+    let made =
+        super::displays::create_display(CreateDisplayParams::default(), session, control, cancel)
+            .await?;
+    let Output::Object(made) = made else {
+        return Err(ControlError::invalid("create_display gave no display"));
+    };
+    let id = made["display_id"]
+        .as_i64()
+        .ok_or_else(|| ControlError::invalid("create_display gave no display_id"))?;
+    Ok((id, made))
 }
 
 pub(super) async fn set_disposition(
@@ -421,7 +506,7 @@ fn windows_on_note(reason: &str, on: Option<&Value>) -> Option<String> {
         _ => return None,
     };
     let on = on?.as_array()?;
-    let places: Vec<String> = on
+    let entries: Vec<(&Value, String)> = on
         .iter()
         .filter_map(|d| {
             let label = d.get("display")?.as_str()?;
@@ -432,15 +517,26 @@ fn windows_on_note(reason: &str, on: Option<&Value>) -> Option<String> {
                 Some("otherSession") => "another agent session's display",
                 _ => "a display this Agent Screen doesn't manage",
             };
-            Some(format!("{label} ({whose})"))
+            Some((d, format!("{label} ({whose})")))
         })
         .collect();
-    if places.is_empty() {
+    if entries.is_empty() {
         return None;
     }
-    let next = if on
+    let places: Vec<&str> = entries.iter().map(|(_, place)| place.as_str()).collect();
+    if entries
         .iter()
-        .all(|d| d.get("holder").and_then(Value::as_str) == Some("other"))
+        .all(|(d, _)| d.get("hostedPanelsOnly") == Some(&Value::Bool(true)))
+    {
+        let next = hosted_panels_next(&entries);
+        return Some(format!(
+            "The app was already running, and only open or save panels hosted out of process are on screen on {}; {why}, so nothing was created or moved. {next}",
+            places.join(" and ")
+        ));
+    }
+    let next = if entries
+        .iter()
+        .all(|(d, _)| d.get("holder").and_then(Value::as_str) == Some("other"))
     {
         "Agent Screen can't move a window from a display it doesn't manage: the user can drag it to their screen, then call place_window with the app's name."
     } else {
@@ -450,6 +546,68 @@ fn windows_on_note(reason: &str, on: Option<&Value>) -> Option<String> {
         "The app was already running, and its window is not on the user's screen but on {}; {why}, so nothing was created or moved. {next}",
         places.join(" and ")
     ))
+}
+
+fn hosted_panels_next(entries: &[(&Value, String)]) -> &'static str {
+    fn holder(d: &Value) -> Option<&str> {
+        d.get("holder").and_then(Value::as_str)
+    }
+    let plural_displays = entries.len() > 1;
+    let has_other_session = entries
+        .iter()
+        .any(|(d, _)| holder(d) == Some("otherSession"));
+    let all_other_session = entries
+        .iter()
+        .all(|(d, _)| holder(d) == Some("otherSession"));
+    let all_unmanaged = entries
+        .iter()
+        .all(|(d, _)| matches!(holder(d), Some("other") | None));
+    let has_review = entries.iter().any(|(d, _)| holder(d) == Some("review"));
+    let has_own = entries
+        .iter()
+        .any(|(d, _)| matches!(holder(d), Some("unheld" | "mine")));
+    let has_unmanaged = entries
+        .iter()
+        .any(|(d, _)| matches!(holder(d), Some("other") | None));
+
+    if all_other_session {
+        "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish, or open a regular window of the app."
+    } else if all_unmanaged {
+        if plural_displays {
+            "Agent Screen cannot move hosted open or save panels or windows on displays it doesn't manage; open a regular window of the app or ask the user to dismiss the panels on those displays."
+        } else {
+            "Agent Screen cannot move hosted open or save panels or windows on displays it doesn't manage; open a regular window of the app or ask the user to dismiss the panels on that display."
+        }
+    } else if has_other_session {
+        match (has_own, has_review) {
+            (true, true) => {
+                "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish on its display, dismiss panels only on your displays, ask the user to review and dismiss panels on ended displays, or open a regular window of the app."
+            }
+            (true, false) => {
+                "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish on its display, dismiss panels only on your displays, or open a regular window of the app."
+            }
+            (false, true) => {
+                "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish on its display, ask the user to review and dismiss panels on ended displays, or open a regular window of the app."
+            }
+            (false, false) => {
+                "Agent Screen cannot move hosted open or save panels with place_window; wait for the other agent session to finish on its display, ask the user to dismiss panels on unmanaged displays, or open a regular window of the app."
+            }
+        }
+    } else if has_review && has_own {
+        "Agent Screen cannot move hosted open or save panels with place_window; dismiss panels on your displays, ask the user to review and dismiss panels on ended displays, or open a regular window of the app."
+    } else if has_review {
+        if plural_displays {
+            "Agent Screen cannot move hosted open or save panels with place_window; ask the user to review and dismiss them on those displays, or open a regular window of the app."
+        } else {
+            "Agent Screen cannot move hosted open or save panels with place_window; ask the user to review and dismiss them on that display, or open a regular window of the app."
+        }
+    } else if has_unmanaged {
+        "Agent Screen cannot move hosted open or save panels with place_window; dismiss panels on your displays, ask the user to dismiss panels on unmanaged displays, or open a regular window of the app."
+    } else if plural_displays {
+        "Agent Screen cannot move hosted open or save panels with place_window; dismiss them on those displays, or open a regular window of the app."
+    } else {
+        "Agent Screen cannot move hosted open or save panels with place_window; dismiss them on that display, or open a regular window of the app."
+    }
 }
 
 fn launch_reason(reply: &Value) -> Value {
@@ -528,7 +686,7 @@ fn launch_no_window_note(reason: &str, reply: &Value) -> &'static str {
             "The app started moments ago, by the user or another agent, and isn't ready to open a window yet; nothing moved. Wait a few seconds and call launch_app again. Don't ask the user to quit it: its first window may be someone's work."
         }
         "no_new_window" => {
-            "The app was already running with a window open on the user's screen, and its menus have no command that opens a plain new window, as in Calculator or Notes; nothing was created or moved. Call place_window with the app's name: Agent Screen moves that window to your display or asks the user for it on a card, as the user's Autonomy Mode allows. A closed, minimized, hidden or other-Space window would have come onto your display by itself. Once all its windows are on your display, launch_app with open opens a URL in its window."
+            "The app was already running with a window open on the user's screen, and its menus have no command that opens a plain new window, as in Calculator or Notes; nothing was created or moved. Call place_window with the app's name: Agent Screen moves that window to your display or asks the user for it on a card, as the user's Autonomy Mode allows. If the user told you in this chat to take that window, pass their words as user_instruction: it moves without a card. A closed, minimized, hidden or other-Space window would have come onto your display by itself. Once all its windows are on your display, launch_app with open opens a URL in its window."
         }
         "reopen_failed" => {
             "The app is running with no window open anywhere, and reopening it in the background (the reopen event, open -g, then its Window menu) showed none; nothing moved. Call launch_app again in a few seconds, or launch_app with open to have it open a file or URL in a new window."
@@ -537,10 +695,10 @@ fn launch_no_window_note(reason: &str, reply: &Value) -> &'static str {
             "The app is running with no window open, and its window is a Protected App's or one the user keeps or took back, so Agent Screen didn't reopen it without their word; nothing moved. Ask the user to open it, then call place_window with the app's name: Agent Screen asks them for it."
         }
         "menus_unreadable" => {
-            "The app was already running with a window open on the user's screen, and Agent Screen couldn't read or use its menus, so it didn't ask for a window; nothing moved. Call place_window with the app's name: Agent Screen moves that window to your display or asks the user for it on a card, as the user's Autonomy Mode allows. Once all its windows are on your display, launch_app with open opens a URL in its window."
+            "The app was already running with a window open on the user's screen, and Agent Screen couldn't read or use its menus, so it didn't ask for a window; nothing moved. Call place_window with the app's name: Agent Screen moves that window to your display or asks the user for it on a card, as the user's Autonomy Mode allows. If the user told you in this chat to take that window, pass their words as user_instruction: it moves without a card. Once all its windows are on your display, launch_app with open opens a URL in its window."
         }
         "app_busy" => {
-            "The app was already running with a window open on the user's screen, and its New Window command is greyed out, as while it shows a dialog; nothing moved. Call place_window with the app's name: Agent Screen moves that window to your display or asks the user for it on a card, as the user's Autonomy Mode allows. Or call launch_app again once the dialog is gone."
+            "The app was already running with a window open on the user's screen, and its New Window command is greyed out, as while it shows a dialog; nothing moved. Call place_window with the app's name: Agent Screen moves that window to your display or asks the user for it on a card, as the user's Autonomy Mode allows. If the user told you in this chat to take that window, pass their words as user_instruction: it moves without a card. Or call launch_app again once the dialog is gone."
         }
         "still_opening" => {
             "The app was already running and hadn't shown the file yet. When a window showing the file opens in the next 30 s, it moves onto your display; call list_windows to check. A window the user opens meanwhile stays theirs. If none comes, ask the user to hand the window over."

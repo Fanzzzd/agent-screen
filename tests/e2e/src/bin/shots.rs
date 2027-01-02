@@ -23,7 +23,7 @@ use std::process::ExitCode;
 use agent_screen_tests::visual::{self, APPEARANCES, Entry, LANGS, Manifest, Shot};
 use agent_screen_tests::{
     Control, Value, check, e2e_eprintln, e2e_println, failed, hold_e2e_lock, instance, json,
-    open_stage, out, root, run, sh, start_test_app, stop_test_app,
+    open_stage, out, root, run, sh, start_test_app, stop_test_app, support_dir,
 };
 use anyhow::{Context, Result, bail};
 use base64::Engine;
@@ -96,7 +96,7 @@ fn main() -> ExitCode {
         }
     };
     // The e2e instance keeps its wallpaper choice; put back what was there.
-    let choice = support().join("desktop-picture-e2e.txt");
+    let choice = support_dir().join("desktop-picture-e2e.txt");
     let saved = fs_err::read(&choice).ok();
     let mut made = None;
     let code = run(|| {
@@ -166,11 +166,6 @@ fn clean(dir: &Path) -> Result<()> {
     Ok(())
 }
 
-fn support() -> PathBuf {
-    PathBuf::from(std::env::var("HOME").unwrap_or_default())
-        .join("Library/Application Support/Agent Screen")
-}
-
 /// Take every shot into `dir`; the manifest of what it wrote, for `main`
 /// to write once the run passed.
 fn test(shots: &[Shot], dir: &Path) -> Result<Manifest> {
@@ -194,7 +189,6 @@ fn test(shots: &[Shot], dir: &Path) -> Result<Manifest> {
         call("debugShow", &params)
     };
     let mut files = BTreeMap::new();
-    let mut by_variant: BTreeMap<(String, &str, &str), String> = BTreeMap::new();
     let result = (|| -> Result<()> {
         for lang in LANGS {
             control.call("debugLocale", json!({ "lang": lang }))?;
@@ -256,10 +250,6 @@ fn test(shots: &[Shot], dir: &Path) -> Result<Manifest> {
                             height,
                         },
                     );
-                    by_variant.insert(
-                        (s.id.to_string(), lang, appearance),
-                        visual::file_name(s.id, lang, appearance),
-                    );
                 }
             }
         }
@@ -278,19 +268,15 @@ fn test(shots: &[Shot], dir: &Path) -> Result<Manifest> {
     result?;
 
     let manifest = build_manifest(files, dir)?;
-    check_variants_differ(shots, &by_variant, &manifest);
+    check_variants_differ(shots, &manifest);
     Ok(manifest)
 }
 
-fn check_variants_differ(
-    shots: &[Shot],
-    by_variant: &BTreeMap<(String, &str, &str), String>,
-    manifest: &Manifest,
-) {
+fn check_variants_differ(shots: &[Shot], manifest: &Manifest) {
     let sha = |id: &str, lang: &str, appearance: &str| {
-        by_variant
-            .get(&(id.to_string(), lang, appearance))
-            .and_then(|f| manifest.files.get(f))
+        manifest
+            .files
+            .get(&visual::file_name(id, lang, appearance))
             .map(|e| e.sha256.clone())
     };
     for s in shots {

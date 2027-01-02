@@ -3,17 +3,36 @@ use super::displays::changes::{
 };
 use super::input::keyboard::refused_error;
 use super::input::keyboard_borrow::borrow_stopped;
-use super::input::{Arm, finish_arm};
 use super::launch::file_target;
 use super::launch::running::waited_long_enough;
 use super::windows::apply_frame_request;
 use super::wire::read_scope;
-use super::{Args, Params, needs_permissions, reply, turn_refused};
+use super::{Args, Params, needs_permissions, turn_refused};
 use crate::control::server::ControlError;
 use crate::mac::ax;
 use crate::model::{FrameRequest, Rect, shot_scale};
 use serde_json::json;
 use std::time::{Duration, Instant};
+
+#[test]
+fn reading_text_preserves_pending_input_and_popup_holds() {
+    use agent_screen_mcp::protocol::ControlMethod;
+    use agent_screen_model::popup_hold::is_next_input;
+
+    for (action, writes) in [("read_text", false), ("press", true), ("set_value", true)] {
+        let params = json!({"displayId":7,"windowId":8,"element":1,"action":action});
+        let call = super::parse_call_meta(
+            Some(ControlMethod::ElementAction),
+            params.as_object().unwrap(),
+        )
+        .unwrap();
+        let method = call.effects.unwrap();
+        assert_eq!(method.replaces_front_queue_on_start(), writes);
+        assert_eq!(is_next_input(method), writes);
+        assert_eq!(method.clears_shown_popups_on_ok(), writes);
+        assert_eq!(method.focuses_target_window(), writes);
+    }
+}
 
 #[cfg(test)]
 mod borrow_stopped_tests {
@@ -300,12 +319,13 @@ mod frame_request_tests {
 #[cfg(test)]
 mod key_window_refusal_tests {
     use crate::mac::input::Refused;
+    use agent_screen_model::key_window::RefusedWindow;
 
     #[test]
     fn a_refusal_names_the_focused_window_and_what_to_do_instead() {
         let refused = Refused {
             app: "TextEdit".into(),
-            window: Some("Notes".into()),
+            window: RefusedWindow::Named("Notes".into()),
         };
         let message = super::refused_error(&refused, 7).message;
         assert!(
@@ -320,57 +340,34 @@ mod key_window_refusal_tests {
     fn a_refusal_says_when_accessibility_named_no_window() {
         let refused = Refused {
             app: "TextEdit".into(),
-            window: None,
+            window: RefusedWindow::Unknown,
         };
         let message = super::refused_error(&refused, 7).message;
         assert!(message.contains("Accessibility could not say which window of TextEdit has focus"));
     }
+
+    #[test]
+    fn a_refusal_for_unlisted_focused_id_reports_the_id_not_unknown_focus() {
+        let refused = Refused {
+            app: "WeCom".into(),
+            window: RefusedWindow::Unlisted(49301),
+        };
+        let message = super::refused_error(&refused, 190).message;
+        assert!(
+            message.contains(
+                "WeCom's focused window (window 49301) could not be verified on an Agent Display"
+            ),
+            "{message}"
+        );
+        assert!(
+            !message.contains("Accessibility could not say"),
+            "{message}"
+        );
+    }
 }
 
 #[cfg(test)]
-mod handle_one_arm_tests {
-    use super::{Arm, ControlError, finish_arm, reply};
-    use serde_json::json;
-
-    #[test]
-    fn finish_arm_refreshes_only_for_tail_outcomes() {
-        let mut refreshed = 0;
-        let ok = finish_arm(Ok(Arm::Finish(Ok(json!({ "windowId": 1 })))), || {
-            refreshed += 1;
-        })
-        .unwrap();
-        assert_eq!(refreshed, 1);
-        assert_eq!(ok.get("windowId"), Some(&json!(1)));
-
-        let err = finish_arm(
-            Ok(Arm::Finish(Err(ControlError::not_found("none")))),
-            || {
-                refreshed += 1;
-            },
-        );
-        assert_eq!(refreshed, 2);
-        assert!(err.is_err());
-
-        let early_ok = finish_arm(Ok(Arm::Early(reply(json!({ "route": "queued" })))), || {
-            refreshed += 1;
-        })
-        .unwrap();
-        assert_eq!(refreshed, 2);
-        assert_eq!(early_ok.get("route"), Some(&json!("queued")));
-
-        let early_err = finish_arm(Ok(Arm::Early(Err(ControlError::takeover("user")))), || {
-            refreshed += 1;
-        });
-        assert_eq!(refreshed, 2);
-        assert!(early_err.is_err());
-
-        let propagated_err = finish_arm(Err(ControlError::invalid("bad")), || {
-            refreshed += 1;
-        });
-        assert_eq!(refreshed, 2);
-        assert!(propagated_err.is_err());
-    }
-
+mod change_count_tests {
     #[test]
     fn change_count_hold_keeps_safety_timer_waiting_across_threads_until_released() {
         use super::{SafetyTimerStep, count_holds, hold_change_counting, safety_timer_step};
@@ -454,15 +451,15 @@ mod required_params_tests {
         let mut numbers = crate::numbers::Numbers::default();
         assert_eq!(numbers.renumber(vec!["first", "second"]), vec![0, 1]);
         assert_eq!(
-            crate::control::agent::elements::lookup_numbered(&numbers, 0),
-            (Some("first"), true)
+            crate::control::agent::elements::stale::lookup_numbered(&numbers, 0),
+            (Some((0, "first")), true)
         );
         assert_eq!(
-            crate::control::agent::elements::lookup_numbered(&numbers, -1),
+            crate::control::agent::elements::stale::lookup_numbered(&numbers, -1),
             (None, false)
         );
         assert_eq!(
-            crate::control::agent::elements::lookup_numbered(&numbers, i64::MIN),
+            crate::control::agent::elements::stale::lookup_numbered(&numbers, i64::MIN),
             (None, false)
         );
     }
@@ -582,7 +579,8 @@ mod end_display_transaction_tests {
         // 3. After parking in place as Transit Display, repeat end_display from s1 joins `(7, lt1)`.
         let cand = displays.transit_candidate(7, &[w]).unwrap();
         assert!(displays.park_in_transit(&cand, &[w], 10));
-        txs.confirm_all_parked_in_transit(7, lt1, &[w], 7).unwrap();
+        txs.update(7, lt1, |tx| tx.confirm_all_parked_in_transit(&[w], 7))
+            .unwrap();
         assert!(matches!(
             classify_end_request(&displays, &txs, &sessions, 1, 7, Some("s1"), |_| false),
             EndRequestPlan::JoinTransaction { lifetime } if lifetime == lt1
@@ -667,18 +665,17 @@ mod end_display_transaction_tests {
                 ),
             ],
         );
-        // While all are returning, compat `windows` contains only review window 10.
-        let early = end_transaction_reply(&tx, None);
+        let early = end_transaction_reply(&tx);
         assert_eq!(early["state"], json!("returning"));
         assert_eq!(early["returned"], json!([]));
         assert_eq!(early["returning"], json!([20, 21, 22, 23]));
-        assert_eq!(early["windows"].as_array().unwrap().len(), 1);
+        assert_eq!(early["review"].as_array().unwrap().len(), 1);
 
         tx.confirm_returned(20).unwrap();
         tx.confirm_transit(21, 9).unwrap();
         tx.fail(22, "window stayed on display").unwrap();
         // Window 23 still returning -> overall state stays `returning`.
-        let mid = end_transaction_reply(&tx, None);
+        let mid = end_transaction_reply(&tx);
         assert_eq!(mid["state"], json!("returning"));
         assert_eq!(mid["returned"], json!([20]));
         assert_eq!(mid["transit"], json!([21]));
@@ -689,20 +686,38 @@ mod end_display_transaction_tests {
             mid["failed"][0]["reason"],
             json!("window stayed on display")
         );
-        // Compat `windows` includes review window 10 + confirmed-returned 20 ONLY.
-        let compat_ids: Vec<u64> = mid["windows"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(|w| w["windowId"].as_u64())
-            .collect();
-        assert_eq!(compat_ids, vec![10, 20]);
 
         tx.confirm_returned(23).unwrap();
         assert_eq!(tx.state(), EndDisplayState::Failed);
-        let final_reply = end_transaction_reply(&tx, None);
+        let final_reply = end_transaction_reply(&tx);
         assert_eq!(final_reply["state"], json!("failed"));
         assert_eq!(final_reply["returned"], json!([20, 23]));
         assert_eq!(final_reply["returning"], json!([]));
+    }
+}
+
+#[cfg(test)]
+mod settle_tests {
+    use super::super::displays::changes::SettleFor::{NextInput, Result};
+    use std::time::Duration;
+
+    #[test]
+    fn a_result_waits_for_a_late_repaint_and_the_next_input_only_for_a_reaction() {
+        let ms = Duration::from_millis;
+        for (purpose, changed, still, acted, over) in [
+            (Result, true, 120, 380, false),
+            (Result, true, 120, 500, true),
+            (Result, false, 400, 400, false),
+            (NextInput, true, 120, 140, true),
+            (NextInput, true, 100, 400, false),
+            (NextInput, false, 200, 200, false),
+            (NextInput, false, 250, 250, true),
+        ] {
+            assert_eq!(
+                purpose.is_over(changed, ms(still), ms(acted)),
+                over,
+                "{purpose:?}, changed {changed}, still {still} ms, acted {acted} ms ago"
+            );
+        }
     }
 }

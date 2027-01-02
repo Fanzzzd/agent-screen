@@ -1,10 +1,6 @@
 //! A window on an Agent Display no session holds is the user's: `place_window`
 //! takes it or asks for it on the card, and never sends the agent to the
-//! user (ADR 0017, 2026-12-11). The owner made "Agent Screen 1" with the
-//! Peek plus button and kept `WeChat` there. Every later `place_window`
-//! answered "its windows on screen are on Agent Screen 1, which isn't
-//! yours. Ask the user to bring one to their screen", in YOLO too, and the
-//! agent reported the window closed.
+//! user (ADR 0017).
 //!
 //! The script makes a display the way Peek's + does (`debugShow create`),
 //! opens Field on a user stand-in stage, gives it to the user and has Field

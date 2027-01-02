@@ -4,6 +4,7 @@ use crate::control::server::cast;
 use crate::mac::cg;
 use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::held::{Held, Place};
+use agent_screen_model::menu_press::{MenuPath, MenuStep};
 use agent_screen_model::request::NamedWindow;
 use std::time::Duration;
 
@@ -190,7 +191,7 @@ fn on_stage_or_waiting(
             |c, _| json!({ "line": crate::ui::status::turn_line(c, id) }),
         )));
     }
-    // An action that has waited 30 s for the user to leave an app, as
+    // An action that has waited 15 s for the user to leave an app, as
     // its display's card and the Viewer header say. It never runs.
     if surface == "waiting-line" {
         usable(core, connection, p, id, None, cx)?;
@@ -230,8 +231,8 @@ fn submit_preview(
             .input_queue
             .submit(owner, op, reason.into(), plan)
             .map_err(ControlError::invalid)?;
-        if detach {
-            c.input_queue.detach(request);
+        if detach && let Some(seat) = c.input_queue.submitter_seat(request) {
+            c.input_queue.detach(request, seat);
         }
         cx.notify();
         Ok(())
@@ -268,6 +269,12 @@ fn queue_previews(
         }
     }
     if surface == "input-queue-menu" {
+        let path = ["Go", "Back"]
+            .into_iter()
+            .map(|title| MenuStep::new(vec![title.into()], 0))
+            .collect::<Option<Vec<_>>>()
+            .and_then(|steps| MenuPath::new(false, steps))
+            .ok_or_else(|| ControlError::failed("the preview names no menu item"))?;
         let item = agent_screen_model::input_queue::MenuItem {
             target: WindowTarget {
                 pid: 0,
@@ -275,7 +282,7 @@ fn queue_previews(
             },
             area: cg::display_bounds(id),
             app: p.string("app").unwrap_or_else(|| "Slack".into()),
-            path: vec![(4, "Go".into()), (1, "Back".into())],
+            path,
         };
         submit_preview(
             core,
@@ -404,7 +411,9 @@ fn preview_drags(
                 Some(first),
             )
             .map_err(ControlError::invalid)?;
-        c.input_queue.detach(request);
+        if let Some(seat) = c.input_queue.submitter_seat(request) {
+            c.input_queue.detach(request, seat);
+        }
         crate::ui::cards::help::preview_steps(plans.map(|plan| (id, plan)).collect());
         cx.notify();
         Ok(())
@@ -770,6 +779,7 @@ fn preview_click(
         region: area,
         look: Vec::new(),
         element: None,
+        named: None,
         asked_ms: now,
         aim: None,
     }

@@ -25,9 +25,8 @@
 use std::process::ExitCode;
 
 use agent_screen_tests::{
-    Control, Frame, McpClient, capture, card_of, check, debug_pid, e2e_eprintln, e2e_println,
-    field_app, instance, json, now_ms, open_user_stage, out, run, sh_lenient, sleep_ms,
-    start_test_app,
+    Control, Frame, McpClient, capture_card, card_of, check, debug_pid, e2e_eprintln, field_app,
+    instance, json, now_ms, open_user_stage, out, run, sh_lenient, sleep_ms, start_test_app,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -142,13 +141,7 @@ fn test(
         shown.is_some(),
         json!(shown).to_string(),
     );
-    if let Some(s) = shown {
-        let file = capture(
-            &format!("helpanswers-{lang}-card"),
-            [s.x, s.y, s.width, s.height],
-        )?;
-        e2e_println!("     card: {}", file.display());
-    }
+    capture_card(&format!("helpanswers-{lang}-card"), "card", shown.as_ref())?;
     let painted = stage.call("debugCard", json!({}))?;
     let width = painted["width"].as_f64().unwrap_or(0.0);
     let fits = |id: &str| -> bool {
@@ -190,13 +183,11 @@ fn test(
     wait_card(true);
     show("card-reply")?;
     sleep_ms(400);
-    if let Some(s) = card() {
-        let file = capture(
-            &format!("helpanswers-{lang}-reply"),
-            [s.x, s.y, s.width, s.height],
-        )?;
-        e2e_println!("     reply field: {}", file.display());
-    }
+    capture_card(
+        &format!("helpanswers-{lang}-reply"),
+        "reply field",
+        card().as_ref(),
+    )?;
     let painted = stage.call("debugCard", json!({}))?;
     check(
         "Reply opens the field with Send and Cancel",
@@ -277,13 +268,11 @@ fn test(
             && keyboard_free(&painted),
         painted.to_string(),
     );
-    if let Some(s) = card() {
-        let file = capture(
-            &format!("helpanswers-{lang}-reply-long"),
-            [s.x, s.y, s.width, s.height],
-        )?;
-        e2e_println!("     long reply: {}", file.display());
-    }
+    capture_card(
+        &format!("helpanswers-{lang}-reply-long"),
+        "long reply",
+        card().as_ref(),
+    )?;
     show("card-reply-cancel")?;
     let painted = stage.call("debugCard", json!({}))?;
     check(

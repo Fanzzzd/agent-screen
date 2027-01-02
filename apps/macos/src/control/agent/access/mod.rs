@@ -31,6 +31,18 @@ pub(in crate::control) fn withdrawn_error(app: &str) -> ControlError {
     ))
 }
 
+/// Error answered when the window left for another display while `phase`.
+fn moved_error(app: &str, phase: &str) -> ControlError {
+    ControlError::failed(format!(
+        "the {app} window moved to another display while {phase}, so nothing moved. Call list_windows on your displays, then place_window again"
+    ))
+}
+
+/// Error answered when the window closed while `phase`.
+fn closed_error(app: &str, phase: &str) -> ControlError {
+    ControlError::failed(format!("the {app} window closed while {phase}"))
+}
+
 /// A wait for control's look at display `id` after a Done Signal: the
 /// whole display, as a screenshot call gives it. None when it can't be
 /// taken; the wait still tells the news.

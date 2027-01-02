@@ -1,6 +1,6 @@
 //! Chooses how to request a window under the active Autonomy Mode.
 
-use super::super::displays::lifetime::ended_during_lifetime_in;
+use super::super::displays::lifetime::still_live_in;
 use super::ask::Asked;
 use super::current_window::{Now, window_autonomy_state};
 use super::handover::hand_over;
@@ -22,6 +22,9 @@ use std::time::{Duration, Instant};
 pub(in crate::control::agent) enum ByMode {
     /// It took this one, as a Handover.
     Took(Map<String, Value>, WindowTarget),
+    /// Candidate `index` failed with Accessibility `no_such_window` (#694),
+    /// allowing `place_window` to try remaining movable candidates.
+    NoWindow { index: usize, error: ControlError },
     /// The user answers on a card, for candidate `index`, and why the
     /// mode left it to them.
     Ask {
@@ -90,9 +93,27 @@ pub(in crate::control::agent) fn transit_in_use(c: &Core, window: u32) -> Option
 pub(in crate::control::agent) fn same_lifetime_in(
     c: &Core,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
 ) -> bool {
     initial.is_some_and(|(_, lt)| c.displays.get(id).is_some_and(|d| d.lifetime == lt))
+}
+
+/// Convert an automatic `take_by_mode` result into `ByMode`: Accessibility
+/// `no_such_window` (#694) becomes `ByMode::NoWindow` preserving candidate
+/// `index` so `place_window` can try remaining movable candidates; all other
+/// errors remain terminal.
+pub(in crate::control::agent) fn map_mode_take(
+    index: usize,
+    target: WindowTarget,
+    result: Result<Map<String, Value>, ControlError>,
+) -> Result<ByMode, ControlError> {
+    match result {
+        Ok(reply) => Ok(ByMode::Took(reply, target)),
+        Err(error) if error.code == super::handover::NO_SUCH_WINDOW => {
+            Ok(ByMode::NoWindow { index, error })
+        }
+        Err(error) => Err(error),
+    }
 }
 
 /// The mode decides a Window Request for the user's windows: take the
@@ -101,7 +122,7 @@ pub(in crate::control::agent) fn same_lifetime_in(
 pub(in crate::control::agent) async fn by_mode(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     candidates: &[(windows::Window, Option<String>)],
     timeout: Option<f64>,
     intent: window_turn::Intent,
@@ -115,13 +136,13 @@ pub(in crate::control::agent) async fn by_mode(
     // Window Turn, or on the card for a Protected App, never by the mode
     // (ADR 0030).
     let held: Vec<bool> = core.read_with(cx, |c, _| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
-        Ok(candidates
-            .iter()
-            .map(|(w, _)| c.displays.owned_elsewhere(id, w.target))
-            .collect())
+        still_live_in(c, id, initial)?;
+        Ok::<_, ControlError>(
+            candidates
+                .iter()
+                .map(|(w, _)| c.displays.owned_elsewhere(id, w.target))
+                .collect(),
+        )
     })?;
     let decisions: Vec<autonomy::Decision> = subjects
         .iter()
@@ -137,9 +158,11 @@ pub(in crate::control::agent) async fn by_mode(
     if let Some(i) = decisions.iter().position(|d| *d == autonomy::Decision::Go) {
         let window = candidates[i].0.clone();
         let target = window.target;
-        return take_by_mode(core, id, initial, window, mode, None, cx)
-            .await
-            .map(|reply| ByMode::Took(reply, target));
+        return map_mode_take(
+            i,
+            target,
+            take_by_mode(core, id, initial, window, mode, None, cx).await,
+        );
     }
     if let Some(i) = decisions
         .iter()
@@ -187,7 +210,7 @@ pub(in crate::control::agent) const NOW_ON_SCREEN: &str = "now_on_screen";
 pub(in crate::control::agent) async fn take_by_mode(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     mode: autonomy::Mode,
     request_seq: Option<u64>,
@@ -235,7 +258,7 @@ pub(in crate::control::agent) async fn ask_from_now(
     now: Now,
     window: &windows::Window,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     index: usize,
     seq: u64,
     core: &Entity<Core>,
@@ -287,9 +310,11 @@ pub(in crate::control::agent) async fn ask_from_now(
             if autonomy::decide(mode, autonomy::Crossing::UserWindow, subject, &hands)
                 == autonomy::Decision::Go
             {
-                let reply =
-                    take_by_mode(core, id, initial, window.clone(), mode, Some(seq), cx).await?;
-                return Ok(ByMode::Took(reply, target));
+                return map_mode_take(
+                    index,
+                    target,
+                    take_by_mode(core, id, initial, window.clone(), mode, Some(seq), cx).await,
+                );
             }
             Ok(ByMode::Ask {
                 index,
@@ -298,12 +323,8 @@ pub(in crate::control::agent) async fn ask_from_now(
                 seq: Some(seq),
             })
         }
-        Now::Unheld => Err(ControlError::failed(format!(
-            "the {app} window moved to another display while waiting, so nothing moved. Call list_windows on your displays, then place_window again"
-        ))),
-        Now::Gone => Err(ControlError::failed(format!(
-            "the {app} window closed while waiting"
-        ))),
+        Now::Unheld => Err(super::moved_error(app, "waiting")),
+        Now::Gone => Err(super::closed_error(app, "waiting")),
     }
 }
 
@@ -313,44 +334,12 @@ pub(in crate::control::agent) async fn ask_from_now(
 /// holder, and Hand Over moves it from there as a Placement (ADR 0017).
 #[expect(
     clippy::too_many_arguments,
-    reason = "window request entrypoint threads display, session, window, and request inputs"
+    reason = "window request helper threads display, session, window, and optional prompt inputs"
 )]
 pub(in crate::control::agent) async fn request_window(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
-    window: windows::Window,
-    held: Option<Held>,
-    initial_note: Option<crate::autonomy::CardNote>,
-    existing_seq: Option<u64>,
-    timeout: Option<f64>,
-    intent: window_turn::Intent,
-    cx: &mut AsyncApp,
-) -> Result<Map<String, Value>, ControlError> {
-    request_window_with(
-        core,
-        id,
-        initial,
-        window,
-        held,
-        initial_note,
-        existing_seq,
-        timeout,
-        intent,
-        None,
-        cx,
-    )
-    .await
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "window request helper threads display, session, window, and optional prompt inputs"
-)]
-pub(in crate::control::agent) async fn request_window_with(
-    core: &Entity<Core>,
-    id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     held: Option<Held>,
     initial_note: Option<crate::autonomy::CardNote>,
@@ -366,9 +355,7 @@ pub(in crate::control::agent) async fn request_window_with(
     let deadline = Instant::now() + Duration::from_secs_f64(total_seconds);
     let mut moved_holders = 0usize;
     let seq = core.update(cx, |c, cx| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
+        still_live_in(c, id, initial)?;
         let seq = match existing_seq {
             Some(seq) if !c.is_current_window_request(id, seq) => {
                 return Err(super::withdrawn_error(&app));
@@ -404,4 +391,40 @@ pub(in crate::control::agent) async fn request_window_with(
         }
     });
     outcome
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ByMode, map_mode_take};
+    use crate::control::agent::access::handover::NO_SUCH_WINDOW;
+    use crate::control::server::ControlError;
+    use crate::model::WindowTarget;
+    use serde_json::Map;
+
+    #[test]
+    fn map_mode_take_converts_no_such_window_preserving_index() {
+        let target = WindowTarget {
+            pid: 42,
+            window_id: 99,
+        };
+        let err = ControlError::with_code(NO_SUCH_WINDOW, "no such window");
+        match map_mode_take(3, target, Err(err)) {
+            Ok(ByMode::NoWindow { index, error }) => {
+                assert_eq!(index, 3);
+                assert_eq!(error.code, NO_SUCH_WINDOW);
+            }
+            _ => panic!("expected ByMode::NoWindow"),
+        }
+
+        let other = ControlError::failed("app rejected the move");
+        match map_mode_take(1, target, Err(other)) {
+            Err(error) => assert_eq!(error.code, "failed"),
+            _ => panic!("expected terminal error"),
+        }
+
+        match map_mode_take(0, target, Ok(Map::new())) {
+            Ok(ByMode::Took(_, took)) => assert_eq!(took, target),
+            _ => panic!("expected ByMode::Took"),
+        }
+    }
 }

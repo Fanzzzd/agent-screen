@@ -7,19 +7,30 @@
 use super::AtspiRef;
 use super::atspi_format::{
     ATSPI_CHILD_CAP, FormattedNode, RoleKind, classify_indexed_child, classify_name_read,
-    collect_child_refs, format_node_line, is_password_role, map_atspi_role,
+    collect_child_refs, format_node_line, hides_overflow, is_password_role, map_atspi_role,
     window_coords_to_display_center,
 };
 use super::sway_ipc::SwayWindow;
 use agent_screen_model::tree::{
     Completeness, Cut, MAX_DEPTH, MAX_ELEMENTS, MAX_VISITS, TruncationReasons, cut_line,
 };
+use agent_screen_model::{
+    model::{Placed, Rect},
+    numbers::Face,
+};
 use anyhow::{Context, Result};
 use std::collections::HashSet;
-use std::sync::atomic::{AtomicBool, Ordering};
+mod action;
+mod find;
+mod patience;
+pub(crate) use action::LiveElement;
+use find::find_window_accessible;
+#[cfg(test)]
+pub(crate) use find::{frame_among, registered};
+pub(crate) use patience::NoAnswer;
+use patience::{call_timed_out, timed_out, until, within};
 use std::time::Duration;
-use zbus::zvariant::OwnedObjectPath;
-use zbus::{Connection, Proxy};
+use zbus::{Connection, OwnedObjectPath, Proxy};
 
 const ATSPI_REGISTRY_BUS: &str = "org.a11y.atspi.Registry";
 const ATSPI_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
@@ -28,6 +39,10 @@ const ATSPI_ROOT_PATH: &str = "/org/a11y/atspi/accessible/root";
 const COORD_TYPE_WINDOW: u32 = 1;
 /// `ATSPI_COORD_TYPE_SCREEN = 0` (fallback when window coords are empty).
 const COORD_TYPE_SCREEN: u32 = 0;
+
+/// Ancestors an element can have below its window, with room for the unnamed
+/// ones a walk skips.
+const MAX_ANCESTORS: usize = 256;
 
 /// Bit positions in AT-SPI2 `GetState()` bitset (`[u32; 2]`).
 const STATE_ENABLED: u32 = 8;
@@ -39,8 +54,22 @@ const STATE_SENSITIVE: u32 = 24;
 pub(crate) struct AtspiSnapshot {
     pub tree: String,
     pub elements: Vec<AtspiRef>,
+    pub faces: Vec<(Face, Option<Rect>)>,
     pub completeness: Completeness,
     pub depth_limited: bool,
+}
+
+#[derive(Debug, thiserror::Error)]
+#[error("The element may have changed. Call get_window_state again.")]
+pub(crate) struct StaleElement;
+
+/// Why an element could not be asked: its app is silent, or it is gone.
+fn gone(why: &anyhow::Error) -> anyhow::Error {
+    if timed_out(why) {
+        NoAnswer.into()
+    } else {
+        StaleElement.into()
+    }
 }
 
 /// Outcome of an `act_on_element` request.
@@ -53,19 +82,22 @@ pub(crate) enum ElementOutcome {
         text: String,
         selected: Option<String>,
     },
-    /// Action requested virtual pointer fallback at `(x, y)` in display pixels.
-    ClickAt {
-        x: f64,
-        y: f64,
+    /// Where the element is in the compositor.
+    Located(Placed),
+    /// Nothing was done yet: the element takes a virtual pointer click.
+    Click {
         right: bool,
     },
 }
 
-/// Connect to a display's private AT-SPI2 bus (`atspi_address`).
+/// Connect to a display's private AT-SPI2 bus (`atspi_address`). No call on
+/// it waits longer than `patience::CALL`.
 async fn connect_atspi(atspi_address: &str) -> Result<Connection> {
     let conn = tokio::time::timeout(
         Duration::from_secs(3),
-        zbus::connection::Builder::address(atspi_address)?.build(),
+        zbus::connection::Builder::address(atspi_address)
+            .method_timeout(patience::CALL)
+            .build(),
     )
     .await
     .context("timed out connecting to private AT-SPI2 bus")??;
@@ -81,106 +113,166 @@ pub(crate) async fn snapshot_window(
     max_depth: Option<usize>,
     shot_scale: f64,
 ) -> Result<AtspiSnapshot> {
+    let deadline = tokio::time::Instant::now() + patience::TREE;
     let conn = connect_atspi(atspi_address).await?;
-    let root_ref = match subtree_root {
-        Some(r) => r.clone(),
-        None => find_window_accessible(&conn, window)
-            .await?
-            .with_context(|| {
-                format!(
-                    "no AT-SPI2 accessible tree found for window {} (pid {}, app {})",
-                    window.id, window.pid, window.app_id
-                )
-            })?,
-    };
+    let frame = find_window_accessible(&conn, window)
+        .await?
+        .with_context(|| {
+            format!(
+                "no AT-SPI2 accessible tree found for window {} (pid {}, app {})",
+                window.id, window.pid, window.app_id
+            )
+        })?;
+    let mut walk_ends = deadline;
+    if let Some(root) = subtree_root {
+        until(deadline, belongs(&conn, root, &frame)).await?;
+        // Leaves time to look again after the walk.
+        walk_ends -= patience::CALL;
+    }
+    let root_ref = subtree_root.unwrap_or(&frame).clone();
 
-    let mut visited = 0usize;
-    let mut truncation = TruncationReasons::empty();
-    let mut depth_limited = false;
-    let mut elements = Vec::new();
-    let mut lines = Vec::new();
-    let mut cuts: Vec<Cut> = Vec::new();
-    let mut seen: HashSet<AtspiRef> = HashSet::new();
+    let mut read = TreeRead::default();
+    let walk = read.walk(&conn, root_ref, window, max_depth, shot_scale);
+    if tokio::time::timeout_at(walk_ends, walk).await.is_err() {
+        read.truncation |= TruncationReasons::TIME_BUDGET;
+        read.stalled = true;
+    }
+    if read.elements.is_empty() && read.stalled {
+        return Err(NoAnswer.into());
+    }
 
-    // Stack holds (ref, depth_in_named_elements, raw_nesting_depth).
-    let mut stack: Vec<(AtspiRef, usize, usize)> = vec![(root_ref, 0, 0)];
+    // The app may have moved the root to another window during the walk.
+    if let Some(root) = subtree_root {
+        until(deadline, belongs(&conn, root, &frame)).await?;
+    }
 
-    while let Some((node_ref, depth, raw_depth)) = stack.pop() {
-        if elements.len() >= MAX_ELEMENTS || visited >= MAX_VISITS {
-            truncation |= TruncationReasons::NODE_CAP;
-            break;
-        }
-        if raw_depth > MAX_DEPTH + 16 || depth > MAX_DEPTH {
-            truncation |= TruncationReasons::DEPTH_CAP;
-            continue;
-        }
-        if !seen.insert(node_ref.clone()) {
-            continue;
-        }
-        visited += 1;
+    Ok(AtspiSnapshot {
+        tree: render_tree_with_cuts(&read.lines, &read.cuts),
+        elements: read.elements,
+        faces: read.faces,
+        completeness: Completeness::from_reasons(read.truncation),
+        depth_limited: read.depth_limited,
+    })
+}
 
-        let Ok(info) = read_node_info(&conn, &node_ref, window.content_origin, shot_scale).await
-        else {
-            truncation |= TruncationReasons::PARTIAL_READ;
-            continue;
-        };
-        truncation |= info.truncation;
+/// What a walk down a window's tree has read by now, also when it is cut short.
+#[derive(Default)]
+struct TreeRead {
+    lines: Vec<String>,
+    elements: Vec<AtspiRef>,
+    faces: Vec<(Face, Option<Rect>)>,
+    cuts: Vec<Cut>,
+    truncation: TruncationReasons,
+    depth_limited: bool,
+    /// Some element did not answer in time.
+    stalled: bool,
+}
 
-        let is_named = match info.role_kind {
-            RoleKind::Named(_) => true,
-            RoleKind::Container(_) => info.label.is_some() || info.value.is_some(),
-        };
+impl TreeRead {
+    async fn walk(
+        &mut self,
+        conn: &Connection,
+        root: AtspiRef,
+        window: &SwayWindow,
+        max_depth: Option<usize>,
+        shot_scale: f64,
+    ) {
+        let mut visited = 0usize;
+        let mut seen: HashSet<AtspiRef> = HashSet::new();
+        // A part of the window can be another process, so one that hangs
+        // leaves the rest to read.
+        let mut silent: HashSet<String> = HashSet::new();
+        // Stack holds (ref, depth_in_named_elements, raw_nesting_depth).
+        let mut stack: Vec<(AtspiRef, usize, usize)> = vec![(root, 0, 0)];
 
-        let next_depth = if is_named {
-            let walk_index = elements.len();
-            let role = match info.role_kind {
-                RoleKind::Named(r) | RoleKind::Container(r) => r,
-            };
-            let formatted = FormattedNode {
-                depth,
-                role,
-                label: info.label,
-                value: info.value,
-                disabled: info.disabled,
-                focused: info.focused,
-                bounds: info.bounds,
-            };
-            lines.push(format_node_line(walk_index, &formatted));
-            elements.push(node_ref.clone());
-            depth + 1
-        } else {
-            depth
-        };
-
-        if max_depth.is_some_and(|limit| next_depth > limit) {
-            let hidden = get_child_count(&conn, &node_ref).await;
-            if hidden > 0 && !elements.is_empty() {
-                depth_limited = true;
-                cuts.push(Cut {
-                    after: elements.len() - 1,
-                    depth: next_depth,
-                    children: hidden,
-                });
+        while let Some((node_ref, depth, raw_depth)) = stack.pop() {
+            if self.elements.len() >= MAX_ELEMENTS || visited >= MAX_VISITS {
+                self.truncation |= TruncationReasons::NODE_CAP;
+                break;
             }
-            continue;
-        }
+            if raw_depth > MAX_DEPTH + 16 || depth > MAX_DEPTH {
+                self.truncation |= TruncationReasons::DEPTH_CAP;
+                continue;
+            }
+            if silent.contains(&node_ref.bus_name) || !seen.insert(node_ref.clone()) {
+                continue;
+            }
+            visited += 1;
 
-        let (children, child_trunc) = get_children(&conn, &node_ref)
-            .await
-            .unwrap_or_else(|_| (Vec::new(), TruncationReasons::PARTIAL_READ));
-        truncation |= child_trunc;
-        for child in children.into_iter().rev() {
-            stack.push((child, next_depth, raw_depth + 1));
+            let info =
+                match read_node_info(conn, &node_ref, window.content_origin, shot_scale).await {
+                    Ok(info) => info,
+                    Err(why) => {
+                        self.truncation |= TruncationReasons::PARTIAL_READ;
+                        if timed_out(&why) {
+                            self.stalled = true;
+                            silent.insert(node_ref.bus_name);
+                        }
+                        continue;
+                    }
+                };
+            self.truncation |= info.truncation;
+
+            let next_depth = if info.is_named() {
+                self.add(node_ref.clone(), info, depth, shot_scale);
+                depth + 1
+            } else {
+                depth
+            };
+
+            if max_depth.is_some_and(|limit| next_depth > limit) {
+                let hidden = get_child_count(conn, &node_ref).await;
+                if hidden > 0 && !self.elements.is_empty() {
+                    self.depth_limited = true;
+                    self.cuts.push(Cut {
+                        after: self.elements.len() - 1,
+                        depth: next_depth,
+                        children: hidden,
+                    });
+                }
+                continue;
+            }
+
+            let (children, child_trunc) =
+                get_children(conn, &node_ref).await.unwrap_or_else(|why| {
+                    self.stalled |= timed_out(&why);
+                    (Vec::new(), TruncationReasons::PARTIAL_READ)
+                });
+            self.truncation |= child_trunc;
+            for child in children.into_iter().rev() {
+                stack.push((child, next_depth, raw_depth + 1));
+            }
         }
     }
 
-    let tree = render_tree_with_cuts(&lines, &cuts);
-    Ok(AtspiSnapshot {
-        tree,
-        elements,
-        completeness: Completeness::from_reasons(truncation),
-        depth_limited,
-    })
+    fn add(&mut self, node: AtspiRef, info: NodeInfo, depth: usize, shot_scale: f64) {
+        let role = match info.role_kind {
+            RoleKind::Named(r) | RoleKind::Container(r) => r,
+        };
+        let frame = info.bounds.map(|(cx, cy, w, h)| {
+            let native = |v: i32| f64::from(v) / shot_scale;
+            Rect::new(
+                native(cx) - native(w) / 2.,
+                native(cy) - native(h) / 2.,
+                native(w),
+                native(h),
+            )
+        });
+        self.faces
+            .push((info.role_kind.face(info.label.as_deref()), frame));
+        let formatted = FormattedNode {
+            depth,
+            role,
+            label: info.label,
+            value: info.value,
+            disabled: info.disabled,
+            focused: info.focused,
+            bounds: info.bounds,
+        };
+        self.lines
+            .push(format_node_line(self.elements.len(), &formatted));
+        self.elements.push(node);
+    }
 }
 
 fn render_tree_with_cuts(lines: &[String], cuts: &[Cut]) -> String {
@@ -197,73 +289,16 @@ fn render_tree_with_cuts(lines: &[String], cuts: &[Cut]) -> String {
     out.join("\n")
 }
 
-fn ensure_agent_control(in_takeover: &AtomicBool) -> Result<()> {
-    if in_takeover.load(Ordering::Acquire) {
-        anyhow::bail!("user took over display during action; call wait_for_control");
-    }
-    Ok(())
-}
-
-/// Perform an accessibility action on a resolved `AtspiRef`, re-checking `in_takeover`
-/// immediately before every mutating AT-SPI2 call.
-pub(crate) async fn perform_action(
-    atspi_address: &str,
-    target: &AtspiRef,
-    window_origin: (i32, i32),
-    action: &str,
-    value: Option<&str>,
-    in_takeover: &AtomicBool,
-) -> Result<ElementOutcome> {
-    let conn = connect_atspi(atspi_address).await?;
-    ensure_agent_control(in_takeover)?;
-    match action {
-        "read_text" => read_element_text(&conn, target).await,
-        "set_value" => {
-            let text = value.unwrap_or("");
-            set_element_text(&conn, target, text, in_takeover).await?;
-            Ok(ElementOutcome::Done { note: None })
-        }
-        "insert_text" => {
-            let text = value.unwrap_or("");
-            insert_element_text(&conn, target, text, in_takeover).await?;
-            Ok(ElementOutcome::Done { note: None })
-        }
-        "focus" => {
-            grab_focus(&conn, target, in_takeover).await?;
-            Ok(ElementOutcome::Done { note: None })
-        }
-        "right_click" => {
-            let (cx, cy) = element_center(&conn, target, window_origin)
-                .await
-                .context("element has no screen coordinates for right_click")?;
-            ensure_agent_control(in_takeover)?;
-            Ok(ElementOutcome::ClickAt {
-                x: f64::from(cx),
-                y: f64::from(cy),
-                right: true,
-            })
-        }
-        "press" => {
-            if try_do_action(&conn, target, in_takeover).await? {
-                return Ok(ElementOutcome::Done { note: None });
-            }
-            let (cx, cy) = element_center(&conn, target, window_origin)
-                .await
-                .context("element exposes no AT-SPI Action and has no clickable bounds")?;
-            ensure_agent_control(in_takeover)?;
-            Ok(ElementOutcome::ClickAt {
-                x: f64::from(cx),
-                y: f64::from(cy),
-                right: false,
-            })
-        }
-        other => anyhow::bail!("unsupported element action: {other}"),
-    }
-}
-
 /// Return `true` when the currently focused accessible element in `window` is a
 /// password field (`ATSPI_ROLE_PASSWORD_TEXT`).
 pub(crate) async fn is_password_focused(atspi_address: &str, window: &SwayWindow) -> bool {
+    let look = find_focused_password(atspi_address, window);
+    tokio::time::timeout(patience::TREE, look)
+        .await
+        .unwrap_or(false)
+}
+
+async fn find_focused_password(atspi_address: &str, window: &SwayWindow) -> bool {
     let Ok(conn) = connect_atspi(atspi_address).await else {
         return false;
     };
@@ -299,6 +334,12 @@ struct NodeInfo {
     focused: bool,
     bounds: Option<(i32, i32, i32, i32)>,
     truncation: TruncationReasons,
+}
+
+impl NodeInfo {
+    fn is_named(&self) -> bool {
+        matches!(self.role_kind, RoleKind::Named(_)) || self.label.is_some() || self.value.is_some()
+    }
 }
 
 async fn read_node_info(
@@ -343,9 +384,9 @@ async fn uncached_proxy<'a>(
 ) -> Result<Proxy<'a>> {
     let builder: zbus::proxy::Builder<'a, Proxy<'a>> = zbus::proxy::Builder::new(conn);
     let proxy = builder
-        .destination(dest)?
-        .path(path)?
-        .interface(iface)?
+        .destination(dest)
+        .path(path)
+        .interface(iface)
         .cache_properties(zbus::proxy::CacheProperties::No)
         .build()
         .await?;
@@ -384,127 +425,33 @@ async fn read_node_value(conn: &Connection, node: &AtspiRef, role_id: u32) -> Op
     None
 }
 
-#[derive(Default)]
-struct WindowMatchCandidates {
-    saw_pid_match: bool,
-    pid_title: Vec<AtspiRef>,
-    pid_any: Vec<AtspiRef>,
-    name_title: Vec<AtspiRef>,
+/// Whether `node` is in the window whose AT-SPI2 root is `frame`. An app can
+/// move an element to another window or drop it, and its reference still
+/// answers, so only its ancestors tell.
+async fn belongs(conn: &Connection, node: &AtspiRef, frame: &AtspiRef) -> Result<()> {
+    within(patience::LOOK, climb(conn, node, frame)).await
 }
 
-impl WindowMatchCandidates {
-    fn select(mut self) -> Option<AtspiRef> {
-        if !self.pid_title.is_empty() {
-            return (self.pid_title.len() == 1).then(|| self.pid_title.remove(0));
+async fn climb(conn: &Connection, node: &AtspiRef, frame: &AtspiRef) -> Result<()> {
+    let mut at = node.clone();
+    for _ in 0..MAX_ANCESTORS {
+        if at == *frame {
+            return Ok(());
         }
-        if !self.pid_any.is_empty() {
-            return (self.pid_any.len() == 1).then(|| self.pid_any.remove(0));
-        }
-        // When the target PID is present in AT-SPI2, never fall back to a
-        // different process.
-        if self.saw_pid_match {
-            return None;
-        }
-        if self.name_title.len() == 1 {
-            return Some(self.name_title.remove(0));
-        }
-        None
+        at = get_parent(conn, &at).await.map_err(|why| gone(&why))?;
     }
+    Err(StaleElement.into())
 }
 
-fn atspi_app_matches_window(app_name: &str, window_app_id: &str) -> bool {
-    let norm = |s: &str| s.trim().trim_end_matches(".desktop").to_ascii_lowercase();
-    let (a, w) = (norm(app_name), norm(window_app_id));
-    if a.is_empty() || w.is_empty() || w == "unknown" {
-        return false;
-    }
-    if a == w {
-        return true;
-    }
-    if a.contains('.') && w.contains('.') {
-        return false;
-    }
-    a.rsplit('.').next() == w.rsplit('.').next()
-}
-
-async fn find_window_accessible(
-    conn: &Connection,
-    window: &SwayWindow,
-) -> Result<Option<AtspiRef>> {
-    let root = AtspiRef {
-        bus_name: ATSPI_REGISTRY_BUS.to_string(),
-        path: ATSPI_ROOT_PATH.to_string(),
-    };
-    let apps = get_children(conn, &root)
-        .await
-        .map(|(v, _)| v)
-        .unwrap_or_default();
-    let target_pid = u32::try_from(window.pid).ok();
-    let mut candidates = WindowMatchCandidates::default();
-    let mut debug_apps = Vec::new();
-
-    for app in apps {
-        let app_pid = connection_pid(conn, &app.bus_name).await;
-        let pid_matches = target_pid.is_some() && app_pid == target_pid;
-        if pid_matches {
-            candidates.saw_pid_match = true;
-        }
-        let app_name = get_name(conn, &app).await.unwrap_or_default();
-        let frames = get_children(conn, &app)
-            .await
-            .map(|(v, _)| v)
-            .unwrap_or_default();
-        debug_apps.push(format!(
-            "{}(pid={:?}, bus={}, frames={})",
-            app_name,
-            app_pid,
-            app.bus_name,
-            frames.len()
-        ));
-
-        let name_matches = atspi_app_matches_window(&app_name, &window.app_id);
-
-        for frame in &frames {
-            let title = get_name(conn, frame).await.unwrap_or_default();
-            let title_matches = !window.title.is_empty() && title == window.title;
-            if pid_matches {
-                if title_matches {
-                    candidates.pid_title.push(frame.clone());
-                }
-                candidates.pid_any.push(frame.clone());
-            } else if title_matches && name_matches {
-                candidates.name_title.push(frame.clone());
-            }
-        }
-    }
-
-    if let Some(found) = candidates.select() {
-        return Ok(Some(found));
-    }
-    tracing::debug!(
-        "AT-SPI2 no unambiguous match for win {} (pid={}, app={}, title={:?}); registry apps: {:?}",
-        window.id,
-        window.pid,
-        window.app_id,
-        window.title,
-        debug_apps
-    );
-    Ok(None)
-}
-
-async fn connection_pid(conn: &Connection, bus_name: &str) -> Option<u32> {
-    let proxy = uncached_proxy(
-        conn,
-        "org.freedesktop.DBus",
-        "/org/freedesktop/DBus",
-        "org.freedesktop.DBus",
-    )
-    .await
-    .ok()?;
-    proxy
-        .call::<_, _, u32>("GetConnectionUnixProcessID", &(bus_name,))
-        .await
-        .ok()
+async fn get_parent(conn: &Connection, node: &AtspiRef) -> Result<AtspiRef> {
+    let proxy = node_proxy(conn, node, "org.a11y.atspi.Accessible").await?;
+    let parent: zbus::OwnedVariant = proxy.get_property("Parent").await?;
+    let (bus_name, path): (String, zbus::ObjectPath<'_>) =
+        zbus::Variant::from(parent).downcast()?;
+    Ok(AtspiRef {
+        bus_name,
+        path: path.to_string(),
+    })
 }
 
 async fn get_role(conn: &Connection, node: &AtspiRef) -> Result<u32> {
@@ -546,10 +493,11 @@ async fn get_children(
     node: &AtspiRef,
 ) -> Result<(Vec<AtspiRef>, TruncationReasons)> {
     let proxy = node_proxy(conn, node, "org.a11y.atspi.Accessible").await?;
-    if let Ok(list) = proxy
-        .call::<_, _, Vec<(String, OwnedObjectPath)>>("GetChildren", &())
-        .await
-    {
+    let list: zbus::Result<Vec<(String, OwnedObjectPath)>> = proxy.call("GetChildren", &()).await;
+    if list.as_ref().is_err_and(call_timed_out) {
+        return Err(NoAnswer.into());
+    }
+    if let Ok(list) = list {
         let raw = list
             .into_iter()
             .map(|(bus, path)| (bus, path.to_string()))
@@ -594,6 +542,17 @@ async fn get_bounds(
     window_origin: (i32, i32),
     scale: f64,
 ) -> Option<(i32, i32, i32, i32)> {
+    let extents = get_extents(conn, node, window_origin).await?;
+    window_coords_to_display_center((0, 0), extents, scale)
+}
+
+/// The top left corner and size in compositor pixels, as the app gives them.
+async fn get_extents(
+    conn: &Connection,
+    node: &AtspiRef,
+    window_origin: (i32, i32),
+) -> Option<(i32, i32, i32, i32)> {
+    let has_area = |(_, _, width, height): &(i32, i32, i32, i32)| *width > 0 && *height > 0;
     let proxy = uncached_proxy(
         conn,
         node.bus_name.as_str(),
@@ -603,180 +562,19 @@ async fn get_bounds(
     .await
     .ok()?;
     // Prefer WINDOW_COORDS + Sway content origin (GTK4 returns 0,0 for DESKTOP_COORDS on Wayland).
-    if let Ok(extents) = proxy
+    let in_window = proxy
         .call::<_, _, (i32, i32, i32, i32)>("GetExtents", &(COORD_TYPE_WINDOW,))
-        .await
-        && let Some(center) = window_coords_to_display_center(window_origin, extents, scale)
-    {
-        return Some(center);
+        .await;
+    if in_window.as_ref().is_err_and(call_timed_out) {
+        return None;
     }
-    if let Ok(extents) = proxy
+    if let Some((x, y, width, height)) = in_window.ok().filter(has_area) {
+        let (left, top) = window_origin;
+        return Some((left.saturating_add(x), top.saturating_add(y), width, height));
+    }
+    proxy
         .call::<_, _, (i32, i32, i32, i32)>("GetExtents", &(COORD_TYPE_SCREEN,))
         .await
-        && let Some(center) = window_coords_to_display_center((0, 0), extents, scale)
-    {
-        return Some(center);
-    }
-    None
-}
-
-async fn element_center(
-    conn: &Connection,
-    target: &AtspiRef,
-    window_origin: (i32, i32),
-) -> Option<(i32, i32)> {
-    // Element click fallback sends native compositor pixels directly to InputHandle.
-    let (cx, cy, _, _) = get_bounds(conn, target, window_origin, 1.0).await?;
-    Some((cx, cy))
-}
-
-async fn try_do_action(
-    conn: &Connection,
-    target: &AtspiRef,
-    in_takeover: &AtomicBool,
-) -> Result<bool> {
-    let Ok(proxy) = uncached_proxy(
-        conn,
-        target.bus_name.as_str(),
-        target.path.as_str(),
-        "org.a11y.atspi.Action",
-    )
-    .await
-    else {
-        return Ok(false);
-    };
-    let n: i32 = proxy.get_property("NActions").await.unwrap_or(0);
-    if n <= 0 {
-        return Ok(false);
-    }
-    ensure_agent_control(in_takeover)?;
-    Ok(proxy
-        .call::<_, _, bool>("DoAction", &(0_i32,))
-        .await
-        .unwrap_or(false))
-}
-
-async fn grab_focus(conn: &Connection, target: &AtspiRef, in_takeover: &AtomicBool) -> Result<()> {
-    let proxy = uncached_proxy(
-        conn,
-        target.bus_name.as_str(),
-        target.path.as_str(),
-        "org.a11y.atspi.Component",
-    )
-    .await?;
-    ensure_agent_control(in_takeover)?;
-    let focused: bool = proxy.call("GrabFocus", &()).await?;
-    if !focused {
-        anyhow::bail!("AT-SPI Component.GrabFocus returned false");
-    }
-    Ok(())
-}
-
-async fn read_element_text(conn: &Connection, target: &AtspiRef) -> Result<ElementOutcome> {
-    // Fail closed: never read text or selection unless role lookup succeeds
-    // and confirms the element is not a password field.
-    let role = get_role(conn, target)
-        .await
-        .context("failed to verify AT-SPI element role before reading text")?;
-    if is_password_role(role) {
-        return Ok(ElementOutcome::ReadText {
-            text: "(password)".to_string(),
-            selected: None,
-        });
-    }
-    let proxy = node_proxy(conn, target, "org.a11y.atspi.Text").await?;
-    let count: i32 = proxy.get_property("CharacterCount").await.unwrap_or(0);
-    let text = if count > 0 {
-        proxy
-            .call::<_, _, String>("GetText", &(0_i32, count))
-            .await
-            .unwrap_or_default()
-    } else {
-        get_name(conn, target).await.unwrap_or_default()
-    };
-    let n_sel: i32 = proxy.call("GetNSelections", &()).await.unwrap_or(0);
-    let selected = if n_sel > 0
-        && let Ok((start, end)) = proxy
-            .call::<_, _, (i32, i32)>("GetSelection", &(0_i32,))
-            .await
-        && end > start
-    {
-        proxy
-            .call::<_, _, String>("GetText", &(start, end))
-            .await
-            .ok()
-    } else {
-        None
-    };
-    Ok(ElementOutcome::ReadText { text, selected })
-}
-
-async fn set_element_text(
-    conn: &Connection,
-    target: &AtspiRef,
-    text: &str,
-    in_takeover: &AtomicBool,
-) -> Result<()> {
-    let proxy = node_proxy(conn, target, "org.a11y.atspi.EditableText").await?;
-    ensure_agent_control(in_takeover)?;
-    let ok: bool = proxy.call("SetTextContents", &(text,)).await?;
-    if !ok {
-        anyhow::bail!("AT-SPI EditableText.SetTextContents returned false");
-    }
-    Ok(())
-}
-
-async fn insert_element_text(
-    conn: &Connection,
-    target: &AtspiRef,
-    text: &str,
-    in_takeover: &AtomicBool,
-) -> Result<()> {
-    let text_proxy = node_proxy(conn, target, "org.a11y.atspi.Text").await?;
-    let caret: i32 = text_proxy.get_property("CaretOffset").await.unwrap_or(0);
-    let edit_proxy = node_proxy(conn, target, "org.a11y.atspi.EditableText").await?;
-    ensure_agent_control(in_takeover)?;
-    let len = i32::try_from(text.chars().count()).unwrap_or(i32::MAX);
-    let ok: bool = edit_proxy.call("InsertText", &(caret, text, len)).await?;
-    if !ok {
-        anyhow::bail!("AT-SPI EditableText.InsertText returned false");
-    }
-    Ok(())
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    fn mk(path: &str) -> AtspiRef {
-        AtspiRef {
-            bus_name: ":1.1".into(),
-            path: path.into(),
-        }
-    }
-
-    #[test]
-    fn pid_match_beats_name_and_rejects_ambiguous_fallbacks() {
-        let mut c = WindowMatchCandidates {
-            saw_pid_match: true,
-            ..Default::default()
-        };
-        c.name_title.push(mk("/other"));
-        c.pid_any.push(mk("/pid"));
-        assert_eq!(c.select().map(|r| r.path), Some("/pid".into()));
-
-        let amb_pid = WindowMatchCandidates {
-            saw_pid_match: true,
-            pid_any: vec![mk("/a"), mk("/b")],
-            name_title: vec![mk("/other")],
-            ..Default::default()
-        };
-        assert!(amb_pid.select().is_none());
-
-        let amb_name = WindowMatchCandidates {
-            name_title: vec![mk("/x"), mk("/y")],
-            ..Default::default()
-        };
-        assert!(amb_name.select().is_none());
-    }
+        .ok()
+        .filter(has_area)
 }

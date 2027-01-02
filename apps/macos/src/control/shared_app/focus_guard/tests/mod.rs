@@ -8,8 +8,8 @@ use super::UserActivity::{ActedBefore, ActedDuringRead, IdleThroughout};
 use super::WindowPlacement::{AgentDisplay, Unlisted};
 use super::{
     FocusOutcome, FocusStatus, FocusedSample, UserActivity, WindowPlacement,
-    check_and_restore_with, check_and_restore_with_history, check_around, classify_focus,
-    focus_stolen_message, focus_unknown_message,
+    check_and_restore_with_history, check_around, classify_focus, focus_stolen_message,
+    focus_unknown_message,
 };
 use crate::mac::shared_app::WriteError;
 use std::cell::{Cell, RefCell};
@@ -191,42 +191,26 @@ impl<'a> RestoreCase<'a> {
                 ConfirmRule::Only(want) => w == want,
             }
         };
-        let out = match history {
-            Some(h) => check_and_restore_with_history(
-                self.user,
-                self.agent,
-                None,
-                self.before,
-                self.capture_ambiguous,
-                &mut h.stolen,
-                &mut h.ambiguous,
-                sample_focus,
-                placement,
-                |w, allowed| {
-                    attempts.push(w);
-                    if allowed() {
-                        raised.push(w);
-                    }
-                },
-                confirm_fn,
-            ),
-            None => check_and_restore_with(
-                self.user,
-                self.agent,
-                None,
-                self.before,
-                self.capture_ambiguous,
-                sample_focus,
-                placement,
-                |w, allowed| {
-                    attempts.push(w);
-                    if allowed() {
-                        raised.push(w);
-                    }
-                },
-                confirm_fn,
-            ),
-        };
+        let mut fresh = History::default();
+        let h = history.unwrap_or(&mut fresh);
+        let out = check_and_restore_with_history(
+            self.user,
+            self.agent,
+            None,
+            self.before,
+            self.capture_ambiguous,
+            &mut h.stolen,
+            &mut h.ambiguous,
+            sample_focus,
+            placement,
+            |w, allowed| {
+                attempts.push(w);
+                if allowed() {
+                    raised.push(w);
+                }
+            },
+            confirm_fn,
+        );
         RestoreRun {
             out,
             attempts,

@@ -1,8 +1,16 @@
-use super::routing::{Hit, hits, topmost_hit_in};
+use super::activation::Lease;
+use super::drag_keys::KeptKeys;
+use super::drag_session::{Before, Carried};
+use super::forwarder::AgentStop;
+use super::hand_back::Restore;
+use super::held_chord::HeldKey;
+use super::hover::Hover;
+use super::routing::{Hit, hits, reordered_since, topmost_hit_in};
 use super::stamping::stamp_routing;
-use super::{Button, Refused, SSEventSetIntegerField};
+use super::{Admit, Button, Refused, SSEventSetIntegerField};
 use crate::model::WindowTarget;
 use agent_screen_model::key_window::{Focus, Lost};
+use agent_screen_model::open_menu::Framed;
 use objc2_core_foundation::{CFRetained, CGPoint};
 use objc2_core_graphics::{
     CGEvent, CGEventFlags, CGEventSource, CGEventSourceStateID, CGEventType,
@@ -34,24 +42,34 @@ pub(super) struct PostedDown {
     pub(super) at: (f64, f64),
     /// Whether the button moved since the press.
     pub(super) moved: bool,
+    /// Where the whole drag ends, when known at the press.
+    pub(super) drop: Option<(f64, f64)>,
+    /// Set once a system drag session took the gesture over and ended.
+    pub(super) carried: Option<Carried>,
+    /// From its first move on.
+    pub(super) before: Option<Before>,
+    pub(super) keys: Option<KeptKeys>,
 }
 
 pub(super) struct Worker {
     pub(super) source: Option<CFRetained<CGEventSource>>,
     pub(super) focused: Focus,
     pub(super) lost: Option<Lost>,
-    /// `ACTIVATIONS` when `focused` was focused.
-    pub(super) focused_at: Option<u64>,
-    /// The window that last had a click, and `ACTIVATIONS` then.
-    pub(super) woken: Option<(u32, u64)>,
-    /// The user's window in a shared app whose key focus the agent's keys
-    /// took, with its failed hand-backs; handed back when they are done.
-    pub(super) restore: Vec<(WindowTarget, u8)>,
-    /// When a failed hand-back runs again.
-    pub(super) retry_at: Option<Instant>,
+    /// The user's windows whose key focus keys here took, one per app;
+    /// handed back when the keys are done.
+    pub(super) restore: Vec<Restore>,
+    /// When the hand-backs that are `owed` run again, and what stops the
+    /// agent's: a Takeover since the first try, too.
+    pub(super) retry: Option<(Instant, AgentStop)>,
     /// The display's windows when keys last went out, to tell one a
-    /// shortcut opened since.
-    pub(super) known: Vec<u32>,
+    /// shortcut opened since. None before the first keys to a window that
+    /// was picked by itself: then no other counts as opened since.
+    pub(super) known: Option<Vec<u32>>,
+    /// The window a call named for its keys, until `keys_done`: once it
+    /// closes, they go to no other.
+    pub(super) named: Option<WindowTarget>,
+    /// The app told that it is active.
+    pub(super) active: Option<Lease>,
     /// File panels clicked since they opened: those take keys.
     pub(super) pressed_panels: Vec<u32>,
     /// Set when keys were refused, as their app's focused window was off
@@ -59,6 +77,12 @@ pub(super) struct Worker {
     pub(super) refused: Option<Refused>,
 
     pub(super) posted: Option<PostedDown>,
+    /// Where an agent left its pointer.
+    pub(super) hover: Option<Hover>,
+    /// Chords an agent holds down, each owed its release.
+    pub(super) held_keys: Vec<HeldKey>,
+    /// The id the last held chord got.
+    pub(super) last_held: u64,
     pub(super) cache: Option<(Vec<Hit>, Instant)>,
     /// For a click that stands for an element's press: the element's own
     /// windows. A press whose window there, by the window its panels
@@ -67,16 +91,19 @@ pub(super) struct Worker {
     /// For an agent's click on an element (`Forwarder::click_in`): check
     /// the user's focus again as the press goes out.
     pub(super) check_front: bool,
+    /// For an agent's click on a numbered element: the last look at it,
+    /// which holds the press back unless it still is what the agent saw.
+    pub(super) admit: Option<Admit>,
     /// The window whose app's user window took focus as a click checked for
     /// it was about to go out, so nothing was sent.
     pub(super) front_took: Option<WindowTarget>,
-    /// Set when a bound click's press was held back because the element's
-    /// window was no longer at the point.
+    /// Set when a click's press was held back because the element's window
+    /// was no longer at the point, or the pop-up there moved.
     pub(super) moved: bool,
     /// For an agent's press aimed at a pop-up its screenshot showed: that
-    /// pop-up's window. A press that would hit another window goes nowhere
-    /// (`open_menu::press_reaches`).
-    pub(super) aim: Option<u32>,
+    /// pop-up. A press that would hit another window, or this one elsewhere,
+    /// goes nowhere (`open_menu::press_reaches`).
+    pub(super) aim: Option<Framed>,
     /// Set when a press was held back because the pop-up it was aimed at
     /// was no longer at the point.
     pub(super) closed: bool,
@@ -85,6 +112,8 @@ pub(super) struct Worker {
     /// saw its text: the next type call's first key waits
     /// `typing::KEY_SPACING_MS` after it.
     pub(super) last_key: Option<Instant>,
+    /// When this display's last typed space went out (`stamping::space_flags`).
+    pub(super) last_space: Option<Instant>,
 }
 
 impl Worker {
@@ -93,24 +122,29 @@ impl Worker {
             source: CGEventSource::new(CGEventSourceStateID::HIDSystemState),
             focused: Focus::Never,
             lost: None,
-            focused_at: None,
-            woken: None,
             restore: Vec::new(),
-            retry_at: None,
-            known: Vec::new(),
+            retry: None,
+            known: None,
+            named: None,
+            active: None,
             pressed_panels: Vec::new(),
             refused: None,
 
             posted: None,
+            hover: None,
+            held_keys: Vec::new(),
+            last_held: 0,
             cache: None,
             expect: None,
             check_front: false,
+            admit: None,
             aim: None,
             closed: false,
             front_took: None,
             moved: false,
             seed: u64::from(std::process::id()) ^ 0x9e37_79b9_7f4a_7c15,
             last_key: None,
+            last_space: None,
         }
     }
 
@@ -178,14 +212,14 @@ impl Worker {
     }
 
     /// Topmost window at a global point in visual Z-order (`M2`). Moves and
-    /// scrolls reuse a list up to 100 ms old; clicks always query WindowServer.
+    /// scrolls reuse a list up to 100 ms old, unless windows were raised
+    /// since; clicks always query WindowServer.
     pub(super) fn hit(&mut self, at: (f64, f64), fresh: bool) -> Option<Hit> {
         let now = Instant::now();
         let reuse = !fresh
-            && self
-                .cache
-                .as_ref()
-                .is_some_and(|(_, t)| now - *t < Duration::from_millis(100));
+            && self.cache.as_ref().is_some_and(|(_, t)| {
+                now - *t < Duration::from_millis(100) && !reordered_since(*t)
+            });
         if !reuse {
             self.cache = Some((hits(), now));
         }

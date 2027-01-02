@@ -9,7 +9,7 @@ use crate::host::Instant;
 #[cfg(not(test))]
 use crate::prelude::*;
 use core::time::Duration;
-use rustc_hash::FxHashSet;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 /// How long after an action a new window counts as its result.
 pub const ACTION_WINDOW: Duration = Duration::from_secs(3);
@@ -443,26 +443,66 @@ pub const LAST_LOOK_AFTER: Duration = Duration::from_millis(250);
 /// and makes an app show its window late. So the window ids are also read
 /// off the main thread from the action through the whole `ACTION_WINDOW`
 /// (`next_reading`), each reading dated where it is read: a look that
-/// comes late still knows what showed in time (`absorb`).
+/// comes late still knows what showed in time.
 #[derive(Clone, Debug)]
 pub struct LateScan {
     acted: Instant,
+    carried: FxHashMap<u32, Instant>,
+    before: FxHashSet<u32>,
     seen: FxHashSet<u32>,
+    decided: FxHashSet<u32>,
+    moving: FxHashSet<u32>,
     last_look: bool,
 }
 
 impl LateScan {
-    pub fn new(acted: Instant) -> Self {
+    /// `before`: the window ids that existed as the action started.
+    pub fn new(acted: Instant, before: impl IntoIterator<Item = u32>) -> Self {
         Self {
             acted,
+            carried: FxHashMap::default(),
+            before: before.into_iter().collect(),
             seen: FxHashSet::default(),
+            decided: FxHashSet::default(),
+            moving: FxHashSet::default(),
             last_look: false,
         }
+    }
+
+    /// This scan, for an action that follows `last`'s: a window an earlier
+    /// action may have opened and no look has decided is still the agent's
+    /// to adopt, though it was there as this action started. A batch's next
+    /// action can start that soon. Each window counts from its own action
+    /// (`since`) and keeps that action's deadline. It is carried up to when
+    /// that action's last look would have come, which this one replaces. One
+    /// `last` was still moving is carried whenever this action starts, since
+    /// that stops the move.
+    #[must_use]
+    pub fn following(mut self, last: &Self) -> Self {
+        let moving = last.moving.iter().copied();
+        let open = last.undecided(self.before.iter().copied());
+        for id in open.into_iter().chain(moving) {
+            let since = last.since(id);
+            if last.moving.contains(&id) || self.acted <= since + ACTION_WINDOW + LAST_LOOK_AFTER {
+                self.before.remove(&id);
+                self.carried.insert(id, since);
+                if last.seen.contains(&id) {
+                    self.seen.insert(id);
+                }
+            }
+        }
+        self
     }
 
     /// When the action started.
     pub fn acted(&self) -> Instant {
         self.acted
+    }
+
+    /// When the first action started that may have opened window `id`: the
+    /// user's presses count from before it (`adopts`).
+    pub fn since(&self, id: u32) -> Instant {
+        self.carried.get(&id).copied().unwrap_or(self.acted)
     }
 
     /// The last instant a window may first be seen at and still be the
@@ -471,12 +511,14 @@ impl LateScan {
         self.acted + ACTION_WINDOW
     }
 
-    /// The window ids read at `at`: kept only by the deadline. `at` is
+    /// The window ids read at `at`: each kept only by its deadline. `at` is
     /// taken on the thread that read the ids, right after them, so a busy
     /// main thread can't date a reading later than it was.
     pub fn observe(&mut self, at: Instant, ids: impl IntoIterator<Item = u32>) {
-        if at <= self.deadline() {
-            self.seen.extend(ids);
+        for id in ids {
+            if at <= self.since(id) + ACTION_WINDOW {
+                self.seen.insert(id);
+            }
         }
     }
 
@@ -504,17 +546,39 @@ impl LateScan {
         (looked < at && !core::mem::replace(&mut self.last_look, true)).then_some(at)
     }
 
-    /// Take in what the same action's readings off the main thread have
-    /// seen by the deadline. Another action's readings add nothing.
-    pub fn absorb(&mut self, readings: &Self) {
-        if readings.acted == self.acted {
-            self.seen.extend(&readings.seen);
-        }
+    /// Whether the action may have opened window `id`: it wasn't there
+    /// before, and was seen by the deadline.
+    pub fn may_have_opened(&self, id: u32) -> bool {
+        self.seen.contains(&id) && !self.before.contains(&id)
     }
 
-    /// Whether a look may adopt window `id`: it was seen by the deadline.
+    /// Whether a look may adopt window `id`.
     pub fn may_adopt(&self, id: u32) -> bool {
-        self.seen.contains(&id)
+        self.may_have_opened(id) && !self.decided.contains(&id)
+    }
+
+    /// Of the windows `shown`, those made since the action that no look
+    /// has decided, whether seen by the deadline or not.
+    pub fn undecided(&self, shown: impl IntoIterator<Item = u32>) -> Vec<u32> {
+        let known = |id: &u32| self.before.contains(id) || self.decided.contains(id);
+        shown.into_iter().filter(|id| !known(id)).collect()
+    }
+
+    /// A look decided these windows, so the action's later looks pass
+    /// them by.
+    pub fn decide(&mut self, ids: impl IntoIterator<Item = u32>) {
+        self.decided.extend(ids);
+    }
+
+    /// A look decided to move these windows to the display, one by one.
+    pub fn start_moving(&mut self, ids: impl IntoIterator<Item = u32> + Clone) {
+        self.decide(ids.clone());
+        self.moving.extend(ids);
+    }
+
+    /// The move of window `id` is over, whether it came or not.
+    pub fn stop_moving(&mut self, id: u32) {
+        self.moving.remove(&id);
     }
 
     /// Whether this scan's action is still the display's latest, which
@@ -557,5 +621,8 @@ pub fn next<T>(follow: Follow, closed: bool, other: Option<T>) -> Next<T> {
     }
 }
 
+pub mod asked;
+pub mod caught;
+pub mod made;
 #[cfg(test)]
 mod tests;

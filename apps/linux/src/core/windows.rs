@@ -5,15 +5,12 @@ use super::Core;
 use super::display::LinuxDisplay;
 #[path = "window_match.rs"]
 mod window_match;
-use self::window_match::{
-    find_launched_window, find_window_by_app, launch_identity_tokens,
-    verify_click_target_unobstructed,
-};
-use crate::linux::atspi::{self, ElementOutcome};
+use self::window_match::{find_launched_window, find_window_by_app, launch_identity_tokens};
+use crate::linux::atspi;
 use crate::linux::capture;
-use crate::linux::input::{InputCommand, MouseButton, PreClickCheck};
 use crate::linux::launcher;
 use crate::linux::sway_ipc::SwayWindow;
+use agent_screen_mcp::protocol::{PlaceWindowRequest, WaitForChangeRequest, WindowStateRequest};
 use agent_screen_model::launch::{LaunchOutcomeKind, resolve_polled_launch};
 use agent_screen_model::numbers::relabel;
 use agent_screen_model::tree::Completeness;
@@ -56,9 +53,9 @@ pub(crate) fn window_to_json(w: &SwayWindow, disposition: Option<&str>, shot_sca
     obj
 }
 
-/// List all live windows inside `display`.
+/// List all live windows inside `display`, the front one first.
 pub(crate) fn list_windows(display: &LinuxDisplay) -> Result<Map<String, Value>> {
-    let windows = display.windows()?;
+    let windows = front_first(display)?;
     let scale = display.shot_scale();
     let disps = display.dispositions.lock();
     let list: Vec<Value> = windows
@@ -103,7 +100,7 @@ async fn spawn_linux_launch(
     arguments: Option<Vec<String>>,
     environment: Option<BTreeMap<String, String>>,
 ) -> Result<(u32, launcher::ResolvedLaunch)> {
-    let env = display.compositor.lock().env.clone();
+    let env = display.env.clone();
     let profiles = display.profile_dir.clone();
     let disp_for_spawn = display.clone();
     let app_for_spawn = app.to_string();
@@ -199,8 +196,8 @@ fn build_linux_launch_reply(
     out.insert("outcome".into(), json!(outcome.as_str()));
     if let Some(ref b) = bundle_id {
         out.insert("bundleId".into(), json!(b));
-        if let Some(note) = crate::state::reply_app_note(Some(b)) {
-            out.insert("appNote".into(), note);
+        if let Some(note) = crate::state::store().app_note(b) {
+            out.insert("appNote".into(), note.to_json());
         }
     }
     let scale = display.shot_scale();
@@ -221,15 +218,10 @@ fn build_linux_launch_reply(
 /// Move, resize, and focus an existing window on `display`.
 pub(crate) fn place_window(
     display: &LinuxDisplay,
-    window_id: Option<i64>,
-    app: Option<&str>,
-    x: Option<f64>,
-    y: Option<f64>,
-    width: Option<f64>,
-    height: Option<f64>,
+    request: &PlaceWindowRequest,
 ) -> Result<Map<String, Value>> {
     let windows = display.windows()?;
-    let target = find_target_window(&windows, window_id, app).ok_or_else(|| {
+    let target = find_target_window(&windows, request.window_id, request.app.as_deref()).ok_or_else(|| {
         anyhow::anyhow!(
             "No matching window was found on display {}. On Linux Wayland, windows from the user's host desktop cannot be moved into an isolated Agent Display; call launch_app to start the app on this display.",
             display.id
@@ -243,22 +235,22 @@ pub(crate) fn place_window(
         clippy::cast_possible_truncation,
         reason = "window pixel coordinates fit i32"
     )]
-    let px = x.map(|v| (v * inv).round() as i32);
+    let px = request.x.map(|v| (v * inv).round() as i32);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "window pixel coordinates fit i32"
     )]
-    let py = y.map(|v| (v * inv).round() as i32);
+    let py = request.y.map(|v| (v * inv).round() as i32);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "window pixel dimensions fit i32"
     )]
-    let pw = width.map(|v| (v * inv).round().max(1.0) as i32);
+    let pw = request.width.map(|v| (v * inv).round().max(1.0) as i32);
     #[expect(
         clippy::cast_possible_truncation,
         reason = "window pixel dimensions fit i32"
     )]
-    let ph = height.map(|v| (v * inv).round().max(1.0) as i32);
+    let ph = request.height.map(|v| (v * inv).round().max(1.0) as i32);
 
     {
         let comp = display.compositor.lock();
@@ -285,8 +277,8 @@ pub(crate) fn place_window(
     out.insert("title".into(), json!(updated.title));
     out.insert("bundleId".into(), json!(updated.app_id));
     out.insert("window".into(), window_to_json(&updated, None, scale));
-    if let Some(note) = crate::state::reply_app_note(Some(&updated.app_id)) {
-        out.insert("appNote".into(), note);
+    if let Some(note) = crate::state::store().app_note(&updated.app_id) {
+        out.insert("appNote".into(), note.to_json());
     }
     Ok(out)
 }
@@ -308,46 +300,108 @@ fn find_target_window(
 /// Snapshot a window's AT-SPI2 element tree, assign stable numbers, and optionally crop a PNG.
 pub(crate) async fn window_state(
     display: Arc<LinuxDisplay>,
-    window_id: i64,
-    root: Option<usize>,
-    max_depth: Option<usize>,
-    want_image: bool,
+    request: &WindowStateRequest,
 ) -> Result<Map<String, Value>> {
+    let window_id = request.window_id;
     let disp = display.clone();
     let window = tokio::task::spawn_blocking(move || disp.windows())
         .await??
         .into_iter()
         .find(|w| w.id == window_id)
         .with_context(|| format!("window {window_id} not found on display {}", display.id))?;
-    window_state_for_window(display, window, root, max_depth, want_image).await
+    let read = window_state_for_window(&display, &window, request.root, request.max_depth).await;
+    let mut reply = Map::new();
+    if request.image.unwrap_or(true) && (read.is_ok() || request.root.is_none()) {
+        let cap = display.capture.clone();
+        let rect = window.rect;
+        if let Ok(Ok(img)) = tokio::task::spawn_blocking(move || {
+            let frame = cap.capture_now()?;
+            let x1 = u32::try_from(rect.0.max(0)).unwrap_or(0);
+            let y1 = u32::try_from(rect.1.max(0)).unwrap_or(0);
+            let x2 = x1.saturating_add(u32::try_from(rect.2.max(1)).unwrap_or(frame.width));
+            let y2 = y1.saturating_add(u32::try_from(rect.3.max(1)).unwrap_or(frame.height));
+            capture::encode_crop_png(&frame, x1, y1, x2, y2)
+        })
+        .await
+        {
+            reply.insert("data".into(), json!(img.data_base64));
+            reply.insert("mimeType".into(), json!(img.mime_type));
+        }
+    }
+    match read {
+        Ok((state, shown)) => {
+            shown.record(&display, window_id);
+            reply.extend(state);
+        }
+        Err(error)
+            if window.visible
+                && request.root.is_none()
+                && (!request.image.unwrap_or(true) || reply.contains_key("data")) =>
+        {
+            let disp = display.clone();
+            let current = tokio::task::spawn_blocking(move || disp.windows()).await??;
+            if display.is_closing() || !current.contains(&window) {
+                return Err(error);
+            }
+            reply.insert(
+                "window".into(),
+                window_to_json(&window, None, display.shot_scale()),
+            );
+            reply.insert(
+                "treeError".into(),
+                json!("the window did not answer AT-SPI2"),
+            );
+        }
+        Err(error) => return Err(error),
+    }
+    if let Some(note) = crate::state::store().app_note(&window.app_id) {
+        reply.insert("appNote".into(), note.to_json());
+    }
+    Ok(reply)
+}
+
+struct Shown {
+    epoch: agent_screen_model::numbers::Epoch,
+    title: String,
+    entries: Vec<(
+        usize,
+        agent_screen_model::numbers::Face,
+        Option<agent_screen_model::model::Rect>,
+    )>,
+}
+impl Shown {
+    fn record(self, display: &LinuxDisplay, id: i64) {
+        if let Some(nums) = display.elements.lock().get_mut(&id) {
+            nums.saw(&self.entries, Some(&self.title), self.epoch);
+        }
+    }
 }
 
 /// Snapshot a pre-fetched `SwayWindow` without blocking the async worker on Sway IPC.
 async fn window_state_for_window(
-    display: Arc<LinuxDisplay>,
-    window: SwayWindow,
+    display: &LinuxDisplay,
+    window: &SwayWindow,
     root: Option<usize>,
     max_depth: Option<usize>,
-    want_image: bool,
-) -> Result<Map<String, Value>> {
+) -> Result<(Map<String, Value>, Shown)> {
     let window_id = window.id;
 
     let root_ref = if let Some(n) = root {
-        let guard = display.numbers.lock();
+        let guard = display.elements.lock();
         let found = guard
             .get(&window_id)
             .and_then(|nums| nums.get(n))
             .cloned()
-            .with_context(|| format!("element [{n}] is no longer present in window {window_id}"))?;
+            .ok_or(StaleElement)?;
         Some(found)
     } else {
         None
     };
 
-    let atspi_address = display.compositor.lock().env.atspi_address.clone();
+    let epoch = display.elements.numbers(window_id, |nums| nums.epoch());
     let snap = atspi::snapshot_window(
-        &atspi_address,
-        &window,
+        &display.env.atspi_address,
+        window,
         root_ref.as_ref(),
         max_depth,
         display.shot_scale(),
@@ -355,11 +409,9 @@ async fn window_state_for_window(
     .await?;
 
     let complete = root.is_none() && max_depth.is_none() && snap.completeness.is_complete();
-    let assigned = {
-        let mut guard = display.numbers.lock();
-        let nums = guard.entry(window_id).or_default();
-        nums.refresh(snap.elements, complete)
-    };
+    let assigned = display
+        .elements
+        .numbers(window_id, |nums| nums.refresh(snap.elements, complete));
     let relabeled = relabel(&snap.tree, &assigned);
 
     let mut out = Map::new();
@@ -377,131 +429,28 @@ async fn window_state_for_window(
         out.insert("truncationReasons".into(), json!(reasons));
     }
     out.insert("depthLimited".into(), json!(snap.depth_limited));
-    if let Some(note) = crate::state::reply_app_note(Some(&window.app_id)) {
-        out.insert("appNote".into(), note);
-    }
 
-    if want_image {
-        let cap = display.capture.clone();
-        let rect = window.rect;
-        if let Ok(Ok(img)) = tokio::task::spawn_blocking(move || {
-            let frame = cap.capture_now()?;
-            let x1 = u32::try_from(rect.0.max(0)).unwrap_or(0);
-            let y1 = u32::try_from(rect.1.max(0)).unwrap_or(0);
-            let x2 = x1.saturating_add(u32::try_from(rect.2.max(1)).unwrap_or(frame.width));
-            let y2 = y1.saturating_add(u32::try_from(rect.3.max(1)).unwrap_or(frame.height));
-            capture::encode_crop_png(&frame, x1, y1, x2, y2)
-        })
-        .await
-        {
-            out.insert("data".into(), json!(img.data_base64));
-            out.insert("mimeType".into(), json!(img.mime_type));
-        }
-    }
-
-    Ok(out)
-}
-
-/// Perform an `act_on_element` action on a previously numbered element.
-pub(crate) async fn element_action(
-    display: Arc<LinuxDisplay>,
-    window_id: i64,
-    element: usize,
-    action: &str,
-    value: Option<&str>,
-) -> Result<Map<String, Value>> {
-    let disp = display.clone();
-    let window = tokio::task::spawn_blocking(move || disp.windows())
-        .await??
+    let entries = assigned
         .into_iter()
-        .find(|w| w.id == window_id)
-        .with_context(|| format!("window {window_id} not found on display {}", display.id))?;
-
-    let target_ref = {
-        let guard = display.numbers.lock();
-        guard
-            .get(&window_id)
-            .and_then(|nums| nums.get(element))
-            .cloned()
-            .with_context(|| {
-                format!(
-                    "element [{element}] is unknown or stale in window {window_id}; call get_window_state first"
-                )
-            })?
-    };
-
-    if display.is_in_takeover() {
-        anyhow::bail!(
-            "user took over display {} during action; call wait_for_control",
-            display.id
-        );
-    }
-    let atspi_address = display.compositor.lock().env.atspi_address.clone();
-    let outcome = atspi::perform_action(
-        &atspi_address,
-        &target_ref,
-        window.content_origin,
-        action,
-        value,
-        &display.in_takeover,
-    )
-    .await?;
-
-    let mut out = Map::new();
-    match outcome {
-        ElementOutcome::Done { note } => {
-            out.insert("ok".into(), json!(true));
-            if let Some(n) = note {
-                out.insert("note".into(), json!(n));
-            }
-        }
-        ElementOutcome::ReadText { text, selected } => {
-            out.insert("text".into(), json!(text));
-            if let Some(sel) = selected {
-                out.insert("selected".into(), json!(sel));
-            }
-        }
-        ElementOutcome::ClickAt { x, y, right } => {
-            let button = if right {
-                MouseButton::Right
-            } else {
-                MouseButton::Left
-            };
-            let disp_check = display.clone();
-            let target_id = window.id;
-            let expected_rect = window.rect;
-            let expected_origin = window.content_origin;
-            let pre_check = PreClickCheck::new(move || {
-                if disp_check.is_in_takeover() {
-                    anyhow::bail!(
-                        "user took over display {} during action; call wait_for_control",
-                        disp_check.id
-                    );
-                }
-                let live_windows = disp_check.windows()?;
-                verify_click_target_unobstructed(
-                    &live_windows,
-                    target_id,
-                    expected_rect,
-                    expected_origin,
-                    x,
-                    y,
-                )
-            });
-            display
-                .input
-                .send(InputCommand::GuardedClick {
-                    x,
-                    y,
-                    button,
-                    pre_check,
-                })
-                .await?;
-            out.insert("ok".into(), json!(true));
-        }
-    }
-    Ok(out)
+        .zip(snap.faces)
+        .map(|(n, (face, frame))| (n, face, frame))
+        .collect();
+    Ok((
+        out,
+        Shown {
+            epoch,
+            title: window.title.clone(),
+            entries,
+        },
+    ))
 }
+
+mod element;
+mod own;
+#[cfg(test)]
+pub(crate) use element::Gate;
+pub(crate) use element::{NoAnswer, StaleElement, element_action};
+pub(crate) use own::{focused_first, front_first, own_window};
 
 /// Poll `window`'s AT-SPI2 tree until `conditions` fire, the window/display ends,
 /// timeout expires, or `cancel` triggers.
@@ -605,28 +554,31 @@ fn wait_fired_reply(
     out
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "matches WaitForChangeRequest fields cleanly"
-)]
 pub(crate) async fn wait_for_change(
     core: Arc<Core>,
     display: Arc<LinuxDisplay>,
-    window_id: i64,
-    root: Option<usize>,
-    max_depth: Option<usize>,
+    request: WaitForChangeRequest,
     conditions: Conditions,
-    timeout_seconds: f64,
-    baseline: Option<String>,
-    baseline_completeness: Completeness,
     cancel: CancellationToken,
 ) -> Result<Map<String, Value>> {
+    let WaitForChangeRequest {
+        window_id,
+        root,
+        max_depth,
+        baseline,
+        ..
+    } = request;
+    let baseline_completeness = Completeness::from_wire_json(
+        Some(request.baseline_truncated),
+        Some(&json!(request.baseline_truncation_reasons)),
+    );
     let started = Instant::now();
-    let deadline = started + Duration::from_secs_f64(timeout_seconds.clamp(0.0, 120.0));
+    let deadline = started + Duration::from_secs_f64(request.timeout_seconds.clamp(0.0, 120.0));
     let tokio_deadline = tokio::time::Instant::from_std(deadline);
     let baseline_from_agent = baseline.is_some();
     let initial = baseline.map(|tree| Read::new(tree, baseline_completeness));
     let mut watch = Watch::new(conditions, initial);
+    let mut last_shown = None;
     let mut last_elements: Option<usize> = None;
     let mut unanswered = 0u64;
     let mut any_depth_limited = false;
@@ -671,14 +623,14 @@ pub(crate) async fn wait_for_change(
         let Some(read_res) = race_until(
             &cancel,
             tokio_deadline,
-            window_state_for_window(display.clone(), window, root, max_depth, false),
+            window_state_for_window(&display, &window, root, max_depth),
         )
         .await
         else {
             break;
         };
 
-        if let Ok(state) = read_res {
+        if let Ok((state, shown)) = read_res {
             let tree = state
                 .get("tree")
                 .and_then(Value::as_str)
@@ -696,6 +648,7 @@ pub(crate) async fn wait_for_change(
 
             let fired = watch.read(Read::new(tree, completeness));
             if !fired.is_empty() {
+                shown.record(&display, window_id);
                 return Ok(wait_fired_reply(
                     started,
                     baseline_from_agent,
@@ -705,6 +658,7 @@ pub(crate) async fn wait_for_change(
                     any_depth_limited,
                 ));
             }
+            last_shown = Some(shown);
         } else {
             unanswered += 1;
         }
@@ -721,6 +675,9 @@ pub(crate) async fn wait_for_change(
         }
     }
 
+    if let Some(shown) = last_shown {
+        shown.record(&display, window_id);
+    }
     Ok(wait_timeout_reply(
         started,
         baseline_from_agent,

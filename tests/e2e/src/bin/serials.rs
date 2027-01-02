@@ -12,7 +12,7 @@
 
 use std::process::ExitCode;
 
-use agent_screen_tests::{Control, check, json, probe, run_e2e_en, sleep_ms};
+use agent_screen_tests::{Control, check, display_log_path, json, probe, run_e2e_en, sleep_ms};
 use anyhow::{Context, Result};
 
 fn main() -> ExitCode {
@@ -29,10 +29,7 @@ fn create(control: &Control, key: &str, width: u32, height: u32) -> Result<u64> 
 }
 
 fn display_log() -> Result<String> {
-    Ok(fs_err::read_to_string(
-        std::path::PathBuf::from(std::env::var("HOME")?)
-            .join("Library/Logs/Agent Screen/displays-e2e.log"),
-    )?)
+    Ok(fs_err::read_to_string(display_log_path())?)
 }
 
 /// The serial the display log gave display `id` when it was made.

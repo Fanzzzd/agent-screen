@@ -1,5 +1,6 @@
-use super::{Direct, DirectAction, HeldPopup, InputQueue, Plan};
-use crate::input_queue::{GrantEnd, Owner, RequestId, Status};
+use super::{HeldElement, HeldPopup, InputQueue, Plan};
+use crate::autonomy::ModeWait;
+use crate::input_queue::{GrantEnd, Owner, RequestId, Status, Stop};
 use crate::model::DisplayId;
 use crate::popup_hold::{self, Transient};
 #[cfg(not(test))]
@@ -59,7 +60,8 @@ impl InputQueue {
         let plan = self.plans.get(&id).cloned();
         self.follow_grant();
         if let (Some(plan), Some(request)) = (&plan, self.queue.request(id)) {
-            self.ran.push((id, request.owner.display, plan.clone()));
+            self.ran
+                .push((id, request.owner.display, plan.clone().without_element()));
         }
         if plan.is_none() {
             // Not reachable: a request without a plan is never attached.
@@ -100,7 +102,30 @@ impl InputQueue {
             // End/disconnect retained the active record only until release.
             self.queue.forget(id);
         }
+        self.finish_unattended_loan(id);
         self.tick();
+    }
+
+    /// Capture the submission's popup before the last reader retires its loan.
+    pub fn read_submission(&mut self, id: RequestId) -> Option<(Transient, bool)> {
+        let popup = self.popup_of(id);
+        self.finish_unattended_loan(id);
+        popup
+    }
+
+    pub(super) fn finish_unattended_loan(&mut self, id: RequestId) {
+        if let Some(r) = self.queue.request(id)
+            && !r.attached()
+            && (r.times.started.is_some() || r.status == Status::Stopped(Stop::Failed))
+            && r.status.terminal()
+            && matches!(
+                self.plans.get(&id),
+                Some(Plan::Click(_) | Plan::MenuItem(_) | Plan::Direct(_))
+            )
+        {
+            let owner = r.owner.clone();
+            self.loan_done(&owner, id);
+        }
     }
 
     /// The running real click `id` opened `popup` of app `pid`: in a grant
@@ -340,25 +365,18 @@ impl InputQueue {
                 .is_some_and(|r| r.status == Status::Queued)
         });
         let requests = &self.queue;
-        let retired = &mut self.retired_element_tokens;
-        self.plans.retain(|id, plan| {
-            let req = requests.request(*id);
-            let keep = req.is_some();
-            let terminal = req.is_none_or(|r| r.status.terminal());
-            if terminal
-                && let Plan::Direct(Direct {
-                    action: DirectAction::Element { token, .. },
-                    ..
-                }) = plan
-                && *token != 0
-            {
-                retired.push(*token);
-                *token = 0;
-            }
-            keep
-        });
+        self.plans.retain(|id, _| requests.request(*id).is_some());
         self.fronts.retain(|id, _| requests.request(*id).is_some());
-        self.driven.retain(|id| requests.request(*id).is_some());
+        for ended in requests.requests().filter(|r| r.status.terminal()) {
+            let plan = self.plans.get_mut(&ended.id).and_then(Plan::held);
+            let front = self.fronts.get_mut(&ended.id);
+            for held in plan
+                .into_iter()
+                .chain(front.and_then(|f| f.element.as_mut()))
+            {
+                *held = HeldElement::default();
+            }
+        }
         self.outcomes
             .retain(|id, _| requests.request(*id).is_some());
         self.previews.retain(|id| {
@@ -372,6 +390,7 @@ impl InputQueue {
         self.changed
             .retain(|owner, _| requests.owner(owner.display) == Some(owner));
         self.walls.retain(|id, _| requests.request(*id).is_some());
+        self.waits.retain(|id, _| requests.request(*id).is_some());
         // Every change to the queue ends here, so what the queue noted
         // just now gets the wall clock's time now.
         let now = (self.gate.wall_ms)();
@@ -395,6 +414,14 @@ impl InputQueue {
                     || self.grant_can_hold_popup())
         });
         self.loan_ok.store(ok, Ordering::Relaxed);
+        let queue = &self.queue;
+        self.front_stops.retain(|id, stop| {
+            let goes = queue.front_may_send(*id);
+            if !goes {
+                stop.store(true, Ordering::Release);
+            }
+            goes
+        });
         self.follow_grant();
         stopped || was.is_some() || self.queue.grant().is_some()
     }
@@ -445,8 +472,29 @@ impl InputQueue {
     /// The mode opens a grant: no card, no Allow.
     pub fn open_by_mode(&mut self, mode: crate::autonomy::Mode) -> bool {
         let opened = self.queue.open_by_mode(mode, self.now());
-        self.waiting_on = None;
+        self.set_mode_wait(None);
         self.tick();
         opened
+    }
+
+    /// What the mode's last look found, for any request.
+    pub fn mode_wait(&self) -> Option<ModeWait> {
+        self.waiting_on
+    }
+
+    /// A look found `wait` for the requests a call waits for now. One no
+    /// call waits for keeps what its last call met.
+    pub fn set_mode_wait(&mut self, wait: Option<ModeWait>) {
+        self.waiting_on = wait;
+        let attached = self
+            .queue
+            .requests()
+            .filter(|r| r.status == Status::Queued && r.attached());
+        for r in attached {
+            match wait {
+                Some(wait) => self.waits.insert(r.id, wait),
+                None => self.waits.remove(&r.id),
+            };
+        }
     }
 }

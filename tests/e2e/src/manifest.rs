@@ -264,6 +264,7 @@ pub const SCRIPTS: &[Script] = &[
     script("chrometakeover", &[Browser, Takeover], Full, Real, 2).hands_off(),
     script("claims", &[Windows], Full, Hook, 1).hands_off(),
     script("closetwindow", &[WindowAccess, Windows], Full, Hook, 1).hands_off(),
+    script("clickescape", &[InputQueue, Windows], Full, Real, 1).hands_off(),
     script("coldflash", &[Windows, Browser], Full, Agent, 1).hands_off(),
     script("compactstate", &[Elements], Core, Agent, 1),
     script("control", &[Takeover], Full, Hook, 1).no_app().manual(NEEDS_APP),
@@ -298,6 +299,7 @@ pub const SCRIPTS: &[Script] = &[
     script("endedaway", &[Displays, Windows], Full, Agent, 1).hands_off(),
     script("endedreason", &[Displays], Full, Agent, 1),
     script("endhandover", &[WindowAccess, Windows], Full, Hook, 3),
+    script("endpanel", &[WindowAccess, Windows, Displays, Viewer], Full, Hook, 3).hands_off(),
     script("filedrag", &[InputQueue, AgentInput, Browser], Full, Real, 1).hands_off(),
     script("firstclick", &[Browser, AgentInput], Full, Agent, 1),
     script("flash", &[Performance, Windows], Full, Agent, 1).hands_off().manual(MEASURES),
@@ -311,6 +313,7 @@ pub const SCRIPTS: &[Script] = &[
     script("helpcard", &[Takeover], Full, Hook, 1).hands_off(),
     script("holdmode", &[Displays], Full, Agent, 1),
     script("idlespare", &[Displays], Full, Real, 3).hands_off(),
+    script("hover", &[AgentInput], Core, Agent, 1).hands_off(),
     script("ime", &[InputMethod, AgentInput], Core, Real, 1).hands_off(),
     script("inputfront", &[Windows, AgentInput], Full, Hook, 1).hands_off(),
     script("inputqueue", &[InputQueue], Full, Hook, 1).hands_off(),
@@ -321,12 +324,15 @@ pub const SCRIPTS: &[Script] = &[
         .manual("it needs you to unplug and replug a USB iPhone on iOS 27 or later"),
     script("keys", &[AgentInput, Browser], Full, Agent, 1),
     script("lastapp", &[Displays, Windows], Full, Agent, 1),
+    script("latedialog", &[AgentInput], Core, Agent, 1).hands_off(),
     script("latewindow", &[Windows], Full, Agent, 1).hands_off(),
+    script("hiddenpopup", &[Windows], Full, Agent, 1).hands_off(),
     script("hiddenrecovery", &[Windows], Full, Agent, 1).hands_off(),
     script("launchflash", &[Windows], Full, Agent, 1).hands_off(),
     script("launchagain", &[Windows], Full, Agent, 1).hands_off(),
     script("launchfront", &[Windows], Full, Agent, 1).hands_off(),
     script("launchhere", &[Windows, ViewerInput], Full, Hook, 2).hands_off(),
+    script("listdrag", &[AgentInput], Full, Agent, 1).hands_off(),
     script("load", &[Performance], Full, Agent, 12).hands_off().manual(MEASURES),
     script("loanfocus", &[InputQueue, Windows], Full, Hook, 1).hands_off(),
     script("mcpclients", &[Displays], Full, Agent, 0),
@@ -336,8 +342,13 @@ pub const SCRIPTS: &[Script] = &[
     script("menuclosed", &[Elements, Browser], Full, Agent, 1),
     script("menupress", &[Elements, InputQueue], Full, Real, 1).hands_off(),
     script("mirrorsafe", &[Displays], Full, Agent, 1),
+    script("monitorbounce", &[Displays, Windows], Full, Agent, 1)
+        .hands_off()
+        .manual("it attaches a monitor beside the main screen: run it in a VM"),
     script("nativeclick", &[ViewerInput], Full, Real, 1).hands_off(),
+    script("noscreen", &[InputQueue, Autonomy], Core, Hook, 1),
     script("oneclick", &[ViewerInput], Core, Real, 1).hands_off(),
+    script("operate", &[Elements, AgentInput], Core, Agent, 2).hands_off(),
     script("openpanel", &[AgentInput, Elements], Full, Agent, 1).hands_off(),
     script("parksafe", &[Displays], Full, Agent, 2),
     script("edgemask", &[Displays, Windows], Full, Hook, 0),
@@ -352,6 +363,7 @@ pub const SCRIPTS: &[Script] = &[
     script("placefront", &[Windows, WindowAccess], Full, Hook, 3).hands_off(),
     script("placesize", &[Windows], Core, Agent, 1),
     script("onboarding", &[Settings], Full, Hook, 0).hands_off().env(&[("E2E_NOW", "1")]),
+    script("popupanchor", &[Windows], Full, Agent, 2).hands_off(),
     script("pointer", &[Viewer], Full, Hook, 2)
         .manual("it records the Agent Pointer to judge by eye and checks nothing"),
     script("promptshome", &[Windows, InputQueue], Full, Real, 1).hands_off(),
@@ -375,7 +387,7 @@ pub const SCRIPTS: &[Script] = &[
     script("scrolljump", &[AgentInput, Browser], Full, Agent, 1),
     script("secondwindow", &[Windows], Full, Agent, 1).hands_off(),
     script("selectvalue", &[Elements, Browser], Full, Agent, 1),
-    script("selfupdate", &[Release], Full, Hook, 1).no_app().manual(
+    script("selfupdate", &[Release], Full, Hook, 3).no_app().hands_off().manual(
         "it needs SPARKLE_ED_KEY_FILE and builds the release bundle, which takes minutes",
     ),
     script("serials", &[Displays], Full, Agent, 6),
@@ -396,6 +408,7 @@ pub const SCRIPTS: &[Script] = &[
     script("sparerepark", &[Displays], Full, Agent, 1).hands_off(),
     script("sparesize", &[Displays], Full, Agent, 2),
     script("sparewindow", &[Displays, Windows], Full, Agent, 6),
+    script("staleelement", &[Elements, AgentInput], Full, Agent, 1).hands_off(),
     script("statusicon", &[Peek], Full, Agent, 1),
     script("stop", &[], Full, Agent, 0)
         .no_app()
@@ -409,12 +422,13 @@ pub const SCRIPTS: &[Script] = &[
     script("transitdock", &[WindowAccess, Windows, Displays], Full, Real, 3).hands_off(),
     script("turnfail", &[WindowAccess, Windows], Full, Hook, 3).hands_off(),
     script("turnplace", &[WindowAccess, Windows], Full, Hook, 3),
+    script("twowindows", &[AgentInput], Core, Agent, 1).hands_off(),
     script("typedrops", &[AgentInput, Browser], Full, Agent, 1),
     script("unheldwindow", &[WindowAccess, Windows, Autonomy], Full, Hook, 3).hands_off(),
     script("unmirror", &[Displays], Full, Agent, 4).hands_off(),
     script("updatecard", &[Displays], Full, Hook, 3),
     script("updatechannel", &[Settings], Full, Hook, 0).hands_off(),
-    script("updatewait", &[Displays], Full, Agent, 1),
+    script("phoneadd", &[Phones, Peek], Core, Hook, 0).hands_off(),
     script("phonescreen", &[Phones, Takeover], Core, Hook, 0).hands_off(),
     script("phonesetup", &[Phones, Peek, Viewer], Core, Hook, 0).hands_off(),
     script("phoneviewer", &[Phones, Viewer], Core, Hook, 0).hands_off(),
@@ -423,12 +437,13 @@ pub const SCRIPTS: &[Script] = &[
     script("userscreens", &[Autonomy, Settings, Displays], Full, Hook, 0).hands_off(),
     script("viewerchatlist", &[ViewerInput], Core, Real, 1).hands_off(),
     script("viewerdrag", &[ViewerInput], Full, Real, 2).hands_off(),
-    script("viewerheader", &[Viewer, Takeover], Full, Hook, 1).hands_off(),
+    script("viewerheader", &[Viewer, Takeover], Full, Hook, 2).hands_off(),
     script("viewerime", &[InputMethod, ViewerInput], Core, Hook, 2).hands_off(),
     script("viewerkey", &[ViewerInput], Full, Hook, 2),
     script("viewerpicture", &[Viewer, Screenshots, Displays], Core, Hook, 3),
     script("viewerpopup", &[ViewerInput], Core, Real, 2).hands_off(),
-    script("viewerqt", &[ViewerInput], Core, Real, 2).hands_off(),
+    script("viewerqt", &[ViewerInput], Core, Real, 1).hands_off(),
+    script("viewersidebar", &[Viewer], Full, Hook, 4),
     script("viewerwetype", &[InputMethod, ViewerInput], Core, Real, 1).hands_off(),
     script("waitchange", &[Elements], Full, Agent, 1),
     script("wallpapers", &[Settings, Displays], Full, Hook, 1),
@@ -581,7 +596,7 @@ mod tests {
     }
 
     /// The scripts' own doc comments say which need an instance or take the
-    /// pointer; these are the facts `run` used to keep in two lists.
+    /// pointer; `run` takes these facts from the manifest.
     #[test]
     fn the_sign_and_the_build_follow_the_manifest() {
         assert!(hands_off("oneclick"));

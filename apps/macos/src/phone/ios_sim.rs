@@ -34,6 +34,7 @@ const CAPTURE_TIMEOUT: Duration = Duration::from_secs(8);
 const CMD_TIMEOUT: Duration = Duration::from_secs(12);
 const SIM_TITLEBAR_INSET: f64 = 28.0;
 
+#[derive(Clone)]
 struct BootedEntry {
     udid: String,
     name: String,
@@ -100,18 +101,78 @@ fn live_booted_simulators() -> Option<Vec<BootedSimulator>> {
     )
 }
 
-/// Discover all currently booted iOS Simulators.
-pub(crate) fn discover() -> Vec<PhoneInfo> {
-    let Some(entries) = query_booted_simulators() else {
+/// How long the booted simulators are kept while the same ones run: one
+/// renamed meanwhile shows its old name for as long.
+const BOOTED_AGE: Duration = Duration::from_secs(60);
+
+struct Booted {
+    pids: Vec<i32>,
+    at: Instant,
+    entries: Vec<BootedEntry>,
+}
+
+impl Booted {
+    /// Whether these are still all the simulators `pids` run. A simulator's
+    /// process starts before `simctl` calls it booted, so each needs an entry.
+    fn serves(&self, pids: &[i32], now: Instant) -> bool {
+        self.pids == pids && self.entries.len() == pids.len() && now < self.at + BOOTED_AGE
+    }
+}
+
+/// The booted simulators, asking `simctl` only when the set of simulator
+/// processes changed: one `xcrun simctl` costs some 76 ms of CPU.
+fn booted_simulators() -> Option<Vec<BootedEntry>> {
+    static LAST: Mutex<Option<Booted>> = Mutex::new(None);
+    let Some(pids) = simulator_pids() else {
+        return query_booted_simulators();
+    };
+    if pids.is_empty() {
+        *LAST.lock() = None;
+        return Some(Vec::new());
+    }
+    let at = Instant::now();
+    if let Some(last) = &*LAST.lock()
+        && last.serves(&pids, at)
+    {
+        return Some(last.entries.clone());
+    }
+    let entries = query_booted_simulators()?;
+    *LAST.lock() = Some(Booted {
+        pids,
+        at,
+        entries: entries.clone(),
+    });
+    Some(entries)
+}
+
+/// Each booted simulator runs one `launchd_sim`. Sorted. None when macOS
+/// doesn't list its processes.
+fn simulator_pids() -> Option<Vec<i32>> {
+    use crate::mac::app::{all_process_ids, short_name};
+    let mut pids = all_process_ids().ok()?;
+    pids.retain(|&pid| short_name(pid).is_ok_and(|name| name == "launchd_sim"));
+    pids.sort_unstable();
+    Some(pids)
+}
+
+/// Discover all currently booted iOS Simulators. Only `selected` ones are
+/// measured, as that takes a screenshot.
+pub(crate) fn discover(selected: &std::collections::BTreeSet<String>) -> Vec<PhoneInfo> {
+    let Some(entries) = booted_simulators() else {
         return Vec::new();
     };
     entries
         .into_iter()
         .filter(|e| e.is_ios)
         .map(|e| {
-            let screen_size = screen_size(&e.udid);
+            let id = ios_sim_id(&e.udid);
+            let screen_size = if selected.contains(&id) {
+                screen_size(&e.udid)
+            } else {
+                FALLBACK
+            };
             PhoneInfo {
-                id: ios_sim_id(&e.udid),
+                id,
                 platform: PhonePlatform::IosSimulator,
                 route: PhoneRoute::IosSimulator,
                 name: format!("{} (Simulator)", e.name),
@@ -126,11 +187,13 @@ pub(crate) fn discover() -> Vec<PhoneInfo> {
         .collect()
 }
 
+/// The screen size of a simulator nobody measured.
+const FALLBACK: (u32, u32) = (1179, 2556);
+
 /// A booted simulator's screen size in pixels, measured from one screenshot
 /// and remembered, so discovery doesn't take a screenshot every tick. A
 /// failed measurement waits [`SIZE_RETRY`] before the next screenshot.
 fn screen_size(udid: &str) -> (u32, u32) {
-    const FALLBACK: (u32, u32) = (1179, 2556);
     type Sizes = HashMap<String, Result<(u32, u32), Instant>>;
     static SIZES: OnceLock<Mutex<Sizes>> = OnceLock::new();
     let sizes = SIZES.get_or_init(Default::default);
@@ -503,6 +566,41 @@ fn run_simctl(args: &[&str]) -> Result<String, String> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn entry(udid: &str) -> BootedEntry {
+        BootedEntry {
+            udid: udid.into(),
+            name: "iPhone 16".into(),
+            os_version: None,
+            is_ios: true,
+        }
+    }
+
+    #[test]
+    fn booted_simulators_are_kept_while_the_same_ones_run() {
+        let at = Instant::now();
+        let booted = Booted {
+            pids: vec![10, 20],
+            at,
+            entries: vec![entry("A"), entry("B")],
+        };
+        assert!(booted.serves(&[10, 20], at));
+        assert!(!booted.serves(&[10], at), "one shut down");
+        assert!(!booted.serves(&[10, 20, 30], at), "one started");
+        assert!(!booted.serves(&[10, 30], at), "one restarted");
+        assert!(!booted.serves(&[10, 20], at + BOOTED_AGE), "too old");
+    }
+
+    #[test]
+    fn a_simulator_still_booting_is_asked_for_again() {
+        let at = Instant::now();
+        let booting = Booted {
+            pids: vec![10, 20],
+            at,
+            entries: vec![entry("A")],
+        };
+        assert!(!booting.serves(&[10, 20], at));
+    }
 
     #[test]
     fn parse_runtime_version_labels_ios_ipados_and_other_sim_platforms() {

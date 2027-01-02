@@ -1,8 +1,9 @@
 #!/usr/bin/env bash
 # Tests what nightly.yml relies on without a Mac or a key: the nightly
 # version (nightly-version.sh), the Nightly feed, which names the
-# nightly and the latest release (apps/macos/scripts/appcast.sh), and the
-# 3-hour gap between nightlies (nightly-gap.sh).
+# nightly and the latest release (apps/macos/scripts/appcast.sh), the
+# 3-hour gap between nightlies (nightly-gap.sh), and the queue each event
+# waits in (nightly.yml's concurrency group).
 set -euo pipefail
 
 root="$(cd "$(dirname "$0")/../.." && pwd)"
@@ -114,7 +115,8 @@ else
 fi
 
 for script in "$root/apps/macos/scripts/release.sh" "$root/apps/macos/scripts/bundle.sh" \
-  "$appcast_sh" "$version_sh" "$root/apps/macos/scripts/check-sparkle-order.sh" "$root/.github/scripts/nightly-gap.sh"; do
+  "$appcast_sh" "$version_sh" "$root/apps/macos/scripts/check-sparkle-order.sh" "$root/.github/scripts/nightly-gap.sh" \
+  "$root/.github/scripts/nightly-status.sh"; do
   if bash -n "$script"; then ok "bash -n ${script#"$root"/}"; else fail "bash -n ${script#"$root"/}"; fi
 done
 
@@ -149,6 +151,84 @@ for ext in .dmg -windows-x86_64-preview.zip -linux-x86_64.tar.gz -linux-x86_64.d
   expired=$(printf '%s\n' "$old$ext" "$old$ext.sha256" "${old/20261204/20261205}$ext" |
     "$root/.github/scripts/nightly-expired.sh" 0.1.50-nightly.20261205.9)
   expect "expire an earlier attempt's $ext of the same run" "$(printf '%s\n' "$old$ext" "$old$ext.sha256")" "$expired"
+done
+
+# The queue each event waits in. GitHub keeps one waiting run per group and
+# cancels the one before it, so a run whose decide job skips must not wait
+# in nightly-run: on 21 and 23 December 2026 the runs of a failed CI did,
+# and each cancelled a Nightly that was waiting. This evaluates
+# nightly.yml's own concurrency group and decide's if: for an event, and
+# prints "<group> <runs|skips>".
+queue() { # event, github.event.workflow_run as JSON, inputs.force
+  python3 -I - "$root/.github/workflows/nightly.yml" "$@" <<'PY'
+import json, re, sys
+
+path, event, run, force = sys.argv[1:]
+text = open(path, encoding="utf-8").read()
+context = {
+    "github": {"event_name": event, "run_id": 7, "repository": "o/r",
+               "event": {"workflow_run": json.loads(run)}},
+    "inputs": {"force": force == "true"},
+}
+
+def value(name):
+    at = context
+    for key in name.split("."):
+        at = at.get(key) if isinstance(at, dict) else None
+    return at
+
+def expression(key):
+    """The expression after key, with a folded block's lines joined."""
+    found = re.search(key + r"(>-\n(?: +\S.*\n)+?(?= *[\w-]+:)|.*\n)", text, re.M)
+    if not found:
+        sys.exit(f"nightly.yml has nothing at {key}")
+    joined = " ".join(found[1].removeprefix(">-").split())
+    return joined.removeprefix("${{").removesuffix("}}")
+
+def evaluate(source):
+    """GitHub's && and || give back an operand, as Python's and/or do."""
+    words = {"&&": " and ", "||": " or ", "!": " not "}
+    out = []
+    for token in re.findall(r"'[^']*'|[A-Za-z_][\w.]*|&&|\|\||[=!]=|\S", source):
+        if re.match(r"[A-Za-z_]", token) and token != "format":
+            token = f"value({token!r})"
+        out.append(words.get(token, token))
+    return eval("".join(out).strip(), {"value": value, "format": lambda text, *args: text.format(*args)})
+
+group = evaluate(expression(r"^concurrency:\n  group: "))
+runs = evaluate(expression(r"^  decide:\n(?:    #.*\n)*    if: "))
+print(group, "runs" if runs else "skips")
+PY
+}
+ci_run() { # conclusion, event, head repository
+  printf '{"conclusion":"%s","event":"%s","head_repository":{"full_name":"%s"}}' "$@"
+}
+expect "CI passed on main: waits in the queue" "nightly-run runs" "$(queue workflow_run "$(ci_run success push o/r)" "")"
+for conclusion in failure cancelled timed_out; do
+  expect "CI ended in $conclusion on main: evicts no waiting nightly" "nightly-skip-7 skips" \
+    "$(queue workflow_run "$(ci_run "$conclusion" push o/r)" "")"
+done
+expect "a pull request's CI: evicts no waiting nightly" "nightly-skip-7 skips" "$(queue workflow_run "$(ci_run success pull_request o/r)" "")"
+expect "a fork's CI: evicts no waiting nightly" "nightly-skip-7 skips" "$(queue workflow_run "$(ci_run success push fork/r)" "")"
+expect "the schedule: waits in the queue" "nightly-run runs" "$(queue schedule null "")"
+expect "a dispatch without force: waits in the queue" "nightly-run runs" "$(queue workflow_dispatch null false)"
+expect "a forced dispatch: skips the queue" "nightly-forced-7 runs" "$(queue workflow_dispatch null true)"
+
+# The status the report job leaves on main's commit.
+status() { "$root/.github/scripts/nightly-status.sh" "$@"; }
+expect "published: green" success "$(status success success success success success success true)"
+expect "another nightly published first: no mark" none "$(status success success success success success success "")"
+for bad in failure cancelled; do
+  expect "decide $bad: red" failure "$(status "$bad" skipped skipped skipped skipped skipped "")"
+  expect "macOS build $bad: red" failure "$(status success "$bad" success success skipped skipped "")"
+  expect "Windows build $bad: red" failure "$(status success success "$bad" success success skipped "")"
+  expect "Linux build $bad: red" failure "$(status success success success "$bad" success skipped "")"
+  expect "macOS 15 $bad: red" failure "$(status success success success success "$bad" skipped "")"
+  expect "publish $bad: red" failure "$(status success success success success success "$bad" "")"
+done
+report_if="$(sed -n '/^  report:/,/runs-on:/p' "$root/.github/workflows/nightly.yml")"
+for part in "always()" "needs.decide.result == 'failure'" "needs.decide.result == 'cancelled'" "needs.decide.outputs.build == 'true'"; do
+  if [[ "$report_if" == *"$part"* ]]; then ok "report runs on $part"; else fail "report runs on $part"; fi
 done
 
 if ((failed)); then

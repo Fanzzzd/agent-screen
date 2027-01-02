@@ -120,3 +120,56 @@ fn a_pending_recovery_marks_a_record_until_it_is_claimed_or_cleared() {
     assert!(d.get_mut(7).unwrap().set_pending_recovery(60, false));
     assert!(!d.get(7).unwrap().records[&60].pending_recovery);
 }
+
+#[test]
+fn a_settled_record_belongs_to_its_exact_window() {
+    let mut d = displays();
+    let (window, other) = (launched(41), launched(42));
+    for target in [window, other] {
+        d.claim_on(7, target, Origin::Launched, None);
+    }
+    let display = d.get(7).unwrap();
+    let serial = display.record_serial(41).unwrap();
+    assert_eq!(display.settled_serial(window), Some(serial));
+    let recycled = WindowTarget { pid: 6, ..window };
+    assert_eq!(display.settled_serial(recycled), None);
+    assert_eq!(display.settled_serial(launched(43)), None);
+    let other_serial = display.record_serial(42).unwrap();
+    assert_ne!(serial, other_serial);
+    assert_eq!(
+        display.settled_records(),
+        [(window, serial), (other, other_serial)]
+    );
+}
+
+#[test]
+fn a_window_returned_given_away_or_being_handed_over_is_not_settled() {
+    type Change = fn(&mut Display<()>);
+    let window = launched(41);
+    let changes: [(&str, Change); 3] = [
+        ("returned", |d| {
+            d.returned.insert(41);
+        }),
+        ("given", |d| {
+            d.given.insert(41);
+        }),
+        ("handing over", |d| {
+            d.handing_over.insert(41, 1);
+        }),
+    ];
+    for (why, change) in changes {
+        let mut d = displays();
+        d.claim_on(7, window, Origin::Launched, None);
+        d.claim_on(7, launched(42), Origin::Launched, None);
+        let display = d.get_mut(7).unwrap();
+        assert!(display.settled_serial(window).is_some());
+        change(display);
+        assert_eq!(display.settled_serial(window), None, "{why}");
+        let left = display.record_serial(42).unwrap();
+        assert_eq!(
+            display.settled_records(),
+            [(launched(42), left)],
+            "{why}: the other window stays settled"
+        );
+    }
+}

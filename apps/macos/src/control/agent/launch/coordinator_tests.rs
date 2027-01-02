@@ -1,6 +1,6 @@
-use super::Launched;
 use super::coordinator::{LaunchTicket, reconcile_launch_result};
 use super::reply::build_launch_reply_value;
+use super::{AwayDisplay, Launched};
 use crate::control::server::ControlError;
 use crate::core::{DroppedLaunch, LaunchAuth};
 use crate::mac::windows;
@@ -10,7 +10,6 @@ use agent_screen_model::launch::{
     LaunchCoordinator, LaunchId, LaunchMode, LaunchOutcomeKind, LaunchSpec, PendingReason,
     ProcessIdentity, UserIntervention,
 };
-use agent_screen_model::new_window::{Follow, Next, next};
 use agent_screen_model::placement::Holder;
 use parking_lot::Mutex;
 use serde_json::json;
@@ -69,12 +68,17 @@ fn build_launch_reply_value_emits_typed_outcomes_while_preserving_legacy_fields(
     // 2. Unsupported reply keeps windowsOn and reason.
     let mut unsupported = Launched::without_window(true, "no_new_window");
     unsupported.launch_id = Some(LaunchId(8));
-    unsupported.windows_on = vec![("Agent Screen 1".into(), Holder::Unheld)];
+    unsupported.windows_on = vec![AwayDisplay {
+        label: "Agent Screen 1".into(),
+        holder: Holder::Unheld,
+        hosted_panels_only: false,
+    }];
     let reply = build_launch_reply_value(unsupported, 1.0, None, None, None);
     assert_eq!(reply["outcome"], json!("unsupported"));
     assert_eq!(reply["reason"], json!("no_new_window"));
     assert_eq!(reply["launchId"], json!(8));
     assert_eq!(reply["windowsOn"][0]["holder"], json!("unheld"));
+    assert!(reply["windowsOn"][0].get("hostedPanelsOnly").is_none());
 
     // 3. RequestedPending with late-window correlation flag.
     let mut pending = Launched::with_outcome(
@@ -115,17 +119,36 @@ fn build_launch_reply_value_emits_typed_outcomes_while_preserving_legacy_fields(
 }
 
 #[test]
+fn build_launch_reply_value_marks_hosted_panel_only_displays() {
+    let mut panel_only = Launched::without_window(true, "no_new_window");
+    panel_only.windows_on = vec![AwayDisplay {
+        label: "Agent Screen 1".into(),
+        holder: Holder::Review,
+        hosted_panels_only: true,
+    }];
+    let reply = build_launch_reply_value(panel_only, 1.0, None, None, None);
+    assert_eq!(reply["windowsOn"][0]["display"], json!("Agent Screen 1"));
+    assert_eq!(reply["windowsOn"][0]["holder"], json!("review"));
+    assert_eq!(reply["windowsOn"][0]["hostedPanelsOnly"], json!(true));
+}
+
+#[test]
 fn dropped_launch_ticket_queues_cleanup_and_reclaims_bundle_slot_only_after_release() {
     let mut coord = LaunchCoordinator::new();
     let spec = safari_spec(7, 1);
     let id = coord.try_begin(spec.clone(), 100).unwrap();
     let dropped: Arc<Mutex<Vec<DroppedLaunch>>> = Arc::default();
+    let auth = Arc::new(LaunchAuth::new(
+        Instant::now(),
+        Arc::new(AtomicBool::new(true)),
+    ));
     {
-        let mut ticket = LaunchTicket::for_test(id, 7, 1, Arc::clone(&dropped));
+        let mut ticket = LaunchTicket::new(id, 7, 1, Arc::clone(&dropped), auth.clone());
         ticket.set_paused_pids(vec![444]);
         // Drop without disarming (simulating mid-await cancellation).
     }
 
+    assert!(!auth.is_valid());
     let queued: Vec<DroppedLaunch> = dropped.lock().drain(..).collect();
     assert_eq!(queued.len(), 1);
     assert_eq!(queued[0].id, id);
@@ -142,6 +165,13 @@ fn dropped_launch_ticket_queues_cleanup_and_reclaims_bundle_slot_only_after_rele
     assert!(!coord.has_in_flight());
     let next_id = coord.try_begin(spec, 210).unwrap();
     assert_ne!(next_id, id);
+    let next = Arc::new(LaunchAuth::new(
+        Instant::now(),
+        Arc::new(AtomicBool::new(true)),
+    ));
+    LaunchTicket::new(next_id, 7, 1, dropped.clone(), next.clone()).disarm();
+    assert!(next.is_valid());
+    assert!(dropped.lock().is_empty());
 }
 
 #[test]
@@ -288,7 +318,7 @@ fn launch_auth_revokes_on_display_end_revocation_deadline_and_pid_reuse() {
     assert!(!auth.matches_live_process(Some(&bound)));
     assert!(!auth.matches_live_process(None));
 
-    auth.set_process_identity(Some(bound.clone()));
+    auth.set_process_identity(Some(&bound));
     assert!(auth.matches_live_process(Some(&bound)));
     assert!(!auth.matches_live_process(None));
     assert!(!auth.matches_live_process(Some(&ProcessIdentity {
@@ -318,19 +348,6 @@ fn launch_auth_revokes_on_display_end_revocation_deadline_and_pid_reuse() {
 }
 
 #[test]
-fn exact_follow_policy_never_switches_to_sibling_same_pid_window() {
-    let sibling = WindowTarget {
-        pid: 888,
-        window_id: 902,
-    };
-    assert_eq!(next(Follow::Exact, true, Some(sibling)), Next::Stop);
-    assert_eq!(
-        next(Follow::App, true, Some(sibling)),
-        Next::Switch(sibling)
-    );
-}
-
-#[test]
 fn fallback_and_initial_placement_guard_rejects_missing_or_recycled_process_identity() {
     let live_flag = Arc::new(AtomicBool::new(true));
     let started_at = Instant::now();
@@ -343,32 +360,36 @@ fn fallback_and_initial_placement_guard_rejects_missing_or_recycled_process_iden
     };
 
     // Without a captured ProcessIdentity, live-process-checked move guards fail closed.
-    assert!(!auth.check_move_guard(false, false, true, |_| Some(bound.clone())));
-    assert!(!auth.check_move_guard(false, false, true, |_| None));
+    assert!(!auth.check_move_guard(false, false, |_| Some(bound.clone())));
+    assert!(!auth.check_move_guard(false, false, |_| None));
 
     // Once bound, matching live incarnation passes while exited or recycled PIDs fail closed.
-    auth.set_process_identity(Some(bound.clone()));
-    assert!(auth.check_move_guard(false, false, true, |_| Some(bound.clone())));
-    assert!(!auth.check_move_guard(false, false, true, |_| None));
-    assert!(!auth.check_move_guard(false, false, true, |_| {
+    auth.set_process_identity(Some(&bound));
+    assert!(auth.check_move_guard(false, false, |_| Some(bound.clone())));
+    assert!(!auth.check_move_guard(false, false, |_| None));
+    assert!(!auth.check_move_guard(false, false, |_| {
         Some(ProcessIdentity {
             start_time_us: Some(999_999),
             ..bound.clone()
         })
     }));
-    assert!(!auth.check_move_guard(false, false, true, |_| {
+    assert!(!auth.check_move_guard(false, false, |_| {
         Some(ProcessIdentity {
             pid_version: Some(12),
             ..bound.clone()
         })
     }));
-    assert!(!auth.check_move_guard(false, false, true, |_| {
+    assert!(!auth.check_move_guard(false, false, |_| {
         Some(ProcessIdentity {
             bundle_id: Some("com.apple.Terminal".into()),
             ..bound.clone()
         })
     }));
     // User activity or forwarder stop also blocks even when live identity matches.
-    assert!(!auth.check_move_guard(true, false, true, |_| Some(bound.clone())));
-    assert!(!auth.check_move_guard(false, true, true, |_| Some(bound)));
+    assert!(!auth.check_move_guard(true, false, |_| Some(bound.clone())));
+    assert!(!auth.check_move_guard(false, true, |_| Some(bound.clone())));
+    assert!(!auth.check_move_guard(false, false, |_| {
+        auth.revoke();
+        Some(bound)
+    }));
 }

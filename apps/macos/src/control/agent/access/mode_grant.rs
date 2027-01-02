@@ -19,7 +19,7 @@ use std::time::Instant;
 struct Grant<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     app: &'a str,
     seq: u64,
@@ -259,7 +259,7 @@ impl Grant<'_> {
 pub(in crate::control::agent) async fn after_mode_grant(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     app: &str,
     seq: u64,
@@ -295,12 +295,8 @@ pub(in crate::control::agent) async fn after_mode_grant(
             grant.review_holder(holder, cx).await
         }
         Now::Held(_) => Ok(grant.take_turn()),
-        Now::Unheld => Err(ControlError::failed(format!(
-            "the {app} window moved to another display while the user decided, so nothing moved. Call list_windows on your displays, then place_window again"
-        ))),
-        Now::Gone => Err(ControlError::failed(format!(
-            "the {app} window closed while the user decided"
-        ))),
+        Now::Unheld => Err(super::moved_error(app, "the user decided")),
+        Now::Gone => Err(super::closed_error(app, "the user decided")),
     };
     if !grant.same_live(cx) {
         return Err(grant.ended(cx));

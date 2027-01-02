@@ -2,6 +2,7 @@
 
 mod above;
 mod cf;
+mod tags;
 mod windows;
 
 pub(crate) use above::{WindowProbe, above};
@@ -9,12 +10,13 @@ pub(crate) use windows::is_remote_view_service;
 #[cfg(test)]
 pub(super) use windows::{ALL_BUT_DESKTOP, remote_panels_in, window_bounds_using, windows_listed};
 pub(crate) use windows::{
-    WindowInfo, all_ids, all_windows, all_windows_in_frames, has_normal_window, listed,
+    WindowInfo, all_ids, all_windows, all_windows_in_frames, any_normal_window, frames_of, listed,
     listed_for_pid, on_screen_frames, on_screen_frames_with_desktop, on_screen_hit_candidates,
     on_screen_hit_listed, on_screen_ids, on_screen_ids_ordered, on_screen_ids_where,
     on_screen_listed, on_screen_where, on_screen_window_frame, on_screen_windows, own_ui_at,
-    remote_panels, routing_window_bounds, user_display_hit_at, window_bounds, window_frames,
-    window_ids_of, window_owners, windows_of,
+    owner_names, recent_window_owners, remote_panels, retained_off_screen, routing_window_bounds,
+    try_on_screen_listed, user_display_hit_at, window_ancestors, window_bounds, window_exists,
+    window_frames, window_ids_of, window_owners, windows_of,
 };
 
 use crate::model::{DisplayId, DisplayRole, Rect};
@@ -79,8 +81,6 @@ fn unpack_display_state(raw: u64) -> DisplayChangeState {
 }
 
 extern "C" fn display_changed(_: u32, flags: u32, _: *mut std::ffi::c_void) {
-    let now = millis(SINCE.elapsed());
-    CHANGED.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
     let begin = (flags & DISPLAY_BEGIN_CONFIGURATION_FLAG) != 0;
     let prev = DISPLAY_STATE
         .try_update(
@@ -89,13 +89,13 @@ extern "C" fn display_changed(_: u32, flags: u32, _: *mut std::ffi::c_void) {
             |raw| Some(pack_display_state((raw >> 1).wrapping_add(1), begin)),
         )
         .unwrap_or(0);
-    let next = DisplayChangeState {
-        generation: (prev >> 1).wrapping_add(1),
-        reconfiguring: begin,
-    };
+    let next = unpack_display_state(pack_display_state((prev >> 1).wrapping_add(1), begin));
     if begin {
+        super::windows::change_begins();
         super::viewer_input::portal::on_display_reconfiguring();
     }
+    let now = millis(SINCE.elapsed());
+    CHANGED.store(now.max(1), std::sync::atomic::Ordering::Relaxed);
     super::cursor_guard::notify_displays_changed(next);
 }
 

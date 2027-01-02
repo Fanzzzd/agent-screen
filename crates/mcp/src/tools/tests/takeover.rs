@@ -1,4 +1,4 @@
-use super::{args, scripted, shot};
+use super::{args, methods, scripted, shot};
 use crate::tools::args::decode;
 use crate::tools::takeover::{
     chat_control_output, describe_wait, request_control, resumed_output, wait_for_control,
@@ -272,7 +272,7 @@ async fn a_done_signal_comes_from_one_call_with_its_id_and_screenshot() {
     assert_eq!(out["state"], "user_may_be_done");
     assert_eq!(out["signal_id"], 3);
     assert_eq!(image.unwrap()["type"], "image");
-    assert_eq!(*called.lock(), ["waitForControl"]);
+    assert_eq!(methods(&called), ["waitForControl"]);
 }
 
 #[tokio::test]
@@ -283,7 +283,7 @@ async fn a_done_signal_without_a_screenshot_still_tells_the_news() {
         .unwrap();
     assert_eq!(out["state"], "user_may_be_done");
     assert!(image.is_none());
-    assert_eq!(*called.lock(), ["waitForControl"]);
+    assert_eq!(methods(&called), ["waitForControl"]);
 }
 
 /// GH#352 review 5: the display ended while the app's wait looked;
@@ -343,7 +343,7 @@ async fn a_refused_resume_asks_the_user_nothing() {
         assert_eq!(out["control"], "user", "{out}");
         assert_eq!(out["resumed"], false);
         assert!(out["note"].as_str().unwrap().contains(said), "{out}");
-        assert_eq!(*called.lock(), ["requestControl"], "{refused}");
+        assert_eq!(methods(&called), ["requestControl"], "{refused}");
     }
 }
 
@@ -365,7 +365,7 @@ async fn resume_never_falls_through_to_wait_for_control() {
     };
     assert_eq!(out["control"], "agent", "{out}");
     assert_eq!(out["resumed"], false);
-    assert_eq!(*called.lock(), ["requestControl"]);
+    assert_eq!(methods(&called), ["requestControl"]);
 }
 
 #[tokio::test]

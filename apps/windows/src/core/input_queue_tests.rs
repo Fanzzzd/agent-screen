@@ -1,5 +1,5 @@
 use super::WindowsCore;
-use super::semantic_mock::SemanticMockBackend;
+use super::semantic_mock::{SAMPLE_PID, SemanticMockBackend};
 use super::tests::{create_default_display, to_params};
 use crate::win::ccd::ScreenRect;
 use crate::win::windows::WindowInfo;
@@ -41,7 +41,7 @@ fn queue_req(display_id: i64, action: &str, request_id: Option<u64>) -> InputQue
 }
 
 #[test]
-fn input_queue_ask_auto_yolo_and_loan_raii_restore_cursor_guard() {
+fn input_queue_ask_auto_yolo_and_failed_loans() {
     let backend = SemanticMockBackend::with_primary_and_window();
     let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
     let display_id = create_default_display(&core, 3, "queue-s")["displayId"]
@@ -83,7 +83,9 @@ fn input_queue_ask_auto_yolo_and_loan_raii_restore_cursor_guard() {
     assert_eq!(ok["route"], "send_input");
     assert_eq!(backend.state.lock().send_clicks.len(), 1);
     assert_eq!(backend.state.lock().send_clicks[0].0, req_id);
-    assert_eq!(backend.state.lock().guard_loans, vec![true, false]);
+    let pid = backend.state.lock().windows[0].pid;
+    let display = core.registry.lock().displays[&u64::try_from(display_id).unwrap()].bounds;
+    assert_eq!(backend.state.lock().loan_targets, [(pid, display)]);
 
     core.dispatch(
         3,
@@ -134,10 +136,6 @@ fn input_queue_ask_auto_yolo_and_loan_raii_restore_cursor_guard() {
     );
     let loan_fail = core.dispatch(3, "click", &params).unwrap_err();
     assert_eq!(loan_fail.code, "failed");
-    assert_eq!(
-        backend.state.lock().guard_loans,
-        vec![true, false, true, false, true, false]
-    );
     backend.state.lock().fail_send_input = false;
 
     // 5. endDisplay tears down cursor guard layout cleanly.
@@ -177,11 +175,10 @@ fn protected_apps_uipi_elevation_and_hold_key_policies() {
     );
 
     // 1. Protected App blocks background input AND requires user approval even in YOLO.
-    backend
-        .state
-        .lock()
-        .process_names
-        .insert(4200, r"C:\Program Files\1Password\1Password.exe".into());
+    backend.state.lock().process_names.insert(
+        SAMPLE_PID,
+        r"C:\Program Files\1Password\1Password.exe".into(),
+    );
     let bg_click = ClickRequest {
         real_input: false,
         ..real_click(display_id, vec![])
@@ -210,7 +207,7 @@ fn protected_apps_uipi_elevation_and_hold_key_policies() {
             ..Hands::default()
         },
     );
-    backend.state.lock().elevated_pids.insert(4200);
+    backend.state.lock().elevated_pids.insert(SAMPLE_PID);
     let uipi_err = core
         .dispatch(5, "click", &to_params(&real_click(display_id, vec![])))
         .unwrap_err();
@@ -218,12 +215,12 @@ fn protected_apps_uipi_elevation_and_hold_key_policies() {
     assert!(uipi_err.message.contains("request_help"));
 
     // 3. holdKey and modified scroll pass duration/modifiers through guarded SendInput.
-    backend.state.lock().elevated_pids.remove(&4200);
+    backend.state.lock().elevated_pids.remove(&SAMPLE_PID);
     backend
         .state
         .lock()
         .process_names
-        .insert(4200, r"C:\Program Files\Sample\sample.exe".into());
+        .insert(SAMPLE_PID, r"C:\Program Files\Sample\sample.exe".into());
 
     let hold_ok = core
         .dispatch(
@@ -362,7 +359,7 @@ fn protected_approval_binds_to_operation_and_unknown_image_fails_closed() {
         .unwrap();
 
     // 1. Unknown process image name fails closed as Protected.
-    backend.state.lock().process_names.remove(&4200);
+    backend.state.lock().process_names.remove(&SAMPLE_PID);
     let bg_unknown = core
         .dispatch(
             12,
@@ -567,6 +564,13 @@ fn cross_window_drag_enforces_destination_uipi_and_protected_policy() {
     assert_eq!(prot_drag.code, "input_pending");
     assert_eq!(prot_drag.into_wire()["waitingOn"], "userApproval");
 
+    // Once approved, only the approved window may take the drop.
+    let rev = core.input_queue_approval();
+    assert!(core.allow_input_queue(rev));
+    core.dispatch(14, "drag", &to_params(&drag_req)).unwrap();
+    let onto = backend.state.lock().send_drags[0].2.onto;
+    assert_eq!(onto, Some((9010, 5500)));
+
     // 2. Elevated destination is ALWAYS rejected with forbidden (UIPI).
     backend.state.lock().elevated_pids.insert(5500);
     let elev_drag = core
@@ -693,7 +697,7 @@ fn unrelated_peer_disconnect_does_not_cancel_active_loan_but_owner_disconnect_do
 
     // Enqueue and approve a foreground loan owned by connection 30 on disp_a.
     let err = core
-        .admit_test_foreground_permit(30, disp_a, 4200, "hold_key:a")
+        .admit_test_foreground_permit(30, disp_a, SAMPLE_PID, "hold_key:a")
         .expect_err("first request in Ask mode queues");
     assert_eq!(err.code, "input_pending");
     let snap = core.ui_snapshot().queue;
@@ -701,7 +705,7 @@ fn unrelated_peer_disconnect_does_not_cancel_active_loan_but_owner_disconnect_do
     assert!(core.allow_input_queue_reviewed(snap.approval, &ids));
 
     let permit = core
-        .admit_test_foreground_permit(30, disp_a, 4200, "hold_key:a")
+        .admit_test_foreground_permit(30, disp_a, SAMPLE_PID, "hold_key:a")
         .expect("approved foreground loan must admit");
     assert!(!permit.is_cancelled());
 

@@ -12,6 +12,7 @@
 #[cfg(not(test))]
 use crate::prelude::*;
 use core::fmt::Write as _;
+use percent_encoding::{AsciiSet, NON_ALPHANUMERIC, utf8_percent_encode};
 use serde_json::{Map, Value, json};
 
 mod filing;
@@ -441,27 +442,22 @@ pub fn fingerprint(tool: Option<&str>, error: Option<&str>, title: &str) -> Stri
         (None, None) => fold(title),
         _ => format!("{}|{}", tool.unwrap_or(""), fold(error.unwrap_or(""))),
     };
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    for byte in source.bytes() {
-        hash ^= u64::from(byte);
-        hash = hash.wrapping_mul(0x0100_0000_01b3);
-    }
+    let hash = crate::direct_input::fnv1a64(source.as_bytes());
     format!("agentscreen-{:012x}", hash >> 16)
 }
 
 // MARK: The new-issue URL
 
+/// Everything but the unreserved characters of RFC 3986.
+pub(crate) const UNRESERVED: &AsciiSet = &NON_ALPHANUMERIC
+    .remove(b'-')
+    .remove(b'_')
+    .remove(b'.')
+    .remove(b'~');
+
 /// Percent-encoding for a URL's query value.
 pub fn encode(s: &str) -> String {
-    let mut out = String::with_capacity(s.len() * 3);
-    for b in s.bytes() {
-        if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) {
-            out.push(b as char);
-        } else {
-            write!(out, "%{b:02X}").expect("writing to a String cannot fail");
-        }
-    }
-    out
+    utf8_percent_encode(s, UNRESERVED).to_string()
 }
 
 fn form_url_of(title: &str, fields: &[(&str, &str)]) -> String {

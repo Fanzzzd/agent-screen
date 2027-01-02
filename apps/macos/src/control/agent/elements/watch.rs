@@ -1,6 +1,5 @@
 //! Waits for changes in an accessibility tree and handles cancellation.
 
-use super::super::Args;
 use super::super::displays::lifetime::display;
 use super::super::input::takeover;
 use super::super::screenshot::display_scale;
@@ -8,84 +7,20 @@ use super::super::user_display::{
     DisplayBinding, authorize_user_display_pid_read, display_binding,
     verify_user_display_window_read,
 };
-use super::{read_root, window_on};
+use super::super::{Args, waits};
+use super::stale::read_root;
+use super::window_on;
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::{ax, cg, windows};
-use crate::model::{DisplayId, EndReason, WindowTarget};
+use crate::model::{DisplayId, EndReason, Rect, WindowTarget};
 use crate::numbers;
 use agent_screen_model::presence::Presence;
 use futures::FutureExt;
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
 use std::time::{Duration, Instant};
-
-thread_local! {
-    /// Waits for change by connection and the MCP's wait id: running ones,
-    /// with the way to stop each when its MCP call is cancelled, and cancels
-    /// that came before their wait registered.
-    static WAITS: std::cell::RefCell<std::collections::HashMap<(u64, u64), WaitSlot>> =
-        std::cell::RefCell::new(std::collections::HashMap::new());
-}
-
-enum WaitSlot {
-    Running(futures::channel::oneshot::Sender<()>),
-    /// Cancelled before it started, at this time.
-    Cancelled(Instant),
-}
-
-/// Forget early cancels older than this, as for a wait that never came.
-const EARLY_CANCEL: Duration = Duration::from_secs(30);
-
-/// Register a wait: the receiver its cancel fires, or None when the cancel
-/// already came.
-fn register_wait(key: (u64, u64)) -> Option<futures::channel::oneshot::Receiver<()>> {
-    WAITS.with(|w| {
-        let mut waits = w.borrow_mut();
-        waits.retain(
-            |_, slot| !matches!(slot, WaitSlot::Cancelled(at) if at.elapsed() > EARLY_CANCEL),
-        );
-        if matches!(waits.remove(&key), Some(WaitSlot::Cancelled(_))) {
-            return None;
-        }
-        let (tx, rx) = futures::channel::oneshot::channel();
-        waits.insert(key, WaitSlot::Running(tx));
-        Some(rx)
-    })
-}
-
-/// Stop a running wait, or remember the cancel for one not started yet.
-fn cancel_wait(key: (u64, u64)) {
-    WAITS.with(|w| {
-        let mut waits = w.borrow_mut();
-        match waits.remove(&key) {
-            Some(WaitSlot::Running(stop)) => {
-                // The wait already ended when the receiver is gone.
-                stop.send(()).ok();
-            }
-            _ => {
-                waits.insert(key, WaitSlot::Cancelled(Instant::now()));
-            }
-        }
-    });
-}
-
-/// Takes a running wait out of `WAITS` however it ends.
-pub(in crate::control::agent) struct Waiting(Option<(u64, u64)>);
-
-impl Drop for Waiting {
-    fn drop(&mut self) {
-        if let Some(key) = self.0 {
-            WAITS.with(|w| {
-                let mut waits = w.borrow_mut();
-                if matches!(waits.get(&key), Some(WaitSlot::Running(_))) {
-                    waits.remove(&key);
-                }
-            });
-        }
-    }
-}
 
 /// `wait_for_change`: read one window's tree, off the main thread, until a
 /// condition holds against the baseline, the window goes, the display
@@ -100,17 +35,7 @@ pub(in crate::control::agent) async fn wait_for_change(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     use agent_screen_model::watch;
-    let cancelled = || ControlError::failed("the wait was cancelled");
-    // Registered before anything waits, so a cancel can't slip in first.
-    // Without a wait id, from an older MCP, nothing cancels it.
-    let key = super::super::wire::wait_id_arg(p).map(|wait| (connection, wait));
-    let (_never, idle) = futures::channel::oneshot::channel();
-    let mut cancel = match key {
-        Some(key) => register_wait(key).ok_or_else(cancelled)?,
-        None => idle,
-    }
-    .fuse();
-    let _waiting = Waiting(key);
+    let mut cancel = waits::begin(connection, super::super::wire::wait_id_arg(p))?;
     let super::super::wire::WaitForChangeParams {
         window_id: away_window,
         scope,
@@ -140,7 +65,7 @@ pub(in crate::control::agent) async fn wait_for_change(
     let deadline = started + timeout;
     // The agent's tree names numbers of this app run only if it read the
     // window since the app started.
-    let numbered = core.read_with(cx, |c, _| c.elements.contains_key(&(id, target.window_id)));
+    let numbered = core.update(cx, |c, _| c.numbers(id, target.window_id).issued(0));
     let baseline = baseline_tree
         .filter(|_| numbered)
         .map(|tree| watch::Read::new(tree, baseline_completeness));
@@ -150,6 +75,7 @@ pub(in crate::control::agent) async fn wait_for_change(
         depth_limited: false,
         count: None,
         unanswered: 0,
+        last: None,
     };
     let wait = ChangeWait {
         core,
@@ -168,6 +94,7 @@ pub(in crate::control::agent) async fn wait_for_change(
         }
         let remaining = deadline.saturating_duration_since(Instant::now());
         let read_root = root.as_ref().map(|r| ax::Sendable(r.get().clone()));
+        let epoch = core.update(cx, |c, _| c.numbers(id, target.window_id).epoch());
         let read_started = Instant::now();
         let read = cx.background_executor().spawn(async move {
             ax::snapshot(
@@ -183,13 +110,13 @@ pub(in crate::control::agent) async fn wait_for_change(
         let snapshot = futures::select! {
             snapshot = FutureExt::fuse(read) => snapshot,
             () = FutureExt::fuse(timer) => break "timedOut",
-            _ = cancel => return Err(cancelled()),
+            () = cancel => return Err(waits::cancelled()),
         };
         let read_time = read_started.elapsed();
         match snapshot {
             Ok(snapshot) => {
                 if let Some(done) = wait
-                    .fired(&mut progress, snapshot, scope.root.is_none(), cx)
+                    .fired(&mut progress, snapshot, epoch, scope.root.is_none(), cx)
                     .await?
                 {
                     return Ok(done);
@@ -210,7 +137,7 @@ pub(in crate::control::agent) async fn wait_for_change(
         let timer = cx.background_executor().timer(gap);
         futures::select! {
             () = FutureExt::fuse(timer) => {}
-            _ = cancel => return Err(cancelled()),
+            () = cancel => return Err(waits::cancelled()),
         }
     };
     wait.authorize(cx).await?;
@@ -223,6 +150,14 @@ struct Progress {
     depth_limited: bool,
     count: Option<usize>,
     unanswered: u32,
+    last: Option<Shown>,
+}
+
+/// The tree a reply would carry, for `Numbers::saw`.
+struct Shown {
+    elements: Vec<(usize, numbers::Face, Option<Rect>)>,
+    title: Option<String>,
+    epoch: numbers::Epoch,
 }
 
 struct ChangeWait<'a> {
@@ -238,7 +173,8 @@ impl ChangeWait<'_> {
     async fn fired(
         &self,
         progress: &mut Progress,
-        snapshot: ax::Snapshot,
+        mut snapshot: ax::Snapshot,
+        epoch: numbers::Epoch,
         whole_window: bool,
         cx: &mut AsyncApp,
     ) -> Result<Option<Value>, ControlError> {
@@ -251,18 +187,23 @@ impl ChangeWait<'_> {
         progress.depth_limited |= snapshot.depth_limited;
         let completeness = snapshot.completeness;
         let complete = whole_window && completeness.is_complete() && !snapshot.depth_limited;
-        let tree = core.update(cx, |c, _| {
-            let numbers = c.elements.entry((id, target.window_id)).or_default();
-            numbers::relabel(
-                &snapshot.tree,
-                &numbers.refresh(snapshot.elements, complete),
-            )
+        let given = core.update(cx, |c, _| {
+            c.numbers(id, target.window_id)
+                .refresh(std::mem::take(&mut snapshot.elements), complete)
+        });
+        let tree = numbers::relabel(&snapshot.tree, &given);
+        progress.last = Some(Shown {
+            elements: snapshot.shown(&given),
+            title: snapshot.title,
+            epoch,
         });
         let watch = &mut progress.watch;
         let fired = watch.read(watch::Read::new(tree, completeness));
         if fired.is_empty() {
             return Ok(None);
         }
+        self.saw(progress.last.as_ref(), cx);
+        let watch = &progress.watch;
         let names: Vec<&str> = fired.iter().map(watch::Fired::name).collect();
         let matched: Vec<&String> = fired.iter().flat_map(watch::Fired::elements).collect();
         let mut reply = json!({
@@ -290,7 +231,21 @@ impl ChangeWait<'_> {
         Ok(Some(reply))
     }
 
+    /// The agent sees only the tree its reply carries, not the reads
+    /// before it.
+    fn saw(&self, shown: Option<&Shown>, cx: &mut AsyncApp) {
+        let Some(shown) = shown else { return };
+        self.core.update(cx, |c, _| {
+            c.numbers(self.id, self.target.window_id).saw(
+                &shown.elements,
+                shown.title.as_deref(),
+                shown.epoch,
+            );
+        });
+    }
+
     fn finished(&self, progress: &Progress, outcome: &str, cx: &mut AsyncApp) -> Value {
+        self.saw(progress.last.as_ref(), cx);
         let watch = &progress.watch;
         let last_completeness = watch
             .last()
@@ -428,7 +383,7 @@ async fn wait_back(
     id: DisplayId,
     window: u32,
     timeout: Duration,
-    mut cancel: &mut futures::future::Fuse<futures::channel::oneshot::Receiver<()>>,
+    mut cancel: &mut waits::Cancel,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let started = Instant::now();
@@ -459,16 +414,7 @@ async fn wait_back(
         let timer = cx.background_executor().timer(Duration::from_millis(250));
         futures::select! {
             () = FutureExt::fuse(timer) => {}
-            _ = cancel => return Err(ControlError::failed("the wait was cancelled")),
+            () = cancel => return Err(waits::cancelled()),
         }
     }
-}
-
-pub(in crate::control::agent) fn cancel_wait_for_change(
-    connection: u64,
-    p: &Args<'_>,
-) -> Result<Value, ControlError> {
-    let wait = super::super::wire::cancel_wait_params(p)?;
-    cancel_wait((connection, wait));
-    Ok(json!({ "cancelled": true }))
 }

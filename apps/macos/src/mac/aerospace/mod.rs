@@ -10,9 +10,9 @@ mod tests;
 
 pub(crate) mod claims;
 
-use std::io::Read;
-use std::process::{Command, Stdio};
-use std::time::{Duration, Instant};
+use crate::child_output::output_within;
+use std::process::Command;
+use std::time::Duration;
 
 pub(crate) struct AeroSpace {
     executable: &'static str,
@@ -271,49 +271,15 @@ impl AeroSpace {
     fn run(&self, args: &[&str]) -> Result<String, String> {
         // Each command makes AeroSpace refresh every window first.
         tracing::debug!("aerospace {}", args.join(" "));
-        let mut child = Command::new(self.executable)
-            .args(args)
-            .stdout(Stdio::piped())
-            .stderr(Stdio::piped())
-            .spawn()
-            .map_err(|e| e.to_string())?;
-        // Drain stdout while waiting, so a long window list cannot fill the pipe.
-        let reader = child.stdout.take().map(|mut stdout| {
-            std::thread::spawn(move || {
-                let mut output = String::new();
-                if let Err(e) = stdout.read_to_string(&mut output) {
-                    tracing::debug!("aerospace: reading output failed: {e}");
-                }
-                output
-            })
-        });
-        let deadline = Instant::now() + Duration::from_secs(5);
-        let status = loop {
-            if let Some(status) = child.try_wait().map_err(|e| e.to_string())? {
-                break status;
-            }
-            if Instant::now() > deadline {
-                // The command is being abandoned; a process that already exited
-                // or cannot be reaped changes nothing for the caller.
-                child.kill().ok();
-                child.wait().ok();
-                return Err(format!(
-                    "aerospace {} timed out",
-                    args.first().unwrap_or(&"")
-                ));
-            }
-            std::thread::sleep(Duration::from_millis(10));
-        };
-        let output = reader.and_then(|r| r.join().ok()).unwrap_or_default();
-        if !status.success() {
-            let mut errors = String::new();
-            child
-                .stderr
-                .take()
-                .map(|mut s| s.read_to_string(&mut errors));
-            return Err(errors.trim().to_string());
+        let output = output_within(
+            Command::new(self.executable).args(args),
+            Duration::from_secs(5),
+        )
+        .map_err(|e| format!("aerospace {} {e}", args.first().unwrap_or(&"")))?;
+        if !output.status.success() {
+            return Err(String::from_utf8_lossy(&output.stderr).trim().to_string());
         }
-        Ok(output)
+        Ok(String::from_utf8_lossy(&output.stdout).into_owned())
     }
 }
 

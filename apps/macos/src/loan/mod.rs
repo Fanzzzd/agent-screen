@@ -5,7 +5,14 @@
 //! real input event.
 
 mod actions;
+mod baseline;
 mod direct;
+mod permit;
+mod report;
+
+pub(crate) use baseline::{Baseline, Location, Stage, Watched};
+pub(crate) use permit::{GestureMark, Permit};
+pub(crate) use report::{Report, Reporting};
 
 use crate::mac::armed_hold::LoanGate;
 use crate::mac::real_input::{self, Outcome};
@@ -14,32 +21,34 @@ use crate::model::{DisplayId, Rect, WindowTarget};
 use actions::{execute_click, execute_drag, execute_menu_item};
 use agent_screen_model::app_turn::What;
 use agent_screen_model::direct_input::EndpointPids;
-use agent_screen_model::input_queue::Plan;
+use agent_screen_model::input_queue::{HeldElement, Plan};
 use direct::execute_direct;
 use parking_lot::Mutex;
-use std::collections::BTreeMap;
-use std::sync::atomic::{AtomicU64, Ordering};
 
-static DIRECT_ELEMENTS: Mutex<BTreeMap<u64, ax::Sendable>> = Mutex::new(BTreeMap::new());
-static NEXT_DIRECT_ELEMENT: AtomicU64 = AtomicU64::new(1);
+/// Why a loan leaves an element alone that no longer is what the agent saw.
+pub(crate) const STALE_ELEMENT: &str = "the element or its window changed while the action waited, so it may belong to another view; call get_window_state again";
 
-/// Stash an AX element so an OS-free `DirectAction::Element` plan can carry
-/// its numeric token through `InputQueue` without linking macOS AX types.
-pub(crate) fn stash_direct_element(element: ax::Element) -> u64 {
-    let token = NEXT_DIRECT_ELEMENT.fetch_add(1, Ordering::Relaxed);
-    let mut map = DIRECT_ELEMENTS.lock();
-    map.insert(token, ax::Sendable(element));
-    token
+/// Why a loan leaves an element alone, for its receipt.
+fn unfit(why: ax::Unfit) -> &'static str {
+    match why {
+        ax::Unfit::Stale(_) | ax::Unfit::Moved => STALE_ELEMENT,
+        ax::Unfit::Gone => "the element is no longer in this window; call get_window_state again",
+        ax::Unfit::Unanswered => {
+            "the app didn't answer accessibility in time; it may be busy, so try again shortly"
+        }
+    }
 }
 
-/// Drop a stashed AX element when its queued request is retired or fails to
-/// enqueue.
-pub(crate) fn release_direct_element(token: u64) {
-    DIRECT_ELEMENTS.lock().remove(&token);
+/// The element an agent named, for a request to hold.
+pub(crate) fn hold_element(named: ax::Named) -> HeldElement {
+    HeldElement::new(Mutex::new(named))
 }
 
-fn take_direct_element(token: u64) -> Option<ax::Sendable> {
-    DIRECT_ELEMENTS.lock().remove(&token)
+pub(crate) fn held_element(held: &HeldElement) -> ax::Named {
+    let Some(named) = held.get::<Mutex<ax::Named>>() else {
+        unreachable!("hold_element makes every held element")
+    };
+    named.lock().clone()
 }
 
 /// Resolve both process IDs (window host + optional hosted remote view panel)
@@ -169,6 +178,7 @@ pub(crate) fn execute(
     plan: Plan,
     auth: LoanAuth<'_>,
     user_allowed: bool,
+    report: &Reporting,
 ) -> Outcome {
     if !auth.valid() {
         return Outcome::Refused("the loan was cancelled");
@@ -180,11 +190,12 @@ pub(crate) fn execute(
         return Outcome::Refused("a target app is protected and requires per-request approval");
     }
     let area = cg::display_bounds(display);
+    report.begin(&plan);
     match plan {
         Plan::Click(click) => execute_click(display, area, &click, auth, user_allowed),
         Plan::MenuItem(item) => execute_menu_item(display, area, &item, auth, user_allowed),
         Plan::Drag(drag) => execute_drag(display, area, drag, auth, user_allowed),
-        Plan::Direct(direct) => execute_direct(display, area, direct, auth, user_allowed),
+        Plan::Direct(direct) => execute_direct(display, area, direct, auth, user_allowed, report),
     }
 }
 
@@ -193,6 +204,7 @@ mod tests {
     use super::*;
     use std::cell::Cell;
     use std::sync::atomic::AtomicBool;
+    use std::sync::atomic::Ordering;
 
     #[test]
     fn run_gated_blocks_detach_and_work_after_cancellation() {

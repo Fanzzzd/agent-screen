@@ -1,11 +1,11 @@
 use crate::runner::{FIRST_FAILURE, PASSES};
 use crate::{
-    Control, card_of, command, env_is, json, locked, manifest, now_millis, now_ms, probe, sh,
-    sleep_ms, tool,
+    Control, card_of, command, env_is, json, locked, manifest, now_ms, probe, sh, sleep_ms, tool,
 };
 use agent_screen_model::i18n::{Lang, choose, parse};
 use anyhow::{Context, Result};
-use std::process::Stdio;
+use std::io::Read as _;
+use std::process::{ChildStdin, Stdio};
 use std::sync::OnceLock;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
@@ -53,12 +53,15 @@ pub fn plain_keyboard() -> Option<String> {
     Some(source)
 }
 
-/// Put back the input source [`plain_keyboard`] replaced.
+/// Put back the input source [`plain_keyboard`] replaced, also in a run
+/// `E2E_ABORT_ON_INPUT` stopped, where [`hid`] posts nothing.
 pub fn restore_input_source(source: Option<String>) {
     if let Some(source) = source
         && probe(&["source"]).is_ok_and(|now| now.trim() != source)
     {
-        hid(&["source", &source]).ok();
+        tool("hid")
+            .and_then(|hid| sh(hid, &["source", &source]))
+            .ok();
     }
 }
 
@@ -213,11 +216,80 @@ pub(crate) fn open_sign() -> bool {
     true
 }
 
-/// When the script last sent real pointer or key input itself, in ms since
-/// 1970: the watch for the user's input leaves it out.
-static OWN_INPUT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When the user was asked to start this script, in ms: `run` and `suite`
+/// pass it to the process that acts.
+pub const ASKED_AT: &str = "E2E_ASKED_AT";
+
+/// Whether the script may start: `E2E_NOW=1`, or the user was asked within
+/// the last minute. A script that waited
+/// longer since, as for a display to close, asks again.
+pub(crate) fn asked() -> bool {
+    env_is("E2E_NOW", "1")
+        || std::env::var(ASKED_AT)
+            .ok()
+            .and_then(|at| at.parse::<u128>().ok())
+            .is_some_and(|at| now_ms().abs_diff(at) < 60_000)
+}
+
+/// Ask on the user's screen to start `scripts`, which need their Mac for
+/// about `secs`, and return once they click Start or leave the Mac unused for
+/// 60 s. The card's snooze buttons take it away and bring it back later.
+/// `E2E_NOW=1` starts without asking. False when the card can't show.
+pub fn ask_to_start(scripts: &[&str], secs: Option<u64>) -> bool {
+    use std::io::BufRead;
+    if env_is("E2E_NOW", "1") {
+        return true;
+    }
+    if !open_sign() {
+        return false;
+    }
+    let Some(mut sign) = sign().take() else {
+        return false;
+    };
+    let n = scripts.len();
+    let what = match scripts {
+        [one] => (*one).to_string(),
+        _ => language()
+            .t(&format!("{n} scripts"), &format!("{n} 个脚本"))
+            .to_string(),
+    };
+    let needs = manifest::user_acts(&script_name())
+        .unwrap_or_else(|| t("Uses your mouse and keyboard", "会使用你的鼠标和键盘"));
+    let time = secs.map_or_else(String::new, |s| {
+        let min = s.div_ceil(60).max(1);
+        language()
+            .t(&format!(", about {min} min"), &format!("，约 {min} 分钟"))
+            .to_string()
+    });
+    sign.say(&format!(
+        "ask {}\t{what}\t{needs}{time}\t{}\t{}\t{}",
+        t("Ready to test", "测试已准备好"),
+        t("Start", "开始"),
+        t("In 10 min", "10 分钟后"),
+        t("In 1 hour", "1 小时后"),
+    ));
+    crate::e2e_println!(
+        "waiting: starts when you click Start on the card, or leave the Mac unused for 60 s"
+    );
+    let mut answer = String::new();
+    let started = sign.acks.read_line(&mut answer).is_ok() && answer.trim() == "start";
+    *self::sign() = Some(sign);
+    started
+}
+
+/// Take the sign off the screen: each script `suite` starts shows its own.
+pub fn close_sign() {
+    if let Some(mut sign) = sign().take() {
+        drop(sign.child.stdin.take());
+        sign.child.wait().ok();
+    }
+}
+
 /// When the user first used the Mac during the run, in seconds into it.
 pub(super) static YOU_ACTED: parking_lot::Mutex<Option<u64>> = parking_lot::Mutex::new(None);
+
+/// The watcher's stdin, open while the script's checks run.
+static WATCHING: parking_lot::Mutex<Option<ChildStdin>> = parking_lot::Mutex::new(None);
 
 /// With `E2E_ABORT_ON_INPUT=1`, a run the user touched stops acting: from
 /// then on every action, new display and real input of the script fails,
@@ -257,26 +329,44 @@ pub fn stop_if_you_acted(what: &str) -> Result<()> {
 
 /// Watch for the user's mouse and keyboard while the script runs. A run
 /// they touched may fail for that alone: the sign and the result say so.
+/// The watcher ends when `WATCHING` closes: at the result, or as this
+/// process dies.
 fn watch_for_you() {
     let started = Instant::now();
+    let watcher = tool("probe").and_then(|probe| {
+        Ok(command(probe)
+            .arg("touched")
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .spawn()?)
+    });
+    let Ok(mut watcher) = watcher else {
+        crate::e2e_println!("     your input isn't watched: probe didn't start");
+        return;
+    };
+    *WATCHING.lock() = watcher.stdin.take();
     std::thread::spawn(move || {
-        loop {
-            sleep_ms(500);
-            let own = u128::from(OWN_INPUT.load(Ordering::SeqCst));
-            let ours = own > 0 && now_ms().saturating_sub(own) < 1500;
-            if idle_seconds() == 0 && !ours && started.elapsed() > Duration::from_secs(1) {
-                let at = started.elapsed().as_secs();
-                *YOU_ACTED.lock() = Some(at);
-                crate::e2e_println!(
-                    "     you used the mouse or keyboard {at} s into the run; results may be off"
-                );
-                sign_step(
-                    "Mac in use. Results may be affected.",
-                    "检测到操作，结果可能受影响。",
-                );
-                return;
-            }
+        let mut said = String::new();
+        if let Some(mut out) = watcher.stdout.take() {
+            out.read_to_string(&mut said).ok();
         }
+        if watcher.wait().is_ok_and(|status| !status.success()) {
+            crate::e2e_println!("     your input isn't watched: no event tap");
+            return;
+        }
+        if said.is_empty() {
+            return;
+        }
+        let at = started.elapsed().as_secs();
+        *YOU_ACTED.lock() = Some(at);
+        crate::e2e_println!(
+            "     you used the mouse or keyboard {at} s into the run ({}); results may be off",
+            said.trim()
+        );
+        sign_step(
+            "Mac in use. Results may be affected.",
+            "检测到操作，结果可能受影响。",
+        );
     });
 }
 
@@ -313,6 +403,7 @@ pub(crate) enum Outcome<'a> {
 
 /// The sign shows the result and goes a few seconds later, by itself.
 pub(crate) fn finish_sign(outcome: Outcome) {
+    WATCHING.lock().take();
     let Some(mut sign) = sign().take() else {
         return;
     };
@@ -387,17 +478,7 @@ pub fn hid(args: &[&str]) -> Result<String> {
     countdown();
     stop_if_you_acted("hid")?;
     let _hidden = (args.first() == Some(&"hover") && args.len() > 3).then(hide_sign);
-    OWN_INPUT.store(now_millis(), Ordering::SeqCst);
-    let result = sh(tool("hid")?, args);
-    OWN_INPUT.store(now_millis(), Ordering::SeqCst);
-    result
-}
-
-/// A script posts real input of its own now, through another tool than
-/// `hid`: the watch for the user's input leaves it out.
-pub fn own_input_now() {
-    countdown();
-    OWN_INPUT.store(now_millis(), Ordering::SeqCst);
+    sh(tool("hid")?, args)
 }
 
 /// Click a painted Help Card button in the test app through real HID input.
@@ -429,8 +510,7 @@ pub fn click_card_button(control: &Control, pid: u32, button: &str) -> Result<(f
 }
 
 /// Wait for `ready`, which says what it still waits for. The sign shows
-/// that from the start, so the user knows the script will begin as soon as
-/// they stop, and can stop now rather than leave.
+/// that meanwhile.
 fn wait_until(limit: Duration, mut ready: impl FnMut() -> Option<&'static str>) -> bool {
     let start = Instant::now();
     let mut shown = None;
@@ -451,40 +531,18 @@ fn wait_until(limit: Duration, mut ready: impl FnMut() -> Option<&'static str>) 
 }
 
 /// Whether the running script needs the user's hands off or asks them to
-/// act: only then does it count down and wait for them to stop.
-fn counts_down() -> bool {
+/// act: only then does it ask to start and count down.
+pub(crate) fn counts_down() -> bool {
     let name = script_name();
     manifest::hands_off(&name) || manifest::user_acts(&name).is_some()
 }
 
-/// Seconds without mouse or keyboard input before a script starts:
-/// `E2E_IDLE_SECS`, 3 by default.
-fn quiet_seconds() -> u64 {
-    std::env::var("E2E_IDLE_SECS")
-        .ok()
-        .and_then(|v| v.parse().ok())
-        .unwrap_or(3)
-}
-
-fn idle_hint() -> &'static str {
-    t(
-        "Waiting for the mouse and keyboard to go idle",
-        "正在等待鼠标和键盘空闲",
-    )
-}
 fn lock_hint() -> &'static str {
     t("Unlock your Mac to continue", "请解锁 Mac 以继续")
 }
-fn idle_seconds() -> u64 {
-    probe(&["idle"])
-        .ok()
-        .and_then(|s| s.parse().ok())
-        .unwrap_or(0)
-}
 
-/// Wait until the user has stopped for a moment (`quiet_seconds`), has no
-/// Agent Display open (restarting the app ends every display) and the
-/// screen is unlocked. `E2E_NOW=1` skips the wait.
+/// Wait until the user has no Agent Display open (restarting the app ends
+/// every display) and the screen is unlocked. `E2E_NOW=1` skips the wait.
 pub fn wait_for_quiet() -> bool {
     if env_is("E2E_NOW", "1") {
         return true;
@@ -492,29 +550,13 @@ pub fn wait_for_quiet() -> bool {
     wait_until(Duration::from_secs(3600), || {
         if locked() {
             Some(lock_hint())
-        } else if !probe(&["displays"]).is_ok_and(|s| s == "0") {
-            Some(t(
-                "Close Agent Displays before restarting",
-                "请先关闭 Agent Display 再重启",
-            ))
         } else {
-            (idle_seconds() < quiet_seconds() && counts_down()).then_some(idle_hint())
-        }
-    })
-}
-
-/// Wait until the user has stopped for a moment with the screen unlocked.
-/// Tests beside the user's app that open windows need it: macOS shows a new
-/// window on the user's screen for a moment before Agent Screen moves it.
-pub fn wait_for_idle() -> bool {
-    if env_is("E2E_NOW", "1") {
-        return !locked();
-    }
-    wait_until(Duration::from_secs(3600), || {
-        if locked() {
-            Some(lock_hint())
-        } else {
-            (idle_seconds() < quiet_seconds() && counts_down()).then_some(idle_hint())
+            (!probe(&["displays"]).is_ok_and(|s| s == "0")).then(|| {
+                t(
+                    "Close Agent Displays before restarting",
+                    "请先关闭 Agent Display 再重启",
+                )
+            })
         }
     })
 }

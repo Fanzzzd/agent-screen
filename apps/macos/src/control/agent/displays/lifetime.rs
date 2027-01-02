@@ -42,9 +42,7 @@ pub(in crate::control) fn display(
                         "screen {id} is not attached; call use_display to attach to it"
                     )))
                 } else {
-                    Err(ControlError::not_found(format!(
-                        "display {id} does not exist; call create_display again"
-                    )))
+                    Err(missing_display(id))
                 }
             }
         },
@@ -59,7 +57,7 @@ pub(in crate::control) fn display(
 }
 
 /// A live display the user isn't operating.
-fn acting_display(
+pub(in crate::control::agent) fn acting_display(
     core: &Entity<Core>,
     p: &Args<'_>,
     cx: &mut AsyncApp,
@@ -117,6 +115,17 @@ pub(in crate::control::agent) async fn input_display(
     Ok(id)
 }
 
+/// No display has this handle, or its phone was removed or switched.
+pub(in crate::control::agent) fn missing_display(id: DisplayId) -> ControlError {
+    ControlError::not_found(if agent_screen_model::phone::is_phone_handle(id) {
+        format!(
+            "phone {id} was removed or switched to another connection; call use_display with phone to ask for it"
+        )
+    } else {
+        format!("display {id} does not exist; call create_display again")
+    })
+}
+
 /// The error for a call on an ended display: why it ended and what to do
 /// (#326). One the user closed means they want the agent to stop. `own`:
 /// the asking session is the one the display belonged to.
@@ -138,7 +147,7 @@ pub(in crate::control::agent) fn ended_error(
 pub(in crate::control) fn ended_during_lifetime_in(
     c: &Core,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
 ) -> ControlError {
     let found = if let Some((kind, lifetime)) = initial {
         c.displays
@@ -162,10 +171,23 @@ pub(in crate::control) fn ended_during_lifetime_in(
     }
 }
 
+/// Display `id` is live, and still the one the call began on.
+pub(in crate::control) fn still_live_in(
+    c: &Core,
+    id: DisplayId,
+    initial: Option<crate::model::Lifetime>,
+) -> Result<(), ControlError> {
+    if initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
+        Ok(())
+    } else {
+        Err(ended_during_lifetime_in(c, id, initial))
+    }
+}
+
 pub(in crate::control) fn ended_during_lifetime(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     cx: &AsyncApp,
 ) -> ControlError {
     core.read_with(cx, |c, _| ended_during_lifetime_in(c, id, initial))

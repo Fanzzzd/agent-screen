@@ -26,8 +26,9 @@ use std::process::ExitCode;
 
 use agent_screen_model::model::DisplayRole;
 use agent_screen_tests::{
-    Control, Value, check, create_display_default as create, e2e_println, json, park_side_file,
-    run_e2e, sh, sleep_ms, start_test_app, stop_test_app,
+    Control, OnlineDisplay as Shown, Value, check, create_display_default as create, e2e_println,
+    json, online_displays as online, park_side_file, run_e2e, sleep_ms, start_test_app,
+    stop_test_app,
 };
 use anyhow::{Context, Result};
 
@@ -42,66 +43,6 @@ fn main() -> ExitCode {
         stop_test_app();
         result
     })
-}
-
-#[derive(Clone, Copy, Debug, PartialEq)]
-struct Shown {
-    id: u64,
-    role: DisplayRole,
-    x: f64,
-    y: f64,
-    width: f64,
-    height: f64,
-}
-
-impl Shown {
-    fn max_x(&self) -> f64 {
-        self.x + self.width
-    }
-    fn max_y(&self) -> f64 {
-        self.y + self.height
-    }
-}
-
-#[expect(
-    clippy::cast_possible_truncation,
-    clippy::cast_sign_loss,
-    reason = "display ids and vendor codes are small whole numbers printed as floats"
-)]
-/// Every online display, AeroSpace's closet left out.
-fn online() -> Result<Vec<Shown>> {
-    let out = sh(
-        "/usr/bin/swift",
-        &[
-            "-e",
-            "import CoreGraphics
-var ids = [CGDirectDisplayID](repeating: 0, count: 32); var n: UInt32 = 0
-CGGetOnlineDisplayList(32, &ids, &n)
-for d in ids.prefix(Int(n)) { let b = CGDisplayBounds(d)
-print(d, CGDisplayVendorNumber(d), CGDisplayModelNumber(d), b.origin.x, b.origin.y, b.width, b.height) }",
-        ],
-    )?;
-    Ok(out
-        .lines()
-        .filter_map(|l| {
-            let v: Vec<f64> = l
-                .split_whitespace()
-                .filter_map(|p| p.parse().ok())
-                .collect();
-            let [id, vendor, model, x, y, width, height] = v[..] else {
-                return None;
-            };
-            let role = DisplayRole::from_hardware(vendor as u32, model as u32, false);
-            (role != DisplayRole::Closet).then_some(Shown {
-                id: id as u64,
-                role,
-                x,
-                y,
-                width,
-                height,
-            })
-        })
-        .collect())
 }
 
 fn set_side(control: &Control, side: &str) -> Result<String> {

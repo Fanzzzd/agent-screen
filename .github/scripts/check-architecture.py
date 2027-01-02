@@ -24,6 +24,7 @@ from __future__ import annotations
 import argparse
 import json
 import re
+import runpy
 import subprocess
 import sys
 from pathlib import Path
@@ -57,6 +58,7 @@ HEADER = f"""\
 CRATE_DEPS: Dict[str, Set[str]] = {
     "agent-screen-model": set(),
     "agent-screen-colorsync": set(),
+    "agent-screen-revision": set(),
     "agent-screen-store": {"agent-screen-model"},
     "agent-screen-mcp": {"agent-screen-model", "agent-screen-store"},
     "agent-screen-ui": {"agent-screen-model"},
@@ -65,18 +67,21 @@ CRATE_DEPS: Dict[str, Set[str]] = {
         "agent-screen-colorsync",
         "agent-screen-mcp",
         "agent-screen-model",
+        "agent-screen-revision",
         "agent-screen-store",
         "agent-screen-ui",
     },
     "agent-screen-linux": {
         "agent-screen-mcp",
         "agent-screen-model",
+        "agent-screen-revision",
         "agent-screen-store",
         "agent-screen-ui",
     },
     "agent-screen-windows": {
         "agent-screen-mcp",
         "agent-screen-model",
+        "agent-screen-revision",
         "agent-screen-store",
         "agent-screen-ui",
     },
@@ -168,7 +173,6 @@ FORBIDDEN: Dict[str, Set[str]] = {
     # Services the runtime composes.
     "web": RUNTIME | {"loan", "phone"},
     "loan": RUNTIME | {"web", "phone"},
-    "app_notes": RUNTIME,
     "autonomy": RUNTIME,
     "crash": RUNTIME,
     "dismissal": RUNTIME,
@@ -272,6 +276,17 @@ def scan_app_modules(
                         )
                     )
     return sites
+
+
+def module_rules(script: Path) -> Set[str]:
+    """Every `<from>-><to>` rule the copy of this script at `script` checks."""
+    scope = runpy.run_path(str(script))
+    return {
+        f"{source}->{target}"
+        for name in ("FORBIDDEN", "WINDOWS_FORBIDDEN", "LINUX_FORBIDDEN")
+        for source, targets in scope.get(name, {}).items()
+        for target in targets
+    }
 
 
 def scan_modules(root: Path) -> Set[Site]:
@@ -399,6 +414,35 @@ def check_model_no_std(root: Path) -> List[str]:
     return errors
 
 
+def check_viewer_motion(root: Path) -> List[str]:
+    """Only the motion adapter and its native replay read or write pointer fields."""
+    portal = root / APP_SRC / "mac/viewer_input/portal"
+    bypass = re.compile(r"\b(?:PortalInput|MotionDeltas|read_motion|entry_motion)\b")
+    fields = re.compile(
+        r"\b(?:MouseEventDelta[XY]|EventUnacceleratedPointerMovement[XY]|"
+        r"CGEventCopyIOHIDEvent|IOHIDEventGetFloatValue)\b"
+    )
+    errors = []
+    for path in sorted(portal.rglob("*.rs")):
+        rel = path.relative_to(portal).as_posix()
+        if rel == "motion.rs":
+            continue
+        replay = rel == "hid/replay.rs" or rel.startswith("hid/replay/")
+        for number, line in enumerate(path.read_text().splitlines(), 1):
+            code = strip_comment(line)
+            if replay and (hit := bypass.search(code)):
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: {hit[0]} bypasses native pointer delivery. "
+                    "Pass a CGEvent through Replay::send."
+                )
+            elif not replay and (hit := fields.search(code)):
+                errors.append(
+                    f"{path.relative_to(root)}:{number}: {hit[0]} belongs in portal/motion.rs. "
+                    "Use read_motion for input or MotionDeltas::write for delivery."
+                )
+    return errors
+
+
 def check_crates(root: Path, metadata: Optional[Path]) -> List[str]:
     if metadata is not None:
         raw = metadata.read_text()
@@ -456,6 +500,12 @@ def main() -> int:
     parser.add_argument("--root", type=Path, default=default_root)
     parser.add_argument("--ratchet", type=Path, default=None)
     parser.add_argument("--base-ratchet", type=Path, default=None)
+    parser.add_argument(
+        "--base-script",
+        type=Path,
+        default=None,
+        help="With --base-ratchet: the base's copy of this script, whose rules gain no entries.",
+    )
     parser.add_argument("--metadata", type=Path, default=None, help="cargo metadata JSON")
     parser.add_argument("--tighten", action="store_true")
     parser.add_argument("--bootstrap", action="store_true", help="Record a newly added rule.")
@@ -465,10 +515,11 @@ def main() -> int:
     root = args.root.resolve()
     ratchet_path = args.ratchet or (root / ".config/architecture-ratchet.txt")
     ratchet, parse_errors = load_ratchet(ratchet_path)
-    crate_errors = check_crates(root, args.metadata) + check_model_no_std(root)
+    crate_errors = check_crates(root, args.metadata) + check_model_no_std(root) + check_viewer_motion(root)
     if args.base_ratchet is not None:
         base, base_errors = load_ratchet(args.base_ratchet)
-        parse_errors += base_errors + check_base(ratchet, base)
+        known = module_rules(args.base_script) if args.base_script else set()
+        parse_errors += base_errors + check_base(ratchet, base, known)
     if parse_errors or crate_errors:
         for err in parse_errors + crate_errors:
             emit_error(None, None, err)

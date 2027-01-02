@@ -16,10 +16,19 @@ pub struct DisplayOnlyRequest {
     pub display_id: i64,
 }
 
+/// Request for `finishDisplay`.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FinishDisplayRequest {
+    pub display_id: i64,
+    pub disposition: String,
+}
+
 /// Request for `agentReady` greeting.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct AgentReadyRequest {
+    #[serde(default)]
     pub client: String,
 }
 
@@ -56,10 +65,13 @@ pub struct AdoptGroup {
 #[serde(rename_all = "camelCase")]
 pub struct CreateDisplayRequest {
     pub session_key: String,
+    #[serde(default = "agent")]
     pub client: String,
+    #[serde(default)]
     pub title: String,
     pub width: Option<i64>,
     pub height: Option<i64>,
+    #[serde(default)]
     pub new: bool,
     pub adopt_groups: Option<Vec<AdoptGroup>>,
     pub turns: Option<Vec<SavedTurn>>,
@@ -105,12 +117,15 @@ pub struct ZoomScreenshotRequest {
     pub region: [f64; 4],
 }
 
-/// Request for follow-up `screenshot` or `settle` after a `computer` step.
+/// Request for a `screenshot` or `settle` that waits for the display first:
+/// with `news` after an action, without it after a launch.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct FollowUpRequest {
     pub display_id: i64,
+    #[serde(default)]
     pub settle: bool,
+    #[serde(default)]
     pub news: bool,
 }
 
@@ -121,14 +136,29 @@ pub struct ClickRequest {
     pub display_id: i64,
     pub x: f64,
     pub y: f64,
+    #[serde(default = "left")]
     pub button: String,
+    #[serde(default = "once")]
     pub count: u8,
+    #[serde(default)]
     pub modifiers: Vec<String>,
+    #[serde(default)]
     pub real_input: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub expect_seconds: Option<u64>,
+}
+
+/// A pointer request meant for one window, as a step of `operate` is: the app
+/// brings `window_id` in front of other apps' windows on the display first.
+#[derive(Clone, Debug, PartialEq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct InWindow<T> {
+    #[serde(flatten)]
+    pub request: T,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<i64>,
 }
 
 /// Request for `move`.
@@ -155,7 +185,9 @@ pub struct DragRequest {
     pub from_y: f64,
     pub to_x: f64,
     pub to_y: f64,
+    #[serde(default)]
     pub modifiers: Vec<String>,
+    #[serde(default)]
     pub real_input: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
@@ -168,7 +200,9 @@ pub struct DragRequest {
 #[serde(rename_all = "camelCase")]
 pub struct MouseButtonRequest {
     pub display_id: i64,
+    #[serde(default)]
     pub modifiers: Vec<String>,
+    #[serde(default)]
     pub real_input: bool,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub x: Option<f64>,
@@ -187,8 +221,11 @@ pub struct ScrollRequest {
     pub display_id: i64,
     pub x: f64,
     pub y: f64,
+    #[serde(default)]
     pub delta_x: f64,
+    #[serde(default)]
     pub delta_y: f64,
+    #[serde(default)]
     pub modifiers: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
@@ -202,6 +239,7 @@ pub struct ScrollRequest {
 pub struct HoldKeyRequest {
     pub display_id: i64,
     pub keys: String,
+    #[serde(default = "one_second")]
     pub seconds: f64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub purpose: Option<String>,
@@ -214,7 +252,11 @@ pub struct HoldKeyRequest {
 #[serde(rename_all = "camelCase")]
 pub struct TypeRequest {
     pub display_id: i64,
+    /// The window the keys are for; without it, the one clicked last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<i64>,
     pub text: String,
+    #[serde(default)]
     pub via_input_method: bool,
     pub input_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -228,7 +270,11 @@ pub struct TypeRequest {
 #[serde(rename_all = "camelCase")]
 pub struct KeyRequest {
     pub display_id: i64,
+    /// The window the keys are for; without it, the one clicked last.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub window_id: Option<i64>,
     pub keys: String,
+    #[serde(default)]
     pub via_input_method: bool,
     pub input_source: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
@@ -276,6 +322,30 @@ pub struct LaunchAppRequest {
     pub environment: Option<BTreeMap<String, String>>,
 }
 
+/// Request for `listWindows` that asks for one window the session already has
+/// on any of its displays: `own_window_of`'s front one, or `own_window`. The
+/// reply has `displayId`, `windowId` and `frontWindowId`, or nothing when
+/// there is none. It counts as no use of a display.
+#[derive(Clone, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct OwnWindowRequest {
+    pub session_key: String,
+    /// The app, as `launchApp` takes it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_window_of: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub own_window: Option<i64>,
+    /// The display to look on before the others.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub first_display: Option<i64>,
+}
+
+impl OwnWindowRequest {
+    pub fn is(args: &serde_json::Map<String, serde_json::Value>) -> bool {
+        args.contains_key("ownWindowOf") || args.contains_key("ownWindow")
+    }
+}
+
 /// Request for `windowAccess`.
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -316,6 +386,27 @@ pub struct WindowStateRequest {
     pub max_depth: Option<usize>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub image: Option<bool>,
+}
+
+/// Request for `windowState` that asks for one element's number instead of
+/// the tree. A host that can't look names up refuses it.
+#[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct FindElementRequest {
+    pub display_id: i64,
+    pub window_id: i64,
+    /// The element's whole name.
+    pub find: String,
+    /// The number of the row it is in, where it is in one.
+    pub row: bool,
+}
+
+impl FindElementRequest {
+    pub const UNSUPPORTED: &str = "names don't work on this display. Use element";
+
+    pub fn is(args: &serde_json::Map<String, serde_json::Value>) -> bool {
+        args.contains_key("find")
+    }
 }
 
 /// Request for `elementAction`.
@@ -364,12 +455,16 @@ pub struct WaitForChangeRequest {
     pub window_id: i64,
     pub root: Option<usize>,
     pub max_depth: Option<usize>,
+    #[serde(default)]
     pub conditions: WaitConditionsRequest,
+    #[serde(default = "thirty_seconds")]
     pub timeout_seconds: f64,
     pub baseline: Option<String>,
+    #[serde(default)]
     pub baseline_truncated: bool,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub baseline_truncation_reasons: Vec<String>,
+    #[serde(default)]
     pub wait_id: u64,
 }
 
@@ -413,6 +508,7 @@ pub struct RequestHelpRequest {
     pub display_id: i64,
     pub reason: String,
     pub steps: Option<Vec<String>>,
+    #[serde(default)]
     pub answers: bool,
 }
 
@@ -439,7 +535,9 @@ pub struct RequestControlRequest {
 pub struct WaitForControlRequest {
     pub display_id: i64,
     pub timeout_seconds: Option<f64>,
+    #[serde(default)]
     pub done_signals: bool,
+    #[serde(default)]
     pub wait_id: u64,
 }
 
@@ -464,6 +562,7 @@ pub struct AppNotesGetRequest {
 pub struct AppNotesSetRequest {
     pub bundle_id: String,
     pub note: String,
+    #[serde(default)]
     pub append: bool,
 }
 
@@ -472,5 +571,26 @@ pub struct AppNotesSetRequest {
 #[serde(rename_all = "camelCase")]
 pub struct AppNotesDeleteRequest {
     pub bundle_id: String,
+    #[serde(default)]
     pub reset_defaults: bool,
+}
+
+fn agent() -> String {
+    "agent".into()
+}
+
+fn left() -> String {
+    "left".into()
+}
+
+const fn once() -> u8 {
+    1
+}
+
+const fn one_second() -> f64 {
+    1.0
+}
+
+const fn thirty_seconds() -> f64 {
+    30.0
 }

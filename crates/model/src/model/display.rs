@@ -26,6 +26,13 @@ pub struct Display<H> {
     /// Monotonic timestamp (ms) when `owner.connection` closed, while waiting
     /// out the disconnect grace period before ending (#189).
     pub disconnected_at_ms: Option<u64>,
+    /// Kept through a restart of the app, and its session hasn't called
+    /// since: no grace period runs while its client's process does.
+    pub awaits_client: bool,
+    /// How many calls of its session named it.
+    pub(super) calls: u64,
+    /// Held by each of them that still runs.
+    pub running: alloc::sync::Arc<()>,
     /// Set once the owning Agent Session stopped using the display.
     pub ended: Option<EndReason>,
     /// Windows Agent Screen put on this display, by id.
@@ -108,7 +115,7 @@ impl<H> Display<H> {
     /// Display Label: "Claude Code · Book flights".
     pub fn label(&self) -> String {
         match &self.owner {
-            Some(owner) => format!("{} · {}", owner.client, owner.title),
+            Some(owner) => owner.label(),
             None => self.name.clone(),
         }
     }
@@ -138,6 +145,11 @@ impl<H> Display<H> {
             None => true,
             Some(EndReason::Finished | EndReason::ClosedByUser | EndReason::Disconnected) => true,
         }
+    }
+
+    /// When its Disconnect Grace began, while it runs.
+    pub fn grace_since_ms(&self) -> Option<u64> {
+        self.disconnected_at_ms.filter(|_| !self.awaits_client)
     }
 
     /// A live Agent Display: an Agent Session still uses it.
@@ -195,6 +207,27 @@ impl<H> Display<H> {
 
     pub fn record_serial(&self, window: WindowId) -> Option<u64> {
         self.record_serial.get(&window).copied()
+    }
+
+    /// The serial of `target`'s record while the display holds that very
+    /// window: not returned, given away or being handed over. A window with
+    /// the same number in another process is not it.
+    pub fn settled_serial(&self, target: WindowTarget) -> Option<u64> {
+        let window = target.window_id;
+        self.records
+            .get(&window)
+            .filter(|r| r.target == target)
+            .filter(|_| !self.returned.contains(&window) && !self.given.contains(&window))
+            .filter(|_| !self.is_handing_over(window))?;
+        self.record_serial(window)
+    }
+
+    /// Every window with a `settled_serial`, with it.
+    pub fn settled_records(&self) -> Vec<(WindowTarget, u64)> {
+        self.records
+            .values()
+            .filter_map(|r| Some((r.target, self.settled_serial(r.target)?)))
+            .collect()
     }
 
     /// Monotonic stamp over record and give-back mutations on this display,

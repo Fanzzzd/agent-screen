@@ -1,12 +1,14 @@
-use super::actions::{element_at_in, try_action, try_element_at_in};
+use super::actions::{element_at, element_at_in, try_action, try_element_at_in};
 use super::ffi::{
     Budget, DOCK_NAMES, DOCK_NAMES_ARRAY, ITEM_NAMES, ITEM_NAMES_ARRAY, MENU_NAMES_ARRAY,
     NEW_WINDOW_NAMES, NEW_WINDOW_NAMES_ARRAY, application, attribute, children_from_slot,
-    element_attribute, elements, elements_attribute, multiple_values_result, multiple_values_with,
-    pid_of, same, string_attribute, string_from_slot, try_element_attribute,
+    element_attribute, elements, elements_attribute, face_from, multiple_values_result,
+    multiple_values_with, string_attribute, string_from_slot, try_element_attribute,
     try_elements_attribute, try_string_attribute,
 };
 use super::{Element, MenuEntry, Snapshot, pick_new_window};
+use crate::model::Rect;
+use crate::numbers::Face;
 use agent_screen_model::menu_press::{MenuWalkStep, menu_item_walk_step};
 use agent_screen_model::tree::{Completeness, TruncationReasons};
 use objc2_application_services::{AXError, AXUIElement};
@@ -73,55 +75,92 @@ pub(super) fn item_name(item: &AXUIElement, budget: &Budget) -> Option<String> {
         .find(|t| !t.trim().is_empty())
 }
 
+/// What `press_menu_item_at` did.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum MenuPress {
+    Pressed,
+    /// No item there took a press: a posted click may still go out.
+    NoItem,
+    /// The menu is no longer what the press was aimed at: nothing may go out.
+    Held,
+}
+
 /// Press the menu item at a global point of an open pop-up menu, as a
 /// web page's select or an AppKit / `ExtensionKit` pop-up button shows (#205,
-/// #207). True if there was one to press. A menu tracks the real pointer, not
-/// the events posted to its app, so a posted click can't choose an item.
+/// #207). A menu tracks the real pointer, not the events posted to its app,
+/// so a posted click can't choose an item. Finding the item can wait on the
+/// app, so `still_there` is asked after that, just before the press.
 ///
 /// Hit-testing a menu item's label or checkmark can return a child element
 /// rather than the `AXMenuItem` itself, and an `ExtensionKit` `.appex` pane's
 /// menu may answer through either the `.appex` pid or the host app's pid.
-pub(crate) fn press_menu_item_at(pids: &[i32], at: (f64, f64), allowed: impl Fn() -> bool) -> bool {
-    for &pid in pids {
-        if !allowed() {
-            return false;
-        }
-        let app = application(pid);
-        // SAFETY: `app` is a live AX element, and setting its messaging timeout only stores the value on it.
-        unsafe { app.set_messaging_timeout(0.15) };
-        let Some(mut el) = element_at_in(&app, at) else {
-            continue;
-        };
-        // At most 2 AXParent hops (`el`, parent, grandparent).
+pub(crate) fn press_menu_item_at(
+    pids: &[i32],
+    at: (f64, f64),
+    allowed: impl Fn() -> bool,
+    still_there: impl FnMut() -> bool,
+) -> MenuPress {
+    let arm = |e: &AXUIElement| {
+        // SAFETY: `e` is a live AX element, and setting its messaging timeout only stores the value on it.
+        unsafe { e.set_messaging_timeout(0.15) };
+    };
+    press_walk(
+        pids.iter().map(|&pid| {
+            let app = application(pid);
+            arm(&app);
+            element_at_in(&app, at).inspect(|el| arm(el))
+        }),
+        |el| string_attribute(el, "AXRole"),
+        |el| element_attribute(el, "AXParent").inspect(|el| arm(el)),
+        allowed,
+        still_there,
+        |el| {
+            // SAFETY: the action name is a live CFString and the element is live; a busy or gone app only makes the request return an error.
+            let answer = unsafe { el.perform_action(&CFString::from_static_str("AXPress")) };
+            answer == AXError::Success
+        },
+    )
+}
+
+/// `press_menu_item_at` over what each process finds at the point, asked one
+/// process at a time.
+pub(crate) fn press_walk<T>(
+    mut hits: impl Iterator<Item = Option<T>>,
+    role: impl Fn(&T) -> Option<String>,
+    parent: impl Fn(&T) -> Option<T>,
+    allowed: impl Fn() -> bool,
+    mut still_there: impl FnMut() -> bool,
+    press: impl Fn(&T) -> bool,
+) -> MenuPress {
+    while allowed()
+        && let Some(hit) = hits.next()
+    {
+        let mut el = hit;
+        // At most 2 AXParent hops (the hit, parent, grandparent).
         for _ in 0..3 {
+            let Some(e) = el else { break };
             if !allowed() {
-                return false;
+                return MenuPress::NoItem;
             }
-            // SAFETY: `el` is a live AX element, and setting its messaging timeout only stores the value on it.
-            unsafe { el.set_messaging_timeout(0.15) };
-            match menu_item_walk_step(string_attribute(&el, "AXRole").as_deref()) {
+            match menu_item_walk_step(role(&e).as_deref()) {
                 MenuWalkStep::Press => {
-                    if !allowed() {
-                        return false;
+                    if !still_there() {
+                        return MenuPress::Held;
                     }
-                    // SAFETY: the action name is a live CFString and the element is live; a busy or gone app only makes the request return an error.
-                    if unsafe { el.perform_action(&CFString::from_static_str("AXPress")) }
-                        == AXError::Success
-                    {
-                        return true;
+                    if !allowed() {
+                        return MenuPress::NoItem;
+                    }
+                    if press(&e) {
+                        return MenuPress::Pressed;
                     }
                     break;
                 }
                 MenuWalkStep::Stop => break,
-                MenuWalkStep::Up => {}
+                MenuWalkStep::Up => el = parent(&e),
             }
-            let Some(parent) = element_attribute(&el, "AXParent") else {
-                break;
-            };
-            el = parent;
         }
     }
-    false
+    MenuPress::NoItem
 }
 
 /// Dismiss an open pop-up menu (`AXMenu`) at `at` through `AXCancel` when a
@@ -232,38 +271,52 @@ pub(crate) fn menu_items(item: &AXUIElement, first: usize) -> Option<Snapshot> {
             return Some(Snapshot {
                 tree: String::new(),
                 elements: Vec::new(),
+                faces: Vec::new(),
+                texts: Vec::new(),
+                title: None,
                 completeness: Completeness::Truncated(TruncationReasons::PARTIAL_READ),
                 depth_limited: false,
             });
         }
     };
     let mut truncation = TruncationReasons::empty();
-    let mut elements = Vec::new();
-    let mut lines = Vec::new();
-    list_menu(&menu, 0, first, &mut lines, &mut elements, &mut truncation);
+    let mut listed = Listed::default();
+    list_menu(&menu, 0, first, &mut listed, &mut truncation);
     Some(Snapshot {
-        tree: lines.join("\n"),
-        elements,
+        tree: listed.lines.join("\n"),
+        elements: listed.elements,
+        texts: vec![(0, Ok(None)); listed.faces.len()],
+        faces: listed.faces,
+        title: None,
         completeness: Completeness::from_reasons(truncation),
         depth_limited: false,
     })
 }
 
-pub(super) const MENU_NAMES: [&str; 6] = [
+pub(super) const MENU_NAMES: [&str; 9] = [
     "AXTitle",
     "AXChildren",
     "AXMenuItemCmdChar",
     "AXMenuItemCmdModifiers",
     "AXEnabled",
     "AXMenuItemMarkChar",
+    "AXRole",
+    "AXSubrole",
+    "AXDescription",
 ];
+
+#[derive(Default)]
+struct Listed {
+    lines: Vec<String>,
+    elements: Vec<Element>,
+    faces: Vec<(Face, Option<Rect>)>,
+}
 
 fn list_menu(
     menu: &AXUIElement,
     depth: usize,
     first: usize,
-    lines: &mut Vec<String>,
-    elements: &mut Vec<Element>,
+    listed: &mut Listed,
     truncation: &mut TruncationReasons,
 ) {
     let indent = "  ".repeat(depth);
@@ -294,14 +347,24 @@ fn list_menu(
         });
         if let Some(sub) = sub_children.first() {
             if depth < 2 {
-                lines.push(format!("{indent}\"{title}\" submenu:"));
-                list_menu(sub, depth + 1, first, lines, elements, truncation);
+                listed.lines.push(format!("{indent}\"{title}\" submenu:"));
+                list_menu(sub, depth + 1, first, listed, truncation);
             } else {
                 *truncation |= TruncationReasons::DEPTH_CAP;
             }
             continue;
         }
-        let mut line = format!("{indent}[{}] menuitem \"{title}\"", first + elements.len());
+        let face = match face_from([&values[6], &values[7], &values[0], &values[8]]) {
+            Ok(face) if face.role != Face::UNKNOWN => face,
+            _ => {
+                *truncation |= TruncationReasons::PARTIAL_READ;
+                continue;
+            }
+        };
+        let mut line = format!(
+            "{indent}[{}] menuitem \"{title}\"",
+            first + listed.elements.len()
+        );
         if let Some(key) = values[2]
             .downcast_ref::<CFString>()
             .map(ToString::to_string)
@@ -327,78 +390,10 @@ fn list_menu(
         {
             line += " checked";
         }
-        lines.push(line);
-        elements.push(element);
+        listed.lines.push(line);
+        listed.elements.push(element);
+        listed.faces.push((face, None));
     }
-}
-
-/// Where a menu item sits in its app's own menu bar: the app, and the
-/// index among its siblings and the title of each element from the menu
-/// bar title down to the item. None for an item of a context or pop-up
-/// menu, which hangs off no menu bar.
-pub(crate) fn menu_bar_path(item: &AXUIElement) -> Option<(i32, Vec<(usize, String)>)> {
-    let pid = pid_of(item)?;
-    let mut path = Vec::new();
-    // SAFETY: `item` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
-    let mut element: Element = unsafe { CFRetained::retain(NonNull::from(item)) };
-    for _ in 0..8 {
-        let role = string_attribute(&element, "AXRole")?;
-        let parent = element_attribute(&element, "AXParent")?;
-        let siblings = elements_attribute(&parent, "AXChildren");
-        let index = siblings.iter().position(|s| same(s, &element))?;
-        path.push((
-            index,
-            string_attribute(&element, "AXTitle").unwrap_or_default(),
-        ));
-        match role.as_str() {
-            "AXMenuBarItem" => {
-                let bar = element_attribute(&application(pid), "AXMenuBar")?;
-                if *bar != *parent {
-                    return None;
-                }
-                path.reverse();
-                return Some((pid, path));
-            }
-            "AXMenuItem" => {
-                // An item's parent is its menu, and the menu's the item
-                // or title that opens it.
-                if string_attribute(&parent, "AXRole").as_deref() != Some("AXMenu") {
-                    return None;
-                }
-                element = element_attribute(&parent, "AXParent")?;
-            }
-            _ => return None,
-        }
-    }
-    None
-}
-
-/// The elements along `path` in `pid`'s menu bar, from its title down to
-/// the item, each with the title it had when the path was taken. None
-/// once the app rebuilt its menu differently.
-pub(crate) fn menu_bar_elements(pid: i32, path: &[(usize, String)]) -> Option<Vec<Element>> {
-    let mut parent = element_attribute(&application(pid), "AXMenuBar")?;
-    let mut found: Vec<Element> = Vec::new();
-    for (depth, (index, title)) in path.iter().enumerate() {
-        if depth > 0 {
-            parent = submenu(found.last()?)?;
-        }
-        let element = elements_attribute(&parent, "AXChildren")
-            .into_iter()
-            .nth(*index)?;
-        if string_attribute(&element, "AXTitle").unwrap_or_default() != *title {
-            return None;
-        }
-        found.push(element);
-    }
-    Some(found)
-}
-
-/// The menu a menu bar title or an item opens.
-pub(crate) fn submenu(element: &AXUIElement) -> Option<Element> {
-    elements_attribute(element, "AXChildren")
-        .into_iter()
-        .find(|e| string_attribute(e, "AXRole").as_deref() == Some("AXMenu"))
 }
 
 /// What came of asking a running app for a new window through its menus.
@@ -609,21 +604,7 @@ fn format_shortcut(key: &str, mods: i64) -> Option<String> {
 /// Dock shows it. None off the Dock and for its other items, such as
 /// folders and the Trash.
 pub(crate) fn dock_app_at(dock: i32, at: (f64, f64)) -> Option<String> {
-    let mut raw: *const AXUIElement = std::ptr::null();
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
-    let error = unsafe {
-        application(dock).copy_element_at_position(
-            crate::num::to_f32(at.0),
-            crate::num::to_f32(at.1),
-            NonNull::from(&mut raw),
-        )
-    };
-    if error != AXError::Success {
-        return None;
-    }
-    let raw = NonNull::new(raw.cast_mut())?;
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
-    let mut element = unsafe { CFRetained::from_raw(raw) };
+    let mut element = element_at(dock, at)?;
     // The icon, or a part of it, such as its running indicator.
     for _ in 0..4 {
         let values = multiple_values_with(&element, &DOCK_NAMES, &DOCK_NAMES_ARRAY)?;

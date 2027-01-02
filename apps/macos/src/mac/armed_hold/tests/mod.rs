@@ -1,7 +1,7 @@
 mod gates;
 
 use super::gate::{ACTIVE_LOCK_ID, LOCKED, TAP_CTRL};
-use super::tap::handle_seen;
+use super::tap::{handle_seen, handle_seen_with};
 use super::{
     AcquireError, HoldBudget, LoanGate, State, TEST_LOCK, WATCHDOG_EPOCH, bind_loan, emergency_seq,
     ensure_watchdog_with, held, held_stop_mods, hold_active_with, hold_budget, is_lock_active,
@@ -59,6 +59,7 @@ fn swallows_in_lock_events_without_dirtying_user_buttons_or_seq() {
     ));
 
     let seq_before = real_input::user_input_seq();
+    let activity_before = real_input::activity_here();
     let click = CGEvent::new_mouse_event(
         None,
         CGEventType::LeftMouseDown,
@@ -73,6 +74,7 @@ fn swallows_in_lock_events_without_dirtying_user_buttons_or_seq() {
     assert!(handle_seen(CGEventType::KeyDown, &key));
     assert_eq!(held(), 2);
     assert_eq!(real_input::user_input_seq(), seq_before);
+    assert_eq!(real_input::activity_here(), activity_before + 2);
 
     let ours = CGEvent::new_mouse_event(
         None,
@@ -87,6 +89,7 @@ fn swallows_in_lock_events_without_dirtying_user_buttons_or_seq() {
         REAL_INPUT_TAG,
     );
     assert!(!handle_seen(CGEventType::LeftMouseDown, &ours));
+    assert_eq!(real_input::activity_here(), activity_before + 2);
 
     unlock_id(id);
     assert!(!locked());
@@ -489,6 +492,49 @@ fn prelock_autorepeat_and_expiry_boundary_never_drop_key_release() {
     .expect("expired lock starts");
     assert!(!handle_seen(CGEventType::KeyUp, &pre_up));
     assert!(!locked());
+}
+
+#[test]
+fn input_that_ends_the_lock_is_activity_even_when_another_unlock_wins() {
+    let _g = TEST_LOCK.lock();
+    for (max_ms, code, flags) in [
+        (
+            MAX_LOCK_MS,
+            47,
+            CGEventFlags::MaskCommand.0
+                | CGEventFlags::MaskControl.0
+                | CGEventFlags::MaskAlternate.0,
+        ),
+        (0, 0, 0),
+    ] {
+        reset();
+        start_lock_with(
+            Mode::Auto,
+            max_ms,
+            None,
+            0,
+            Modifiers::empty(),
+            None,
+            || true,
+            |_| true,
+            || true,
+            no_held,
+            || {},
+        )
+        .expect("lock starts");
+        let key = CGEvent::new_keyboard_event(None, code, true).unwrap();
+        CGEvent::set_flags(Some(&key), CGEventFlags::from_bits_retain(flags));
+        let before = real_input::activity_here();
+        let emergencies = emergency_seq();
+        let swallowed = handle_seen_with(CGEventType::KeyDown, &key, |_| {
+            assert_eq!(real_input::activity_here(), before + 1, "noted first");
+            unlock_matching(None, false);
+            false
+        });
+        assert!(swallowed);
+        assert!(!locked());
+        assert_eq!(emergency_seq(), emergencies, "the ordinary unlock won");
+    }
 }
 
 #[test]

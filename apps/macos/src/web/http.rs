@@ -1,10 +1,9 @@
-//! Web Preview HTTP: request parsing, response heads and `serve_connection`, read-only by construction (ADR 0019).
+//! Serving one Web Preview connection from its display's feed.
 
 use super::feed::{EncodedFrame, FeedHandle, Resolved, resolve_target};
-use super::{
-    FIRST_SEND_TIMEOUT, HEADER_READ_TIMEOUT, MAX_REQUEST_BYTES, STREAM_WRITE_TIMEOUT, ServerState,
-};
-use agent_screen_model::web_preview::{PAGE_CSP, render_not_found, render_page};
+use super::{FIRST_SEND_TIMEOUT, ServerState};
+use agent_screen_mcp::preview_http::{self, STREAM_HEAD, WRITE_TIMEOUT, mjpeg_part};
+use agent_screen_model::web_preview::{render_not_found, render_page};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -13,59 +12,9 @@ use tokio::net::TcpStream;
 use tokio::net::tcp::OwnedWriteHalf;
 use tokio::sync::watch;
 
-#[derive(Debug, PartialEq, Eq)]
-pub(super) enum ParsedRequest<'a> {
-    Get(&'a str),
-    MethodNotAllowed,
-    BadRequest,
-}
-
-pub(super) fn parse_http_request(buf: &[u8]) -> Option<ParsedRequest<'_>> {
-    let end = buf.windows(4).position(|w| w == b"\r\n\r\n")?;
-    let head = std::str::from_utf8(&buf[..end]).ok()?;
-    let line = head.lines().next()?;
-    let mut parts = line.split_whitespace();
-    let method = parts.next()?;
-    let target = parts.next()?;
-    let version = parts.next()?;
-    if parts.next().is_some() || !version.starts_with("HTTP/1.") || !target.starts_with('/') {
-        return Some(ParsedRequest::BadRequest);
-    }
-    if method != "GET" {
-        return Some(ParsedRequest::MethodNotAllowed);
-    }
-    Some(ParsedRequest::Get(target))
-}
-
-pub(super) fn page_response_head(content_len: usize) -> String {
-    format!(
-        "HTTP/1.1 200 OK\r\n\
-Content-Type: text/html; charset=utf-8\r\n\
-Content-Length: {content_len}\r\n\
-Content-Security-Policy: {PAGE_CSP}\r\n\
-Cache-Control: no-store\r\n\
-X-Content-Type-Options: nosniff\r\n\
-Connection: close\r\n\
-\r\n"
-    )
-}
-
-fn jpeg_response_head(content_len: usize) -> String {
-    format!(
-        "HTTP/1.1 200 OK\r\n\
-Content-Type: image/jpeg\r\n\
-Content-Length: {content_len}\r\n\
-Cache-Control: no-store\r\n\
-X-Content-Type-Options: nosniff\r\n\
-Connection: close\r\n\
-\r\n"
-    )
-}
-
-/// The one 404 for every unknown, malformed or expired token and every
-/// unknown path (ADR 0019): a page that says why a link may have stopped,
-/// without telling which. Built per request, in the UI's language now.
-fn not_found_response() -> Vec<u8> {
+/// Says why a link may have stopped, without telling which token or path was
+/// wrong (ADR 0019).
+async fn not_found(stream: &mut TcpStream) -> std::io::Result<()> {
     let body = render_not_found(
         crate::i18n::t("en", "zh-Hans"),
         crate::i18n::t("This preview isn't available", "此预览不可用"),
@@ -74,26 +23,13 @@ fn not_found_response() -> Vec<u8> {
             "显示器可能已结束，或 Agent Screen 已重启。请向 agent 索取新链接。",
         ),
     );
-    let mut response = format!(
-        "HTTP/1.1 404 Not Found\r\n\
-Content-Type: text/html; charset=utf-8\r\n\
-Content-Length: {}\r\n\
-Content-Security-Policy: {PAGE_CSP}\r\n\
-Cache-Control: no-store\r\n\
-X-Content-Type-Options: nosniff\r\n\
-Connection: close\r\n\
-\r\n",
-        body.len()
-    )
-    .into_bytes();
-    response.extend_from_slice(body.as_bytes());
-    response
+    preview_http::not_found(stream, &body).await
 }
 
 /// Send the ended picture as the stream's last part, giving up after a
 /// second for a reader that stopped reading.
 async fn send_ended(writer: &mut OwnedWriteHalf) {
-    let part = format_mjpeg_part(ended_frame());
+    let part = mjpeg_part(ended_frame());
     tokio::time::timeout(Duration::from_secs(1), async {
         writer.write_all(&part).await?;
         writer.flush().await
@@ -111,80 +47,8 @@ fn ended_frame() -> &'static [u8] {
     }
 }
 
-fn method_not_allowed_response() -> &'static [u8] {
-    b"HTTP/1.1 405 Method Not Allowed\r\n\
-Allow: GET\r\n\
-Content-Type: text/plain; charset=utf-8\r\n\
-Content-Length: 19\r\n\
-Connection: close\r\n\
-\r\n\
-method not allowed\n"
-}
-
-fn bad_request_response() -> &'static [u8] {
-    b"HTTP/1.1 400 Bad Request\r\n\
-Content-Type: text/plain; charset=utf-8\r\n\
-Content-Length: 12\r\n\
-Connection: close\r\n\
-\r\n\
-bad request\n"
-}
-
-pub(super) fn format_mjpeg_part(jpeg: &[u8]) -> Vec<u8> {
-    let header = format!(
-        "Content-Type: image/jpeg\r\nContent-Length: {}\r\n\r\n",
-        jpeg.len()
-    );
-    let mut out = Vec::with_capacity(header.len() + jpeg.len() + 11);
-    out.extend_from_slice(header.as_bytes());
-    out.extend_from_slice(jpeg);
-    out.extend_from_slice(b"\r\n--frame\r\n");
-    out
-}
-
-async fn read_request_head(stream: &mut TcpStream) -> std::io::Result<Option<Vec<u8>>> {
-    let mut buf = Vec::with_capacity(1024);
-    let mut chunk = [0u8; 1024];
-    let read_fut = async {
-        loop {
-            let n = stream.read(&mut chunk).await?;
-            if n == 0 {
-                return Ok(None);
-            }
-            buf.extend_from_slice(&chunk[..n]);
-            if buf.windows(4).any(|w| w == b"\r\n\r\n") {
-                return Ok(Some(buf));
-            }
-            if buf.len() >= MAX_REQUEST_BYTES {
-                return Ok(Some(buf));
-            }
-        }
-    };
-    match tokio::time::timeout(HEADER_READ_TIMEOUT, read_fut).await {
-        Ok(res) => res,
-        Err(_) => Ok(None),
-    }
-}
-
-async fn write_response(stream: &mut TcpStream, head: &[u8], body: &[u8]) -> std::io::Result<()> {
-    let write_fut = async {
-        stream.write_all(head).await?;
-        if !body.is_empty() {
-            stream.write_all(body).await?;
-        }
-        stream.flush().await
-    };
-    match tokio::time::timeout(STREAM_WRITE_TIMEOUT, write_fut).await {
-        Ok(res) => res,
-        Err(_) => Err(std::io::Error::new(
-            std::io::ErrorKind::TimedOut,
-            "web preview response write timed out",
-        )),
-    }
-}
-
 async fn write_stream_chunk(writer: &mut OwnedWriteHalf, feed: &FeedHandle, bytes: &[u8]) -> bool {
-    write_stream_chunk_timeout(writer, feed, bytes, STREAM_WRITE_TIMEOUT).await
+    write_stream_chunk_timeout(writer, feed, bytes, WRITE_TIMEOUT).await
 }
 
 pub(super) async fn write_stream_chunk_timeout(
@@ -252,21 +116,11 @@ pub(super) async fn serve_connection(
     mut stream: TcpStream,
 ) -> std::io::Result<()> {
     stream.set_nodelay(true).ok();
-    let Some(raw) = read_request_head(&mut stream).await? else {
+    let Some(target) = preview_http::read_target(&mut stream).await? else {
         return Ok(());
     };
-    let target = match parse_http_request(&raw) {
-        Some(ParsedRequest::Get(target)) => target,
-        Some(ParsedRequest::MethodNotAllowed) => {
-            return write_response(&mut stream, method_not_allowed_response(), &[]).await;
-        }
-        Some(ParsedRequest::BadRequest) | None => {
-            return write_response(&mut stream, bad_request_response(), &[]).await;
-        }
-    };
-
-    let Some(resolved) = resolve_target(&state, target) else {
-        return write_response(&mut stream, &not_found_response(), &[]).await;
+    let Some(resolved) = resolve_target(&state, &target) else {
+        return not_found(&mut stream).await;
     };
 
     match resolved {
@@ -277,41 +131,27 @@ pub(super) async fn serve_connection(
                 crate::i18n::t("en", "zh-Hans"),
                 crate::i18n::t("Read-only preview", "只读预览"),
             );
-            let head = page_response_head(body.len());
-            write_response(&mut stream, head.as_bytes(), body.as_bytes()).await?;
+            preview_http::page(&mut stream, &body).await?;
         }
         Resolved::FrameInstant(data) => {
-            let head = jpeg_response_head(data.len());
-            write_response(&mut stream, head.as_bytes(), &data).await?;
+            preview_http::jpeg(&mut stream, &data).await?;
         }
         Resolved::FrameWait(lease) => {
             let mut rx = lease.feed.frames_rx.clone();
             let Some(first) = wait_first_frame(&lease.feed, &mut rx).await else {
-                return write_response(&mut stream, &not_found_response(), &[]).await;
+                return not_found(&mut stream).await;
             };
             lease.finish_with_grace();
-            let head = jpeg_response_head(first.data.len());
-            write_response(&mut stream, head.as_bytes(), &first.data).await?;
+            preview_http::jpeg(&mut stream, &first.data).await?;
         }
         Resolved::Stream(lease) => {
             let mut rx = lease.feed.frames_rx.clone();
             let Some(first) = wait_first_frame(&lease.feed, &mut rx).await else {
-                return write_response(&mut stream, &not_found_response(), &[]).await;
+                return not_found(&mut stream).await;
             };
             let mut last_seq = first.seq;
             let (mut reader, mut writer) = stream.into_split();
-            let stream_head = b"HTTP/1.1 200 OK\r\n\
-Content-Type: multipart/x-mixed-replace; boundary=frame\r\n\
-Cache-Control: no-store, no-cache, must-revalidate\r\n\
-Pragma: no-cache\r\n\
-X-Content-Type-Options: nosniff\r\n\
-Connection: close\r\n\
-\r\n\
---frame\r\n";
-            let first_part = format_mjpeg_part(&first.data);
-            let mut initial = Vec::with_capacity(stream_head.len() + first_part.len());
-            initial.extend_from_slice(stream_head);
-            initial.extend_from_slice(&first_part);
+            let initial = [STREAM_HEAD, &mjpeg_part(&first.data)].concat();
             if !write_stream_chunk(&mut writer, &lease.feed, &initial).await {
                 return Ok(());
             }
@@ -347,7 +187,7 @@ Connection: close\r\n\
                             && frame.seq > last_seq
                         {
                             last_seq = frame.seq;
-                            let part = format_mjpeg_part(&frame.data);
+                            let part = mjpeg_part(&frame.data);
                             if !write_stream_chunk(&mut writer, &lease.feed, &part).await {
                                 break;
                             }

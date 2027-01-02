@@ -21,11 +21,7 @@ fn simulator_title_matches_only_the_named_device() {
 }
 
 #[test]
-#[expect(
-    clippy::too_many_lines,
-    clippy::cognitive_complexity,
-    reason = "a table of title and runtime cases"
-)]
+#[expect(clippy::too_many_lines, reason = "a table of title and runtime cases")]
 fn simulator_title_matches_os_enforces_runtime_version_when_present() {
     assert!(simulator_title_matches_os(
         "iPhone 16",

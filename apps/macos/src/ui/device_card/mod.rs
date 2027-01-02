@@ -1,11 +1,7 @@
-//! The Add Device card: drops from the menu bar icon when the user clicks
-//! "+ Add Device" in Peek or "Add Device…" in the menu. Shows connected
-//! phones that were previously removed so they can be added back in one click,
-//! lists currently connected phones, surfaces remote `EraMesh` / Tailscale
-//! phones and forwards, and explains how to connect iPhone, Android, or
-//! Simulator devices.
+//! Phone discovery and connection management under the menu bar icon.
 
 mod mesh_suggest;
+mod routes;
 mod rows;
 #[cfg(test)]
 mod tests;
@@ -27,16 +23,19 @@ use gpui::{
     prelude::FluentBuilder, px,
 };
 use mesh_suggest::{collect_mesh_suggestions, mesh_header};
-use rows::{
-    GuideAction, PhoneRowData, active_device_row, guide_row, mesh_suggestion_row,
-    removed_device_row, section_label,
-};
+use routes::Page;
+pub(crate) use routes::{route_detail, route_label};
+use rows::{GuideAction, guide_row, mesh_suggestion_row, section_label};
 
-pub(crate) const WIDTH: f32 = 340.;
-pub(crate) const MIN_HEIGHT: f32 = 320.;
+pub(crate) const WIDTH: f32 = 412.;
+pub(crate) const MIN_HEIGHT: f32 = 140.;
 const SECTION_HEADER: f32 = 16.;
-const ROW_H: f32 = 30.;
+const ROW_H: f32 = 46.;
 const ROW_GAP: f32 = 4.;
+/// A device or connection row: two lines of text.
+const ENTRY: f32 = 54.;
+const ENTRY_GAP: f32 = 6.;
+const TEXT_LINE: f32 = 20.;
 const GUIDE_ROW: f32 = 52.;
 const REMOTE_INPUT_H: f32 = ButtonSize::Large.height();
 const REMOTE_ERROR_H: f32 = 16.;
@@ -56,46 +55,49 @@ fn list_height(rows: usize) -> f32 {
     }
 }
 
+#[expect(clippy::cast_precision_loss, reason = "a few rows, exact in f32")]
+fn entries_height(rows: usize) -> f32 {
+    rows as f32 * ENTRY + rows.saturating_sub(1) as f32 * ENTRY_GAP
+}
+
+/// The card around `body`: title, body and footer.
+fn card_height(body: f32) -> f32 {
+    PADDING * 2. + TITLE + BUTTONS + GAP * 2. + body
+}
+
 /// Compute card height for the current device lists so the panel can be sized
 /// cleanly before painting.
 pub(crate) fn height(
-    removed: usize,
+    candidates: usize,
     active: usize,
     remote_suggestions: usize,
-    has_offline_removed: bool,
+    network: bool,
     has_remote_error: bool,
 ) -> f32 {
-    let mut h = PADDING * 2. + TITLE + BUTTONS + GAP;
-    let removed_h = list_height(removed);
-    if removed_h > 0. {
-        h += GAP + SECTION_HEADER + ROW_GAP + removed_h;
+    let section = |rows: usize| SECTION_HEADER + ENTRY_GAP + entries_height(rows.min(MAX_ROWS));
+    let mut h = TEXT_LINE + ENTRY_GAP;
+    if active > 0 {
+        h += section(active) + ENTRY_GAP;
     }
-    let active_h = list_height(active);
-    if active_h > 0. {
-        h += GAP + SECTION_HEADER + ROW_GAP + active_h;
-    }
-    // Remote (EraMesh / Tailscale) section: header + address input + optional suggestions/error.
-    let suggestions = remote_suggestions.min(MAX_MESH_SUGGESTIONS);
-    h += GAP + SECTION_HEADER + ROW_GAP + REMOTE_INPUT_H;
-    if suggestions > 0 {
-        h += ROW_GAP + list_height(suggestions);
-    }
-    if has_remote_error {
-        h += ROW_GAP + REMOTE_ERROR_H;
+    h += if candidates > 0 {
+        section(candidates)
+    } else {
+        SECTION_HEADER + ENTRY_GAP + TEXT_LINE
+    };
+    h += GAP + BUTTONS;
+    if network {
+        let suggestions = remote_suggestions.min(MAX_MESH_SUGGESTIONS);
+        h += GAP + SECTION_HEADER + ROW_GAP + REMOTE_INPUT_H;
+        if suggestions > 0 {
+            h += ROW_GAP + list_height(suggestions);
+        }
+        if has_remote_error {
+            h += ROW_GAP + REMOTE_ERROR_H;
+        }
     }
     // Three concise platform connection tips (iPhone, Android, Simulator).
-    h += GAP + SECTION_HEADER + ROW_GAP + 3. * GUIDE_ROW + 12.;
-    if has_offline_removed {
-        h += GAP + 26.;
-    }
-    h
-}
-
-/// Clamp `raw` card height to `max_height` (with a floor of [`MIN_HEIGHT`] for
-/// the cap) so the title, scrollable body, and footer stay on screen on small
-/// laptop displays.
-pub(crate) fn clamped_height(raw: f32, max_height: f32) -> f32 {
-    raw.min(max_height.max(MIN_HEIGHT))
+    h += GAP + SECTION_HEADER + 3. * (ROW_GAP + GUIDE_ROW);
+    card_height(h)
 }
 
 /// Give macOS key focus back to the user's app and clear this card window's
@@ -113,6 +115,7 @@ pub(crate) struct DeviceCard {
     core: Entity<Core>,
     remote_field: Entity<ReplyField>,
     remote_error: Option<String>,
+    page: Page,
 }
 
 impl DeviceCard {
@@ -161,6 +164,7 @@ impl DeviceCard {
             core,
             remote_field,
             remote_error: None,
+            page: Page::List,
         }
     }
 
@@ -217,26 +221,17 @@ impl Render for DeviceCard {
 impl DeviceCard {
     fn card(&mut self, window: &mut Window, cx: &mut Context<Self>) -> impl IntoElement {
         let theme = theme::theme(window);
-        let core = self.core.read(cx);
-        let removed: Vec<PhoneRowData> = core
-            .phones
-            .dismissed_shown()
-            .into_iter()
-            .map(PhoneRowData::from_session)
-            .collect();
-        let active: Vec<PhoneRowData> = core
-            .phones
-            .shown()
-            .into_iter()
-            .map(PhoneRowData::from_session)
-            .collect();
-        let offline_removed = core.phones.dismissed_offline_count();
-        let title = t("Add Device", "添加设备");
+        let network = self.core.read(cx).catalog.network;
+        let page = self.page(&self.core.read(cx).catalog);
+        let list = matches!(page, Page::List);
+        let title = self.title(&page, cx);
+        let body = self.devices(&page, &theme, cx);
+        let toggle = self.shell.clone();
 
         div()
             .id("device-card")
             .role(Role::Dialog)
-            .aria_label(SharedString::from(title))
+            .aria_label(SharedString::from(title.clone()))
             .size_full()
             .flex()
             .flex_col()
@@ -250,12 +245,11 @@ impl DeviceCard {
             .on_mouse_down(MouseButton::Left, |_, window, cx| {
                 release_window_keys(window, cx);
             })
-            .child(title_row(
-                "icons/phone.svg",
-                theme.accent,
-                title.into(),
-                None,
-            ))
+            .child(if list {
+                title_row("icons/phone.svg", theme.accent, title, None).into_any_element()
+            } else {
+                Self::back_row(title, &theme, cx).into_any_element()
+            })
             .child(
                 div()
                     .id("device-card-body")
@@ -265,35 +259,29 @@ impl DeviceCard {
                     .flex()
                     .flex_col()
                     .gap(px(GAP))
-                    .when(!removed.is_empty(), |d| {
-                        d.child(phone_section(
-                            t("Removed devices detected", "已移除但仍连接的设备"),
-                            "device-removed-list",
-                            removed.len(),
-                            removed
-                                .into_iter()
-                                .map(|row| removed_device_row(row, &theme, &self.shell)),
-                            &theme,
-                        ))
-                    })
-                    .when(!active.is_empty(), |d| {
-                        d.child(phone_section(
-                            t("Devices", "已添加设备"),
-                            "device-active-list",
-                            active.len(),
-                            active
-                                .into_iter()
-                                .map(|row| active_device_row(row, &theme, &self.shell)),
-                            &theme,
-                        ))
-                    })
-                    .child(self.remote_section(&theme, cx))
-                    .child(self.guide_section(&theme))
-                    .when(offline_removed > 0, |d| {
-                        d.child(self.restore_all_button(offline_removed, &theme))
+                    .child(body)
+                    .when(list, |d| {
+                        d.child(
+                            card_button(
+                                "device-network",
+                                if network {
+                                    t("Hide network devices", "收起网络设备")
+                                } else {
+                                    t(
+                                        "LAN · Tailscale · EraMesh…",
+                                        "局域网 · Tailscale · EraMesh…",
+                                    )
+                                },
+                                Tone::Plain,
+                                &theme,
+                            )
+                            .on_click(move |_, _, cx| tell(&toggle, cx, Shell::toggle_network)),
+                        )
+                        .when(network, |d| d.child(self.remote_section(&theme, cx)))
+                        .child(self.guide_section(&theme))
                     }),
             )
-            .child(self.footer(&theme))
+            .child(self.footer(list, &theme))
     }
 
     /// The remote section: the address field, any parse error, and mesh
@@ -435,49 +423,16 @@ impl DeviceCard {
             .child(guide_row(
                 t("iOS Simulator", "iOS 模拟器"),
                 t(
-                    "Boot any device in Xcode Simulator; it appears automatically.",
-                    "在 Xcode Simulator 中启动设备后会自动出现。",
+                    "Start a device in Xcode Simulator, then add it here.",
+                    "在 Xcode Simulator 中启动设备后，在这里添加。",
                 ),
                 None,
                 theme,
             ))
     }
 
-    fn restore_all_button(&self, offline_removed: usize, theme: &Theme) -> impl IntoElement {
-        let restore_all_shell = self.shell.clone();
-        let restore_label = tf!(
-            "Restore {offline_removed} offline removed device(s)",
-            "恢复 {offline_removed} 个离线已移除设备"
-        );
-        div()
-            .id("device-restore-all")
-            .role(Role::Button)
-            .aria_label(SharedString::from(restore_label.clone()))
-            .flex_none()
-            .h(px(26.))
-            .px(px(10.))
-            .rounded(px(8.))
-            .bg(theme.control)
-            .hover(|s| s.bg(theme.control_hover))
-            .flex()
-            .items_center()
-            .justify_center()
-            .text_size(px(11.))
-            .font_weight(gpui::FontWeight::MEDIUM)
-            .text_color(theme.secondary)
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .on_click(move |_, window, cx| {
-                cx.stop_propagation();
-                release_window_keys(window, cx);
-                tell(&restore_all_shell, cx, |shell, cx| {
-                    shell.restore_offline_phones(cx);
-                });
-            })
-            .child(restore_label)
-    }
-
-    /// Scan Again and Done.
-    fn footer(&self, theme: &Theme) -> impl IntoElement {
+    /// Done, with Scan Again beside it on the device list.
+    fn footer(&self, scan: bool, theme: &Theme) -> impl IntoElement {
         let scan_shell = self.shell.clone();
         let close_shell = self.shell.clone();
         div()
@@ -485,22 +440,25 @@ impl DeviceCard {
             .flex_none()
             .flex()
             .gap(px(8.))
-            .child(
-                card_button(
-                    "device-scan",
-                    t("Scan Again", "重新扫描"),
-                    Tone::Accent,
-                    theme,
+            .when(!scan, Styled::justify_end)
+            .when(scan, |d| {
+                d.child(
+                    card_button(
+                        "device-scan",
+                        t("Scan Again", "重新扫描"),
+                        Tone::Accent,
+                        theme,
+                    )
+                    .flex_1()
+                    .on_click(move |_, window, cx| {
+                        release_window_keys(window, cx);
+                        tell(&scan_shell, cx, |shell, cx| {
+                            shell.rescan_network(cx);
+                            shell.refresh_phones(cx);
+                        });
+                    }),
                 )
-                .flex_1()
-                .on_click(move |_, window, cx| {
-                    release_window_keys(window, cx);
-                    tell(&scan_shell, cx, |shell, cx| {
-                        Shell::refresh_mesh(cx);
-                        shell.refresh_phones(cx);
-                    });
-                }),
-            )
+            })
             .child(
                 card_button("device-done", t("Done", "完成"), Tone::Plain, theme)
                     .px(px(14.))
@@ -510,31 +468,4 @@ impl DeviceCard {
                     }),
             )
     }
-}
-
-/// A labelled list of phone rows that scrolls past [`MAX_ROWS`].
-fn phone_section(
-    label: &'static str,
-    id: &'static str,
-    count: usize,
-    rows: impl IntoIterator<Item = impl IntoElement>,
-    theme: &Theme,
-) -> impl IntoElement {
-    div()
-        .flex_none()
-        .flex()
-        .flex_col()
-        .gap(px(4.))
-        .child(section_label(label, theme))
-        .child(
-            div()
-                .id(id)
-                .flex()
-                .flex_col()
-                .gap(px(4.))
-                .when(count > MAX_ROWS, |list| {
-                    list.h(px(list_height(MAX_ROWS))).overflow_y_scroll()
-                })
-                .children(rows),
-        )
 }

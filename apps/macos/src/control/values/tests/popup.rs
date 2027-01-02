@@ -85,16 +85,17 @@ fn a_popup_title_must_match_exactly() {
 }
 
 #[test]
-fn a_native_title_with_a_space_is_refused_before_any_key() {
+fn a_native_title_with_a_space_is_typed_up_to_it() {
     let mut fake = popup("Dragon fruit");
+    run(&mut fake, "Dragon fruit").unwrap();
+    assert_eq!(fake.keys.as_deref(), Some("Dragon"));
+    let mut fake = popup("Dragon roll");
     let error = run(&mut fake, "Dragon fruit").unwrap_err();
     assert!(
-        error.message.contains("never types one"),
+        error.message.contains("shows \"Dragon roll\""),
         "{}",
         error.message
     );
-    assert!(error.message.contains("Nothing was sent"));
-    assert!(!fake.trace.contains(&"type"));
 }
 
 #[test]
@@ -280,6 +281,24 @@ fn a_takeover_mid_title_says_what_the_popup_shows() {
         "{}",
         error.message
     );
+}
+
+#[test]
+fn a_front_app_or_an_unmade_key_event_says_how_many_keys_went_in() {
+    for (typed, done, why) in [
+        (Typed::Fronted(0), 0, "came to the front"),
+        (Typed::Fronted(2), 2, "came to the front"),
+        (Typed::Unbuilt(1), 1, "couldn't make the next key event"),
+    ] {
+        let mut fake = popup("Banana");
+        fake.typed = Some(typed);
+        let message = run(&mut fake, "Blueberry").unwrap_err().message;
+        assert!(message.contains(why), "{message}");
+        assert!(
+            message.contains(&format!("typed {done} of 9 keys")),
+            "{message}"
+        );
+    }
 }
 
 #[test]

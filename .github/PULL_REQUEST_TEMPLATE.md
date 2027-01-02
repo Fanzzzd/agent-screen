@@ -22,6 +22,12 @@ apps/{macos,linux,windows} or crates/{mcp,model,store,ui,colorsync}. -->
 - [ ] Added as `.changeset/<slug>.md` (`default: patch`, `minor` or `major`), written for users
 - [ ] Not needed: users won't notice this change
 
+## Growth
+
+<!-- Only when the change adds over 1,000 net source lines: which existing path
+you considered, and why it can't carry this. Otherwise delete this section.
+Growth: ... -->
+
 ## Before and after
 
 <!-- A change under apps/{macos,linux,windows}/{src/ui,assets},

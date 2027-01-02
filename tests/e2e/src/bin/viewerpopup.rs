@@ -5,7 +5,8 @@
 //! so the list was gone by the time Agent Screen hit-tested the click.
 //! tools/dropdown.swift closes its list the same way. A
 //! `debugViewerInput` click reaches no other app, so this one is real:
-//! the pointer goes to the Viewer on the stage display and comes back.
+//! the pointer goes to the Viewer on your screen, through its Portal, and
+//! comes back.
 //!
 //!     AGENTSCREEN_INSTANCE=e2e cargo e2e viewerpopup
 //!
@@ -17,7 +18,7 @@ use std::process::ExitCode;
 use agent_screen_tests::{
     Control, Rect, check, debug_pid, dropdown_app, e2e_println, hid, json, kill_ours, let_continue,
     on_screen, open_user_stage, our_binary, out, run_e2e, sign_step, sleep_ms, start_test_app,
-    stop_test_app, window_titled, windows_of,
+    stop_test_app, viewer_pointer, window_titled, windows_of,
 };
 use anyhow::{Context, Result};
 use serde_json::Value;
@@ -58,7 +59,9 @@ fn wait_title(control: &Control, id: u64, part: &str) -> String {
 
 fn test() -> Result<()> {
     let control = Control::connect()?;
-    open_user_stage(&control)?;
+    let stage = open_user_stage(&control)?;
+    let stage_on =
+        |on: u64| control.call("debugShow", json!({ "surface": "stage", "displayId": on }));
     let display = control.call(
         "createDisplay",
         json!({ "sessionKey": KEY, "title": "Viewer pop-up", "width": 1280, "height": 600 }),
@@ -105,6 +108,8 @@ fn test() -> Result<()> {
         &opened,
     );
 
+    // The Portal takes the pointer from the Viewer on a screen of yours.
+    stage_on(0)?;
     control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
     sleep_ms(1200);
     // Opening the Viewer gets the keys ready in the list's app. A click to
@@ -121,17 +126,12 @@ fn test() -> Result<()> {
         viewer["portalTap"] == true,
         viewer["portalTap"].to_string(),
     );
-    let image: Rect = serde_json::from_value(viewer["image"].clone()).context("image")?;
     // item2 covers row2 of the main window: the list starts one row down.
-    let at = on_screen(
-        image,
-        size,
-        wx + INSET + (ww - 2.0 * INSET) / 2.0,
-        top + 2.5 * ROW,
-    );
+    let item2 = (wx + INSET + (ww - 2.0 * INSET) / 2.0, top + 2.5 * ROW);
+    let click_item2 = || viewer_pointer(&control, id, (item2.0 / size.0, item2.1 / size.1), None);
 
     sign_step("one click on item2 of the list", "点列表的 item2");
-    hid(&["click", &at.0.to_string(), &at.1.to_string()])?;
+    click_item2()?;
     let got = wait_title(&control, id, "got=item");
     check(
         "a real click in the Viewer on a list item picks the item, not the row under the list",
@@ -145,7 +145,7 @@ fn test() -> Result<()> {
     let_continue(&control, id)?;
     let opened = open(&control)?;
     if opened.contains("open=1") {
-        hid(&["click", &at.0.to_string(), &at.1.to_string()])?;
+        click_item2()?;
         sleep_ms(300);
         let again = wait_title(&control, id, "open=0");
         check(
@@ -155,6 +155,17 @@ fn test() -> Result<()> {
         );
     }
 
+    control.call(
+        "debugShow",
+        json!({ "surface": "collapse", "displayId": id }),
+    )?;
+    sleep_ms(500);
+    stage_on(stage)?;
+    control.call("debugShow", json!({ "surface": "viewer", "displayId": id }))?;
+    sleep_ms(1200);
+    let viewer = control.call("debugViewer", json!({}))?;
+    let image: Rect = serde_json::from_value(viewer["image"].clone()).context("image")?;
+    let at = on_screen(image, size, item2.0, item2.1);
     check_give_menu(&control, id, &viewer, image, at)?;
     e2e_println!(
         "the fixture's presses:\n{}",

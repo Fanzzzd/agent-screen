@@ -6,10 +6,11 @@ use crate::i18n::t;
 use crate::model::DisplayId;
 use crate::num::to_f32;
 use crate::ui::theme::Theme;
-pub(crate) use agent_screen_ui::card::{button_row, dialog, label_row, reason_text};
+pub(crate) use agent_screen_ui::card::{button_row, dialog, label_row, progress_bar, reason_text};
 use gpui::{
-    Bounds, IntoElement, ObjectFit, ParentElement, Pixels, SharedString, Styled, canvas, div,
-    prelude::FluentBuilder, px, surface,
+    Bounds, InteractiveElement, IntoElement, MouseButton, ObjectFit, ParentElement, Pixels, Role,
+    SharedString, StatefulInteractiveElement, Styled, canvas, div, prelude::FluentBuilder, px,
+    surface, svg,
 };
 use objc2_core_foundation::CFRetained;
 use objc2_core_video::CVPixelBuffer;
@@ -62,6 +63,51 @@ pub(crate) fn display_thumb(
         .child(picture)
         .map(overlays)
         .child(super::corner_mask(radius, surround))
+}
+
+/// The close button in a thumbnail's top right corner, always in view: a
+/// 17 pt disc in a 22 pt hit area. `label` names what it closes.
+pub(crate) fn corner_close(
+    id: String,
+    label: String,
+    close: impl Fn(&mut gpui::App) + 'static,
+) -> gpui::Stateful<gpui::Div> {
+    let hint = label.clone();
+    div()
+        .id(gpui::ElementId::Name(id.clone().into()))
+        .role(Role::Button)
+        .aria_label(SharedString::from(label))
+        .tooltip(move |_, cx| super::hint(hint.clone(), cx))
+        .tooltip_show_delay(super::HINT_DELAY)
+        .absolute()
+        .top(px(4.))
+        .right(px(4.))
+        .size(px(22.))
+        .flex()
+        .items_center()
+        .justify_center()
+        .group(id.clone())
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(move |_, _, cx| {
+            cx.stop_propagation();
+            close(cx);
+        })
+        .child(
+            div()
+                .size(px(17.))
+                .rounded_full()
+                .flex()
+                .items_center()
+                .justify_center()
+                .bg(gpui::black().opacity(0.55))
+                .group_hover(id, |s| s.bg(gpui::black().opacity(0.8)))
+                .child(
+                    svg()
+                        .path("icons/close.svg")
+                        .size(px(9.))
+                        .text_color(gpui::white()),
+                ),
+        )
 }
 
 /// A pill button that records where it was painted; see `painted_buttons`.

@@ -18,6 +18,9 @@ pub type RecordSerialsMap = BTreeMap<(DisplayId, WindowId), (u64, u64, Option<u6
 /// Live unheld Agent Displays and their creation lifetimes.
 pub type UnheldMap = BTreeMap<DisplayId, u64>;
 
+/// Each live Agent Display an Agent Session uses, with the session's key.
+pub type SessionDisplaysMap = BTreeMap<DisplayId, String>;
+
 pub struct Displays<H> {
     pub list: Vec<Display<H>>,
     pub(super) next_lifetime: u64,
@@ -43,6 +46,10 @@ pub struct Displays<H> {
     /// Optional shared snapshot of `unheld_ids`, for code off the main
     /// thread that returns a window to one of them.
     pub(super) unheld_sink: Option<alloc::sync::Arc<crate::host::RwLock<UnheldMap>>>,
+    /// Optional shared snapshot of `session_displays`, for the catches,
+    /// which decide off the main thread (#702).
+    pub(super) session_displays_sink:
+        Option<alloc::sync::Arc<crate::host::RwLock<SessionDisplaysMap>>>,
     /// Every window's Window Turn: its holder's state, the session it goes
     /// back to and the sessions in line for it (ADR 0030).
     pub turns: Turns,
@@ -61,6 +68,7 @@ impl<H> Default for Displays<H> {
             space_eligible_sink: None,
             record_serials_sink: None,
             unheld_sink: None,
+            session_displays_sink: None,
             turns: Turns::default(),
             transit: Transit::default(),
         }

@@ -177,7 +177,7 @@ pub(crate) fn screen_recording() -> bool {
 /// capture may need a fresh process even after the user turns it on.
 pub(crate) fn screen_recording_at_launch() -> bool {
     static AT_LAUNCH: OnceLock<bool> = OnceLock::new();
-    *AT_LAUNCH.get_or_init(|| CGPreflightScreenCaptureAccess())
+    *AT_LAUNCH.get_or_init(CGPreflightScreenCaptureAccess)
 }
 
 /// Raw `TCCAccessPreflight` answer for `p`: 0 granted, 1 denied, 2 no entry
@@ -227,13 +227,6 @@ pub(crate) fn open_settings_url(url_str: &str) {
     }
     if let Some(url) = NSURL::URLWithString(&NSString::from_str(url_str)) {
         NSWorkspace::sharedWorkspace().openURL(&url);
-    }
-}
-
-/// Start a fresh copy of the app once this one has quit, then quit.
-pub(crate) fn relaunch() {
-    if let Some(bundle) = super::relocate::bundle() {
-        relaunch_bundle(&bundle);
     }
 }
 

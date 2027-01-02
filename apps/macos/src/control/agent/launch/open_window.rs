@@ -261,9 +261,10 @@ async fn reopen_windowless(
             may_reopen,
         );
         if reopen {
-            // A stale record's window may come back as the
-            // reopened one; every other record is an old one.
-            before.retain(|w| !stale_wids.contains(w));
+            // A window the reopen may show again is no old one,
+            // with a stale record or with one that went as its
+            // display ended.
+            before.retain(|w| !reshow.contains(w));
             before.extend(recorded_after.difference(&stale_wids).copied());
         } else {
             before.extend(recorded_after);
@@ -309,6 +310,8 @@ async fn open_url_in_window(
     cx: &mut AsyncApp,
 ) -> Result<Launched, ControlError> {
     let LaunchAttempt {
+        core,
+        id,
         name,
         ref path,
         target,
@@ -316,13 +319,19 @@ async fn open_url_in_window(
     } = *attempt;
     let url = target.expect("a URL to open");
     if let Some(c) = catch.as_ref() {
-        c.pause(false);
+        c.authority().pause(false);
     }
+    // From before the browser can navigate until its numbers heard of it.
+    let going = core.update(cx, |c, _| c.navigating(id));
     let opened = super::open_url_in_background(path.clone(), url.to_string(), cx).await;
     // Give the catch time to place a new window the URL opens.
     cx.background_executor()
         .timer(Duration::from_millis(500))
         .await;
+    core.update(cx, |c, _| {
+        c.note_sent(id, crate::numbers::Sent::Navigate, None);
+    });
+    drop(going);
     drop(catch);
     if !opened {
         return Err(ControlError::failed(format!(

@@ -6,6 +6,9 @@ use objc2_app_kit::{NSScreen, NSWorkspace};
 use objc2_foundation::{NSNumber, NSObjectProtocol, NSString};
 use std::path::Path;
 
+mod unused;
+pub(crate) use unused::{Screens, unused_pictures};
+
 /// Where Agent Screen keeps the picture the user chose for Agent Displays.
 pub(super) fn support_folder() -> Option<std::path::PathBuf> {
     Some(dirs::data_dir()?.join("Agent Screen"))
@@ -14,7 +17,11 @@ pub(super) fn support_folder() -> Option<std::path::PathBuf> {
 /// The picture the user chose for Agent Displays, if any: a copy, so moving
 /// or deleting the original changes nothing.
 pub(crate) fn custom_wallpaper() -> Option<std::path::PathBuf> {
-    fs_err::read_dir(support_folder()?)
+    kept_picture(&support_folder()?)
+}
+
+fn kept_picture(folder: &Path) -> Option<std::path::PathBuf> {
+    fs_err::read_dir(folder)
         .ok()?
         .flatten()
         .map(|entry| entry.path())
@@ -29,11 +36,12 @@ pub(crate) fn custom_wallpaper() -> Option<std::path::PathBuf> {
 /// choose it. Each copy gets a new name: macOS skips setting a picture
 /// whose URL it already shows.
 pub(crate) fn set_custom_wallpaper(picture: &Path) -> Result<(), String> {
-    let folder = support_folder().ok_or("no home folder")?;
-    if let Some(old) = custom_wallpaper() {
-        fs_err::remove_file(&old).map_err(|e| format!("{}: {e}", old.display()))?;
-    }
-    fs_err::create_dir_all(&folder).map_err(|e| e.to_string())?;
+    keep_picture(&support_folder().ok_or("no home folder")?, picture)?;
+    choose_wallpaper(Choice::Custom)
+}
+
+pub(super) fn keep_picture(folder: &Path, picture: &Path) -> Result<(), String> {
+    fs_err::create_dir_all(folder).map_err(|e| e.to_string())?;
     let extension = picture
         .extension()
         .and_then(|e| e.to_str())
@@ -44,8 +52,16 @@ pub(crate) fn set_custom_wallpaper(picture: &Path) -> Result<(), String> {
         .map(|d| d.as_millis())
         .unwrap_or(0);
     let copy = folder.join(format!("wallpaper-{stamp}.{extension}"));
-    fs_err::copy(picture, &copy).map_err(|e| format!("{}: {e}", picture.display()))?;
-    choose_wallpaper(Choice::Custom)
+    let old = kept_picture(folder);
+    fs_err::copy(picture, &copy)
+        .map_err(|e| format!("{}: {e}", picture.display()))
+        .and_then(|_| match &old {
+            Some(old) => fs_err::remove_file(old).map_err(|e| format!("{}: {e}", old.display())),
+            None => Ok(()),
+        })
+        .inspect_err(|_| {
+            fs_err::remove_file(&copy).ok();
+        })
 }
 
 /// The built-in pictures, `wallpaper::BUILT_IN`'s ids with each picture and
@@ -150,6 +166,11 @@ fn chosen_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::Pa
     .or_else(|| own_picture(screen, display))
 }
 
+/// Where every instance keeps the pictures it draws.
+fn own_pictures() -> Option<std::path::PathBuf> {
+    Some(support_folder()?.join("Display Pictures"))
+}
+
 /// Agent Screen's own picture for `screen`: drawn at the screen's size
 /// with its name (`display_picture`), kept in the support folder, where it
 /// stays put however the app was opened, from a disk image or a moved
@@ -161,15 +182,12 @@ fn own_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::PathB
         names
             .borrow_mut()
             .entry(display)
-            .or_insert_with(|| screen.localizedName().to_string())
+            .or_insert_with(|| {
+                display_picture::label(&screen.localizedName().to_string()).to_owned()
+            })
             .clone()
     });
-    let frame = screen.frame();
-    let scale = screen.backingScaleFactor().max(1.0);
-    let (width, height) = (
-        crate::num::trunc_u32((frame.size.width * scale).round()),
-        crate::num::trunc_u32((frame.size.height * scale).round()),
-    );
+    let (width, height) = pixels(screen);
     if width == 0 || height == 0 {
         return None;
     }
@@ -177,7 +195,7 @@ fn own_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::PathB
         crate::i18n::Lang::En => "en",
         crate::i18n::Lang::ZhHans => "zh",
     };
-    let folder = support_folder()?.join("Display Pictures");
+    let folder = own_pictures()?;
     let path = folder.join(display_picture::file_name(&name, width, height, lang));
     if path.exists() {
         return Some(path);
@@ -190,6 +208,16 @@ fn own_picture(screen: &NSScreen, display: DisplayId) -> Option<std::path::PathB
         drawing.elapsed().as_millis()
     );
     drawn.then_some(path)
+}
+
+/// How large a picture for `screen` is.
+fn pixels(screen: &NSScreen) -> (u32, u32) {
+    let frame = screen.frame();
+    let scale = screen.backingScaleFactor().max(1.0);
+    (
+        crate::num::trunc_u32((frame.size.width * scale).round()),
+        crate::num::trunc_u32((frame.size.height * scale).round()),
+    )
 }
 
 /// Draw Agent Screen's picture, `name` over a line on what the display is,
@@ -358,26 +386,44 @@ pub(crate) enum Step {
 /// A screen to ask macOS about, and the picture it should show.
 pub(crate) struct Look {
     display: DisplayId,
-    screen: objc2::rc::Retained<NSScreen>,
+    screen: AskedScreen,
     picture: String,
     /// `Labels::stamp` when the picture was chosen.
     stamp: u64,
 }
 
+/// A screen macOS is asked about off the main thread. Drop it on the main
+/// thread.
+struct AskedScreen(objc2::rc::Retained<NSScreen>);
+
 // SAFETY: objc2 marks `NSScreen` MainThreadOnly, and this overrides it. It relies on AppKit behaviour Apple doesn't
 // document: that `NSWorkspace.desktopImageURLForScreen:` is safe off the main thread, and that a screen which is only
-// retained and read there (its display id) stays valid. `wears` does nothing else with it; `finish` takes the screen
-// back to the main thread to set a picture, and drops it there.
-unsafe impl Send for Look {}
+// retained and read there (its display id) stays valid. `picture` does nothing else with it; `finish` and
+// `watch_pictures` take the screen back to the main thread and drop it there.
+unsafe impl Send for AskedScreen {}
+
+impl AskedScreen {
+    /// The picture the screen shows. Goes to the Dock, which takes up to a
+    /// second while macOS rearranges ten displays: call it off the main
+    /// thread.
+    fn picture(&self) -> Option<objc2::rc::Retained<objc2_foundation::NSURL>> {
+        NSWorkspace::sharedWorkspace().desktopImageURLForScreen(&self.0)
+    }
+}
 
 impl Look {
-    /// Whether the screen shows the picture already. Goes to the Dock,
-    /// which takes up to a second while macOS rearranges ten displays:
-    /// call it off the main thread.
+    /// Keep the picture from `unused_pictures` for a while. Writes to the
+    /// disk: call it off the main thread.
+    pub(crate) fn mark_used(&self) {
+        unused::mark_used(Path::new(&self.picture), std::time::SystemTime::now());
+    }
+
+    /// Whether the screen shows the picture already. As slow as
+    /// `AskedScreen::picture`: call it off the main thread.
     pub(crate) fn wears(&self) -> bool {
         let url = objc2_foundation::NSURL::fileURLWithPath(&NSString::from_str(&self.picture));
-        NSWorkspace::sharedWorkspace()
-            .desktopImageURLForScreen(&self.screen)
+        self.screen
+            .picture()
             .is_some_and(|now| now.isEqual(Some(&url)))
     }
 }
@@ -434,7 +480,7 @@ fn start(
     }
     let look = Look {
         display,
-        screen,
+        screen: AskedScreen(screen),
         picture,
         stamp,
     };
@@ -452,7 +498,7 @@ fn start(
 fn finish(look: Look, wears: bool, _mtm: MainThreadMarker) -> bool {
     let Look {
         display,
-        screen,
+        screen: AskedScreen(screen),
         picture,
         stamp,
     } = look;
@@ -470,6 +516,11 @@ fn finish(look: Look, wears: bool, _mtm: MainThreadMarker) -> bool {
         tracing::debug!("display {display_id}: desktop picture already set");
         LABELS.with(|l| l.borrow_mut().note(display, &picture));
         return true;
+    }
+    // macOS keeps a picture set while no display of the user's is online as
+    // its default: their desktop shows it too once the lid opens.
+    if crate::mac::display::users_online() != Some(true) {
+        return false;
     }
     // macOS remembers a display's picture by its serial, and serials come
     // back: `Look::wears` saves setting it again, which costs up to seconds.
@@ -534,6 +585,12 @@ pub(crate) fn remember_screen_name(display: DisplayId, name: &str) {
     made_names().remember(display, name);
 }
 
+/// The name of the screen showing `display`, if this app made it and no
+/// live twin shares the name. Any thread.
+pub(crate) fn made_name(display: DisplayId) -> Option<String> {
+    made_names().name(display).map(str::to_owned)
+}
+
 /// `display` is gone. Any thread.
 pub(crate) fn forget_screen_name(display: DisplayId) {
     made_names().forget(display);
@@ -545,8 +602,8 @@ pub(crate) fn forget_screen_name(display: DisplayId) {
 /// are cached per `cg::display_change_stamp()` and cleared on screen
 /// parameter changes to avoid repeated `SLSCopyDisplayInfoDictionary` IPCs.
 pub(crate) fn screen_name(display: DisplayId, mtm: MainThreadMarker) -> Option<String> {
-    if let Some(name) = made_names().name(display) {
-        return Some(name.to_owned());
+    if let Some(name) = made_name(display) {
+        return Some(name);
     }
     let stamp = crate::mac::cg::display_change_stamp();
     if let Some(name) = SCREEN_NAMES.with(|c| {

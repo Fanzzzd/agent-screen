@@ -12,15 +12,15 @@ use crate::mac::input::Button;
 use crate::model::{Disposition, FrameRequest};
 use agent_screen_mcp::ledger::SavedTurn;
 use agent_screen_mcp::protocol::{
-    AdoptGroup, AgentReadyRequest, AnswerHelpRequest, AppNotesDeleteRequest, AppNotesGetRequest,
-    AppNotesSetRequest, CancelWaitForChangeRequest, CancelWaitForControlRequest, ClickRequest,
-    ControlMethod, CreateDisplayRequest, DisplayOnlyRequest, DragRequest, ElementActionRequest,
-    FileReportRequest, FollowUpRequest, HoldKeyRequest, InputQueueRequest, KeyRequest,
-    LaunchAppRequest, ListWindowsRequest, MouseButtonRequest, MoveRequest, PlaceWindowRequest,
-    ReportContextRequest, RequestControlRequest, RequestHelpRequest, ScrollRequest,
-    SetDispositionRequest, TypeRequest, UsePhoneDisplayRequest, UseScreenDisplayRequest,
-    WaitConditionsRequest, WaitElementMatchRequest, WaitForChangeRequest, WaitForControlRequest,
-    WindowAccessRequest, WindowStateRequest, ZoomScreenshotRequest,
+    AdoptGroup, AgentReadyRequest, AnswerHelpRequest, CancelWaitForChangeRequest,
+    CancelWaitForControlRequest, ClickRequest, ControlMethod, CreateDisplayRequest,
+    DisplayOnlyRequest, DragRequest, ElementActionRequest, FileReportRequest, FindElementRequest,
+    FollowUpRequest, HoldKeyRequest, InputQueueRequest, KeyRequest, LaunchAppRequest,
+    ListWindowsRequest, MouseButtonRequest, MoveRequest, PlaceWindowRequest, ReportContextRequest,
+    RequestControlRequest, RequestHelpRequest, ScrollRequest, SetDispositionRequest, TypeRequest,
+    UsePhoneDisplayRequest, UseScreenDisplayRequest, WaitConditionsRequest,
+    WaitElementMatchRequest, WaitForChangeRequest, WaitForControlRequest, WindowAccessRequest,
+    WindowStateRequest, ZoomScreenshotRequest,
 };
 use agent_screen_model::input_queue::Action;
 use agent_screen_model::report::{self, Via};
@@ -181,10 +181,7 @@ fn click_and_move_requests_decode_real_input_and_modifiers() {
         Some("open context menu")
     );
     assert_eq!(expect_seconds_arg(&Args(&click)).unwrap(), Some(10));
-    assert!(
-        crate::control::front_queue::operation(ControlMethod::Click, &Args(&click))
-            .starts_with("click ")
-    );
+    assert!(front_queue_operation(ControlMethod::Click, &Args(&click)).starts_with("click "));
 
     let moved = wire(&MoveRequest {
         display_id: 7,
@@ -275,6 +272,7 @@ fn drag_button_and_scroll_requests_decode_real_input_and_modifiers() {
 fn keyboard_requests_decode_ime_and_hold_through_production_parsers() {
     let typed = wire(&TypeRequest {
         display_id: 7,
+        window_id: Some(12),
         text: "nihao".into(),
         via_input_method: true,
         input_source: Some("com.apple.keylayout.ABC".into()),
@@ -297,6 +295,7 @@ fn keyboard_requests_decode_ime_and_hold_through_production_parsers() {
 
     let key = wire(&KeyRequest {
         display_id: 7,
+        window_id: Some(12),
         keys: "cmd+l".into(),
         via_input_method: true,
         input_source: Some("com.apple.keylayout.ABC".into()),
@@ -452,6 +451,21 @@ fn element_requests_decode_through_production_parsers() {
     assert_eq!(parsed_state.scope.root, Some(3));
     assert_eq!(parsed_state.scope.max_depth, Some(4));
     assert!(!parsed_state.want_image);
+    assert_eq!(parsed_state.find, None);
+
+    let find = wire(&FindElementRequest {
+        display_id: 7,
+        window_id: 42,
+        find: "Export".into(),
+        row: true,
+    });
+    let parsed_find = window_state_params(&Args(&find)).unwrap();
+    assert_eq!(parsed_find.window_id, Some(42));
+    let expected = FindParams {
+        name: "Export".into(),
+        row: true,
+    };
+    assert_eq!(parsed_find.find, Some(expected));
 
     let elem = wire(&ElementActionRequest {
         display_id: 7,
@@ -668,7 +682,7 @@ fn help_and_control_handover_requests_decode_through_production_parsers() {
 }
 
 #[test]
-fn report_and_app_notes_requests_decode_through_production_parsers() {
+fn report_requests_decode_through_production_parsers() {
     let ready = wire(&AgentReadyRequest {
         client: "Codex".into(),
     });
@@ -700,38 +714,6 @@ fn report_and_app_notes_requests_decode_through_production_parsers() {
     assert_eq!(filing.url, report_url);
     assert_eq!(filing.body, "details");
     assert_eq!(via, Via::Relay);
-
-    let notes_get = wire(&AppNotesGetRequest {
-        bundle_id: Some("com.apple.TextEdit".into()),
-    });
-    assert_eq!(
-        app_notes_get_params(&Args(&notes_get)).unwrap().as_deref(),
-        Some("com.apple.TextEdit")
-    );
-    let notes_set = wire(&AppNotesSetRequest {
-        bundle_id: "com.apple.TextEdit".into(),
-        note: "use cmd+s".into(),
-        append: true,
-    });
-    assert_eq!(
-        app_notes_set_params(&Args(&notes_set)).unwrap(),
-        AppNotesSetParams {
-            bundle_id: "com.apple.TextEdit".into(),
-            note: "use cmd+s".into(),
-            append: true,
-        }
-    );
-    let notes_del = wire(&AppNotesDeleteRequest {
-        bundle_id: "com.apple.TextEdit".into(),
-        reset_defaults: true,
-    });
-    assert_eq!(
-        app_notes_delete_params(&Args(&notes_del)).unwrap(),
-        AppNotesDeleteParams {
-            bundle_id: Some("com.apple.TextEdit".into()),
-            reset_defaults: true,
-        }
-    );
 }
 
 #[test]

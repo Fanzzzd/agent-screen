@@ -87,9 +87,9 @@ impl SharedRetry<'_> {
                 })
                 .await;
                 let reset_ok = core.update(cx, |c, _| {
-                    let ok = c.launches.reset_for_shared_retry(launch_id).is_ok();
-                    c.sync_launch_auth(launch_id);
-                    ok
+                    c.update_launches(|launches, _| {
+                        launches.reset_for_shared_retry(launch_id).is_ok()
+                    })
                 });
                 if !reset_ok {
                     return match check_launch_gate(core, launch_id, id, display_lifetime, false, cx)

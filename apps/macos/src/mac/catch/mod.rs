@@ -3,11 +3,16 @@
 //! user's screen for a moment, and AeroSpace files it in the user's
 //! workspace and lays their windows out around it.
 
+mod authority;
+mod follow;
 mod observer;
+mod settle;
 mod tabs;
 pub(crate) use tabs::{BlockedTab, TabGuard};
+mod ticket;
 mod workers;
 
+pub(crate) use authority::{Authority, Hold};
 pub(crate) use observer::{Catch, MoveGuard};
 
 use super::{ax, windows};
@@ -29,6 +34,21 @@ pub(crate) fn set_reopen_user_input_hook(hook: fn(Towards)) {
 /// entry with a pid counts only for that app's windows, as for a cold
 /// start's first window.
 static ACTED: Mutex<Vec<(DisplayId, Option<i32>, std::time::Instant)>> = Mutex::new(Vec::new());
+
+/// What a display's latest agent action may have opened.
+pub(crate) type Scan = std::sync::Arc<Mutex<new_window::LateScan>>;
+
+/// Each display's latest `Scan`, for as long as its owner keeps it.
+static SCANS: Mutex<Vec<(DisplayId, std::sync::Weak<Mutex<new_window::LateScan>>)>> =
+    Mutex::new(Vec::new());
+
+/// `scan` is what display `display`'s latest agent action may have opened,
+/// in place of the action before.
+pub(crate) fn note_scan(display: DisplayId, scan: &Scan) {
+    let mut scans = SCANS.lock();
+    scans.retain(|(d, s)| *d != display && s.strong_count() > 0);
+    scans.push((display, std::sync::Arc::downgrade(scan)));
+}
 
 /// The user's clicks and key presses outside Agent Screen in the last few
 /// seconds, and where each went. Events Agent Screen posts to an app's pid
@@ -127,6 +147,27 @@ pub(crate) fn end_cold_start(display: DisplayId, pid: i32) {
     ACTED
         .lock()
         .retain(|(d, p, _)| !(*d == display && *p == Some(pid)));
+}
+
+/// What is left of `pid`'s cold start goes on from display `from` to `to`,
+/// which started the app from now on (#702). The marks of launches running
+/// now stay: each is its own launch's, onto its own display.
+pub(crate) fn hand_on_cold_start(from: DisplayId, to: DisplayId, pid: i32) {
+    let mut acted = ACTED.lock();
+    let Some(at) = acted
+        .iter()
+        .position(|(d, p, _)| *d == from && *p == Some(pid))
+    else {
+        return;
+    };
+    let (_, _, until) = acted.swap_remove(at);
+    match acted
+        .iter_mut()
+        .find(|(d, p, _)| *d == to && *p == Some(pid))
+    {
+        Some(at) => at.2 = at.2.max(until),
+        None => acted.push((to, Some(pid), until)),
+    }
 }
 
 /// When an agent last drove a display, or the user one through its viewer.
@@ -272,6 +313,13 @@ pub(crate) fn agent_drove(pid: i32) -> bool {
 /// have made the new window: it shows a window of `pid`, or it is
 /// launching `pid` (`new_window::another_may_have_made`).
 pub(crate) fn others_acted_recently(display: DisplayId, pid: i32) -> bool {
+    others_may_have_made(display, pid, None)
+}
+
+/// The same for the window `new`, which another display's latest action
+/// may also have opened if it showed within the action's 3 s
+/// (`LateScan`), however late this display asks.
+pub(crate) fn others_may_have_made(display: DisplayId, pid: i32, new: Option<u32>) -> bool {
     let now = std::time::Instant::now();
     let mut others: Vec<(DisplayId, bool)> = ACTED
         .lock()
@@ -287,6 +335,18 @@ pub(crate) fn others_acted_recently(display: DisplayId, pid: i32) -> bool {
             .filter(|(d, p)| *d != display && *p == pid)
             .map(|(d, _)| (d, true)),
     );
+    if let Some(new) = new {
+        others.extend(
+            SCANS
+                .lock()
+                .iter()
+                .filter(|(d, scan)| {
+                    let opened = |s: Scan| s.lock().may_have_opened(new);
+                    *d != display && scan.upgrade().is_some_and(opened)
+                })
+                .map(|(d, _)| (*d, false)),
+        );
+    }
     if others.is_empty() {
         return false;
     }
@@ -532,11 +592,11 @@ fn user_acted_where(pid: i32, when: impl Fn(std::time::Instant) -> bool, openers
 /// What is known as `pid` makes the window `new` while its catch targets
 /// `display` at `bounds`: whose it is follows (ADR 0007).
 pub(crate) fn seen(display: DisplayId, pid: i32, bounds: Rect, new: Option<u32>) -> Seen {
-    // Another session with a window of this app, driving its display just
-    // now, may have made it: then it's nobody's for sure.
+    // Another session with a window of this app, driving its display as
+    // the window showed, may have made it: then it's nobody's for sure.
     Seen::from(
         acted_recently(display, pid),
-        others_acted_recently(display, pid),
+        others_may_have_made(display, pid, new),
         user_acted_recently(pid),
         || only_on(pid, bounds, new),
     )
@@ -578,4 +638,29 @@ fn only_on(pid: i32, bounds: Rect, new: Option<u32>) -> bool {
         .iter()
         .filter(|w| w.target.pid == pid && w.layer == 0 && Some(w.target.window_id) != new)
         .all(|w| bounds.contains(w.bounds.mid()))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_cold_start_goes_on_with_its_app() {
+        // Ids no display has: the marks are the process's.
+        let (from, to, pid, other) = (u32::MAX - 702, u32::MAX - 703, -702, -703);
+        agent_acted_for(from, pid, std::time::Duration::from_secs(30));
+        agent_acted_for(from, other, std::time::Duration::from_secs(30));
+        let launch = launching(from, pid);
+        hand_on_cold_start(from, to, pid);
+        assert!(acted_recently(to, pid));
+        assert!(acted_recently(from, pid), "a launch still running there");
+        drop(launch);
+        assert!(!acted_recently(from, pid), "nothing left of it on `from`");
+        assert!(acted_recently(from, other), "another app's");
+        end_cold_start(from, other);
+        end_cold_start(to, pid);
+        // Over already: nothing goes on.
+        hand_on_cold_start(from, to, pid);
+        assert!(!acted_recently(to, pid));
+    }
 }

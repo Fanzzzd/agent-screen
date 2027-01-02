@@ -1,8 +1,12 @@
 //! Listing phones from `adb devices -l` and probing their screen size and version.
 
-use super::adb_exec::{run_adb, run_adb_checked};
+use super::adb_daemon::{self, AdbDaemonLease};
+#[cfg(test)]
+use super::adb_exec::run_adb_checked;
+use super::adb_exec::{run_adb, run_adb_transport_checked, run_adb_with_lease};
 use super::{DISCOVER_TIMEOUT, warn_throttle};
 use agent_screen_model::phone::{PhoneInfo, PhonePlatform, android_id};
+use std::collections::BTreeMap;
 use std::time::Duration;
 
 /// Structured transport state parsed from `adb devices -l`.
@@ -26,6 +30,7 @@ struct AdbDevice {
     state: AdbDeviceState,
     model: Option<String>,
     device: Option<String>,
+    transport_id: Option<String>,
 }
 
 fn parse_adb_device_line(line: &str) -> Option<AdbDevice> {
@@ -47,6 +52,7 @@ fn parse_adb_device_line(line: &str) -> Option<AdbDevice> {
     let mut head = trimmed;
     let mut model = None;
     let mut device = None;
+    let mut transport_id = None;
     while let Some(token) = head.split_whitespace().next_back() {
         let prefix = head[..head.len() - token.len()].trim_end();
         if !prefix.contains(char::is_whitespace) {
@@ -62,6 +68,8 @@ fn parse_adb_device_line(line: &str) -> Option<AdbDevice> {
             model = Some(val.replace('_', " "));
         } else if key == "device" && !val.is_empty() && device.is_none() {
             device = Some(val.to_string());
+        } else if key == "transport_id" && transport_id.is_none() {
+            transport_id = Some(val.to_string());
         }
         head = prefix;
     }
@@ -82,6 +90,7 @@ fn parse_adb_device_line(line: &str) -> Option<AdbDevice> {
                     state: AdbDeviceState::NoPermissions,
                     model,
                     device,
+                    transport_id,
                 });
             }
         }
@@ -108,6 +117,7 @@ fn parse_adb_device_line(line: &str) -> Option<AdbDevice> {
         state,
         model,
         device,
+        transport_id,
     })
 }
 
@@ -130,6 +140,25 @@ fn parse_adb_devices(text: &str) -> Vec<AdbDevice> {
         }
     }
     devices
+}
+
+/// The devices `adb` can tell apart. It takes commands by serial, and some
+/// makers ship every device with the same one.
+fn distinct(devices: Vec<AdbDevice>) -> Vec<AdbDevice> {
+    let mut seen: BTreeMap<String, usize> = BTreeMap::new();
+    for dev in &devices {
+        *seen.entry(dev.serial.clone()).or_default() += 1;
+    }
+    for (serial, count) in seen.iter().filter(|(_, count)| **count > 1) {
+        warn_throttle().warn(
+            &format!("adb-same-serial:{serial}"),
+            &format!("android: {count} devices share the serial {serial}; none is offered"),
+        );
+    }
+    devices
+        .into_iter()
+        .filter(|dev| seen[&dev.serial] == 1)
+        .collect()
 }
 
 fn status_note_for_state(state: &AdbDeviceState) -> Option<String> {
@@ -160,22 +189,43 @@ fn status_note_for_state(state: &AdbDeviceState) -> Option<String> {
     }
 }
 
-/// Discover all connected Android devices and running emulators.
-pub(crate) fn discover() -> Vec<PhoneInfo> {
-    let out = match run_adb(&["devices", "-l"], DISCOVER_TIMEOUT) {
+fn attach_or_start_daemon() -> Result<AdbDaemonLease, String> {
+    if let Some(lease) = adb_daemon::try_reuse_live()? {
+        return Ok(lease);
+    }
+    let lifecycle = adb_daemon::lock_daemon_lifecycle();
+    if let Ok(lease) = adb_daemon::acquire_or_attach_locked(&lifecycle) {
+        return Ok(lease);
+    }
+    let start = run_adb(&["start-server"], DISCOVER_TIMEOUT)?;
+    if !start.status.success() {
+        let stderr = String::from_utf8_lossy(&start.stderr).trim().to_owned();
+        let stdout = String::from_utf8_lossy(&start.stdout).trim().to_owned();
+        let detail = if stderr.is_empty() { stdout } else { stderr };
+        return Err(if detail.is_empty() {
+            format!("adb start-server exited {}", start.status)
+        } else {
+            format!("adb start-server failed: {detail}")
+        });
+    }
+    adb_daemon::acquire_or_attach_locked(&lifecycle)
+}
+
+fn list_adb_devices(lease: &AdbDaemonLease) -> Option<String> {
+    let out = match run_adb_with_lease(lease, &["devices", "-l"], DISCOVER_TIMEOUT) {
         Ok(out) => out,
         Err(err) => {
             warn_throttle().warn(
                 "adb-discover",
                 &format!("android: adb devices -l failed: {err}"),
             );
-            return Vec::new();
+            return None;
         }
     };
     if !out.status.success() {
         let stderr = String::from_utf8_lossy(&out.stderr).trim().to_string();
         let stdout = String::from_utf8_lossy(&out.stdout).trim().to_string();
-        let detail = if !stderr.is_empty() { stderr } else { stdout };
+        let detail = if stderr.is_empty() { stdout } else { stderr };
         warn_throttle().warn(
             "adb-discover",
             &format!(
@@ -188,10 +238,13 @@ pub(crate) fn discover() -> Vec<PhoneInfo> {
                 }
             ),
         );
-        return Vec::new();
+        return None;
     }
     warn_throttle().clear("adb-discover");
-    let text = String::from_utf8_lossy(&out.stdout);
+    if !lease.is_valid() {
+        return None;
+    }
+    let text = String::from_utf8_lossy(&out.stdout).into_owned();
     if !text.trim().is_empty() && !text.contains("List of devices attached") {
         warn_throttle().warn(
             "adb-discover-header",
@@ -203,57 +256,130 @@ pub(crate) fn discover() -> Vec<PhoneInfo> {
     } else {
         warn_throttle().clear("adb-discover-header");
     }
-    let mut phones = Vec::new();
-    for dev in parse_adb_devices(&text) {
-        let is_physical = !dev.serial.starts_with("emulator-");
-        let available = dev.state == AdbDeviceState::Device;
-        let status_note = status_note_for_state(&dev.state);
-        let name = dev.model.or(dev.device).unwrap_or_else(|| {
-            if is_physical {
-                format!("Android ({})", dev.serial)
-            } else {
-                format!("Android Emulator ({})", dev.serial)
-            }
-        });
-        // Leave unknown dimensions as `(0, 0)` so `Phones::sync` preserves any
-        // previously known resolution instead of clobbering 1440p/tablets.
-        let (screen_size, os_version) = if available {
-            (
-                probe_size(&dev.serial).unwrap_or((0, 0)),
-                probe_version(&dev.serial),
-            )
-        } else {
-            ((0, 0), None)
-        };
-        phones.push(PhoneInfo {
-            id: android_id(&dev.serial),
-            platform: PhonePlatform::Android,
-            route: agent_screen_model::phone::PhoneRoute::Adb,
-            name,
-            serial: dev.serial,
-            os_version,
-            screen_size,
-            available,
-            status_note,
-            is_physical,
-        });
+    Some(text)
+}
+
+fn inspect_device(
+    dev: AdbDevice,
+    lease: &AdbDaemonLease,
+    scanned_identities: &mut BTreeMap<String, String>,
+    scanned_transports: &mut BTreeMap<String, (String, u64)>,
+) -> PhoneInfo {
+    let adb_epoch = lease.adb_epoch();
+    let is_physical = !dev.serial.starts_with("emulator-");
+    let available = dev.state == AdbDeviceState::Device;
+    let status_note = status_note_for_state(&dev.state);
+    let verified_transport = dev
+        .transport_id
+        .as_deref()
+        .filter(|_| available)
+        .and_then(|id| super::identity(&dev.serial, id, adb_epoch).map(|key| (id, key)));
+    if let Some((tid, key)) = verified_transport
+        && lease.is_valid()
+    {
+        scanned_identities.insert(dev.serial.clone(), key);
+        scanned_transports.insert(dev.serial.clone(), (tid.to_owned(), adb_epoch));
     }
+    let name = dev.model.or(dev.device).unwrap_or_else(|| {
+        if is_physical {
+            format!("Android ({})", dev.serial)
+        } else {
+            format!("Android Emulator ({})", dev.serial)
+        }
+    });
+    // Leave unknown dimensions as `(0, 0)` so `Phones::sync` preserves any
+    // previously known resolution instead of clobbering 1440p/tablets.
+    let (screen_size, os_version) = if let Some(tid) = dev
+        .transport_id
+        .as_deref()
+        .filter(|_| available && scanned_identities.contains_key(&dev.serial))
+    {
+        (
+            probe_size_transport(tid, adb_epoch, &dev.serial).unwrap_or((0, 0)),
+            probe_version_transport(tid, adb_epoch, &dev.serial),
+        )
+    } else {
+        ((0, 0), None)
+    };
+    PhoneInfo {
+        id: android_id(&dev.serial),
+        platform: PhonePlatform::Android,
+        route: agent_screen_model::phone::PhoneRoute::Adb,
+        name,
+        serial: dev.serial,
+        os_version,
+        screen_size,
+        available,
+        status_note,
+        is_physical,
+    }
+}
+
+/// Discover all connected Android devices and running emulators. `identities`
+/// gets what tells each one from others, by serial, and `transports` gets the
+/// verified ADB `transport_id` that answered that identity query: a transport
+/// ID ends with its connection, while serials are reused.
+pub(crate) fn discover(
+    scan: &crate::phone::hub::Scan,
+    identities: &mut BTreeMap<String, String>,
+    transports: &mut BTreeMap<String, (String, u64)>,
+) -> Vec<PhoneInfo> {
+    let lease = match attach_or_start_daemon() {
+        Ok(lease) => lease,
+        Err(err) => {
+            warn_throttle().warn("adb-discover", &format!("android: {err}"));
+            identities.clear();
+            transports.clear();
+            return Vec::new();
+        }
+    };
+    let Some(text) = list_adb_devices(&lease) else {
+        if !lease.is_valid() {
+            identities.clear();
+            transports.clear();
+        }
+        return Vec::new();
+    };
+    let adb_epoch = lease.adb_epoch();
+    let mut phones = Vec::new();
+    let mut scanned_identities = BTreeMap::new();
+    let mut scanned_transports = BTreeMap::new();
+    let mut seen_serials = Vec::new();
+    for dev in distinct(parse_adb_devices(&text)) {
+        if !scan.android(&android_id(&dev.serial)) {
+            continue;
+        }
+        if !lease.is_valid() {
+            identities.clear();
+            transports.clear();
+            return Vec::new();
+        }
+        seen_serials.push(dev.serial.clone());
+        phones.push(inspect_device(
+            dev,
+            &lease,
+            &mut scanned_identities,
+            &mut scanned_transports,
+        ));
+    }
+    if !lease.is_valid() {
+        identities.clear();
+        transports.clear();
+        return Vec::new();
+    }
+    transports.retain(|_, (_, epoch)| *epoch == adb_epoch);
+    identities.retain(|serial, _| transports.contains_key(serial));
+    for serial in &seen_serials {
+        identities.remove(serial);
+        transports.remove(serial);
+    }
+    identities.extend(scanned_identities);
+    transports.extend(scanned_transports);
     phones
 }
 
-pub(crate) fn probe_size(serial: &str) -> Option<(u32, u32)> {
-    let key = format!("probe-size:{serial}");
-    let bytes = match run_adb_checked(serial, &["shell", "wm", "size"], Duration::from_secs(3)) {
-        Ok(b) => b,
-        Err(err) => {
-            warn_throttle().warn(
-                &key,
-                &format!("android {serial}: shell wm size failed: {err}"),
-            );
-            return None;
-        }
-    };
-    let text = String::from_utf8_lossy(&bytes);
+pub(super) fn parse_wm_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    let text = String::from_utf8_lossy(bytes);
     // Prefer "Override size: WxH" if present, else "Physical size: WxH".
     let mut found = None;
     for line in text.lines() {
@@ -266,12 +392,33 @@ pub(crate) fn probe_size(serial: &str) -> Option<(u32, u32)> {
             found = Some((w, h));
         }
     }
+    found
+}
+
+fn probe_size_transport(transport_id: &str, adb_epoch: u64, serial: &str) -> Option<(u32, u32)> {
+    let key = format!("probe-size:{serial}");
+    let bytes = match run_adb_transport_checked(
+        transport_id,
+        adb_epoch,
+        &["shell", "wm", "size"],
+        Duration::from_secs(3),
+    ) {
+        Ok(b) => b,
+        Err(err) => {
+            warn_throttle().warn(
+                &key,
+                &format!("android {serial}: shell wm size failed: {err}"),
+            );
+            return None;
+        }
+    };
+    let found = parse_wm_size(&bytes);
     if found.is_none() {
         warn_throttle().warn(
             &key,
             &format!(
                 "android {serial}: could not parse screen size from wm size output: {:?}",
-                text.trim()
+                String::from_utf8_lossy(&bytes).trim()
             ),
         );
     } else {
@@ -280,10 +427,17 @@ pub(crate) fn probe_size(serial: &str) -> Option<(u32, u32)> {
     found
 }
 
-fn probe_version(serial: &str) -> Option<String> {
+#[cfg(test)]
+pub(crate) fn probe_size(serial: &str) -> Option<(u32, u32)> {
+    let bytes = run_adb_checked(serial, &["shell", "wm", "size"], Duration::from_secs(3)).ok()?;
+    parse_wm_size(&bytes)
+}
+
+fn probe_version_transport(transport_id: &str, adb_epoch: u64, serial: &str) -> Option<String> {
     let key = format!("probe-version:{serial}");
-    let bytes = match run_adb_checked(
-        serial,
+    let bytes = match run_adb_transport_checked(
+        transport_id,
+        adb_epoch,
         &["shell", "getprop", "ro.build.version.release"],
         Duration::from_secs(2),
     ) {
@@ -334,15 +488,31 @@ adb server version (40) doesn't match this client (41); killing...
                     state: AdbDeviceState::Device,
                     model: Some("Pixel 9 Pro".into()),
                     device: Some("caiman".into()),
+                    transport_id: Some("1".into()),
                 },
                 AdbDevice {
                     serial: "192.168.1.2:5555".into(),
                     state: AdbDeviceState::Offline,
                     model: None,
                     device: None,
+                    transport_id: Some("2".into()),
                 },
             ]
         );
+    }
+
+    #[test]
+    fn devices_with_one_serial_are_not_offered() {
+        let listed = parse_adb_devices(
+            "List of devices attached
+0123456789ABCDEF device usb:1-1 model:First transport_id:1
+SER2 device usb:1-2 model:Other transport_id:2
+0123456789ABCDEF device usb:1-3 model:Second transport_id:3
+",
+        );
+        assert_eq!(listed.len(), 3);
+        let serials: Vec<_> = distinct(listed).into_iter().map(|d| d.serial).collect();
+        assert_eq!(serials, ["SER2"]);
     }
 
     #[test]
@@ -360,12 +530,14 @@ adb-0123456789abcdef-123456 (3)._adb-tls-connect._tcp unauthorized
                     state: AdbDeviceState::Device,
                     model: Some("SM S911U1".into()),
                     device: Some("dm1q".into()),
+                    transport_id: Some("4".into()),
                 },
                 AdbDevice {
                     serial: "adb-0123456789abcdef-123456 (3)._adb-tls-connect._tcp".into(),
                     state: AdbDeviceState::Unauthorized,
                     model: None,
                     device: None,
+                    transport_id: None,
                 },
             ]
         );

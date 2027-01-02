@@ -31,7 +31,6 @@ pub(super) async fn document_catch(
         a.id,
         a.display_lifetime,
         Some((a.pid, a.requested_at)),
-        true,
         cx,
     );
     crate::mac::catch::Catch::for_document(
@@ -85,22 +84,21 @@ pub(in crate::control::agent) async fn watch_late_document(
         let doc_key = d.to_string_lossy().into_owned();
         core.update(cx, |c, _| {
             let now_ms = c.elapsed_ms();
-            if c.launches.is_watching_document(pid, &doc_key, now_ms) {
+            if c.launches().is_watching_document(pid, &doc_key, now_ms) {
                 return false;
             }
             let deadline = deadline_from_now(c, agent_screen_model::new_window::LAUNCH_MARK_MAX);
-            let _ = c.launches.bind_document(launch_id, Some(doc_key)).ok();
-            let ok = c
-                .launches
-                .finish_pending(
-                    launch_id,
-                    PendingReason::StillOpening,
-                    Some(deadline),
-                    Some(1),
-                )
-                .is_ok();
-            c.sync_launch_auth(launch_id);
-            ok
+            c.update_launches(|launches, _| {
+                launches.bind_document(launch_id, Some(doc_key)).is_ok()
+                    && launches
+                        .finish_pending(
+                            launch_id,
+                            PendingReason::StillOpening,
+                            Some(deadline),
+                            Some(1),
+                        )
+                        .is_ok()
+            })
         })
     });
     let Some(document) = watching else {
@@ -192,12 +190,11 @@ fn spawn_late_document_watcher(w: LateDocumentWatch, cx: &mut AsyncApp) {
         if !placed {
             if tab_blocked {
                 w.core.update(cx, |c, _| {
-                    let now_ms = c.elapsed_ms();
-                    let _ = c
-                        .launches
-                        .finish_unsupported(w.launch_id, UnsupportedReason::OpenedAsTab, now_ms)
-                        .ok();
-                    c.sync_launch_auth(w.launch_id);
+                    c.update_launches(|launches, now_ms| {
+                        let _ = launches
+                            .finish_unsupported(w.launch_id, UnsupportedReason::OpenedAsTab, now_ms)
+                            .ok();
+                    });
                 });
             } else {
                 expire_pending_on_core(&w.core, w.launch_id, cx);
@@ -260,7 +257,6 @@ async fn try_adopt_late_document(
         w.id,
         w.display_lifetime,
         Some((w.pid, w.requested_at)),
-        true,
         cx,
     );
     if matches!(verdict, LateWindowVerdict::Accept { .. })
@@ -338,12 +334,11 @@ pub(super) struct Catching<'a> {
 /// evidence and clean ADR 0007 activity.
 fn fallback_scan_allows(
     was_running: bool,
-    asked_for_window: bool,
     document_matches: Option<bool>,
     activity: (bool, bool),
     is_user_window: bool,
 ) -> bool {
-    if asked_for_window || is_user_window {
+    if is_user_window {
         return false;
     }
     if !was_running {
@@ -453,7 +448,7 @@ fn scan_fallback_windows(
         } else {
             (None, (false, false))
         };
-        if !fallback_scan_allows(was_running, false, doc_matches, activity, is_user_win) {
+        if !fallback_scan_allows(was_running, doc_matches, activity, is_user_win) {
             continue;
         }
         let move_check = || {
@@ -465,7 +460,7 @@ fn scan_fallback_windows(
         if !move_check() {
             break;
         }
-        if crate::mac::claims::claim(window_id, id)
+        if crate::mac::claims::claim_confirmed(window_id, id)
             && let Err(e) = ax::move_into_if(target, bounds, move_check)
         {
             tracing::debug!(
@@ -482,16 +477,9 @@ mod tests {
     #[test]
     fn running_document_fallback_requires_document_match_and_clean_adr_0007_activity() {
         // Running-document launch without document match or with wrong document is rejected.
+        assert!(!fallback_scan_allows(true, None, (false, false), false));
         assert!(!fallback_scan_allows(
             true,
-            false,
-            None,
-            (false, false),
-            false
-        ));
-        assert!(!fallback_scan_allows(
-            true,
-            false,
             Some(false),
             (false, false),
             false
@@ -499,55 +487,31 @@ mod tests {
         // Concurrent user activity or another active display rejects even a matching document.
         assert!(!fallback_scan_allows(
             true,
-            false,
             Some(true),
             (true, false),
             false
         ));
         assert!(!fallback_scan_allows(
             true,
-            false,
             Some(true),
             (false, true),
             false
         ));
         assert!(!fallback_scan_allows(
             true,
-            false,
             Some(true),
             (false, false),
             true
         ));
-        // Running-app New Window / URL never uses fallback scan.
-        assert!(!fallback_scan_allows(
-            true,
-            true,
-            Some(true),
-            (false, false),
-            false
-        ));
         // Matching document with clean ADR 0007 activity is allowed.
         assert!(fallback_scan_allows(
             true,
-            false,
             Some(true),
             (false, false),
             false
         ));
         // Cold-start launch allows non-user windows without document evidence.
-        assert!(fallback_scan_allows(
-            false,
-            false,
-            None,
-            (false, false),
-            false
-        ));
-        assert!(!fallback_scan_allows(
-            false,
-            false,
-            None,
-            (false, false),
-            true
-        ));
+        assert!(fallback_scan_allows(false, None, (false, false), false));
+        assert!(!fallback_scan_allows(false, None, (false, false), true));
     }
 }

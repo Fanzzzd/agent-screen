@@ -54,35 +54,14 @@ case "$config" in
     ;;
 esac
 
-local_install="${AGENTSCREEN_LOCAL_INSTALL:-0}"
-case "$local_install" in
-  0|1) ;;
-  *)
-    echo "error: AGENTSCREEN_LOCAL_INSTALL must be 0 or 1, not '$local_install'" >&2
-    exit 1
-    ;;
-esac
+local_install="$(flag AGENTSCREEN_LOCAL_INSTALL 0)"
 
-require_signing="${AGENTSCREEN_REQUIRE_SIGNING:-0}"
-case "$require_signing" in
-  0|1) ;;
-  *)
-    echo "error: AGENTSCREEN_REQUIRE_SIGNING must be 0 or 1, not '$require_signing'" >&2
-    exit 1
-    ;;
-esac
+require_signing="$(flag AGENTSCREEN_REQUIRE_SIGNING 0)"
 if [[ "$config" == release && "$local_install" == 1 ]]; then
   require_signing=1
 fi
 
-allow_adhoc="${AGENTSCREEN_ALLOW_ADHOC:-0}"
-case "$allow_adhoc" in
-  0|1) ;;
-  *)
-    echo "error: AGENTSCREEN_ALLOW_ADHOC must be 0 or 1, not '$allow_adhoc'" >&2
-    exit 1
-    ;;
-esac
+allow_adhoc="$(flag AGENTSCREEN_ALLOW_ADHOC 0)"
 
 flags=()
 if [[ "$config" == release ]]; then

@@ -1,6 +1,6 @@
 //! Pointer, keyboard, and app-launch handlers for Connected Phone Screens.
 
-use super::{SCREEN_WINDOW, noted, perform};
+use super::{SCREEN_WINDOW, noted, off, perform};
 use crate::control::agent::{Args, wire};
 use crate::control::server::ControlError;
 use crate::core::Core;
@@ -151,7 +151,7 @@ pub(super) async fn launch_app(
             ));
         }
     };
-    let output = perform(core, info, req, cx).await?;
+    let (output, _) = perform(core, info, req, cx).await?;
     let mut out = json!({
         "window": { "windowId": SCREEN_WINDOW, "app": app, "title": info.name },
         "wasRunning": false,
@@ -164,11 +164,16 @@ pub(super) async fn launch_app(
 }
 
 pub(super) async fn list_windows(
-    core: &Entity<Core>,
     info: &PhoneInfo,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
-    let output = perform(core, info, PhoneAction::ListApps, cx).await.ok();
+    let target = info.clone();
+    let route_gen = crate::phone::route_generation(&info.id);
+    let output = off(cx, move || {
+        crate::phone::perform_at_generation(&target, &PhoneAction::ListApps, route_gen)
+    })
+    .await
+    .ok();
     Ok(json!({
         "windows": [{
             "windowId": SCREEN_WINDOW,

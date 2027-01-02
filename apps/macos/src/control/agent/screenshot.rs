@@ -1,9 +1,9 @@
 //! Display captures, screenshot coordinates, and recording commands.
 
 use super::Args;
-use super::displays::changes::settle_display;
-use super::displays::lifetime::display;
-use super::input::popups::{add_popup_note, remember_shot};
+use super::displays::changes::{SettleFor, settle_display, wait_until_still};
+use super::displays::lifetime::{acting_display, display};
+use super::input::popups::{ShotStart, add_popup_note, remember_shot};
 use super::user_display::{display_binding, display_size, live_user_display_guard};
 use super::windows::strays::add_strayed;
 use crate::control::server::ControlError;
@@ -130,12 +130,21 @@ pub(super) async fn settle_screenshot(
     let size = core
         .read_with(cx, |c, _| c.displays.get(id).map(|d| (d.width, d.height)))
         .unwrap_or(DEFAULT_SIZE);
-    settle_display(core, id, size, cx).await;
+    // Only computer's screenshot: false asks for the news here. Anyone else
+    // reads the tree next.
+    let news = super::wire::screenshot_params(p).news;
+    let purpose = if news {
+        SettleFor::NextInput
+    } else {
+        SettleFor::Result
+    };
+    settle_display(core, id, size, purpose, cx).await;
+    acting_display(core, p, cx)?;
     // computer's screenshot: false still hears of windows that
     // strayed or were given away, as a screenshot would. Only when
     // asked: the news is told once, and other callers read it later.
     let mut result = json!({});
-    if super::wire::screenshot_params(p).news {
+    if news {
         add_strayed(core, id, &mut result, cx);
         add_popup_note(id, &mut result);
     }
@@ -180,7 +189,15 @@ pub(super) async fn screenshot(
     let opts = super::wire::screenshot_params(p);
     let format = opts.format;
     if opts.settle {
-        settle_display(core, id, size, cx).await;
+        // Only a follow-up to an action asks for the news. After a launch,
+        // which places its own windows, settling as after an action would
+        // claim the next launch's window before that launch does.
+        if opts.news {
+            settle_display(core, id, size, SettleFor::Result, cx).await;
+        } else {
+            wait_until_still(id, size, SettleFor::Result, cx).await;
+        }
+        acting_display(core, p, cx)?;
     }
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
@@ -199,22 +216,28 @@ pub(super) async fn screenshot(
         }
         None => pixels,
     };
-    let (shot, listed) = cx
+    let named = super::wire::saw_shots_arg(p).is_some();
+    let start = core.read_with(cx, |c, _| {
+        ShotStart::new(&c.displays, id, named, region.is_none(), opts.settle)
+    });
+    let (shot, menus, windows) = cx
         .background_executor()
         .spawn(async move {
             // The pop-ups the picture shows and the windows a
             // press can reach, read as it is taken.
-            let listed = (windows::menus_on(id), crate::mac::input::reachable_listed());
+            let menus = windows::try_menus_on(id);
+            let windows = crate::mac::input::reachable_listed();
             let shot = capture::display(id, pixels, format, region)?;
-            Ok::<_, String>((encode_shot(&shot), listed))
+            Ok::<_, String>((encode_shot(&shot), menus, windows))
         })
         .await
         .map_err(ControlError::failed)?;
+    let mut result = shot.into_json();
     if binding.kind == crate::model::DisplayKind::User {
         live_user_display_guard(core, &binding, cx)?;
+    } else {
+        result["shotId"] = json!(remember_shot(id, start, menus, windows));
     }
-    remember_shot(id, listed);
-    let mut result = shot.into_json();
     result["scale"] = json!(scale);
     add_strayed(core, id, &mut result, cx);
     add_popup_note(id, &mut result);

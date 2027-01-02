@@ -93,6 +93,10 @@ fn is_android_class(s: &str) -> bool {
         })
 }
 
+/// The Android SDK Platform-Tools release whose `adb` the app bundles.
+/// `apps/macos/scripts/adb.sh` fetches it.
+pub const BUNDLED_ADB_VERSION: &str = "37.0.3";
+
 /// Where an `adb` binary came from. System/user `adb` takes precedence over
 /// the app's bundled copy so Agent Screen shares the user's running port-5037
 /// daemon (Android Studio / Homebrew) without killing it on a version mismatch,
@@ -256,56 +260,17 @@ mod tests {
     use super::*;
 
     #[test]
-    fn adb_candidate_prefers_env_then_system_then_bundled() {
-        let all = [
-            (
-                AdbSource::Bundled,
-                Some("/Applications/Agent Screen.app/Contents/MacOS/adb"),
-            ),
-            (AdbSource::System, Some("/opt/homebrew/bin/adb")),
-            (AdbSource::Env, Some("/custom/adb")),
-        ];
-        assert_eq!(
-            select_adb_candidate(&all),
-            Some((AdbSource::Env, &"/custom/adb"))
-        );
+    fn the_bundled_adb_is_the_version_the_app_names() {
+        let script = include_str!("../../../../apps/macos/scripts/adb.sh");
+        let pin = format!("version={BUNDLED_ADB_VERSION}");
+        assert!(script.lines().any(|l| l == pin), "adb.sh lacks {pin}");
 
-        let sys_and_bundled = [
-            (AdbSource::Env, None),
-            (AdbSource::Bundled, Some("/app/adb")),
-            (AdbSource::System, Some("/opt/homebrew/bin/adb")),
-        ];
-        assert_eq!(
-            select_adb_candidate(&sys_and_bundled),
-            Some((AdbSource::System, &"/opt/homebrew/bin/adb"))
+        let notices = include_str!("../../../../THIRD_PARTY_NOTICES.md");
+        let named = format!("Android SDK Platform-Tools r{BUNDLED_ADB_VERSION} (");
+        assert!(
+            notices.contains(&named),
+            "THIRD_PARTY_NOTICES.md lacks {named}"
         );
-
-        let bundled_only = [
-            (AdbSource::Env, None),
-            (AdbSource::System, None),
-            (AdbSource::Bundled, Some("/app/adb")),
-        ];
-        assert_eq!(
-            select_adb_candidate(&bundled_only),
-            Some((AdbSource::Bundled, &"/app/adb"))
-        );
-    }
-
-    #[test]
-    fn android_setup_kind_distinguishes_unauthorized_and_offline() {
-        assert_eq!(
-            classify_android_setup(Some(
-                "Unlock the Android device and accept the USB debugging prompt."
-            )),
-            AndroidSetupKind::Unauthorized
-        );
-        assert_eq!(
-            classify_android_setup(Some(
-                "Android device is offline; reconnect USB or restart adb."
-            )),
-            AndroidSetupKind::Offline
-        );
-        assert_eq!(classify_android_setup(None), AndroidSetupKind::Other);
     }
 
     #[test]

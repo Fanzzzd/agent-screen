@@ -3,6 +3,7 @@
 
 use agent_screen_model::claims::Claims;
 use std::any::Any;
+use std::time::Instant;
 
 use crate::mac::claims::providers::{ClaimProvider, DisplayClaim, OwnerReservationError};
 
@@ -47,6 +48,20 @@ impl ClaimProvider for OmniWMClaims {
     }
 
     fn withdraw_all(&self) {
-        super::delete();
+        super::publisher().withdraw();
+    }
+
+    fn hand_over(&self, _claims: &Claims, holder: u32) -> Vec<String> {
+        super::publisher().hand_over(holder)
+    }
+
+    fn take_back(&self, handed: &[String]) {
+        for producer in handed {
+            super::fs::remove_claim_file(&super::root(), producer);
+        }
+    }
+
+    fn close(&self, deadline: Instant) {
+        super::publisher().close(deadline);
     }
 }

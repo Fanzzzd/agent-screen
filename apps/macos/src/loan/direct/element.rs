@@ -1,4 +1,4 @@
-use super::super::LoanAuth;
+use super::super::{LoanAuth, Reporting, unfit};
 use super::{direct_containment_ok, lift, observe_direct, pointer_step_ok};
 use crate::mac::real_input::{self, Outcome};
 use crate::mac::{ax, cg};
@@ -7,6 +7,7 @@ use agent_screen_model::direct_input::{
     ElementOpKind, EndpointPids, TargetExpectation, classify_element_action, verify_execution,
 };
 use agent_screen_model::real_click;
+use std::cell::Cell;
 
 const NO_FRAME: &str = "the element has no clickable frame on this screen";
 const AX_NO_FRAME: &str =
@@ -21,15 +22,26 @@ pub(super) fn execute_direct_element(
     area: Rect,
     expected_area: Rect,
     window: WindowTarget,
-    element: &ax::Element,
+    named: &ax::Named,
     action: &str,
     value: Option<&str>,
     secure_field: bool,
     user_allowed: bool,
     auth: LoanAuth<'_>,
+    report: &Reporting,
 ) -> Outcome {
+    let element = named.element();
+    // The last look at the element, after the wait for its app's turn.
+    let held_back = Cell::new(None);
+    let still_seen = || {
+        let looked = named.look(None).map_err(unfit);
+        held_back.set(looked.as_ref().err().copied());
+        looked.is_ok()
+    };
+    let unsent = || held_back.take().map_or_else(aborted, Outcome::Refused);
     let reverify_ax = || {
-        !real_input::touched()
+        still_seen()
+            && !real_input::touched()
             && direct_containment_ok(display, area, user_allowed, auth, || {
                 let live = observe_direct(display, area, None, None, Some(window), false);
                 verify_execution(
@@ -54,23 +66,26 @@ pub(super) fn execute_direct_element(
         window,
         user_allowed,
         auth,
+        report,
     };
     if let Some(ElementOpKind::Click(click)) = classify_element_action(action) {
-        return guard.click_element(element, click, NO_FRAME);
+        return guard.click_element(named, click, NO_FRAME);
     }
     match action {
-        "scroll_into_view" => settled(
-            ax::try_action_if(element, "AXScrollToVisible", reverify_ax),
-            "the element cannot scroll into view",
-        ),
+        "scroll_into_view" => match ax::try_action_if(element, "AXScrollToVisible", reverify_ax) {
+            None => unsent(),
+            Some(true) => Outcome::Done,
+            Some(false) => Outcome::Refused("the element cannot scroll into view"),
+        },
         "focus" => settled(
-            ax::set_attribute_if(
+            ax::set_attribute_result_if(
                 element,
                 "AXFocused",
                 objc2_core_foundation::CFBoolean::new(true),
                 reverify_ax,
             ),
             "the element cannot take focus",
+            unsent,
         ),
         "increment" | "decrement" => {
             let ax_name = if action == "increment" {
@@ -79,47 +94,32 @@ pub(super) fn execute_direct_element(
                 "AXDecrement"
             };
             settled(
-                ax::perform_if(element, ax_name, reverify_ax),
-                "Accessibility did not confirm the element action",
+                ax::action_result_if(element, ax_name, reverify_ax),
+                "the element does not take the action",
+                unsent,
             )
         }
         "insert_text" => {
-            const REFUSED: &str =
+            let refused =
                 "the element takes no inserted text; click it and use computer type instead";
             let Some(text) = value else {
                 return Outcome::Refused("value is required for insert_text");
             };
-            if !ax::settable(element, "AXSelectedText") {
-                return Outcome::Refused(REFUSED);
-            }
-            settled(
-                ax::set_attribute_if(
-                    element,
-                    "AXSelectedText",
-                    &objc2_core_foundation::CFString::from_str(text),
-                    reverify_ax,
-                ),
-                REFUSED,
+            write_text(
+                element,
+                "AXSelectedText",
+                text,
+                refused,
+                reverify_ax,
+                unsent,
             )
         }
         "set_value" => {
-            const REFUSED: &str =
-                "the element rejected set_value; click it and use computer type instead";
+            let refused = "the element rejected set_value; click it and use computer type instead";
             let Some(text) = value else {
                 return Outcome::Refused("value is required for set_value");
             };
-            if !ax::settable(element, "AXValue") {
-                return Outcome::Refused(REFUSED);
-            }
-            settled(
-                ax::set_attribute_if(
-                    element,
-                    "AXValue",
-                    &objc2_core_foundation::CFString::from_str(text),
-                    reverify_ax,
-                ),
-                REFUSED,
-            )
+            write_text(element, "AXValue", text, refused, reverify_ax, unsent)
         }
         "press" | "show_menu" => {
             let ax_name = if action == "press" {
@@ -128,7 +128,7 @@ pub(super) fn execute_direct_element(
                 "AXShowMenu"
             };
             match ax::try_action_if(element, ax_name, reverify_ax) {
-                None => return aborted(),
+                None => return unsent(),
                 Some(true) => return Outcome::Done,
                 Some(false) => {}
             }
@@ -137,25 +137,49 @@ pub(super) fn execute_direct_element(
             } else {
                 real_click::Button::Left
             };
-            guard.click_element(element, real_click::Click { button, count: 1 }, AX_NO_FRAME)
+            guard.click_element(named, real_click::Click { button, count: 1 }, AX_NO_FRAME)
         }
         _ => Outcome::Refused("unsupported element action"),
     }
 }
 
-fn aborted() -> Outcome {
-    if real_input::touched() {
-        Outcome::Stopped("the user took the mouse or keyboard back")
+/// The loan stopped before the element action went out.
+pub(super) fn aborted() -> Outcome {
+    Outcome::Refused(if real_input::touched() {
+        "the user took the mouse or keyboard back"
     } else {
-        Outcome::Stopped("the approval ended or target changed before the element action")
-    }
+        "the approval ended or target changed before the element action"
+    })
 }
 
-fn settled(result: Option<bool>, refused: &'static str) -> Outcome {
+fn write_text(
+    element: &ax::Element,
+    name: &str,
+    text: &str,
+    refused: &'static str,
+    allowed: impl FnOnce() -> bool,
+    unsent: impl FnOnce() -> Outcome,
+) -> Outcome {
+    if !ax::settable(element, name) {
+        return Outcome::Refused(refused);
+    }
+    let text = objc2_core_foundation::CFString::from_str(text);
+    let result = ax::set_attribute_result_if(element, name, &text, allowed);
+    settled(result, refused, unsent)
+}
+
+fn settled(
+    result: Option<ax::Action>,
+    refused: &'static str,
+    unsent: impl FnOnce() -> Outcome,
+) -> Outcome {
     match result {
-        None => aborted(),
-        Some(true) => Outcome::Done,
-        Some(false) => Outcome::Refused(refused),
+        None => unsent(),
+        Some(ax::Action::Done) => Outcome::Done,
+        Some(ax::Action::NotTaken) => Outcome::Refused(refused),
+        Some(ax::Action::Unsure(_)) => {
+            Outcome::Stopped("the app did not confirm the element action, so it may have run")
+        }
     }
 }
 
@@ -166,12 +190,13 @@ struct Guard<'a> {
     window: WindowTarget,
     user_allowed: bool,
     auth: LoanAuth<'a>,
+    report: &'a Reporting,
 }
 
 impl Guard<'_> {
     fn click_element(
         &self,
-        element: &ax::Element,
+        named: &ax::Named,
         click: real_click::Click,
         no_frame: &'static str,
     ) -> Outcome {
@@ -182,12 +207,13 @@ impl Guard<'_> {
             window,
             user_allowed,
             auth,
+            report,
         } = *self;
         // Recompute the element's live frame at execution time rather than
         // clicking a stale enqueue-time coordinate, and verify the exact
         // target window is topmost under the point both now and right
         // before pressing.
-        let Some(at) = ax::frame(element)
+        let Some(at) = ax::frame(named.element())
             .map(|f| f.mid())
             .filter(|p| area.contains(*p))
         else {
@@ -217,6 +243,9 @@ impl Guard<'_> {
         ) {
             return Outcome::Refused(why);
         }
+        if let Err(why) = named.look(Some(at)) {
+            return Outcome::Refused(unfit(why));
+        }
         real_input::direct_click(
             at,
             click,
@@ -234,6 +263,17 @@ impl Guard<'_> {
                     auth,
                 )
             },
+            || report.clicks(at, window.window_id),
         )
     }
+}
+
+#[test]
+fn an_element_action_counts_as_sent_only_once_the_app_got_it() {
+    use objc2_application_services::AXError;
+    let sent = |result| settled(result, "refused", aborted).receipt().1;
+    assert!(!sent(None));
+    assert!(!sent(Some(ax::Action::NotTaken)));
+    assert!(sent(Some(ax::Action::Unsure(AXError::CannotComplete))));
+    assert!(sent(Some(ax::Action::Done)));
 }

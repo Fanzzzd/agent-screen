@@ -1,7 +1,7 @@
 //! Phone setup work started from the Viewer's setup screen and the Add
 //! Device card: iPhone Mirroring, retries, remote endpoints.
 
-use super::super::Shell;
+use super::super::{Dismissal, Shell};
 use crate::phone;
 use crate::phone::stream::PhoneSurface;
 use agent_screen_model::phone::PhoneId;
@@ -73,7 +73,7 @@ impl Shell {
         match action {
             SetupAction::Retry => self.reconnect_phone(id, cx),
             SetupAction::RetryEndpoint => self.retry_remote_phone(id, cx),
-            SetupAction::RemoveEndpoint => self.remove_phone(id, cx),
+            SetupAction::RemoveEndpoint => self.dismiss(Dismissal::Phone(id.clone()), cx),
             SetupAction::OpenMirroring => Self::open_iphone_mirroring(cx),
             SetupAction::RestartAdb => Self::restart_adb(cx),
             SetupAction::AskTrust | SetupAction::RevealDeveloperMode => {
@@ -116,11 +116,7 @@ impl Shell {
         endpoint: agent_screen_model::remote_phone::RemoteEndpoint,
         cx: &mut Context<Self>,
     ) {
-        let added = phone::endpoints::add_endpoint(endpoint);
-        let pid = added.phone_id();
-        self.core.update(cx, |core, cx| {
-            core.restore_phone(&pid, cx);
-        });
+        phone::endpoints::add_endpoint(endpoint);
         if let Some((card, _)) = &self.device_card {
             card.update(cx, |_, _, cx| cx.notify()).ok();
         }

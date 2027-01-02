@@ -2,9 +2,10 @@ fn main() {
     if std::env::var("CARGO_CFG_TARGET_OS").as_deref() != Ok("macos") {
         return;
     }
-    // The private CoreGraphics and SkyLight shims, shared with the Swift app.
+    // The private CoreGraphics and SkyLight shims.
     cc::Build::new()
         .file("native/SkyLight.m")
+        .file("native/Hover.m")
         .file("native/Playback.m")
         .file("native/PhoneTrust.m")
         .file("native/VideoDecoder.m")

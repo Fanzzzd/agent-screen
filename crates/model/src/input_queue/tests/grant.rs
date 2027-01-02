@@ -73,6 +73,90 @@ fn every_way_a_request_ends_stops_its_clock() {
     assert_eq!(q.request(gone).map(|r| r.times.ended), Some(Some(50)));
     for r in q.requests() {
         assert_eq!(r.status.terminal(), r.times.ended.is_some(), "{r:?}");
+        let unsent = r.status.terminal().then_some(false);
+        assert_eq!(r.sent, unsent, "none of them ran: {r:?}");
+    }
+}
+
+/// The three ways an owner's requests all end at once.
+const LEAVE: [fn(&mut Queue); 3] = [
+    |q| q.end_display(1, 5),
+    |q| q.revoke_display(1, 5),
+    |q| q.disconnect(owner("a", 1).connection, 5),
+];
+
+#[test]
+fn a_queued_request_whose_owner_leaves_sent_nothing() {
+    for leave in LEAVE {
+        let mut q = queue();
+        let id = add(&mut q, "a", 1, "drag", 0);
+        leave(&mut q);
+        let r = q.request(id).unwrap();
+        assert!(matches!(r.status, Status::Stopped(_)), "{r:?}");
+        assert_eq!(r.sent, Some(false));
+    }
+}
+
+#[test]
+fn a_running_loan_whose_owner_leaves_says_what_it_sent_once_it_is_over() {
+    for leave in LEAVE {
+        let mut q = queue();
+        let id = add(&mut q, "a", 1, "drag", 0);
+        q.allow(q.approval(), 0);
+        assert_eq!(q.start(1), Some(id));
+        leave(&mut q);
+        let r = q.request(id).unwrap();
+        assert!(matches!(r.status, Status::Stopping(_)), "{r:?}");
+        assert_eq!(r.sent, None);
+        assert!(q.finish(id, 6));
+        assert_eq!(q.request(id).unwrap().sent, Some(true));
+    }
+}
+
+#[test]
+fn a_front_request_whose_owner_leaves_sent_nothing_only_if_it_never_ran() {
+    for leave in LEAVE {
+        for started in [false, true] {
+            let mut q = queue();
+            let id = q
+                .enqueue_front(owner("a", 1), "key".into(), "Return in Dia".into(), 0)
+                .unwrap();
+            if started {
+                assert!(q.start_front(id, 1));
+            }
+            leave(&mut q);
+            let r = q.request(id).unwrap();
+            assert!(matches!(r.status, Status::Stopped(_)), "{r:?}");
+            assert_eq!(r.sent, (!started).then_some(false));
+        }
+    }
+}
+
+#[test]
+fn a_front_run_that_outlives_its_owner_still_says_what_it_sent() {
+    for leave in LEAVE {
+        for (completed, sent) in [(true, true), (false, true), (false, false)] {
+            let mut q = queue();
+            let id = q
+                .enqueue_front(owner("a", 1), "key".into(), "Return in Dia".into(), 0)
+                .unwrap();
+            assert!(q.start_front(id, 1));
+            leave(&mut q);
+            let (status, ended) = {
+                let r = q.request(id).unwrap();
+                assert!(matches!(r.status, Status::Stopped(_)), "{r:?}");
+                assert_ne!(r.status, Status::Stopped(Stop::Failed));
+                (r.status, r.times.ended)
+            };
+            assert!(!q.finish_front(id, completed, None, 6));
+            assert_eq!(q.request(id).unwrap().sent, None);
+            assert!(q.finish_front(id, completed, Some(sent), 7));
+            // The first receipt counts.
+            assert!(!q.finish_front(id, completed, Some(!sent), 8));
+            let r = q.request(id).unwrap();
+            assert_eq!(r.sent, Some(sent));
+            assert_eq!((r.status, r.times.ended), (status, ended));
+        }
     }
 }
 
@@ -448,7 +532,7 @@ fn a_failed_loan_is_stopped_not_completed_and_frees_the_slot() {
     let mut q = Queue::default();
     let a = q.register("a".into(), 1, 1).unwrap();
     let id = q.enqueue(a, "drag".into(), "Drag".into(), 0).unwrap();
-    q.detach(id, 0);
+    leave(&mut q, id, 0);
     assert!(q.allow(q.approval(), 0));
     assert_eq!(q.start(1), None, "a detached request does not run");
     q.attach(id, 1);
@@ -469,6 +553,17 @@ fn revoking_a_display_leaves_other_displays_input_running() {
     q.revoke_display(owner("b", 2).display, 3);
     assert_eq!(q.request(b).unwrap().status, Status::Stopped(Stop::User));
     assert!(q.may_send(a, &owner("a", 1)));
+    let grant = q.grant.as_ref().unwrap();
+    assert!(grant.participants.contains(&owner("a", 1)));
+    assert!(!grant.participants.contains(&owner("b", 2)));
+}
+
+#[test]
+fn revoking_a_display_stops_its_running_input() {
+    let mut q = queue();
+    let a = add(&mut q, "a", 1, "drag", 0);
+    assert!(q.allow(q.approval(), 1));
+    assert_eq!(q.start(2), Some(a));
     q.revoke_display(owner("a", 1).display, 4);
     assert!(!q.may_send(a, &owner("a", 1)));
 }

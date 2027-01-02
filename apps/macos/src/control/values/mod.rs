@@ -1,8 +1,9 @@
-//! `set_value`'s steps, by the control's role (#79). A closed pop-up button
+//! `set_value`'s steps, by the control's role and subrole (#79). A closed pop-up button
 //! takes its item's title as type-ahead; a web page's select in a Chromium
 //! app with a DevTools pipe (ADR 0010) is chosen through the pipe instead,
 //! with no item in between, and one without the pipe takes type-ahead
 //! while posted keys reach the agent's window only. A combo box takes `AXValue`, then `AXConfirm`;
+//! a search field takes `AXValue` without `AXConfirm` and returns a note when non-empty;
 //! anything else takes `AXValue`. No step opens a menu: an open menu takes
 //! the user's keyboard (ADR 0001). Each step checks for a Takeover first,
 //! and so does the job that sends it, so nothing more goes out once the
@@ -13,7 +14,7 @@ use super::server::ControlError;
 use crate::mac::ax::StringRead;
 use crate::mac::devtools::SelectChoice;
 use agent_screen_model::devtools::Engine;
-use agent_screen_model::selection::{ValueRoute, value_route};
+use agent_screen_model::selection::{ValueRoute, search_field_set_value_note, value_route};
 use std::time::Duration;
 
 mod popup;
@@ -43,6 +44,8 @@ pub(super) enum Confirm {
     Refused,
     Done,
     Stopped,
+    /// The value went in, and the combo box may show another view since.
+    OtherView,
 }
 
 /// How far typing a title into a closed pop-up button went.
@@ -54,6 +57,11 @@ pub(super) enum Typed {
     /// Another window of the app took key focus, or the button's window
     /// left the display, after this many characters.
     Interrupted(usize),
+    /// Its app came to the front, or macOS couldn't say whether it had,
+    /// after this many characters.
+    Fronted(usize),
+    /// macOS couldn't make the next key event, after this many characters.
+    Unbuilt(usize),
     /// The next key would have come too late to continue the search, and
     /// a space then would open the menu: stopped after this many.
     Slow(usize),
@@ -83,7 +91,7 @@ pub(super) struct PopupFacts {
 /// `confirm` and `choose_in_page` check `stopped` again just before they
 /// act.
 pub(super) trait ValueAccess {
-    async fn role(&mut self) -> Option<String>;
+    async fn role(&mut self) -> (Option<String>, Option<String>);
     fn stopped(&self) -> bool;
     async fn popup_facts(&mut self) -> PopupFacts;
     /// Choose the option of a Chromium page's select through the app's
@@ -147,14 +155,6 @@ const MIN_READ_BUDGET: Duration = crate::mac::ax::MIN_READ_TIMEOUT;
 /// interrupts promptly without restarting a slower-than-100 ms AX call.
 pub(super) const READ_SLICE: Duration = Duration::from_millis(100);
 
-/// Whether text inserted through `AXSelectedText` shows in `AXValue`. An
-/// app may show it a moment after the write returns, so poll strictly within
-/// `INSERT_BUDGET`: pass the full remaining budget to `read` (keeping one AX
-/// read in flight while checking Takeover every `READ_SLICE`), never start a
-/// read with less than `MIN_READ_BUDGET` left, and check Takeover before and
-/// after every read. Only a confirmed `StringRead::NoValue` (never
-/// `Unavailable` / timeout, and never after a readable value was seen) counts
-/// as an unreadable element succeeding.
 /// Splice `insert` into `before` over the UTF-16 `(start, len)` selection range.
 fn replace_utf16_range(before: &str, start: usize, len: usize, insert: &str) -> Option<String> {
     let units: Vec<u16> = before.encode_utf16().collect();
@@ -239,6 +239,14 @@ impl<'a> Expected<'a> {
     }
 }
 
+/// Whether text inserted through `AXSelectedText` shows in `AXValue`. An
+/// app may show it a moment after the write returns, so poll strictly within
+/// `INSERT_BUDGET`: pass the full remaining budget to `read` (keeping one AX
+/// read in flight while checking Takeover every `READ_SLICE`), never start a
+/// read with less than `MIN_READ_BUDGET` left, and check Takeover before and
+/// after every read. Only a confirmed `StringRead::NoValue` (never
+/// `Unavailable` / timeout, and never after a readable value was seen) counts
+/// as an unreadable element succeeding.
 #[expect(
     clippy::too_many_arguments,
     reason = "value-insertion verifier threads before/after snapshots, selection, and timing inputs"
@@ -378,38 +386,6 @@ pub(super) fn inserted_read(
     }
 }
 
-#[cfg(test)]
-#[expect(
-    clippy::too_many_arguments,
-    reason = "test helper mirrors inserted_read parameters without AX handles"
-)]
-pub(super) fn inserted(
-    before: Option<&str>,
-    value: &str,
-    secure: bool,
-    write_confirmed: bool,
-    read: impl FnMut(Duration) -> StringRead,
-    pause: impl FnMut(Duration),
-    elapsed: impl Fn() -> Duration,
-    stopped: impl Fn() -> bool,
-) -> InsertOutcome {
-    let baseline = match before {
-        Some(s) => StringRead::Text(s.to_string()),
-        None => StringRead::NoValue,
-    };
-    inserted_read(
-        &baseline,
-        None,
-        value,
-        secure,
-        write_confirmed,
-        read,
-        pause,
-        elapsed,
-        stopped,
-    )
-}
-
 fn check(access: &impl ValueAccess, display: u32) -> Result<(), ControlError> {
     if access.stopped() {
         return Err(ControlError::takeover(format!(
@@ -438,14 +414,17 @@ pub(super) async fn set_value(
     value: &str,
 ) -> Result<Option<String>, ControlError> {
     check(access, display)?;
-    let role = access.role().await;
+    let (role, subrole) = access.role().await;
     check(access, display)?;
-    match value_route(role.as_deref()) {
+    match value_route(role.as_deref(), subrole.as_deref()) {
         ValueRoute::PopupTypeAhead => popup(access, display, value).await,
         ValueRoute::ComboConfirm => {
             attribute(access, display, value, true).await?;
             combo(access, display, value).await.map(|()| None)
         }
+        ValueRoute::SearchField => attribute(access, display, value, false)
+            .await
+            .map(|()| search_field_set_value_note(value).map(str::to_string)),
         ValueRoute::Attribute => attribute(access, display, value, false)
             .await
             .map(|()| None),
@@ -571,6 +550,13 @@ async fn combo(
             return Err(ControlError::takeover(format!(
                 "the user took over display {display} during set_value, after the combo box took its value and before it was confirmed. Call wait_for_control to wait until they hand it back."
             )));
+        }
+        Confirm::OtherView => {
+            return Err(ControlError::with_code(
+                "stale_element",
+                "the combo box took its value, but it may show another view since, so its value was not confirmed. Call get_window_state again and inspect it before retrying",
+            )
+            .with_sent(true));
         }
         Confirm::Refused => {
             return Err(ControlError::failed(

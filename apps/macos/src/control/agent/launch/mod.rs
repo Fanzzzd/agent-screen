@@ -17,7 +17,7 @@ pub(super) mod watch;
 #[cfg(test)]
 mod coordinator_tests;
 
-use self::coordinator::{claim_launch_ticket, settle_launch_ticket};
+use self::coordinator::{claim_launch_ticket, launch_move_guard, settle_launch_ticket};
 use self::execute::launch_now;
 pub(super) use self::plan::file_target;
 use self::plan::{
@@ -25,7 +25,7 @@ use self::plan::{
     start_for,
 };
 use self::reply::build_launch_reply;
-use self::running::{OpenOutcome, ProcessOrigin};
+use self::running::OpenOutcome;
 use self::shared_retry::SharedRetry;
 use super::Args;
 use super::displays::lifetime::input_display;
@@ -111,7 +111,6 @@ struct LaunchAttempt<'a> {
     requested_at: Instant,
     user_window: Option<WindowTarget>,
     windowless: bool,
-    process_origin: ProcessOrigin,
     single_instance_risk: bool,
     pid: i32,
     launched_at: Instant,
@@ -321,34 +320,57 @@ pub(super) fn user_key_window(pid: i32) -> Option<WindowTarget> {
     (!crate::mac::input::on_agent_display_at(window.bounds)).then_some(window.target)
 }
 
+/// An Agent Display holding window(s) of a running app when none of its
+/// movable windows is on the user's screen.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(super) struct AwayDisplay {
+    pub(super) label: String,
+    pub(super) holder: Holder,
+    /// True when every layer-0 window of the app on this display is an
+    /// out-of-process hosted open/save panel (`Fit::Exact`, #694) that
+    /// `place_window` cannot move.
+    pub(super) hosted_panels_only: bool,
+}
+
 /// Where app `pid`'s document windows are when none is on the user's
 /// screen: each Agent Display that has one, labelled, with who has it, as
-/// the session of display `id` sees them. Empty when one is on the user's
-/// screen or it has none on screen.
+/// the session of display `id` sees them. Empty when a movable document
+/// window is on the user's screen or it has none on screen.
 async fn windows_away(
     core: &Entity<Core>,
     id: DisplayId,
     pid: i32,
     cx: &mut AsyncApp,
-) -> Vec<(String, Holder)> {
+) -> Vec<AwayDisplay> {
     let holders = core.read_with(cx, |c, _| Holders::of(c, id));
     off(cx, move || {
+        let hosted_panels = windows::hosted_panel_ids();
         let windows: Vec<windows::Window> = windows::all()
             .into_iter()
             .filter(|w| w.target.pid == pid && w.layer == 0)
             .collect();
-        if windows
-            .iter()
-            .any(|w| windows::display_role(w).accepts_window_request())
-        {
+        if windows.iter().any(|w| {
+            !hosted_panels.contains(&w.target.window_id)
+                && windows::display_role(w).accepts_window_request()
+        }) {
             return Vec::new();
         }
-        let mut away: Vec<(String, Holder)> = Vec::new();
+        let mut away: Vec<AwayDisplay> = Vec::new();
         for w in &windows {
+            if windows::display_role(w).accepts_window_request() {
+                continue;
+            }
+            let hosted = hosted_panels.contains(&w.target.window_id);
             let (holder, label) = holders.at_named(w.target.window_id, &w.bounds);
             let label = label.unwrap_or_else(|| "another display".into());
-            if !away.iter().any(|(l, _)| *l == label) {
-                away.push((label, holder));
+            if let Some(existing) = away.iter_mut().find(|d| d.label == label) {
+                existing.hosted_panels_only &= hosted;
+            } else {
+                away.push(AwayDisplay {
+                    label,
+                    holder,
+                    hosted_panels_only: hosted,
+                });
             }
         }
         away
@@ -381,12 +403,18 @@ pub(super) async fn held_turn(
         return None;
     }
     let found = off(cx, move || {
+        let hosted_panels = windows::hosted_panel_ids();
         holders
             .into_iter()
             .flat_map(|o| {
+                let hosted_panels = &hosted_panels;
                 windows::on_display(o)
                     .into_iter()
-                    .filter(|w| w.target.pid == pid && w.layer == 0)
+                    .filter(move |w| {
+                        w.target.pid == pid
+                            && w.layer == 0
+                            && !hosted_panels.contains(&w.target.window_id)
+                    })
                     .map(move |w| (o, w))
             })
             .collect::<Vec<_>>()
@@ -433,11 +461,11 @@ pub(super) struct Launched {
     /// the launch opened none for that reason.
     turns: Option<window_turn::Entry>,
     tab: Option<crate::mac::catch::BlockedTab>,
-    /// When the launch opened none and none of the running app's windows
-    /// is on the user's screen: the Agent Displays its windows are on, with
-    /// who has each, so the reply doesn't send the agent to the user's
+    /// When the launch opened none and none of the running app's movable
+    /// windows is on the user's screen: the Agent Displays its windows are on,
+    /// with who has each, so the reply doesn't send the agent to the user's
     /// screen.
-    windows_on: Vec<(String, Holder)>,
+    windows_on: Vec<AwayDisplay>,
 }
 
 impl Launched {
@@ -504,9 +532,11 @@ impl Launched {
     }
 }
 
+/// `lifetime` is the display's as the call began: finding the app takes a
+/// while, and the display may end and come back as another one meanwhile.
 pub(super) async fn launch(
     core: &Entity<Core>,
-    id: DisplayId,
+    (id, lifetime): (DisplayId, Option<u64>),
     name: &str,
     target: Option<&str>,
     start: &Start,
@@ -547,7 +577,7 @@ pub(super) async fn launch(
     .await;
     let mut ticket = claim_launch_ticket(
         core,
-        id,
+        (id, lifetime),
         name,
         &path,
         bundle_id,
@@ -592,7 +622,7 @@ pub(super) async fn launch(
     // starts.
     let plan = match replace_pipeless(plan, profile.as_deref(), name, cx).await {
         Ok(plan) => plan,
-        Err(err) => return settle_launch_ticket(core, &mut ticket, Err(err), cx),
+        Err(err) => return settle_launch_ticket(core, ticket, Err(err), cx),
     };
     let result = run_planned_launch(
         PlannedLaunch {
@@ -610,7 +640,7 @@ pub(super) async fn launch(
         cx,
     )
     .await;
-    settle_launch_ticket(core, &mut ticket, result, cx)
+    settle_launch_ticket(core, ticket, result, cx)
 }
 
 struct PlannedLaunch<'a> {
@@ -637,12 +667,11 @@ async fn run_planned_launch(
             p.name
         );
         p.core.update(cx, |c, _| {
-            let now_ms = c.elapsed_ms();
-            let _ = c
-                .launches
-                .finish_unsupported(p.launch_id, UnsupportedReason::Other(msg.clone()), now_ms)
-                .ok();
-            c.sync_launch_auth(p.launch_id);
+            c.update_launches(|launches, now_ms| {
+                let _ = launches
+                    .finish_unsupported(p.launch_id, UnsupportedReason::Other(msg.clone()), now_ms)
+                    .ok();
+            });
         });
         return Err(ControlError::failed(msg));
     }
@@ -653,16 +682,15 @@ async fn run_planned_launch(
     let result = match &start.agents {
         Some(agents) if start.new_instance() => {
             p.core.update(cx, |c, _| {
-                let now_ms = c.elapsed_ms();
-                let _ = c
-                    .launches
-                    .finish_unsupported(
-                        p.launch_id,
-                        UnsupportedReason::AgentsInstanceWithArgs,
-                        now_ms,
-                    )
-                    .ok();
-                c.sync_launch_auth(p.launch_id);
+                c.update_launches(|launches, now_ms| {
+                    let _ = launches
+                        .finish_unsupported(
+                            p.launch_id,
+                            UnsupportedReason::AgentsInstanceWithArgs,
+                            now_ms,
+                        )
+                        .ok();
+                });
             });
             Err(ControlError::failed(format!(
                 "the agents' own {} already runs (pid {}), separate from the user's, and arguments and environment apply only when it starts. Call launch_app without them for a new window in it, or pass --user-data-dir with another folder for a separate instance",
@@ -702,7 +730,11 @@ async fn run_planned_launch(
     let result = result.map(|l| Launched { shared, ..l });
     let agents_window = starting || start.agents.is_some();
     match result {
-        Ok(l) if agents_window && !shared => Ok(fit_agents_window(l, p.id, cx).await),
+        Ok(l) if agents_window && !shared => {
+            let allowed =
+                launch_move_guard(p.core, p.launch_id, p.id, p.display_lifetime, None, cx);
+            Ok(fit_agents_window(l, p.id, allowed, cx).await)
+        }
         other => other,
     }
 }
@@ -713,12 +745,13 @@ pub(super) async fn launch_app(
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let id = input_display(core, p, cx).await?;
+    let lifetime = core.read_with(cx, |c, _| c.displays.live_generation(id));
     let super::wire::LaunchTargetParams {
         app: name,
         open: target,
     } = super::wire::launch_target_params(p)?;
     let start = Start::parse(p)?;
-    let launched = launch(core, id, &name, target.as_deref(), &start, cx).await?;
+    let launched = launch(core, (id, lifetime), &name, target.as_deref(), &start, cx).await?;
     // The window's App Note (ADR 0037), shown once per session.
     let window_pid = launched.window.as_ref().map(|w| w.target.pid);
     let bundle = match window_pid {

@@ -1,12 +1,12 @@
 //! Acquires windows held by another Agent Session or a Review Display.
 
-use super::super::displays::lifetime::ended_during_lifetime_in;
+use super::super::displays::lifetime::{ended_during_lifetime_in, still_live_in};
 use super::super::windows::frame_window;
 use super::super::windows::strays::{AppIds, is_named};
 use super::ask::Asked;
 use super::current_window::{Now, where_now};
-use super::request::{card_note, request_window, request_window_with};
-use super::transfer::transfer_window_inner;
+use super::request::{card_note, request_window};
+use super::transfer::Transfer;
 use crate::control::off;
 use crate::control::server::{ControlError, Reply};
 use crate::core::Core;
@@ -44,6 +44,7 @@ pub(in crate::control::agent) async fn held_window(
         return None;
     }
     let found = off(cx, move || {
+        let hosted_panels = windows::hosted_panel_ids();
         let mut ids = AppIds::default();
         let mut found = Vec::new();
         for o in holders {
@@ -55,7 +56,18 @@ pub(in crate::control::agent) async fn held_window(
                 }
             }
         }
-        found
+        let (movable, skipped) = super::super::windows::hosted_panel::filter_movable(
+            wanted,
+            found,
+            |(_, w)| w.target.window_id,
+            &hosted_panels,
+        );
+        if !skipped.is_empty() {
+            tracing::info!(
+                "display {id}: held_window skipped out-of-process hosted panel(s) {skipped:?}"
+            );
+        }
+        movable
     })
     .await;
     core.read_with(cx, |c, _| {
@@ -80,7 +92,7 @@ pub(in crate::control::agent) async fn held_window(
 pub(in crate::control::agent) async fn take_held(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     held: Held,
     words: Option<String>,
@@ -111,10 +123,8 @@ pub(in crate::control::agent) async fn take_held(
     let mode = crate::autonomy::mode();
     hands.unrestricted = crate::autonomy::unrestricted();
     let subject = core.read_with(cx, |c, _| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
-        Ok(autonomy::Subject {
+        still_live_in(c, id, initial)?;
+        Ok::<_, ControlError>(autonomy::Subject {
             kept: c.autonomy.kept.contains(target.window_id),
             protected: c.autonomy.protected(protected.as_deref()),
             ..autonomy::Subject::default()
@@ -126,16 +136,14 @@ pub(in crate::control::agent) async fn take_held(
     let mut reply = match words {
         Some(text) if named => {
             core.update(cx, |c, _| {
-                if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-                    return Err(ended_during_lifetime_in(c, id, initial));
-                }
+                still_live_in(c, id, initial)?;
                 if let Some(access) = c.displays.access_mut(id) {
                     access.last = Some(Instruction {
                         action: ChatAction::Place,
                         text: text.clone(),
                     });
                 }
-                Ok(())
+                Ok::<_, ControlError>(())
             })?;
             tracing::info!(
                 "display {id}: window {} ({app}) taken from {} on the user's words {text:?}",
@@ -183,6 +191,7 @@ pub(in crate::control::agent) async fn take_held(
                 None,
                 timeout,
                 intent,
+                None,
                 cx,
             )
             .await?
@@ -196,12 +205,7 @@ pub(in crate::control::agent) async fn take_held(
             reply
         }
     };
-    core.read_with(cx, |c, _| {
-        if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-            return Err(ended_during_lifetime_in(c, id, initial));
-        }
-        Ok(())
-    })?;
+    core.read_with(cx, |c, _| still_live_in(c, id, initial))?;
     reply.extend(frame_window(core, id, initial, target, asked, cx).await?);
     Ok(reply)
 }
@@ -246,7 +250,7 @@ pub(in crate::control::agent) fn settle_ended_holder(
 async fn via_window_turn(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     window: windows::Window,
     held: Held,
     timeout: Option<f64>,
@@ -257,12 +261,10 @@ async fn via_window_turn(
     let app = window.app.clone();
     let reply = {
         let seq = core.update(cx, |c, cx| {
-            if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-                return Err(ended_during_lifetime_in(c, id, initial));
-            }
+            still_live_in(c, id, initial)?;
             let seq = c.begin_window_request(id);
             cx.notify();
-            Ok(seq)
+            Ok::<_, ControlError>(seq)
         })?;
         let started = std::time::Instant::now();
         match crate::control::turn::take_turn(
@@ -296,14 +298,10 @@ async fn via_window_turn(
                     Now::Held(h) => Some(h),
                     Now::Users(_) => None,
                     Now::Unheld => {
-                        return Err(ControlError::failed(format!(
-                            "the {app} window moved to another display while waiting, so nothing moved. Call list_windows on your displays, then place_window again"
-                        )));
+                        return Err(super::moved_error(&app, "waiting"));
                     }
                     Now::Gone => {
-                        return Err(ControlError::failed(format!(
-                            "the {app} window closed while waiting"
-                        )));
+                        return Err(super::closed_error(&app, "waiting"));
                     }
                 };
                 // The card waits only what the call has left: the timeout
@@ -324,6 +322,7 @@ async fn via_window_turn(
                     Some(seq),
                     Some(left),
                     intent,
+                    None,
                     cx,
                 )
                 .await?
@@ -334,7 +333,7 @@ async fn via_window_turn(
                 // ended source goes through the Review Display decision
                 // (card in Ask/Auto, direct in YOLO) (#414).
                 let rem = timeout.unwrap_or(120.0).clamp(1.0, 600.0);
-                request_window_with(
+                request_window(
                     core,
                     id,
                     initial,
@@ -362,7 +361,7 @@ async fn via_window_turn(
 fn expired(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     seq: u64,
     app: &str,
     w: u32,
@@ -390,7 +389,7 @@ fn expired(
 pub(super) async fn take_review_by_mode(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(crate::model::DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     app: &str,
     held: &Held,
@@ -398,20 +397,20 @@ pub(super) async fn take_review_by_mode(
     seq: Option<u64>,
     cx: &mut AsyncApp,
 ) -> Reply {
-    let mut reply = transfer_window_inner(
+    let mut reply = Transfer {
         core,
-        held.display,
-        &held.label,
-        id,
-        initial,
+        from: held.display,
+        label: &held.label,
+        to: id,
+        to_initial: initial,
         target,
         app,
-        window_turn::Why::User,
-        None,
-        true,
-        seq,
-        cx,
-    )
+        why: window_turn::Why::User,
+        due: None,
+        auto_review: true,
+        request_seq: seq,
+    }
+    .run(cx)
     .await?;
     let line = format!(
         "autonomy: took {app} window {} from {} for display {id} ({}, review)",

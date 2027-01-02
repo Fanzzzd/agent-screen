@@ -24,9 +24,6 @@ impl Shell {
             return;
         }
         let Some(info) = self.core.update(cx, |core, cx| {
-            if core.phones.is_dismissed(&id) {
-                return None;
-            }
             let info = core.phones.get(&id).map(|p| p.info.clone());
             if info.as_ref().is_some_and(|i| i.available) {
                 core.take_over_phone(&id, cx);
@@ -45,8 +42,10 @@ impl Shell {
             if is_up {
                 // Best-effort lift when the phone just went unavailable, without
                 // starting a new Takeover or flashing an error notice.
+                let route_gen = phone::route_generation(&info.id);
                 phone::enqueue_viewer_job(&id, move || {
-                    if let Err(err) = phone::dispatch_direct(&info, input) {
+                    if let Err(err) = phone::dispatch_direct_at_generation(&info, input, route_gen)
+                    {
                         tracing::debug!(
                             "phone {}: best-effort lift after unavailable failed: {err}",
                             info.id
@@ -66,15 +65,7 @@ impl Shell {
             phone::enqueue_viewer_scroll(info, input, move |res| {
                 tx.send(res).ok();
             });
-            cx.spawn(async move |this, cx| {
-                if let Ok(Err(why)) = rx.await {
-                    this.update(cx, |shell, cx| {
-                        shell.phone_refused(&id, "pointer input", &why, cx);
-                    })
-                    .ok();
-                }
-            })
-            .detach();
+            Self::report_refusal(id, "pointer input", rx, cx);
             return;
         }
         if let phone::DirectInput::PointerDrag { x, y } = input {
@@ -82,19 +73,12 @@ impl Shell {
             phone::enqueue_viewer_drag(info, x, y, move |res| {
                 tx.send(res).ok();
             });
-            cx.spawn(async move |this, cx| {
-                if let Ok(Err(why)) = rx.await {
-                    this.update(cx, |shell, cx| {
-                        shell.phone_refused(&id, "pointer input", &why, cx);
-                    })
-                    .ok();
-                }
-            })
-            .detach();
+            Self::report_refusal(id, "pointer input", rx, cx);
             return;
         }
+        let route_gen = phone::route_generation(&info.id);
         Self::phone_viewer_job(id, "pointer input", cx, move || {
-            phone::dispatch_direct(&info, input)
+            phone::dispatch_direct_at_generation(&info, input, route_gen)
         });
     }
 
@@ -110,6 +94,15 @@ impl Shell {
         phone::enqueue_viewer_job(&id, move || {
             tx.send(job()).ok();
         });
+        Self::report_refusal(id, what, rx, cx);
+    }
+
+    fn report_refusal(
+        id: PhoneId,
+        what: &'static str,
+        rx: futures::channel::oneshot::Receiver<Result<(), String>>,
+        cx: &mut Context<Self>,
+    ) {
         cx.spawn(async move |this, cx| {
             if let Ok(Err(why)) = rx.await {
                 this.update(cx, |shell, cx| shell.phone_refused(&id, what, &why, cx))
@@ -215,9 +208,6 @@ impl Shell {
             return;
         }
         let Some(info) = self.core.update(cx, |core, cx| {
-            if core.phones.is_dismissed(&id) {
-                return None;
-            }
             // Interacting with an agent-controlled phone in the Viewer starts Takeover.
             core.take_over_phone(&id, cx);
             core.phones.get(&id).map(|p| p.info.clone())
@@ -239,17 +229,12 @@ impl Shell {
             phone::enqueue_viewer_type(info, text, move |res| {
                 tx.send(res).ok();
             });
-            cx.spawn(async move |this, cx| {
-                if let Ok(Err(why)) = rx.await {
-                    this.update(cx, |shell, cx| shell.phone_refused(&id, what, &why, cx))
-                        .ok();
-                }
-            })
-            .detach();
+            Self::report_refusal(id, what, rx, cx);
             return;
         }
+        let route_gen = phone::route_generation(&info.id);
         Self::phone_viewer_job(id, what, cx, move || {
-            phone::perform(&info, &action).map(|_| ())
+            phone::perform_at_generation(&info, &action, route_gen).map(|_| ())
         });
     }
 }

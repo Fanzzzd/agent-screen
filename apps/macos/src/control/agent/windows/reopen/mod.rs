@@ -302,8 +302,7 @@ pub(in crate::control::agent) async fn restore_reopen_front(
     };
     let started = cascade.started;
     // Keys typed to the app since don't count: they went to it because it
-    // came to the front. NSRunningApplication's activate from a background
-    // app is only a request: WindowServer's front process goes back first.
+    // came to the front.
     let restored = off(cx, move || {
         app::frontmost_pid() == Some(pid)
             && !crate::mac::catch::user_brought_forward(pid, started)
@@ -490,13 +489,7 @@ pub(crate) fn reopened_user_took_for(target: WindowTarget, expected_token: Optio
 pub(crate) fn keep_reopened_with_user(c: &mut Core, id: DisplayId, target: WindowTarget) {
     forget_reopened(target.window_id);
     if let Some(lt) = c.displays.get(id).map(|d| d.lifetime) {
-        c.launches.note_user_intervened_app(
-            id,
-            lt,
-            target.pid,
-            agent_screen_model::launch::UserIntervention::WindowTakenBack,
-            c.elapsed_ms(),
-        );
+        c.note_launch_app_taken_back(id, lt, target.pid);
     }
     let _ = c.displays.give_back(id, target);
     c.autonomy.keep(target.window_id);
@@ -575,6 +568,14 @@ pub(in crate::control::agent) async fn release_user_took_claim(
         );
         cx.notify();
     });
+}
+
+/// Track `target` as reopened, without a look at the window server.
+#[cfg(test)]
+pub(super) fn reopened_for_test(target: WindowTarget) -> u64 {
+    let mut state = REOPEN.lock();
+    let watch = state.begin_watch(target.pid, Instant::now());
+    state.promote_watch(watch, target, None).unwrap()
 }
 
 #[cfg(test)]

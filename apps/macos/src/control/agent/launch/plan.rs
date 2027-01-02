@@ -93,9 +93,13 @@ pub(in crate::control::agent) fn browser_plan(
     let Some(profile) = profile else {
         return (Plan::AsAsked, None);
     };
-    let running: Vec<(i32, Vec<String>)> = app::running_pids(path)
+    let running: Vec<(i32, Vec<String>)> = devtools::piped_agents(&profile)
         .into_iter()
-        .map(|pid| (pid, app::arguments(pid).unwrap_or_default()))
+        .chain(
+            app::running_pids(path)
+                .into_iter()
+                .map(|pid| (pid, app::arguments(pid).unwrap_or_default())),
+        )
         .collect();
     let piped: Vec<i32> = running
         .iter()
@@ -167,12 +171,6 @@ pub(in crate::control::agent) fn record_refusal(
     }
 }
 
-/// Ask the agents' instance for a new window on the display at `bounds`,
-/// showing `url` if given, through its DevTools pipe, which opens it
-/// without activating the browser. The page's target, and whether it went
-/// into a window that was open already, as Dia puts it, which then is on
-/// this display. A tab in a window elsewhere, such as another agent's
-/// display, is closed, and so is the launch.
 /// Where the page the agents' instance's pipe opened for a launch went.
 #[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) enum PageWindow {
@@ -186,6 +184,12 @@ pub(super) enum PageWindow {
     Frameless,
 }
 
+/// Ask the agents' instance for a new window on the display at `bounds`,
+/// showing `url` if given, through its DevTools pipe, which opens it
+/// without activating the browser. The page's target, and whether it went
+/// into a window that was open already, as Dia puts it, which then is on
+/// this display. A tab in a window elsewhere, such as another agent's
+/// display, is closed, and so is the launch.
 pub(super) fn new_window_in(
     agents: &AgentsInstance,
     url: Option<&str>,
@@ -222,6 +226,7 @@ pub(super) fn new_window_in(
 pub(in crate::control::agent) async fn fit_agents_window(
     launched: Launched,
     id: DisplayId,
+    allowed: crate::mac::catch::MoveGuard,
     cx: &AsyncApp,
 ) -> Launched {
     let Some(window) = launched.window.clone() else {
@@ -236,7 +241,7 @@ pub(in crate::control::agent) async fn fit_agents_window(
     let margin = agent_screen_model::launch::WINDOW_MARGIN;
     let fitted = off(cx, move || {
         let set = devtools::channel(target.pid, Duration::from_secs(2))
-            .is_some_and(|c| c.fit_window(current, display.inset(margin, margin)));
+            .is_some_and(|c| allowed() && c.fit_window(current, display.inset(margin, margin)));
         tracing::info!(
             "launch: window {} of the agents' instance was {}x{}, past the display; fitted through its pipe: {set}",
             target.window_id,
@@ -286,7 +291,7 @@ pub(in crate::control::agent) async fn agents_run(
     .await
 }
 
-pub(super) async fn resolve_app(
+pub(in crate::control::agent) async fn resolve_app(
     name: &str,
     cx: &mut AsyncApp,
 ) -> Result<std::path::PathBuf, ControlError> {
@@ -294,9 +299,12 @@ pub(super) async fn resolve_app(
     let asked = name.to_string();
     match off(cx, move || app::resolve_detailed(&asked)).await {
         Ok(path) => Ok(path),
-        Err(AppLookupError::NotFound) => Err(ControlError::not_found(format!(
-            "no app named {name}; give its bundle id, or the absolute path of its .app bundle if Launch Services doesn't list it, as for a build under /tmp"
-        ))),
+        Err(AppLookupError::NotFound) => {
+            let running = off(cx, app::names_running).await.join(", ");
+            Err(ControlError::not_found(format!(
+                "no app named {name}; give its bundle id, or the absolute path of its .app bundle if Launch Services doesn't list it, as for a build under /tmp. Running now: {running}"
+            )))
+        }
         Err(AppLookupError::Ambiguous(candidates)) => {
             let list = candidates
                 .iter()

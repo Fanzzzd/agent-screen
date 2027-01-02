@@ -1,11 +1,10 @@
 use super::focus_guard::{FocusGuard, check_around, check_focus};
-use super::{Beside, ControlError, PICKED, Picked, ax, beside, blocked, names, off, unverified};
+use super::{Beside, ControlError, ax, beside, blocked, names, note_click, off, unverified};
 use crate::core::Core;
+use crate::mac::input::Admit;
 use crate::mac::shared_app::Hit;
-use crate::model::{DisplayId, DisplayKind, WindowTarget};
-use agent_screen_model::shared_app::{
-    ClickRoute, Effect, Front, Watch, click_route, effect, press_goes_in,
-};
+use crate::model::{DisplayId, WindowTarget};
+use agent_screen_model::shared_app::{ClickRoute, Effect, Front, Watch, click_route, effect};
 use gpui::{AsyncApp, Entity};
 use serde_json::{Value, json};
 use std::sync::Arc;
@@ -21,13 +20,14 @@ use std::time::{Duration, Instant};
 pub(crate) async fn click(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     point: (f64, f64),
     b: Beside,
     left: bool,
     count: i64,
     modifiers: bool,
     forwarder: &crate::mac::input::Forwarder,
+    admit: Option<Admit>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let n = names(b);
@@ -39,7 +39,7 @@ pub(crate) async fn click(
     );
     if click_route(Front::OtherFocused, true, left, count, modifiers) == ClickRoute::Refuse {
         return Err(blocked(
-            b.target,
+            b.host,
             format!(
                 "{why}, so nothing was sent. Beside the user's window only a single left click without modifiers works, through accessibility: it presses the control under the point or picks the text field there for type"
             ),
@@ -54,6 +54,7 @@ pub(crate) async fn click(
         why,
         Some(b),
         forwarder,
+        admit,
         cx,
     )
     .await
@@ -70,13 +71,14 @@ pub(crate) async fn click(
 pub(crate) async fn click_unverified(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     point: (f64, f64),
     target: WindowTarget,
     left: bool,
     count: i64,
     modifiers: bool,
     forwarder: &crate::mac::input::Forwarder,
+    admit: Option<Admit>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let why = unverified(target, "click");
@@ -88,12 +90,16 @@ pub(crate) async fn click_unverified(
             ),
         ));
     }
-    press_at(core, id, initial, point, target, why, None, forwarder, cx).await
+    press_at(
+        core, id, initial, point, target, why, None, forwarder, admit, cx,
+    )
+    .await
 }
 
 /// A click at `point` in `target`'s window through accessibility: a press,
 /// or a field picked for type. `why` says why nothing is posted, `check`
-/// is the user's window to keep focused.
+/// is the user's window to keep focused. `admit` has the last word on the
+/// press.
 #[expect(
     clippy::too_many_arguments,
     reason = "press_at threads core, display, target, coordinates, and focus-guard state"
@@ -101,12 +107,13 @@ pub(crate) async fn click_unverified(
 async fn press_at(
     core: &Entity<Core>,
     id: DisplayId,
-    initial: Option<(DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     point: (f64, f64),
     target: WindowTarget,
     why: String,
     check: Option<Beside>,
     forwarder: &crate::mac::input::Forwarder,
+    admit: Option<Admit>,
     cx: &mut AsyncApp,
 ) -> Result<Value, ControlError> {
     let live_flag = core.update(cx, |c, _| {
@@ -131,11 +138,12 @@ async fn press_at(
     if forwarder.agent_stopped() {
         return Err(click.stopped_before());
     }
-    let (label, element) = match click.pick(point, check.is_some(), cx).await? {
+    let (picked, admit) = click.pick(point, check.is_some(), admit, cx).await?;
+    let (label, element) = match picked {
         Picked1::Answer(answer) => return Ok(answer),
         Picked1::Press(label, element) => (label, element),
     };
-    click.press(&label, element, check, cx).await
+    click.press(&label, element, check, admit, cx).await
 }
 
 fn takeover_after(id: DisplayId) -> ControlError {
@@ -154,7 +162,7 @@ enum Picked1 {
 struct PointerClick<'a> {
     core: &'a Entity<Core>,
     id: DisplayId,
-    initial: Option<(DisplayKind, u64)>,
+    initial: Option<crate::model::Lifetime>,
     target: WindowTarget,
     why: &'a str,
     forwarder: &'a crate::mac::input::Forwarder,
@@ -167,6 +175,7 @@ impl PointerClick<'_> {
             "the user took over display {} during the click, and nothing was sent. Call wait_for_control to wait until they hand it back.",
             self.id
         ))
+        .with_sent(false)
     }
 
     fn stopped_after(&self) -> ControlError {
@@ -176,11 +185,7 @@ impl PointerClick<'_> {
     fn ensure_live(&self, cx: &AsyncApp) -> Result<(), ControlError> {
         let (id, initial) = (self.id, self.initial);
         self.core.read_with(cx, |c, _| {
-            if !initial.is_some_and(|(_, lt)| c.displays.is_same_live_display(id, lt)) {
-                return Err(crate::control::agent::ended_during_lifetime_in(
-                    c, id, initial,
-                ));
-            }
+            crate::control::agent::still_live_in(c, id, initial)?;
             if c.displays.get(id).is_some_and(|d| d.takeover) {
                 return Err(self.stopped_before());
             }
@@ -192,12 +197,12 @@ impl PointerClick<'_> {
         &self,
         point: (f64, f64),
         focus_known: bool,
+        admit: Option<Admit>,
         cx: &mut AsyncApp,
-    ) -> Result<Picked1, ControlError> {
+    ) -> Result<(Picked1, Option<Admit>), ControlError> {
         let (id, target, why) = (self.id, self.target, self.why);
-        let hit = off(cx, move || {
-            let hit = beside::hit(target, point);
-            match hit {
+        let (hit, admitted, admit) = off(cx, move || {
+            let hit = match beside::hit(target, point) {
                 Hit::Text(e) => Ok((Use::Text, beside::label(&e), ax::Sendable(e))),
                 Hit::Press(e) => Ok((Use::Press, beside::label(&e), ax::Sendable(e))),
                 Hit::Menu(e) => Ok((
@@ -207,10 +212,19 @@ impl PointerClick<'_> {
                 )),
                 Hit::Nothing(role, actions) => Err(Some((role, actions))),
                 Hit::Unknown => Err(None),
-            }
+            };
+            // The lookup can wait on the app: what it found counts only if
+            // the click may still go in.
+            let admitted = admit.as_ref().is_none_or(|admit| admit());
+            (hit, admitted, admit)
         })
         .await;
         self.ensure_live(cx)?;
+        if !admitted {
+            return Err(ControlError::failed(format!(
+                "{why}, so no click was posted, and what is under the point changed as accessibility looked it up: nothing was sent. Take a screenshot and try again"
+            )));
+        }
         let (kind, label, element) = match hit {
             Ok(found) => found,
             Err(role) => {
@@ -236,17 +250,7 @@ impl PointerClick<'_> {
         if self.forwarder.agent_stopped() {
             return Err(self.stopped_before());
         }
-        PICKED.with(|p| {
-            p.borrow_mut().insert(
-                id,
-                Picked {
-                    window: target,
-                    point,
-                    element: Some(element.get().clone()),
-                    selection: None,
-                },
-            )
-        });
+        note_click(id, target, point, Some(element.get().clone()));
         match kind {
             Use::Text => {
                 let next = if focus_known {
@@ -254,17 +258,18 @@ impl PointerClick<'_> {
                 } else {
                     "type and keys stay refused until Accessibility says which window has focus: retry after a moment, or use act_on_element set_value on the field."
                 };
-                Ok(Picked1::Answer(json!({
+                let answer = Picked1::Answer(json!({
                     "windowId": target.window_id,
                     "route": "accessibility",
                     "note": format!("{why}, so no click was posted. The text field \"{label}\" under the point is picked: {next}"),
-                })))
+                }));
+                Ok((answer, admit))
             }
             Use::Menu(refusal) => Err(blocked(
                 target,
                 format!("{why}, so no click was posted. {refusal}"),
             )),
-            Use::Press => Ok(Picked1::Press(label, element)),
+            Use::Press => Ok((Picked1::Press(label, element), admit)),
         }
     }
 
@@ -298,6 +303,7 @@ impl PointerClick<'_> {
         label: &str,
         element: ax::Sendable,
         check: Option<Beside>,
+        admit: Option<Admit>,
         cx: &mut AsyncApp,
     ) -> Result<Value, ControlError> {
         let (core, id, initial, target, why, forwarder) = (
@@ -317,7 +323,12 @@ impl PointerClick<'_> {
             .await
         };
         self.ensure_live(cx)?;
-        if !press_goes_in(listed) {
+        // An element found only by its role (`press_anyway`) may ignore the
+        // press: Dia lists no `AXPress` on a page's elements and ignores every
+        // press (#219). The agent couldn't tell whether it acted, and a retry
+        // could submit twice. Such a click waits in the Input Queue for the app
+        // to leave the front, and then goes in as a posted click.
+        if !listed {
             return Err(blocked(
                 target,
                 format!(
@@ -344,6 +355,9 @@ impl PointerClick<'_> {
             let mut guard = None;
             let pressed = ax::action_result_if(element.get(), "AXPress", || {
                 if !live_check.load(Ordering::Acquire) || stop_check.agent_stopped() {
+                    return false;
+                }
+                if admit.is_some_and(|admit| !admit()) {
                     return false;
                 }
                 guard = check.map(FocusGuard::capture);
@@ -374,6 +388,8 @@ impl PointerClick<'_> {
                 ),
             ));
         }
+        // The press went in: what follows it stops only for a Takeover.
+        let forwarder = &forwarder.once_sent();
         let what_pressed = format!("The press on \"{label}\"");
         let watch = match (&watcher, before) {
             (Some(w), Some(before)) => Some(w.after(before, forwarder, cx)),

@@ -5,7 +5,7 @@ use super::coordinator::{
     record_reservation_refused,
 };
 use super::first_window::{
-    HiddenColdStart, ReservationOutcome, ShowOnDisplay, hide_while_starting, launch_validity_guard,
+    HiddenColdStart, ReservationOutcome, ShowOnDisplay, hide_while_starting,
     place_hidden_cold_start, reservation_decision, reserve_launch_windows,
 };
 use super::late_document::{Catcher, Catching};
@@ -60,6 +60,9 @@ pub(super) async fn launch_now(
         BeforeLaunch::Done(launched) => return Ok(*launched),
     };
     let started = s.started;
+    if !s.was_running {
+        off(cx, crate::mac::input::note_regions).await;
+    }
     if let Some(intervened) =
         check_launch_gate(core, launch_id, id, display_lifetime, s.was_running, cx)?
     {
@@ -84,6 +87,8 @@ pub(super) async fn launch_now(
         _front_guard,
     } = Beginning {
         core,
+        launch_id,
+        display_lifetime,
         id,
         name,
         path: &path,
@@ -159,8 +164,14 @@ pub(super) async fn launch_now(
         drop(catch);
         return Ok(intervened);
     }
-    let still_valid =
-        launch_validity_guard(core, launch_id, id, display_lifetime, pid, started, cx);
+    let still_valid = launch_move_guard(
+        core,
+        launch_id,
+        id,
+        display_lifetime,
+        Some((pid, started)),
+        cx,
+    );
     // NSApp.activate can unhide a launching app while a provider wait or the
     // catch is still pending. Start hiding before waiting for admission.
     let hide = !s.was_running && !windowless;
@@ -171,7 +182,7 @@ pub(super) async fn launch_now(
     // here on, and the exact-window claim still gates moving any window. Only
     // an explicit OmniWM refusal aborts the launch; transient unavailability
     // logs and falls through so provider disappearance does not break launches.
-    let _window_owner = match reservation_decision(
+    let window_owner = match reservation_decision(
         reserve_launch_windows(pid, windowless, cx).await,
         name,
         hide,
@@ -230,6 +241,7 @@ pub(super) async fn launch_now(
                     display: s.catcher.id,
                     before: s.before.clone(),
                     only_windows: None,
+                    reserved: window_owner.is_some(),
                     tabs: s.catcher.tabs.clone(),
                     attempts: super::first_window::PLACEMENT_ATTEMPTS,
                     budget: super::first_window::PLACEMENT_BUDGET,
@@ -277,7 +289,6 @@ pub(super) async fn launch_now(
             requested_at,
             user_window,
             windowless,
-            process_origin,
             single_instance_risk,
             pid,
             launched_at,
@@ -352,6 +363,13 @@ async fn before_launch(
         std::sync::Arc::new(parking_lot::Mutex::new(app::ProcessWatch::new(path, only)));
     let instances_before = off(cx, pid_poller(&process_watch)).await;
     let was_running = !fresh && !instances_before.is_empty();
+    // Only the agents' switches start their browser on their own profile, and
+    // this launch has none: `open` would show the page in the user's.
+    if agents.is_some() && !was_running {
+        return Err(ControlError::failed(
+            "the agents' own browser quit as this launch began; call launch_app again",
+        ));
+    }
     // The process place_window would reopen quit meanwhile: starting the
     // app again would be a cold start nobody asked for.
     if start.reopen_pid.is_some() && !was_running {
@@ -433,7 +451,7 @@ async fn before_launch(
     let user_since = (was_running && !asked_for_window)
         .then(|| running.map(|pid| (pid, started)))
         .flatten();
-    let can_move = launch_move_guard(core, launch_id, id, display_lifetime, user_since, true, cx);
+    let can_move = launch_move_guard(core, launch_id, id, display_lifetime, user_since, cx);
     let catcher = Catcher {
         tabs,
         id,
@@ -535,6 +553,8 @@ struct Opened {
 
 struct Beginning<'a> {
     core: &'a Entity<Core>,
+    launch_id: LaunchId,
+    display_lifetime: u64,
     id: DisplayId,
     name: &'a str,
     path: &'a std::path::Path,
@@ -552,6 +572,8 @@ impl Beginning<'_> {
     async fn begin(self, cx: &mut AsyncApp) -> Result<Opened, ControlError> {
         let Self {
             core,
+            launch_id,
+            display_lifetime,
             id,
             name,
             path,
@@ -602,7 +624,8 @@ impl Beginning<'_> {
         // through its pipe at the display's frame (ADR 0022).
         let mut windowless = false;
         let opening = if piped {
-            spawn_piped_browser(core, name, path, bounds, first.as_deref(), start, cx)
+            let allowed = launch_move_guard(core, launch_id, id, display_lifetime, None, cx);
+            spawn_piped_browser(core, path, bounds, first.as_deref(), start, allowed, cx)
                 .await
                 .map(|(pid, through_pipe, outcome)| {
                     spawned = Some(pid);

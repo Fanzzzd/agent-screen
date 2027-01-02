@@ -6,12 +6,15 @@
 # Usage: scripts/sparkle.sh
 set -euo pipefail
 
-version=2.10.1
-sha256=1a856d2a9edb8e628de88121d7be04cf0e2167f8641650b78fca00b14244cf27
+version=2.11.2
+sha256=5bf1bedbee125ed4de7fa2499969976ba5bd8e2a5bd0c2e3a6ad8757178ac528
 
 cd "$(dirname "$0")/.."
 dir="$(cd ../.. && pwd)/target/sparkle-$version"
-if [[ ! -d "$dir/Sparkle.framework" ]]; then
+# rust-cache empties folders in target/ it doesn't know but keeps them, so
+# only a file shows that the copy is whole.
+stamp="$dir/.stamp"
+if [[ ! -f "$stamp" || "$(<"$stamp")" != "$sha256" ]]; then
   archive="$(mktemp -d)/Sparkle-$version.tar.xz"
   curl -fsSL -o "$archive" "https://github.com/sparkle-project/Sparkle/releases/download/$version/Sparkle-$version.tar.xz"
   got="$(shasum -a 256 "$archive" | cut -d' ' -f1)"
@@ -22,6 +25,7 @@ if [[ ! -d "$dir/Sparkle.framework" ]]; then
   rm -rf "$dir"
   mkdir -p "$dir"
   tar -xf "$archive" -C "$dir"
+  printf '%s\n' "$sha256" >"$stamp"
   rm -f "$archive"
 fi
 echo "$dir"

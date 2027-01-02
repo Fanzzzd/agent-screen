@@ -5,6 +5,7 @@
 //! Unix socket's `0700`/`0600` boundary: other local accounts cannot open the
 //! control pipe even when they know its name.
 
+#[cfg(windows)]
 use std::io;
 
 /// Format a protected SDDL DACL granting Generic All exclusively to `sid`.
@@ -117,25 +118,12 @@ impl OwnedSecurityDescriptor {
 /// Return the current process token user's string SID (`S-1-5-21-...`).
 #[cfg(windows)]
 pub fn current_user_sid_string() -> io::Result<String> {
+    use std::os::windows::io::{FromRawHandle, OwnedHandle};
     use std::ptr::null_mut;
-    use windows_sys::Win32::Foundation::{
-        CloseHandle, ERROR_INSUFFICIENT_BUFFER, HANDLE, LocalFree,
-    };
+    use windows_sys::Win32::Foundation::{ERROR_INSUFFICIENT_BUFFER, HANDLE, LocalFree};
     use windows_sys::Win32::Security::Authorization::ConvertSidToStringSidW;
     use windows_sys::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TOKEN_USER, TokenUser};
     use windows_sys::Win32::System::Threading::{GetCurrentProcess, OpenProcessToken};
-
-    struct HandleGuard(HANDLE);
-    impl Drop for HandleGuard {
-        fn drop(&mut self) {
-            if !self.0.is_null() {
-                // SAFETY: `self.0` was returned by `OpenProcessToken`.
-                unsafe {
-                    CloseHandle(self.0);
-                }
-            }
-        }
-    }
 
     let mut token: HANDLE = null_mut();
     // SAFETY: `GetCurrentProcess()` returns the pseudo-handle for this process.
@@ -143,7 +131,8 @@ pub fn current_user_sid_string() -> io::Result<String> {
     if ok == 0 {
         return Err(io::Error::last_os_error());
     }
-    let _token_guard = HandleGuard(token);
+    // SAFETY: `OpenProcessToken` gave this function `token` to close.
+    let _token_guard = unsafe { OwnedHandle::from_raw_handle(token) };
 
     let mut needed = 0u32;
     // SAFETY: First call queries required buffer size with null output pointer.
@@ -234,14 +223,6 @@ pub fn server_process_id(handle: std::os::windows::io::BorrowedHandle<'_>) -> io
         return Err(io::Error::last_os_error());
     }
     Ok(pid)
-}
-
-#[cfg(not(windows))]
-pub fn sddl_unavailable_error() -> io::Error {
-    io::Error::new(
-        io::ErrorKind::Unsupported,
-        "Windows security descriptors are only available on Windows",
-    )
 }
 
 #[cfg(test)]

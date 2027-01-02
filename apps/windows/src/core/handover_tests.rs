@@ -11,25 +11,25 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{Receiver, channel};
 use std::time::Duration;
 
-const HOME: ScreenRect = ScreenRect {
+pub(super) const HOME: ScreenRect = ScreenRect {
     x: 40,
     y: 50,
     width: 900,
     height: 500,
 };
 
-fn map(value: Value) -> Map<String, Value> {
+pub(super) fn map(value: Value) -> Map<String, Value> {
     match value {
         Value::Object(map) => map,
         _ => panic!("expected object"),
     }
 }
 
-fn typed(id: u64, text: &str) -> Map<String, Value> {
+pub(super) fn typed(id: u64, text: &str) -> Map<String, Value> {
     map(json!({"displayId": id, "text": text, "viaInputMethod": false}))
 }
 
-fn given_window() -> (Arc<SemanticMockBackend>, Arc<WindowsCore>, u64) {
+pub(super) fn given_window() -> (Arc<SemanticMockBackend>, Arc<WindowsCore>, u64) {
     let backend = SemanticMockBackend::with_primary_and_window();
     let core = Arc::new(WindowsCore::with_backend(backend.clone()));
     let created = core
@@ -51,7 +51,7 @@ fn given_window() -> (Arc<SemanticMockBackend>, Arc<WindowsCore>, u64) {
 }
 
 /// A hook that reports its first call and blocks it until the test releases it.
-fn pause_once() -> (
+pub(super) fn pause_once() -> (
     Arc<dyn Fn() + Send + Sync>,
     Receiver<()>,
     std::sync::mpsc::Sender<()>,
@@ -77,7 +77,7 @@ fn take_back_waits_for_input_already_on_its_way_to_the_window() {
         .unwrap()
         .remove(0);
     let (hook, entered, release) = pause_once();
-    backend.state.lock().post_text_hook = Some(hook);
+    backend.state.lock().post_hook = Some(hook);
     let typing = std::thread::spawn({
         let core = Arc::clone(&core);
         move || core.dispatch(1, "type", &typed(id, "hi"))
@@ -225,7 +225,7 @@ fn second_display(core: &WindowsCore) -> (u64, ScreenRect) {
     (id, inside)
 }
 
-fn give(core: &WindowsCore, id: u64) -> Result<(), super::CoreError> {
+pub(super) fn give(core: &WindowsCore, id: u64) -> Result<(), super::CoreError> {
     let choice = core
         .transfer_candidates(id, Transfer::Give)
         .unwrap()
@@ -343,7 +343,7 @@ fn read_during(during: impl FnOnce(&WindowsCore, u64)) -> Interrupted {
     }
 }
 
-fn take_back(core: &WindowsCore, id: u64) {
+pub(super) fn take_back(core: &WindowsCore, id: u64) {
     let choice = core
         .transfer_candidates(id, Transfer::TakeBack)
         .unwrap()
@@ -535,68 +535,6 @@ fn a_window_that_returns_once_it_responds_is_out_of_reach_until_then() {
 }
 
 #[test]
-fn a_display_that_disappears_keeps_its_windows_until_the_move_can_start() {
-    let (backend, core, id) = given_window();
-    let target = core.registry.lock().displays[&id].target_id;
-    backend
-        .state
-        .lock()
-        .ccd_displays
-        .retain(|d| d.target_id != target);
-    let moving = core.placement.read();
-    let evicting = std::thread::spawn({
-        let core = Arc::clone(&core);
-        let backend: Arc<dyn super::backend::HostBackend> = backend.clone();
-        move || {
-            super::watchdog::reconcile_displays_against_ccd(
-                &backend,
-                &core.registry,
-                &core.queue_state,
-                &core.elements,
-                &core.takeover_displays,
-                &core.loan_cancel,
-                &core.placement,
-            );
-        }
-    });
-    std::thread::sleep(Duration::from_millis(200));
-    assert!(core.registry.lock().displays.contains_key(&id));
-    drop(moving);
-    evicting.join().unwrap();
-    assert!(core.registry.lock().displays.is_empty());
-    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
-}
-
-#[test]
-fn an_element_action_that_opens_a_dialog_leaves_the_window_to_the_user() {
-    for started in [true, false] {
-        let (backend, core, id) = given_window();
-        let hwnd = backend.state.lock().windows[0].hwnd;
-        let window = map(json!({"displayId": id, "windowId": hwnd}));
-        let press =
-            map(json!({"displayId": id, "windowId": hwnd, "element": 1, "action": "press"}));
-        core.dispatch(1, "windowState", &window).unwrap();
-        let (hook, entered, release) = pause_once();
-        {
-            let mut st = backend.state.lock();
-            if started {
-                st.uia_act_hook = Some(hook);
-            } else {
-                st.uia_find_hook = Some(hook);
-            }
-        }
-        let reply = core.dispatch(1, "elementAction", &press);
-        assert_eq!(reply.is_ok(), started);
-        entered.recv_timeout(Duration::from_secs(5)).unwrap();
-        take_back(&core, id);
-        assert_eq!(backend.state.lock().windows[0].bounds, HOME);
-        release.send(()).unwrap();
-        std::thread::sleep(Duration::from_millis(100));
-        assert_eq!(backend.state.lock().uia_actions.len(), usize::from(started));
-    }
-}
-
-#[test]
 fn real_input_never_lands_on_a_window_that_is_on_its_way_back() {
     for whole in [true, false] {
         let (backend, core, id) = given_window();
@@ -705,92 +643,141 @@ fn take_back_finds_a_window_whose_app_cleared_its_title() {
 }
 
 #[test]
-fn a_window_that_hangs_during_take_back_is_out_of_reach_until_it_moves() {
-    let (backend, core, id) = given_window();
-    let choice = core
-        .transfer_candidates(id, Transfer::TakeBack)
-        .unwrap()
-        .remove(0);
-    backend.state.lock().hangs_on_move = Some(choice.hwnd);
-    core.transfer_window(id, Transfer::TakeBack, &choice)
-        .unwrap_err();
-    assert_eq!(backend.state.lock().queued_moves, [HOME]);
-    assert!(core.agent_windows().unwrap().is_empty());
-    assert!(core.dispatch(1, "type", &typed(id, "hi")).is_err());
-    backend.state.lock().windows[0].bounds = HOME;
-    backend.state.lock().unresponsive = None;
-    assert_eq!(core.agent_windows().unwrap().len(), 1);
-    core.end_display_from_ui(id).unwrap();
-    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
-}
-
-#[test]
-fn a_window_that_hangs_while_it_is_given_goes_back() {
-    let (backend, core, id) = given_window();
-    let hwnd = backend.state.lock().windows[0].hwnd;
-    take_back(&core, id);
-    backend.state.lock().hangs_on_move = Some(hwnd);
-    give(&core, id).unwrap_err();
-    let queued = backend.state.lock().queued_moves.clone();
-    assert_eq!(queued.len(), 2);
-    assert_eq!(queued[1], HOME);
-    for bounds in queued {
-        assert!(core.agent_windows().unwrap().is_empty());
-        backend.state.lock().windows[0].bounds = bounds;
+fn a_window_that_returns_from_a_sibling_has_let_go_of_the_button_first() {
+    // Which display a disconnect returns first changes from run to run.
+    let exits = [["take back", "close", "quit"], ["disconnect"; 3]].into_iter();
+    // The app may have moved the pressed control into the window from another one, or do so
+    // once the button is on its way up.
+    let docks = [(false, false), (true, false), (true, true)];
+    let cases = exits.flatten().flat_map(|exit| docks.map(|d| (exit, d)));
+    for (exit, (docked, late)) in cases {
+        let (backend, core, id) = given_window();
+        let (other, inside) = second_display(&core);
+        let hwnd = backend.state.lock().windows[0].hwnd;
+        backend.state.lock().windows[0].bounds = inside;
+        let display = core.registry.lock().displays[&other].bounds;
+        let mut press = click_with_ctrl(other, inside, display);
+        press.insert("modifiers".into(), json!([]));
+        press.insert("realInput".into(), json!(false));
+        core.dispatch(1, "mouseDown", &press).unwrap();
+        backend.state.lock().cancel_takes = Duration::from_millis(100);
+        if docked {
+            let mut state = backend.state.lock();
+            let press = state.holding.remove(&hwnd).unwrap();
+            state.holding.insert(hwnd + 1, press);
+            state.held_in = (!late).then_some(hwnd);
+            drop(state);
+            let mut reg = core.registry.lock();
+            let pressed = reg.displays.get_mut(&other).unwrap().pressed.as_mut();
+            pressed.unwrap().hwnd = hwnd + 1;
+        }
+        if late {
+            core.drop_press(other);
+            backend.state.lock().held_in = Some(hwnd);
+        }
+        match exit {
+            "take back" => take_back(&core, other),
+            "close" => core.end_display_from_ui(id).unwrap(),
+            "disconnect" => core.release_connection(1),
+            _ => drop(core),
+        }
+        let state = backend.state.lock();
+        assert_eq!(
+            state.cancelled_presses,
+            [hwnd + u64::from(docked)],
+            "{exit}"
+        );
+        assert!(state.moved_while_held.is_empty(), "{exit}");
+        assert_eq!(state.windows[0].bounds, HOME, "{exit}");
     }
-    assert!(core.agent_windows().unwrap().is_empty());
-    {
-        let mut st = backend.state.lock();
-        (st.unresponsive, st.hangs_on_move) = (None, None);
-    }
-    give(&core, id).unwrap();
-    assert_eq!(core.agent_windows().unwrap().len(), 1);
 }
 
 #[test]
-fn take_back_waits_until_a_hung_app_has_taken_the_last_action() {
+fn a_press_on_its_way_stops_when_the_user_takes_over() {
     let (backend, core, id) = given_window();
-    let hwnd = backend.state.lock().windows[0].hwnd;
-    let window = map(json!({"displayId": id, "windowId": hwnd}));
-    let press = map(json!({"displayId": id, "windowId": hwnd, "element": 1, "action": "press"}));
-    core.dispatch(1, "windowState", &window).unwrap();
-    let (hook, _entered, release) = pause_once();
-    backend.state.lock().uia_act_hook = Some(hook);
-    core.dispatch(1, "elementAction", &press).unwrap();
-    let choice = core
-        .transfer_candidates(id, Transfer::TakeBack)
-        .unwrap()
-        .remove(0);
-    let given = choice.bounds;
-    backend.state.lock().unresponsive = Some(hwnd);
-    core.transfer_window(id, Transfer::TakeBack, &choice)
-        .unwrap_err();
-    assert_eq!(backend.state.lock().windows[0].bounds, given);
-    // The app answers again and works off what it was sent.
-    backend.state.lock().unresponsive = None;
-    let app = std::thread::spawn(move || {
-        std::thread::sleep(Duration::from_millis(100));
-        release.send(()).unwrap();
-    });
-    take_back(&core, id);
-    assert_eq!(backend.state.lock().uia_actions.len(), 1);
-    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
-    app.join().unwrap();
-}
-
-#[test]
-fn an_agent_cannot_place_a_window_the_user_took_while_it_waited() {
-    let (backend, core, id) = given_window();
-    let hwnd = backend.state.lock().windows[0].hwnd;
-    let place = map(json!({"displayId": id, "windowId": hwnd, "x": 0.0, "y": 0.0}));
-    let held = core.placement.read();
-    let agent = {
+    let at = map(json!({
+        "displayId": id, "x": 640.0, "y": 400.0, "modifiers": [], "realInput": false,
+    }));
+    let (hook, entered, release) = pause_once();
+    backend.state.lock().post_hook = Some(hook);
+    let pressing = std::thread::spawn({
         let core = Arc::clone(&core);
-        std::thread::spawn(move || core.dispatch(1, "placeWindow", &place))
+        move || core.dispatch(1, "mouseDown", &at)
+    });
+    entered.recv_timeout(Duration::from_secs(5)).unwrap();
+    core.set_takeover(id, true).unwrap();
+    release.send(()).unwrap();
+    let err = pressing.join().unwrap().unwrap_err();
+    assert_eq!(err.code, "forbidden", "{err}");
+    assert!(err.message.contains("takeover"), "{err}");
+    assert!(backend.state.lock().post_buttons.is_empty());
+}
+
+#[test]
+fn input_stops_when_the_user_takes_over_while_its_policy_is_looked_up() {
+    let at = json!({
+        "x": 640.0, "y": 400.0, "deltaX": 0.0, "deltaY": -1.0, "modifiers": [],
+        "realInput": false, "text": "hi", "keys": "Return", "button": "left", "count": 1, "viaInputMethod": false,
+    });
+    for method in ["click", "mouseDown", "scroll", "type", "key"] {
+        let (backend, core, id) = given_window();
+        let mut at = map(at.clone());
+        at.insert("displayId".into(), json!(id));
+        {
+            let mut state = backend.state.lock();
+            state.recipient = Some(4300);
+            state.process_names.insert(4300, r"C:\guest.exe".into());
+        }
+        let (hook, entered, release) = pause_once();
+        backend.state.lock().recipient_hook = Some(hook);
+        let sending = std::thread::spawn({
+            let core = Arc::clone(&core);
+            move || core.dispatch(1, method, &at)
+        });
+        let waits = entered.recv_timeout(Duration::from_secs(5));
+        assert!(waits.is_ok(), "{method}: {:?}", sending.join().unwrap());
+        core.set_takeover(id, true).unwrap();
+        release.send(()).unwrap();
+        let err = sending.join().unwrap().unwrap_err();
+        assert!(err.message.contains("takeover"), "{method}: {err}");
+        let state = backend.state.lock();
+        assert!(state.post_clicks.is_empty() && state.post_buttons.is_empty());
+        assert!(state.post_scrolls.is_empty() && state.post_chars.is_empty());
+        assert!(state.post_keys.is_empty(), "{method}");
+    }
+}
+
+#[test]
+fn a_window_that_a_late_drag_still_moves_is_not_taken_for_returned() {
+    let (backend, core, id) = given_window();
+    let astray = ScreenRect::new(HOME.x + 60, HOME.y + 60, HOME.width, HOME.height);
+    {
+        let mut state = backend.state.lock();
+        state.windows[0].bounds = astray;
+        state.unresponsive = Some(state.windows[0].hwnd);
+        state.queued_moves.push(astray);
+    }
+    core.end_display_from_ui(id).unwrap();
+    assert_eq!(backend.state.lock().queued_moves, [astray, HOME]);
+    let hwnd = backend.state.lock().windows[0].hwnd;
+    assert!(core.registry.lock().returning.contains_key(&hwnd));
+}
+
+#[test]
+fn a_drag_that_rolls_back_while_its_window_is_checked_does_not_keep_it() {
+    let (backend, core, id) = given_window();
+    let agents = {
+        let mut state = backend.state.lock();
+        let agents = state.windows[0].bounds;
+        state.windows[0].bounds = HOME;
+        state.unresponsive = Some(state.windows[0].hwnd);
+        state.queued_moves.push(agents);
+        state.rolls_back = Some(agents);
+        agents
     };
-    std::thread::sleep(Duration::from_millis(200));
-    backend.state.lock().windows[0].bounds = HOME;
-    drop(held);
-    assert!(agent.join().unwrap().is_err());
-    assert_eq!(backend.state.lock().windows[0].bounds, HOME);
+    assert_ne!(agents, HOME);
+    core.end_display_from_ui(id).unwrap();
+    let state = backend.state.lock();
+    assert!(state.rolls_back.is_none());
+    assert_eq!(state.windows[0].bounds, HOME);
 }

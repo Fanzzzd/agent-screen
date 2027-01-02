@@ -1,12 +1,9 @@
 //! Instance state store and App Notes cache backed by `agent_screen_store::Store`.
 
-use agent_screen_model::app_notes::{AppNote, AppNotes, NoteError};
 use agent_screen_store::{Record, Scope, Store};
-use parking_lot::{Mutex, MutexGuard};
 use serde::{Deserialize, Serialize};
 use std::path::PathBuf;
 use std::sync::OnceLock;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 /// Persisted display ownership and profile binding stored in SQLite via `crates/store`.
 /// Survives consecutive daemon restarts prior to client reconnection, and binds
@@ -18,8 +15,6 @@ pub(crate) struct SavedDisplayMeta {
     pub session_key: String,
     pub profile_token: String,
     pub sway_pid: Option<(u32, u64)>,
-    #[serde(default)]
-    pub in_takeover: bool,
     #[serde(default)]
     pub user_takeover: bool,
     #[serde(default)]
@@ -106,7 +101,6 @@ pub(crate) fn profiles_dir_for_token(token: &str) -> PathBuf {
 /// Acquire an exclusive non-blocking lock for this daemon instance before
 /// starting Web Preview or recovering surviving compositors.
 pub(crate) fn acquire_instance_lock() -> anyhow::Result<std::fs::File> {
-    use std::os::fd::AsRawFd;
     use std::os::unix::fs::PermissionsExt;
 
     let sock = agent_screen_mcp::endpoint::socket_path();
@@ -130,10 +124,7 @@ pub(crate) fn acquire_instance_lock() -> anyhow::Result<std::fs::File> {
         .into_file();
     fs_err::set_permissions(&lock_path, std::fs::Permissions::from_mode(0o600)).ok();
 
-    // SAFETY: `file.as_raw_fd()` is a valid open descriptor owned by `file`.
-    let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
-    if rc != 0 {
-        let err = std::io::Error::last_os_error();
+    if let Err(err) = file.try_lock() {
         anyhow::bail!(
             "another Agent Screen daemon is already running (lock {} held: {err})",
             lock_path.display()
@@ -150,43 +141,6 @@ pub(crate) fn store() -> &'static Store {
         fs_err::create_dir_all(&dir).ok();
         Store::open(&dir, agent_screen_mcp::endpoint::instance().as_deref())
     })
-}
-
-fn notes_cache() -> MutexGuard<'static, AppNotes> {
-    static CACHE: OnceLock<Mutex<AppNotes>> = OnceLock::new();
-    CACHE
-        .get_or_init(|| Mutex::new(store().get().unwrap_or_default()))
-        .lock()
-}
-
-static NOTES_REVISION: AtomicU64 = AtomicU64::new(0);
-
-pub(crate) fn get_app_note(bundle_id: &str) -> Option<AppNote> {
-    notes_cache().get(bundle_id)
-}
-
-pub(crate) fn all_app_notes() -> AppNotes {
-    notes_cache().clone()
-}
-
-pub(crate) fn change_app_notes<T>(
-    mutate: impl FnOnce(&mut AppNotes) -> Result<T, NoteError>,
-) -> Result<T, NoteError> {
-    let mut cache = notes_cache();
-    let mut notes = cache.clone();
-    let result = mutate(&mut notes)?;
-    if notes != *cache {
-        if !store().put(&notes) {
-            tracing::warn!("app notes: couldn't save them; they last until the daemon quits");
-        }
-        *cache = notes;
-        NOTES_REVISION.fetch_add(1, Ordering::Relaxed);
-    }
-    Ok(result)
-}
-
-pub(crate) fn reply_app_note(bundle_id: Option<&str>) -> Option<serde_json::Value> {
-    get_app_note(bundle_id?).map(|note| note.to_json())
 }
 
 #[cfg(test)]
@@ -210,7 +164,6 @@ mod tests {
                 session_key: "sess-a".into(),
                 profile_token: "deadbeef".into(),
                 sway_pid: Some((4242, 999_111)),
-                in_takeover: true,
                 user_takeover: true,
                 help_reason: Some("solve login".into()),
             }],

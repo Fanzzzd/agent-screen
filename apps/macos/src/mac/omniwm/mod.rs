@@ -2,6 +2,7 @@
 //! The file is published before a display or window move; an acknowledgement
 //! for the exact generation gates the operation.
 
+mod desired;
 mod fs;
 #[cfg(test)]
 mod fs_tests;
@@ -13,14 +14,18 @@ mod tests;
 pub(crate) use provider::PROVIDER;
 pub(crate) use publisher::{Reservation, WindowOwnerReservationGuard};
 
+use self::desired::{Desired, Part};
 use self::fs::{
-    ProducerLiveness, read_capability, read_capability_raw, remove_claim_file, sweep_dead_in,
+    CapabilityFile, ProducerLiveness, read_capability, read_capability_raw, sweep_dead_in,
 };
-use self::publisher::{Desired, Publisher};
+use self::publisher::Publisher;
 use crate::mac::claims::OwnerReservationError;
 use agent_screen_model::claims::Claims;
-use agent_screen_model::omniwm_claims::{Capability, DisplayClaim, StartTime, WindowClaim};
-use std::collections::BTreeSet;
+use agent_screen_model::omniwm_claims::{
+    DisplayClaim, StartTime, WindowClaim, capability_is_current,
+};
+use parking_lot::Mutex;
+use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 use std::time::{Duration, Instant};
@@ -90,14 +95,18 @@ fn classify_liveness(
     }
 }
 
+fn process_start(pid: i32) -> Option<StartTime> {
+    agent_screen_mcp::process::identity(i64::from(pid)).map(|identity| StartTime {
+        seconds: identity.start_us / 1_000_000,
+        microseconds: identity.start_us % 1_000_000,
+    })
+}
+
 fn producer_liveness(pid: i32, start_time: StartTime) -> ProducerLiveness {
     if pid <= 0 {
         return ProducerLiveness::Unknown;
     }
-    let observed = agent_screen_mcp::process::identity(i64::from(pid)).map(|identity| StartTime {
-        seconds: identity.start_us / 1_000_000,
-        microseconds: identity.start_us % 1_000_000,
-    });
+    let observed = process_start(pid);
     if observed.is_some() {
         return classify_liveness(observed, start_time, None);
     }
@@ -114,40 +123,86 @@ pub(crate) fn available() -> bool {
     provider_available_with(read_capability(&root()).as_ref(), omniwm_running)
 }
 
-pub(super) fn omniwm_running() -> bool {
-    super::app::is_running("com.barut.OmniWM") || super::app::is_running("com.barut.OmniWM.dev")
+fn omniwm_running() -> Vec<Option<StartTime>> {
+    use objc2_app_kit::NSRunningApplication;
+    use objc2_foundation::NSString;
+
+    static SEEN: Mutex<BTreeMap<i32, StartTime>> = Mutex::new(BTreeMap::new());
+    let mut found = Vec::new();
+    for bundle in ["com.barut.OmniWM", "com.barut.OmniWM.dev"] {
+        for app in &NSRunningApplication::runningApplicationsWithBundleIdentifier(
+            &NSString::from_str(bundle),
+        ) {
+            let launched = app.launchDate().and_then(|date| {
+                let time = Duration::try_from_secs_f64(date.timeIntervalSince1970()).ok()?;
+                Some(StartTime {
+                    seconds: time.as_secs(),
+                    microseconds: u64::from(time.subsec_micros()),
+                })
+            });
+            found.push((app.processIdentifier(), launched));
+        }
+    }
+    still_running(&mut SEEN.lock(), found, process_start)
+}
+
+/// The start times of the instances `found` now or `seen` before that still
+/// run. `NSRunningApplication` now and then finds no instance of an app that
+/// runs, mostly while another app starts or quits.
+fn still_running(
+    seen: &mut BTreeMap<i32, StartTime>,
+    found: Vec<(i32, Option<StartTime>)>,
+    start_of: impl Fn(i32) -> Option<StartTime>,
+) -> Vec<Option<StartTime>> {
+    seen.retain(|&pid, start| start_of(pid) == Some(*start));
+    let mut unread = Vec::new();
+    for (pid, launched) in found {
+        if seen.contains_key(&pid) {
+            continue;
+        }
+        if let Some(start) = start_of(pid) {
+            seen.insert(pid, start);
+        } else {
+            unread.push(launched);
+        }
+    }
+    seen.values().copied().map(Some).chain(unread).collect()
 }
 
 fn provider_available_with(
-    capability: Option<&Capability>,
-    running: impl FnOnce() -> bool,
+    file: Option<&CapabilityFile>,
+    running: impl FnOnce() -> Vec<Option<StartTime>>,
 ) -> bool {
-    capability.is_some() && running()
+    file.is_some_and(|file| capability_is_current(file.modified, &running()))
 }
 
-fn provider_status(capability: Option<Capability>, running: bool) -> Option<Status> {
-    if !running {
+fn provider_status(file: Option<CapabilityFile>, starts: &[Option<StartTime>]) -> Option<Status> {
+    if starts.is_empty() {
         return None;
     }
-    if let Some(capability) = capability {
-        return Some(if capability.supports_version() {
-            Status::Ready
-        } else {
-            Status::Unsupported
-        });
-    }
-    Some(Status::Off)
+    Some(match file {
+        Some(file) if capability_is_current(file.modified, starts) => {
+            if file.capability.supports_version() {
+                Status::Ready
+            } else {
+                Status::Unsupported
+            }
+        }
+        _ => Status::Off,
+    })
 }
 
 pub(crate) fn status() -> Option<Status> {
-    provider_status(read_capability_raw(&root()), omniwm_running())
+    provider_status(read_capability_raw(&root()), &omniwm_running())
 }
 
 /// Remove `OmniWM` claim files left behind by dead Agent Screen processes
 /// (killed or crashed past the panic hook). At start.
 pub(crate) fn sweep_dead() {
-    let own_id = PUBLISHER.get().map(|p| p.state.lock().id.clone());
-    let _ = sweep_dead_in(&root(), own_id.as_deref(), producer_liveness);
+    let own = PUBLISHER.get().map_or_else(Vec::new, |publisher| {
+        publisher.state.lock().producer_ids().to_vec()
+    });
+    let _ = sweep_dead_in(&root(), &own, producer_liveness);
 }
 
 pub(crate) fn start() {
@@ -157,9 +212,12 @@ pub(crate) fn start() {
     let spawned = std::thread::Builder::new()
         .name("omniwm-claims".into())
         .spawn(|| {
-            while !publisher().is_stopped() {
-                watch_tick(&root(), publisher(), || {
-                    crate::mac::claims::with_desired(sync_from_claims)
+            while !publisher().is_closed() {
+                // This thread has no run loop to drain what AppKit autoreleases.
+                objc2::rc::autoreleasepool(|_| {
+                    watch_tick(&root(), publisher(), || {
+                        crate::mac::claims::with_desired(sync_from_claims)
+                    });
                 });
                 std::thread::sleep(WATCH);
             }
@@ -170,8 +228,7 @@ pub(crate) fn start() {
 }
 
 fn watch_tick(root: &Path, publisher: &Publisher, sync: impl FnOnce() -> Result<(), String>) {
-    if read_capability(root).is_some()
-        && publisher.still_running()
+    if publisher.capability(root).is_some()
         && let Err(error) = sync()
     {
         tracing::warn!("omniwm: {error}");
@@ -182,7 +239,7 @@ pub(crate) fn sync_from_claims(claims: &Claims) -> Result<(), String> {
     sync_from_claims_with(
         publisher(),
         claims,
-        super::cg::window_owners,
+        super::cg::recent_window_owners,
         super::cg::display_uuid,
     )
 }
@@ -193,15 +250,21 @@ fn sync_from_claims_with(
     owners: impl FnOnce() -> Option<std::collections::HashMap<u32, i32>>,
     display_uuid: impl Fn(u32) -> Option<String>,
 ) -> Result<(), String> {
-    if publisher.is_stopped() {
+    if publisher.is_closed() {
         return Ok(());
     }
-    let has_capability = {
-        let client = publisher.state.lock();
-        read_capability(&client.root).is_some()
-    };
-    if !has_capability {
-        return Ok(());
+    {
+        let mut client = publisher.state.lock();
+        if publisher.capability(&client.root).is_none() {
+            // A reservation can publish before the first watch tick after recovery.
+            // The same session may return, so keep owner pins until withdrawal is acknowledged.
+            let displays: BTreeSet<u32> = claims.displays().collect();
+            let windows: BTreeSet<u32> = claims.windows().map(|(id, _)| id).collect();
+            client.display_uuids.retain(|id, _| displays.contains(id));
+            client.desired.displays.retain(|d| displays.contains(&d.id));
+            client.desired.windows.retain(|w| windows.contains(&w.id));
+            return Ok(());
+        }
     }
     sync_with_inventory_and_uuids(publisher, claims, owners(), display_uuid)
 }
@@ -225,7 +288,7 @@ fn sync_with_inventory_and_uuids(
         return Ok(());
     };
     let mut client = publisher.state.lock();
-    client.clear_acknowledged_withdrawals();
+    publisher.clear_acknowledged_withdrawals(&mut client);
 
     let ids: BTreeSet<u32> = claims.displays().collect();
     client.display_uuids.retain(|id, _| ids.contains(id));
@@ -243,6 +306,8 @@ fn sync_with_inventory_and_uuids(
     }
 
     let claimed: BTreeSet<u32> = claims.windows().map(|(id, _)| id).collect();
+    client.aside.retain(|id| claimed.contains(id));
+    client.refused.retain(|id| claimed.contains(id));
     let mut windows = Vec::new();
     for id in &claimed {
         let Some(&owner_pid) = owners.get(id) else {
@@ -273,9 +338,11 @@ fn sync_with_inventory_and_uuids(
     if desired != client.desired {
         client.desired = desired;
     }
-    let written = publisher.write_locked(&mut client).map(|_| ());
-    client.clear_acknowledged_withdrawals();
-    written
+    // Displays first: a window's display is claimed by the time the window is.
+    let displays = publisher.write_locked(&mut client, Part::Displays);
+    let windows = publisher.write_locked(&mut client, Part::Windows);
+    publisher.clear_acknowledged_withdrawals(&mut client);
+    displays.and(windows).map(|_| ())
 }
 
 pub(crate) fn reserve_display(name: &str, serial: u32) -> Result<Option<Reservation>, String> {
@@ -307,19 +374,4 @@ pub(crate) fn wait_window(window: u32) -> Result<(), String> {
         ),
     }
     result
-}
-
-pub(crate) fn delete() {
-    let publisher = publisher();
-    let mut client = publisher.state.lock();
-    remove_claim_file(&client.root, &client.id);
-    client.last = None;
-    client.active_window_owners.clear();
-    client.retired_windows.clear();
-}
-
-pub(crate) fn shutdown() {
-    let publisher = publisher();
-    publisher.mark_stopped();
-    delete();
 }

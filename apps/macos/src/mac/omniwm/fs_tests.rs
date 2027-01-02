@@ -4,6 +4,7 @@ use super::fs::{
 };
 use super::publisher::format_wait_budget;
 use super::*;
+use crate::mac::claims::gate::Gate;
 use agent_screen_model::omniwm_claims::{
     Acknowledgement, ClaimDocument, PROTOCOL, ProducerIdentity, StartTime, VERSION, WindowClaim,
 };
@@ -31,8 +32,8 @@ fn secure_root() -> tempfile::TempDir {
     root
 }
 
-fn read_doc(root: &Path, publisher: &Publisher) -> ClaimDocument {
-    let id = publisher.state.lock().id.clone();
+fn read_doc(root: &Path, publisher: &Publisher, part: Part) -> ClaimDocument {
+    let id = publisher.state.lock().producer(part).id.clone();
     serde_json::from_slice(&fs_err::read(claim_path(root, "v1/claims", &id)).unwrap()).unwrap()
 }
 
@@ -58,7 +59,7 @@ fn write_atomic_rejects_symlink_dirs_loose_modes_and_destination_symlinks() {
     // Pre-existing predictable `.producer.tmp` symlink must never be followed or truncated.
     let predictable_tmp = temp.path().join("v1/claims/.PRODUCER.tmp");
     symlink(&victim, &predictable_tmp).unwrap();
-    write_atomic(temp.path(), "v1/claims", "PRODUCER", b"{}").unwrap();
+    write_atomic(temp.path(), "v1/claims", "PRODUCER", b"{}", &Gate::new()).unwrap();
     assert_eq!(fs_err::read(&victim).unwrap(), b"untouched");
 
     // Direct exclusive temp creation on a symlink must fail without touching its target.
@@ -68,7 +69,7 @@ fn write_atomic_rejects_symlink_dirs_loose_modes_and_destination_symlinks() {
     // Destination symlink is rejected.
     let dest_link = temp.path().join("v1/claims/LINKED.json");
     symlink(&victim, &dest_link).unwrap();
-    let err = write_atomic(temp.path(), "v1/claims", "LINKED", b"{}").unwrap_err();
+    let err = write_atomic(temp.path(), "v1/claims", "LINKED", b"{}", &Gate::new()).unwrap_err();
     assert!(err.contains("symlink"), "{err}");
     assert_eq!(fs_err::read(&victim).unwrap(), b"untouched");
 
@@ -78,7 +79,7 @@ fn write_atomic_rejects_symlink_dirs_loose_modes_and_destination_symlinks() {
         std::fs::Permissions::from_mode(0o755),
     )
     .unwrap();
-    let err = write_atomic(temp.path(), "v1/claims", "PRODUCER", b"{}").unwrap_err();
+    let err = write_atomic(temp.path(), "v1/claims", "PRODUCER", b"{}", &Gate::new()).unwrap_err();
     assert!(err.contains("0755"), "{err}");
 
     // Symlinked claims directory is rejected.
@@ -86,7 +87,7 @@ fn write_atomic_rejects_symlink_dirs_loose_modes_and_destination_symlinks() {
     fs_err::set_permissions(real_dir.path(), std::fs::Permissions::from_mode(0o700)).unwrap();
     fs_err::remove_dir_all(temp.path().join("v1/claims")).unwrap();
     symlink(real_dir.path(), temp.path().join("v1/claims")).unwrap();
-    let err = write_atomic(temp.path(), "v1/claims", "PRODUCER", b"{}").unwrap_err();
+    let err = write_atomic(temp.path(), "v1/claims", "PRODUCER", b"{}", &Gate::new()).unwrap_err();
     assert!(err.contains("symlink"), "{err}");
 }
 
@@ -143,8 +144,8 @@ fn capability_and_ack_reads_reject_symlinks_and_loose_directories() {
 #[test]
 fn reused_window_id_with_different_pid_requires_acked_withdrawal_first() {
     let temp = secure_root();
-    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| true));
-    let id = publisher.state.lock().id.clone();
+    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| vec![None]));
+    let id = publisher.state.lock().windows.id.clone();
 
     let mut claims = Claims::new();
     claims.add_display(5);
@@ -152,7 +153,7 @@ fn reused_window_id_with_different_pid_requires_acked_withdrawal_first() {
 
     // Gen 1: claim window 7 owned by PID 100.
     sync_with_inventory(&publisher, &claims, Some(HashMap::from([(7, 100)]))).unwrap();
-    let gen1 = read_doc(temp.path(), &publisher);
+    let gen1 = read_doc(temp.path(), &publisher, Part::Windows);
     assert_eq!(gen1.generation, 1);
     assert_eq!(
         gen1.windows,
@@ -165,7 +166,7 @@ fn reused_window_id_with_different_pid_requires_acked_withdrawal_first() {
 
     // Same window ID 7 is now owned by PID 200: must withdraw first, never inherit PID 100's claim.
     sync_with_inventory(&publisher, &claims, Some(HashMap::from([(7, 200)]))).unwrap();
-    let gen2 = read_doc(temp.path(), &publisher);
+    let gen2 = read_doc(temp.path(), &publisher, Part::Windows);
     assert_eq!(gen2.generation, 2);
     assert!(
         gen2.windows.is_empty(),
@@ -174,14 +175,14 @@ fn reused_window_id_with_different_pid_requires_acked_withdrawal_first() {
 
     // Repeated sync before withdrawal is acknowledged must keep window 7 withdrawn.
     sync_with_inventory(&publisher, &claims, Some(HashMap::from([(7, 200)]))).unwrap();
-    let still_gen2 = read_doc(temp.path(), &publisher);
+    let still_gen2 = read_doc(temp.path(), &publisher, Part::Windows);
     assert_eq!(still_gen2.generation, 2);
     assert!(still_gen2.windows.is_empty());
 
     // Once OmniWM acknowledges gen 2's withdrawal, replacement claim for PID 200 can publish.
     write_applied_ack(temp.path(), &id, &gen2);
     sync_with_inventory(&publisher, &claims, Some(HashMap::from([(7, 200)]))).unwrap();
-    let gen3 = read_doc(temp.path(), &publisher);
+    let gen3 = read_doc(temp.path(), &publisher, Part::Windows);
     assert_eq!(gen3.generation, 3);
     assert_eq!(
         gen3.windows,
@@ -196,7 +197,7 @@ fn reused_window_id_with_different_pid_requires_acked_withdrawal_first() {
 fn sync_from_claims_skips_window_scan_without_capability() {
     let temp = secure_root();
     fs_err::remove_file(temp.path().join("capability.json")).unwrap();
-    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| true));
+    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| vec![None]));
     let mut claims = Claims::new();
     claims.add_display(5);
     claims.claim(7, 5);
@@ -220,7 +221,7 @@ fn sync_from_claims_skips_window_scan_without_capability() {
 #[test]
 fn display_uuid_cache_does_not_pin_none_permanently() {
     let temp = secure_root();
-    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| true));
+    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| vec![None]));
     let mut claims = Claims::new();
     claims.add_display(42);
     let calls = Cell::new(0usize);
@@ -231,11 +232,14 @@ fn display_uuid_cache_does_not_pin_none_permanently() {
     };
 
     sync_with_inventory_and_uuids(&publisher, &claims, Some(HashMap::new()), lookup).unwrap();
-    assert_eq!(read_doc(temp.path(), &publisher).displays[0].uuid, None);
+    assert_eq!(
+        read_doc(temp.path(), &publisher, Part::Displays).displays[0].uuid,
+        None
+    );
 
     sync_with_inventory_and_uuids(&publisher, &claims, Some(HashMap::new()), lookup).unwrap();
     assert_eq!(
-        read_doc(temp.path(), &publisher).displays[0]
+        read_doc(temp.path(), &publisher, Part::Displays).displays[0]
             .uuid
             .as_deref(),
         Some("UUID-42")
@@ -304,7 +308,7 @@ fn sweep_dead_removes_only_definitely_dead_agent_screen_claim_files() {
     let link_path = claim_path(temp.path(), "v1/claims", "LINK-PROD");
     symlink(&outside, &link_path).unwrap();
 
-    let removed = sweep_dead_in(temp.path(), None, |pid, start| match (pid, start.seconds) {
+    let removed = sweep_dead_in(temp.path(), &[], |pid, start| match (pid, start.seconds) {
         (1234, 200) => ProducerLiveness::Alive,
         (5678, 300) => ProducerLiveness::Unknown,
         _ => ProducerLiveness::Dead,
@@ -357,12 +361,12 @@ fn sweep_dead_removes_only_definitely_dead_agent_screen_claim_files() {
 #[test]
 fn confirm_before_caps_wait_window_deadline_and_reports_actual_budget() {
     let temp = secure_root();
-    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| true));
+    let publisher = Publisher::with_running(temp.path().to_path_buf(), Arc::new(|| vec![None]));
     publisher.state.lock().desired.windows.push(WindowClaim {
         id: 7,
         owner_pid: 99,
     });
-    publisher.publish().unwrap();
+    publisher.publish(Part::Windows).unwrap();
 
     let started = Instant::now();
     let _budget = crate::mac::claims::confirm_before(started + Duration::from_millis(80));
@@ -392,7 +396,16 @@ fn reserve_window_owner_distinguishes_transient_unavailability_from_refusal() {
     let temp = secure_root();
     let publisher = Arc::new(Publisher::with_running(
         temp.path().to_path_buf(),
-        Arc::new(|| false),
+        Arc::new({
+            let claims = temp.path().join("v1/claims");
+            move || {
+                if fs_err::read_dir(&claims).unwrap().next().is_none() {
+                    vec![None]
+                } else {
+                    vec![]
+                }
+            }
+        }),
     ));
     let Err(err) = publisher.reserve_window_owner(4242) else {
         panic!("stopped OmniWM must fail reservation wait");

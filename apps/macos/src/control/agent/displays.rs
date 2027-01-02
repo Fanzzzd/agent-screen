@@ -2,6 +2,7 @@
 
 pub(super) mod changes;
 pub(super) mod end;
+pub(super) mod finish;
 pub(super) mod lifetime;
 
 use super::Args;
@@ -168,7 +169,7 @@ async fn claim_adopted_windows(core: &Entity<Core>, id: DisplayId, cx: &mut Asyn
     off(cx, move || {
         for w in windows::on_display(id) {
             if started.contains(&w.target.pid) {
-                crate::mac::claims::claim(w.target.window_id, id);
+                crate::mac::claims::claim_confirmed(w.target.window_id, id);
             }
         }
     })
@@ -379,9 +380,8 @@ pub(super) fn describe<H>(d: &crate::model::Display<H>, reused: bool) -> Value {
 pub(super) fn sync_user_made(c: &mut Core, id: DisplayId) {
     let made: Vec<u32> = c
         .kept_catches
-        .iter()
-        .filter(|(display, _)| *display == id)
-        .flat_map(|(_, k)| k.skipped())
+        .on(id)
+        .flat_map(crate::mac::catch::Catch::skipped)
         .collect();
     if let Some(d) = c.displays.get_mut(id) {
         d.user_made.extend(made);

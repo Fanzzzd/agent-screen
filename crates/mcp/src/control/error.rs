@@ -1,5 +1,5 @@
 use super::Object;
-use serde_json::Value;
+use serde_json::{Value, json};
 
 /// Control-socket error codes dispatched on by `crates/mcp` (ADR 0005).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -53,6 +53,7 @@ impl ControlError {
         }
     }
 
+    #[must_use]
     pub fn with_current_run(mut self, current_run: bool) -> Self {
         self.current_run = current_run;
         self
@@ -71,6 +72,7 @@ impl ControlError {
         self
     }
 
+    #[must_use]
     pub fn with_queue(mut self, queue: Option<Vec<Value>>) -> Self {
         self.queue = queue;
         self
@@ -80,8 +82,35 @@ impl ControlError {
         Self::new("invalid", message)
     }
 
+    pub fn not_found(message: impl Into<String>) -> Self {
+        Self::new("not_found", message)
+    }
+
+    pub fn takeover(message: impl Into<String>) -> Self {
+        Self::new("takeover", message)
+    }
+
+    pub fn failed(message: impl Into<String>) -> Self {
+        Self::new("failed", message)
+    }
+
     pub fn cancelled() -> Self {
-        Self::new("failed", "the call was cancelled")
+        Self::failed("the call was cancelled")
+    }
+
+    /// The `error` object of a reply on the wire.
+    pub fn into_wire(self) -> Value {
+        let mut error = json!({ "code": self.code, "message": self.message });
+        if self.current_run {
+            error["currentRun"] = json!(true);
+        }
+        if let Some(queue) = self.queue {
+            error["queue"] = json!(queue);
+        }
+        if let (Some(turns), Value::Object(error)) = (self.turns, &mut error) {
+            error.extend(*turns);
+        }
+        error
     }
 
     pub fn code_kind(&self) -> ErrorCode {

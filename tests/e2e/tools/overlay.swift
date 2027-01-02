@@ -1,10 +1,11 @@
 // The Rust runner sends one localized line per transition. A phone
 // instruction stays visible until the next phone instruction or result.
-// hide/show bracket captures. The helper never takes a click or focus.
+// hide/show bracket captures. The helper never takes focus, and takes clicks
+// only on the card that asks to start (`ask`), whose answer it prints.
 import AppKit
 
 let app = NSApplication.shared
-app.setActivationPolicy(.accessory)
+app.setActivationPolicy(.prohibited)
 
 /// Not one of Agent Screen's displays (vendor 0x5353, as
 /// `mac::cg::is_agent_screen`) or AeroSpace's closet (vendor 0x4145,
@@ -15,6 +16,52 @@ func real(_ screen: NSScreen) -> Bool {
   let id = CGDirectDisplayID(number.uint32Value)
   let vendor = CGDisplayVendorNumber(id)
   return vendor != 0x5353 && !(vendor == 0x4145 && CGDisplayModelNumber(id) == 1)
+}
+
+/// A button of the card that asks to start. It takes the first click with
+/// the user's app still in front, where a bezeled button would look disabled.
+final class Pill: NSButton {
+  var act: () -> Void = {}
+  private var rest = NSColor.clear
+
+  init(_ text: String, primary: Bool, act: @escaping () -> Void) {
+    super.init(frame: .zero)
+    self.act = act
+    isBordered = false
+    wantsLayer = true
+    layer?.cornerCurve = .continuous
+    layer?.cornerRadius = 16
+    rest = primary ? .controlAccentColor : .quaternaryLabelColor
+    font = .monospacedDigitSystemFont(ofSize: 13, weight: primary ? .semibold : .medium)
+    contentTintColor = primary ? .white : .labelColor
+    say(text)
+    target = self
+    action = #selector(clicked)
+    paint(rest)
+    addTrackingArea(NSTrackingArea(rect: .zero,
+      options: [.mouseEnteredAndExited, .activeAlways, .inVisibleRect], owner: self))
+  }
+
+  required init?(coder: NSCoder) { nil }
+
+  func say(_ text: String) {
+    attributedTitle = NSAttributedString(string: text, attributes: [
+      .font: font as Any, .foregroundColor: contentTintColor as Any,
+    ])
+  }
+
+  private func paint(_ color: NSColor) {
+    effectiveAppearance.performAsCurrentDrawingAppearance {
+      layer?.backgroundColor = color.cgColor
+    }
+  }
+
+  @objc private func clicked() { act() }
+  override func acceptsFirstMouse(for event: NSEvent?) -> Bool { true }
+  override func mouseEntered(with event: NSEvent) {
+    paint(rest.blended(withFraction: 0.18, of: .labelColor) ?? rest)
+  }
+  override func mouseExited(with event: NSEvent) { paint(rest) }
 }
 
 /// One screen's copy of the sign.
@@ -30,6 +77,7 @@ final class Copy {
   let label = NSTextField(labelWithString: "")
   let clock = NSTextField(labelWithString: "")
   let rail = NSView()
+  var pills: [Pill] = []
   let leading: Bool
 
   init(_ screen: NSScreen) {
@@ -68,6 +116,47 @@ final class Copy {
     box.layer?.borderColor = NSColor.separatorColor.cgColor
     panel.invalidateShadow()
     for view in box.subviews { view.isHidden = false }
+    pills.forEach { $0.removeFromSuperview() }
+    pills = []
+    panel.ignoresMouseEvents = true
+  }
+
+  /// The card that asks to start, sliding in at the top right as macOS's
+  /// notifications do. `later` pairs each snooze button's text with its act.
+  func ask(_ heading: String, _ what: String, _ needs: String,
+           start: (String, () -> Void), later: [(String, () -> Void)]) {
+    let f = screen.visibleFrame
+    let w = min(380, f.width - 32)
+    let h: CGFloat = 138
+    let rect = NSRect(x: f.maxX - w - 16, y: f.maxY - h - 16, width: w, height: h)
+    surface(rect, radius: 22)
+    for view in [clock, rail] { view.isHidden = true }
+    mark("cursorarrow.motionlines", color: .controlAccentColor, y: h - 60)
+    title.frame = NSRect(x: 70, y: h - 39, width: w - 88, height: 22)
+    title.font = .systemFont(ofSize: 15, weight: .semibold)
+    title.alignment = .left
+    title.stringValue = "\(heading) · \(what)"
+    title.lineBreakMode = .byTruncatingTail
+    label.alignment = .left
+    label.frame = NSRect(x: 70, y: h - 60, width: w - 88, height: 19)
+    label.stringValue = needs
+    detail.isHidden = true
+    let primary = Pill(start.0, primary: true, act: start.1)
+    pills = later.map { Pill($0.0, primary: false, act: $0.1) } + [primary]
+    let pitch = (w - 36 + 8) / CGFloat(pills.count)
+    for (i, pill) in pills.enumerated() {
+      pill.frame = NSRect(x: 18 + CGFloat(i) * pitch, y: 18, width: pitch - 8, height: 32)
+      box.addSubview(pill)
+    }
+    panel.ignoresMouseEvents = false
+    panel.alphaValue = 0
+    panel.setFrameOrigin(NSPoint(x: rect.minX + 24, y: rect.minY))
+    NSAnimationContext.runAnimationGroup { context in
+      context.duration = 0.28
+      context.timingFunction = CAMediaTimingFunction(name: .easeOut)
+      panel.animator().alphaValue = 1
+      panel.animator().setFrame(rect, display: true)
+    }
   }
 
   func mark(_ symbol: String, color: NSColor, y: CGFloat) {
@@ -256,6 +345,63 @@ func badge(_ text: String) {
   if !hidden { show() }
 }
 
+/// Seconds since the user last clicked, dragged, pressed a key or scrolled; 0
+/// while they hold a mouse button. Pointer moves don't count: some utilities move it on a timer to keep the Mac awake.
+func still() -> Double {
+  let buttons = (0..<32).compactMap { CGMouseButton(rawValue: $0) }
+  if buttons.contains(where: { CGEventSource.buttonState(.hidSystemState, button: $0) }) { return 0 }
+  let acts: [CGEventType] = [
+    .leftMouseDown, .rightMouseDown, .otherMouseDown, .leftMouseUp, .rightMouseUp, .otherMouseUp,
+    .keyDown, .flagsChanged, .scrollWheel,
+  ]
+  return acts.map {
+    CGEventSource.secondsSinceLastEventType(.hidSystemState, eventType: $0)
+  }.min() ?? 0
+}
+
+func locked() -> Bool {
+  let session = CGSessionCopyCurrentDictionary() as? [String: Any]
+  return session?["CGSSessionScreenIsLocked"] as? Bool ?? false
+}
+
+/// Ask to start on the user's screen, then print "start": when they click
+/// Start, or once the card was up and the unlocked Mac unused for 60 s. A
+/// snooze button takes the card away and brings it back later.
+func ask(_ words: [String]) {
+  guard words.count == 6 else { return }
+  counting += 1
+  let mine = counting
+  wide = false
+  home = yours()
+  let snooze = { (minutes: Double) in
+    counting += 1
+    let snoozed = counting
+    copies.forEach { $0.panel.orderOut(nil) }
+    DispatchQueue.main.asyncAfter(wallDeadline: .now() + minutes * 60) {
+      if snoozed == counting { ask(words) }
+    }
+  }
+  let start = {
+    badge(words[2])
+    print("start")
+    fflush(stdout)
+  }
+  home.ask(words[0], words[1], words[2], start: (words[3], start),
+           later: [(words[4], { snooze(10) }), (words[5], { snooze(60) })])
+  show()
+  var since = ProcessInfo.processInfo.systemUptime
+  func tick() {
+    guard mine == counting else { return }
+    let now = ProcessInfo.processInfo.systemUptime
+    if locked() { since = now }
+    let left = Int(ceil(60 - min(now - since, still())))
+    if left <= 0 { return start() }
+    home.pills.last?.say("\(words[3]) (\(left))")
+    DispatchQueue.main.asyncAfter(deadline: .now() + 0.25, execute: tick)
+  }
+  tick()
+}
+
 /// Off the screen, then "hidden" on stdout once WindowServer stops listing
 /// any copy, so a capture taken next can't show it.
 func hide() {
@@ -297,6 +443,7 @@ func perform(_ raw: Substring) {
     let fields = raw.dropFirst(6).split(separator: "\t", maxSplits: 1).map(String.init)
     name = fields.first ?? ""
     badge(fields.count == 2 ? fields[1] : "")
+  case "ask": ask(raw.dropFirst(4).components(separatedBy: "\t"))
   case "phone": phoneGuide(raw)
   case "checks":
     checks = "✓ \(rest(1))" + (rest(2) == "0" ? "" : "   ✕ \(rest(2))")

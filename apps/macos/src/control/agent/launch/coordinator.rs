@@ -6,7 +6,7 @@ use super::super::displays::sync_user_made;
 use super::super::windows::strays::undecided;
 use super::Launched;
 use crate::control::server::ControlError;
-use crate::core::{Core, DroppedLaunch};
+use crate::core::{Core, DroppedLaunch, LaunchAuth};
 use crate::mac::catch::MoveGuard;
 use crate::mac::windows;
 use crate::model::{DisplayId, DisplayKind, WindowId};
@@ -22,26 +22,24 @@ use std::path::Path;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-/// RAII ownership guard for an in-flight launch ticket. If the async launch
-/// future drops mid-await (client disconnect or cancellation), `Drop` queues
-/// cleanup on `Core::dropped_launches` so bundle slots and paused catches never
-/// leak.
+/// Dropping an unfinished ticket revokes movement immediately. Core reclaims
+/// the execution slot and paused catches on the main thread.
 pub(super) struct LaunchTicket {
     pub(super) id: LaunchId,
     pub(super) display_id: DisplayId,
     pub(super) display_lifetime: u64,
     dropped: Arc<Mutex<Vec<DroppedLaunch>>>,
     paused_pids: Vec<i32>,
-    armed: bool,
+    auth: Option<Arc<LaunchAuth>>,
 }
 
 impl LaunchTicket {
-    #[cfg(test)]
-    pub(super) fn for_test(
+    pub(super) fn new(
         id: LaunchId,
         display_id: DisplayId,
         display_lifetime: u64,
         dropped: Arc<Mutex<Vec<DroppedLaunch>>>,
+        auth: Arc<LaunchAuth>,
     ) -> Self {
         Self {
             id,
@@ -49,7 +47,7 @@ impl LaunchTicket {
             display_lifetime,
             dropped,
             paused_pids: Vec::new(),
-            armed: true,
+            auth: Some(auth),
         }
     }
 
@@ -58,14 +56,15 @@ impl LaunchTicket {
     }
 
     pub(super) fn disarm(&mut self) -> Vec<i32> {
-        self.armed = false;
+        self.auth.take();
         std::mem::take(&mut self.paused_pids)
     }
 }
 
 impl Drop for LaunchTicket {
     fn drop(&mut self) {
-        if self.armed {
+        if let Some(auth) = self.auth.take() {
+            auth.revoke();
             self.dropped.lock().push(DroppedLaunch {
                 id: self.id,
                 paused_pids: std::mem::take(&mut self.paused_pids),
@@ -96,7 +95,7 @@ pub(super) fn deadline_from_instant(core: &Core, started: Instant, span: Duratio
 )]
 pub(super) async fn claim_launch_ticket(
     core: &Entity<Core>,
-    id: DisplayId,
+    (id, expected): (DisplayId, Option<u64>),
     name: &str,
     path: &Path,
     bundle_id: Option<String>,
@@ -107,7 +106,11 @@ pub(super) async fn claim_launch_ticket(
 ) -> Result<LaunchTicket, ControlError> {
     let (lifetime, session_key, dropped) = core.update(cx, |c, _| {
         c.drain_dropped_launches();
-        let Some(d) = c.displays.get(id) else {
+        let Some(d) = c
+            .displays
+            .get(id)
+            .filter(|d| Some(d.lifetime) == expected)
+        else {
             return Err(ended_during_lifetime_in(c, id, None));
         };
         if d.is_ended() {
@@ -147,43 +150,30 @@ pub(super) async fn claim_launch_ticket(
     for _ in 0..450 {
         let attempt = core.update(cx, |c, _| {
             c.drain_dropped_launches();
-            if !c.displays.is_same_live_display(id, lifetime) {
+            let Some(live) = c.live_flag(id, lifetime) else {
                 return Err(ended_during_lifetime_in(
                     c,
                     id,
                     Some((DisplayKind::Virtual, lifetime)),
                 ));
-            }
+            };
             if c.displays.get(id).is_some_and(|d| d.takeover) {
-                let now_ms = c.elapsed_ms();
-                c.launches.record_terminal(
+                c.update_launches(|launches, now_ms| launches.record_terminal(
                     spec.clone(),
                     LaunchOutcome::UserIntervened {
                         intervention: UserIntervention::DisplayTakeover,
                     },
                     now_ms,
-                );
+                ));
                 return Err(ControlError::takeover(format!(
                     "the user is operating display {id}. Call wait_for_control to wait until they hand it back."
                 )));
             }
-            let now_ms = c.elapsed_ms();
-            let res = c.launches.try_begin(spec.clone(), now_ms);
-            if let Ok(launch_id) = res {
-                let _ = c.register_launch_auth(launch_id, id, lifetime);
-            }
-            Ok(res)
+            Ok(c.begin_launch(spec.clone(), live))
         })?;
         match attempt {
-            Ok(launch_id) => {
-                return Ok(LaunchTicket {
-                    id: launch_id,
-                    display_id: id,
-                    display_lifetime: lifetime,
-                    dropped,
-                    paused_pids: Vec::new(),
-                    armed: true,
-                });
+            Ok((launch_id, auth)) => {
+                return Ok(LaunchTicket::new(launch_id, id, lifetime, dropped, auth));
             }
             Err(BeginError::SlotBusy { .. }) => {
                 cx.background_executor()
@@ -194,14 +184,15 @@ pub(super) async fn claim_launch_ticket(
     }
 
     core.update(cx, |c, _| {
-        let now_ms = c.elapsed_ms();
-        c.launches.record_terminal(
-            spec,
-            LaunchOutcome::TimedOut {
-                stage: TimeoutStage::LaunchSlot,
-            },
-            now_ms,
-        );
+        c.update_launches(|launches, now_ms| {
+            launches.record_terminal(
+                spec,
+                LaunchOutcome::TimedOut {
+                    stage: TimeoutStage::LaunchSlot,
+                },
+                now_ms,
+            )
+        });
     });
     Err(ControlError::failed(format!(
         "another session is still launching {name}; try again shortly"
@@ -217,7 +208,6 @@ pub(super) fn launch_move_guard(
     id: DisplayId,
     display_lifetime: u64,
     user_since: Option<(i32, Instant)>,
-    check_live_process: bool,
     cx: &mut AsyncApp,
 ) -> MoveGuard {
     let handle = core.update(cx, |c, _| {
@@ -226,9 +216,10 @@ pub(super) fn launch_move_guard(
         {
             return None;
         }
-        let req = c.launches.get(launch_id)?;
+        let req = c.launches().get(launch_id)?;
         if req.display_id != id
             || req.display_lifetime != display_lifetime
+            || user_since.is_some_and(|(pid, _)| req.app.pid != Some(pid))
             || req.is_late_window_revoked()
         {
             return None;
@@ -237,7 +228,7 @@ pub(super) fn launch_move_guard(
         Some((auth, c.forwarder(id)))
     });
     match handle {
-        Some((auth, forwarder)) => auth.move_guard(forwarder, user_since, check_live_process),
+        Some((auth, forwarder)) => auth.move_guard(forwarder, user_since),
         None => Arc::new(|| false),
     }
 }
@@ -255,34 +246,33 @@ pub(super) fn check_launch_gate(
 ) -> Result<Option<Launched>, ControlError> {
     core.update(cx, |c, _| {
         if !c.displays.is_same_live_display(id, display_lifetime) {
-            let now_ms = c.elapsed_ms();
-            let _ = c.launches.note_display_ended(id, display_lifetime, now_ms);
-            c.sync_launch_auth(launch_id);
+            c.update_launches(|launches, now| {
+                launches.note_display_ended(id, display_lifetime, now)
+            });
             return Err(ended_during_lifetime_in(
                 c,
                 id,
                 Some((DisplayKind::Virtual, display_lifetime)),
             ));
         }
-        if let Some(intervention) = c.launches.user_intervention(launch_id) {
-            c.sync_launch_auth(launch_id);
+        if let Some(intervention) = c.launches().user_intervention(launch_id) {
             return Ok(Some(Launched::user_intervened(was_running, intervention)));
         }
         if c.displays.get(id).is_some_and(|d| d.takeover) {
-            let now_ms = c.elapsed_ms();
-            c.launches
-                .note_user_intervened(launch_id, UserIntervention::DisplayTakeover, now_ms);
-            c.sync_launch_auth(launch_id);
+            c.update_launches(|launches, now| {
+                launches.note_user_intervened(launch_id, UserIntervention::DisplayTakeover, now)
+            });
             return Ok(Some(Launched::user_intervened(
                 was_running,
                 UserIntervention::DisplayTakeover,
             )));
         }
-        if c.launches
-            .get(launch_id)
-            .is_none_or(|r| r.is_late_window_revoked() || r.is_settled())
-        {
-            c.sync_launch_auth(launch_id);
+        if c.launches().get(launch_id).is_none_or(|r| {
+            r.display_id != id
+                || r.display_lifetime != display_lifetime
+                || r.is_late_window_revoked()
+                || r.is_settled()
+        }) {
             return Err(ControlError::failed(
                 "launch was cancelled before completion",
             ));
@@ -297,14 +287,12 @@ pub(super) fn record_reservation_refused(
     message: &str,
     cx: &mut AsyncApp,
 ) {
-    let reason = message.to_string();
     core.update(cx, |c, _| {
-        let now_ms = c.elapsed_ms();
-        let _ = c
-            .launches
-            .finish_failed(launch_id, FailureKind::ReservationRefused, reason, now_ms)
-            .ok();
-        c.sync_launch_auth(launch_id);
+        c.update_launches(|launches, now| {
+            let _ = launches
+                .finish_failed(launch_id, FailureKind::ReservationRefused, message, now)
+                .ok();
+        });
     });
 }
 
@@ -315,21 +303,18 @@ pub(super) fn record_pid_start_failure(
     message: &str,
     cx: &mut AsyncApp,
 ) {
-    let reason = message.to_string();
     core.update(cx, |c, _| {
-        let now_ms = c.elapsed_ms();
-        if locked {
-            let _ = c
-                .launches
-                .finish_failed(launch_id, FailureKind::ScreenLocked, reason, now_ms)
-                .ok();
-        } else {
-            let _ = c
-                .launches
-                .finish_timed_out(launch_id, TimeoutStage::ProcessStart, None, now_ms)
-                .ok();
-        }
-        c.sync_launch_auth(launch_id);
+        c.update_launches(|launches, now| {
+            if locked {
+                let _ = launches
+                    .finish_failed(launch_id, FailureKind::ScreenLocked, message, now)
+                    .ok();
+            } else {
+                let _ = launches
+                    .finish_timed_out(launch_id, TimeoutStage::ProcessStart, None, now)
+                    .ok();
+            }
+        });
     });
 }
 
@@ -352,33 +337,31 @@ pub(super) fn bind_launch_process(
 ) -> Result<(), ControlError> {
     let doc = process.document.map(|d| d.to_string_lossy().into_owned());
     core.update(cx, |c, _| {
-        let now_ms = c.elapsed_ms();
-        let res = c.launches.bind_process_checked(
-            launch_id,
-            process.pid,
-            process.bundle_id,
-            process.live_identity,
-            process.was_running,
-            process.mode,
-        );
-        if let Err(err) = res {
-            if matches!(err, LaunchTransitionError::ProcessRebindMismatch { .. }) {
-                let msg = "target app restarted or changed process identity during launch";
-                let _ = c
-                    .launches
-                    .finish_failed(launch_id, FailureKind::ProcessExited, msg, now_ms)
-                    .ok();
+        c.update_launches(|launches, now_ms| {
+            let res = launches.bind_process_checked(
+                launch_id,
+                process.pid,
+                process.bundle_id,
+                process.live_identity,
+                process.was_running,
+                process.mode,
+            );
+            if let Err(err) = res {
+                if matches!(err, LaunchTransitionError::ProcessRebindMismatch { .. }) {
+                    let msg = "target app restarted or changed process identity during launch";
+                    let _ = launches
+                        .finish_failed(launch_id, FailureKind::ProcessExited, msg, now_ms)
+                        .ok();
+                }
+                return Err(ControlError::failed(
+                    "target app restarted or changed process identity during launch",
+                ));
             }
-            c.sync_launch_auth(launch_id);
-            return Err(ControlError::failed(
-                "target app restarted or changed process identity during launch",
-            ));
-        }
-        if doc.is_some() {
-            let _ = c.launches.bind_document(launch_id, doc).ok();
-        }
-        c.sync_launch_auth(launch_id);
-        Ok(())
+            if doc.is_some() {
+                let _ = launches.bind_document(launch_id, doc).ok();
+            }
+            Ok(())
+        })
     })
 }
 
@@ -387,7 +370,7 @@ pub(super) fn bind_launch_process(
 /// paused catches when `launch` finishes.
 pub(super) fn settle_launch_ticket(
     core: &Entity<Core>,
-    ticket: &mut LaunchTicket,
+    mut ticket: LaunchTicket,
     result: Result<Launched, ControlError>,
     cx: &mut AsyncApp,
 ) -> Result<Launched, ControlError> {
@@ -397,7 +380,6 @@ pub(super) fn settle_launch_ticket(
     let pids = ticket.disarm();
     core.update(cx, |c, _| {
         c.pause_kept_catches(&pids, false);
-        let now_ms = c.elapsed_ms();
         let display_live = c
             .displays
             .is_same_live_display(display_id, display_lifetime);
@@ -410,19 +392,19 @@ pub(super) fn settle_launch_ticket(
             display_id,
             Some((DisplayKind::Virtual, display_lifetime)),
         );
-        let reconciled = reconcile_launch_result(
-            &mut c.launches,
-            launch_id,
-            display_live,
-            display_takeover,
-            now_ms,
-            ended_error,
-            result,
-        );
-        c.launches.release_execution_slot(launch_id);
-        c.sync_launch_auth(launch_id);
-        c.prune_launch_auths();
-        reconciled
+        c.update_launches(|launches, now_ms| {
+            let reconciled = reconcile_launch_result(
+                launches,
+                launch_id,
+                display_live,
+                display_takeover,
+                now_ms,
+                ended_error,
+                result,
+            );
+            launches.release_execution_slot(launch_id);
+            reconciled
+        })
     })
 }
 
@@ -609,7 +591,7 @@ pub(super) fn is_late_watch_cancelled(
         if !c.displays.is_same_live_display(id, lifetime) || d.takeover {
             return true;
         }
-        c.launches
+        c.launches()
             .get(launch_id)
             .is_none_or(agent_screen_model::launch::LaunchRequest::is_late_window_revoked)
     })
@@ -699,7 +681,7 @@ pub(super) fn evaluate_late_window_on_core(
             document_matches: check.document_matches,
             was_pre_existing: false,
         };
-        c.launches.evaluate_late_window(launch_id, &probe)
+        c.launches().evaluate_late_window(launch_id, &probe)
     })
 }
 
@@ -710,21 +692,15 @@ pub(super) fn confirm_late_window_on_core(
     cx: &mut AsyncApp,
 ) {
     core.update(cx, |c, _| {
-        let now_ms = c.elapsed_ms();
-        let _ = c
-            .launches
-            .confirm_late_window(launch_id, window_id, now_ms)
-            .ok();
-        c.sync_launch_auth(launch_id);
+        c.update_launches(|launches, now| {
+            let _ = launches.confirm_late_window(launch_id, window_id, now).ok();
+        });
     });
 }
 
 pub(super) fn expire_pending_on_core(core: &Entity<Core>, launch_id: LaunchId, cx: &mut AsyncApp) {
     core.update(cx, |c, _| {
-        let now_ms = c.elapsed_ms();
-        c.launches.expire_pending_request(launch_id, now_ms);
-        c.sync_launch_auth(launch_id);
-        c.prune_launch_auths();
+        c.update_launches(|launches, now| launches.expire_pending_request(launch_id, now));
     });
 }
 
@@ -735,10 +711,9 @@ pub(super) fn note_user_intervened_on_core(
     cx: &mut AsyncApp,
 ) {
     core.update(cx, |c, _| {
-        let now_ms = c.elapsed_ms();
-        c.launches
-            .note_user_intervened(launch_id, intervention, now_ms);
-        c.sync_launch_auth(launch_id);
+        c.update_launches(|launches, now| {
+            launches.note_user_intervened(launch_id, intervention, now)
+        });
     });
 }
 
@@ -759,7 +734,7 @@ pub(super) fn classify_cancellation(
                 Some((DisplayKind::Virtual, lifetime)),
             ));
         }
-        if let Some(intervention) = c.launches.user_intervention(launch_id) {
+        if let Some(intervention) = c.launches().user_intervention(launch_id) {
             return Ok(intervention);
         }
         if c.displays.get(id).is_some_and(|d| d.takeover) {
@@ -779,7 +754,7 @@ pub(super) fn active_user_intervention(
     cx: &AsyncApp,
 ) -> Option<UserIntervention> {
     core.read_with(cx, |c, _| {
-        if let Some(intervention) = c.launches.user_intervention(launch_id) {
+        if let Some(intervention) = c.launches().user_intervention(launch_id) {
             return Some(intervention);
         }
         if c.displays

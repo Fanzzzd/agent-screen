@@ -90,8 +90,8 @@ impl Match {
     }
 
     /// Whether a tree line's element matches. Text is looked for in the
-    /// label and in the value, each on its own, as the tree shows them: the
-    /// first 80 characters.
+    /// label, in the value and in the help, each on its own, as the tree
+    /// shows them: the first 80 characters.
     pub fn matches(&self, line: &str) -> bool {
         let Some(element) = Element::parse(line) else {
             return false;
@@ -101,7 +101,7 @@ impl Match {
             .as_ref()
             .is_none_or(|r| *r == element.role || Some(r.as_str()) == element.subrole)
             && self.text.as_ref().is_none_or(|t| {
-                [label, value]
+                [label, value, element.help]
                     .into_iter()
                     .flatten()
                     .any(|s| s.to_lowercase().contains(t.as_str()))
@@ -256,8 +256,10 @@ pub struct Watch {
     /// that does not fire a condition so `disappears` works within the wait.
     baseline: Option<Read>,
     /// Reporting baseline for `changes()`; preserves pre-promotion visited
-    /// lines via [`TreeSnapshot::overlay_prior`] so observable edits made
-    /// before or during promotion are never erased on timeout.
+    /// lines via [`TreeSnapshot::merge_partial`] so observable edits made
+    /// before or during promotion are never erased on timeout, and the
+    /// complete read's lines for elements not seen before, so recovery never
+    /// invents `+` additions.
     report_baseline: Option<Read>,
     last: Option<Read>,
     quiet: u32,
@@ -271,11 +273,10 @@ impl Watch {
         let any_truncation = baseline
             .as_ref()
             .map_or(Completeness::Complete, |b| b.completeness);
-        let report_baseline = baseline.clone();
         Self {
             conditions,
             baseline,
-            report_baseline,
+            report_baseline: None,
             last: None,
             quiet: 0,
             any_truncation,
@@ -289,30 +290,17 @@ impl Watch {
         let fired = match &self.baseline {
             None => {
                 self.baseline = Some(read.clone());
-                self.report_baseline = Some(read.clone());
                 Vec::new()
             }
             Some(before) => {
                 let fired = check_snapshots(&self.conditions, before, &read);
                 if fired.is_empty() && before.is_truncated() {
+                    let expanded = read.merge_partial(before);
                     if read.is_complete() {
-                        let report = self
-                            .report_baseline
-                            .as_ref()
-                            .map_or_else(|| read.clone(), |prior| read.overlay_prior(prior));
+                        self.report_baseline = Some(expanded);
                         self.baseline = Some(read.clone());
-                        self.report_baseline = Some(report);
                     } else {
-                        // Record first-seen lines for newly visited IDs across
-                        // intermediate partial reads while keeping existing
-                        // first-seen lines intact.
-                        let expanded = read.overlay_prior(before);
-                        let report = self
-                            .report_baseline
-                            .as_ref()
-                            .map_or_else(|| expanded.clone(), |prior| read.overlay_prior(prior));
                         self.baseline = Some(expanded);
-                        self.report_baseline = Some(report);
                     }
                 }
                 fired
@@ -348,7 +336,10 @@ impl Watch {
     /// baseline is truncated, while preserving observable edits across
     /// truncated-to-complete promotion.
     pub fn changes(&self) -> Option<String> {
-        self.report_baseline.as_ref()?.diff(self.last.as_ref()?)
+        self.report_baseline
+            .as_ref()
+            .or(self.baseline.as_ref())?
+            .diff(self.last.as_ref()?)
     }
 
     /// Whether a complete baseline has no element `disappears` matches, so
@@ -459,6 +450,10 @@ struct Element<'a> {
     subrole: Option<&'a str>,
     /// Label and value, as the line writes them.
     text: &'a str,
+    /// The tooltip's text, which stands only where there is no label or
+    /// value. Not part of [`Element::key`], as it may change with the
+    /// control's state.
+    help: Option<&'a str>,
 }
 
 impl<'a> Element<'a> {
@@ -487,11 +482,16 @@ impl<'a> Element<'a> {
                 text = "";
             }
         }
+        let help = text.trim().strip_prefix("help=\"");
+        if help.is_some() {
+            text = "";
+        }
         Some(Self {
             number,
             role,
             subrole,
             text: text.trim(),
+            help: help.map(|h| h.strip_suffix('"').unwrap_or(h)),
         })
     }
 

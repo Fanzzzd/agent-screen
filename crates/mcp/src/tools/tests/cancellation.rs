@@ -18,14 +18,15 @@ fn session() -> Session {
     }
 }
 
-struct GatedApp {
-    control: Control,
-    requests: Arc<Mutex<Vec<(String, Value)>>>,
-    arrived_rx: mpsc::UnboundedReceiver<String>,
-    release: Arc<Notify>,
+pub(super) struct GatedApp {
+    pub(super) link: AppLink,
+    pub(super) control: Control,
+    pub(super) requests: Arc<Mutex<Vec<(String, Value)>>>,
+    pub(super) arrived_rx: mpsc::UnboundedReceiver<String>,
+    pub(super) release: Arc<Notify>,
 }
 
-fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedApp {
+pub(super) fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedApp {
     let requests = Arc::new(Mutex::new(Vec::<(String, Value)>::new()));
     let (arrived_tx, arrived_rx) = mpsc::unbounded_channel();
     let release = Arc::new(Notify::new());
@@ -53,6 +54,7 @@ fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedApp {
             });
             let mut lines = BufReader::new(app_reads).lines();
             let mut held_once = false;
+            let mut shot_ids = 44..;
             while let Ok(Some(line)) = lines.next_line().await {
                 let req: Value = serde_json::from_str(&line).unwrap();
                 let method = req["method"].as_str().unwrap().to_string();
@@ -70,7 +72,16 @@ fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedApp {
                         out_tx.send(format!("{reply}\n")).ok();
                     });
                 } else {
-                    let reply = json!({ "id": req["id"], "result": {} });
+                    let result = match method.as_str() {
+                        "windowState" => json!({"tree":"[1] button Save"}),
+                        "elementAction" => json!({"route":"real_input"}),
+                        "click" => json!({"outdatesShots":true}),
+                        "screenshot" => {
+                            json!({"data":"AAAA","mimeType":"image/png","shotId":shot_ids.next()})
+                        }
+                        _ => json!({}),
+                    };
+                    let reply = json!({ "id": req["id"], "result": result });
                     out_tx.send(format!("{reply}\n")).ok();
                 }
             }
@@ -81,7 +92,8 @@ fn gated_app(hold_method: &'static str, hold_reply: Value) -> GatedApp {
         )
     }));
     GatedApp {
-        control: Control::new(link, Arc::default()),
+        control: Control::new(link.clone(), Arc::default()),
+        link,
         requests,
         arrived_rx,
         release,
@@ -181,7 +193,7 @@ async fn cancelling_wait_for_control_sends_cancel_with_matching_wait_id() {
 }
 
 #[tokio::test]
-async fn cancelling_computer_wait_returns_promptly_without_control_calls() {
+async fn cancelling_computer_wait_returns_promptly_and_sends_no_input() {
     let app = gated_app("never", json!({}));
     let cancel = CancellationToken::new();
     let sess = session();
@@ -199,36 +211,71 @@ async fn cancelling_computer_wait_returns_promptly_without_control_calls() {
         .expect("cancelled wait must error");
     assert!(err.message.contains("cancelled"), "{err}");
     assert!(started.elapsed() < Duration::from_secs(2));
-    assert!(app.requests.lock().is_empty());
+    let sent = app.requests.lock().clone();
+    assert!(
+        sent.iter().all(|(method, _)| method == "cursorPosition"),
+        "{sent:?}"
+    );
+}
+
+async fn cancel_at(tool: &str, request: Value, expected: &[&'static str], reply: Value) {
+    let mut app = gated_app(expected.last().unwrap(), reply);
+    let cancel = CancellationToken::new();
+    let sess = session();
+    let request = args(request);
+    let driver = async {
+        for &method in expected {
+            assert_eq!(app.arrived_rx.recv().await.as_deref(), Some(method));
+        }
+        cancel.cancel();
+    };
+    let (result, ()) = tokio::join!(
+        run(tool, &request, &sess, &app.control, cancel.clone()),
+        driver
+    );
+    let err = result.err().expect("the tool must report cancellation");
+    assert!(err.message.contains("cancelled"), "{err}");
+    app.release.notify_one();
+    tokio::time::sleep(Duration::from_millis(50)).await;
+    assert_eq!(recorded_methods(&app.requests), expected);
+    assert!(
+        app.control
+            .last_tree(7, 8, agent_screen_model::tree::Scope::default())
+            .is_none()
+    );
+}
+
+#[tokio::test]
+async fn cancelling_the_trailing_turn_does_not_publish_its_tree() {
+    cancel_at(
+        "act_on_element",
+        json!({"display_id":7,"window_id":8,"element":1,"action":"press","turn":"done"}),
+        &["elementAction", "settle", "windowState", "setDisposition"],
+        json!({}),
+    )
+    .await;
+}
+
+#[tokio::test]
+async fn cancelling_a_menu_picture_does_not_publish_its_tree() {
+    cancel_at(
+        "act_on_element",
+        json!({"display_id":7,"window_id":8,"element":1,"action":"right_click","real_input":true}),
+        &["elementAction", "windowState", "screenshot"],
+        super::shot(),
+    )
+    .await;
 }
 
 #[tokio::test]
 async fn cancelling_computer_action_in_flight_skips_screenshot_and_turn_update() {
-    let mut app = gated_app("click", json!({ "route": "background" }));
-    let cancel = CancellationToken::new();
-    let sess = session();
-    let tool_args = args(json!({
-        "display_id": 7,
-        "action": "left_click",
-        "coordinate": [10, 20],
-        "turn": "done"
-    }));
-
-    let cancel_trigger = cancel.clone();
-    let release = app.release.clone();
-    let control = &app.control;
-    let driver = async {
-        let first = app.arrived_rx.recv().await.expect("click sent");
-        assert_eq!(first, "click");
-        cancel_trigger.cancel();
-    };
-    let (res, ()) = tokio::join!(run("computer", &tool_args, &sess, control, cancel), driver);
-    let err = res.err().expect("cancelled computer click must error");
-    assert!(err.message.contains("cancelled"), "{err}");
-
-    release.notify_waiters();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(recorded_methods(&app.requests), ["click"]);
+    cancel_at(
+        "computer",
+        json!({"display_id":7,"action":"left_click","coordinate":[10,20],"turn":"done"}),
+        &["click"],
+        json!({"route":"background"}),
+    )
+    .await;
 }
 
 #[tokio::test]
@@ -300,37 +347,13 @@ async fn cancelling_request_help_during_wait_sends_cancel_without_withdrawing_he
 
 #[tokio::test]
 async fn cancelling_act_on_element_in_flight_skips_settle_state_and_turn() {
-    let mut app = gated_app("elementAction", json!({}));
-    let cancel = CancellationToken::new();
-    let sess = session();
-    let tool_args = args(json!({
-        "display_id": 7,
-        "window_id": 8,
-        "element": 9,
-        "action": "press",
-        "turn": "done"
-    }));
-
-    let cancel_trigger = cancel.clone();
-    let release = app.release.clone();
-    let control = &app.control;
-    let driver = async {
-        assert_eq!(
-            app.arrived_rx.recv().await.as_deref(),
-            Some("elementAction")
-        );
-        cancel_trigger.cancel();
-    };
-    let (res, ()) = tokio::join!(
-        run("act_on_element", &tool_args, &sess, control, cancel),
-        driver
-    );
-    let err = res.err().expect("cancelled act_on_element must error");
-    assert!(err.message.contains("cancelled"), "{err}");
-
-    release.notify_waiters();
-    tokio::time::sleep(Duration::from_millis(50)).await;
-    assert_eq!(recorded_methods(&app.requests), ["elementAction"]);
+    cancel_at(
+        "act_on_element",
+        json!({"display_id":7,"window_id":8,"element":9,"action":"press","turn":"done"}),
+        &["elementAction"],
+        json!({}),
+    )
+    .await;
 }
 
 #[tokio::test]

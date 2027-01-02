@@ -13,11 +13,12 @@ pub(crate) mod observer;
 mod portal_return;
 mod restore;
 pub(super) mod returning;
-pub(crate) use menu::pick_menu_item;
+pub(crate) use menu::{pick_menu_item, set_menu_wait_for_tests};
 pub(crate) use observer::{
-    ObserverToken, cached_observer_tapped_idle, debug_down, debug_is_down, debug_observer_timeout,
-    note_user_activity, note_user_input, observer_enabled, observer_tapped_idle, observer_token,
-    recover_observer, user_event_at, user_input_seq, watch, watching,
+    ObserverToken, UserStill, cached_observer_tapped_idle, debug_down, debug_is_down,
+    debug_observer_timeout, note_user_activity, note_user_input, observer_enabled,
+    observer_tapped_idle, observer_token, recover_observer, user_event_at, user_input_seq, watch,
+    watching,
 };
 pub(crate) use observer::{check_tap_health, last_seen_idle, tap_checks, tidy_tapped_idle};
 pub(crate) use portal_return::{remap_after_exit, session_pause};
@@ -30,6 +31,8 @@ pub(crate) use direct::{
     direct_click, direct_drag, direct_hold_key, direct_key, direct_move, direct_scroll, direct_type,
 };
 pub(crate) use gestures::{Checks, click_at, drag};
+#[cfg(test)]
+pub(crate) use observer::activity_here;
 #[cfg(test)]
 pub(crate) use observer::{observer_user_idle, user_event};
 pub(crate) use restore::{
@@ -72,11 +75,20 @@ pub(crate) enum Outcome {
     Done,
     /// Nothing was pressed.
     Refused(&'static str),
-    /// Stopped partway; the button the loan pressed was let go.
+    /// Stopped after some input went out. Safety checks may suppress release.
     Stopped(&'static str),
 }
 
 impl Outcome {
+    /// Why it failed, if it did, and whether any input went out.
+    pub(crate) fn receipt(&self) -> (Option<&'static str>, bool) {
+        match self {
+            Self::Done => (None, true),
+            Self::Stopped(why) => (Some(why), true),
+            Self::Refused(why) => (Some(why), false),
+        }
+    }
+
     fn fail(started: bool, why: &'static str) -> Self {
         if started {
             Self::Stopped(why)
@@ -242,6 +254,52 @@ struct Release {
     pressed: bool,
     /// The button's bit in `USER_DOWN`.
     button: u8,
+}
+
+impl Release {
+    fn abort_to_source(
+        &mut self,
+        source: Option<i32>,
+        from: (f64, f64),
+        allowed: impl FnOnce() -> bool,
+    ) {
+        self.pressed = false;
+        dispatch_abort(
+            source,
+            secure_blocked(),
+            allowed,
+            self.button,
+            buttons,
+            |pid| {
+                CGEvent::set_location(Some(&self.event), CGPoint::new(from.0, from.1));
+                CGEvent::set_integer_value_field(
+                    Some(&self.event),
+                    CGEventField::EventSourceUserData,
+                    TAG,
+                );
+                super::ime::note_posted();
+                CGEvent::post_to_pid(pid, Some(&self.event));
+            },
+        );
+    }
+}
+
+fn dispatch_abort(
+    source: Option<i32>,
+    secure: bool,
+    allowed: impl FnOnce() -> bool,
+    button: u8,
+    current: impl FnOnce() -> agent_screen_model::key_hold::UserButtons,
+    post: impl FnOnce(i32),
+) {
+    if let Some(pid) = source
+        && pid > 0
+        && !secure
+        && allowed()
+        && current().should_release_synthetic(button)
+    {
+        post(pid);
+    }
 }
 
 impl Drop for Release {

@@ -2,10 +2,11 @@ use super::{DisplayId, Rect, WindowId};
 use crate::access::Authority;
 #[cfg(not(test))]
 use crate::prelude::*;
+use serde::{Deserialize, Serialize};
 
 /// A display's role in window ownership. A test stage may supply the User
 /// role without changing the hardware's identity or the placement rules.
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
 pub enum DisplayRole {
     User,
     Agent,
@@ -27,14 +28,14 @@ impl DisplayRole {
 }
 
 /// One app window, by owner process and window id.
-#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Hash, Debug, Serialize, Deserialize)]
 pub struct WindowTarget {
     pub pid: i32,
     pub window_id: WindowId,
 }
 
 /// The Agent Session an Agent Display belongs to.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Owner {
     /// Stable per client session: Claude Code's session ID, Codex's
     /// `session_id`, or the MCP process as a fallback.
@@ -45,10 +46,18 @@ pub struct Owner {
     pub title: String,
     /// The control connection that created the display. When it closes, the
     /// display stops taking input (ADR 0004).
+    #[serde(skip)]
     pub connection: u64,
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+impl Owner {
+    /// "Claude Code · Book flights".
+    pub fn label(&self) -> String {
+        format!("{} · {}", self.client, self.title)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum EndReason {
     /// The agent called `end_display`.
     Finished,
@@ -72,7 +81,7 @@ impl EndReason {
 
 /// How a window came onto an Agent Display. Decides what dismissal does with
 /// it when the agent left no Disposition.
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
 pub enum Origin {
     /// Opened by the Agent Session: through `launch_app`, or by an action in
     /// one of its apps, such as New Document.
@@ -96,7 +105,8 @@ impl Origin {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum Disposition {
     Keep,
     Close,
@@ -120,7 +130,7 @@ impl Disposition {
 }
 
 /// Where a handed-over window lived before, so it can go back there.
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Home {
     /// The display at Handover, if the frame identified one unambiguously.
     pub display: Option<crate::stranding::HomeDisplay>,
@@ -186,7 +196,7 @@ impl GivenBack {
     }
 }
 
-#[derive(Clone, PartialEq, Debug)]
+#[derive(Clone, PartialEq, Debug, Serialize, Deserialize)]
 pub struct Record {
     pub target: WindowTarget,
     pub origin: Origin,
@@ -251,6 +261,10 @@ pub struct Moved {
     /// starts until `Displays::placed` or `Displays::undo_move` (#501).
     pub(super) placing: u64,
 }
+
+/// Which display a call began on: a handle can be reused by a later one, of
+/// either kind.
+pub type Lifetime = (DisplayKind, u64);
 
 /// What a display handle addresses: a virtual Agent Display created by
 /// Agent Screen, a physical User Display attached through `use_display`,

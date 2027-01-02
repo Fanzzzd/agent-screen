@@ -1,25 +1,70 @@
 use super::buttons::{LEFT, OTHER, RIGHT, UserButtonState, event_button_slot};
 use super::observer::{
-    ObserverState, note_user_input, noted_here, now_us, observe_tap_event, observed_idle,
-    observer_token_with, user_input_seq, vouched_check,
+    ObserverState, activity_here, note_user_activity, note_user_input, noted_here, now_us,
+    observe_tap_event, observed_idle, observer_token_with, user_activity_seq, user_input_seq,
+    vouched_check,
 };
-use super::{TAG, observer_user_idle, user_event};
+use super::{ObserverToken, TAG, UserStill, observer_user_idle, user_event};
 use agent_screen_model::app_turn::What;
 use objc2_core_foundation::CGPoint;
 use objc2_core_graphics::{CGEvent, CGEventField, CGEventType, CGMouseButton};
 
 #[test]
-fn a_user_event_is_counted() {
-    // Other tests note events too: the shared count only ever grows.
-    let seq = user_input_seq();
-    let here = noted_here();
-    note_user_input();
-    assert!(user_input_seq() > seq);
-    assert_eq!(noted_here(), here + 1);
+fn pid_only_abort_checks_button_ownership_after_source_approval() {
+    for (slot, button) in [(0, LEFT), (1, RIGHT), (2, OTHER)] {
+        let state = UserButtonState::new();
+        let mut posts = Vec::new();
+        super::dispatch_abort(
+            Some(42),
+            false,
+            || {
+                state.on_delivered_at(slot, true, None);
+                true
+            },
+            button,
+            || state.snapshot(),
+            |pid| posts.push(pid),
+        );
+        assert!(posts.is_empty());
+        state.on_delivered_at(slot, false, None);
+        super::dispatch_abort(
+            Some(42),
+            false,
+            || true,
+            button,
+            || state.snapshot(),
+            |pid| posts.push(pid),
+        );
+        assert_eq!(posts, [42]);
+    }
+}
+
+#[test]
+fn only_an_allowed_source_can_receive_a_pid_only_release() {
+    let state = UserButtonState::new();
+    state.on_delivered_at(1, true, None);
+    let dispatch = |source, secure, allowed| {
+        let mut posts = Vec::new();
+        super::dispatch_abort(
+            source,
+            secure,
+            || allowed,
+            LEFT,
+            || state.snapshot(),
+            |pid| posts.push(pid),
+        );
+        posts
+    };
+    assert_eq!(dispatch(Some(42), false, true), [42]);
+    assert!(dispatch(Some(42), true, true).is_empty());
+    assert!(dispatch(Some(42), false, false).is_empty());
+    assert!(dispatch(None, false, true).is_empty());
+    assert!(dispatch(Some(0), false, true).is_empty());
 }
 
 #[test]
 fn user_event_counts_every_kind() {
+    // Other tests note events too: the shared count only ever grows.
     // A move changes no button and ends no grant, and still counts.
     for kind in [CGEventType::MouseMoved, CGEventType::KeyDown] {
         let seq = user_input_seq();
@@ -332,6 +377,83 @@ fn timestamped_user_buttons_ignore_older_out_of_order_events() {
     state.on_delivered_at(slot4_up, up4, t(500));
     assert_eq!(state.snapshot().delivered, 0);
     assert_eq!(state.snapshot().held, 0);
+}
+
+#[test]
+fn stillness_ends_with_input_an_outage_or_an_emergency_unlock() {
+    let token = ObserverToken::for_test(3);
+    let still = UserStill {
+        token: Some(token),
+        input_seq: 10,
+        activity_seq: 20,
+        emergency_seq: 2,
+    };
+    let holds = |token, input, activity, emergency| {
+        still.holds_with(|| token, || input, || activity, || emergency)
+    };
+    assert!(holds(Some(token), 10, 20, 2));
+    assert!(!holds(Some(token), 11, 20, 2), "the user touched something");
+    assert!(
+        !holds(Some(token), 10, 21, 2),
+        "an input lock swallowed the user's input"
+    );
+    assert!(
+        !holds(Some(ObserverToken::for_test(5)), 10, 20, 2),
+        "the tap restarted"
+    );
+    assert!(!holds(None, 10, 20, 2), "the tap is down");
+    assert!(!holds(Some(token), 10, 20, 3), "the user stopped the agent");
+}
+
+#[test]
+fn input_an_input_lock_swallowed_ends_stillness_and_not_a_loan() {
+    let noted = noted_here();
+    let token = Some(ObserverToken::for_test(3));
+    let still = UserStill {
+        token,
+        input_seq: 10,
+        activity_seq: user_activity_seq(),
+        emergency_seq: 2,
+    };
+    note_user_activity();
+    assert!(!still.holds_with(|| token, || 10, user_activity_seq, || 2));
+    assert_eq!(noted_here(), noted, "a loan reads only the unlocked input");
+}
+
+#[test]
+fn unlocked_input_counts_as_activity() {
+    let before = activity_here();
+    note_user_input();
+    assert_eq!(activity_here(), before + 1);
+}
+
+#[test]
+fn stillness_never_holds_when_no_observer_watched_at_its_start() {
+    let still = UserStill {
+        token: None,
+        input_seq: 10,
+        activity_seq: 20,
+        emergency_seq: 2,
+    };
+    assert!(!still.holds_with(|| None, || 10, || 20, || 2));
+    assert!(!still.holds_with(|| Some(ObserverToken::for_test(3)), || 10, || 20, || 2));
+}
+
+#[test]
+fn a_touch_during_the_live_tap_check_ends_stillness() {
+    let token = ObserverToken::for_test(3);
+    let still = UserStill {
+        token: Some(token),
+        input_seq: 10,
+        activity_seq: 20,
+        emergency_seq: 2,
+    };
+    let input = std::cell::Cell::new(10);
+    let during_check = || {
+        input.set(11);
+        Some(token)
+    };
+    assert!(!still.holds_with(during_check, || input.get(), || 20, || 2));
 }
 
 #[test]

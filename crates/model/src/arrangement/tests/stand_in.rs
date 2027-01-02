@@ -6,8 +6,8 @@ fn with_the_lid_closed_no_spot_verifies_without_a_stand_in() {
     // above or left of it. With the closet passed in too, as Fixed,
     // nothing changes.
     let closet = Screen {
-        id: 1759,
-        rect: CLOSET,
+        id: CLOSET.0,
+        rect: CLOSET.1,
         role: Role::Fixed,
     };
     for (x, y) in [(1728., -800.), (-1280., 0.)] {
@@ -25,18 +25,14 @@ fn with_the_lid_closed_no_spot_verifies_without_a_stand_in() {
 #[test]
 fn with_the_lid_closed_a_display_parks_off_where_the_main_display_returns() {
     for side in Side::ALL {
-        let s = with_stand_in(
-            &[ours_at(19, 1, -1280., 0., 1280., 800.)],
-            false,
-            Some(CLOSET),
-        );
+        let s = with_stand_in(&[ours_at(19, 1, -1280., 0., 1280., 800.)], false, CLOSET);
         let parked = applied(&s, side);
         assert!(parked_safely(19, &parked, side), "{side:?}");
         let rect = parked.iter().find(|d| d.id == 19).unwrap().rect;
         let expected_x = if side == R { 1728. } else { -1280. };
         assert_eq!((rect.x, rect.y), (expected_x, -800.), "{side:?}");
         // Touching the closet, so WindowServer keeps it there.
-        assert!(touches(&rect, &CLOSET), "{side:?}");
+        assert!(touches(&rect, &CLOSET.1), "{side:?}");
         // The lid opens: the built-in display comes back at 0,0. The
         // display is still parked safely, so the plan leaves it where
         // it is and its windows stay with it.
@@ -55,7 +51,7 @@ fn with_the_lid_closed_more_displays_join_the_grid_and_parked_ones_stay() {
             ours_at(20, 2, -1280., 0., 1280., 800.),
         ],
         false,
-        Some(CLOSET),
+        CLOSET,
     );
     let parked = applied(&s, R);
     assert_eq!(plan(&s, R)[0], (19, (1728., -800.)));
@@ -68,10 +64,10 @@ fn the_stand_in_is_the_closet_and_no_larger() {
     // A wider main display seen before the lid closed (an external one
     // unplugged, a scaled mode) does not widen it: a spot past the
     // closet's edge would snap back to touch it and never verify.
-    let s = with_stand_in(&[ours(19, 1, 1280., 800.)], false, Some(CLOSET));
+    let s = with_stand_in(&[ours(19, 1, 1280., 800.)], false, CLOSET);
     let stand_in = s.iter().find(|d| d.id == STAND_IN).unwrap();
     assert_eq!(stand_in.role, Role::User);
-    assert_eq!(stand_in.rect, CLOSET);
+    assert_eq!(stand_in.rect, CLOSET.1);
     let parked = applied(&s, R);
     let rect = parked.iter().find(|d| d.id == 19).unwrap().rect;
     assert_eq!((rect.x, rect.y), (1728., -800.));
@@ -117,17 +113,14 @@ fn an_external_screen_coming_back_over_the_parked_spot_moves_the_display() {
 }
 
 #[test]
-fn no_stand_in_beside_a_user_display_asleep_or_without_a_closet() {
+fn no_stand_in_beside_a_user_display_asleep_or_a_main_display_not_read() {
     let mut desk = desk();
     desk.push(ours(19, 1, 1280., 800.));
-    assert_eq!(with_stand_in(&desk, false, Some(CLOSET)), desk);
+    assert_eq!(with_stand_in(&desk, false, CLOSET), desk);
     // The user's displays sleep: online, not active. No spot can be
     // verified out of their way (#286).
     let alone = [ours(19, 1, 1280., 800.)];
-    assert_eq!(with_stand_in(&alone, true, Some(CLOSET)), alone);
-    // No closet, or none read: macOS put the sole virtual display at
-    // 0,0, and creation fails closed as before.
-    assert_eq!(with_stand_in(&alone, false, None), alone);
+    assert_eq!(with_stand_in(&alone, true, CLOSET), alone);
     for bad in [
         Rect::new(0., 0., 0., 1117.),
         Rect::new(0., 0., 1728., 0.),
@@ -135,8 +128,56 @@ fn no_stand_in_beside_a_user_display_asleep_or_without_a_closet() {
         Rect::new(0., 0., f64::INFINITY, 1117.),
         Rect::new(f64::NAN, 0., 1728., 1117.),
     ] {
-        assert_eq!(with_stand_in(&alone, false, Some(bad)), alone, "{bad:?}");
+        assert_eq!(with_stand_in(&alone, false, (19, bad)), alone, "{bad:?}");
     }
+}
+
+/// A laptop's log of 2026-12-28, lid closed and no closet: 6 is main, 8 is
+/// parked, and 12 was just made beside 6. With nothing to park off, every
+/// creation failed.
+#[test]
+fn with_no_closet_displays_park_off_the_virtual_main_display() {
+    for main in [
+        ours_at(6, 1, 0., 0., 1440., 900.),
+        fixed(6, 0., 0., 1440., 900.), // another instance's
+    ] {
+        let alone = with_stand_in(&[main], false, (6, main.rect));
+        assert!(plan(&alone, L).is_empty() && parked_safely(6, &alone, L));
+
+        let screens = [
+            main,
+            ours_at(8, 3, -1280., -800., 1280., 800.),
+            ours_at(12, 4, -1280., 0., 1280., 800.),
+        ];
+        let screens = with_stand_in(&screens, false, (6, main.rect));
+        assert!(!parked_safely(12, &screens, L));
+        let parked = applied(&screens, L);
+        assert_eq!(parked[..2], screens[..2], "6 and 8 stay");
+        assert!(parked_safely(12, &parked, L) && connected(&parked));
+    }
+}
+
+#[test]
+fn nothing_goes_back_once_the_main_display_went_or_came_during_a_creation() {
+    let new = ours_at(22, 4, -1280., 0., 1280., 800.);
+    // The lid closed: everything counts from 8 now.
+    let before = [(1, (0., 0.)), (8, (1728., -800.)), (9, (3008., -800.))];
+    let closed = [
+        ours_at(8, 2, 0., 0., 1280., 800.),
+        ours_at(9, 3, 1280., -800., 1280., 800.),
+        new,
+    ];
+    let closed = with_stand_in(&closed, false, (8, closed[0].rect));
+    assert_eq!(put_back(&closed, &before, 22), vec![]);
+    // The lid opened: 0,0 is the user's again.
+    let before = [(8, (0., 0.)), (9, (1280., -800.))];
+    let opened = [
+        user(1, 0., 0., MAIN.0, MAIN.1),
+        ours_at(8, 2, 1728., 0., 1280., 800.),
+        ours_at(9, 3, 3008., -800., 1280., 800.),
+        new,
+    ];
+    assert_eq!(put_back(&opened, &before, 22), vec![]);
 }
 
 /// A 0.1.51 VM log: main display 1280x720 at 0,0. The first Agent
@@ -197,5 +238,4 @@ fn displays_macos_moved_for_a_new_one_go_back() {
 fn parking_requires_the_target_and_user_to_be_enumerated() {
     assert!(!parked_safely(10, &desk(), R));
     assert!(!parked_safely(10, &[ours(10, 1, 1280., 800.)], R));
-    assert!(!parked_safely(1, &desk(), R));
 }

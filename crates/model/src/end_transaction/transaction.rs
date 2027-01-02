@@ -98,12 +98,6 @@ impl EndDisplayTransaction {
         self.state().is_terminal()
     }
 
-    /// An ended display must not be swept empty while handover returns or
-    /// transit probes are still in flight.
-    pub fn allows_sweep(&self) -> bool {
-        !self.has_returning()
-    }
-
     pub fn returning_ids(&self) -> Vec<WindowId> {
         self.handovers
             .iter()
@@ -161,12 +155,15 @@ impl EndDisplayTransaction {
     }
 
     /// Track a Handover whose return was deferred by Window Turn (including a
-    /// window that rolled back or landed onto this ended display).
+    /// window that rolled back or landed onto this ended display), or a
+    /// window claimed as a Handover after the display ended (#700). Tracked,
+    /// it is no Review window: no window is in both.
     pub fn track_deferred_handover(&mut self, target: WindowTarget, app: Option<String>) {
         if !self.reason.returns_handovers() {
             return;
         }
         let w = target.window_id;
+        self.review_windows.retain(|r| r.window_id != w);
         if let Some(entry) = self.handovers.get_mut(&w) {
             if entry.state.is_returning() {
                 entry.state = HandoverReturnState::Returning {
@@ -204,6 +201,27 @@ impl EndDisplayTransaction {
             deferred_for_turn: true,
         };
         Ok(())
+    }
+
+    /// Stop waiting for a returning window that stays where it is, for
+    /// `review`.
+    pub fn release(&mut self, review: ReviewWindow) -> Result<(), TransitionError> {
+        self.returning_entry_mut(review.window_id)?;
+        self.handovers.remove(&review.window_id);
+        self.add_review(review);
+        Ok(())
+    }
+
+    /// List a window that stays for review, as one that opened after the
+    /// display ended, unless the end tracks or lists it already.
+    pub fn add_review(&mut self, review: ReviewWindow) {
+        let window = review.window_id;
+        if !self.handovers.contains_key(&window)
+            && !self.handed_off.contains(&window)
+            && !self.review_windows.iter().any(|r| r.window_id == window)
+        {
+            self.review_windows.push(review);
+        }
     }
 
     /// Record that a Handover moved to another live Agent Session via Window
@@ -247,7 +265,7 @@ impl EndDisplayTransaction {
         transit_display: DisplayId,
     ) -> Result<(), TransitionError> {
         for target in targets {
-            let _ = self.returning_entry(target.window_id)?;
+            let _ = self.returning_entry_mut(target.window_id)?;
         }
         for target in targets {
             if let Some(entry) = self.handovers.get_mut(&target.window_id) {
@@ -297,20 +315,6 @@ impl EndDisplayTransaction {
             }
         }
         Ok(count)
-    }
-
-    fn returning_entry(&self, window: WindowId) -> Result<&HandoverEntry, TransitionError> {
-        let entry = self
-            .handovers
-            .get(&window)
-            .ok_or(TransitionError::UnknownWindow { window })?;
-        if entry.state.is_terminal() {
-            return Err(TransitionError::AlreadyTerminal {
-                window,
-                current: entry.state.clone(),
-            });
-        }
-        Ok(entry)
     }
 
     fn returning_entry_mut(

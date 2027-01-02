@@ -8,7 +8,10 @@ use crate::prelude::*;
 mod display;
 mod displays;
 mod displays_access;
+mod displays_apps;
+mod displays_finish;
 mod displays_handover;
+mod displays_kept;
 mod displays_lifecycle;
 mod displays_placement;
 mod displays_records;
@@ -19,16 +22,21 @@ mod types;
 
 pub use crate::request::{ControlAsk, Wait};
 pub use display::Display;
-pub use displays::{Displays, RecordSerialsMap, SpaceEligibleMap, UnheldMap};
+pub use displays::{Displays, RecordSerialsMap, SessionDisplaysMap, SpaceEligibleMap, UnheldMap};
+pub use displays_apps::{AppHandOn, At, Found, HandOn};
+pub use displays_finish::{Finish, LastCall};
+pub use displays_kept::Kept;
 pub use displays_transit::TransitCandidate;
-pub use geometry::{FrameRequest, Rect, frame_in_shot, shot_scale, usable_area};
+pub use geometry::{
+    FrameRequest, Placed, PlacedInShot, Rect, frame_in_shot, shot_scale, usable_area,
+};
 pub use serials::{
     HELP_STEP_CHARS, HELP_STEPS, SIZE_SLOTS, SerialBook, SerialSizes, heard_apps, help_steps,
     lowest_free_serial,
 };
 pub use types::{
-    AgentPointer, DisplayKind, DisplayRole, Disposition, EndReason, Fate, GivenBack, Home, Moved,
-    Origin, Owner, Record, Ticket, WindowTarget, default_fate,
+    AgentPointer, DisplayKind, DisplayRole, Disposition, EndReason, Fate, GivenBack, Home,
+    Lifetime, Moved, Origin, Owner, Record, Ticket, WindowTarget, default_fate,
 };
 
 pub type DisplayId = u32;

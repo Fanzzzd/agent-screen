@@ -238,7 +238,7 @@ impl Setup {
             update: UpdateState::default(),
             reports_on: true,
             transit_on: false,
-            app_notes: crate::app_notes::all(),
+            app_notes: crate::state::store().app_notes(),
             temporary: None,
             moving: MoveStep::Idle,
             reset: ResetStep::Idle,

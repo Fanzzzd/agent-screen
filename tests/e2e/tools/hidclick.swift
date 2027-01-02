@@ -8,11 +8,15 @@
 // HIDCLICK_EDGE=left opens it instead as a narrow borderless strip flush
 // with the left edge of the main screen, the user's, for `glow`, which
 // clicks through the Red Glow there; HIDCLICK_OUT names a file the counts
-// go to as well.
+// go to as well. HIDCLICK_ESCAPE=once moves the window onto the user's main
+// screen after the first real click, as an app that lays itself out again
+// does; `always` moves it there again each time it comes back.
+// HIDCLICK_ESCAPE_MS delays the first move. The title counts the moves
+// (escapes).
 import AppKit
 
 final class Target: NSView {
-  var down = 0, real = 0, clicks = 0, right = 0
+  var down = 0, real = 0, clicks = 0, right = 0, escapes = 0
   var pending = false
   var moved = false
 
@@ -33,14 +37,35 @@ final class Target: NSView {
       real += 1
       clicks = max(clicks, event.clickCount)
       if event.type == .rightMouseUp { right += 1 }
+      if real == 1 { startEscaping() }
     }
     pending = false
     show()
   }
 
+  func startEscaping() {
+    let env = ProcessInfo.processInfo.environment
+    guard let mode = env["HIDCLICK_ESCAPE"] else { return }
+    let delay = Double(env["HIDCLICK_ESCAPE_MS"] ?? "0") ?? 0
+    DispatchQueue.main.asyncAfter(deadline: .now() + delay / 1000) {
+      self.escape()
+      guard mode == "always" else { return }
+      Timer.scheduledTimer(withTimeInterval: 0.05, repeats: true) { _ in self.escape() }
+    }
+  }
+
+  /// Move the window onto the main screen, the user's, unless it is there.
+  func escape() {
+    guard let window, let main = NSScreen.screens.first?.frame,
+          !main.contains(NSPoint(x: window.frame.midX, y: window.frame.midY)) else { return }
+    window.setFrameOrigin(NSPoint(x: main.midX - window.frame.width / 2, y: main.midY - window.frame.height / 2))
+    escapes += 1
+    show()
+  }
+
   func show() {
     needsDisplay = true
-    let counts = "HID down=\(down) real=\(real) clicks=\(clicks) right=\(right)"
+    let counts = "HID down=\(down) real=\(real) clicks=\(clicks) right=\(right) escapes=\(escapes)"
     window?.title = counts
     if let out = ProcessInfo.processInfo.environment["HIDCLICK_OUT"] {
       try? counts.write(toFile: out, atomically: true, encoding: .utf8)

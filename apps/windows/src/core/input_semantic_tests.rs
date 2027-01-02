@@ -1,16 +1,14 @@
 use super::WindowsCore;
-use super::routing::{InputRoute, choose_input_route};
-use super::semantic_mock::SemanticMockBackend;
+use super::handover::Transfer;
+use super::semantic_mock::{SAMPLE_PID, SemanticMockBackend};
 use super::tests::{create_default_display, to_params};
-use crate::win::cdp::websocket_accept;
+use crate::win::ccd::ScreenRect;
 use agent_screen_mcp::protocol::{
-    ClickRequest, DisplayOnlyRequest, DragRequest, ElementActionRequest, KeyRequest,
-    MouseButtonRequest, MoveRequest, ScrollRequest, TypeRequest, WindowStateRequest,
+    DisplayOnlyRequest, DragRequest, ElementActionRequest, KeyRequest, MouseButtonRequest,
+    MoveRequest, ScrollRequest, WindowStateRequest,
 };
 use serde_json::{Value, json};
-use std::io::{BufRead as _, BufReader, Read as _, Write as _};
-use std::net::TcpListener;
-use std::thread;
+use std::sync::Arc;
 use std::time::Duration;
 
 fn element_action_req(display_id: i64, element: i64, action: &str) -> ElementActionRequest {
@@ -29,17 +27,65 @@ fn element_action_req(display_id: i64, element: i64, action: &str) -> ElementAct
 }
 
 #[test]
-fn choose_input_route_enforces_four_tier_precedence() {
-    assert_eq!(choose_input_route(true, false, false), InputRoute::Cdp);
+fn a_window_without_uia_can_still_return_its_picture() {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
+    let display = create_default_display(&core, 1, "no-uia");
+    backend.state.lock().uia_trees.clear();
+    let mut request = WindowStateRequest {
+        display_id: display["displayId"].as_i64().unwrap(),
+        window_id: 9001,
+        root: None,
+        max_depth: None,
+        image: None,
+    };
+    let reply = core
+        .dispatch(1, "windowState", &to_params(&request))
+        .unwrap();
+    assert!(reply["data"].as_str().is_some_and(|s| !s.is_empty()));
+    assert!(reply.contains_key("treeError") && !reply.contains_key("tree"));
+    request.image = Some(false);
+    let error = core
+        .dispatch(1, "windowState", &to_params(&request))
+        .unwrap_err();
+    assert_eq!(error.code, "tree_unavailable");
+}
+
+#[test]
+fn a_drag_learns_where_its_element_shows() {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
+    let display_id = create_default_display(&core, 1, "uia-place")["displayId"]
+        .as_i64()
+        .unwrap();
+    let read = WindowStateRequest {
+        display_id,
+        window_id: 9001,
+        root: None,
+        max_depth: None,
+        image: Some(false),
+    };
+    let state = core.dispatch(1, "windowState", &to_params(&read)).unwrap();
+    let tree = state["tree"].as_str().unwrap();
+    assert!(tree.contains("at (250,240) 300×40"), "{tree}");
+    let locate = |list: ScreenRect| {
+        backend.state.lock().uia_around = vec![list];
+        let request = element_action_req(display_id, 3, "locate");
+        core.dispatch(1, "elementAction", &to_params(&request))
+    };
+
+    let whole = serde_json::json!([250.0, 240.0, 300.0, 40.0]);
+    let place = locate(ScreenRect::new(2660, -900, 300, 200)).unwrap();
+    assert_eq!([&place["at"], &place["shown"]], [&whole, &whole]);
+    let half = locate(ScreenRect::new(2660, -840, 300, 200)).unwrap();
+    assert_eq!(half["at"], whole);
     assert_eq!(
-        choose_input_route(false, false, false),
-        InputRoute::PostMessage
+        half["shown"],
+        serde_json::json!([250.0, 250.0, 300.0, 20.0])
     );
-    assert_eq!(
-        choose_input_route(false, false, true),
-        InputRoute::SendInput
-    );
-    assert_eq!(choose_input_route(true, true, false), InputRoute::SendInput);
+    let hidden = locate(ScreenRect::new(2660, -500, 300, 200)).unwrap_err();
+    assert!(hidden.message.contains("out of view"));
+    assert!(backend.state.lock().post_clicks.is_empty());
 }
 
 #[test]
@@ -100,6 +146,18 @@ fn uia_window_state_and_element_actions_cover_patterns_fallback_and_passwords() 
     );
     assert_eq!(backend.state.lock().post_clicks.len(), 1);
 
+    core.dispatch(
+        1,
+        "windowState",
+        &to_params(&WindowStateRequest {
+            display_id,
+            window_id: 9001,
+            root: None,
+            max_depth: None,
+            image: Some(false),
+        }),
+    )
+    .unwrap();
     // 4. read_text returns text + selected; password field refuses read_text when restricted.
     let read = core
         .dispatch(
@@ -177,7 +235,7 @@ fn extended_post_message_gestures_and_cursor_position_tracking_work() {
         .unwrap();
     assert_eq!(mv["route"], "post_message");
 
-    // Modified move without CDP is rejected rather than silently dropping modifiers.
+    // Modified move is rejected rather than silently dropping modifiers.
     let mv_mod_err = core
         .dispatch(
             2,
@@ -214,7 +272,18 @@ fn extended_post_message_gestures_and_cursor_position_tracking_work() {
         expect_seconds: None,
     };
     core.dispatch(2, "mouseDown", &to_params(&btn_req)).unwrap();
-    core.dispatch(2, "mouseUp", &to_params(&btn_req)).unwrap();
+    // A release outside the pressed window still reaches it.
+    let held = backend.state.lock().post_buttons[0].0;
+    let outside = MouseButtonRequest {
+        x: Some(1900.0),
+        y: Some(1060.0),
+        ..btn_req
+    };
+    let up = core.dispatch(2, "mouseUp", &to_params(&outside)).unwrap();
+    assert_eq!(up["windowId"], held);
+    assert_eq!(backend.state.lock().post_buttons[1].0, held);
+    let gone = core.dispatch(2, "mouseUp", &to_params(&outside));
+    assert_eq!(gone.unwrap_err().code, "not_found");
     core.dispatch(
         2,
         "scroll",
@@ -256,161 +325,16 @@ fn extended_post_message_gestures_and_cursor_position_tracking_work() {
     assert_eq!(st.post_drags.len(), 1);
 }
 
-fn spawn_single_click_cdp_server(
-    listener: TcpListener,
-    port: u16,
-) -> thread::JoinHandle<Vec<String>> {
-    thread::spawn(move || {
-        {
-            let (mut http, _) = listener.accept().unwrap();
-            let mut r = BufReader::new(http.try_clone().unwrap());
-            loop {
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
-                    break;
-                }
-            }
-            let body = serde_json::to_string(&json!([{
-                "id": "tab-1",
-                "type": "page",
-                "title": "Sample App",
-                "url": "http://localhost/",
-                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/tab-1")
-            }]))
-            .unwrap();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            http.write_all(resp.as_bytes()).unwrap();
-            http.flush().unwrap();
-        }
-        let (ws, _) = listener.accept().unwrap();
-        let mut w = ws.try_clone().unwrap();
-        let mut r = BufReader::new(ws);
-        let mut key = String::new();
-        loop {
-            let mut line = String::new();
-            r.read_line(&mut line).unwrap();
-            if line.trim().is_empty() {
-                break;
-            }
-            if let Some((k, v)) = line.trim().split_once(':')
-                && k.trim().eq_ignore_ascii_case("sec-websocket-key")
-            {
-                key = v.trim().to_string();
-            }
-        }
-        let accept = websocket_accept(&key);
-        let upgrade = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        w.write_all(upgrade.as_bytes()).unwrap();
-        w.flush().unwrap();
-
-        let mut methods = Vec::new();
-        for _ in 0..3 {
-            let mut hdr = [0u8; 2];
-            r.read_exact(&mut hdr).unwrap();
-            let mut len = usize::from(hdr[1] & 0x7F);
-            if len == 126 {
-                let mut ext = [0u8; 2];
-                r.read_exact(&mut ext).unwrap();
-                len = usize::from(u16::from_be_bytes(ext));
-            }
-            let mut mask = [0u8; 4];
-            r.read_exact(&mut mask).unwrap();
-            let mut data = vec![0u8; len];
-            r.read_exact(&mut data).unwrap();
-            for (i, b) in data.iter_mut().enumerate() {
-                *b ^= mask[i & 3];
-            }
-            let msg: Value = serde_json::from_slice(&data).unwrap();
-            methods.push(msg["method"].as_str().unwrap().to_string());
-            let reply = format!(r#"{{"id":{},"result":{{}}}}"#, msg["id"].as_u64().unwrap());
-            let bytes = reply.as_bytes();
-            let mut frame = vec![0x81, u8::try_from(bytes.len()).unwrap()];
-            frame.extend_from_slice(bytes);
-            w.write_all(&frame).unwrap();
-            w.flush().unwrap();
-        }
-        methods
-    })
-}
-
 #[test]
-fn loopback_cdp_tier_routes_click_and_falls_back_safely_on_disconnect() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = spawn_single_click_cdp_server(listener, port);
-
+fn modified_scroll_waits_for_a_loan_and_posts_nothing() {
     let backend = SemanticMockBackend::with_primary_and_window();
     let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
-    let display_id = create_default_display(&core, 4, "cdp-s")["displayId"]
+    let display_id = create_default_display(&core, 4, "mod-scroll")["displayId"]
         .as_i64()
         .unwrap();
-    core.register_cdp_window_port(9001, port).unwrap();
 
-    // First click hits real loopback CDP server!
-    let cdp_click = core
-        .dispatch(
-            4,
-            "click",
-            &to_params(&ClickRequest {
-                display_id,
-                x: 120.0,
-                y: 120.0,
-                button: "left".into(),
-                count: 1,
-                modifiers: vec![],
-                real_input: false,
-                purpose: None,
-                expect_seconds: None,
-            }),
-        )
-        .unwrap();
-    assert_eq!(cdp_click["route"], "cdp");
-    assert!(backend.state.lock().post_clicks.is_empty());
-
-    let methods = server.join().unwrap();
-    assert_eq!(methods.len(), 3);
-
-    // Server closed -> unmodified type/key fall back to PostMessage; modified scroll falls
-    // back to guarded SendInput (input_pending in Ask mode), never dropping modifiers.
-    let fb_type = core
-        .dispatch(
-            4,
-            "type",
-            &to_params(&TypeRequest {
-                display_id,
-                text: "fallback".into(),
-                via_input_method: false,
-                input_source: None,
-                purpose: None,
-                expect_seconds: None,
-            }),
-        )
-        .unwrap();
-    assert_eq!(fb_type["route"], "post_message");
-
-    let fb_key = core
-        .dispatch(
-            4,
-            "key",
-            &to_params(&KeyRequest {
-                display_id,
-                keys: "Return".into(),
-                via_input_method: false,
-                input_source: None,
-                purpose: None,
-                expect_seconds: None,
-            }),
-        )
-        .unwrap();
-    assert_eq!(fb_key["route"], "post_message");
-
-    let fb_mod_scroll = core
-        .dispatch(
+    let scroll_with = |modifier: &str| {
+        core.dispatch(
             4,
             "scroll",
             &to_params(&ScrollRequest {
@@ -419,16 +343,16 @@ fn loopback_cdp_tier_routes_click_and_falls_back_safely_on_disconnect() {
                 y: 120.0,
                 delta_x: 0.0,
                 delta_y: 2.0,
-                modifiers: vec!["ctrl".into()],
+                modifiers: vec![modifier.into()],
                 purpose: None,
                 expect_seconds: None,
             }),
         )
-        .unwrap_err();
-    assert_eq!(fb_mod_scroll.code, "input_pending");
+        .unwrap_err()
+    };
+    assert_eq!(scroll_with("altgr").code, "invalid");
+    assert_eq!(scroll_with("ctrl").code, "input_pending");
     assert!(backend.state.lock().post_scrolls.is_empty());
-    assert_eq!(backend.state.lock().post_texts.len(), 1);
-    assert_eq!(backend.state.lock().post_keys.len(), 1);
 }
 
 #[test]
@@ -452,11 +376,10 @@ fn protected_app_blocks_semantic_uia_even_with_real_input_and_rejects_split_send
         }),
     )
     .unwrap();
-    backend
-        .state
-        .lock()
-        .process_names
-        .insert(4200, r"C:\Program Files\1Password\1Password.exe".into());
+    backend.state.lock().process_names.insert(
+        SAMPLE_PID,
+        r"C:\Program Files\1Password\1Password.exe".into(),
+    );
 
     // 1. Semantic UIA `press` with `real_input: true` MUST still be forbidden (no UIA bypass).
     let mut press_real = element_action_req(display_id, 1, "press");
@@ -480,7 +403,7 @@ fn protected_app_blocks_semantic_uia_even_with_real_input_and_rejects_split_send
         .state
         .lock()
         .process_names
-        .insert(4200, r"C:\Program Files\Sample\sample.exe".into());
+        .insert(SAMPLE_PID, r"C:\Program Files\Sample\sample.exe".into());
     let split_err = core
         .dispatch(
             6,
@@ -499,92 +422,191 @@ fn protected_app_blocks_semantic_uia_even_with_real_input_and_rejects_split_send
     assert_eq!(split_err.code, "invalid");
 }
 
-#[test]
-fn cdp_in_flight_failure_does_not_fallback_to_post_message() {
-    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
-    let port = listener.local_addr().unwrap().port();
-    let server = thread::spawn(move || {
-        // 1. Serve /json/list with matching target.
-        {
-            let (mut http, _) = listener.accept().unwrap();
-            let mut r = BufReader::new(http.try_clone().unwrap());
-            loop {
-                let mut line = String::new();
-                if r.read_line(&mut line).unwrap() == 0 || line.trim().is_empty() {
-                    break;
-                }
-            }
-            let body = serde_json::to_string(&json!([{
-                "id": "tab-1",
-                "type": "page",
-                "title": "Sample App",
-                "url": "http://localhost/",
-                "webSocketDebuggerUrl": format!("ws://127.0.0.1:{port}/devtools/page/tab-1")
-            }]))
-            .unwrap();
-            let resp = format!(
-                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
-                body.len()
-            );
-            http.write_all(resp.as_bytes()).unwrap();
-            http.flush().unwrap();
-        }
-        // 2. Complete WS handshake, read one command frame, then drop connection mid-flight.
-        let (ws, _) = listener.accept().unwrap();
-        let mut w = ws.try_clone().unwrap();
-        let mut r = BufReader::new(ws);
-        let mut key = String::new();
-        loop {
-            let mut line = String::new();
-            r.read_line(&mut line).unwrap();
-            if line.trim().is_empty() {
-                break;
-            }
-            if let Some((k, v)) = line.trim().split_once(':')
-                && k.trim().eq_ignore_ascii_case("sec-websocket-key")
-            {
-                key = v.trim().to_string();
-            }
-        }
-        let accept = websocket_accept(&key);
-        let upgrade = format!(
-            "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\nSec-WebSocket-Accept: {accept}\r\n\r\n"
-        );
-        w.write_all(upgrade.as_bytes()).unwrap();
-        w.flush().unwrap();
-        let mut hdr = [0u8; 2];
-        r.read_exact(&mut hdr).ok();
-        // Drop immediately without sending response -> post-dispatch I/O error!
-    });
-
+fn stale_reuse(change_title: bool) {
     let backend = SemanticMockBackend::with_primary_and_window();
     let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
-    let display_id = create_default_display(&core, 7, "cdp-drop")["displayId"]
+    let display_id = create_default_display(&core, 1, "reuse")["displayId"]
         .as_i64()
         .unwrap();
-    core.register_cdp_window_port(9001, port).unwrap();
-
-    let err = core
-        .dispatch(
-            7,
-            "click",
-            &to_params(&ClickRequest {
+    let read = || {
+        core.dispatch(
+            1,
+            "windowState",
+            &to_params(&WindowStateRequest {
                 display_id,
-                x: 120.0,
-                y: 120.0,
-                button: "left".into(),
-                count: 1,
-                modifiers: vec![],
-                real_input: false,
+                window_id: 9001,
+                root: None,
+                max_depth: None,
+                image: Some(false),
+            }),
+        )
+        .unwrap()
+    };
+    read();
+    let mut edit = element_action_req(display_id, 3, "insert_text");
+    edit.value = Some("draft".into());
+    let type_text = || core.dispatch(1, "elementAction", &to_params(&edit));
+    type_text().unwrap();
+    type_text().unwrap();
+    if change_title {
+        backend.state.lock().windows[0].title = "Another chat".into();
+    } else {
+        core.dispatch(
+            1,
+            "key",
+            &to_params(&KeyRequest {
+                display_id,
+                window_id: None,
+                keys: "Return".into(),
+                via_input_method: false,
+                input_source: None,
                 purpose: None,
                 expect_seconds: None,
             }),
         )
-        .unwrap_err();
-    assert_eq!(err.code, "failed");
-    assert!(
-        backend.state.lock().post_clicks.is_empty(),
-        "mid-flight CDP failure must NOT fall back to PostMessage"
-    );
-    server.join().unwrap();
+        .unwrap();
+    }
+    let err = type_text().unwrap_err();
+    assert_eq!(err.code, "stale_element");
+    assert!(!err.message.contains("Notes") && !err.message.contains("Another chat"));
+    assert_eq!(backend.state.lock().uia_actions.len(), 2);
+    read();
+    type_text().unwrap();
+    let weak = Arc::downgrade(&backend);
+    backend.state.lock().uia_find_hook = Some(Arc::new(move || {
+        weak.upgrade().unwrap().state.lock().windows[0].title = "Changed during lookup".into();
+    }));
+    assert_eq!(type_text().unwrap_err().code, "stale_element");
+    assert_eq!(backend.state.lock().uia_actions.len(), 3);
+}
+
+#[test]
+fn stale_reuse_after_title_change() {
+    stale_reuse(true);
+}
+#[test]
+fn stale_reuse_after_return() {
+    stale_reuse(false);
+}
+
+#[test]
+fn a_press_the_agent_can_no_longer_release_is_let_go() {
+    for end in [
+        "takeover",
+        "take back",
+        "close",
+        "disconnect",
+        "second press",
+    ] {
+        let backend = SemanticMockBackend::with_primary_and_window();
+        let core = WindowsCore::with_backend(backend.clone());
+        let created = core
+            .dispatch(
+                2,
+                "createDisplay",
+                &to_params(&json!({"client": "codex", "sessionKey": "s", "title": "t", "width": 1920, "height": 1080, "new": false})),
+            )
+            .unwrap();
+        let id = created["displayId"].as_u64().unwrap();
+        backend.state.lock().windows[0].bounds = ScreenRect::new(40, 50, 900, 500);
+        let give = core
+            .transfer_candidates(id, Transfer::Give)
+            .unwrap()
+            .remove(0);
+        core.transfer_window(id, Transfer::Give, &give).unwrap();
+        let hwnd = give.hwnd;
+        let display = core.registry.lock().displays[&id].bounds;
+        let window = backend.state.lock().windows[0].bounds;
+        let down = to_params(&json!({
+            "displayId": id,
+            "x": window.x - display.x + 100,
+            "y": window.y - display.y + 100,
+            "modifiers": [],
+            "realInput": false,
+        }));
+        core.dispatch(2, "mouseDown", &down).unwrap();
+        assert!(backend.state.lock().cancelled_presses.is_empty());
+        match end {
+            "takeover" => {
+                core.set_takeover(id, true).unwrap();
+            }
+            "take back" => {
+                let choice = core
+                    .transfer_candidates(id, Transfer::TakeBack)
+                    .unwrap()
+                    .remove(0);
+                core.transfer_window(id, Transfer::TakeBack, &choice)
+                    .unwrap();
+            }
+            "close" => core.end_display_from_ui(id).unwrap(),
+            "disconnect" => core.release_connection(2),
+            _ => {
+                core.dispatch(2, "mouseDown", &down).unwrap();
+            }
+        }
+        core.settle_releases();
+        assert_eq!(backend.state.lock().cancelled_presses, [hwnd], "{end}");
+    }
+}
+
+pub(super) fn held_display(name: &str) -> (Arc<SemanticMockBackend>, Arc<WindowsCore>, u64, Value) {
+    let backend = SemanticMockBackend::with_primary_and_window();
+    let core = WindowsCore::with_backend_and_watchdog(backend.clone(), Duration::from_secs(60));
+    let id = create_default_display(&core, 9, name)["displayId"]
+        .as_u64()
+        .unwrap();
+    let at = json!({
+        "displayId": id, "x": 120.0, "y": 120.0, "button": "left", "count": 1,
+        "deltaX": 0.0, "deltaY": -1.0, "modifiers": [], "realInput": false,
+    });
+    (backend, Arc::new(core), id, at)
+}
+
+#[test]
+fn a_click_ends_the_press_before_it_and_a_scroll_over_another_window_keeps_it() {
+    let (backend, core, id, at) = held_display("ended");
+    let held = || core.registry.lock().displays[&id].pressed.is_some();
+    for (method, after) in [("mouseDown", true), ("scroll", true), ("click", false)] {
+        core.dispatch(9, method, &to_params(&at)).unwrap();
+        assert_eq!(held(), after, "{method}");
+        let mut state = backend.state.lock();
+        let mut above = state.windows[0].clone();
+        above.hwnd = 9002;
+        state.windows.insert(0, above);
+    }
+    let state = backend.state.lock();
+    assert_eq!(state.post_scrolls[0].0, 9002);
+    assert_eq!(state.scrolls_held, [Some(9001)]);
+}
+
+#[test]
+fn input_asks_about_the_app_that_owns_the_control_under_it() {
+    let (backend, core, _, at) = held_display("embedded");
+    let mut state = backend.state.lock();
+    state.recipient = Some(4300);
+    state
+        .process_names
+        .insert(4300, r"C:\Program Files\1Password\1Password.exe".into());
+    drop(state);
+    let err = core.dispatch(9, "click", &to_params(&at)).unwrap_err();
+    assert_eq!(err.code, "forbidden", "{err}");
+    assert!(backend.state.lock().post_clicks.is_empty());
+}
+
+#[test]
+fn a_refused_release_ends_the_press() {
+    for embedded in [true, false] {
+        let (backend, core, id, at) = held_display("refused");
+        core.dispatch(9, "mouseDown", &to_params(&at)).unwrap();
+        {
+            let mut state = backend.state.lock();
+            let protected = if embedded { 4300 } else { state.windows[0].pid };
+            state.recipient = Some(protected);
+            let name = r"C:\Program Files\1Password\1Password.exe".into();
+            state.process_names.insert(protected, name);
+        }
+        core.dispatch(9, "mouseUp", &to_params(&at)).unwrap_err();
+        assert!(core.registry.lock().displays[&id].pressed.is_none());
+        assert_eq!(backend.state.lock().cancelled_presses.len(), 1);
+    }
 }

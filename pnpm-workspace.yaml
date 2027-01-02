@@ -1,2 +1,12 @@
 packages:
   - apps/*
+
+allowBuilds:
+  esbuild: true
+  workerd: true
+
+# miniflare 5.20261217.1 pins ws 8.23.1 exactly, which GHSA-8862-65x6-997w and
+# GHSA-25qv-j4h4-x525 cover. The selector stops matching once miniflare asks
+# for a patched ws.
+overrides:
+  "miniflare>ws@>=8.0.0 <8.23.4": ^8.23.4

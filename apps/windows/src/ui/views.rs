@@ -467,8 +467,8 @@ impl WindowsShellView {
             "icons/check.svg",
             t("No Pending Input Approvals", "暂无待审批的输入请求"),
             t(
-                "Background UIA and CDP actions run silently on Agent Displays. Only foreground SendInput loans and Protected App requests appear here for confirmation.",
-                "后台 UIA 与 CDP 操作会在虚拟显示器上静默运行。仅当需要前台 SendInput 借用或涉及受保护应用时，才会在此等待您的确认。",
+                "Background actions run silently on Agent Displays. Only foreground SendInput loans and Protected App requests appear here for confirmation.",
+                "后台操作会在虚拟显示器上静默运行。仅当需要前台 SendInput 借用或涉及受保护应用时，才会在此等待您的确认。",
             ),
             None,
             theme,

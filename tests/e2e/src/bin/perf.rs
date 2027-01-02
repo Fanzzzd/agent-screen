@@ -18,8 +18,9 @@ use std::thread;
 use std::time::Instant;
 
 use agent_screen_tests::{
-    Control, e2e_main, e2e_println, env_count, instance, json, now_ms, out, probe, run,
-    running_headed, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, tool, try_osa,
+    Control, display_log_path as log_path, e2e_main, e2e_println, env_count, json, now_ms, out,
+    probe, run, running_headed, sh_lenient, skip, sleep_ms, start_test_app, stop_test_app, tool,
+    try_osa,
 };
 use anyhow::{Context, Result};
 
@@ -57,13 +58,6 @@ fn spread(values: &[f64]) -> serde_json::Value {
         sorted.get(i - 1).copied().unwrap_or(0.0)
     };
     json!({ "median": at(0.5), "p90": at(0.9), "max": at(1.0), "all": values })
-}
-
-fn log_path() -> std::path::PathBuf {
-    std::path::PathBuf::from(std::env::var("HOME").unwrap_or_default()).join(format!(
-        "Library/Logs/Agent Screen/displays-{}.log",
-        instance().unwrap_or_default()
-    ))
 }
 
 #[derive(Default)]

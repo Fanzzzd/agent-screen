@@ -129,6 +129,17 @@ impl LaunchRequest {
                 .is_none_or(|max| self.adopted_windows.len() < max)
     }
 
+    /// True when this request started app `pid` and may still take any late
+    /// window of it.
+    pub fn watches_cold_start_of(&self, pid: i32) -> bool {
+        self.mode == LaunchMode::ColdStart
+            && self.app.pid == Some(pid)
+            && !self.is_in_flight()
+            && !self.is_late_window_revoked()
+            && self.late_window_deadline_ms.is_some()
+            && !(self.is_awaiting_late_window() && self.document.is_some())
+    }
+
     /// True when this request is watching a specific `(pid, document)` pair.
     pub fn is_watching_document(&self, pid: i32, document: &str) -> bool {
         self.is_awaiting_late_window()
@@ -264,12 +275,8 @@ impl LaunchRequest {
                 .or_else(|| live_identity.as_ref().and_then(|i| i.bundle_id.as_deref()));
             let bundle_ok = match (self.app.bundle_id.as_deref(), effective_bundle) {
                 (Some(eb), Some(nb)) => eb == nb,
-                (Some(_), None) => self
-                    .process_identity
-                    .as_ref()
-                    .is_some_and(|existing| existing.bundle_id.is_none()),
                 (None, Some(_)) => false,
-                (None, None) => true,
+                (_, None) => true,
             };
             let identity_ok = match (&self.process_identity, &live_identity) {
                 (Some(existing), Some(live)) => existing.same_incarnation(live),
@@ -531,7 +538,6 @@ impl LaunchRequest {
                     LateWindowRejection::UserIntervened(why)
                 }
                 LateWindowRevocation::DisplayEnded => LateWindowRejection::DisplayEnded,
-                LateWindowRevocation::ProcessExited => LateWindowRejection::ProcessExited,
             });
         }
         if let Some(rejection) = self.reject_by_phase(probe.now_ms) {

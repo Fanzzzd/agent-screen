@@ -144,17 +144,16 @@ fn narrow_button(tile: &AddTile, theme: &Theme, on_press: OnPress) -> gpui::Stat
         .on_click(move |_, _, cx| on_press(cx))
         .child(
             svg()
-                .path("icons/plus.svg")
-                .size(px(10.))
-                .text_color(theme.secondary)
-                .group_hover(tile.id, |s| s.text_color(theme.label)),
-        )
-        .child(
-            svg()
                 .path(tile.icon)
                 .size(px(13.))
                 .text_color(theme.secondary)
                 .group_hover(tile.id, |s| s.text_color(theme.label)),
+        )
+        .child(
+            div()
+                .text_size(px(11.))
+                .text_color(theme.label)
+                .child(label),
         )
 }
 
@@ -299,10 +298,7 @@ pub(super) fn add_tiles(
         ))
         .child(wide_card(
             &device,
-            t(
-                "iPhone, Android, or Simulator.",
-                "iPhone、Android 或模拟器。",
-            ),
+            t("Phones, tablets, simulators", "手机、平板、模拟器"),
             thumb,
             theme,
             Box::new(move |cx| tell(&device_shell, cx, Shell::open_device_card)),

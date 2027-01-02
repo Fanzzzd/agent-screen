@@ -24,10 +24,11 @@ mod warn;
 pub(crate) mod window;
 pub(crate) mod xcode;
 
-pub(crate) use exec::run_cmd_with_timeout;
+pub(crate) use exec::{run_cmd_with_env_and_timeout, run_cmd_with_timeout};
 pub(crate) use hub::{
     caps, debug_state, disconnected, discover_all, mirroring_installed, open_iphone_mirroring,
-    released, restart_adb, shutdown,
+    released, restart_adb, revoke_route_generation, route_generation, set_verified_transport,
+    shutdown,
 };
 pub(crate) use hub::{media_busy, secure_overlay};
 pub(crate) use hub::{on_surface_opened, run_setup, setup};
@@ -36,7 +37,8 @@ pub(crate) use remote as endpoints;
 pub(crate) use synthetic::is_test_phone;
 pub(crate) use synthetic::{register_test_phone, remove_test_phone, test_phone_record};
 pub(crate) use viewer_input::{
-    enqueue_viewer_drag, enqueue_viewer_job, enqueue_viewer_scroll, enqueue_viewer_type,
+    cancel_pending_input as cancel_pending_viewer_input, enqueue_viewer_drag, enqueue_viewer_job,
+    enqueue_viewer_scroll, enqueue_viewer_teardown, enqueue_viewer_type,
 };
 pub(crate) use warn::WarnThrottle;
 pub(crate) use window::{as_user, release_direct_press};
@@ -95,22 +97,39 @@ pub(crate) enum ScrollPhase {
     Ended = 4,
 }
 
-/// Capture a PNG screenshot from `info`. Blocking: call off the main thread.
-pub(crate) fn capture(info: &PhoneInfo) -> Result<PhoneShot, String> {
-    hub::capture(info).map_err(Into::into)
+/// Capture a PNG screenshot from `info` only while its route remains at
+/// `expected_gen`. Blocking: call off the main thread.
+pub(crate) fn capture_at_generation(
+    info: &PhoneInfo,
+    expected_gen: u64,
+) -> Result<PhoneShot, String> {
+    hub::capture_at_generation(info, expected_gen).map_err(Into::into)
 }
 
-/// Read the UI accessibility hierarchy of `info`. Blocking: call off the main thread.
-pub(crate) fn ui_tree(info: &PhoneInfo) -> Result<PhoneTree, String> {
-    hub::ui_tree(info).map_err(Into::into)
+/// Read the UI accessibility hierarchy of `info` only while its route remains
+/// at `expected_gen`. Blocking: call off the main thread.
+pub(crate) fn ui_tree_at_generation(
+    info: &PhoneInfo,
+    expected_gen: u64,
+) -> Result<PhoneTree, String> {
+    hub::ui_tree_at_generation(info, expected_gen).map_err(Into::into)
 }
 
-/// Perform an action on `info`. Blocking: call off the main thread.
-pub(crate) fn perform(info: &PhoneInfo, action: &PhoneAction) -> Result<ActionOutput, String> {
-    hub::perform(info, action).map_err(Into::into)
+/// Perform an action on `info` only while its route remains at `expected_gen`.
+pub(crate) fn perform_at_generation(
+    info: &PhoneInfo,
+    action: &PhoneAction,
+    expected_gen: u64,
+) -> Result<ActionOutput, String> {
+    hub::perform_at_generation(info, action, expected_gen).map_err(Into::into)
 }
 
-/// Forward a real-time pointer/scroll event to `info`'s live input seam.
-pub(crate) fn dispatch_direct(info: &PhoneInfo, input: DirectInput) -> Result<(), String> {
-    hub::live_input(info, input).map_err(Into::into)
+/// Forward a real-time pointer/scroll event to `info`'s live input seam only
+/// while its route remains at `expected_gen`.
+pub(crate) fn dispatch_direct_at_generation(
+    info: &PhoneInfo,
+    input: DirectInput,
+    expected_gen: u64,
+) -> Result<(), String> {
+    hub::live_input_at_generation(info, input, expected_gen).map_err(Into::into)
 }

@@ -4,6 +4,8 @@ mod args;
 mod computer;
 mod displays;
 mod elements;
+mod feedback;
+mod operate;
 mod queue;
 mod schema;
 mod takeover;
@@ -16,6 +18,8 @@ pub(crate) use schema::support::ReportIssueParams;
 pub(crate) use schema::{definitions, read_only};
 
 use self::args::ValidatedTurn;
+pub(crate) use self::args::whole_i64;
+use self::elements::Pending;
 use self::schema::computer::ComputerParams;
 use self::schema::elements::{ActOnElementParams, GetWindowStateParams, WaitForChangeParams};
 use self::schema::support::EmptyParams;
@@ -36,6 +40,9 @@ pub(crate) enum Output {
     ObjectWithImage(Value, Value),
 }
 
+/// A tool's output, and the tree that goes into it as the call ends.
+type Answer = (Output, Option<Pending>);
+
 pub(crate) fn text(value: impl Into<String>) -> Value {
     json!({ "type": "text", "text": value.into() })
 }
@@ -54,7 +61,7 @@ fn next_wait_id() -> u64 {
 
 /// The turn a call says for its window takes effect as it ends, done or
 /// failed (ADR 0030). `set_disposition` carries its own.
-async fn with_turn<F: Future<Output = Result<Output, ControlError>>>(
+async fn with_turn<F: Future<Output = Result<Answer, ControlError>>>(
     name: &str,
     (display, window): (i64, Option<i64>),
     turn: ValidatedTurn,
@@ -63,12 +70,11 @@ async fn with_turn<F: Future<Output = Result<Output, ControlError>>>(
     work: F,
 ) -> Result<Output, ControlError> {
     let outcome = work.await;
-    if cancel.is_cancelled() {
-        return outcome;
-    }
-    if turn.turn.is_some() || (turn.purpose.is_some() && name != "place_window") {
+    if !cancel.is_cancelled()
+        && (turn.turn.is_some() || (turn.purpose.is_some() && name != "place_window"))
+    {
         let placed = match &outcome {
-            Ok(Output::Object(out)) => out
+            Ok((Output::Object(out), _)) => out
                 .get("windowId")
                 .or_else(|| out.get("window")?.get("windowId"))
                 .and_then(Value::as_i64),
@@ -92,7 +98,17 @@ async fn with_turn<F: Future<Output = Result<Output, ControlError>>>(
                 .ok();
         }
     }
-    outcome
+    if cancel.is_cancelled() {
+        if let Some(window) = window {
+            control.invalidate_window_trees(display, window);
+        }
+        return Err(ControlError::cancelled());
+    }
+    let (mut output, pending) = outcome?;
+    if let Some(pending) = pending {
+        pending.finish(control, &mut output);
+    }
+    Ok(output)
 }
 
 /// Privacy-safe static label for structured logs so arbitrary unknown tool
@@ -117,6 +133,7 @@ pub(crate) fn log_label(name: &str) -> &'static str {
         "list_windows" => "list_windows",
         "app_notes" => "app_notes",
         "set_disposition" => "set_disposition",
+        "operate" => "operate",
         "launch_app" => "launch_app",
         "input_queue" => "input_queue",
         _ => "unknown",
@@ -147,12 +164,20 @@ pub(crate) async fn run(
                 let turn = ValidatedTurn::parse(p.turn, p.purpose.take(), p.in_seconds, p.at_step_end)?;
                 let d = p.display_id.0;
                 let purpose = turn.purpose.clone();
-                with_turn(name, (d, None), turn, control, &cancel, async {
-                    computer::computer(p, purpose, control, &cancel)
-                        .await
-                        .map(Output::Content)
-                })
-                .await
+                let finish = p.finish.take();
+                let mut output = with_turn(
+                    name,
+                    (d, None),
+                    turn,
+                    control,
+                    &cancel,
+                    computer::computer(p, purpose, control, &cancel),
+                )
+                .await?;
+                if let Some(disposition) = finish {
+                    displays::finish(d, disposition, &mut output, control, &cancel).await;
+                }
+                Ok(output)
             }
             "place_window" => {
                 let mut p: PlaceWindowParams = decode(args)?;
@@ -225,6 +250,7 @@ pub(crate) async fn run(
             "list_windows" => windows::list_windows(decode(args)?, control, &cancel).await,
             "app_notes" => queue::app_notes(decode(args)?, session, control, &cancel).await,
             "set_disposition" => windows::set_disposition(decode(args)?, control, &cancel).await,
+            "operate" => operate::operate(decode(args)?, session, control, &cancel).await,
             "launch_app" => windows::launch_app(decode(args)?, session, control, &cancel).await,
             "input_queue" => queue::input_queue(decode(args)?, control, &cancel).await,
             other => Err(ControlError::invalid(format!("unknown tool {other}"))),
@@ -306,4 +332,4 @@ mod log_label_tests {
 }
 
 #[cfg(test)]
-mod tests;
+pub(crate) mod tests;

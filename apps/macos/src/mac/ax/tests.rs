@@ -3,6 +3,7 @@ use super::focus::{
     AttachedSheet, FocusedElementOwner, resolve_focused_window_or_sheet,
     strict_enclosing_window_id_walk,
 };
+use super::menu_path::{MenuPlace, MenuReads, names_item, place_item};
 use super::menus::{Cancel, cancel_walk, collect_new_window_entries, shortcut};
 use super::text::{SelectAllTarget, classify_select_all_focus, select_all_target};
 use super::window::collect_minimized_for;
@@ -194,7 +195,6 @@ mod batch_tests {
 #[cfg(test)]
 mod focus_tests {
     use super::*;
-    use std::cell::Cell;
 
     #[test]
     fn select_all_preserves_focus_on_non_text_unknown_owner_errors_and_front_other_window() {
@@ -258,34 +258,6 @@ mod focus_tests {
         );
         assert_eq!(got, Some(77));
     }
-
-    fn early(resets: &Cell<u32>, bail: bool) -> Option<u32> {
-        scopeguard::defer! { resets.set(resets.get() + 1); }
-        if bail {
-            return None;
-        }
-        Some(1)
-    }
-
-    #[test]
-    fn timeout_guard_runs_on_every_return_path() {
-        let resets = Cell::new(0);
-        assert_eq!(early(&resets, true), None);
-        assert_eq!(resets.get(), 1);
-        assert_eq!(early(&resets, false), Some(1));
-        assert_eq!(resets.get(), 2);
-    }
-
-    #[test]
-    fn timeout_guard_runs_on_panic() {
-        let resets = Cell::new(0);
-        let caught = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            scopeguard::defer! { resets.set(resets.get() + 1); }
-            panic!("unwinds");
-        }));
-        assert!(caught.is_err());
-        assert_eq!(resets.get(), 1);
-    }
 }
 
 /// A slider whose step is far below `f64::EPSILON` still reads as moved
@@ -300,16 +272,9 @@ fn a_slider_step_below_epsilon_counts_as_moved() {
 
 #[test]
 fn children_and_string_slots_distinguish_leaves_and_cfnull_from_ax_errors() {
-    use objc2_application_services::{AXError, AXValue, AXValueType};
+    use super::ffi::error_slot as ax_err;
     use objc2_core_foundation::{CFArray, CFBoolean, CFString, kCFNull};
-    use std::ffi::c_void;
-    use std::ptr::NonNull;
 
-    let ax_err = |err: AXError| {
-        // SAFETY: `err` is a live local `AXError` matching `AXValueType::AXError`.
-        unsafe { AXValue::new(AXValueType::AXError, NonNull::from(&err).cast::<c_void>()) }
-            .expect("AXValue::new(AXError)")
-    };
     // SAFETY: `kCFNull` is CoreFoundation's process-lifetime singleton.
     let cf_null = unsafe { kCFNull }.expect("kCFNull singleton");
 
@@ -383,4 +348,166 @@ fn children_and_string_slots_distinguish_leaves_and_cfnull_from_ax_errors() {
         super::ffi::string_from_slot(wrong_string),
         Err(AXError::Failure)
     );
+}
+
+/// Menus as nodes that name their role, title, parent and children.
+struct FakeMenus {
+    nodes: Vec<(&'static str, &'static str, Option<usize>)>,
+    bar: Option<usize>,
+    extras: Option<usize>,
+    /// Reads of this node fail with the error.
+    broken: Option<(usize, AXError)>,
+}
+
+impl FakeMenus {
+    fn read<T>(&self, node: usize, value: T) -> Result<T, AXError> {
+        match self.broken {
+            Some((n, error)) if n == node => Err(error),
+            _ => Ok(value),
+        }
+    }
+}
+
+impl MenuReads for FakeMenus {
+    type Node = usize;
+
+    fn text(&self, node: &usize, name: &str) -> Result<Option<String>, AXError> {
+        let (role, title, _) = self.nodes[*node];
+        let text = if name == "AXRole" { role } else { title };
+        self.read(*node, (!text.is_empty()).then(|| text.to_owned()))
+    }
+
+    fn parent(&self, node: &usize) -> Result<Option<usize>, AXError> {
+        self.read(*node, self.nodes[*node].2)
+    }
+
+    fn children(&self, node: &usize) -> Result<Vec<usize>, AXError> {
+        let of = |n: &usize| self.nodes[*n].2 == Some(*node);
+        self.read(*node, (0..self.nodes.len()).filter(of).collect())
+    }
+
+    fn bar(&self, name: &str) -> Result<Option<usize>, AXError> {
+        Ok(if name == "AXMenuBar" {
+            self.bar
+        } else {
+            self.extras
+        })
+    }
+
+    fn same(&self, a: &usize, b: &usize) -> bool {
+        a == b
+    }
+}
+
+const COPY_AS: usize = 7;
+const SVG: usize = 9;
+
+fn edit_menus() -> FakeMenus {
+    FakeMenus {
+        nodes: vec![
+            ("AXMenuBar", "", None),
+            ("AXMenuBarItem", "Apple", Some(0)),
+            ("AXMenuBarItem", "Edit", Some(0)),
+            ("AXMenu", "", Some(2)),
+            ("AXMenuItem", "Copy", Some(3)),
+            ("AXMenuItem", "", Some(3)),
+            ("AXMenuItem", "Paste", Some(3)),
+            ("AXMenuItem", "Copy As", Some(3)),
+            ("AXMenu", "", Some(COPY_AS)),
+            ("AXMenuItem", "SVG", Some(8)),
+        ],
+        bar: Some(0),
+        extras: None,
+        broken: None,
+    }
+}
+
+#[test]
+fn a_menu_bar_item_is_placed_by_its_menus_and_titles() {
+    let Ok(MenuPlace::InBar(7, path)) = place_item(&edit_menus(), 7, SVG) else {
+        panic!("not in the menu bar");
+    };
+    assert_eq!(path.titles(), ["Edit", "Copy As", "SVG"]);
+    assert_eq!(path.steps()[1].index(), 3);
+    assert!(!path.is_apple_menu());
+}
+
+#[test]
+fn an_item_of_a_replaced_menu_bar_is_stale_and_not_elsewhere() {
+    let mut menus = edit_menus();
+    menus.bar = None;
+    assert_eq!(place_item(&menus, 7, SVG), Ok(MenuPlace::Stale));
+    for detached in [SVG, 3] {
+        let mut menus = edit_menus();
+        menus.nodes[detached].2 = None;
+        let item = if detached == SVG { SVG } else { 6 };
+        assert_eq!(place_item(&menus, 7, item), Ok(MenuPlace::Stale));
+    }
+    let mut menus = edit_menus();
+    menus.nodes[6].1 = "";
+    assert_eq!(place_item(&menus, 7, 6), Ok(MenuPlace::Stale));
+}
+
+#[test]
+fn context_menus_status_items_and_other_elements_are_elsewhere() {
+    let mut menus = edit_menus();
+    menus.nodes[2].0 = "AXPopUpButton";
+    assert_eq!(place_item(&menus, 7, SVG), Ok(MenuPlace::Elsewhere));
+    menus.nodes[SVG].0 = "AXButton";
+    assert_eq!(place_item(&menus, 7, SVG), Ok(MenuPlace::Elsewhere));
+    let mut menus = edit_menus();
+    menus.bar = None;
+    menus.extras = Some(0);
+    assert_eq!(place_item(&menus, 7, SVG), Ok(MenuPlace::Elsewhere));
+}
+
+#[test]
+fn a_failed_read_never_reads_as_elsewhere() {
+    for error in [AXError::CannotComplete, AXError::InvalidUIElement] {
+        for node in [SVG, 8, COPY_AS, 3, 2, 0] {
+            let mut menus = edit_menus();
+            menus.broken = Some((node, error));
+            assert_eq!(place_item(&menus, 7, SVG), Err(error), "node {node}");
+        }
+    }
+    let unread = MenuPlace::unread;
+    assert_eq!(unread(AXError::CannotComplete), MenuPlace::Unanswered);
+    assert_eq!(unread(AXError::InvalidUIElement), MenuPlace::Stale);
+}
+
+#[test]
+fn a_missing_role_never_reads_as_elsewhere() {
+    for node in [SVG, 8, COPY_AS, 3, 2] {
+        let mut menus = edit_menus();
+        menus.nodes[node].0 = "";
+        let place = place_item(&menus, 7, SVG);
+        assert_eq!(place, Ok(MenuPlace::Unanswered), "node {node}");
+    }
+}
+
+#[test]
+fn only_the_apps_own_menu_under_the_point_shows_an_item() {
+    let mut menus = edit_menus();
+    let label = menus.nodes.len();
+    menus.nodes.push(("AXStaticText", "", Some(SVG)));
+    menus.nodes.push(("AXWindow", "SVG", None));
+    let shows = |menus: &FakeMenus, seen, inside| names_item(menus, 7, "SVG", seen, || inside);
+    let menu = 8;
+    for (seen, inside, want) in [
+        (Some((7, SVG)), None, true),
+        (Some((7, label)), None, true),
+        (Some((7, menu)), Some(SVG), true),
+        (Some((7, menu)), Some(menu), false),
+        (Some((7, menu)), None, false),
+        (Some((7, 4)), Some(SVG), false),
+        (None, Some(SVG), false),
+        (Some((9, SVG)), Some(SVG), false),
+        (Some((9, menu)), Some(SVG), false),
+        (Some((7, label + 1)), Some(SVG), false),
+        (Some((7, 0)), Some(SVG), false),
+    ] {
+        assert_eq!(shows(&menus, seen, inside), want, "{seen:?} {inside:?}");
+    }
+    menus.broken = Some((menu, AXError::CannotComplete));
+    assert!(!shows(&menus, Some((7, menu)), Some(SVG)));
 }

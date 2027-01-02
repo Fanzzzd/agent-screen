@@ -7,7 +7,7 @@ use super::{HEADER_IN, IMAGE, RADIUS, SCREEN_RADIUS, SHEET_IN, SHEET_OUT, TITLES
 use crate::i18n::t;
 use crate::mac::viewer_input;
 use crate::model::DisplayId;
-use crate::ui::kit::corner_mask;
+use crate::ui::kit::{Panel, corner_mask};
 use crate::ui::pointer;
 use crate::ui::shell::{Shell, tell};
 use crate::ui::status::{AccessLine, Kind, Status};
@@ -65,6 +65,7 @@ impl Viewer {
             && self.sheet.is_none()
             && crate::mac::permissions::last().screen;
         let status_line = self.status_line(&status, agent, &theme);
+        let [_, left, _, right] = Panel::Floating.margin();
         let header = header(
             HeaderParts {
                 id,
@@ -74,6 +75,8 @@ impl Viewer {
                 kind: status.kind,
                 waiting,
                 agent,
+                sidebar: &self.sidebar,
+                card_width: f64::from(window.viewport_size().width) - left - right,
             },
             &theme,
             &self.shell,
@@ -92,29 +95,37 @@ impl Viewer {
             .into_iter()
             .chain(steps)
             .map(IntoElement::into_any_element);
-        let screen = div().relative().size_full()
-                    // Switching displays crossfades instead of swapping.
-                    .child(div().size_full().child(screen).with_animation(
+        let screen = div()
+            .relative()
+            .size_full()
+            // Switching displays crossfades instead of swapping.
+            .child(
+                div()
+                    .size_full()
+                    .flex()
+                    .child(div().min_w_0().flex_1().child(screen).with_animation(
                         gpui::ElementId::NamedInteger("screen-in".into(), self.switches),
                         Animation::new(std::time::Duration::from_millis(200)),
                         Styled::opacity,
                     ))
-                    .when_some(self.sheet.as_ref(), |d, sheet| {
-                        d.child(self.sheet_view(sheet, &theme, cx).with_animation(
-                            "sheet-in",
-                            Animation::new(SHEET_IN).with_easing(gpui::ease_out_quint()),
-                            Styled::opacity,
-                        ))
-                    })
-                    .when(self.sheet.is_none(), |d| {
-                        d.when_some(self.leaving.as_ref(), |d, sheet| {
-                            d.child(self.sheet_view(sheet, &theme, cx).with_animation(
-                                "sheet-out",
-                                Animation::new(SHEET_OUT).with_easing(gpui::quadratic),
-                                |sheet, t| sheet.opacity(1. - t),
-                            ))
-                        })
-                    });
+                    .children(self.sidebar_view(id, &theme, cx)),
+            )
+            .when_some(self.sheet.as_ref(), |d, sheet| {
+                d.child(self.sheet_view(sheet, &theme, cx).with_animation(
+                    "sheet-in",
+                    Animation::new(SHEET_IN).with_easing(gpui::ease_out_quint()),
+                    Styled::opacity,
+                ))
+            })
+            .when(self.sheet.is_none(), |d| {
+                d.when_some(self.leaving.as_ref(), |d, sheet| {
+                    d.child(self.sheet_view(sheet, &theme, cx).with_animation(
+                        "sheet-out",
+                        Animation::new(SHEET_OUT).with_easing(gpui::quadratic),
+                        |sheet, t| sheet.opacity(1. - t),
+                    ))
+                })
+            });
         let card = agent_screen_ui::viewer::page(
             agent_screen_ui::viewer::Frame::Floating,
             label,
@@ -126,13 +137,13 @@ impl Viewer {
         let card = card.when(!self.morphing && !self.collapsing, |d| {
             d.child(super::resize::handles(
                 agent_screen_model::viewer_frame::ResizeLimits {
-                    minimum: (super::MIN_WIDTH, 360.),
+                    minimum: (super::MIN_WIDTH + self.sidebar_width(), super::MIN_HEIGHT),
                     aspect: size.0 / size.1,
                 },
             ))
         });
         // The card draws the one outline and the one shadow (`native::own_shadow`).
-        theme::shadowed(crate::ui::kit::Panel::Floating, RADIUS, card).into_any_element()
+        theme::shadowed(Panel::Floating, RADIUS, card).into_any_element()
     }
 
     /// The line under the display's name: a drop hint, a Help reason in
@@ -238,7 +249,7 @@ impl Viewer {
         .left_0()
         .size_full();
 
-        agent_screen_ui::viewer::screen(theme,t)
+        agent_screen_ui::viewer::screen(theme, t)
             .child(picture)
             // The capture leaves out the user's menu bar; the agent app's
             // own menus go in its place, where a click opens them.
@@ -466,9 +477,6 @@ pub(super) fn ax_notice(shell: WeakEntity<Shell>, theme: &Theme) -> impl IntoEle
         ))
 }
 
-/// The display's front app menu bar, laid over the image's menu bar strip
-/// at the strip's own size. Clicks on it reach the shell through the native
-/// input monitor, which looks titles up with `title_at`.
 /// The strip where macOS draws the user's menu bar, left out of the
 /// picture. With an agent app in front it holds that app's menus; without,
 /// it stays clear and turns red under the pointer, since nothing there can

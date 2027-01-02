@@ -73,6 +73,24 @@ pub fn login_app() -> Result<PathBuf> {
     swift_app("login", "Login")
 }
 
+/// tools/hover.swift as an app: a button that shows while the pointer is over
+/// an area, and a native tooltip.
+pub fn hover_app() -> Result<PathBuf> {
+    swift_app("hover", "Hover")
+}
+
+/// tools/twowindows.swift as an app: two windows that count their clicks and
+/// hold the text they took.
+pub fn two_windows_app() -> Result<PathBuf> {
+    swift_app("twowindows", "TwoWindows")
+}
+
+/// tools/filepanel.swift as an app: a window whose app opens a file panel
+/// on a signal.
+pub fn file_panel_app() -> Result<PathBuf> {
+    swift_app("filepanel", "FilePanel")
+}
+
 /// tools/childwindow.swift as an app: a window whose click opens a second
 /// window on the main screen, `CHILD_DELAY_MS` later.
 pub fn child_window_app() -> Result<PathBuf> {
@@ -97,9 +115,21 @@ pub fn menu_choice_app() -> Result<PathBuf> {
     swift_app("menuchoice", "MenuChoice")
 }
 
+/// tools/notelist.swift as an app: a table with rows to reorder, and a
+/// second window that takes a dropped row.
+pub fn note_list_app() -> Result<PathBuf> {
+    swift_app("notelist", "NoteList")
+}
+
 /// Chat rows that read the real pointer at mouse up.
 pub fn chat_list_app() -> Result<PathBuf> {
     swift_app("chatlist", "ChatList")
+}
+
+/// tools/latedialog.swift as an app: a page whose modal dialog comes up on
+/// SIGUSR1.
+pub fn late_dialog_app() -> Result<PathBuf> {
+    swift_app("latedialog", "LateDialog")
 }
 
 /// tools/dropdown.swift as an app: a results list in a window of its own
@@ -342,8 +372,33 @@ pub fn fixture(name: &str) -> PathBuf {
         .join(name)
 }
 
+/// A small opaque PNG at `path`, for a script that opens a picture in an
+/// app.
+pub fn write_picture(path: &Path) -> Result<()> {
+    let file = fs_err::File::create(path)?;
+    let mut encoder = png::Encoder::new(std::io::BufWriter::new(file), 64, 64);
+    encoder.set_color(png::ColorType::Rgb);
+    encoder.set_depth(png::BitDepth::Eight);
+    let mut writer = encoder.write_header()?;
+    writer.write_image_data(&[0x80; 64 * 64 * 3])?;
+    writer.finish()?;
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
+    #[test]
+    fn write_picture_makes_a_png_that_decodes() {
+        let dir = tempfile::tempdir().expect("temp dir");
+        let path = dir.path().join("picture.png");
+        super::write_picture(&path).expect("write");
+        let decoder = png::Decoder::new(std::io::BufReader::new(
+            fs_err::File::open(&path).expect("open"),
+        ));
+        let reader = decoder.read_info().expect("a PNG");
+        assert_eq!((reader.info().width, reader.info().height), (64, 64));
+    }
+
     #[test]
     fn swift_app_up_to_date_requires_fresh_binary_signature_and_matching_plist() {
         let t0 = std::time::UNIX_EPOCH + std::time::Duration::from_secs(100);

@@ -156,10 +156,7 @@ pub fn lock() -> Result<File, String> {
     if meta.uid() != 0 || !meta.is_file() {
         return Err(format!("{LOCK} isn't root's"));
     }
-    // SAFETY: `file` owns a valid open descriptor for the duration of the call.
-    if unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(format!("lock: {}", std::io::Error::last_os_error()));
-    }
+    file.lock().map_err(|e| format!("lock: {e}"))?;
     Ok(file)
 }
 

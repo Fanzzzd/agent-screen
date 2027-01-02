@@ -1,4 +1,5 @@
 use super::{Shell, offset, rect};
+use crate::loan::Report;
 use crate::mac::native;
 use crate::model::DisplayId;
 use crate::ui::input_bar;
@@ -17,6 +18,15 @@ pub(super) const MIN_QUEUE_HEIGHT: f32 = 200.0;
 pub(super) fn queue_max_height(visible: NSRect) -> f32 {
     let bar = f64::from(input_bar::size().1);
     crate::num::to_f32((visible.size.height - 6.0 - BAR_MARGIN - bar - 16.0).clamp(240.0, 640.0))
+}
+
+/// Lets go of the loan's input lock however the loan ends.
+struct Unbind(crate::mac::armed_hold::LockId);
+
+impl Drop for Unbind {
+    fn drop(&mut self) {
+        crate::mac::armed_hold::unbind_loan(self.0);
+    }
 }
 
 impl Shell {
@@ -224,16 +234,12 @@ impl Shell {
         if self.loan_running || self.restoring {
             return;
         }
-        let (granted, ending, retired_tokens) = self.core.update(cx, |core, _| {
+        let (granted, ending) = self.core.update(cx, |core, _| {
             (
                 core.input_queue.queue.grant().is_some(),
                 core.input_queue.ending(),
-                core.input_queue.drain_retired_element_tokens(),
             )
         });
-        for token in retired_tokens {
-            crate::loan::release_direct_element(token);
-        }
         // By whether a hold was armed for the grant, not by who opened it
         // last: Allow makes a mode's grant the user's, and its hold must
         // still end.
@@ -329,6 +335,12 @@ impl Shell {
             .is_some_and(|seq| crate::mac::armed_hold::emergency_seq() != seq)
     }
 
+    pub(super) fn release_loan_lock(&mut self) {
+        if let Some(id) = self.loan_lock_id.take() {
+            crate::mac::armed_hold::unlock_id(id);
+        }
+    }
+
     fn abort_if_emergency_stopped(&mut self, cx: &mut Context<Self>) -> bool {
         if !self.grant_emergency_stopped() {
             return false;
@@ -336,9 +348,7 @@ impl Shell {
         tracing::warn!(
             "input queue: emergency unlock fired before main-thread notification; stopping grant"
         );
-        if let Some(id) = self.loan_lock_id.take() {
-            crate::mac::armed_hold::unlock_id(id);
-        }
+        self.release_loan_lock();
         self.core.update(cx, |core, cx| {
             core.input_queue.stop();
             cx.notify();
@@ -385,17 +395,11 @@ impl Shell {
             Some(mode) if self.mode_opened => mode,
             _ => agent_screen_model::autonomy::Mode::Ask,
         };
-        let lock_id = match super::input_grants::acquire_loan_lock(
-            grant_emg_seq,
+        let lock_id = match crate::mac::armed_hold::ensure_grant_lock(
             self.loan_lock_id,
-            |existing, expected_seq| {
-                crate::mac::armed_hold::ensure_grant_lock(
-                    existing,
-                    lock_mode,
-                    saved_ptr,
-                    expected_seq,
-                )
-            },
+            lock_mode,
+            saved_ptr,
+            grant_emg_seq,
         ) {
             Ok(lock_id) => {
                 self.loan_lock_id = Some(lock_id);
@@ -433,9 +437,7 @@ impl Shell {
         let shown = self.sync_glow_result(cx);
         if !shown.covered || (is_auto && shown.fresh) {
             self.loan_running = false;
-            if let Some(lock_id) = self.loan_lock_id.take() {
-                crate::mac::armed_hold::unlock_id(lock_id);
-            }
+            self.release_loan_lock();
             let why = if !shown.covered {
                 "the Red Glow could not cover every user screen"
             } else {
@@ -589,34 +591,30 @@ impl Shell {
             _ => None,
         };
         // The user allowed this very request on its card (ADR 0032).
-        let user_allowed = self
-            .core
-            .read(cx)
-            .input_queue
-            .queue
-            .request(id)
-            .is_some_and(|r| r.each && r.approved);
+        let queue = &self.core.read(cx).input_queue.queue;
+        let user_allowed = queue.request(id).is_some_and(|r| r.each && r.approved);
+        let (stage, going) = self.core.update(cx, |core, _| {
+            let going = core.navigating_loan(display, &plan);
+            (core.loan_stage(display), going)
+        });
         cx.spawn(async move |this, cx| {
-            let (outcome, popup) = cx
+            let (outcome, popup, watched, report) = cx
                 .background_executor()
                 .spawn(async move {
-                    struct Unbind(crate::mac::armed_hold::LockId);
-                    impl Drop for Unbind {
-                        fn drop(&mut self) {
-                            crate::mac::armed_hold::unbind_loan(self.0);
-                        }
-                    }
                     let _unbind = Unbind(lock_id);
                     let auth = crate::loan::LoanAuth { ok: &ok, lock_id };
                     // The App Turn comes first (ADR 0030): the user's mouse
                     // is never detached while the loan waits for one.
                     let turns = match crate::loan::take_turns(display, &plan, auth) {
                         Ok(turns) => turns,
-                        Err(outcome) => return (outcome, None),
+                        Err(outcome) => return (outcome, None, None, Report::default()),
                     };
+                    let baseline = crate::loan::Baseline::read(stage.as_ref(), &plan);
+                    let report = crate::loan::Reporting::default();
                     let run = || {
                         let before = clicks.map(|pid| (pid, crate::mac::popups::before()));
-                        let outcome = crate::loan::execute(display, plan, auth, user_allowed);
+                        let outcome = crate::loan::execute(display, plan, auth, user_allowed, &report);
+                        let ended = Instant::now();
                         drop(turns);
                         let popup = before
                             .filter(|_| matches!(outcome, Outcome::Done))
@@ -624,31 +622,30 @@ impl Shell {
                                 crate::mac::popups::opened_by_click(display, pid, &before, &ok)
                                     .map(|popup| (pid, popup, before))
                             });
-                        (outcome, popup)
+                        (outcome, popup, Some(ended))
                     };
-                    crate::loan::run_gated(
+                    let (outcome, popup, ended) = crate::loan::run_gated(
                         auth,
                         detach,
                         || real_input::detach_mouse_if(|| auth.valid()),
                         run,
                     )
-                    .unwrap_or_else(|why| (Outcome::Refused(why), None))
+                    .unwrap_or_else(|why| (Outcome::Refused(why), None, None));
+                    (outcome, popup, baseline.zip(ended), report.take())
                 })
                 .await;
             this.update(cx, |shell, cx| {
                 shell.loan_running = false;
                 // What the loan sent decides a pop-up hold it ran under
                 // (`Queue::finish`): refused, nothing was pressed.
-                let (failure, sent) = match outcome {
-                    Outcome::Done => (None, true),
-                    Outcome::Stopped(why) => (Some(why.to_string()), true),
-                    Outcome::Refused(why) => (Some(why.to_string()), false),
-                };
+                let (failure, sent) = outcome.receipt();
                 if failure.is_some() {
                     tracing::warn!("input queue: request {id} ended: {outcome:?}");
                 } else {
                     tracing::info!("input queue: request {id} completed");
                 }
+                let watched = watched.filter(|_| sent);
+                crate::control::agent::guard_after_real_input(&shell.core, id, watched, cx);
                 let emergency_stopped = shell.grant_emergency_stopped();
                 let held = shell.core.update(cx, |core, cx| {
                     if emergency_stopped && core.input_queue.queue.grant().is_some() {
@@ -662,7 +659,10 @@ impl Shell {
                         .filter(|(pid, popup, _)| {
                             core.input_queue.popup_opened(id, *pid, *popup)
                         });
-                    core.input_queue.finish_loan(id, failure, sent);
+                    core.loan_reported(display, report, sent);
+                    drop(going);
+                    core.input_queue
+                        .finish_loan(id, failure.map(ToString::to_string), sent);
                     cx.notify();
                     held
                 });

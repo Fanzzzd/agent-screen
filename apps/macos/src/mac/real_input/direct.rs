@@ -90,12 +90,14 @@ pub(super) fn direct_button(
 /// Direct click at global point `at` on a physical User Display without
 /// requiring a single target window to come forward first (so system dialogs,
 /// menu bar items, Dock icons and normal windows all receive the click).
+/// `pressing` runs right before the first press.
 pub(crate) fn direct_click(
     at: (f64, f64),
     click: real_click::Click,
     flags: CGEventFlags,
     gate: LoanGate<'_>,
     go: impl Fn() -> bool,
+    pressing: impl FnOnce(),
 ) -> Outcome {
     let (_session, poster) = match begin_poster(None, flags, gate) {
         Ok(v) => v,
@@ -108,6 +110,7 @@ pub(crate) fn direct_click(
     let (button, bit, down, up, _) = direct_button(click.button);
     let mut release: Option<Release> = None;
     let mut pressed = false;
+    let mut pressing = Some(pressing);
     for event in click.events() {
         if !allowed() {
             drop(release.take());
@@ -133,6 +136,9 @@ pub(crate) fn direct_click(
                     pressed: false,
                     button: bit,
                 });
+                if let Some(pressing) = pressing.take() {
+                    pressing();
+                }
                 if let Err(err) = poster.send_gated(poster.mouse(down, at, button, state)) {
                     return err.outcome(pressed, "the press could not be created");
                 }
@@ -168,6 +174,15 @@ pub(crate) fn direct_move(
     }
     thread::sleep(HOVER);
     Outcome::Done
+}
+
+fn abort_release(
+    candidate: Option<(f64, f64)>,
+    verify: impl Fn((f64, f64)) -> bool,
+    move_to: impl FnOnce((f64, f64)) -> bool,
+) -> Option<(f64, f64)> {
+    let at = candidate.filter(|&p| verify(p))?;
+    (move_to(at) && verify(at)).then_some(at)
 }
 
 /// Direct drag from `from` to `to` (global points) on a physical User Display.
@@ -256,22 +271,18 @@ pub(crate) fn direct_drag(
         } else {
             release.at
         };
-        if let Some(safe_at) = find_safe_release(live_at) {
-            if !touched() && safe_at != release.at {
-                let _ = Poster::send_abort(poster.mouse(dragged, safe_at, cg_button, 1));
+        let safe = abort_release(find_safe_release(live_at), verify_safe_release, |at| {
+            if touched() {
+                return cursor_location() == Some(at);
             }
-            if verify_safe_release(safe_at) {
-                release.at = safe_at;
-            } else {
-                release.pressed = false;
-                tracing::warn!(
-                    "input queue: direct drag abort target became unsafe before release; suppressing mouse-up"
-                );
-            }
+            at == release.at || Poster::send_abort(poster.mouse(dragged, at, cg_button, 1))
+        });
+        if let Some(at) = safe {
+            release.at = at;
         } else {
-            release.pressed = false;
+            release.abort_to_source(source_pid, from, can_escape);
             tracing::warn!(
-                "input queue: direct drag abort found no unprotected off-destination release point on any display; suppressing mouse-up"
+                "input queue: no safe direct drag release on the target display; suppressing global mouse-up"
             );
         }
     }
@@ -463,5 +474,51 @@ pub(crate) fn direct_hold_key(
     match stopped {
         Some(why) => Outcome::Stopped(why),
         None => Outcome::Done,
+    }
+}
+
+#[cfg(test)]
+mod abort_tests {
+    use super::abort_release;
+    use std::cell::Cell;
+
+    #[test]
+    fn missing_or_stale_points_skip_both_drag_and_global_release() {
+        for candidate in [None, Some((50.0, 20.0))] {
+            let mut moved = false;
+            let release = abort_release(
+                candidate,
+                |_| candidate.is_none(),
+                |_| {
+                    moved = true;
+                    true
+                },
+            );
+            assert!(!moved);
+            assert_eq!(release, None);
+        }
+    }
+
+    #[test]
+    fn a_point_must_stay_safe_through_the_abort_move() {
+        let at = (50.0, 20.0);
+        for stays_safe in [false, true] {
+            let moved = Cell::new(None);
+            let release = abort_release(
+                Some(at),
+                |_| moved.get().is_none() || stays_safe,
+                |p| {
+                    moved.set(Some(p));
+                    true
+                },
+            );
+            assert_eq!(moved.get(), Some(at));
+            assert_eq!(release, stays_safe.then_some(at));
+        }
+    }
+
+    #[test]
+    fn a_failed_move_cannot_release_at_the_unreached_point() {
+        assert_eq!(abort_release(Some((50.0, 20.0)), |_| true, |_| false), None);
     }
 }

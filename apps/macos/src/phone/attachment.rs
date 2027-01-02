@@ -49,13 +49,14 @@ impl RouteCheck {
 
 pub(crate) fn capture_for_attach(
     info: &PhoneInfo,
+    expected_gen: u64,
 ) -> (RouteCheck, Result<PhoneShot, FirstShotError>) {
     let route = if info.route == PhoneRoute::IosCoreDevice {
         Route::CoreDevice
     } else {
         Route::Other
     };
-    let shot = super::capture(info);
+    let shot = super::capture_at_generation(info, expected_gen);
     let (check, status) = route.check(&info.serial);
     (
         check,

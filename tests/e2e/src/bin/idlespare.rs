@@ -25,7 +25,7 @@ use std::thread;
 use std::time::{Duration, Instant, SystemTime};
 
 use agent_screen_tests::{
-    Control, budget, check, countdown, env_is, instance, json, own_input_now, run, skip, sleep_ms,
+    Control, budget, check, countdown, e2e_log_start, env_is, instance, json, run, skip, sleep_ms,
     start_test_app, stop_if_you_acted, stop_test_app,
 };
 use anyhow::{Context, Result};
@@ -209,8 +209,7 @@ impl Toucher {
             thread::spawn(move || {
                 while busy.load(Ordering::SeqCst) && started.elapsed() < deadline {
                     stop_if_you_acted("hid")?;
-                    // The sign doesn't count the script's own input as yours.
-                    own_input_now();
+                    countdown();
                     touch()?;
                     *last.lock() = SystemTime::now();
                     sleep_ms(TOUCH_EVERY_MS);
@@ -243,6 +242,11 @@ impl Drop for Toucher {
 }
 
 fn test() -> Result<()> {
+    // The spare made once the app started, which the display takes.
+    let started = Instant::now();
+    while spares_made(e2e_log_start()) == 0 && started.elapsed().as_secs() < 30 {
+        sleep_ms(500);
+    }
     let control = Control::connect()?;
     let from = log_len();
     // Busy before the display comes, so no tidy finds the user idle.

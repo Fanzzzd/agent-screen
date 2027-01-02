@@ -1,7 +1,8 @@
 use super::super::RealClickHit;
-use super::super::agent_keys::wait_typeahead;
 use super::super::click_target::{checked_click_hit, resolve_real_click};
 use super::super::drag::{foreign_recorded_top_window_in, resolve_drag_under};
+use super::super::forwarder::AgentStop;
+use super::super::popup_keys::wait_typeahead;
 use super::super::routing::{
     Hit, PANEL_CACHE_TTL, PanelCacheEntry, click_check_in, panel_cache_valid, panel_keys,
     resolve_menu_pids, topmost_hit_in,
@@ -17,14 +18,17 @@ use std::sync::{
 
 #[test]
 fn a_takeover_ends_the_typeahead_wait_at_once() {
-    let stopped = Arc::new(AtomicBool::new(false));
-    let flag = stopped.clone();
+    let flag = Arc::new(AtomicBool::new(false));
+    let display = super::super::Forwarder::default();
+    let forwarder = display
+        .clone()
+        .for_run(Some(&display.run_stop(flag.clone())));
     let takeover = thread::spawn(move || {
         thread::sleep(Duration::from_millis(20));
         flag.store(true, Ordering::Relaxed);
     });
     let start = Instant::now();
-    assert!(!wait_typeahead(&stopped));
+    assert!(!wait_typeahead(Some(start), &forwarder.stopped));
     takeover.join().unwrap();
     assert!(start.elapsed() < Duration::from_millis(500));
 }
@@ -32,8 +36,15 @@ fn a_takeover_ends_the_typeahead_wait_at_once() {
 #[test]
 fn the_typeahead_wait_outlasts_a_search() {
     let start = Instant::now();
-    assert!(wait_typeahead(&AtomicBool::new(false)));
+    assert!(wait_typeahead(Some(start), &AgentStop::default()));
     assert!(start.elapsed() >= Duration::from_millis(1200));
+}
+
+#[test]
+fn no_typeahead_wait_without_an_earlier_key() {
+    let start = Instant::now();
+    assert!(wait_typeahead(None, &AgentStop::default()));
+    assert!(start.elapsed() < Duration::from_millis(500));
 }
 
 fn win(pid: i32, window_id: u32) -> WindowTarget {
@@ -71,23 +82,26 @@ fn only_right_up_accepts_a_new_menu_covering_the_original_hit() {
     for layer in [MENU_LAYER, 0] {
         let now = [Hit { layer, ..menu }, host];
         assert_eq!(
-            checked_click_hit(&now, at, owner, None, Some(1), release),
+            checked_click_hit(&now, at, owner, None, Some((1, area)), release),
             Ok(7),
             "menu opened on rightMouseDown at level {layer}"
         );
         assert!(checked_click_hit(&now, at, owner, None, None, None).is_err());
-        let already_open = [
-            before[0],
-            Listed {
+        let kept = |alpha| {
+            let panel = Listed {
                 window: 2,
                 layer,
+                alpha,
                 bounds: panel,
                 ..before[0]
-            },
-        ];
-        assert!(
-            checked_click_hit(&now, at, owner, None, None, Some((&already_open, area))).is_err()
-        );
+            };
+            let listed = [before[0], panel];
+            checked_click_hit(&now, at, owner, None, None, Some((&listed, area)))
+        };
+        assert_eq!(kept(0.0), Ok(7), "transparent before the press");
+        for alpha in [0.01, 1.0] {
+            assert!(kept(alpha).is_err(), "already open at alpha {alpha}");
+        }
     }
     for cover in [
         hit(win(8, 2), win(8, 2), panel, MENU_LAYER),
@@ -113,9 +127,125 @@ fn only_right_up_accepts_a_new_menu_covering_the_original_hit() {
     let replacement = hit(win(7, 3), win(7, 3), area, 0);
     assert!(checked_click_hit(&[menu, replacement], at, owner, None, None, release).is_err());
     assert_eq!(
-        checked_click_hit(&[menu], at, owner, None, Some(1), release),
+        checked_click_hit(&[menu], at, owner, None, Some((1, area)), release),
         Err(AIM_GONE)
     );
+}
+
+/// Every background click, press and drag asks this as it goes out, after
+/// each wait on the input thread.
+#[test]
+fn a_press_goes_out_only_onto_the_pop_up_where_the_agent_saw_it() {
+    use super::super::worker::Worker;
+
+    let at = (1100.0, 100.0);
+    let seen = Rect::new(1040.0, 40.0, 180.0, 90.0);
+    let main = hit(
+        win(7, 1),
+        win(7, 1),
+        Rect::new(1000.0, 0.0, 800.0, 600.0),
+        0,
+    );
+    let popup = hit(win(7, 2), win(7, 2), seen, 0);
+    let hosted = Hit {
+        target: win(8, 3),
+        content: Some(seen.inset(12.0, 12.0)),
+        ..popup
+    };
+    let press = |aim, now: &[Hit]| {
+        let mut worker = Worker::new();
+        worker.aim = aim;
+        let goes = worker.still_aimed(at, topmost_hit_in(now, at));
+        assert_eq!(worker.closed, !goes);
+        (goes, worker.moved)
+    };
+    let aimed = |now: &[Hit]| press(Some((2, seen)), now);
+    for popup in [popup, hosted] {
+        assert_eq!(aimed(&[popup, main]), (true, false));
+        for bounds in [seen.offset(0.0, -15.0), seen.inset(0.0, -10.0)] {
+            assert!(bounds.contains(at));
+            let now = [Hit { bounds, ..popup }, main];
+            assert_eq!(aimed(&now), (false, true));
+            assert_eq!(press(None, &now), (true, false), "aimed at no pop-up");
+        }
+    }
+    assert_eq!(aimed(&[main]), (false, false), "closed");
+    let view = hosted.content.map(|frame| (3, frame));
+    assert_eq!(press(view, &[hosted, main]), (true, false));
+}
+
+/// Accessibility can take a while to name a menu's item. The menu changes
+/// then, and the item is the one now at the point.
+#[test]
+fn a_menu_that_changes_as_its_item_is_looked_up_is_not_pressed() {
+    use super::super::worker::Worker;
+    use crate::mac::ax::MenuPress::{self, Held, NoItem, Pressed};
+    use std::cell::Cell;
+
+    let at = (1100.0, 100.0);
+    let seen = Rect::new(1040.0, 40.0, 180.0, 90.0);
+    let menu = hit(win(7, 2), win(7, 2), seen, 101);
+    let moved = Hit {
+        bounds: seen.offset(0.0, -15.0),
+        ..menu
+    };
+    let under = hit(
+        win(7, 1),
+        win(7, 1),
+        Rect::new(1000.0, 0.0, 800.0, 600.0),
+        0,
+    );
+    // An item's label, then the item. As the app names the item, the menu
+    // becomes `then`, or the user takes over (`stops`). Gives what came of it, with the processes asked, the
+    // items pressed, and whether the pop-up was found gone.
+    let walk =
+        |aim, then: Hit, item: &str, stops: bool, takes: bool| -> (MenuPress, [u32; 2], bool) {
+            let (now, asked, pressed) = (Cell::new(menu), Cell::new(0), Cell::new(0));
+            let found = Cell::new(false);
+            let mut worker = Worker::new();
+            worker.aim = aim;
+            let done = crate::mac::ax::press_walk(
+                [0, 0].into_iter().map(|label| {
+                    asked.set(asked.get() + 1);
+                    Some(label)
+                }),
+                |&depth| {
+                    if depth == 0 {
+                        return Some("AXStaticText".into());
+                    }
+                    now.set(then);
+                    found.set(true);
+                    Some(item.into())
+                },
+                |&depth| Some(depth + 1),
+                || !(stops && found.get()),
+                || worker.still_aimed(at, topmost_hit_in(&[now.get()], at)),
+                |_| {
+                    pressed.set(pressed.get() + 1);
+                    takes
+                },
+            );
+            (done, [asked.get(), pressed.get()], worker.closed)
+        };
+    let aim = Some((2, seen));
+    let item = "AXMenuItem";
+    assert_eq!(walk(aim, menu, item, false, true), (Pressed, [1, 1], false));
+    for then in [moved, under] {
+        assert_eq!(walk(aim, then, item, false, true), (Held, [1, 0], true));
+        // Aimed at no pop-up, as before.
+        assert_eq!(
+            walk(None, then, item, false, true),
+            (Pressed, [1, 1], false)
+        );
+    }
+    // The user took over.
+    assert_eq!(walk(aim, menu, item, true, true), (NoItem, [1, 0], false));
+    // No item, or none that takes the press: the posted click may go on.
+    assert_eq!(
+        walk(aim, menu, "AXMenu", false, true),
+        (NoItem, [2, 0], false)
+    );
+    assert_eq!(walk(aim, menu, item, false, false), (NoItem, [2, 2], false));
 }
 
 #[test]

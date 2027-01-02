@@ -89,7 +89,9 @@ impl Drop for Decoder {
     }
 }
 
-/// Read packets until the stream ends; returns why it ended.
+/// Read packets until the stream ends; returns why it ended. The server ends
+/// the stream when a send to this socket blocks for 10 s, so `on_frame` must
+/// not block.
 pub(super) fn read_video(
     video: TcpStream,
     control: &Control,

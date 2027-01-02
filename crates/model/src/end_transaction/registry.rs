@@ -1,7 +1,5 @@
 use super::{EndDisplayTransaction, KEEP, TransitionError};
-use crate::model::{DisplayId, EndReason, WindowId, WindowTarget};
-#[cfg(not(test))]
-use crate::prelude::*;
+use crate::model::{DisplayId, EndReason};
 use alloc::collections::{BTreeMap, VecDeque};
 
 /// Registry of display-end transactions keyed by `(display_id, lifetime)`.
@@ -62,11 +60,6 @@ impl EndTransactions {
         self.active.get(&key).or_else(|| self.settled.get(&key))
     }
 
-    pub fn contains(&self, display: DisplayId, lifetime: u64) -> bool {
-        let key = (display, lifetime);
-        self.active.contains_key(&key) || self.settled.contains_key(&key)
-    }
-
     pub fn is_returning(&self, display: DisplayId, lifetime: u64) -> bool {
         self.active.contains_key(&(display, lifetime))
     }
@@ -103,10 +96,6 @@ impl EndTransactions {
         Some(tx)
     }
 
-    pub fn len(&self) -> usize {
-        self.active.len() + self.settled.len()
-    }
-
     pub fn active_len(&self) -> usize {
         self.active.len()
     }
@@ -115,105 +104,8 @@ impl EndTransactions {
         self.settled.len()
     }
 
-    pub fn is_empty(&self) -> bool {
-        self.active.is_empty() && self.settled.is_empty()
-    }
-
-    pub fn begin_returning(
-        &mut self,
-        display: DisplayId,
-        lifetime: u64,
-        window: WindowId,
-    ) -> Result<(), TransitionError> {
-        self.mutate(display, lifetime, |tx| tx.begin_returning(window))
-    }
-
-    pub fn defer_for_turn(
-        &mut self,
-        display: DisplayId,
-        lifetime: u64,
-        window: WindowId,
-    ) -> Result<(), TransitionError> {
-        self.mutate(display, lifetime, |tx| tx.defer_for_turn(window))
-    }
-
-    pub fn track_deferred_handover(
-        &mut self,
-        display: DisplayId,
-        lifetime: u64,
-        target: WindowTarget,
-        app: Option<String>,
-    ) -> Result<(), TransitionError> {
-        self.mutate(display, lifetime, |tx| {
-            tx.track_deferred_handover(target, app);
-            Ok(())
-        })
-    }
-
-    pub fn mark_handed_off(
-        &mut self,
-        display: DisplayId,
-        lifetime: u64,
-        window: WindowId,
-    ) -> Result<(), TransitionError> {
-        self.mutate(display, lifetime, |tx| tx.mark_handed_off(window))
-    }
-
-    pub fn confirm_returned(
-        &mut self,
-        display: DisplayId,
-        lifetime: u64,
-        window: WindowId,
-    ) -> Result<(), TransitionError> {
-        self.mutate(display, lifetime, |tx| tx.confirm_returned(window))
-    }
-
-    pub fn confirm_transit(
-        &mut self,
-        display: DisplayId,
-        lifetime: u64,
-        window: WindowId,
-        transit_display: DisplayId,
-    ) -> Result<(), TransitionError> {
-        self.mutate(display, lifetime, |tx| {
-            tx.confirm_transit(window, transit_display)
-        })
-    }
-
-    pub fn confirm_all_parked_in_transit(
-        &mut self,
-        display: DisplayId,
-        lifetime: u64,
-        targets: &[WindowTarget],
-        transit_display: DisplayId,
-    ) -> Result<(), TransitionError> {
-        self.mutate(display, lifetime, |tx| {
-            tx.confirm_all_parked_in_transit(targets, transit_display)
-        })
-    }
-
-    pub fn fail(
-        &mut self,
-        display: DisplayId,
-        lifetime: u64,
-        window: WindowId,
-        reason: impl Into<String>,
-    ) -> Result<(), TransitionError> {
-        let reason = reason.into();
-        self.mutate(display, lifetime, |tx| tx.fail(window, reason))
-    }
-
-    pub fn fail_all_returning(
-        &mut self,
-        display: DisplayId,
-        lifetime: u64,
-        reason: impl Into<String>,
-    ) -> Result<usize, TransitionError> {
-        let reason = reason.into();
-        self.mutate(display, lifetime, |tx| tx.fail_all_returning(reason))
-    }
-
-    fn mutate<T>(
+    /// Change one transaction, and keep it among the active or the settled ones by its state.
+    pub fn update<T>(
         &mut self,
         display: DisplayId,
         lifetime: u64,

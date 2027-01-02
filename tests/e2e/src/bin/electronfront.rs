@@ -9,14 +9,14 @@
 //! harness's key window and take the input, and hands key status back to
 //! the user's window after. Then the user's window closes, leaving the
 //! agent's window key, and the agent clicks and types after another app
-//! came and went: the focus record had gone to a window already key.
+//! came and went.
 //!
 //! The front app is sampled every 5 ms by four sources (probe
 //! frontsources): AppKit's activation notices, `NSWorkspace`, LaunchServices
-//! and WindowServer. None may name the harness, the stand-in must never
-//! stop being active or lose its key window, and the harness must not
-//! say `app active`, which Electron logs when AppKit calls it active: a
-//! focus record told it so before (#273).
+//! and WindowServer. None may name the harness, and the stand-in must never
+//! stop being active or lose its key window. The harness itself is told
+//! at most once a round that it is active: Electron logs
+//! `app active` then, and drops clicks before it.
 //!
 //! Needs an Electron.app: `target/e2e/Electron.app`, or `E2E_ELECTRON`.
 //! Puts the harness's user window and the stand-in on your main screen
@@ -31,9 +31,10 @@ use std::io::Read;
 use std::process::{Child, ExitCode, Stdio};
 
 use agent_screen_tests::{
-    Control, Value, allow_on_your_screen, check, cut, e2e_main, e2e_println, fixture, json, out,
-    quit_electron_harness, require_electron, restore, run, said_reply as said, sh_lenient,
-    sleep_ms, snapshot, start_test_app, stop_test_app, tool, wait_for_idle,
+    Control, Value, allow_on_your_screen, check, cut, e2e_main, e2e_println,
+    element_center as point_of, fixture, json, out, quit_electron_harness, require_electron,
+    restore, run, said_reply as said, sh_lenient, sharedbrowser_cases::front_app, sleep_ms,
+    snapshot, start_test_app, stop_test_app, tool, wait_for_unlocked,
 };
 use anyhow::{Context, Result, bail};
 
@@ -42,7 +43,7 @@ const KEY: &str = "electronfront";
 fn main() -> ExitCode {
     e2e_main(|| {
         let electron = require_electron();
-        if !wait_for_idle() {
+        if !wait_for_unlocked() {
             return ExitCode::FAILURE;
         }
         run(|| {
@@ -165,18 +166,6 @@ fn cycle_front_app(holder_pid: &str, label: &str) -> Result<()> {
         );
     }
     Ok(())
-}
-
-fn front_app() -> String {
-    sh_lenient(
-        "/usr/bin/osascript",
-        &[
-            "-e",
-            "tell application \"System Events\" to get name of first process whose frontmost is true",
-        ],
-    )
-    .trim()
-    .to_string()
 }
 
 /// The front app as each source names it, every 5 ms, while `act` runs
@@ -483,8 +472,8 @@ fn test(
 }
 
 /// One round's checks: no source names the harness, the stand-in stayed
-/// active with its window key, and the harness never called itself
-/// active.
+/// active with its window key, and the harness was told at most
+/// once that it is active.
 fn report(
     what: &str,
     log: &std::path::Path,
@@ -522,8 +511,8 @@ fn report(
     );
     let seen = lines(log, from);
     check(
-        &format!("{what}: the harness never becomes the active app"),
-        !has(&seen, "app active"),
+        &format!("{what}: the harness is told at most once that it is active"),
+        seen.iter().filter(|l| *l == "app active").count() <= 1,
         format!("{seen:?}"),
     );
     let keys = key_windows(sources);
@@ -538,19 +527,4 @@ fn report(
         key_window == after_window,
         format!("focused window {key_window}, the {after}'s {after_window}"),
     );
-}
-
-/// The middle of a labelled element in a window state's tree.
-fn point_of(tree: &str, label: &str) -> Result<(i64, i64)> {
-    let line = tree
-        .lines()
-        .find(|l| l.contains(&format!("\"{label}\"")))
-        .with_context(|| format!("no {label} in the tree:\n{}", cut(tree, 2000)))?;
-    let at = line
-        .split(" at (")
-        .nth(1)
-        .and_then(|rest| rest.split(')').next())
-        .with_context(|| format!("no position in {line}"))?;
-    let (x, y) = at.split_once(',').context("x,y")?;
-    Ok((x.trim().parse()?, y.trim().parse()?))
 }

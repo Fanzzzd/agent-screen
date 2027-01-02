@@ -25,11 +25,11 @@ fn state_tags_round_trip_and_terminal_flags_hold() {
         (EndDisplayState::Review, "review", true),
     ];
     for (state, tag, terminal) in all {
-        assert_eq!(state.as_str(), tag);
-        assert_eq!(EndDisplayState::from_tag(tag), Some(state));
+        let wire = serde_json::json!(tag);
+        assert_eq!(serde_json::json!(state), wire);
+        assert_eq!(serde_json::from_value(wire).ok(), Some(state));
         assert_eq!(state.is_terminal(), terminal);
     }
-    assert_eq!(EndDisplayState::from_tag("unknown"), None);
 }
 
 #[test]
@@ -44,7 +44,7 @@ fn empty_display_settles_immediately_as_returned() {
     );
     assert_eq!(tx.state(), EndDisplayState::Returned);
     assert!(tx.is_settled());
-    assert!(tx.allows_sweep());
+    assert!(!tx.has_returning());
     let summary = tx.summary();
     assert_eq!(
         summary.note(),
@@ -64,7 +64,7 @@ fn handover_starts_returning_and_only_becomes_returned_after_confirmation() {
     );
     assert_eq!(tx.state(), EndDisplayState::Returning);
     assert!(!tx.is_settled());
-    assert!(!tx.allows_sweep());
+    assert!(tx.has_returning());
     assert_eq!(tx.returning_ids(), vec![100]);
     assert!(tx.returned_ids().is_empty());
     let returning_note = tx.summary().note();
@@ -80,7 +80,7 @@ fn handover_starts_returning_and_only_becomes_returned_after_confirmation() {
     tx.confirm_returned(100).unwrap();
     assert_eq!(tx.state(), EndDisplayState::Returned);
     assert!(tx.is_settled());
-    assert!(tx.allows_sweep());
+    assert!(!tx.has_returning());
     assert_eq!(tx.returned_ids(), vec![100]);
     assert!(tx.returning_ids().is_empty());
     let done_note = tx.summary().note();
@@ -137,7 +137,7 @@ fn partial_failure_never_collapses_into_returned_or_transit_or_review() {
 
     assert_eq!(tx.state(), EndDisplayState::Failed);
     assert!(tx.is_settled());
-    assert!(tx.allows_sweep());
+    assert!(!tx.has_returning());
     let summary = tx.summary();
     assert_eq!(summary.returned, vec![100]);
     assert_eq!(summary.transit, vec![101]);
@@ -387,8 +387,10 @@ fn registry_enforces_idempotency_session_isolation_and_spare_reuse_invalidation(
     assert!(reg.idempotent_for_display(7, None, false).is_none());
     assert!(reg.idempotent_for_display(7, Some("s1"), true).is_none());
 
-    reg.confirm_all_parked_in_transit(7, 1, &[target(10, 100)], 7)
-        .unwrap();
+    reg.update(7, 1, |tx| {
+        tx.confirm_all_parked_in_transit(&[target(10, 100)], 7)
+    })
+    .unwrap();
     assert!(!reg.is_returning(7, 1));
     let parked = reg.idempotent_for_display(7, Some("s1"), true).unwrap();
     assert_eq!(parked.state(), EndDisplayState::Transit);
@@ -469,7 +471,8 @@ fn registry_never_evicts_active_returning_transactions_even_past_keep_cap() {
     // Settling all active transactions transitions them into the bounded settled cap.
     for lt in 1..=total_active {
         let display = u32::try_from(lt).unwrap();
-        reg.confirm_returned(display, lt, u32::try_from(1000 + lt).unwrap())
+        let window = u32::try_from(1000 + lt).unwrap();
+        reg.update(display, lt, |tx| tx.confirm_returned(window))
             .unwrap();
     }
     assert_eq!(reg.active_len(), 0);
@@ -522,4 +525,105 @@ fn failure_note_is_location_neutral_for_removed_display_and_transit_failures() {
         "{partial_note}"
     );
     assert!(!partial_note.contains("on the display"), "{partial_note}");
+}
+
+fn bucket_ids(tx: &EndDisplayTransaction) -> (Vec<WindowId>, Vec<WindowId>) {
+    (
+        tx.review_windows.iter().map(|r| r.window_id).collect(),
+        tx.handovers.keys().copied().collect(),
+    )
+}
+
+#[test]
+fn a_tracked_handover_leaves_the_review_windows() {
+    let mut tx = EndDisplayTransaction::new(
+        7,
+        1,
+        EndReason::Finished,
+        Some("s1".into()),
+        vec![review(10, "Preview", None), review(11, "Login", None)],
+        [(target(1, 20), Some("Preview".into()), false)],
+    );
+    tx.track_deferred_handover(target(1, 10), Some("Preview".into()));
+    assert_eq!(bucket_ids(&tx), (vec![11], vec![10, 20]));
+
+    // Tracked again, returning or settled, the buckets stay apart.
+    tx.track_deferred_handover(target(1, 10), None);
+    tx.begin_returning(10).unwrap();
+    tx.confirm_returned(20).unwrap();
+    assert_eq!(tx.state(), EndDisplayState::Returning);
+    tx.fail(10, "the panel stayed").unwrap();
+    tx.track_deferred_handover(target(1, 10), None);
+    assert_eq!(bucket_ids(&tx), (vec![11], vec![10, 20]));
+    let summary = tx.summary();
+    assert_eq!(summary.state, EndDisplayState::Failed);
+    assert_eq!(summary.failed[0].app.as_deref(), Some("Preview"));
+    assert_eq!(
+        summary
+            .review
+            .iter()
+            .map(|r| r.window_id)
+            .collect::<Vec<_>>(),
+        vec![11]
+    );
+}
+
+#[test]
+fn a_returned_panel_leaves_no_window_in_review() {
+    let mut tx = EndDisplayTransaction::new(
+        7,
+        1,
+        EndReason::Finished,
+        None,
+        vec![review(10, "Preview", None)],
+        [(target(1, 20), Some("Preview".into()), false)],
+    );
+    tx.track_deferred_handover(target(1, 10), Some("Preview".into()));
+    tx.confirm_returned(20).unwrap();
+    tx.confirm_returned(10).unwrap();
+    assert_eq!(tx.state(), EndDisplayState::Returned);
+    assert_eq!(tx.returned_ids(), vec![10, 20]);
+}
+
+#[test]
+fn a_display_the_user_closed_keeps_its_review_windows() {
+    let mut tx = EndDisplayTransaction::new(
+        7,
+        1,
+        EndReason::ClosedByUser,
+        None,
+        vec![review(10, "Preview", None)],
+        Vec::new(),
+    );
+    tx.track_deferred_handover(target(1, 10), Some("Preview".into()));
+    assert_eq!(bucket_ids(&tx), (vec![10], vec![]));
+}
+
+#[test]
+fn a_released_window_is_for_review_again() {
+    let mut tx = EndDisplayTransaction::new(
+        7,
+        1,
+        EndReason::Finished,
+        None,
+        vec![review(10, "Preview", None)],
+        [(target(1, 20), Some("Preview".into()), false)],
+    );
+    let before = tx.clone();
+    tx.track_deferred_handover(target(1, 10), Some("Preview".into()));
+    tx.release(review(10, "Preview", None)).unwrap();
+    assert_eq!(tx, before);
+    // One the end didn't list is for review from now on.
+    let late = || review(11, "Preview", None);
+    tx.track_deferred_handover(target(1, 11), None);
+    tx.release(late()).unwrap();
+    assert_eq!(tx.review_windows, [review(10, "Preview", None), late()]);
+    assert!(tx.release(late()).is_err());
+    // Listed once, and a tracked or settled one isn't.
+    tx.add_review(late());
+    tx.add_review(review(20, "Notes", None));
+    assert_eq!(tx.review_windows.len(), 2);
+    tx.fail(20, "stayed").unwrap();
+    assert!(tx.release(review(20, "Notes", None)).is_err());
+    assert_eq!(tx.failed_handovers().len(), 1);
 }

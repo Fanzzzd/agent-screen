@@ -29,12 +29,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use agent_screen_tests::{
-    Control, Value, check, cut, e2e_eprintln, e2e_main, exact_pid, focused_window, front_pid,
-    fronts_during, json, mark_log as mark, probe, raised, run, said_reply as said,
-    seen_event as seen, serve_agent_page, sh_lenient, since_events as since, skip, sleep_ms,
-    start_test_app, stop_test_app, taken_back,
+    Control, Value, check, cut, dia_main, focused_window, front_pid, fronts_during, json,
+    main_window, mark_log as mark, normal_windows, probe, raised, said_reply as said,
+    seen_event as seen, sh_lenient, since_events as since, sleep_ms, start_test_app, taken_back,
 };
-use anyhow::{Context, Result, bail};
+use anyhow::{Result, bail};
 
 const KEY: &str = "diaqueue";
 
@@ -52,30 +51,10 @@ log('loaded');
 </script></body></html>"#;
 
 fn main() -> ExitCode {
-    e2e_main(|| {
-        if std::env::var("E2E_DIA").as_deref() != Ok("1") {
-            skip("Dia is your own browser: set E2E_DIA=1 to let the script bring it forward");
-        }
-        let Some(dia) = exact_pid("Dia") else {
-            skip("Dia isn't running");
-        };
-        let log: Log = Arc::default();
-        let port = match serve_agent_page(AGENT_PAGE, log.clone()) {
-            Ok(port) => port,
-            Err(e) => {
-                e2e_eprintln!("no loopback server: {e:#}");
-                return ExitCode::FAILURE;
-            }
-        };
-        run(|| {
-            // The app you were in comes back at the end. With Dia in front,
-            // Finder stands in for the app you'd leave Dia for.
-            let original = front_pid().context("no front app")?;
-            let yours = if original == dia {
-                exact_pid("Finder").context("Dia is in front and Finder isn't running")?
-            } else {
-                original
-            };
+    dia_main(
+        AGENT_PAGE,
+        || (),
+        |dia| {
             start_test_app(&[("AGENTSCREEN_LANG", "en")])?;
             let control = Control::connect()?;
             control.call("debugFrontWait", json!({ "ms": 1500 }))?;
@@ -85,35 +64,20 @@ fn main() -> ExitCode {
             )?;
             let id = made["displayId"].clone();
             let mut opened = None;
-            let result = test(&control, &id, dia, yours, port, &log, &mut opened);
-            // The app you were in back in front, then only the script's window
-            // closes, on the display.
-            if front_pid() != Some(original) {
-                probe(&["activate", &original.to_string()]).ok();
-                sleep_ms(500);
-            }
-            if let Some(window) = opened {
-                let said =
-                    probe(&["close", &dia.to_string(), &window.to_string()]).unwrap_or_default();
-                sleep_ms(1000);
-                check(
-                    "the script closes the Dia window it opened, on the display",
-                    said.trim() == "closed",
-                    said.trim(),
-                );
-            }
-            control
-                .call("endDisplay", json!({ "sessionKey": KEY, "displayId": id }))
-                .ok();
-            stop_test_app();
-            check(
-                "the app you were in is in front again",
-                front_pid() == Some(original),
-                format!("front {:?}, yours {original}", front_pid()),
+            let result = test(
+                &control,
+                &id,
+                dia.dia,
+                dia.yours,
+                dia.port,
+                &dia.log,
+                &mut opened,
             );
+            dia.give_back(opened);
+            dia.finish(&control, KEY, &id);
             result
-        })
-    })
+        },
+    )
 }
 
 fn test(
@@ -252,21 +216,7 @@ fn test(
     Ok(())
 }
 
-/// Dia's main window, as Accessibility names it, 0 for none.
-fn main_window(pid: i32) -> u64 {
-    probe(&["mainwindow", &pid.to_string()])
-        .ok()
-        .and_then(|s| s.trim().parse().ok())
-        .unwrap_or(0)
-}
-
 /// Dia's windows on any screen.
 fn windows(pid: i32) -> Vec<u64> {
-    probe(&["windows", &pid.to_string()])
-        .unwrap_or_default()
-        .lines()
-        .filter_map(|l| serde_json::from_str::<Value>(l).ok())
-        .filter(|w| w["layer"] == 0)
-        .filter_map(|w| w["id"].as_u64())
-        .collect()
+    normal_windows(pid).into_iter().map(|(id, _)| id).collect()
 }

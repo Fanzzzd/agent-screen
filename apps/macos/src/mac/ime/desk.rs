@@ -219,7 +219,7 @@ pub(super) struct Mac {
     pub(super) hold_id: Option<crate::mac::armed_hold::LockId>,
     /// Autonomy Mode that authorized this borrow (Auto or YOLO); None for Ask.
     pub(super) enforced_mode: Option<agent_screen_model::autonomy::Mode>,
-    /// True once Takeover cancelled or ended this display.
+    /// `Cancel::cancelled` of the borrow.
     pub(super) cancelled: std::sync::Arc<dyn Fn() -> bool + Send + Sync>,
     pub(super) source: Option<CFRetained<CGEventSource>>,
 }

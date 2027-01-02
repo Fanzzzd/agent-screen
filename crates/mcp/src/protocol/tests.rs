@@ -1,4 +1,5 @@
 use super::*;
+use agent_screen_model::input_queue::FrontMethod;
 use strum::IntoEnumIterator;
 
 #[test]
@@ -26,6 +27,7 @@ fn control_method_catalog_snapshot_matches() {
       "createDisplay | acting=false rejoin=false replace=false move_replace=false notes=false",
       "useDisplay | acting=false rejoin=false replace=false move_replace=false notes=false",
       "endDisplay | acting=false rejoin=false replace=false move_replace=false notes=false",
+      "finishDisplay | acting=false rejoin=false replace=false move_replace=false notes=false",
       "recordStart | acting=false rejoin=false replace=false move_replace=false notes=false",
       "recordStop | acting=false rejoin=false replace=false move_replace=false notes=false",
       "settle | acting=false rejoin=false replace=false move_replace=false notes=false",
@@ -95,7 +97,6 @@ fn control_method_app_predicates_match_expected_sets() {
     assert!(!ControlMethod::ResetPermissions.needs_permissions());
     assert!(!ControlMethod::CancelWaitForControl.needs_permissions());
     assert!(ControlMethod::CreateDisplay.needs_permissions());
-    assert!(ControlMethod::Click.waits_for_menu_close());
     assert!(ControlMethod::Drag.checks_aimed_popup());
     assert!(!ControlMethod::Type.checks_aimed_popup());
     assert!(ControlMethod::Click.clears_shown_popups_on_ok());
@@ -106,46 +107,31 @@ fn control_method_app_predicates_match_expected_sets() {
     assert_eq!(ControlMethod::Click.front_queue_verb(), "Click");
     assert_eq!(ControlMethod::Key.front_queue_verb(), "Keys");
     assert_eq!(ControlMethod::Type.front_queue_verb(), "Typing");
-    assert_eq!(ControlMethod::Type.menu_closed_action(), "typing");
-    assert_eq!(ControlMethod::Key.menu_closed_action(), "key");
-    assert_eq!(ControlMethod::Click.menu_closed_action(), "click");
     assert!(ControlMethod::EndDisplay.allowed_on_ended_display());
     assert!(ControlMethod::WaitForControl.allowed_on_ended_display());
     assert!(!ControlMethod::Click.allowed_on_ended_display());
 }
 
 #[test]
-fn control_method_maps_exhaustively_to_display_ops_and_front_methods() {
-    let mut mapped_ops = std::collections::HashSet::new();
-    let mut non_display = Vec::new();
-    for method in ControlMethod::iter() {
-        match method.display_op() {
-            Some(op) => assert!(mapped_ops.insert(op), "duplicate mapping for {op:?}"),
-            None => non_display.push(method),
-        }
-    }
-    assert_eq!(mapped_ops.len(), ControlOp::ALL.len());
-    for op in ControlOp::ALL {
-        assert!(mapped_ops.contains(&op), "unmapped ControlOp {op:?}");
-    }
+fn every_press_and_key_checks_for_a_closed_menu() {
+    let checked: Vec<_> = ControlMethod::iter()
+        .filter(|method| method.waits_for_menu_close())
+        .map(|method| (method.into(), method.menu_closed_action()))
+        .collect::<Vec<(&str, _)>>();
     assert_eq!(
-        non_display,
-        vec![
-            ControlMethod::GetDiagnostics,
-            ControlMethod::CreateDisplay,
-            ControlMethod::UseDisplay,
-            ControlMethod::CancelWaitForChange,
-            ControlMethod::ReportContext,
-            ControlMethod::FileReport,
-            ControlMethod::ResetPermissions,
-            ControlMethod::AgentReady,
-            ControlMethod::CancelWaitForControl,
-            ControlMethod::AppNotesGet,
-            ControlMethod::AppNotesSet,
-            ControlMethod::AppNotesDelete,
+        checked,
+        [
+            ("click", "click"),
+            ("mouseDown", "click"),
+            ("type", "typing"),
+            ("key", "key"),
+            ("holdKey", "key"),
         ]
     );
+}
 
+#[test]
+fn front_methods_map_both_ways() {
     for fm in [FrontMethod::Click, FrontMethod::Type, FrontMethod::Key] {
         let cm = ControlMethod::from_front_method(fm);
         assert_eq!(cm.front_method(), Some(fm));
@@ -369,6 +355,7 @@ fn keyboard_and_element_requests_serialize_to_expected_wire_json() {
         },
         "key": KeyRequest {
             display_id: 7,
+            window_id: None,
             keys: "cmd+l".into(),
             via_input_method: false,
             input_source: None,
@@ -377,6 +364,7 @@ fn keyboard_and_element_requests_serialize_to_expected_wire_json() {
         },
         "type": TypeRequest {
             display_id: 7,
+            window_id: None,
             text: "hello".into(),
             via_input_method: false,
             input_source: None,
@@ -488,6 +476,7 @@ fn window_requests_serialize_to_expected_wire_json() {
             width: Some(800.0),
             height: Some(600.0),
         },
+        "finishDisplay": FinishDisplayRequest { display_id: 7, disposition: "close".into() },
         "setDisposition": SetDispositionRequest {
             display_id: 7,
             window_id: Some(12),
@@ -509,6 +498,10 @@ fn window_requests_serialize_to_expected_wire_json() {
     insta::with_settings!({ sort_maps => true }, {
         insta::assert_json_snapshot!(sample, @r###"
         {
+          "finishDisplay": {
+            "displayId": 7,
+            "disposition": "close"
+          },
           "launchApp": {
             "app": "Safari",
             "arguments": null,
@@ -716,4 +709,37 @@ fn wait_for_change_request_preserves_wire_backwards_compatibility_for_truncation
         serialized["baselineTruncationReasons"],
         serde_json::json!(["node_cap", "partial_read"])
     );
+}
+
+fn read<T: serde::de::DeserializeOwned>(params: &serde_json::Value) -> Result<T, String> {
+    parse(params.as_object().unwrap())
+}
+
+#[test]
+fn a_request_reads_with_its_defaults() {
+    let click: ClickRequest =
+        read(&serde_json::json!({ "displayId": 7, "x": 1, "y": 2.5 })).unwrap();
+    assert_eq!((click.x, click.y), (1.0, 2.5));
+    assert_eq!((click.button.as_str(), click.count), ("left", 1));
+    assert!(click.modifiers.is_empty() && !click.real_input);
+
+    let create: CreateDisplayRequest = read(&serde_json::json!({ "sessionKey": "s" })).unwrap();
+    assert_eq!(create.client, "agent");
+
+    let hold: HoldKeyRequest =
+        read(&serde_json::json!({ "displayId": 7, "keys": "Shift" })).unwrap();
+    assert_eq!(hold.seconds, 1.0);
+}
+
+#[test]
+fn a_malformed_or_missing_field_is_refused() {
+    let params = serde_json::json!({ "displayId": 7, "app": "Safari", "arguments": "--help" });
+    let refused = read::<LaunchAppRequest>(&params).unwrap_err();
+    assert!(refused.contains("invalid type: string"), "{refused}");
+
+    let refused = read::<AppNotesDeleteRequest>(&serde_json::json!({})).unwrap_err();
+    assert!(refused.contains("missing field `bundleId`"), "{refused}");
+
+    let refused = read::<ClickRequest>(&serde_json::json!({ "displayId": 7, "x": 1 })).unwrap_err();
+    assert!(refused.contains("missing field `y`"), "{refused}");
 }

@@ -1,6 +1,6 @@
 //! Pure domain rules for iOS 27+ `CoreDevice` control: DDI pin table and version
-//! ordering, DDI acquisition decision tree, remount loop guard, session stage
-//! machine, HID coordinate transforms, and macOS `scutil --proxy` parsing.
+//! ordering, DDI acquisition decision tree, remount loop guard, session
+//! stages, HID coordinate transforms, and macOS `scutil --proxy` parsing.
 //! Nothing here touches the OS.
 
 mod ddi;
@@ -18,6 +18,4 @@ pub use self::ddi::{
 };
 pub use self::hid::{ScreenOrientation, UsbChange, ascii_hid_usage, hid_point, usb_change};
 pub use self::net_parse::{ProxyKind, SystemProxy, parse_scutil_proxy, parse_tss_rejection};
-pub use self::stage::{
-    CdFacts, CdFailure, CdStage, DdiProgress, RemountGuard, RemountVerdict, next_stage,
-};
+pub use self::stage::{CdFailure, CdStage, RemountGuard, RemountVerdict};

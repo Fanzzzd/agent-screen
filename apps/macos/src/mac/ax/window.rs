@@ -1,15 +1,18 @@
-use super::actions::{Action, element_at_in, perform};
+use super::actions::{Action, element_at, element_at_in, perform};
 use super::ffi::{
     BELONGS_NAMES, BELONGS_NAMES_ARRAY, application, attribute, element_attribute,
-    elements_attribute, multiple_values_result, pid_of, set_attribute, set_attribute_if,
-    set_attribute_result_if, string_attribute, try_element_attribute, try_elements_attribute,
-    try_string_attribute, window_id,
+    elements_attribute, face_from, multiple_values_result, pid_of, set_attribute, set_attribute_if,
+    set_attribute_result_if, string_attribute, string_from_slot, try_attribute,
+    try_element_attribute, try_elements_attribute, try_string_attribute, window_id,
 };
 use super::placement::MoveError;
-use super::{Element, file_url_path};
+use super::{Element, SnapshotError, file_url_path};
 use crate::model::{Rect, WindowTarget};
+use crate::numbers::{Face, Live};
+use agent_screen_model::hosted_panel::Sheet;
+use agent_screen_model::model::Placed;
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFBoolean, CFRetained, CFString, CFType, CGPoint, CGSize};
+use objc2_core_foundation::{CFBoolean, CFRetained, CFType, CGPoint, CGSize};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -121,6 +124,48 @@ pub(crate) fn frame(element: &AXUIElement) -> Option<Rect> {
     frame_from(&position, &size)
 }
 
+/// The element's place, inside every scroll area around it and the window,
+/// sheet, popover or menu it is in, which may reach past the next one out.
+pub(crate) fn placed(element: &AXUIElement) -> Option<Placed> {
+    const DEEP: usize = 64;
+    let mut placed = Placed::new(frame(element)?)?;
+    let mut next = element_attribute(element, "AXParent");
+    for _ in 0..DEEP {
+        let Some(around) = next.filter(|_| placed.shown().is_some()) else {
+            break;
+        };
+        let role = string_attribute(&around, "AXRole").unwrap_or_default();
+        let own = matches!(
+            role.as_str(),
+            "AXWindow" | "AXSheet" | "AXDrawer" | "AXPopover" | "AXMenu"
+        );
+        if (own || role == "AXScrollArea")
+            && let Some(clip) = frame(&around)
+        {
+            placed = placed.inside(clip);
+        }
+        if own {
+            break;
+        }
+        next = element_attribute(&around, "AXParent");
+    }
+    Some(placed)
+}
+
+/// The frame, None when the app says the element has none, the error when
+/// it gave no answer.
+pub(super) fn try_frame(element: &AXUIElement) -> Result<Option<Rect>, AXError> {
+    let (Some(position), Some(size)) = (
+        try_attribute(element, "AXPosition")?,
+        try_attribute(element, "AXSize")?,
+    ) else {
+        return Ok(None);
+    };
+    frame_from(&position, &size)
+        .map(Some)
+        .ok_or(AXError::Failure)
+}
+
 pub(super) fn ax_value<T>(kind: AXValueType, value: &T) -> Option<CFRetained<AXValue>> {
     // SAFETY: `value` is a live reference to the struct that `kind` describes, and `AXValueCreate` copies it.
     unsafe { AXValue::new(kind, NonNull::from(value).cast::<c_void>()) }
@@ -177,16 +222,8 @@ pub(crate) fn show_app_if(pid: i32, still_valid: impl Fn() -> bool) -> Option<bo
 }
 
 /// Whether a window is an ordinary one, not a panel, dialog or borderless
-/// list: its Accessibility subrole is `AXStandardWindow`.
-/// Asked on the input thread before a click: a busy app gets 0.15 s, as in
-/// `on_title_bar`, not the usual 1 s.
-pub(crate) fn is_standard_window(target: WindowTarget) -> bool {
-    window_is_standard(target) == Some(true)
-}
-
-/// Like [`is_standard_window`], but distinguishes an AX query timeout/failure
-/// or missing window (`None`) from a confirmed non-standard subrole
-/// (`Some(false)`) so focus checks never treat an AX timeout on a user-opened
+/// list: its Accessibility subrole is `AXStandardWindow`. A query timeout or
+/// a missing window is `None`, apart from another subrole's `Some(false)`, so focus checks never treat an AX timeout on a user-opened
 /// Cmd+N window as a confirmed modal dialog.
 pub(crate) fn window_is_standard(target: WindowTarget) -> Option<bool> {
     let app = application(target.pid);
@@ -282,6 +319,24 @@ pub(crate) fn windows_quick(pid: i32) -> Option<Vec<QuickWindow>> {
     windows_quick_status(pid).map(|status| status.windows)
 }
 
+/// Only a complete `AXWindows` reply can establish that the app omitted a window.
+pub(crate) fn omits_window(target: WindowTarget) -> bool {
+    let app = application(target.pid);
+    input_timeout(&app);
+    let Ok(Some(value)) = try_attribute(&app, "AXWindows") else {
+        return false;
+    };
+    let Some(array) = value.downcast_ref::<objc2_core_foundation::CFArray>() else {
+        return false;
+    };
+    let windows = super::ffi::elements(&value);
+    windows.len() == array.len()
+        && windows.iter().all(|window| {
+            input_timeout(window);
+            window_id(window).is_some_and(|id| id != 0 && id != target.window_id)
+        })
+}
+
 pub(crate) fn window_element(target: WindowTarget) -> Option<Element> {
     elements_attribute(&application(target.pid), "AXWindows")
         .into_iter()
@@ -300,22 +355,7 @@ fn sheet_element(target: WindowTarget) -> Option<Element> {
         .into_iter()
         .find(|w| w.target == target)?
         .bounds;
-    let (x, y) = bounds.mid();
-    let mut raw: *const AXUIElement = std::ptr::null();
-    // SAFETY: `raw` is a live local out-pointer that starts null; AX writes an owned element into it, and the coordinates are plain numbers.
-    let error = unsafe {
-        application(target.pid).copy_element_at_position(
-            crate::num::to_f32(x),
-            crate::num::to_f32(y),
-            NonNull::from(&mut raw),
-        )
-    };
-    let raw = NonNull::new(raw.cast_mut())?;
-    // SAFETY: `raw` is non-null, and AX hands back an owned (+1) reference through the out- pointer, which the `CFRetained` now releases.
-    let mut element = unsafe { CFRetained::from_raw(raw) };
-    if error != AXError::Success {
-        return None;
-    }
+    let mut element = element_at(target.pid, bounds.mid())?;
     for _ in 0..64 {
         match string_attribute(&element, "AXRole").as_deref() {
             Some("AXSheet" | "AXWindow") => return Some(element),
@@ -330,59 +370,107 @@ pub(crate) fn window_of(element: &AXUIElement) -> Option<u32> {
     window_id(&*element_attribute(element, "AXWindow")?)
 }
 
+/// Whether an element is in a window.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub(crate) enum Belongs {
+    Here(Live),
+    Gone,
+    /// The app didn't answer within the messaging timeout, as a busy app
+    /// doesn't, or failed to say how the element looks.
+    Unanswered,
+}
+
+impl Belongs {
+    /// Whether a tree can start here. An app that doesn't answer may still
+    /// have the element.
+    pub(crate) fn as_root(&self) -> Result<(), SnapshotError> {
+        match self {
+            Self::Here(_) => Ok(()),
+            Self::Gone => Err(SnapshotError::RootUnavailable),
+            Self::Unanswered => Err(SnapshotError::WindowUnavailable),
+        }
+    }
+}
+
 /// Validate a retained number before a scoped read or action. Partial
 /// snapshots cannot infer that an unvisited element disappeared.
 pub(crate) fn in_window(element: &AXUIElement, target: WindowTarget, allow_menu: bool) -> bool {
-    belongs(element, target, allow_menu) == Some(true)
+    matches!(place_in(element, target, allow_menu), Ok(Some(_)))
 }
 
-/// Whether `element` is in the window, or None when the app didn't answer
-/// within the messaging timeout, as a busy app doesn't.
-pub(crate) fn belongs(
+/// Whether `element` is in the window, with how both look now.
+pub(crate) fn belongs(element: &AXUIElement, target: WindowTarget, allow_menu: bool) -> Belongs {
+    let (face, window) = match place_in(element, target, allow_menu) {
+        Ok(Some(found)) => found,
+        Ok(None) => return Belongs::Gone,
+        Err(_) => return Belongs::Unanswered,
+    };
+    let Ok(face) = face else {
+        return Belongs::Unanswered;
+    };
+    let title = match window.map(|w| try_string_attribute(&w, "AXTitle")) {
+        Some(Ok(title)) => title,
+        Some(Err(AXError::InvalidUIElement)) => return Belongs::Gone,
+        Some(Err(_)) => return Belongs::Unanswered,
+        None => None,
+    };
+    Belongs::Here(Live { face, title })
+}
+
+/// An element's role and face from its `BELONGS_NAMES` slots. The outer error
+/// is a role the app failed to give.
+fn described(values: &[CFRetained<CFType>]) -> Result<(String, Result<Face, AXError>), AXError> {
+    let role = string_from_slot(&values[0])?.unwrap_or_else(|| Face::UNKNOWN.into());
+    let face = face_from([&values[0], &values[1], &values[2], &values[3]]);
+    Ok((role, face))
+}
+
+/// See [`place_in`].
+type Place = (Result<Face, AXError>, Option<Element>);
+
+/// The element's face, if the app answered for all of it, with the window
+/// it is in, which a menu's element lacks. The error is an app that didn't
+/// answer.
+fn place_in(
     element: &AXUIElement,
     target: WindowTarget,
     allow_menu: bool,
-) -> Option<bool> {
+) -> Result<Option<Place>, AXError> {
     let mut pid = 0;
     // SAFETY: `pid` is a live local, so the out-pointer is valid; AX writes it only on success.
     if unsafe { element.pid(NonNull::from(&mut pid)) } != AXError::Success
         || (pid != target.pid && !crate::mac::cg::is_remote_view_service(pid))
     {
-        return Some(false);
+        return Ok(None);
     }
     let values = match multiple_values_result(element, &BELONGS_NAMES, &BELONGS_NAMES_ARRAY) {
         Ok(v) => v,
-        Err(AXError::CannotComplete) => return None,
-        Err(_) => return Some(false),
+        Err(why @ AXError::CannotComplete) => return Err(why),
+        Err(_) => return Ok(None),
     };
-    let Some(role) = values[0]
-        .downcast_ref::<CFString>()
-        .map(ToString::to_string)
-    else {
-        return Some(false);
-    };
+    let (role, face) = described(&values)?;
     if allow_menu
         && pid == target.pid
         && matches!(role.as_str(), "AXMenuBarItem" | "AXMenuItem" | "AXMenu")
     {
-        return Some(true);
+        return Ok(Some((face, None)));
     }
     let Some(window) = window_or_sheet(target) else {
-        return Some(false);
+        return Ok(None);
     };
-    let owner_window = values[1]
+    let owner_window = values[4]
         .downcast_ref::<AXUIElement>()
         // SAFETY: `w` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
         .map(|w| unsafe { CFRetained::retain(NonNull::from(w)) });
     if owner_window.is_some_and(|owner| owner == window) {
-        return Some(true);
+        return Ok(Some((face, Some(window))));
     }
     // SAFETY: `element` is a live reference, so the pointer is non-null and valid; `retain` takes its own reference.
     let element = unsafe { CFRetained::retain(NonNull::from(element)) };
     // Some web elements expose only AXParent. Both must name this live window.
-    Some(agent_screen_model::tree::within(element, &window, |e| {
-        element_attribute(e, "AXParent")
-    }))
+    let within =
+        agent_screen_model::tree::within(element, &window, |e| element_attribute(e, "AXParent"));
+    Ok(within.then_some((face, Some(window))))
 }
 
 /// Whether a global point is on the title bar or toolbar background of a
@@ -590,8 +678,6 @@ pub(crate) fn set_minimized_if(
     )
 }
 
-/// Press the window's close button. The app may still keep it open, for
-/// example to ask about unsaved changes.
 /// Whether the window shows a sheet, such as one asking whether to save.
 pub(crate) fn has_sheet(target: WindowTarget) -> bool {
     window_element(target).is_some_and(|window| {
@@ -601,6 +687,34 @@ pub(crate) fn has_sheet(target: WindowTarget) -> bool {
     })
 }
 
+/// The sheets the window shows, or the error when the app didn't answer for
+/// the window or one of its children. A window the app doesn't list, as one
+/// on another Space, shows none.
+pub(crate) fn sheets(target: WindowTarget) -> Result<Vec<Sheet>, AXError> {
+    let windows = try_elements_attribute(&application(target.pid), "AXWindows")?;
+    let ids: Vec<Option<u32>> = windows.iter().map(|w| window_id(w)).collect();
+    let Some(at) = ids.iter().position(|id| *id == Some(target.window_id)) else {
+        return if ids.contains(&None) {
+            Err(AXError::Failure)
+        } else {
+            Ok(Vec::new())
+        };
+    };
+    let mut sheets = Vec::new();
+    for child in try_elements_attribute(&windows[at], "AXChildren")? {
+        if try_string_attribute(&child, "AXRole")?.as_deref() == Some("AXSheet") {
+            sheets.push(Sheet {
+                on: target.window_id,
+                window: window_id(&child),
+                frame: frame(&child),
+            });
+        }
+    }
+    Ok(sheets)
+}
+
+/// Press the window's close button. The app may still keep it open, for
+/// example to ask about unsaved changes.
 pub(crate) fn close(target: WindowTarget) -> Result<(), MoveError> {
     let window = window_element(target).ok_or(MoveError::NoWindow)?;
     let button = element_attribute(&window, "AXCloseButton").ok_or(MoveError::Rejected)?;
@@ -616,4 +730,53 @@ pub(crate) fn document_path(window: &AXUIElement) -> Option<std::path::PathBuf> 
     string_attribute(window, "AXDocument")
         .and_then(|url| file_url_path(&url))
         .and_then(|p| fs_err::canonicalize(p).ok())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::super::ffi::{error_slot, text_slot};
+    use super::*;
+
+    fn slots(
+        role: &CFRetained<CFType>,
+        subrole: AXError,
+        description: AXError,
+    ) -> Vec<CFRetained<CFType>> {
+        vec![
+            role.clone(),
+            error_slot(subrole),
+            text_slot("Mode"),
+            error_slot(description),
+            error_slot(AXError::NoValue),
+        ]
+    }
+
+    #[test]
+    fn an_element_whose_app_fails_a_part_of_its_face_still_belongs() {
+        let role = text_slot("AXButton");
+        let (role, face) = described(&slots(&role, AXError::Failure, AXError::Failure)).unwrap();
+        assert_eq!(role, "AXButton");
+        let subrole = Some(Face::UNKNOWN.into());
+        assert_eq!(face, Ok(Face::new("AXButton", subrole, Some("Mode"), None)));
+    }
+
+    #[test]
+    fn an_element_without_a_role_is_looked_up_as_unknown() {
+        let absent = error_slot(AXError::NoValue);
+        let (role, face) = described(&slots(&absent, AXError::NoValue, AXError::NoValue)).unwrap();
+        assert_eq!(role, "AXUnknown");
+        assert_eq!(face, Ok(Face::new("AXUnknown", None, Some("Mode"), None)));
+    }
+
+    #[test]
+    fn an_app_that_did_not_answer_vouches_for_no_element() {
+        let role = text_slot("AXButton");
+        for why in [AXError::CannotComplete, AXError::InvalidUIElement] {
+            let (_, face) = described(&slots(&role, why, AXError::NoValue)).unwrap();
+            assert_eq!(face, Err(why));
+            let unread = error_slot(why);
+            let found = described(&slots(&unread, AXError::NoValue, AXError::NoValue));
+            assert_eq!(found, Err(why));
+        }
+    }
 }

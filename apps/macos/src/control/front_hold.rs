@@ -2,8 +2,8 @@
 //! beside a display's waiting line. The actions waiting in the Input Queue
 //! for the user to leave their front app run now: Agent Screen becomes the
 //! front process for the moment they need, each goes in through the
-//! background route as its waiting loop sees the app no longer in front
-//! (`front_queue::drive`), and each hands the app's focus back to the
+//! background route as the call that waits for it sees the app no longer in
+//! front (`front_queue`), and each hands the app's focus back to the
 //! user's window. Then the app gets the front back with that window key.
 //! The keys the user types meanwhile are held at the tap and go to their
 //! window after; a mouse press ends the hold, and the rest waits again.
@@ -196,7 +196,9 @@ async fn back_target(
 }
 
 /// Run display `display`'s waiting actions, holding the front if their app
-/// has it. None when nothing waits, or a hold goes on already.
+/// has it. None when nothing waits, or a hold goes on already. An action
+/// no call waits for any more doesn't count (`InputQueue::waits_on`), so
+/// the front is never taken for one that can't run.
 pub(crate) async fn hold(
     core: &Entity<Core>,
     display: DisplayId,
@@ -231,7 +233,10 @@ pub(crate) async fn hold(
     let Ok(keys) = keys_for(user, app, own) else {
         return None;
     };
-    if !core.update(cx, |c, _| c.input_queue.start_hold(display, app)) {
+    // Read again: the call that waited may have left meanwhile.
+    if !core.update(cx, |c, _| {
+        c.input_queue.waits_on(display) == Some(app) && c.input_queue.start_hold(display, app)
+    }) {
         drop(keys);
         return None;
     }

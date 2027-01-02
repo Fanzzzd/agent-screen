@@ -26,6 +26,7 @@
 
 #![forbid(unsafe_code)]
 
+mod app_notes;
 mod dump;
 mod later;
 mod migration;
@@ -104,6 +105,12 @@ impl Health {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct Unreadable;
 
+impl From<Unreadable> for agent_screen_model::app_notes::NoteError {
+    fn from(_: Unreadable) -> Self {
+        Self::Unreadable
+    }
+}
+
 /// An update that couldn't be saved for the next launch.
 #[derive(Debug, thiserror::Error)]
 pub enum UpdateError {
@@ -115,6 +122,7 @@ pub enum UpdateError {
 
 /// The app's state, in two SQLite databases opened on first use.
 pub struct Store {
+    notes: app_notes::Notes,
     instance: Part,
     machine: Part,
     /// `seal::instance_label`, the first half of each seal's domain.
@@ -169,6 +177,7 @@ impl Store {
             None => "state.sqlite3".to_string(),
         };
         Self {
+            notes: app_notes::Notes::default(),
             instance: Part::disk(Scope::Instance, dir, dir.join(name), instance),
             machine: Part::disk(Scope::Machine, dir, dir.join("machine.sqlite3"), instance),
             label: seal::instance_label(instance),
@@ -179,6 +188,7 @@ impl Store {
     /// Databases in memory, for tests.
     pub fn open_in_memory() -> Self {
         Self {
+            notes: app_notes::Notes::default(),
             instance: Part::memory(Scope::Instance),
             machine: Part::memory(Scope::Machine),
             label: "memory".into(),
@@ -364,16 +374,23 @@ impl Store {
         &'static self,
         job: impl FnOnce(R) -> Option<R> + Send + 'static,
     ) {
-        not_in_job();
-        self.later.push(Box::new(move || {
+        self.later(move || {
             if let Err(error) = self.update(|record| ((), job(record))) {
                 tracing::warn!("store: queued {}: {error}", R::KEY);
             }
-        }));
+        });
     }
 
-    /// Wait until every write `update_later` queued so far is done, at
-    /// most `within`. False when some still wait.
+    /// Run `job` on the store's own thread, after every job queued before
+    /// it: for a write that needs to know when it is done. `job` may use
+    /// the store. `settle` waits for it too.
+    pub fn later(&self, job: impl FnOnce() + Send + 'static) {
+        not_in_job();
+        self.later.push(Box::new(job));
+    }
+
+    /// Wait until every job queued so far, by `update_later` or `later`,
+    /// is done, at most `within`. False when some still wait.
     pub fn settle(&self, within: std::time::Duration) -> bool {
         self.later.settle(within)
     }

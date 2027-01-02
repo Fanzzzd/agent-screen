@@ -41,7 +41,7 @@ impl Display {
     }
 }
 
-/// A display with the Viewer open on it.
+/// A display of `session`'s own.
 fn viewer_on(control: &Control, session: &str) -> Result<Display> {
     control.call_as(
         "createDisplay",
@@ -473,7 +473,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    e2e_println!("waiting for an idle user with no Agent Display open…");
+    e2e_println!("waiting until no Agent Display is open…");
     if !wait_for_quiet() {
         e2e_println!("never quiet; nothing ran");
         return ExitCode::SUCCESS;

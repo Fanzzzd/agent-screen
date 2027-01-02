@@ -5,6 +5,7 @@ use super::menus::MENU_NAMES;
 use super::tree::web_area;
 use super::window::window_element;
 use crate::model::WindowTarget;
+use crate::numbers::Face;
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
 use objc2_core_foundation::{CFArray, CFBoolean, CFNull, CFRetained, CFString, CFType};
 use std::ffi::c_void;
@@ -171,6 +172,103 @@ pub(super) fn string_from_slot(value: &CFType) -> Result<Option<String>, AXError
         .ok_or(AXError::Failure)
 }
 
+/// An element's face from its `FACE_NAMES` values, in that order. A part the
+/// app has not, or has as another type, is left out. `AppKit` answers
+/// `Failure` on every read for the description of an unlabelled text view and
+/// the subrole of some toolbar buttons: such a title or description is left
+/// out too, and such a subrole is [`Face::UNKNOWN`]. Any other error, such as
+/// a timeout, is returned, as the face without that part could be another
+/// element's.
+pub(super) fn face_from(values: [&CFType; 4]) -> Result<Face, AXError> {
+    let [role, subrole, title, description] = values;
+    let role = string_from_slot(role)?.unwrap_or_else(|| Face::UNKNOWN.into());
+    let part = |value: &CFType, failed: Option<&str>| match ax_value_error(value) {
+        None | Some(AXError::AttributeUnsupported | AXError::NoValue) => {
+            Ok(value.downcast_ref::<CFString>().map(ToString::to_string))
+        }
+        Some(AXError::Failure) => Ok(failed.map(Into::into)),
+        Some(why) => Err(why),
+    };
+    let subrole = part(subrole, Some(Face::UNKNOWN))?;
+    let (title, description) = (part(title, None)?, part(description, None)?);
+    Ok(Face::new(
+        role,
+        subrole,
+        title.as_deref(),
+        description.as_deref(),
+    ))
+}
+
+/// The text in an `AXValue` slot. Another type, or a `Failure`, which
+/// `AppKit` answers on every read of some attributes, is no text. Any other
+/// error is returned, as in [`face_from`].
+pub(super) fn text_from(value: &CFType) -> Result<Option<String>, AXError> {
+    match ax_value_error(value) {
+        None | Some(AXError::AttributeUnsupported | AXError::NoValue | AXError::Failure) => {
+            Ok(value.downcast_ref::<CFString>().map(ToString::to_string))
+        }
+        Some(why) => Err(why),
+    }
+}
+
+/// A slot of `copy_multiple_attribute_values` that holds an error.
+#[cfg(test)]
+pub(super) fn error_slot(mut why: AXError) -> CFRetained<CFType> {
+    // SAFETY: `why` is a live `AXError`, the type `AXValueType::AXError` names.
+    let value = unsafe {
+        AXValue::new(
+            AXValueType::AXError,
+            NonNull::from(&mut why).cast::<c_void>(),
+        )
+    };
+    value.expect("an AXValue of an error").into()
+}
+
+/// A slot of `copy_multiple_attribute_values` that holds a text.
+#[cfg(test)]
+pub(super) fn text_slot(text: &'static str) -> CFRetained<CFType> {
+    CFString::from_static_str(text).into()
+}
+
+#[test]
+fn a_failed_read_gives_no_face_and_a_missing_attribute_a_smaller_one() {
+    let error = error_slot;
+    let (role, title) = (CFString::from_str("AXButton"), CFString::from_str("Send"));
+    let absent = error(AXError::NoValue);
+    let unsupported = error(AXError::AttributeUnsupported);
+    let failed = error(AXError::CannotComplete);
+    assert_eq!(
+        face_from([&role, &unsupported, &title, &absent]),
+        Ok(Face::new("AXButton", None, Some("Send"), None))
+    );
+    assert_eq!(
+        face_from([&absent, &absent, &title, &absent]),
+        Ok(Face::new(Face::UNKNOWN, None, Some("Send"), None))
+    );
+    let broken = error(AXError::Failure);
+    assert_eq!(
+        face_from([&role, &broken, &title, &broken]),
+        Ok(Face::new(
+            "AXButton",
+            Some(Face::UNKNOWN.into()),
+            Some("Send"),
+            None
+        ))
+    );
+    assert_eq!(
+        face_from([&broken, &absent, &title, &absent]),
+        Err(AXError::Failure)
+    );
+    for values in [
+        [&*role as &CFType, &absent, &failed, &absent],
+        [&role, &failed, &title, &absent],
+        [&role, &absent, &title, &failed],
+        [&failed, &absent, &title, &absent],
+    ] {
+        assert_eq!(face_from(values), Err(AXError::CannotComplete));
+    }
+}
+
 pub(crate) fn string_attribute(element: &AXUIElement, name: &str) -> Option<String> {
     Some(
         attribute(element, name)?
@@ -179,7 +277,7 @@ pub(crate) fn string_attribute(element: &AXUIElement, name: &str) -> Option<Stri
     )
 }
 
-pub(super) fn try_string_attribute(
+pub(crate) fn try_string_attribute(
     element: &AXUIElement,
     name: &str,
 ) -> Result<Option<String>, AXError> {
@@ -543,7 +641,14 @@ impl Budget {
 
 pub(super) const ITEM_NAMES: [&str; 4] = ["AXRole", "AXValue", "AXTitle", "AXChildren"];
 pub(super) const CURSOR_NAMES: [&str; 3] = ["AXRole", "AXPosition", "AXSize"];
-pub(super) const BELONGS_NAMES: [&str; 2] = ["AXRole", "AXWindow"];
+pub(super) const FACE_NAMES: [&str; 4] = ["AXRole", "AXSubrole", "AXTitle", "AXDescription"];
+pub(super) const BELONGS_NAMES: [&str; 5] = [
+    "AXRole",
+    "AXSubrole",
+    "AXTitle",
+    "AXDescription",
+    "AXWindow",
+];
 pub(super) const NEW_WINDOW_NAMES: [&str; 4] = [
     "AXTitle",
     "AXChildren",
@@ -593,7 +698,7 @@ pub(crate) fn pid_of(element: &AXUIElement) -> Option<i32> {
     (unsafe { element.pid(NonNull::from(&mut pid)) } == AXError::Success).then_some(pid)
 }
 
-const NAMES: [&str; 10] = [
+const NAMES: [&str; 11] = [
     "AXRole",
     "AXSubrole",
     "AXTitle",
@@ -604,6 +709,7 @@ const NAMES: [&str; 10] = [
     "AXPosition",
     "AXSize",
     "AXChildren",
+    "AXHelp",
 ];
 fn cf_string_array(names: &[&'static str]) -> CFRetained<CFArray<CFString>> {
     let strings: Vec<CFRetained<CFString>> =
@@ -617,6 +723,7 @@ thread_local! {
     pub(super) static ITEM_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&ITEM_NAMES);
     pub(super) static CURSOR_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&CURSOR_NAMES);
     pub(super) static BELONGS_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&BELONGS_NAMES);
+    pub(super) static FACE_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&FACE_NAMES);
     pub(super) static NEW_WINDOW_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&NEW_WINDOW_NAMES);
     pub(super) static DOCK_NAMES_ARRAY: CFRetained<CFArray<CFString>> = cf_string_array(&DOCK_NAMES);
 }

@@ -363,6 +363,7 @@ fn unsupported_click_modifiers_and_input_method_options_are_rejected() {
             "type",
             &to_params(&TypeRequest {
                 display_id,
+                window_id: None,
                 text: "hi".into(),
                 via_input_method: true,
                 input_source: None,
@@ -379,6 +380,7 @@ fn unsupported_click_modifiers_and_input_method_options_are_rejected() {
             "type",
             &to_params(&TypeRequest {
                 display_id,
+                window_id: None,
                 text: "hi".into(),
                 via_input_method: false,
                 input_source: Some("zh-CN".into()),
@@ -395,6 +397,7 @@ fn unsupported_click_modifiers_and_input_method_options_are_rejected() {
             "key",
             &to_params(&KeyRequest {
                 display_id,
+                window_id: None,
                 keys: "Return".into(),
                 via_input_method: true,
                 input_source: None,
@@ -478,6 +481,21 @@ fn screenshot_zoom_and_settle_dispatch_respect_ownership_and_return_png() {
     assert_eq!(settled["settled"], true);
     assert_eq!(settled["stable"], true);
     assert_eq!(settled["displayId"], display_id);
+
+    // In a Takeover the agent may look, but its action gets no feedback.
+    let look = |settle| {
+        let news = true;
+        let request = FollowUpRequest {
+            display_id,
+            settle,
+            news,
+        };
+        core.dispatch(10, "screenshot", &to_params(&request))
+    };
+    core.set_takeover(u64::try_from(display_id).unwrap(), true)
+        .unwrap();
+    assert!(look(false).is_ok());
+    assert!(look(true).is_err());
 }
 
 #[test]
@@ -669,6 +687,7 @@ fn watchdog_reconciliation_does_not_evict_display_registered_during_ccd_query() 
                 authorized_windows: HashMap::new(),
                 handovers: HashMap::new(),
                 focused_window: None,
+                pressed: None,
                 cursor_pos: None,
             },
         );

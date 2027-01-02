@@ -20,8 +20,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/logger/**", &[]),
     ("apps/macos/src/num.rs", &[]),
     ("apps/macos/src/state.rs", &[Settings, Autonomy, Displays]),
-    ("apps/macos/src/app_notes.rs", &[Settings, Elements]),
-    ("apps/macos/src/control/app_notes.rs", &[Settings, Elements]),
+    ("crates/store/src/app_notes.rs", &[Settings, Elements]),
     ("apps/macos/src/mac/keychain.rs", &[Settings, Autonomy]),
     (
         "apps/macos/src/autonomy.rs",
@@ -32,6 +31,8 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         "apps/macos/src/core/autonomy.rs",
         &[Autonomy, Takeover, WindowAccess, InputQueue],
     ),
+    ("apps/macos/src/core/catches.rs", &[Windows, Displays]),
+    ("apps/macos/src/core/elements.rs", &[Elements, AgentInput]),
     (
         "apps/macos/src/core/handover.rs",
         &[WindowAccess, Windows, Takeover],
@@ -56,6 +57,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/i18n.rs", &[Phones, Viewer]),
     ("apps/macos/src/loan/**", &[InputQueue]),
     ("apps/macos/src/reports.rs", &[Settings]),
+    ("apps/macos/src/child_output.rs", &[]),
     ("apps/macos/src/try_once.rs", &[]),
     ("apps/macos/src/control/agent/**", &[]),
     (
@@ -77,6 +79,10 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ),
     (
         "apps/macos/src/control/agent/input/keyboard_borrow.rs",
+        &[InputMethod],
+    ),
+    (
+        "apps/macos/src/control/agent/input/keyboard_borrow/**",
         &[InputMethod],
     ),
     ("apps/macos/src/control/agent/launch/**", &[Windows]),
@@ -208,6 +214,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ),
     ("apps/macos/src/mac/uc.rs", &[Settings]),
     ("apps/macos/src/mac/update.rs", &[Release]),
+    ("apps/macos/src/mac/update/**", &[Release]),
     (
         "apps/macos/src/mac/viewer_input/**",
         &[ViewerInput, InputMethod],
@@ -311,6 +318,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("apps/macos/src/ui/window_picker.rs", &[Viewer, Windows]),
     ("apps/macos/src/web/**", &[Viewer, Screenshots, Displays]),
     ("apps/macos/native/SkyLight.m", &[AgentInput, ViewerInput]),
+    ("apps/macos/native/Hover.m", &[AgentInput]),
     ("apps/macos/native/Playback.m", &[Recording]),
     ("apps/macos/native/PhoneTrust.m", &[Phones]),
     ("apps/macos/native/VideoDecoder.m", &[Phones]),
@@ -378,11 +386,15 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/omniwm_claims.rs", &[Displays, Windows]),
     ("crates/model/src/omniwm_claims/**", &[Displays, Windows]),
     ("crates/model/src/connect_policy.rs", &[Displays]),
+    ("crates/model/src/containment.rs", &[InputQueue, Windows]),
+    ("crates/model/src/containment/**", &[InputQueue, Windows]),
     (
         "crates/model/src/continuous_corner.rs",
         &[Viewer, Peek, Recording, InputQueue],
     ),
     ("crates/model/src/cursor_guard.rs", &[Displays, InputQueue]),
+    // Every control method: every script drives them.
+    ("crates/model/src/control_method.rs", &[]),
     // Which debug methods each build answers: every script drives them.
     ("crates/model/src/debug_gate.rs", &[]),
     ("crates/model/src/devtools.rs", &[Browser]),
@@ -400,6 +412,10 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/glow.rs", &[InputQueue, InputMethod]),
     ("crates/model/src/held/**", &[WindowAccess, Windows]),
     ("crates/model/src/hidden.rs", &[Phones]),
+    (
+        "crates/model/src/hosted_panel.rs",
+        &[WindowAccess, Windows, Displays, Viewer],
+    ),
     ("crates/model/src/ime.rs", &[InputMethod]),
     ("crates/model/src/inventory.rs", &[Settings]),
     ("crates/model/src/input_front.rs", &[Windows, AgentInput]),
@@ -410,8 +426,10 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
         "crates/model/src/activation_hold/**",
         &[AgentInput, Windows],
     ),
+    ("crates/model/src/kept_catches.rs", &[Windows]),
     ("crates/model/src/key_hold.rs", &[AgentInput, Windows]),
     ("crates/model/src/key_window.rs", &[AgentInput]),
+    ("crates/model/src/key_window/**", &[AgentInput]),
     ("crates/model/src/keychord.rs", &[AgentInput]),
     ("crates/model/src/landing/**", &[Displays]),
     ("crates/model/src/launch/**", &[Windows]),
@@ -423,7 +441,9 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/menu_press.rs", &[Elements, InputQueue]),
     ("crates/model/src/new_window/**", &[Windows]),
     ("crates/model/src/numbers.rs", &[Elements]),
+    ("crates/model/src/numbers/**", &[Elements]),
     ("crates/model/src/open_menu.rs", &[Elements, AgentInput]),
+    ("crates/model/src/open_menu/**", &[Elements, AgentInput]),
     ("crates/model/src/peek.rs", &[Peek]),
     ("crates/model/src/phone/**", &[Phones]),
     ("crates/model/src/phone_action.rs", &[Phones]),
@@ -483,6 +503,7 @@ pub(crate) const PATHS: &[(&str, &[Area])] = &[
     ("crates/model/src/typing.rs", &[AgentInput]),
     ("crates/model/src/uc/**", &[Settings]),
     ("crates/model/src/update.rs", &[Displays]),
+    ("crates/model/src/update/**", &[Displays]),
     ("crates/model/src/user_activity.rs", &[Autonomy]),
     ("crates/model/src/viewer_frame.rs", &[Viewer, Displays]),
     (

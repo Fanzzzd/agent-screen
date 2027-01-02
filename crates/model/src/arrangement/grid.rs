@@ -417,12 +417,17 @@ pub fn connected(screens: &[Screen]) -> bool {
 /// appears in the current arrangement out of the cursor's way on `side`,
 /// wherever macOS put it. macOS may move a display off its planned origin,
 /// as it attaches one it won't leave floating; only the safety rule counts.
-/// An absent display or user screen is unverified, not success.
+/// An absent display or user screen is unverified, not success. The one that
+/// stands in for the user's (`with_stand_in`) is where it belongs.
 pub fn parked_safely(id: u32, screens: &[Screen], side: Side) -> bool {
     screens
         .iter()
-        .find(|s| s.id == id && matches!(s.role, Role::Ours { .. }))
-        .is_some_and(|s| out_of_the_way(&s.rect, screens, side))
+        .find(|s| s.id == id)
+        .is_some_and(|s| match s.role {
+            Role::User => true,
+            Role::Ours { .. } => out_of_the_way(&s.rect, screens, side),
+            Role::Fixed => false,
+        })
 }
 
 /// Whether display `id` reaches a user display through displays that touch
@@ -444,8 +449,24 @@ pub fn attached(id: u32, screens: &[Screen]) -> bool {
 /// float again, which macOS refuses, so the parking check could never
 /// pass. The plan keeps it where macOS put it when that is out of the way,
 /// and moves it otherwise.
+///
+/// Origins count from the main display, at 0,0. Nothing goes back once the
+/// display `before` had there is gone or another came in its place, as when
+/// the lid closes or opens meanwhile.
 pub fn put_back(now: &[Screen], before: &[(u32, (f64, f64))], new: u32) -> Vec<(u32, (f64, f64))> {
     let origin = |id: u32| before.iter().find(|&&(d, _)| d == id).map(|&(_, at)| at);
+    let main_gone = before
+        .iter()
+        .any(|&(id, at)| at == (0., 0.) && now.iter().all(|s| s.id != id));
+    let main_came = now.iter().any(|s| {
+        s.role == Role::User
+            && s.id != STAND_IN
+            && (s.rect.x, s.rect.y) == (0., 0.)
+            && origin(s.id).is_none()
+    });
+    if main_gone || main_came {
+        return Vec::new();
+    }
     // The displays as they were, the stand-in kept: just arrived ones,
     // which weren't there, left out.
     let was: Vec<Screen> = now
@@ -474,41 +495,39 @@ pub fn put_back(now: &[Screen], before: &[(u32, (f64, f64))], new: u32) -> Vec<(
 pub const STAND_IN: u32 = 0;
 
 /// The screens as parking sees them while no user display is online at all:
-/// the lid closed with no external screen, where only `AeroSpace`'s closet,
-/// which is no user display, holds the main display's place (#363). There
-/// is nothing to keep clear, but a display parked anywhere could land on
-/// the main display when it comes back. So a stand-in user display takes
-/// the closet's bounds, at 0,0 where macOS put it in the main display's
-/// place. Only parking sees it (tuck, `parked_safely`, the old side,
-/// `connected`), never the landing check or the snapshot of the user's
-/// displays: there is no user display there to land on or put back.
+/// the lid closed with no external screen. macOS makes one of the displays
+/// left the main display, at 0,0, and keeps the others attached to it. There
+/// is nothing to keep clear, but a display parked anywhere could land on the
+/// user's main display when it comes back. So the `main` one counts as the
+/// user's: it stays, and the others park off it. Only parking sees it (tuck,
+/// `parked_safely`, the old side, `connected`), never the landing check or
+/// the snapshot of the user's displays: there is no user display there to
+/// land on or put back.
 ///
-/// The stand-in is the closet and no larger. `WindowServer` keeps a display
+/// `screens` leaves out `AeroSpace`'s closet, so while that is main (#363) a
+/// stand-in takes its bounds and no larger. `WindowServer` keeps a display
 /// only touching the displays online, so a spot beside a larger stand-in,
 /// past the closet's edge, would snap back and never verify. A user display
-/// larger than the closet that comes back later re-parks the displays by
-/// the usual rules.
+/// that comes back later re-parks the displays by the usual rules.
 ///
 /// `screens` as they are while they hold a user display, while one is
 /// online but asleep (`users_online`, where no spot can be verified, #286),
-/// or with no closet, or one with a zero or non-finite size. Without a
-/// closet macOS puts a sole virtual display at 0,0 as the main display:
-/// nothing parks off it, and creation fails as before.
-pub fn with_stand_in(screens: &[Screen], users_online: bool, closet: Option<Rect>) -> Vec<Screen> {
+/// or when `main` has a zero or non-finite size.
+pub fn with_stand_in(screens: &[Screen], users_online: bool, main: (u32, Rect)) -> Vec<Screen> {
     let mut screens = screens.to_vec();
-    let Some(rect) = closet.filter(|r| {
-        [r.x, r.y, r.width, r.height].iter().all(|v| v.is_finite()) && r.width > 0. && r.height > 0.
-    }) else {
-        return screens;
-    };
-    if users_online || screens.iter().any(|s| s.role == Role::User) {
+    let (main, rect) = main;
+    if users_online || !rect.has_finite_area() || screens.iter().any(|s| s.role == Role::User) {
         return screens;
     }
-    screens.push(Screen {
-        id: STAND_IN,
-        rect,
-        role: Role::User,
-    });
+    if let Some(listed) = screens.iter_mut().find(|s| s.id == main) {
+        listed.role = Role::User;
+    } else {
+        screens.push(Screen {
+            id: STAND_IN,
+            rect,
+            role: Role::User,
+        });
+    }
     screens
 }
 

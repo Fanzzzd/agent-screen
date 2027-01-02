@@ -141,11 +141,7 @@ pub(super) fn sync_tap_enabled(tap: &CFMachPort) -> bool {
     let _ctrl = TAP_CTRL.lock();
     let want = LOCKED.load(Ordering::Acquire);
     CGEvent::tap_enable(tap, want);
-    if want {
-        CGEvent::tap_is_enabled(tap)
-    } else {
-        false
-    }
+    want && CGEvent::tap_is_enabled(tap)
 }
 
 /// Best-effort non-blocking tap disable for emergency unlock: if another thread

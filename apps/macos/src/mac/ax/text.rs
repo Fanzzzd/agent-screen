@@ -11,7 +11,7 @@ use crate::model::{Rect, WindowTarget};
 use agent_screen_model::tree::{MAX_DEPTH, MAX_VISITS};
 use agent_screen_model::viewer_keys::{Element as FocusedElement, Focus, caret_in, focus_of};
 use objc2_application_services::{AXError, AXUIElement, AXValue, AXValueType};
-use objc2_core_foundation::{CFBoolean, CFRetained, CFString, CFType};
+use objc2_core_foundation::{CFArray, CFBoolean, CFRetained, CFString, CFType};
 use std::ffi::c_void;
 use std::ptr::NonNull;
 
@@ -252,11 +252,6 @@ pub(crate) fn editing(target: WindowTarget) -> bool {
     let Some(window) = window_element(target) else {
         return false;
     };
-    let is_focused = |e: &AXUIElement| {
-        attribute(e, "AXFocused")
-            .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
-            .unwrap_or(false)
-    };
     let mut stack = vec![(window, 0)];
     let mut visits = 0;
     while let Some((element, depth)) = stack.pop() {
@@ -302,6 +297,25 @@ pub(crate) fn focused_text(target: WindowTarget) -> Option<Element> {
                 .and_then(|w| window_id(&w))
                 .is_some_and(|id| id == target.window_id)
         })
+}
+
+/// Whether `field` may be where xterm.js, the terminal of VS Code and
+/// other web apps, takes keys: it is, or the app didn't say its classes.
+/// It can send Option with a key as Escape and the key.
+pub(crate) fn may_be_web_terminal(field: &AXUIElement) -> bool {
+    let Some(classes) = attribute(field, "AXDOMClassList") else {
+        return true;
+    };
+    let Some(classes) = classes.downcast_ref::<CFArray>() else {
+        return true;
+    };
+    // SAFETY: `CFArray<T>` is a typed view of the same object for every `T`, and AX arrays hold CF objects.
+    let classes = unsafe { &*std::ptr::from_ref(classes).cast::<CFArray<CFType>>() };
+    classes.iter().any(|class| {
+        class
+            .downcast_ref::<CFString>()
+            .is_some_and(|class| class.to_string() == "xterm-helper-textarea")
+    })
 }
 
 /// What `AXFocusedUIElement` tells `select_all` about the target window.
@@ -462,6 +476,34 @@ fn select_all_focus_state(target: WindowTarget) -> (Option<Element>, Option<Stri
             (Some(el), live_text, state)
         }
     }
+}
+
+fn is_focused(element: &AXUIElement) -> bool {
+    attribute(element, "AXFocused")
+        .and_then(|v| v.downcast_ref::<CFBoolean>().map(CFBoolean::as_bool))
+        .unwrap_or(false)
+}
+
+/// Focuses a text field in a `WebKit` page before its text is written:
+/// `WebKit` answers a write to a field without focus with success and drops
+/// it. Chromium takes the write either way, so its fields keep their focus.
+/// False when `allowed` held the focus back: the write would be lost.
+pub(crate) fn focus_webkit_field(field: &AXUIElement, allowed: impl FnOnce() -> bool) -> bool {
+    if !needs_webkit_focus(field) {
+        return true;
+    }
+    let mut let_out = false;
+    set_attribute_if(field, "AXFocused", CFBoolean::new(true), || {
+        let_out = allowed();
+        let_out
+    });
+    let_out
+}
+
+/// Whether a write to `field` first has to give it focus.
+pub(crate) fn needs_webkit_focus(field: &AXUIElement) -> bool {
+    let has = |name| matches!(try_attribute(field, name), Ok(Some(_)));
+    has("AXDOMIdentifier") && !has("ChromeAXNodeId") && !is_focused(field)
 }
 
 /// selects anything there.

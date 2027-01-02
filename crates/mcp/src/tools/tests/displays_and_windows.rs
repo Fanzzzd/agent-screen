@@ -1,41 +1,11 @@
 use super::args;
-use crate::control::Object;
 use crate::tools::args::decode;
-use crate::tools::displays::{end_output, end_reply_output};
+use crate::tools::displays::end_reply_output;
 use crate::tools::windows::{
     access_output, disposition_output, launch_output, place_output, window_access_params,
 };
 use crate::tools::{definitions, read_only};
 use serde_json::{Value, json};
-
-#[test]
-fn end_output_says_what_waits_for_review_and_what_went_back() {
-    let list = |windows: Value| -> Object {
-        json!({ "windows": windows, "scale": 1.0 })
-            .as_object()
-            .unwrap()
-            .clone()
-    };
-    let out = end_output(&list(json!([
-        { "windowId": 1, "app": "Safari", "origin": "launched", "disposition": "keep" },
-        { "windowId": 2, "app": "TextEdit", "origin": "placed", "disposition": null },
-        { "windowId": 3, "app": "Notes", "origin": "handedOver", "disposition": null },
-        { "windowId": 4, "app": "Safari", "origin": "launched", "offDisplay": true }
-    ])));
-    assert_eq!(out["returned"], json!([3]));
-    assert_eq!(out["review"].as_array().unwrap().len(), 2, "{out}");
-    assert_eq!(out["review"][0]["window_id"], 1);
-    let note = out["note"].as_str().unwrap();
-    assert!(note.contains("review its 2 windows"), "{note}");
-    assert!(note.contains("1 had no disposition"), "{note}");
-    assert!(note.contains("go back to them"), "{note}");
-    let empty = end_output(&list(json!([])));
-    assert_eq!(empty["review"], json!([]));
-    assert!(
-        empty["note"].as_str().unwrap().contains("closed"),
-        "{empty}"
-    );
-}
 
 #[test]
 fn hints_say_which_tools_reach_beyond_the_mac_and_which_only_read() {
@@ -45,7 +15,7 @@ fn hints_say_which_tools_reach_beyond_the_mac_and_which_only_read() {
         let open = tool["annotations"]["openWorldHint"] == true;
         assert_eq!(
             open,
-            matches!(name, "launch_app" | "report_issue"),
+            matches!(name, "operate" | "launch_app" | "report_issue"),
             "{name}"
         );
     }
@@ -157,7 +127,7 @@ fn place_output_reports_the_frame_and_what_the_app_refused() {
     // A plain place has no frame to compare.
     assert_eq!(
         place_output(
-            &Object::new(),
+            &serde_json::Map::new(),
             &[("x", None), ("y", None), ("width", None), ("height", None)]
         ),
         json!({ "placed": true })
@@ -278,6 +248,104 @@ fn launch_output_says_where_the_window_is_and_never_sends_the_agent_to_the_user(
 }
 
 #[test]
+fn launch_output_does_not_loop_to_place_window_when_only_hosted_panel_exists() {
+    let on = json!([{
+        "display": "Agent Screen 1",
+        "holder": "review",
+        "hostedPanelsOnly": true
+    }]);
+    let away = launch_output(&json!({
+        "wasRunning": true,
+        "reason": "no_new_window",
+        "windowsOn": on
+    }));
+    assert_eq!(away["windowsOn"], on);
+    let note = away["note"].as_str().unwrap();
+    assert!(
+        note.contains("only open or save panels hosted out of process"),
+        "{note}"
+    );
+    assert!(note.contains("Agent Screen 1"), "{note}");
+    assert!(
+        note.contains("ask the user to review and dismiss them on that display"),
+        "{note}"
+    );
+    assert!(!note.contains("Call place_window"), "{note}");
+}
+
+#[test]
+fn launch_output_hosted_panels_note_handles_plural_and_foreign_holders() {
+    let note_for = |on: Value| {
+        launch_output(&json!({ "wasRunning": true, "reason": "no_new_window", "windowsOn": on }))
+            ["note"]
+            .as_str()
+            .unwrap()
+            .to_string()
+    };
+
+    // Multiple Review Displays use plural wording and name the user.
+    let note = note_for(json!([
+        { "display": "Agent Screen 1", "holder": "review", "hostedPanelsOnly": true },
+        { "display": "Agent Screen 2", "holder": "review", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        note.contains("Agent Screen 1")
+            && note.contains("Agent Screen 2")
+            && note.contains("ask the user to review and dismiss them on those displays")
+            && !note.contains("that display")
+            && !note.contains("Call place_window"),
+        "{note}"
+    );
+
+    // Mixed review + own display separates agent dismissal from user review.
+    let own_and_review = note_for(json!([
+        { "display": "Agent Screen 1", "holder": "review", "hostedPanelsOnly": true },
+        { "display": "Agent Screen 2", "holder": "mine", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        own_and_review.contains("dismiss panels on your displays")
+            && own_and_review
+                .contains("ask the user to review and dismiss panels on ended displays")
+            && !own_and_review.contains("Call place_window"),
+        "{own_and_review}"
+    );
+
+    // Foreign session's display never tells the agent to dismiss it.
+    let foreign = note_for(json!([
+        { "display": "Agent Screen 2", "holder": "otherSession", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        foreign.contains("wait for the other agent session")
+            && !foreign.contains("dismiss")
+            && !foreign.contains("Call place_window"),
+        "{foreign}"
+    );
+
+    // Mixed foreign + review waits on the foreign session and asks the user for ended displays.
+    let mixed = note_for(json!([
+        { "display": "Agent Screen 1", "holder": "review", "hostedPanelsOnly": true },
+        { "display": "Agent Screen 2", "holder": "otherSession", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        mixed.contains("wait for the other agent session")
+            && mixed.contains("ask the user to review and dismiss panels on ended displays")
+            && !mixed.contains("Call place_window"),
+        "{mixed}"
+    );
+
+    // Unmanaged display notes that Agent Screen doesn't manage it and names the user.
+    let unmanaged = note_for(json!([
+        { "display": "Built-in Retina Display", "holder": "other", "hostedPanelsOnly": true }
+    ]));
+    assert!(
+        unmanaged.contains("doesn't manage")
+            && unmanaged.contains("ask the user to dismiss the panels on that display")
+            && !unmanaged.contains("Call place_window"),
+        "{unmanaged}"
+    );
+}
+
+#[test]
 fn launch_output_marks_a_shared_browser() {
     let placed = launch_output(&json!({ "window": { "windowId": 7 }, "wasRunning": true }));
     let shared = launch_output(&json!({
@@ -290,9 +358,8 @@ fn launch_output_marks_a_shared_browser() {
 }
 
 #[test]
-fn twenty_tools_with_object_schemas() {
+fn every_tool_has_an_object_schema() {
     let tools = definitions();
-    assert_eq!(tools.len(), 20);
     let diagnostics = tools
         .iter()
         .find(|t| t["name"] == "get_diagnostics")
@@ -342,13 +409,13 @@ fn current_schema_exposes_frame_recovery_and_separate_profile_signins() {
 }
 
 #[test]
-fn only_create_display_loads_upfront() {
+fn only_operate_loads_upfront() {
     let upfront: Vec<_> = definitions()
         .into_iter()
         .filter(|tool| tool["_meta"]["anthropic/alwaysLoad"] == true)
         .map(|tool| tool["name"].as_str().unwrap().to_string())
         .collect();
-    assert_eq!(upfront, ["create_display"]);
+    assert_eq!(upfront, ["operate"]);
 }
 
 #[test]
@@ -509,7 +576,6 @@ fn end_reply_output_separates_user_display_from_virtual_review() {
         "ended": true,
         "displayKind": "user",
         "note": "Detached from the user's screen. No window was closed or moved.",
-        "windows": [{ "windowId": 99, "app": "1Password" }],
     })));
     assert_eq!(user["ended"], true);
     assert_eq!(user["display_kind"], "user");
@@ -520,7 +586,12 @@ fn end_reply_output_separates_user_display_from_virtual_review() {
     let virt = end_reply_output(&args(json!({
         "ended": true,
         "displayKind": "virtual",
-        "windows": [{ "windowId": 1, "app": "Safari", "origin": "launched", "disposition": "keep" }],
+        "state": "review",
+        "review": [{ "windowId": 1, "app": "Safari", "origin": "launched", "disposition": "keep" }],
+        "returning": [],
+        "returned": [],
+        "transit": [],
+        "failed": [],
     })));
     assert_eq!(virt["ended"], true);
     assert_eq!(virt["review"][0]["window_id"], 1);
@@ -537,7 +608,6 @@ fn end_reply_output_reports_explicit_transaction_states_without_premature_return
         "returned": [],
         "transit": [],
         "failed": [],
-        "windows": [],
     })));
     assert_eq!(returning["state"], "returning");
     assert_eq!(returning["returning"], json!([30]));
@@ -559,7 +629,6 @@ fn end_reply_output_reports_explicit_transaction_states_without_premature_return
         "transit": [30],
         "transitDisplayId": 7,
         "failed": [],
-        "windows": [],
     })));
     assert_eq!(transit["state"], "transit");
     assert_eq!(transit["transit"], json!([30]));
@@ -581,7 +650,6 @@ fn end_reply_output_reports_explicit_transaction_states_without_premature_return
         "returned": [20],
         "transit": [],
         "failed": [{ "windowId": 30, "app": "Notes", "reason": "window stayed on display" }],
-        "windows": [],
     })));
     assert_eq!(failed["state"], "failed");
     assert_eq!(failed["returned"], json!([20]));
@@ -607,7 +675,6 @@ fn end_reply_output_reports_explicit_transaction_states_without_premature_return
         "transit": [21],
         "transitDisplayId": 9,
         "failed": [],
-        "windows": [],
     })));
     assert_eq!(review["state"], "review");
     assert_eq!(review["returned"], json!([20]));
@@ -626,7 +693,6 @@ fn end_reply_output_reports_explicit_transaction_states_without_premature_return
         "returned": [20],
         "transit": [],
         "failed": [],
-        "windows": [],
     })));
     assert_eq!(returned["state"], "returned");
     assert_eq!(returned["returned"], json!([20]));

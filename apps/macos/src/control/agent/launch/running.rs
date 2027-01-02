@@ -1,17 +1,16 @@
 //! Requests windows and opens targets in running apps.
 
-use super::super::displays::lifetime::ended_during_lifetime_in;
 use super::coordinator::{check_launch_gate, record_pid_start_failure};
 use super::plan::{PageWindow, new_window_in};
 use super::watch::{ASKED_WINDOW_WAIT, LATE_WINDOW_WAIT};
-use super::{AgentsInstance, Start};
+use super::{AgentsInstance, LaunchAttempt, Start};
 use super::{Launched, already_running, hold_launch_for_tests, open_url_in_background, shows_url};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::core::Core;
 use crate::mac::{app, ax, cg, devtools, windows};
-use crate::model::{DisplayId, DisplayKind, Rect, WindowTarget};
-use agent_screen_model::launch::{LaunchId, UserIntervention};
+use crate::model::{DisplayId, Rect, WindowTarget};
+use agent_screen_model::launch::LaunchId;
 use gpui::{AsyncApp, Entity};
 use std::time::{Duration, Instant};
 
@@ -102,12 +101,35 @@ pub(in crate::control::agent) async fn unclaim_and_already_running(
     instances_before: &[i32],
     cx: &mut AsyncApp,
 ) -> Result<Launched, ControlError> {
+    unclaim(core, id, pid, cx);
+    already_running(core, id, name, instances_before, cx).await
+}
+
+fn unclaim(core: &Entity<Core>, id: DisplayId, pid: i32, cx: &mut AsyncApp) {
     core.update(cx, |c, _| {
         if let Some(d) = c.displays.get_mut(id) {
             d.started.remove(&pid);
         }
     });
-    already_running(core, id, name, instances_before, cx).await
+}
+
+/// The answer for an app that Agent Screen started and that has quit since.
+pub(super) async fn answer_if_quit(
+    a: &LaunchAttempt<'_>,
+    cx: &mut AsyncApp,
+) -> Option<Result<Launched, ControlError>> {
+    let pid = a.pid;
+    if a.was_running || off(cx, move || app::process_identity(pid).is_some()).await {
+        return None;
+    }
+    unclaim(a.core, a.id, pid, cx);
+    if a.single_instance_risk {
+        return Some(already_running(a.core, a.id, a.name, &a.instances_before, cx).await);
+    }
+    Some(Err(ControlError::failed(format!(
+        "{} quit as it started",
+        a.name
+    ))))
 }
 
 /// Start a Chromium or Electron app with a private DevTools pipe (ADR 0010,
@@ -116,13 +138,14 @@ pub(in crate::control::agent) async fn unclaim_and_already_running(
 /// `open_in_background`.
 pub(in crate::control::agent) async fn spawn_piped_browser(
     core: &Entity<Core>,
-    name: &str,
     path: &std::path::Path,
     bounds: Rect,
     first: Option<&str>,
     start: &Start,
+    allowed: crate::mac::catch::MoveGuard,
     cx: &mut AsyncApp,
 ) -> Option<(i32, bool, std::sync::mpsc::Receiver<bool>)> {
+    let name = path.file_stem().unwrap_or_default().display();
     let path = path.to_path_buf();
     // A browser opens its windows on the display, never on the user's
     // screen first (#123).
@@ -196,6 +219,9 @@ pub(in crate::control::agent) async fn spawn_piped_browser(
                                 // window shows, or Chromium brings that
                                 // window to the front (#241).
                                 app::finish_launch(pid);
+                                if !allowed() {
+                                    return Err("the launch was cancelled".into());
+                                }
                                 c.new_window(&url, frame)
                             });
                         tracing::info!(
@@ -623,52 +649,20 @@ pub(super) fn claim_cold_start(
     start: &Start,
     cx: &mut AsyncApp,
 ) -> Result<Option<Launched>, ControlError> {
-    let ours = core.update(cx, |c, _| {
-        if !c.displays.is_same_live_display(id, display_lifetime) {
-            return Err(ended_during_lifetime_in(
-                c,
-                id,
-                Some((DisplayKind::Virtual, display_lifetime)),
-            ));
-        }
-        if let Some(intervention) = c.launches.user_intervention(launch_id) {
-            return Ok(Err(intervention));
-        }
-        if c.displays.get(id).is_some_and(|d| d.takeover) {
-            let now_ms = c.elapsed_ms();
-            c.launches
-                .note_user_intervened(launch_id, UserIntervention::DisplayTakeover, now_ms);
-            c.sync_launch_auth(launch_id);
-            return Ok(Err(UserIntervention::DisplayTakeover));
-        }
-        if c.launches.get(launch_id).is_none_or(|r| {
-            r.display_id != id
-                || r.display_lifetime != display_lifetime
-                || r.is_late_window_revoked()
-                || r.is_settled()
-        }) {
-            return Err(ControlError::failed(
-                "launch was cancelled before pid claim",
-            ));
-        }
-        let claimed_here = start.shared_instance || {
-            let claimed = c.displays.list.iter().any(|d| d.started.contains(&pid));
-            !claimed
+    if let Some(stopped) = check_launch_gate(core, launch_id, id, display_lifetime, false, cx)? {
+        return Ok(Some(stopped));
+    }
+    let ours = start.shared_instance
+        || core.update(cx, |c, _| {
+            !c.displays.list.iter().any(|d| d.started.contains(&pid))
                 && c.displays
                     .get_mut(id)
                     .is_some_and(|d| d.started.insert(pid))
-        };
-        Ok(Ok(claimed_here))
-    })?;
-    match ours {
-        Err(intervention) => Ok(Some(Launched::user_intervened(false, intervention))),
-        Ok(claimed_here) => {
-            if claimed_here {
-                crate::mac::catch::agent_acted_for(id, pid, LATE_WINDOW_WAIT);
-            }
-            Ok(None)
-        }
+        });
+    if ours {
+        crate::mac::catch::agent_acted_for(id, pid, LATE_WINDOW_WAIT);
     }
+    Ok(None)
 }
 
 pub(super) async fn raise_agents_window(target: WindowTarget, cx: &mut AsyncApp) {

@@ -442,7 +442,7 @@ async fn images_can_be_left_out() {
         |calls, method, req| {
             let p = &req["params"];
             let result = match method {
-                "key" => json!({}),
+                "key" | "click" | "type" => json!({}),
                 "settle" => {
                     json!({"strayed": [{"app": "Notes", "windowId": 41, "placeable": true}]})
                 }
@@ -484,6 +484,13 @@ async fn images_can_be_left_out() {
                 &json!({"display_id":7,"action":"key","text":"Down"}),
             );
             assert_eq!(content_kinds(&shot), ["text", "image"], "{shot}");
+            for action in [
+                json!({"display_id":7,"action":"left_click","coordinate":[118,202]}),
+                json!({"display_id":7,"action":"type","text":"example"}),
+            ] {
+                let reply = mcp.call("computer", &action);
+                assert_eq!(content_kinds(&reply), ["text", "image"], "{reply}");
+            }
             let tree = mcp.call(
                 "get_window_state",
                 &json!({"display_id":7,"window_id":8,"image":false}),
@@ -505,6 +512,10 @@ async fn images_can_be_left_out() {
             "key:null",
             "settle:true",
             "key:null",
+            "screenshot:true",
+            "click:null",
+            "screenshot:true",
+            "type:null",
             "screenshot:true",
             "windowState:false",
             "windowState:null"

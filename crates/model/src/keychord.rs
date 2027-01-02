@@ -110,10 +110,105 @@ fn modifier(name: &str) -> Option<(SetModifier, u16)> {
     })
 }
 
+const FUNCTION_KEYS: [u16; 20] = [
+    122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
+];
+
+/// Whose shortcuts the app under a chord follows.
+#[derive(Clone, Copy, PartialEq, Eq, Debug)]
+pub enum Keymap {
+    /// macOS: shortcuts on Command, the text system's caret keys on Control.
+    Mac,
+    /// Linux and Windows: shortcuts on Control, menus and history on Alt,
+    /// the desktop's own on Super.
+    Pc,
+}
+
+/// Whether a chord writes the selection to the Mac's one clipboard, which is
+/// the user's: Command-C or Command-X, with or without Option.
+pub fn writes_clipboard(chord: KeyChord) -> bool {
+    let Modifiers {
+        control,
+        shift,
+        command,
+        ..
+    } = chord.modifiers;
+    // C, X
+    command && !control && !shift && matches!(chord.code, 8 | 7)
+}
+
+/// The answer to a chord that [`writes_clipboard`].
+pub const CLIPBOARD_IS_THE_USERS: &str = "nothing was sent: copy and cut would replace what the user has on their clipboard. Read text with act_on_element read_text, put it in place with insert_text or set_value, and remove it with BackSpace.";
+
+/// Whether a chord may show another view: Return, Escape, Tab, a vertical
+/// arrow or page key, a function key, or a shortcut. Typing, deleting,
+/// moving the caret along its line and the clipboard keep the view.
+pub fn navigates(chord: KeyChord) -> bool {
+    navigates_on(chord, Keymap::Mac)
+}
+
+/// As [`navigates`], in an app that follows `keymap`.
+pub fn navigates_on(chord: KeyChord, keymap: Keymap) -> bool {
+    match chord.code {
+        // Return, Tab, Escape, keypad Enter, the page keys, Down, Up
+        36 | 48 | 53 | 76 | 116 | 121 | 125 | 126 => true,
+        // A modifier or Caps Lock by itself
+        55..=59 | 63 => false,
+        code if FUNCTION_KEYS.contains(&code) => true,
+        _ => match keymap {
+            Keymap::Mac => mac_shortcut(chord),
+            Keymap::Pc => pc_shortcut(chord),
+        },
+    }
+}
+
+fn mac_shortcut(chord: KeyChord) -> bool {
+    let Modifiers {
+        control,
+        shift,
+        alt,
+        command,
+        ..
+    } = chord.modifiers;
+    match chord.code {
+        // Help
+        114 => true,
+        // Select All, Cut, Copy; Paste, also as plain text
+        0 | 7 | 8 if command => control || shift || alt,
+        9 if command => control,
+        _ if command => true,
+        // The text system's caret and delete keys: a, d, f, h, b, e, y, t, k
+        0 | 2 | 3 | 4 | 11 | 14 | 16 | 17 | 40 if control => false,
+        _ => control,
+    }
+}
+
+fn pc_shortcut(chord: KeyChord) -> bool {
+    let Modifiers {
+        control,
+        shift,
+        alt,
+        command,
+        ..
+    } = chord.modifiers;
+    match chord.code {
+        _ if command || alt => true,
+        // BackSpace, Delete, Left and Right, by word with Control; Insert,
+        // which copies with Control and pastes with Shift
+        51 | 114 | 117 | 123 | 124 => false,
+        // Select All, Cut, Copy; Paste, also as plain text
+        0 | 7 | 8 if control => shift,
+        9 if control => false,
+        _ => control,
+    }
+}
+
+/// Whether typing `text` presses a key that navigates.
+pub fn text_navigates(text: &str) -> bool {
+    text.contains(['\n', '\r', '\t', '\u{1b}'])
+}
+
 fn key_code(name: &str) -> Option<u16> {
-    const FUNCTION_KEYS: [u16; 20] = [
-        122, 120, 99, 118, 96, 97, 98, 100, 101, 109, 103, 111, 105, 107, 113, 106, 64, 79, 80, 90,
-    ];
     if let Some(n) = name.strip_prefix('f').and_then(|n| n.parse::<usize>().ok()) {
         return FUNCTION_KEYS.get(n.checked_sub(1)?).copied();
     }
@@ -240,6 +335,26 @@ pub fn keys_for_text(text: &str) -> Result<Vec<KeyChord>, char> {
 #[cfg(test)]
 mod tests {
     #[test]
+    fn only_copy_and_cut_write_the_clipboard() {
+        for (keys, writes) in [
+            ("cmd+c", true),
+            ("cmd+x", true),
+            ("cmd+alt+c", true),
+            ("cmd+v", false),
+            ("cmd+z", false),
+            ("cmd+shift+c", false),
+            ("ctrl+c", false),
+            ("c", false),
+        ] {
+            assert_eq!(
+                writes_clipboard(KeyChord::parse(keys).unwrap()),
+                writes,
+                "{keys}"
+            );
+        }
+    }
+
+    #[test]
     fn text_becomes_the_keys_a_hand_presses() {
         let keys = keys_for_text("zH !").unwrap();
         assert_eq!(
@@ -284,5 +399,215 @@ mod tests {
             KeyChord::parse("f21"),
             Err(ParseError::UnknownKey("f21".into()))
         );
+    }
+
+    #[test]
+    fn keys_that_may_show_another_view_navigate() {
+        for keys in [
+            "Return",
+            "kp_enter",
+            "shift+Return",
+            "alt+Return",
+            "Escape",
+            "Tab",
+            "shift+Tab",
+            "ctrl+Tab",
+            "Up",
+            "Down",
+            "alt+Up",
+            "shift+Down",
+            "Page_Up",
+            "Page_Down",
+            "F5",
+            "F13",
+            "Help",
+            "cmd+Return",
+            "cmd+k",
+            "cmd+1",
+            "cmd+z",
+            "cmd+w",
+            "cmd+Left",
+            "cmd+BackSpace",
+            "cmd+bracketleft",
+            "cmd+space",
+            "cmd+shift+c",
+            "cmd+alt+x",
+            "cmd+ctrl+v",
+            "cmd+shift+a",
+            "ctrl+n",
+            "ctrl+p",
+            "ctrl+v",
+            "ctrl+c",
+            "ctrl+Left",
+            "ctrl+space",
+            "ctrl+cmd+a",
+        ] {
+            assert!(navigates(KeyChord::parse(keys).unwrap()), "{keys}");
+        }
+    }
+
+    #[test]
+    fn typing_the_caret_and_the_clipboard_keep_the_view() {
+        for keys in [
+            "a",
+            "A",
+            "5",
+            "space",
+            "plus",
+            "alt+e",
+            "BackSpace",
+            "Delete",
+            "alt+BackSpace",
+            "Left",
+            "Right",
+            "shift+Right",
+            "alt+Left",
+            "Home",
+            "End",
+            "shift+End",
+            "cmd+a",
+            "cmd+c",
+            "cmd+x",
+            "cmd+v",
+            "cmd+shift+v",
+            "cmd+shift+alt+v",
+            "ctrl+a",
+            "ctrl+e",
+            "ctrl+k",
+            "ctrl+h",
+            "shift",
+            "cmd",
+            "ctrl+shift",
+            "caps_lock",
+            "fn",
+        ] {
+            assert!(!navigates(KeyChord::parse(keys).unwrap()), "{keys}");
+        }
+    }
+
+    #[test]
+    fn on_a_pc_shortcuts_menus_and_history_may_show_another_view() {
+        for keys in [
+            "Return",
+            "KP_Enter",
+            "Escape",
+            "Tab",
+            "shift+Tab",
+            "ctrl+Tab",
+            "alt+Tab",
+            "Up",
+            "shift+Down",
+            "ctrl+Up",
+            "Page_Down",
+            "F5",
+            "alt+F4",
+            "alt+Left",
+            "alt+Right",
+            "alt+shift+Left",
+            "alt+Home",
+            "alt+e",
+            "alt+1",
+            "alt+v",
+            "ctrl+f",
+            "ctrl+k",
+            "ctrl+n",
+            "ctrl+t",
+            "ctrl+w",
+            "ctrl+z",
+            "ctrl+1",
+            "ctrl+space",
+            "ctrl+Home",
+            "ctrl+bracketleft",
+            "ctrl+shift+a",
+            "ctrl+shift+c",
+            "ctrl+shift+x",
+            "ctrl+shift+t",
+            "ctrl+alt+a",
+            "ctrl+alt+c",
+            "ctrl+alt+v",
+            "ctrl+alt+Left",
+            "ctrl+shift+alt+v",
+            "super+a",
+            "super+c",
+            "super+v",
+            "meta+x",
+            "super+Left",
+            "super+space",
+            "super+shift+v",
+            "ctrl+super+v",
+            "alt+Insert",
+            "super+Insert",
+        ] {
+            let chord = KeyChord::parse(keys).unwrap();
+            assert!(navigates_on(chord, Keymap::Pc), "{keys}");
+        }
+    }
+
+    #[test]
+    fn on_a_pc_typing_the_caret_and_the_clipboard_keep_the_view() {
+        for keys in [
+            "a",
+            "A",
+            "5",
+            "space",
+            "plus",
+            "BackSpace",
+            "Delete",
+            "ctrl+BackSpace",
+            "ctrl+Delete",
+            "Left",
+            "Right",
+            "shift+Right",
+            "ctrl+Left",
+            "ctrl+Right",
+            "ctrl+shift+Left",
+            "Home",
+            "shift+End",
+            "ctrl+a",
+            "ctrl+c",
+            "ctrl+x",
+            "ctrl+v",
+            "ctrl+shift+v",
+            "Insert",
+            "ctrl+Insert",
+            "shift+Insert",
+            "shift+Delete",
+            "ctrl",
+            "shift",
+            "alt",
+            "super",
+            "ctrl+shift",
+            "caps_lock",
+        ] {
+            let chord = KeyChord::parse(keys).unwrap();
+            assert!(!navigates_on(chord, Keymap::Pc), "{keys}");
+        }
+    }
+
+    #[test]
+    fn the_same_chord_means_what_its_keymap_says() {
+        for (keys, mac, pc) in [
+            ("ctrl+a", false, false),
+            ("ctrl+c", true, false),
+            ("ctrl+v", true, false),
+            ("ctrl+k", false, true),
+            ("cmd+c", false, true),
+            ("cmd+v", false, true),
+            ("alt+Left", false, true),
+            ("ctrl+Left", true, false),
+        ] {
+            let chord = KeyChord::parse(keys).unwrap();
+            assert_eq!(navigates(chord), mac, "{keys} on a Mac");
+            assert_eq!(navigates_on(chord, Keymap::Mac), mac, "{keys} on a Mac");
+            assert_eq!(navigates_on(chord, Keymap::Pc), pc, "{keys} on a PC");
+        }
+    }
+
+    #[test]
+    fn typed_text_navigates_with_return_tab_or_escape() {
+        for text in ["hi\n", "hi\r", "a\tb", "\u{1b}"] {
+            assert!(text_navigates(text), "{text:?}");
+        }
+        assert!(!text_navigates("hi there, 你好"));
     }
 }

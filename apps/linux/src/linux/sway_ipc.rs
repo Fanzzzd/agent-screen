@@ -84,6 +84,26 @@ pub(crate) fn parse_windows(tree: &Value) -> Vec<SwayWindow> {
     out
 }
 
+/// The window a click at `at` lands in. Sway lists floating windows bottom to
+/// top, and all of them above the tiled ones.
+#[cfg(target_os = "linux")]
+pub(crate) fn window_at(windows: &[SwayWindow], at: (f64, f64)) -> Option<i64> {
+    let covers = |w: &&SwayWindow| w.visible && point_in_rect(w.rect, at.0, at.1);
+    let on_top = windows.iter().filter(covers).rfind(|w| w.floating);
+    on_top.or_else(|| windows.iter().find(covers)).map(|w| w.id)
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) fn point_in_rect(rect: (i32, i32, i32, i32), x: f64, y: f64) -> bool {
+    let (rx, ry, rw, rh) = rect;
+    rw > 0
+        && rh > 0
+        && x >= f64::from(rx)
+        && x < f64::from(rx + rw)
+        && y >= f64::from(ry)
+        && y < f64::from(ry + rh)
+}
+
 fn collect_windows(node: &Value, floating_ancestor: bool, out: &mut Vec<SwayWindow>) {
     let node_type = node.get("type").and_then(Value::as_str).unwrap_or("");
     let is_floating = floating_ancestor || node_type == "floating_con";

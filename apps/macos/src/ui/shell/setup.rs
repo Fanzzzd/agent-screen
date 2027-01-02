@@ -55,8 +55,8 @@ impl Shell {
     /// Anyway. A preview never installs.
     pub(crate) fn settings_restart(&mut self, anyway: bool, cx: &mut Context<Self>) {
         use agent_screen_model::settings::Confirm;
-        let agents = agent_screen_model::update::agents_using(&self.display_uses(cx));
-        if !anyway && (agents > 0 || self.previews.update) {
+        let agents = agent_screen_model::update::agents_lose(&self.display_uses(cx));
+        if !anyway && (!agents.is_empty() || self.previews.update) {
             self.open_confirm(Confirm::Restart, cx);
             return;
         }
@@ -67,7 +67,7 @@ impl Shell {
             return;
         }
         tracing::info!("update: the user chose Restart to Update in Settings");
-        update::install();
+        update::restart(agents);
     }
 
     /// Settings came to the front: fixes made in System Settings, Finder
@@ -290,7 +290,8 @@ impl Shell {
             } else {
                 update::pending()
             },
-            agents_using: agent_screen_model::update::agents_using(&self.display_uses(cx)),
+            stage: update::follow::stage(),
+            agents_lose: agent_screen_model::update::agents_lose(&self.display_uses(cx)).len(),
         };
         if update_state.pending.is_none()
             && self.confirm == Some(agent_screen_model::settings::Confirm::Restart)
@@ -373,7 +374,7 @@ impl Shell {
                 setup.update_channel = update_channel;
                 setup.reports_on = reports_on;
                 setup.transit_on = transit_on;
-                setup.app_notes = crate::app_notes::all();
+                setup.app_notes = crate::state::store().app_notes();
                 setup.temporary = temporary;
                 setup.moving = moving;
                 setup.reset = reset;
