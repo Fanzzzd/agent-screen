@@ -91,9 +91,13 @@ if [[ "$exists" == true ]]; then
   present=()
   missing=()
   for file in "${files[@]}" "$feed"; do
-    if jq -e --arg name "${file##*/}" 'any(.assets[]; .name == $name)' "$work/release" >/dev/null; then
-      present+=("$file")
-    fi
+    asset=$(jq -r --arg name "${file##*/}" '.assets[] | select(.name == $name) | "\(.state) \(.apiUrl)"' "$work/release")
+    case "$asset" in
+      '') ;;
+      # GitHub can keep an empty asset under the name of a failed upload.
+      starter\ *) gh api --method DELETE "${asset#* }" ;;
+      *) present+=("$file") ;;
+    esac
   done
   prior="$work/prior"
   mkdir "$prior"
@@ -104,7 +108,11 @@ if [[ "$exists" == true ]]; then
   for name in "${packages[@]}"; do
     if [[ -f "$prior/$name" ]]; then
       if [[ ! -f "$prior/$name.sha256" ]]; then
-        (cd "$prior" && sha256sum "$name" > "$name.sha256")
+        if [[ "$tag" == nightly ]]; then
+          cp "$dir/$name.sha256" "$prior/"
+        else
+          (cd "$prior" && sha256sum "$name" > "$name.sha256")
+        fi
         missing+=("$prior/$name.sha256")
       fi
       verify "$prior/$name"

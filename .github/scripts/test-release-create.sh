@@ -11,8 +11,15 @@ cat > "$tmp/gh" <<'SH'
 set -euo pipefail
 echo "$*" >> "$LOG"
 if [[ $1 == api ]]; then
-  [[ "$*" == 'api --method DELETE https://api.example.org/draft' && -f "$REMOTE.draft" ]]
-  rm -r "$REMOTE" "$REMOTE.draft"
+  [[ "$1 $2 $3" == 'api --method DELETE' && $# == 4 ]]
+  if [[ $4 == https://api.example.org/draft ]]; then
+    [[ -f "$REMOTE.draft" ]]
+    rm -r "$REMOTE" "$REMOTE.draft"
+  else
+    file="$REMOTE/${4#https://api.example.org/assets/}"
+    [[ -f "$file" && ! -s "$file" ]]
+    rm "$file"
+  fi
   exit
 fi
 [[ $1 == release ]]
@@ -28,8 +35,11 @@ case $op in
       if [[ $MODE == http404 ]]; then echo 'HTTP 404' >&2; else echo 'release not found' >&2; fi
       exit 1
     fi
-    ls -1 "$REMOTE" | jq -Rn --arg draft "$(cat "$REMOTE.draft" 2>/dev/null || true)" \
-      '[inputs | {name: .}] | {apiUrl: "https://api.example.org/draft", assets: ., isDraft: ($draft != ""), targetCommitish: $draft}'
+    for file in "$REMOTE"/*; do
+      [[ -e "$file" ]] || continue
+      if [[ -s "$file" ]]; then echo "uploaded ${file##*/}"; else echo "starter ${file##*/}"; fi
+    done | jq -Rn --arg draft "$(cat "$REMOTE.draft" 2>/dev/null || true)" \
+      '[inputs | split(" ") | {state: .[0], name: .[1], apiUrl: "https://api.example.org/assets/\(.[1])"}] | {apiUrl: "https://api.example.org/draft", assets: ., isDraft: ($draft != ""), targetCommitish: $draft}'
     ;;
   create)
     touch "$REMOTE.attempt"
@@ -163,6 +173,10 @@ fixtures 0.1.60
 run ok 'repair a missing appcast with the original build'
 diff -r "$dir" "$REMOTE"
 
+for name in "$dmg" "$zip.sha256" appcast.xml; do : > "$REMOTE/$name"; done
+run ok 'replace the empty assets of a failed upload'
+diff -r "$dir" "$REMOTE"
+
 REMOTE="$tmp/draft"
 mkdir "$REMOTE"
 cp "$dir/appcast.xml" "$dir/$dmg.sha256" "$REMOTE/"
@@ -205,3 +219,14 @@ grep -q 'release upload nightly .*appcast.xml --clobber' "$LOG"
 [[ $(grep -c -- --clobber "$LOG") == 1 ]]
 run ok 'retry nightly without overwriting packages'
 [[ $(grep -c 'release upload' "$LOG") == 1 ]]
+for name in "$dmg" appcast.xml; do : > "$REMOTE/$name"; done
+run ok 'retry nightly over the empty assets of a failed upload'
+cmp "$dir/$dmg" "$REMOTE/$dmg"
+cmp "$dir/appcast.xml" "$REMOTE/appcast.xml"
+rm "$REMOTE/$deb.sha256"
+run ok 'retry nightly after a missing checksum'
+cmp "$dir/$deb.sha256" "$REMOTE/$deb.sha256"
+rm "$REMOTE/$zip.sha256"
+echo damaged > "$REMOTE/$zip"
+run fail 'never write a checksum for a nightly package this build did not make'
+no_writes
