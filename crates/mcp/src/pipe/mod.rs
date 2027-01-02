@@ -226,6 +226,7 @@ struct App {
 async fn await_colliding_replay(
     current: &mut App,
     request_id: Option<&Value>,
+    answer_within: Duration,
 ) -> Result<(), &'static str> {
     if request_id != Some(&json!(REPLAY_ID)) {
         return Ok(());
@@ -233,7 +234,7 @@ async fn await_colliding_replay(
     let Some(done) = current.replay_done.take() else {
         return Ok(());
     };
-    match tokio::time::timeout(HELLO_TIMEOUT, done).await {
+    match tokio::time::timeout(answer_within, done).await {
         Ok(Ok(()) | Err(_)) => Ok(()),
         Err(_) => Err(NO_ANSWER),
     }
@@ -243,6 +244,24 @@ async fn await_colliding_replay(
 /// end. `connect` reaches the app, starting it when it isn't running; its
 /// error is the message the client's request gets.
 pub async fn run<CR, CW, F, Fut>(
+    client_in: CR,
+    client_out: CW,
+    hello: Hello,
+    connect: F,
+) -> std::io::Result<()>
+where
+    CR: AsyncRead + Unpin,
+    CW: AsyncWrite + Unpin + Send + 'static,
+    F: Fn() -> Fut,
+    Fut: Future<Output = Result<(Reader, Writer), String>>,
+{
+    run_within(HELLO_TIMEOUT, client_in, client_out, hello, connect).await
+}
+
+/// `run`, with the app given `answer_within` for each answer the pipe
+/// itself waits for.
+async fn run_within<CR, CW, F, Fut>(
+    answer_within: Duration,
     client_in: CR,
     client_out: CW,
     mut hello: Hello,
@@ -308,7 +327,7 @@ where
                 // A client that starts over with initialize needs no replay.
                 let replaying = method.as_deref() != Some("initialize");
                 hello.resumed = connected_before && replaying && initialize.is_some();
-                match open(&connect, &hello, &to_client, &mut forwarders).await {
+                match open(&connect, &hello, answer_within, &to_client, &mut forwarders).await {
                     Ok(mut opened) => {
                         connected_before = true;
                         if hello.resumed
@@ -332,7 +351,8 @@ where
                 }
             }
             let current = app.as_mut().expect("connected");
-            if let Err(message) = await_colliding_replay(current, id.as_ref()).await {
+            if let Err(message) = await_colliding_replay(current, id.as_ref(), answer_within).await
+            {
                 if let Some((id, method)) = &request {
                     to_client.send(failure(id, method, message)).ok();
                 }
@@ -437,6 +457,7 @@ fn fail_leftover(inflight: &Inflight, to_client: &mpsc::UnboundedSender<Vec<u8>>
 async fn open<F, Fut>(
     connect: &F,
     hello: &Hello,
+    answer_within: Duration,
     to_client: &mpsc::UnboundedSender<Vec<u8>>,
     forwarders: &mut JoinSet<()>,
 ) -> Result<App, String>
@@ -452,7 +473,7 @@ where
         .map_err(|_| CLOSED.to_string())?;
     let mut reader = BufReader::new(reader);
     let mut answer = String::new();
-    match tokio::time::timeout(HELLO_TIMEOUT, reader.read_line(&mut answer)).await {
+    match tokio::time::timeout(answer_within, reader.read_line(&mut answer)).await {
         Ok(Ok(n)) if n > 0 => {}
         Ok(_) => return Err(CLOSED.into()),
         Err(_) => return Err(NO_ANSWER.into()),

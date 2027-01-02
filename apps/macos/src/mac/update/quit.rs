@@ -5,11 +5,12 @@
 //! starts no check, and what it still fetches is a version the channel takes.
 
 use super::fetch::{self, FETCH};
-use super::installer::{self, Presence, Process};
+use super::installer::{self, Clock, Presence, Process};
 use super::{PEEK, channel, check_soon, disarming, follow, refresh, user_driver};
 use crate::mac::native;
 use agent_screen_model::update::{Follow, Next, Refresh};
 use std::cell::RefCell;
+use std::time::Instant;
 
 type Decided = Box<dyn FnOnce(bool)>;
 
@@ -41,7 +42,12 @@ pub(crate) fn begin_quit(decided: impl FnOnce(bool) + 'static) -> bool {
         Begun::Settles => {
             fetch::end_refused_soon();
             std::thread::spawn(|| {
-                let goes = settled(installer::presence, installer::end, installer::job_is_gone);
+                let goes = settled(
+                    &Instant::now(),
+                    installer::presence,
+                    installer::end,
+                    installer::job_is_gone,
+                );
                 native::main_runloop(move || decide(goes));
             });
         }
@@ -83,11 +89,13 @@ pub(super) fn begin(decided: impl FnOnce(bool) + 'static) -> Begun {
 /// the installer's process, `end` ends it, and `job_is_gone` says whether
 /// launchd has no job left that starts one.
 pub(super) fn settled(
+    clock: &impl Clock,
     look: impl Fn() -> Presence,
     end: impl Fn(&[Process]),
     job_is_gone: impl Fn() -> bool,
 ) -> bool {
     installer::wait_until_gone(
+        clock,
         || {
             // Read before the processes are: an installer that starts in
             // between is then among them.

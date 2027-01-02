@@ -3,7 +3,7 @@
 mod card;
 
 use super::channels::CHANNEL;
-use super::installer::{Installer, Presence, Process, Seen, wait_until_gone};
+use super::installer::{Clock, Installer, Presence, Process, Seen, wait_until_gone};
 use super::job::Job;
 use super::quit::{Begun, begin, decide, settled};
 use super::user_driver::{CHOICE_DISMISS, CHOICE_INSTALL, CHOICE_SKIP, answer_offer, ask};
@@ -269,22 +269,36 @@ fn a_process_that_may_be_this_apps_installer_is_not_absent() {
 
 #[test]
 fn a_quit_stays_when_nobody_can_tell_whether_the_installer_runs() {
-    let start = Instant::now();
+    let clock = Skips::default();
     let looks = Cell::new(0);
     let look = || {
         looks.set(looks.get() + 1);
         Presence::Unknown
     };
-    assert!(!wait_until_gone(look, |_| panic!("nothing to end")));
-    assert!(start.elapsed() >= QUIT_WAIT + QUIT_END_WAIT);
+    assert!(!wait_until_gone(&clock, look, |_| panic!("nothing to end")));
+    assert!(clock.elapsed() >= QUIT_WAIT + QUIT_END_WAIT);
     assert!(looks.get() > 10, "it keeps looking");
 
     // One bad look in between doesn't matter.
     let looks = RefCell::new(vec![Presence::Absent, Presence::Unknown]);
     assert!(wait_until_gone(
+        &clock,
         || looks.borrow_mut().pop().unwrap(),
         |_| {}
     ));
+}
+
+/// A wait that takes no time.
+#[derive(Default)]
+struct Skips(Cell<Duration>);
+
+impl Clock for Skips {
+    fn elapsed(&self) -> Duration {
+        self.0.get()
+    }
+    fn sleep(&self, time: Duration) {
+        self.0.set(self.0.get() + time);
+    }
 }
 
 const NIGHTLY: &str = "0.0.3-nightly.20261222.1";
@@ -323,7 +337,7 @@ fn called_off_then_goes(answers: &Answers) {
     assert!(!quitting() && disarming(), "and it stays cancelled");
     FETCH.lock().session_over();
     assert_eq!(quit(answers), Begun::Settles);
-    let goes = settled(absent, ends_nothing, || true);
+    let goes = settled(&Skips::default(), absent, ends_nothing, || true);
     assert!(goes);
     decide(goes);
     assert_eq!(*answers.borrow(), [false, true]);
@@ -341,9 +355,9 @@ fn a_quit_waits_for_a_download_the_channel_refuses() {
     assert!(answers.borrow().is_empty(), "no display is dismissed yet");
 
     // The download doesn't end, and no installer shows.
-    let start = Instant::now();
-    assert!(!settled(absent, ends_nothing, asks_nothing));
-    assert!(start.elapsed() >= QUIT_WAIT + QUIT_END_WAIT);
+    let clock = Skips::default();
+    assert!(!settled(&clock, absent, ends_nothing, asks_nothing));
+    assert!(clock.elapsed() >= QUIT_WAIT + QUIT_END_WAIT);
     called_off_then_goes(&answers);
 }
 
@@ -357,11 +371,14 @@ fn a_quit_waits_until_launchd_has_no_job_for_a_refused_installer() {
     FETCH.lock().session_over();
     assert_eq!(quit(&answers), Begun::Settles);
     assert!(
-        !settled(absent, ends_nothing, asks_nothing),
+        !settled(&Skips::default(), absent, ends_nothing, asks_nothing),
         "launchd may not have the job yet"
     );
     FETCH.lock().submitted(launch);
-    assert!(!settled(absent, ends_nothing, || false), "it keeps the job");
+    assert!(
+        !settled(&Skips::default(), absent, ends_nothing, || false),
+        "it keeps the job"
+    );
     decide(false);
     assert_eq!(*answers.borrow(), [false]);
 
@@ -370,6 +387,7 @@ fn a_quit_waits_until_launchd_has_no_job_for_a_refused_installer() {
     let running = Cell::new(false);
     let ended = Cell::new(false);
     let goes = settled(
+        &Skips::default(),
         || {
             if running.get() {
                 Presence::Running(vec![Process { pid: 7, start: 5 }])
@@ -408,7 +426,12 @@ fn an_installer_that_cannot_be_seen_or_ended_calls_the_quit_off() {
         FETCH.lock().session_over();
         assert!(!FETCH.lock().may_stage_refused(Channel::Stable));
         let ended = Cell::new(0);
-        let goes = settled(look, |_| ended.set(ended.get() + 1), asks_nothing);
+        let goes = settled(
+            &Skips::default(),
+            look,
+            |_| ended.set(ended.get() + 1),
+            asks_nothing,
+        );
         assert!(!goes, "{:?}", look());
         assert_eq!(ended.get() > 0, ends, "{:?}", look());
         called_off_then_goes(&answers);
@@ -483,7 +506,12 @@ fn a_quit_that_settles_takes_no_install() {
     assert_eq!(quit(&answers), Begun::Settles);
     refresh(|r| r.cycle_done(false));
     refresh(|r| r.feed_loaded(false));
-    assert!(settled(absent, ends_nothing, asks_nothing));
+    assert!(settled(
+        &Skips::default(),
+        absent,
+        ends_nothing,
+        asks_nothing
+    ));
     let replies = offer("0.0.3", false);
     answer_offer(CHOICE_INSTALL);
     assert!(!replies.borrow().contains(&CHOICE_INSTALL));
@@ -511,7 +539,12 @@ fn a_quit_right_after_an_install_was_agreed_to_waits_for_its_download() {
     *CHANNEL.lock() = Some(Channel::Stable);
     let answers = Answers::default();
     assert_eq!(quit(&answers), Begun::Settles);
-    assert!(!settled(absent, ends_nothing, asks_nothing));
+    assert!(!settled(
+        &Skips::default(),
+        absent,
+        ends_nothing,
+        asks_nothing
+    ));
     called_off_then_goes(&answers);
 }
 
@@ -526,7 +559,7 @@ fn a_quit_finds_the_refused_installer_that_a_failed_one_did_not_replace() {
     FETCH.lock().submitted(release);
     FETCH.lock().session_over();
     assert_eq!(quit(&answers), Begun::Settles);
-    assert!(!settled(absent, ends_nothing, || false));
+    assert!(!settled(&Skips::default(), absent, ends_nothing, || false));
     called_off_then_goes(&answers);
 }
 
@@ -729,6 +762,7 @@ fn a_quit_ends_an_installer_that_does_not_respond_and_no_other_one() {
 
     let start = Instant::now();
     let gone = wait_until_gone(
+        &start,
         || installer.presence(),
         |processes| installer.end(processes),
     );

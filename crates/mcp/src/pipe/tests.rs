@@ -107,10 +107,19 @@ impl FakeApp {
 }
 
 fn start(down: Arc<Mutex<Option<String>>>) -> (Client, Accepted, JoinHandle<std::io::Result<()>>) {
+    start_within(HELLO_TIMEOUT, down)
+}
+
+fn start_within(
+    answer_within: Duration,
+    down: Arc<Mutex<Option<String>>>,
+) -> (Client, Accepted, JoinHandle<std::io::Result<()>>) {
     let (client_end, pipe_end) = duplex(1 << 16);
     let (pipe_in, pipe_out) = tokio::io::split(pipe_end);
     let (connect, accepted) = connector(down);
-    let task = tokio::spawn(async move { run(pipe_in, pipe_out, hello(), connect).await });
+    let task = tokio::spawn(async move {
+        run_within(answer_within, pipe_in, pipe_out, hello(), connect).await
+    });
     let (r, w) = tokio::io::split(client_end);
     (
         Client {
@@ -437,19 +446,11 @@ async fn a_reconnect_on_the_clients_initialized_sends_it_once() {
 
 #[tokio::test]
 async fn an_app_that_never_answers_the_hello_is_a_timeout() {
-    let (mut client, mut accepted, _task) = start(Arc::default());
+    let (mut client, mut accepted, _task) = start_within(Duration::from_millis(50), Arc::default());
     client.send(initialize()).await;
     let mut app = FakeApp::accept(&mut accepted).await;
     assert_eq!(app.next().await["method"], HELLO_METHOD);
-    let line = tokio::time::timeout(
-        HELLO_TIMEOUT + Duration::from_secs(3),
-        client.from_pipe.next_line(),
-    )
-    .await
-    .expect("an answer")
-    .unwrap()
-    .unwrap();
-    let failed: Value = serde_json::from_str(&line).unwrap();
+    let failed = client.next().await;
     let message = failed["error"]["message"].as_str().unwrap();
     assert!(message.contains("did not answer in time"), "{message}");
     assert!(!message.contains("older"), "{message}");

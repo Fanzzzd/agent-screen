@@ -137,19 +137,26 @@ fn two_handles_never_lose_an_update() {
     let dir = folder("concurrent");
     let a = Store::open(&dir, Some("t"));
     let b = Store::open(&dir, Some("t"));
+    // Opens both databases first, so the two write at the same time.
+    increment(&a).unwrap();
+    increment(&b).unwrap();
+    let start = std::sync::Barrier::new(2);
     std::thread::scope(|s| {
         for store in [&a, &b] {
-            s.spawn(move || {
-                for _ in 0..200 {
+            s.spawn(|| {
+                start.wait();
+                // SQLite may keep one handle waiting until the other is done,
+                // and gives up after 5 s, so the writes stay few.
+                for _ in 0..49 {
                     increment(store).unwrap();
                 }
             });
         }
     });
-    assert_eq!(a.get::<Count>(), Some(Count(400)));
+    assert_eq!(a.get::<Count>(), Some(Count(100)));
     assert_eq!(
         Store::open(&dir, Some("t")).get::<Count>(),
-        Some(Count(400))
+        Some(Count(100))
     );
 }
 
