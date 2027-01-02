@@ -2,7 +2,7 @@
 
 use super::lanes::{is_users, times_returned, unless_returned};
 use crate::mac::app::frontmost_pid;
-use crate::mac::input::{Forwarder, note_reordered, stacked_at, stacked_on};
+use crate::mac::input::{Forwarder, Landing, note_reordered, stacked_on};
 use crate::mac::{ax, cg};
 use crate::model::{DisplayId, WindowTarget};
 use agent_screen_model::placement::{Described, Forward, Stacked, apart, bring_forward, misses};
@@ -70,18 +70,17 @@ fn root(window: u32) -> Option<u32> {
     cg::window_ancestors(window).map(|up| up.last().copied().unwrap_or(window))
 }
 
-/// The window of `target`'s app that a press at `at` would reach though it
+/// Whether a press that lands in a window of `target`'s app reaches one that
 /// has no part in `target` (`placement::misses`).
-pub(crate) fn sibling_at(at: (f64, f64), target: WindowTarget) -> Option<u32> {
-    let (hit, floats) = stacked_at(at).filter(|(hit, _)| hit.pid == target.pid)?;
-    misses(
-        &hit,
-        floats,
-        target.window_id,
-        |id| root(id).unwrap_or(id),
-        |id| ax::Documents::of(target.pid).describe(id),
-    )
-    .then_some(hit.window)
+pub(crate) fn lands_beside(landing: &Landing, target: WindowTarget) -> bool {
+    !landing.menu
+        && misses(
+            &landing.window,
+            landing.level > 0,
+            target.window_id,
+            |id| root(id).unwrap_or(id),
+            |id| ax::Documents::of(target.pid).describe(id),
+        )
 }
 
 /// Raise `target` above the windows that cover it on Agent Display

@@ -58,7 +58,7 @@ final class Delegate: NSObject, NSApplicationDelegate {
     on(SIGINFO) { app.unlisted = app.unlisted == nil ? self.documents[1] : nil }
     on(SIGWINCH) {
       let second = self.documents[1]
-      second.level = second.level == .normal ? .floating : .normal
+      second.level = second.level == .normal ? .screenSaver : .normal
     }
     on(SIGUSR2) {
       if self.dialog.isVisible { return self.dialog.orderOut(nil) }

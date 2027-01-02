@@ -5,32 +5,44 @@ use super::super::wire::{own_windows, window_id_arg};
 use crate::control::off;
 use crate::control::server::ControlError;
 use crate::control::server::cast::id32;
-use crate::mac::input::{Admit, Only, host_at, other_app_at, window_in};
+use crate::mac::input::{Admit, Only, host_at, landing_at, window_in};
 use crate::mac::{cg, windows};
 use crate::model::DisplayId;
 use gpui::AsyncApp;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-/// Why a press at `at` wouldn't reach `window` on display `id`, if so.
-/// Blocking.
-pub(in crate::control::agent) fn misses(
+/// The window a press at `at` that names `window` on display `id` goes to,
+/// None where there is none, or why it would miss. Both come from one look,
+/// so the window found is the one that was checked. Blocking.
+pub(in crate::control::agent) fn aimed_host(
     at: (f64, f64),
     window: u32,
     id: DisplayId,
-) -> Option<String> {
+) -> Result<Option<u32>, String> {
     let Some(target) = window_in(window, cg::display_bounds(id)) else {
-        return Some(format!("window {window} is no longer on display {id}"));
+        return Err(format!("window {window} is no longer on display {id}"));
     };
-    if let Some(over) = other_app_at(at, target.pid) {
-        return Some(format!(
+    let Some(landing) = landing_at(at) else {
+        return Ok(None);
+    };
+    let over = landing.window.window;
+    if landing.window.pid != target.pid {
+        // What sits above the panels, as an input method's candidates do, may
+        // be another process's.
+        if !(0..=8).contains(&landing.level) {
+            return Ok(Some(over));
+        }
+        return Err(format!(
             "window {over} of another app covers that point of window {window} and could not go behind it. Move or close window {over}, or act on an element of window {window} instead"
         ));
     }
-    let over = windows::sibling_at(at, target)?;
-    Some(format!(
-        "window {over} of the same app is at that point, not window {window}. To act in window {over}, name that one. Otherwise move or close it, or act on an element of window {window}"
-    ))
+    if windows::lands_beside(&landing, target) {
+        return Err(format!(
+            "window {over} of the same app is at that point, not window {window}. To act in window {over}, name that one. Otherwise move or close it, or act on an element of window {window}"
+        ));
+    }
+    Ok(Some(over))
 }
 
 /// A press that goes only to the window found at its point once the named
@@ -56,20 +68,11 @@ impl NamedPress {
         else {
             return Ok(None);
         };
-        let (host, why) = off(cx, move || {
-            let host = || host_at(at).map(|(host, _)| host.window_id);
-            let before = host();
-            let why = misses(at, named, id).or_else(|| {
-                (host() != before).then(|| {
-                    format!("the windows at that point of window {named} are changing. Take a screenshot before you act again")
-                })
-            });
-            (before, why)
-        })
-        .await;
-        if let Some(why) = why {
-            return Err(ControlError::failed(format!("nothing was sent: {why}")).with_sent(false));
-        }
+        let host = off(cx, move || aimed_host(at, named, id))
+            .await
+            .map_err(|why| {
+                ControlError::failed(format!("nothing was sent: {why}")).with_sent(false)
+            })?;
         Ok(Some(Self {
             at,
             named,

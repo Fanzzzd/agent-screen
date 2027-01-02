@@ -295,7 +295,7 @@ async fn bring_forward(
         let point = point?;
         // The raise waits on the app, and the window may close or go home
         // meanwhile.
-        if let Some(why) = super::input::named::misses(point, window, id) {
+        if let Err(why) = super::input::named::aimed_host(point, window, id) {
             return Some(why);
         }
         (!in_order).then(|| {
